@@ -207,23 +207,29 @@ at once; under Ask:
   session-long deny, and the next write, once a client is attached, asks. When every asked
   client is gone without answering, the question closes the same way.
 - *The answer.* `decide_clipboard(kernel_session, allow)` answers `clipboard_decided`: the
-  kernel session and the verdict in effect. The first answer counts and a repeat changes
-  nothing, so the request is not mutating and carries no operation ID. After an allow the held
-  write goes out first, as an allowed request; then every asked client gets
-  `clipboard_settled` (the same message, as a stream message) and closes its prompt; then the
-  session host is told. `NOT_FOUND` for a kernel session the daemon does not hold or that has
-  ended. A verdict lasts for the kernel session (a restarted kernel is a new one) and lives in
-  the daemon's memory only: a daemon that restarts asks again, as intended.
+  kernel session and the verdict in effect. Only an answer to the open question counts: the
+  first one decides; a repeat, and an answer while no question is open (a stale prompt
+  answered after a reconnect, or after its question closed), change nothing and are answered
+  with the verdict in effect, so the request is not mutating and carries no operation ID, and a
+  stale prompt never makes a write happen. After an allow the held write goes out first, as an
+  allowed request; then every asked client gets `clipboard_settled` (the same message, as a
+  stream message) and closes its prompt; then the session host is told. `NOT_FOUND` for a
+  kernel session the daemon does not hold or that has ended. A verdict lasts for the kernel
+  session (a restarted kernel is a new one) and lives in the daemon's memory only: a daemon
+  that restarts asks again, as intended.
 - *`clipboard_request`* (stream message): the kernel session, its surface, the write (the run in
   progress or none, the clipboard and/or primary selection, the text: at most 768 KiB, without
   NUL, empty clears), and `ask`. Without `ask` the write is allowed: the client writes the text
   to the named selections. A client keeps per kernel session only the latest request: on
   `clipboard_settled` with Allow it writes that request's text unless it was written already,
-  never older text; with Deny it drops it. After an allow, per client at most one undelivered
-  write of a kernel session waits, a newer one replacing it, so a program that writes in a loop
-  never floods a client. The text passes through and is never stored. These are events, not
-  one of the three kinds of synchronized data (spec §7.4): they go to the clients subscribed
-  when they happen and are never replayed.
+  never older text; with Deny it drops it. A client writes the clipboard only on an allowed
+  request or on `clipboard_settled` with Allow, never on the reply to its own
+  `decide_clipboard`; when its connection ends it drops the requests it holds and closes its
+  prompts (a later write asks again). After an allow, per client at most one undelivered write
+  of a kernel session waits, a newer one replacing it, so a program that writes in a loop never
+  floods a client. The text passes through and is never stored. These are events, not one of
+  the three kinds of synchronized data (spec §7.4): they go to the clients subscribed when they
+  happen and are never replayed.
 - *Verdicts on the wire* (`ClipboardVerdict`): `UNSPECIFIED` and a value the receiver does not
   know read as Undecided, never as an allow.
 
@@ -234,7 +240,10 @@ Shift, Control, Alt, Super) are keys of their own, and so are the media keys (`N
 70); a modifier key's event holds the other modifiers held and may hold its own, which the
 session host's encoder applies itself. A named key the receiver does not know is a key of a
 later minor: it reads as `NamedKey::Other`, a key that produces nothing, and is passed on with
-its value; it never makes an `input` invalid (common.proto, evolution rules).
+its value; it never makes an `input` invalid (common.proto, evolution rules). Even on a 2.2
+connection an `input` of a key of 2.2 can be answered `UNSUPPORTED`: when the kernel's session
+host speaks a host protocol below 1.2 (host.md "Keys (1.2)"), the daemon sends it nothing. A
+client treats that answer as "key not delivered": it shows no error and does not repeat it.
 
 **Paging.** A list request carries `after` (the ID of the last item already received; empty
 from the start) and `limit` (0: the daemon's choice). Items come in ID order; the daemon ends

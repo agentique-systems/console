@@ -65,11 +65,12 @@ pub enum StreamMessage {
     /// A program asked to write the clipboard (OSC 52, client protocol 2.2; client.md
     /// "Clipboard"): write the text, or, with `ask`, ask the user and answer with
     /// [`Client::decide_clipboard`](crate::Client::decide_clipboard). Keep per kernel session
-    /// only the latest request.
+    /// only the latest request, and drop it when the connection ends.
     Clipboard(ClipboardRequest),
     /// A client answered the question about a kernel session's writes (`clipboard_settled`):
     /// close the prompt; on allow write the text of the latest request held for the kernel
-    /// session unless it was written already, on deny drop it.
+    /// session unless it was written already, on deny drop it. This, and an allowed request,
+    /// are the only times a client writes the clipboard.
     ClipboardSettled(ClipboardSettled),
 }
 

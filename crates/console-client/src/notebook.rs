@@ -321,13 +321,14 @@ impl Client {
     // --- OSC 52 clipboard writes (spec §12.2; client protocol 2.2) ------------------------------
 
     /// Answers a [`crate::StreamMessage::Clipboard`] that asked: the user's decision on the OSC
-    /// 52 writes of `kernel_session` (client.md "Clipboard"). The first answer for the kernel
-    /// session counts; returns the verdict in effect, which a client follows: on allow it
-    /// writes the text of the latest request it holds for the kernel session (unless written
-    /// already), never older text. Every asked client also gets
-    /// [`crate::StreamMessage::ClipboardSettled`]. `NOT_FOUND` for a kernel session the daemon
-    /// does not hold or that has ended; `UNSUPPORTED` without sending on a 2.0 or 2.1
-    /// connection.
+    /// 52 writes of `kernel_session` (client.md "Clipboard"). Only an answer to the open question
+    /// counts, the first one; a repeat, or an answer while no question is open (a stale prompt),
+    /// changes nothing. Returns the verdict in effect, for the prompt; the client writes nothing
+    /// because of it: it writes only on [`crate::StreamMessage::ClipboardSettled`] with Allow,
+    /// which every asked client gets (the text of the latest request it holds for the kernel
+    /// session, unless written already, never older text), or on an allowed request.
+    /// `NOT_FOUND` for a kernel session the daemon does not hold or that has ended;
+    /// `UNSUPPORTED` without sending on a 2.0 or 2.1 connection.
     pub fn decide_clipboard(
         &self,
         kernel_session: KernelSessionId,

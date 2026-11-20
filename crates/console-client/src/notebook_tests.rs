@@ -6,7 +6,7 @@ use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
 };
-use console_domain::document::{Delta, Document};
+use console_domain::document::{Delta, Document, NewCell};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::{HistoryEntry, HistoryQuery, TextFilter, TextMatch};
 use console_domain::ids::{CellId, KernelSessionId, RunId, SurfaceId, WorkspaceId};
@@ -390,30 +390,76 @@ fn a_clipboard_write_is_asked_about_and_the_first_decision_counts() {
     client.subscribe_document(document.id(), None).unwrap();
     receive_snapshot(&events);
     let kernel = daemon.kernel_session();
-    let request = ClipboardRequest {
+    let write = |text: &str| ClipboardWrite {
+        run: None,
+        clipboard: true,
+        primary: false,
+        text: text.into(),
+    };
+    let asking = ClipboardRequest {
         kernel_session: kernel,
         surface: document.surface(),
-        write: ClipboardWrite { run: None, clipboard: true, primary: false, text: "key".into() },
+        write: write("key"),
         ask: true,
     };
-    // A second client was asked too.
+    // A stale answer, with no question open, is ignored: it never makes a write happen.
+    assert_eq!(client.decide_clipboard(kernel, true).unwrap(), ClipboardVerdict::Undecided);
+    // A second client is asked too.
     let other = daemon.connect().unwrap();
     let other_events = other.events();
     other.subscribe_document(document.id(), None).unwrap();
     receive_snapshot(&other_events);
-    daemon.clipboard_request(&request);
-    assert_eq!(next(&events), StreamMessage::Clipboard(request.clone()));
-    assert_eq!(next(&other_events), StreamMessage::Clipboard(request));
+    daemon.clipboard_write(kernel, write("key"));
+    assert_eq!(next(&events), StreamMessage::Clipboard(asking.clone()));
+    assert_eq!(next(&other_events), StreamMessage::Clipboard(asking));
+    // A client that subscribes after the question was asked is not asked, nor settled.
+    let late = daemon.connect().unwrap();
+    let late_events = late.events();
+    late.subscribe_document(document.id(), None).unwrap();
+    receive_snapshot(&late_events);
     assert_eq!(client.decide_clipboard(kernel, false).unwrap(), ClipboardVerdict::Deny);
     // Every asked client closes its prompt.
     let settled = ClipboardSettled { kernel_session: kernel, verdict: ClipboardVerdict::Deny };
     assert_eq!(next(&events), StreamMessage::ClipboardSettled(settled));
     assert_eq!(next(&other_events), StreamMessage::ClipboardSettled(settled));
-    let late = other.decide_clipboard(kernel, true).unwrap();
-    assert_eq!(late, ClipboardVerdict::Deny, "the first answer counts");
-    assert_eq!(daemon.clipboard_decision(kernel), Some(ClipboardVerdict::Deny));
+    daemon.change(|d| d.insert_cell(CellId::new(), None, NewCell::Markdown("x".into()))).unwrap();
+    assert!(matches!(next(&late_events), StreamMessage::Delta(_)), "nothing of the question");
+    let again = other.decide_clipboard(kernel, true).unwrap();
+    assert_eq!(again, ClipboardVerdict::Deny, "the first answer counts");
+    assert_eq!(daemon.clipboard_verdict(kernel), ClipboardVerdict::Deny);
     let unknown = client.decide_clipboard(KernelSessionId::new(), true);
     assert_eq!(unknown.map_err(|e| e.code()), Err(Some(ErrorCode::NotFound)));
+}
+
+#[test]
+fn after_an_allow_the_newest_held_write_comes_before_the_settlement() {
+    // Client rule: a client writes only on `clipboard_settled` with Allow or on an allowed
+    // request, and never older text after newer.
+    let daemon = NotebookDaemon::start("cba");
+    let client = daemon.connect().unwrap();
+    let events = client.events();
+    let document = daemon.document();
+    client.subscribe_document(document.id(), None).unwrap();
+    receive_snapshot(&events);
+    let kernel = daemon.kernel_session();
+    let request = |text: &str, ask| ClipboardRequest {
+        kernel_session: kernel,
+        surface: document.surface(),
+        write: ClipboardWrite { run: None, clipboard: true, primary: false, text: text.into() },
+        ask,
+    };
+    daemon.clipboard_write(kernel, request("a", true).write);
+    assert_eq!(next(&events), StreamMessage::Clipboard(request("a", true)));
+    // Writes while the question is open: one held, the newest, never asked about.
+    daemon.clipboard_write(kernel, request("b", true).write);
+    daemon.clipboard_write(kernel, request("c", true).write);
+    assert_eq!(client.decide_clipboard(kernel, true).unwrap(), ClipboardVerdict::Allow);
+    assert_eq!(next(&events), StreamMessage::Clipboard(request("c", false)));
+    let settled = ClipboardSettled { kernel_session: kernel, verdict: ClipboardVerdict::Allow };
+    assert_eq!(next(&events), StreamMessage::ClipboardSettled(settled));
+    // Allowed from now on.
+    daemon.clipboard_write(kernel, request("d", false).write);
+    assert_eq!(next(&events), StreamMessage::Clipboard(request("d", false)));
 }
 
 #[test]

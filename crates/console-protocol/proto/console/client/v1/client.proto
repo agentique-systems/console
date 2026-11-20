@@ -754,9 +754,9 @@ message ClipboardRequest {
   bool ask = 4;
 }
 
-// The user's answer for a kernel session's OSC 52 writes. Not mutating: the first answer for the
-// kernel session counts, and every answer reports the verdict in effect, so a repeat changes
-// nothing. The verdict lasts for the kernel session (a restarted kernel is a new one) and lives
+// The user's answer for a kernel session's OSC 52 writes. Not mutating: only an answer to the
+// open question counts, the first one; a repeat, and an answer while no question is open (a stale
+// prompt), change nothing, and every answer reports the verdict in effect. The verdict lasts for the kernel session (a restarted kernel is a new one) and lives
 // in the daemon's memory only: a daemon that restarts asks again. The daemon then sends
 // `clipboard_settled` to every client it asked and tells the session host (host 1.2).
 // NOT_FOUND for a kernel session the daemon does not hold or that has ended.
@@ -769,8 +769,10 @@ message DecideClipboard {
 // message `clipboard_settled`, which every client that was asked gets once any client answered,
 // to close its prompt. With ALLOW a client writes the text of the latest request it holds for
 // the kernel session, unless it has written it already (the daemon sends a held write, as an
-// allowed request, before `clipboard_settled`); with DENY it drops it. UNSPECIFIED and unknown
-// values read as UNDECIDED.
+// allowed request, before `clipboard_settled`); with DENY it drops it. A client writes only on
+// `clipboard_settled` or an allowed request, never on the reply to its own `decide_clipboard`,
+// and drops what it holds when its connection ends. UNSPECIFIED and unknown values read as
+// UNDECIDED.
 message ClipboardDecided {
   reserved 1;
   bytes kernel_session = 2;

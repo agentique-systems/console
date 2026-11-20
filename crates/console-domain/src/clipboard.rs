@@ -199,12 +199,14 @@ impl ClipboardSession {
         actions
     }
 
-    /// A client answered (`decide_clipboard`). The first answer for the kernel session counts;
-    /// later ones change nothing. Returns the verdict in effect and what to do: after an allow
+    /// A client answered (`decide_clipboard`). Only an answer to the open question counts: the
+    /// first one for the kernel session decides, and every other one is ignored, which a stale
+    /// prompt answered after a reconnect, or after the question closed, therefore is (it can
+    /// never make a write happen). Returns the verdict in effect and what to do: after an allow
     /// the held write is delivered first (so that no client writes older text after newer),
     /// then the asked clients are settled and the host is told.
     pub fn answer(&mut self, allow: bool) -> (ClipboardVerdict, Vec<ClipboardAction>) {
-        if self.verdict != ClipboardVerdict::Undecided {
+        if self.verdict != ClipboardVerdict::Undecided || !self.asking {
             return (self.verdict, Vec::new());
         }
         let verdict = if allow { ClipboardVerdict::Allow } else { ClipboardVerdict::Deny };
@@ -213,9 +215,7 @@ impl ClipboardSession {
         if let (ClipboardVerdict::Allow, Some(held)) = (verdict, held) {
             actions.push(ClipboardAction::Deliver(held));
         }
-        if self.asking {
-            actions.push(ClipboardAction::Settle(verdict));
-        }
+        actions.push(ClipboardAction::Settle(verdict));
         self.asking = false;
         actions.extend(self.decide(verdict));
         (verdict, actions)
@@ -328,6 +328,25 @@ mod tests {
         session.write(ask, write("b"), true);
         assert_eq!(session.answer(false), (Deny, vec![Settle(Deny), TellHost(Deny)]));
         assert_eq!(session.write(ask, write("c"), true), Vec::new(), "denied: dropped");
+    }
+
+    #[test]
+    fn an_answer_without_an_open_question_is_ignored() {
+        // A stale prompt answered after a reconnect, or one answered after its question
+        // closed, never makes a write happen.
+        let ask = ClipboardPolicy::Ask;
+        let mut session = ClipboardSession::new();
+        assert_eq!(session.answer(true), (Undecided, Vec::new()), "nothing was asked");
+        assert_eq!(session.write(ask, write("a"), false), [TellHost(Undecided)]);
+        assert_eq!(session.answer(true), (Undecided, Vec::new()), "the question was dropped");
+        session.write(ask, write("b"), true);
+        session.write(ask, write("c"), true);
+        session.abandon();
+        assert_eq!(session.answer(true), (Undecided, Vec::new()), "the question closed");
+        assert_eq!(session.verdict(), Undecided);
+        // The next question is answered as usual.
+        assert_eq!(session.write(ask, write("d"), true), [Ask(write("d"))]);
+        assert_eq!(session.answer(true), (Allow, vec![Settle(Allow), TellHost(Allow)]));
     }
 
     #[test]
