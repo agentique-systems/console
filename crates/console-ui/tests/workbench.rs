@@ -1,0 +1,825 @@
+//! Headless tests of the workbench (spec §3.1, §3.9, §3.10, §10.4; Scenarios L and M) against
+//! a scripted daemon.
+//!
+//! The window is opened through [`open_main_window`] with a scripted connector: the real root
+//! view, workbench, connection worker, and notebook panes run against [`Daemon`], which keeps
+//! real domain workspaces, views, layouts, surfaces, documents, and kernel sessions and answers
+//! the window's requests from them as `consoled` does (layout transactions with revisions,
+//! lifecycle operations that end only the kernels named, a listing after every operation but a
+//! layout transaction or a rename). What is asserted is what the window's last frame showed,
+//! where its elements were painted, and which requests reached the daemon.
+//!
+//! No daemon, no pipe and no process is started here.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use console_domain::document::{Document, SystemNotice};
+use console_domain::env::ExecEnv;
+use console_domain::ids::{
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId,
+};
+use console_domain::kernel::{
+    KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, Profile, TerminalSize,
+};
+use console_domain::time::Timestamp;
+use console_domain::workspace::{Edge, LayoutNode, Pane, Surface, View, Workspace};
+use console_protocol::common::ErrorCode;
+use console_ui::daemon::{
+    ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
+    LinkFuture, RequestError, WorkbenchOp, WorkbenchReply, WorkbenchState,
+};
+use console_ui::notebook::{NotebookPane, PaneAction, pane_action_id, pane_id, pane_node_id};
+use console_ui::workbench::{dialog_id, toast_id};
+use console_ui::{
+    AppOptions, CACHE_DELAY, RootView, ShellText, a11y_id, divider_id, open_main_window,
+    sidebar_button_id,
+};
+use gpui::{
+    Bounds, Entity, Focusable, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext,
+    WindowHandle, px,
+};
+
+const INSTANCE: [u8; 16] = [9; 16];
+
+// --- the scripted daemon ---------------------------------------------------------------------------
+
+struct State {
+    workbench: WorkbenchState,
+    kernels: BTreeMap<KernelSessionId, KernelSessionInfo>,
+    documents: BTreeMap<DocumentId, Document>,
+    drafts: BTreeMap<PaneId, String>,
+    events: Option<async_channel::Sender<Result<DaemonEvent, String>>>,
+    requests: Option<async_channel::Receiver<DaemonRequest>>,
+    received: Vec<DaemonRequest>,
+    /// Every connection attempt waits until this is true.
+    accepting: bool,
+}
+
+#[derive(Clone)]
+struct Daemon(Arc<Mutex<State>>);
+
+fn launch(program: &str, level: KernelLevel) -> LaunchSpec {
+    LaunchSpec {
+        env: ExecEnv::Host,
+        program: program.to_owned(),
+        args: Vec::new(),
+        cwd: None,
+        env_overrides: Vec::new(),
+        level,
+    }
+}
+
+impl Daemon {
+    /// Profiles for PowerShell 7 and Git Bash; one workspace "Default" whose view "Main" shows
+    /// one PowerShell notebook with a live kernel.
+    fn new() -> Self {
+        let profiles = vec![
+            Profile {
+                id: ProfileId::new(),
+                name: "PowerShell 7".to_owned(),
+                launch: launch("C:\\Program Files\\PowerShell\\7\\pwsh.exe", KernelLevel::Full),
+            },
+            Profile {
+                id: ProfileId::new(),
+                name: "Git Bash".to_owned(),
+                launch: launch("C:\\Program Files\\Git\\bin\\bash.exe", KernelLevel::Prompt),
+            },
+        ];
+        let daemon = Self(Arc::new(Mutex::new(State {
+            workbench: WorkbenchState { profiles, ..WorkbenchState::default() },
+            kernels: BTreeMap::new(),
+            documents: BTreeMap::new(),
+            drafts: BTreeMap::new(),
+            events: None,
+            requests: None,
+            received: Vec::new(),
+            accepting: true,
+        })));
+        let workspace = daemon.workspace("Default");
+        let surface = daemon.surface(0, true);
+        daemon.view(workspace, "Main", &[surface]);
+        daemon
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().expect("no test panics while it holds the fake")
+    }
+
+    fn connector(&self) -> Box<dyn Connector> {
+        Box::new(FakeConnector(self.clone()))
+    }
+
+    fn workspace(&self, name: &str) -> WorkspaceId {
+        let workspace = Workspace::new(WorkspaceId::new(), name.to_owned(), Vec::new()).unwrap();
+        let id = workspace.id;
+        self.lock().workbench.workspaces.push(workspace);
+        id
+    }
+
+    /// A surface of profile `profile` (0: PowerShell, 1: Git Bash), with a live kernel or not.
+    fn surface(&self, profile: usize, live: bool) -> SurfaceId {
+        let mut state = self.lock();
+        let profile = state.workbench.profiles[profile].clone();
+        let surface =
+            Surface::new(SurfaceId::new(), profile.name.clone(), DocumentId::new(), profile.id)
+                .unwrap();
+        state.documents.insert(surface.document, Document::new(surface.document, surface.id));
+        let id = surface.id;
+        state.workbench.surfaces.push(surface);
+        if live {
+            start_kernel(&mut state, id);
+        }
+        id
+    }
+
+    /// A view showing `surfaces` side by side.
+    fn view(&self, workspace: WorkspaceId, name: &str, surfaces: &[SurfaceId]) -> ViewId {
+        let mut layout: Option<LayoutNode> = None;
+        for surface in surfaces {
+            let pane = Pane::new(*surface);
+            layout = Some(match layout {
+                None => LayoutNode::single(pane),
+                Some(mut node) => {
+                    let last = node.panes().last().unwrap().id;
+                    node.split(last, Edge::Right, pane).unwrap();
+                    node
+                }
+            });
+        }
+        let view = View::new(ViewId::new(), workspace, name.to_owned(), layout).unwrap();
+        let id = view.id;
+        let mut state = self.lock();
+        state.workbench.views.push(view);
+        state.workbench.workspaces.iter_mut().find(|w| w.id == workspace).unwrap().views.push(id);
+        id
+    }
+
+    fn view_of(&self, view: ViewId) -> View {
+        self.lock().workbench.views.iter().find(|v| v.id == view).unwrap().clone()
+    }
+
+    fn live_kernel(&self, surface: SurfaceId) -> Option<KernelSessionInfo> {
+        self.lock().kernels.values().find(|k| k.surface == surface && k.state.is_live()).cloned()
+    }
+
+    fn say(&self, event: DaemonEvent) {
+        let state = self.lock();
+        let events = state.events.as_ref().expect("a connection is open");
+        events.try_send(Ok(event)).expect("the queue is unbounded");
+    }
+
+    fn received(&self) -> Vec<DaemonRequest> {
+        self.lock().received.clone()
+    }
+
+    fn workbench_ops(&self) -> Vec<WorkbenchOp> {
+        self.received()
+            .into_iter()
+            .filter_map(|request| match request {
+                DaemonRequest::Workbench { op, .. } => Some(op),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Answers every request that is waiting, as the daemon would, and records it. Returns
+    /// whether there was one.
+    fn serve_once(&self) -> bool {
+        let mut answers = Vec::new();
+        let mut any = false;
+        {
+            let mut state = self.lock();
+            let Some(requests) = state.requests.clone() else { return false };
+            while let Ok(request) = requests.try_recv() {
+                any = true;
+                match &request {
+                    DaemonRequest::Refresh => {
+                        answers.push(DaemonEvent::Workbench(Box::new(state.workbench.clone())));
+                    }
+                    DaemonRequest::Workbench { id, op } => {
+                        let (result, kernels) = apply(&mut state, op);
+                        let refresh = op.refreshes_after(result.is_ok());
+                        answers.extend(kernels.into_iter().map(DaemonEvent::Kernel));
+                        answers.push(DaemonEvent::Answered { id: *id, result });
+                        if refresh {
+                            answers.push(DaemonEvent::Workbench(Box::new(state.workbench.clone())));
+                        }
+                    }
+                    DaemonRequest::SubscribeDocument { document, .. } => {
+                        if let Some(document) = state.documents.get(document) {
+                            answers.push(DaemonEvent::Snapshot(document.snapshot()));
+                        }
+                    }
+                    DaemonRequest::GetPaneDraft { view, pane } => {
+                        let draft = state.drafts.get(pane).cloned().unwrap_or_default();
+                        answers.push(DaemonEvent::PaneDraft { view: *view, pane: *pane, draft });
+                    }
+                    _ => {}
+                }
+                state.received.push(request);
+            }
+        }
+        for answer in answers {
+            self.say(answer);
+        }
+        any
+    }
+}
+
+/// Starts a kernel session on `surface`; returns it.
+fn start_kernel(state: &mut State, surface: SurfaceId) -> KernelSessionInfo {
+    let profile =
+        state.workbench.surfaces.iter().find(|s| s.id == surface).map(|s| s.profile).unwrap();
+    let launch = state
+        .workbench
+        .profiles
+        .iter()
+        .find(|p| p.id == profile)
+        .map(|p| p.launch.clone())
+        .unwrap();
+    let info = KernelSessionInfo {
+        id: KernelSessionId::new(),
+        surface,
+        level: launch.level,
+        launch,
+        state: KernelState::Idle,
+        size: TerminalSize::new(80, 24).unwrap(),
+        cwd: None,
+        fallback_run: None,
+    };
+    if let Some(s) = state.workbench.surfaces.iter_mut().find(|s| s.id == surface) {
+        s.kernel = Some(info.id);
+        s.revision += 1;
+    }
+    state.kernels.insert(info.id, info.clone());
+    info
+}
+
+fn ended(info: &mut KernelSessionInfo) {
+    info.state = KernelState::Ended(KernelExit::Code(0));
+}
+
+fn refused(code: ErrorCode) -> RequestError {
+    RequestError { code: Some(code), message: format!("{code:?}") }
+}
+
+/// Carries out one workbench operation as `consoled` does; the answer and the kernel sessions
+/// that changed.
+fn apply(
+    state: &mut State,
+    op: &WorkbenchOp,
+) -> (Result<WorkbenchReply, RequestError>, Vec<KernelSessionInfo>) {
+    let mut changed = Vec::new();
+    let result = match op {
+        WorkbenchOp::ApplyLayout { view, revision, layout } => {
+            let view = state.workbench.views.iter_mut().find(|v| v.id == *view).unwrap();
+            match view.apply_layout(*revision, layout.clone()) {
+                Ok(_) => Ok(WorkbenchReply::View(view.clone())),
+                Err(_) => Err(refused(ErrorCode::StaleRevision)),
+            }
+        }
+        WorkbenchOp::CreateSurface { profile, title } => {
+            let surface =
+                Surface::new(SurfaceId::new(), title.clone(), DocumentId::new(), *profile).unwrap();
+            state.documents.insert(surface.document, Document::new(surface.document, surface.id));
+            state.workbench.surfaces.push(surface.clone());
+            Ok(WorkbenchReply::Surface(surface))
+        }
+        WorkbenchOp::StartKernel { surface, .. } => {
+            let info = start_kernel(state, *surface);
+            changed.push(info.clone());
+            Ok(WorkbenchReply::Kernel(Box::new(info)))
+        }
+        WorkbenchOp::RestartKernel { surface, .. } => {
+            for info in state.kernels.values_mut().filter(|k| k.surface == *surface) {
+                if info.state.is_live() {
+                    ended(info);
+                    changed.push(info.clone());
+                }
+            }
+            let info = start_kernel(state, *surface);
+            changed.push(info.clone());
+            let document =
+                state.workbench.surfaces.iter().find(|s| s.id == *surface).unwrap().document;
+            let delta = state
+                .documents
+                .get_mut(&document)
+                .unwrap()
+                .append_notice(
+                    CellId::new(),
+                    SystemNotice::KernelRestarted { kernel_session: info.id },
+                )
+                .unwrap();
+            // The delta follows the answer as the daemon's stream would carry it.
+            if let Some(events) = &state.events {
+                events.try_send(Ok(DaemonEvent::Delta(delta))).unwrap();
+            }
+            Ok(WorkbenchReply::Kernel(Box::new(info)))
+        }
+        WorkbenchOp::EndKernel { kernel } => {
+            let info = state.kernels.get_mut(kernel).unwrap();
+            ended(info);
+            changed.push(info.clone());
+            Ok(WorkbenchReply::Done)
+        }
+        WorkbenchOp::CloseView { view, revision, end_kernels } => {
+            for kernel in end_kernels {
+                let info = state.kernels.get_mut(kernel).unwrap();
+                ended(info);
+                changed.push(info.clone());
+            }
+            let view = state.workbench.views.iter_mut().find(|v| v.id == *view).unwrap();
+            match view.archive(*revision, Timestamp(10)) {
+                Ok(()) => Ok(WorkbenchReply::View(view.clone())),
+                Err(_) => Err(refused(ErrorCode::StaleRevision)),
+            }
+        }
+        WorkbenchOp::ReopenView { view, revision } => {
+            let view = state.workbench.views.iter_mut().find(|v| v.id == *view).unwrap();
+            match view.reopen(*revision) {
+                Ok(()) => Ok(WorkbenchReply::View(view.clone())),
+                Err(_) => Err(refused(ErrorCode::StaleRevision)),
+            }
+        }
+        _ => Err(refused(ErrorCode::Unsupported)),
+    };
+    (result, changed)
+}
+
+struct FakeConnector(Daemon);
+
+impl Connector for FakeConnector {
+    fn connect(&mut self) -> LinkFuture<'_, Result<Connected, ConnectError>> {
+        Box::pin(async move {
+            let mut state = self.0.lock();
+            if !state.accepting {
+                return Err(ConnectError::Failed("no daemon is running on this channel".into()));
+            }
+            let (events, received) = async_channel::unbounded();
+            let (requests, incoming) = async_channel::unbounded();
+            events.try_send(Ok(DaemonEvent::Workbench(Box::new(state.workbench.clone())))).unwrap();
+            for kernel in state.kernels.values() {
+                events.try_send(Ok(DaemonEvent::Kernel(kernel.clone()))).unwrap();
+            }
+            state.events = Some(events);
+            state.requests = Some(incoming);
+            drop(state);
+            let daemon = DaemonIdentity { version: "0.2.0".to_owned(), instance: INSTANCE };
+            Ok(Connected { daemon, link: Box::new(FakeLink(received)), requests })
+        })
+    }
+}
+
+struct FakeLink(async_channel::Receiver<Result<DaemonEvent, String>>);
+
+impl Link for FakeLink {
+    fn next(&mut self) -> LinkFuture<'_, Result<DaemonEvent, String>> {
+        Box::pin(async move {
+            self.0.recv().await.unwrap_or_else(|_| Err("the fake dropped the connection".into()))
+        })
+    }
+}
+
+// --- the window ------------------------------------------------------------------------------------
+
+fn open_with(
+    cx: &mut TestAppContext,
+    daemon: &Daemon,
+    cache_dir: Option<PathBuf>,
+) -> (WindowHandle<RootView>, VisualTestContext) {
+    let options = AppOptions { activate: false, cache_dir, ..AppOptions::default() };
+    let window = cx
+        .update(|cx| open_main_window(cx, &options, Some(daemon.connector())))
+        .expect("the test platform can always open a window");
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    settle(&mut cx, daemon);
+    (window, cx)
+}
+
+fn open(cx: &mut TestAppContext, daemon: &Daemon) -> (WindowHandle<RootView>, VisualTestContext) {
+    open_with(cx, daemon, None)
+}
+
+/// Lets the window and the daemon talk until neither has anything left to say.
+fn settle(cx: &mut VisualTestContext, daemon: &Daemon) {
+    cx.run_until_parked();
+    while daemon.serve_once() {
+        cx.run_until_parked();
+    }
+}
+
+fn shown(window: WindowHandle<RootView>, cx: &VisualTestContext) -> ShellText {
+    window.read_with(cx, |root, _| root.shown().clone()).expect("open")
+}
+
+fn pane_entity(
+    window: WindowHandle<RootView>,
+    cx: &VisualTestContext,
+    pane: PaneId,
+) -> Entity<NotebookPane> {
+    window.read_with(cx, |root, _| root.pane_entity(pane).cloned()).unwrap().expect("a pane")
+}
+
+fn header_of(window: WindowHandle<RootView>, cx: &VisualTestContext, pane: PaneId) -> String {
+    let entity = pane_entity(window, cx, pane);
+    cx.update(|_, cx| entity.read(cx).shown().header.clone())
+}
+
+/// Whether the editor of `pane` has the keyboard focus.
+fn editor_focused(
+    window: WindowHandle<RootView>,
+    cx: &mut VisualTestContext,
+    pane: PaneId,
+) -> bool {
+    let entity = pane_entity(window, cx, pane);
+    cx.update(|window, cx| entity.read(cx).editor().focus_handle(cx).is_focused(window))
+}
+
+#[track_caller]
+fn painted(cx: &mut VisualTestContext, id: String) -> Bounds<Pixels> {
+    let Some(bounds) = cx.debug_bounds(Box::leak(id.clone().into_boxed_str())) else {
+        panic!("`{id}` was not painted")
+    };
+    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.), "`{id}`: {bounds:?}");
+    bounds
+}
+
+fn click(cx: &mut VisualTestContext, id: String) {
+    let bounds = painted(cx, id);
+    cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
+fn active_view(window: WindowHandle<RootView>, cx: &VisualTestContext) -> ViewId {
+    window.read_with(cx, |root, _| root.workbench().active_view()).unwrap().expect("a view")
+}
+
+fn layouts(daemon: &Daemon) -> usize {
+    daemon.workbench_ops().iter().filter(|op| matches!(op, WorkbenchOp::ApplyLayout { .. })).count()
+}
+
+// --- the tests -------------------------------------------------------------------------------------
+
+/// The default view: the sidebar lists the workspace and its view, the one pane shows its
+/// notebook, and a one-pane view shows no split UI (spec §3.1).
+#[gpui::test]
+fn the_window_shows_the_workbench_and_a_one_pane_view_has_no_split_ui(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let text = shown(window, &cx);
+    assert_eq!(text.sidebar, ["Default", "Main, shown", "New workspace", "New notebook"]);
+    assert_eq!(text.panes.len(), 1);
+    assert_eq!(text.kernels, "1 kernel running");
+    let pane = text.panes[0];
+    assert_eq!(header_of(window, &cx, pane), "PowerShell 7 · pwsh");
+    painted(&mut cx, pane_node_id(pane));
+    assert!(editor_focused(window, &mut cx, pane), "the editor has the focus (spec §3.3)");
+    // No divider, no maximize, no close button.
+    let view = active_view(window, &cx);
+    assert_eq!(cx.debug_bounds(Box::leak(divider_id(view, &[], 0).into_boxed_str())), None);
+    for action in [PaneAction::ToggleMaximize, PaneAction::Close] {
+        assert_eq!(cx.debug_bounds(Box::leak(pane_action_id(pane, action).into_boxed_str())), None);
+    }
+    painted(&mut cx, pane_action_id(pane, PaneAction::SplitRight));
+    // The pane asked for its draft; nothing ended anything.
+    assert!(
+        daemon
+            .received()
+            .iter()
+            .any(|r| matches!(r, DaemonRequest::GetPaneDraft { pane: p, .. } if *p == pane))
+    );
+}
+
+/// Two notebooks side by side, PowerShell and Git Bash (spec §3.1 "New notebook", §3.9).
+#[gpui::test]
+fn a_new_notebook_from_another_profile_opens_beside_the_focused_pane(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let first = shown(window, &cx).panes[0];
+
+    cx.simulate_keystrokes("ctrl-shift-n");
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("New notebook"));
+    let bash = daemon.lock().workbench.profiles[1].id;
+    click(&mut cx, console_ui::workbench::dialog::profile_button_id(bash));
+    settle(&mut cx, &daemon);
+
+    let text = shown(window, &cx);
+    assert_eq!(text.dialog, None);
+    assert_eq!(text.panes.len(), 2);
+    assert_eq!(text.panes[0], first);
+    let second = text.panes[1];
+    // The surface was created, placed in one transaction, and its kernel started.
+    let ops = daemon.workbench_ops();
+    assert!(
+        matches!(&ops[0], WorkbenchOp::CreateSurface { profile, title } if *profile == bash && title == "Git Bash")
+    );
+    assert!(matches!(ops[1], WorkbenchOp::ApplyLayout { .. }));
+    assert!(matches!(ops[2], WorkbenchOp::StartKernel { .. }));
+    assert_eq!(header_of(window, &cx, second), "Git Bash · bash (prompt level)");
+    assert_eq!(text.kernels, "2 kernels running");
+
+    // Side by side, with a divider between them; the new one has the focus.
+    let left = painted(&mut cx, pane_node_id(first));
+    let right = painted(&mut cx, pane_node_id(second));
+    assert!(right.left() >= left.right(), "{left:?} | {right:?}");
+    assert!((f32::from(left.size.width) - f32::from(right.size.width)).abs() <= 2.);
+    let view = active_view(window, &cx);
+    let divider = painted(&mut cx, divider_id(view, &[], 0));
+    assert!(divider.left() >= left.right() - px(1.) && divider.right() <= right.left() + px(1.));
+    assert!(editor_focused(window, &mut cx, second));
+    painted(&mut cx, pane_action_id(second, PaneAction::Close));
+
+    // Alt+Left moves the focus to the first pane (spec §8.5), Alt+Right back.
+    cx.simulate_keystrokes("alt-left");
+    settle(&mut cx, &daemon);
+    assert!(editor_focused(window, &mut cx, first));
+    cx.simulate_keystrokes("alt-right");
+    settle(&mut cx, &daemon);
+    assert!(editor_focused(window, &mut cx, second));
+}
+
+fn two_panes(
+    cx: &mut TestAppContext,
+) -> (Daemon, WindowHandle<RootView>, VisualTestContext, ViewId) {
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let (a, b) = (daemon.surface(0, true), daemon.surface(1, true));
+    let view = daemon.view(workspace, "Two", &[a, b]);
+    let (window, mut cx) = open(cx, &daemon);
+    click(&mut cx, console_ui::sidebar_item_id(console_ui::workbench::SidebarItem::View(view)));
+    settle(&mut cx, &daemon);
+    assert_eq!(active_view(window, &cx), view);
+    (daemon, window, cx, view)
+}
+
+fn first_weight(daemon: &Daemon, view: ViewId) -> f32 {
+    match daemon.view_of(view).layout {
+        Some(LayoutNode::Split { children, .. }) => children[0].0,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Resize by keyboard: one transaction per press, on the view's revision (spec §3.9).
+#[gpui::test]
+fn the_focused_pane_is_resized_by_keyboard(cx: &mut TestAppContext) {
+    let (daemon, window, mut cx, view) = two_panes(cx);
+    let panes = shown(window, &cx).panes;
+    let before = painted(&mut cx, pane_node_id(panes[0])).size.width;
+    let revision = daemon.view_of(view).revision;
+
+    cx.simulate_keystrokes("alt-shift-right");
+    settle(&mut cx, &daemon);
+    assert_eq!(layouts(&daemon), 1);
+    assert!((first_weight(&daemon, view) - 0.55).abs() < 1e-3);
+    assert_eq!(daemon.view_of(view).revision, revision + 1);
+    let after = painted(&mut cx, pane_node_id(panes[0])).size.width;
+    assert!(after > before, "{before:?} → {after:?}");
+
+    cx.simulate_keystrokes("alt-shift-left alt-shift-left");
+    settle(&mut cx, &daemon);
+    assert!((first_weight(&daemon, view) - 0.45).abs() < 1e-3);
+}
+
+/// Resize by mouse: the divider follows the pointer; one transaction when it is let go.
+#[gpui::test]
+fn a_divider_is_dragged_with_the_mouse(cx: &mut TestAppContext) {
+    let (daemon, window, mut cx, view) = two_panes(cx);
+    let panes = shown(window, &cx).panes;
+    let divider = painted(&mut cx, divider_id(view, &[], 0));
+    let left = painted(&mut cx, pane_node_id(panes[0]));
+    let start = divider.center();
+    let to = gpui::point(left.left() + (left.size.width + divider.size.width) * 0.6, start.y);
+
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(layouts(&daemon), 0, "nothing is sent while dragging");
+    let dragged = painted(&mut cx, pane_node_id(panes[0])).size.width;
+    assert!(dragged < left.size.width, "the pane follows the pointer: {dragged:?}");
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(layouts(&daemon), 1);
+    assert!(first_weight(&daemon, view) < 0.45, "{}", first_weight(&daemon, view));
+}
+
+/// Close pane (spec §3.10): the surface becomes unplaced and its kernel detached, nothing ends;
+/// the toast offers Undo and End kernel.
+#[gpui::test]
+fn closing_a_pane_detaches_its_kernel_and_undo_brings_it_back(cx: &mut TestAppContext) {
+    let (daemon, window, mut cx, _view) = two_panes(cx);
+    let panes = shown(window, &cx).panes;
+    click(&mut cx, pane_action_id(panes[1], PaneAction::Close));
+    settle(&mut cx, &daemon);
+
+    let text = shown(window, &cx);
+    assert_eq!(text.panes, [panes[0]]);
+    assert!(
+        text.toast.as_deref().is_some_and(|t| t.contains("keeps running, detached")),
+        "{text:?}"
+    );
+    assert_eq!(text.kernels, "3 kernels running · 1 detached");
+    assert!(!daemon.workbench_ops().iter().any(|op| matches!(op, WorkbenchOp::EndKernel { .. })));
+    painted(&mut cx, toast_id::END_KERNEL.to_owned());
+
+    click(&mut cx, toast_id::UNDO.to_owned());
+    settle(&mut cx, &daemon);
+    let text = shown(window, &cx);
+    assert_eq!(text.panes, panes);
+    assert_eq!(text.toast, None);
+    assert_eq!(text.kernels, "3 kernels running");
+    assert_eq!(layouts(&daemon), 2);
+}
+
+/// Scenario L: a view with two running kernels, one of which is also shown in another view.
+#[gpui::test]
+fn closing_a_view_lists_the_exclusive_kernel_and_keeps_it_running(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let (exclusive, shared) = (daemon.surface(0, true), daemon.surface(1, true));
+    let closing = daemon.view(workspace, "Closing", &[exclusive, shared]);
+    daemon.view(workspace, "Other", &[shared]);
+    let (window, mut cx) = open(cx, &daemon);
+
+    let item = console_ui::workbench::SidebarItem::View(closing);
+    click(&mut cx, sidebar_button_id(item, "close"));
+    settle(&mut cx, &daemon);
+    let text = shown(window, &cx);
+    assert_eq!(text.dialog.as_deref(), Some("Close view \u{201c}Closing\u{201d}?"));
+    let kernel = daemon.live_kernel(exclusive).unwrap().id;
+    painted(&mut cx, console_ui::workbench::dialog::kernel_row_id(kernel));
+    painted(&mut cx, console_ui::workbench::dialog::kernel_choice_id(kernel, false));
+    painted(&mut cx, dialog_id::UNAFFECTED.to_owned());
+    let dialog = window.read_with(&cx, |root, _| root.dialog().cloned()).unwrap().unwrap();
+    assert_eq!(dialog.choices.len(), 1);
+    assert_eq!(dialog.unaffected.len(), 1);
+    assert!(dialog.unaffected[0].starts_with("Git Bash"), "{:?}", dialog.unaffected);
+
+    // Keep running (the default): the view closes, the kernel is detached, nothing ends.
+    click(&mut cx, dialog_id::CONFIRM.to_owned());
+    settle(&mut cx, &daemon);
+    let ops = daemon.workbench_ops();
+    assert!(
+        matches!(&ops[..], [WorkbenchOp::CloseView { view, end_kernels, .. }] if *view == closing && end_kernels.is_empty())
+    );
+    assert!(daemon.live_kernel(exclusive).is_some(), "Keep running leaves it running");
+    let text = shown(window, &cx);
+    assert_eq!(text.dialog, None);
+    assert_eq!(text.kernels, "3 kernels running · 1 detached");
+    assert!(text.sidebar.iter().any(|item| item == "Recently closed (1)"), "{:?}", text.sidebar);
+
+    // The closed view is reopened from the sidebar.
+    click(
+        &mut cx,
+        console_ui::sidebar_item_id(console_ui::workbench::SidebarItem::Closed(workspace)),
+    );
+    settle(&mut cx, &daemon);
+    click(
+        &mut cx,
+        sidebar_button_id(console_ui::workbench::SidebarItem::ClosedView(closing), "reopen"),
+    );
+    settle(&mut cx, &daemon);
+    assert_eq!(active_view(window, &cx), closing);
+    assert_eq!(shown(window, &cx).kernels, "3 kernels running");
+}
+
+/// The dialog's End ends exactly the exclusive kernel.
+#[gpui::test]
+fn ending_the_exclusive_kernel_when_closing_a_view(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let exclusive = daemon.surface(0, true);
+    let closing = daemon.view(workspace, "Closing", &[exclusive]);
+    let (window, mut cx) = open(cx, &daemon);
+    click(&mut cx, sidebar_button_id(console_ui::workbench::SidebarItem::View(closing), "close"));
+    settle(&mut cx, &daemon);
+    let kernel = daemon.live_kernel(exclusive).unwrap().id;
+    click(&mut cx, console_ui::workbench::dialog::kernel_choice_id(kernel, true));
+    click(&mut cx, dialog_id::CONFIRM.to_owned());
+    settle(&mut cx, &daemon);
+    let ops = daemon.workbench_ops();
+    assert!(
+        matches!(&ops[..], [WorkbenchOp::CloseView { end_kernels, .. }] if end_kernels == &[kernel])
+    );
+    assert!(daemon.live_kernel(exclusive).is_none());
+    assert_eq!(shown(window, &cx).kernels, "1 kernel running");
+}
+
+/// Scenario M: the shell exited; Restart kernel brings a new kernel session and the "Kernel
+/// restarted" cell, which comes from the daemon.
+#[gpui::test]
+fn restart_kernel_on_a_surface_whose_shell_exited(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = shown(window, &cx).panes[0];
+    let surface = daemon.lock().workbench.surfaces[0].id;
+    // `exit`: the kernel ends.
+    let mut info = daemon.live_kernel(surface).unwrap();
+    ended(&mut info);
+    daemon.lock().kernels.insert(info.id, info.clone());
+    daemon.say(DaemonEvent::Kernel(info));
+    settle(&mut cx, &daemon);
+    assert_eq!(header_of(window, &cx, pane), "PowerShell 7 · pwsh · ended");
+    assert_eq!(
+        cx.debug_bounds(Box::leak(pane_action_id(pane, PaneAction::EndKernel).into_boxed_str())),
+        None
+    );
+
+    click(&mut cx, pane_action_id(pane, PaneAction::RestartKernel));
+    settle(&mut cx, &daemon);
+    assert!(
+        daemon
+            .workbench_ops()
+            .iter()
+            .any(|op| matches!(op, WorkbenchOp::RestartKernel { surface: s, .. } if *s == surface))
+    );
+    assert_eq!(header_of(window, &cx, pane), "PowerShell 7 · pwsh");
+    let entity = pane_entity(window, &cx, pane);
+    let cells = cx.update(|_, cx| entity.read(cx).shown().cells.clone());
+    assert_eq!(cells, ["Kernel restarted"]);
+}
+
+/// Restarting while a run is in progress asks first (spec §3.10).
+#[gpui::test]
+fn restarting_a_busy_kernel_asks_first(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = shown(window, &cx).panes[0];
+    let surface = daemon.lock().workbench.surfaces[0].id;
+    let mut info = daemon.live_kernel(surface).unwrap();
+    info.state = KernelState::Busy(console_domain::ids::RunId::new());
+    daemon.lock().kernels.insert(info.id, info.clone());
+    daemon.say(DaemonEvent::Kernel(info));
+    settle(&mut cx, &daemon);
+
+    click(&mut cx, pane_action_id(pane, PaneAction::RestartKernel));
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("Restart the kernel?"));
+    assert!(daemon.workbench_ops().is_empty(), "nothing before the answer");
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog, None);
+    assert!(daemon.workbench_ops().is_empty(), "Cancel does nothing");
+    let entity = pane_entity(window, &cx, pane);
+    assert!(
+        cx.update(|window, cx| entity.read(cx).contains_focus(window, cx)),
+        "the focus comes back to where it was"
+    );
+
+    click(&mut cx, pane_action_id(pane, PaneAction::RestartKernel));
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(daemon.workbench_ops().len(), 1);
+}
+
+/// Spec §10.4, F-015: the window shows the last layout from its own cache before the daemon
+/// answers, with the same focused pane, and then reconciles.
+#[gpui::test]
+fn a_restarted_window_shows_its_cached_layout_before_the_daemon_answers(app: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let (a, b) = (daemon.surface(0, true), daemon.surface(1, true));
+    let view = daemon.view(workspace, "Two", &[a, b]);
+    let (window, mut cx) = open_with(app, &daemon, Some(dir.path().to_owned()));
+    click(&mut cx, console_ui::sidebar_item_id(console_ui::workbench::SidebarItem::View(view)));
+    settle(&mut cx, &daemon);
+    let panes = shown(window, &cx).panes;
+    cx.simulate_keystrokes("alt-right");
+    settle(&mut cx, &daemon);
+    assert!(editor_focused(window, &mut cx, panes[1]));
+    cx.executor().advance_clock(CACHE_DELAY + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert!(cache_written(dir.path()));
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+
+    // The daemon does not answer yet: the window shows the cached view and pane at once.
+    daemon.lock().accepting = false;
+    let options = AppOptions {
+        activate: false,
+        cache_dir: Some(dir.path().to_owned()),
+        ..AppOptions::default()
+    };
+    let window = app.update(|cx| open_main_window(cx, &options, Some(daemon.connector()))).unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), app);
+    cx.run_until_parked();
+    assert_eq!(active_view(window, &cx), view);
+    assert_eq!(shown(window, &cx).panes, panes);
+    assert!(editor_focused(window, &mut cx, panes[1]), "the focused pane comes back");
+    painted(&mut cx, pane_node_id(panes[0]));
+    painted(&mut cx, pane_id::HEADER.to_owned());
+
+    // Then the daemon: the same layout, now live.
+    daemon.lock().accepting = true;
+    cx.executor().advance_clock(console_ui::daemon::RECONNECT_DELAY_CAP * 2);
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).panes, panes);
+    assert!(window.read_with(&cx, |root, _| !root.workbench().from_cache()).unwrap());
+}
+
+fn cache_written(dir: &Path) -> bool {
+    dir.join(console_ui::workbench::cache::CACHE_FILE).is_file()
+}

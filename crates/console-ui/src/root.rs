@@ -616,10 +616,23 @@ impl RootView {
             });
         }
         self.send(requests);
+        self.sync_focus(view, window, cx);
+    }
 
-        // A window that has nothing focused gives the focused pane the keyboard (spec §3.3:
-        // the input editor is focused when a notebook opens).
-        if window.focused(cx).is_none() && self.dialog.is_none() {
+    /// Keeps the keyboard focus in the view's focused pane (spec §3.3: the input editor is
+    /// focused when a notebook opens; a new notebook gets the focus). The sidebar and a dialog
+    /// keep it while they have it.
+    fn sync_focus(&self, view: ViewId, window: &mut Window, cx: &mut App) {
+        if self.dialog.is_some() || self.sidebar_focus.contains_focused(window, cx) {
+            return;
+        }
+        let Some(target) = self.workbench.focused_pane(view) else { return };
+        let holder = self
+            .panes
+            .iter()
+            .find(|(_, slot)| slot.entity.read(cx).contains_focus(window, cx))
+            .map(|(pane, _)| *pane);
+        if holder != Some(target) {
             self.focus_pane(view, window, cx);
         }
     }

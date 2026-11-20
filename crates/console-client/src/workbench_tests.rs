@@ -40,7 +40,7 @@ fn workspace(name: &str) -> Workspace {
 fn every_page_of_a_list_is_read_after_the_last_item_received() {
     let first = workspace("First");
     let second = workspace("Second");
-    let pages = vec![first.clone(), second.clone()];
+    let pages = [first.clone(), second.clone()];
     let (_daemon, client, seen) = recording("wb-pages", move |request| {
         let Some(Request::ListWorkspaces(list)) = &request.body else { return Act::Close };
         // One workspace per page, after the one named by `after`.
