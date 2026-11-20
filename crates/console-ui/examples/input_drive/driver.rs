@@ -27,7 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GUITHREADINFO, GetForegroundWindow,
     GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, SetForegroundWindow, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST,
+    SendMessageTimeoutW, SetForegroundWindow, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST, WM_NULL,
 };
 use windows::core::HSTRING;
 
@@ -629,19 +629,37 @@ impl Session {
     }
 }
 
-/// The input method's windows: visible top-level windows of other processes that are not as
-/// large as a desktop or taskbar (the modern input methods keep their candidate window in a
-/// shared host process, so it need not be new).
+/// The input method's candidate windows: top-level windows of other processes whose class
+/// names a candidate window (`mscandui40.candidate`, `Microsoft.IME.UIManager.CandidateWindow.Host`).
+/// The modern input methods keep theirs in a shared host process, so it need not be new, and
+/// it is drawn without being "visible" to `IsWindowVisible`.
 fn input_method_windows(app_pid: u32) -> Vec<TopWindow> {
     screen::top_level_windows()
         .into_iter()
-        .filter(|window| window.visible && window.pid != app_pid)
-        .filter(|window| {
-            let (width, height) =
-                (window.rect[2] - window.rect[0], window.rect[3] - window.rect[1]);
-            width > 0 && height > 0 && width < 700 && height < 400
-        })
+        .filter(|window| window.pid != app_pid)
+        .filter(|window| window.class.to_ascii_lowercase().contains("cand"))
+        .filter(|window| window.rect[2] > window.rect[0] && window.rect[3] > window.rect[1])
         .collect()
+}
+
+/// Whether the app's window answers a message within two seconds, and whether its process
+/// still runs: evidence for a case in which nothing arrived.
+fn responsiveness(session: &mut Session) -> Value {
+    let mut result = 0usize;
+    // SAFETY: a no-op message to the app's window with a timeout; the result slot is owned here.
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            session.hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&raw mut result),
+        )
+    };
+    let exited = session.child.try_wait().ok().flatten().map(|status| status.to_string());
+    json!({"answers_messages": answered.0 != 0, "exited": exited})
 }
 
 /// A candidate window at the caret: its left edge within 250 px of the caret, and its top
@@ -1063,19 +1081,26 @@ fn case_emoji_panel(driver: &Driver) -> Result<Outcome, String> {
     session.screenshot("open");
     let appeared = screen::new_or_moved(&before, &screen::top_level_windows());
     session.tap(ENTER);
-    session.settle();
-    sleep(Duration::from_millis(2000));
+    let emoji = |event: &Value| {
+        (event["kind"] == "editor" || event["kind"] == "submit")
+            && [&event["content"], &event["text"]]
+                .iter()
+                .filter_map(|field| field.as_str())
+                .any(|text| text.chars().any(|c| u32::from(c) >= 0x2000))
+    };
+    // The panel inserts once it has finished starting; its first start is slow.
+    let inserted = session.wait_for(Duration::from_secs(10), emoji);
     session.screenshot("after");
     session.tap(ESCAPE);
     session.settle();
     let events = session.since(start);
-    let text = editor_text(&events).unwrap_or_default();
-    let submitted = submits(&events).concat();
     let mut checks = Checks::default();
+    checks.info("app state", responsiveness(&mut session));
+    let editor: Vec<&Value> = events.iter().filter(|event| event["kind"] == "editor").collect();
     checks.check(
         "an emoji reached the editor",
-        format!("{text}{submitted}").chars().any(|c| u32::from(c) >= 0x2000),
-        json!({"text": text, "submits": submitted}),
+        inserted.is_some(),
+        json!({"inserted": inserted, "editor": editor}),
     );
     checks.info(
         "windows that appeared",
@@ -1251,6 +1276,7 @@ fn case_ime(driver: &Driver, case: &ImeCase, area: Area) -> Result<Outcome, Stri
     session.screenshot("after");
     let events = session.since(start);
     let mut checks = Checks::default();
+    checks.info("app state", responsiveness(&mut session));
     checks.check("input method open", ime["open"] == 1, ime.clone());
     let shown = compositions(&events, area);
     checks.check(
