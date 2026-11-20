@@ -1062,6 +1062,18 @@ with Prompt level to continue at gets the hello timeout also without a fallback 
   `Succeeded` (bash, zsh on Linux).
 * A learned nonce seen again on a later prompt is the shell's (review round 4): it is never
   learned again for the session.
+* **Resizes and pastes (M2-13;** MSYS runtime 3.6.10, bash 5.3.15, runs
+  `20261120-205209-a2ac`, `20261120-211426-ac1c`): readline handles SIGWINCH only once it reads
+  typed text. After a resize at the idle prompt nothing is shown, even 1 s later; the next
+  paste brings the redraw of the prompt's last line (`\r\e[K\r$ ` and `B` once more), and when
+  that redraw comes between the paste's `ESC` and `[200~`, readline takes the `ESC` alone
+  (visible bell) and runs `[200~echo …` (exit 127): 1 of 32 pastes after a resize and 150 ms of
+  quiet, 1 of 32 typed 0-30 ms after one, 0 of 12 a second after one; none without a resize
+  (52), with a resize right after the paste or while the run ran (44), or while the shell
+  started (8). The host now types a
+  space and a backspace before bash's next paste after a resize (readline redraws then), holds
+  a resize while bash has not taken a paste, and drops a `B` drawn again at the prompt with its
+  row (before: 6 `$` background cells in 50 runs through the daemon with 10 resizes).
 
 **Known differences at Prompt level** (beyond Full level's):
 
