@@ -1098,6 +1098,7 @@ dependencies = [
  "console-domain",
  "console-platform",
  "console-protocol",
+ "console-pty",
  "console-store",
  "consoled",
  "rustix",

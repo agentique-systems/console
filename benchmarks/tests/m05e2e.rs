@@ -45,6 +45,9 @@ const WARMUP: usize = 10;
 const SAMPLES: usize = 40;
 const REPEATS: usize = 3;
 
+/// Whether this build has a Prompt-level Git Bash kernel (it comes with the Prompt-level kernels).
+const GIT_BASH_KERNEL: bool = false;
+
 /// A shell: the metric, its profile, its name, and the command that prints one word.
 struct Shell {
     metric: &'static str,
@@ -80,6 +83,9 @@ fn launch_of(id: &str) -> Option<LaunchSpec> {
     let detected = detection.profiles.iter().find(|p| p.id == id)?;
     let profile = consoled::notebook::first_run::profile_of(detected)?;
     // Git Bash has a kernel only at Prompt level; before that its launch is not one that can run.
+    if id == "host:git-bash" && !GIT_BASH_KERNEL {
+        return None;
+    }
     let usable = if id == "host:git-bash" { KernelLevel::Prompt } else { KernelLevel::Full };
     (profile.launch.level == usable).then_some(profile.launch)
 }
@@ -227,8 +233,30 @@ fn scenario(n: usize) -> anyhow::Result<()> {
         },
     };
     let code = suite::run("m05e2e", &[group], args);
+    export_results();
     ensure!(format!("{code:?}") == format!("{:?}", ExitCode::SUCCESS), "the gate failed: {code:?}");
     Ok(())
+}
+
+/// Copies the result and baseline files to `<target>/criterion/`, which `remote run` brings
+/// back: under nextest the driver's own lookup of the target directory finds none.
+fn export_results() {
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("target")
+        .join("criterion");
+    for (from, to) in [
+        (console_benchmarks::suite_results_dir(), target.join("console-bench")),
+        (console_benchmarks::suite_baseline_out_dir(), target.join("console-baseline")),
+    ] {
+        let Ok(files) = std::fs::read_dir(&from) else { continue };
+        if std::fs::create_dir_all(&to).is_err() {
+            continue;
+        }
+        for file in files.flatten() {
+            let _ = std::fs::copy(file.path(), to.join(file.file_name()));
+        }
+    }
 }
 
 fn pwsh() -> anyhow::Result<()> {
