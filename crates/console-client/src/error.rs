@@ -8,7 +8,7 @@ use console_platform::spawn::SpawnError;
 use console_protocol::Channel;
 use console_protocol::client::Reply;
 use console_protocol::common::handshake::HandshakeError;
-use console_protocol::common::{DaemonVersions, ErrorCode, RemoteError};
+use console_protocol::common::{ConvertError, DaemonVersions, ErrorCode, RemoteError};
 
 /// Why a client operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +59,10 @@ pub enum ClientError {
         /// The reply kind the request asks for.
         expected: Reply,
     },
+    /// The daemon's reply does not decode into the domain's types, or breaks their rules (spec
+    /// §12.2 "IPC: typed validation of every message").
+    #[error("the daemon's reply is malformed: {0}")]
+    Malformed(ConvertError),
     /// The endpoint or the framing failed.
     #[error(transparent)]
     Ipc(#[from] IpcError),

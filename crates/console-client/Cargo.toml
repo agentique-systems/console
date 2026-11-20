@@ -1,21 +1,28 @@
 [package]
 name = "console-client"
-description = "Client side of the Console client protocol: connect or autostart, handshake, requests with exactly one answer, operation IDs, stream messages (spec §6.8, §7)."
+description = "Client side of the Console client protocol: connect or autostart, handshake, requests with exactly one answer, operation IDs, stream messages, typed notebook requests (spec §6.8, §7)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# `console_client::fake`: stand-in daemons in the test process, for the tests of this crate's
+# users (the GUI). Never enabled in a shipped build.
+fake = ["dep:tokio"]
+
 [dependencies]
+console-domain.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt", "time", "sync", "io-util", "macros"] }
 tracing.workspace = true
 
 [dev-dependencies]
 # The tests play the daemon in-process, and the daemon side of the endpoint is async.
-tokio = { workspace = true, features = ["rt", "time", "sync", "io-util"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "io-util", "macros"] }
 tempfile.workspace = true
 
 [lints]

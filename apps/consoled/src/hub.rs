@@ -29,19 +29,17 @@
 
 pub(crate) mod durable;
 mod kernels;
+mod serving;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use console_domain::document::Delta;
 use console_domain::ids::{KernelSessionId, PaneId, ViewId};
-use console_domain::kernel::KernelSessionInfo;
-use console_domain::screen::ScreenUpdate;
 use console_protocol::client::{self, OperationKey, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::handshake::DaemonInstanceId;
-use console_protocol::common::{ErrorCode, RemoteError, WireId};
+use console_protocol::common::{ErrorCode, MAX_FRAME_LEN, RemoteError, WireId};
 use console_protocol::{Channel, ProtocolVersion};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -50,6 +48,7 @@ use crate::hosts::{HostContext, Start};
 use crate::notebook::{Effect, HostRequest, Notebook, Now, Plan};
 use crate::ops::{Answer, Check, OperationLog, Request};
 use crate::outlet::{Outlet, OutletLimits, Queued};
+use crate::serving::Serving;
 use crate::storage::{Permit, Step, StoreHandle};
 
 /// Identifies one accepted connection for the lifetime of the daemon. Never reused.
@@ -99,16 +98,13 @@ pub enum Order {
     /// Stop the daemon at this instant if it has not stopped by then (a forced stop whose
     /// kernels do not end, [`FORCED_STOP_LIMIT`]).
     StopAt(Instant),
+    /// Call [`Hub::serving_tick`] at this instant (the earliest one asked for counts).
+    Wake(Instant),
 }
 
-/// One live-screen update of a session host, for the serving layer (`crate::seam`).
-#[derive(Debug, Clone)]
-pub struct ScreenItem {
-    /// The kernel session whose host sent it.
-    pub kernel: KernelSessionId,
-    /// The update.
-    pub update: Arc<ScreenUpdate>,
-}
+/// Host (re)connections a subscriber of [`Core::connected`] may fall behind by before it misses
+/// some *(tunable)*.
+const CONNECTED_CAPACITY: usize = 256;
 
 /// What a hub with a notebook has: the notebook, the store thread's queue, and the host tasks.
 #[derive(Debug)]
@@ -120,11 +116,9 @@ pub struct Core {
     /// Where host tasks to start go (the daemon's executor task starts them).
     orders: mpsc::UnboundedSender<Order>,
     context: Arc<HostContext>,
-    screens: broadcast::Sender<ScreenItem>,
-    /// Every document delta and kernel session record the notebook applied, in order
-    /// ([`Hub::publish_changes`]).
-    deltas: broadcast::Sender<Arc<Delta>>,
-    kernels: broadcast::Sender<KernelSessionInfo>,
+    /// What serves clients besides the notebook: subscriptions, input, sizes
+    /// (`crate::serving`).
+    serving: Serving,
     /// `stop_daemon { force }` was accepted: the daemon stops once no kernel session is live
     /// and no host task runs.
     stop_when_ended: bool,
@@ -150,12 +144,10 @@ impl Core {
             hosts: HashMap::new(),
             orders,
             context: Arc::new(context),
-            screens: broadcast::channel(FEED_CAPACITY).0,
-            deltas: broadcast::channel(FEED_CAPACITY).0,
-            kernels: broadcast::channel(FEED_CAPACITY).0,
+            serving: Serving::default(),
             stop_when_ended: false,
             durable: durable::DurableOperations::default(),
-            connected: broadcast::channel(FEED_CAPACITY).0,
+            connected: broadcast::channel(CONNECTED_CAPACITY).0,
         }
     }
 
@@ -165,17 +157,11 @@ impl Core {
         &self.notebook
     }
 
-    /// Every host (re)connection, once its status is handled: watches of live screens are sent
-    /// again then (`crate::seam`).
+    /// Every host (re)connection, once its status is handled. The serving layer sends its
+    /// screen watches again in the same plan (`crate::seam`).
     #[must_use]
     pub fn connected(&self) -> &broadcast::Sender<KernelSessionId> {
         &self.connected
-    }
-
-    /// The live screens the hosts send while watched (`crate::seam`).
-    #[must_use]
-    pub fn screens(&self) -> &broadcast::Sender<ScreenItem> {
-        &self.screens
     }
 
     /// What the host tasks share.
@@ -184,22 +170,12 @@ impl Core {
         Arc::clone(&self.context)
     }
 
-    /// Every document delta, in the order it was applied (`crate::seam`).
+    /// What the serving layer keeps (`crate::serving`).
     #[must_use]
-    pub fn deltas(&self) -> &broadcast::Sender<Arc<Delta>> {
-        &self.deltas
-    }
-
-    /// Every new kernel session record, in order (`crate::seam`).
-    #[must_use]
-    pub fn kernels(&self) -> &broadcast::Sender<KernelSessionInfo> {
-        &self.kernels
+    pub fn serving(&self) -> &Serving {
+        &self.serving
     }
 }
-
-/// How many published changes a listener of a broadcast may fall behind before it misses some
-/// and starts over from a snapshot *(tunable)*.
-pub const FEED_CAPACITY: usize = 4096;
 
 /// Limits and timeouts of one daemon. Everything here is *(tunable)*.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,7 +495,9 @@ impl Hub {
         if let Some(outlet) = self.clients.remove(&conn) {
             outlet.close();
         }
-        self.versions.remove(&conn);
+        if self.versions.remove(&conn).is_some() {
+            self.serving_client_left(conn);
+        }
     }
 
     /// The connection is gone. This is the whole effect of a client closing, crashing, or
@@ -650,6 +628,8 @@ impl Hub {
         let next = match outcome {
             Outcome::Now(answer, next) => {
                 self.send_reply(conn, message(request_id, answer));
+                // What a subscription starts follows its answer.
+                self.pump(conn);
                 next
             }
             Outcome::Planned(answer, mut plan) => {
@@ -734,6 +714,9 @@ impl Hub {
             Request::GetPaneDraft(get) => return self.pane_draft(conn, request_id, get),
             _ => {}
         }
+        if let Some(outcome) = self.serve_clients(conn, request_id, request) {
+            return outcome;
+        }
         let served =
             self.core.as_mut().and_then(|core| core.notebook.serve(request, Now::current()));
         match served {
@@ -766,7 +749,9 @@ impl Hub {
         if !held {
             return refuse(RemoteError::new(ErrorCode::NotFound, "no such pane"));
         }
-        let Some(outlet) = self.clients.get(&conn).cloned() else {
+        // Built off the hub: its bytes are reserved now (`crate::outlet::Outlet::reserve`).
+        let Some(reply) = self.clients.get(&conn).map(|outlet| outlet.reserve(MAX_FRAME_LEN))
+        else {
             return Outcome::Read(Plan::default());
         };
         let mut plan = Plan::default();
@@ -777,7 +762,7 @@ impl Hub {
                     Answer::Error(RemoteError::new(ErrorCode::Internal, error.to_string()).into())
                 }
             };
-            let _ = outlet.reply(message(request_id, body));
+            let _ = reply.reply(message(request_id, body));
         })));
         Outcome::Read(plan)
     }
@@ -841,15 +826,13 @@ impl Hub {
     /// applied since the last call, in order. Called at the end of every operation on the
     /// notebook, under the hub's lock, so a document seen through the notebook is always at the
     /// sequence number of the last delta published. This is the one place where the serving
-    /// layer takes the changes (`crate::seam`).
+    /// layer takes the changes (`crate::seam`): its subscribers get them
+    /// ([`Hub::publish_to_clients`]).
     fn publish_changes(&mut self) {
         let Some(core) = self.core.as_mut() else { return };
         let changes = core.notebook.take_changes();
-        for delta in changes.deltas {
-            let _ = core.deltas.send(delta);
-        }
-        for info in changes.kernels {
-            let _ = core.kernels.send(info);
+        if !changes.is_empty() {
+            self.publish_to_clients(&changes);
         }
     }
 

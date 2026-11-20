@@ -9,8 +9,11 @@
 //!   new message, then acknowledges it ([`Link::ack`]); spec §10.2: acknowledge after flush.
 //! * **Flow control.** The output window opens at [`Link::resume`]; `output` credit returns when
 //!   the caller says its lines are flushed ([`Link::consumed`]), `screen` credit at once. Input
-//!   is sent only within the host's window ([`Link::input`]), with sequence numbers that
-//!   continue from `status.last_input_seq` (spec §4.6).
+//!   is sent only within the host's window: with sequence numbers that continue from
+//!   `status.last_input_seq` ([`Link::input`]), or with the number the daemon's serving layer
+//!   assigned ([`Link::input_with_seq`], spec §4.6).
+//! * **Completion** (host protocol 1.1): `complete` goes only to a host that speaks 1.1
+//!   ([`Link::complete`]), and only such a host may send `completions`.
 //!
 //! It is sans I/O: the session host's engine tests drive it with in-memory queues, and
 //! [`super::HostConnection`] drives it over the host's endpoint.
@@ -26,8 +29,8 @@ use console_protocol::common::handshake::{
     AcceptedHello, DaemonInstanceId, HandshakeError, accept_hello, hello_ack, refusal,
 };
 use console_protocol::host::{
-    self, CreditError, DAEMON_UNFLUSHED_BUDGET, Delivery, HostCommand, HostEvent, HostStatus,
-    InputSequence, ReliableReceiver, SequenceGap, Window, pb,
+    self, CompletionQuery, CompletionReply, CreditError, DAEMON_UNFLUSHED_BUDGET, Delivery,
+    HostCommand, HostEvent, HostStatus, InputSequence, ReliableReceiver, SequenceGap, Window, pb,
 };
 use console_protocol::{Channel, ProtocolVersion};
 use prost::Message;
@@ -122,6 +125,8 @@ pub enum FromHost {
     /// The host opened its input window or returned input credit: this many bytes of input may
     /// be sent now (queued input can go out).
     InputCredit(u64),
+    /// The answer to a `complete` (host protocol 1.1, spec §4.8).
+    Completions(CompletionReply),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +291,9 @@ impl Link {
                 self.credit_to_return += window.consumed(len);
                 Ok(Some(FromHost::Screen(ScreenUpdate::try_from(screen)?)))
             }
+            (Phase::Ready, HostBody::Completions(completions)) if self.completes() => {
+                Ok(Some(FromHost::Completions(CompletionReply::try_from(completions)?)))
+            }
             (Phase::Ready, body) if host::is_reliable(&body) => {
                 if matches!(body, HostBody::KernelExited(_) | HostBody::SpawnFailed(_)) {
                     self.ended = Some(seq);
@@ -398,6 +406,26 @@ impl Link {
             return Err(LinkError::NoCredit);
         }
         self.out.push_back(message);
+        Ok(())
+    }
+
+    /// Whether the host speaks host protocol 1.1 and takes `complete`
+    /// ([`host::supports_completion`]): a 1.0 host never gets one.
+    #[must_use]
+    pub fn completes(&self) -> bool {
+        self.negotiated().is_some_and(host::supports_completion)
+    }
+
+    /// Asks the kernel's completion system (host protocol 1.1, spec §4.8). The host answers with
+    /// [`FromHost::Completions`] of the same `req`.
+    pub fn complete(&mut self, query: &CompletionQuery) -> Result<(), LinkError> {
+        if self.phase != Phase::Ready {
+            return Err(LinkError::Misuse("complete follows resume"));
+        }
+        if !self.completes() {
+            return Err(LinkError::Misuse("a host of protocol 1.0 does not complete"));
+        }
+        self.out.push_back(daemon_message(DaemonBody::Complete(query.into())));
         Ok(())
     }
 

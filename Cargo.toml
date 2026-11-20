@@ -23,6 +23,7 @@ default-members = [
   "apps/console-host",
   "crates/console-text",
   "crates/console-document-view",
+  "crates/console-sync",
 ]
 
 [workspace.package]
@@ -50,6 +51,7 @@ console-wsl = { path = "crates/console-wsl" }
 console-session = { path = "crates/console-session" }
 console-text = { path = "crates/console-text" }
 console-document-view = { path = "crates/console-document-view" }
+console-sync = { path = "crates/console-sync" }
 
 # --- external (versions only; members pick features with `dep = { workspace = true, features = [..] }`)
 anyhow = "1.0"

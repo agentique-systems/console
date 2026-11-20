@@ -321,6 +321,7 @@ impl World {
                 Some(FromHost::Status(status)) => self.status = Some(status),
                 Some(FromHost::Screen(_)) => self.screens += 1,
                 Some(FromHost::InputCredit(_)) => {}
+                Some(FromHost::Completions(_)) => panic!("completions this daemon did not ask for"),
                 Some(FromHost::Event { seq, event, credit }) => {
                     self.store_event(seq, event);
                     self.store.stored_through = seq;
