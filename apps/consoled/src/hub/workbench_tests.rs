@@ -355,18 +355,6 @@ async fn a_busy_answer_under_a_sequenced_id_moves_its_stream_on() {
     let (dir, profile) = seeded();
     let mut fx = Fixture::open(dir.path());
     let running = shown_and_running(&mut fx, profile).await;
-    let stream = StreamId::new();
-    let input = Request::Input(pb::Input {
-        run: console_domain::ids::RunId::new().to_wire(),
-        event: Some(common_pb::InputEvent {
-            event: Some(common_pb::input_event::Event::Text("x".into())),
-        }),
-    });
-    let Answer::Error(error) = fx.call_sequenced(input, SequencedId { stream, counter: 1 }).await
-    else {
-        panic!("input for a run that is not running is refused")
-    };
-    assert_eq!(RemoteError::from(error).code, ErrorCode::Busy);
     let views = fx.call(Request::ListViews(pb::ListViews {
         workspace: running.workspace.id.clone(),
         after: Vec::new(),
@@ -375,14 +363,31 @@ async fn a_busy_answer_under_a_sequenced_id_moves_its_stream_on() {
     let Answer::Views(views) = views.await else { panic!("views") };
     let layout = views.views[0].layout.clone().expect("a pane");
     let Some(common_pb::layout_node::Node::Pane(pane)) = layout.node else { panic!("one pane") };
-    let state = Request::SetPaneState(pb::SetPaneState {
-        view: running.view.id.clone(),
-        pane: pane.id,
-        scroll: None,
-        follow: true,
-        draft: None,
+    let state = || {
+        Request::SetPaneState(pb::SetPaneState {
+            view: running.view.id.clone(),
+            pane: pane.id.clone(),
+            scroll: None,
+            follow: true,
+            draft: None,
+        })
+    };
+    let stream = StreamId::new();
+    // Counter 1 is carried out, so the stream is known and a skip after it would be refused.
+    let first = fx.call_sequenced(state(), SequencedId { stream, counter: 1 }).await;
+    assert_eq!(first, Answer::Done(pb::Done {}), "the stream's first request is carried out");
+    let input = Request::Input(pb::Input {
+        run: console_domain::ids::RunId::new().to_wire(),
+        event: Some(common_pb::InputEvent {
+            event: Some(common_pb::input_event::Event::Text("x".into())),
+        }),
     });
-    let next = fx.call_sequenced(state, SequencedId { stream, counter: 2 }).await;
-    assert_eq!(next, Answer::Done(pb::Done {}), "the next counter is carried out");
+    let Answer::Error(error) = fx.call_sequenced(input, SequencedId { stream, counter: 2 }).await
+    else {
+        panic!("input for a run that is not running is refused")
+    };
+    assert_eq!(RemoteError::from(error).code, ErrorCode::Busy);
+    let next = fx.call_sequenced(state(), SequencedId { stream, counter: 3 }).await;
+    assert_eq!(next, Answer::Done(pb::Done {}), "the counter after the BUSY one is carried out");
     fx.close();
 }
