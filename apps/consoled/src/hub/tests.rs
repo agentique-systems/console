@@ -274,10 +274,14 @@ fn the_pause_and_resume_marks_leave_room_for_replies() {
     assert!(limits.reply_pause_mark() < limits.outbound_queue_frames);
     let tiny = Limits { outbound_queue_frames: 1, ..Limits::default() };
     assert_eq!((tiny.reply_pause_mark(), tiny.reply_resume_mark()), (1, 0));
-    assert!(limits.should_pause(1024, 0) && limits.should_pause(0, limits.reply_pause_bytes));
-    assert!(!limits.should_pause(1023, limits.reply_pause_bytes - 1));
-    assert!(limits.may_resume(256, limits.reply_pause_bytes / 4));
-    assert!(!limits.may_resume(257, 0) && !limits.may_resume(0, limits.reply_pause_bytes / 4 + 1));
+    assert!(limits.should_pause(1024, 0, 0) && limits.should_pause(0, limits.reply_pause_bytes, 0));
+    assert!(!limits.should_pause(1023, limits.reply_pause_bytes - 1, 0));
+    assert!(limits.should_pause(0, 0, limits.reply_reserve_bytes));
+    assert!(limits.may_resume(256, limits.reply_pause_bytes / 4, 0));
+    assert!(
+        !limits.may_resume(257, 0, 0) && !limits.may_resume(0, limits.reply_pause_bytes / 4 + 1, 0)
+    );
+    assert!(!limits.may_resume(0, 0, limits.reply_reserve_bytes));
 }
 
 /// Requests that arrive faster than their answers are taken produce a backlog that the

@@ -52,9 +52,7 @@ use console_domain::limits::MAX_COMPLETION_ITEMS;
 use console_domain::output::{OutputSize, OutputSource};
 use console_protocol::client::{self, pb, take_page};
 use console_protocol::common::convert::{id, optional_id};
-use console_protocol::common::{
-    ErrorCode, MAX_FRAME_LEN, RemoteError, STREAM_TARGET_LEN, pb as common_pb,
-};
+use console_protocol::common::{ErrorCode, RemoteError, STREAM_TARGET_LEN, pb as common_pb};
 use console_protocol::host::HostCommand;
 use console_store::history::{HistoryPageQuery, MAX_HISTORY_PAGE};
 use console_store::{
@@ -71,16 +69,19 @@ use crate::notebook::kernels::HostPhase;
 use crate::notebook::{Changes, Effect, HostRequest, Notebook, Now, Plan};
 use crate::ops::{Answer, Request};
 use crate::outlet::ReplySlot;
-use crate::serving::paths::{self, Scan, ScanSlot};
-use crate::serving::{PUMP_BYTES, PUMP_FRAMES};
+use crate::serving::paths::{self, Scan, ScanSlots};
+use crate::serving::{
+    COMPLETION_REPLY_BYTES, FETCH_REPLY_BYTES, HISTORY_REPLY_BYTES, PUMP_BYTES, PUMP_FRAMES,
+};
 use crate::storage::{Permit, Step, StoreHandle};
 
 /// History completions offered at most *(tunable)*.
 const MAX_HISTORY_ITEMS: usize = 32;
 
-/// The bytes reserved on a client's queue for a reply built off the hub: a frame, which every
-/// reply fits (spec §7.2).
-const REPLY_RESERVE: usize = MAX_FRAME_LEN;
+/// How long a completion the kernel answered waits for Console's earlier commands, which
+/// usually came long before *(tunable)*: their read is cut off after this, and the reply is
+/// `truncated`.
+const HISTORY_GRACE: Duration = Duration::from_millis(20);
 
 fn now_answer(answer: Answer) -> Outcome {
     Outcome::Now(answer, Next::Continue)
@@ -417,7 +418,9 @@ impl Hub {
             return refuse(not_found("output"));
         };
         let range = fetch_range(fetch.first_line, fetch.max_lines, &size);
-        let Some(reply) = self.reply_slot(conn) else { return Outcome::Read(Plan::default()) };
+        let Some(reply) = self.reply_slot(conn, FETCH_REPLY_BYTES) else {
+            return Outcome::Read(Plan::default());
+        };
         let mut plan = Plan::default();
         plan.step(Step::Read(Box::new(move |store| {
             let answer = read_lines(store, source, range, size);
@@ -441,7 +444,9 @@ impl Hub {
             Err(error) => return refuse(malformed(error)),
         };
         let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
-        let Some(reply) = self.reply_slot(conn) else { return Outcome::Read(Plan::default()) };
+        let Some(reply) = self.reply_slot(conn, HISTORY_REPLY_BYTES) else {
+            return Outcome::Read(Plan::default());
+        };
         let mut plan = Plan::default();
         plan.step(Step::Read(Box::new(move |store| {
             let answer = match history_page(store, &filter, after, limit) {
@@ -458,10 +463,10 @@ impl Hub {
         Outcome::Read(plan)
     }
 
-    /// A frame's bytes reserved on the queue of `conn` for a reply built off the hub; `None`
-    /// when it is not a client (any more).
-    fn reply_slot(&self, conn: ConnId) -> Option<ReplySlot> {
-        Some(self.clients.get(&conn)?.reserve(REPLY_RESERVE))
+    /// `bytes` reserved on the queue of `conn` for a reply built off the hub (its bound);
+    /// `None` when it is not a client (any more).
+    pub(super) fn reply_slot(&self, conn: ConnId, bytes: usize) -> Option<ReplySlot> {
+        Some(self.clients.get(&conn)?.reserve(bytes))
     }
 
     // --- input and size (spec §4.6, §7.6) ---------------------------------------------------
@@ -608,10 +613,11 @@ impl Hub {
             }
             _ => (None, KernelCompletion::Unavailable),
         };
-        // One path scan per surface: while its last one still runs, this one gets none.
-        let scan = core.serving.scans.take(surface);
-        let asked = Asked { host, not_asked, store: core.store.clone(), cwd, scan };
-        let Some(reply) = self.reply_slot(conn) else { return Outcome::Read(Plan::default()) };
+        let scans = core.serving.scans.clone();
+        let asked = Asked { host, not_asked, store: core.store.clone(), cwd, scans, surface };
+        let Some(reply) = self.reply_slot(conn, COMPLETION_REPLY_BYTES) else {
+            return Outcome::Read(Plan::default());
+        };
         tokio::spawn(answer_completion(reply, request_id, text, deadline, asked));
         Outcome::Read(Plan::default())
     }
@@ -721,15 +727,17 @@ struct Asked {
     store: StoreHandle,
     /// The kernel session's last working directory, for path completion.
     cwd: Option<EnvPath>,
-    /// The surface's path scan, unless its last one still runs.
-    scan: Option<ScanSlot>,
+    /// The path scans of the daemon, and the surface asked about: one scan per surface.
+    scans: ScanSlots,
+    surface: SurfaceId,
 }
 
 /// Answers one `complete` within its deadline (spec §4.8). The kernel is asked, and Console's
-/// own completions are gathered meanwhile, each on its own and bound by the same deadline: the
-/// kernel's items when it answers in time, followed by earlier commands; otherwise earlier
-/// commands and path names. What Console's own completions found when the deadline passed is
-/// what the reply holds, `truncated` when they were cut short.
+/// earlier commands are read meanwhile. When the kernel answers in time, its items are followed
+/// by the earlier commands read by then (or within [`HISTORY_GRACE`]). Otherwise path names are
+/// gathered too, in what is left of the deadline, and follow the earlier commands; the path
+/// scan never runs while the kernel will answer. What Console's own completions found when
+/// their time was up is what the reply holds, `truncated` when they were cut short.
 async fn answer_completion(
     reply: ReplySlot,
     request_id: u64,
@@ -742,15 +750,6 @@ async fn answer_completion(
         let (store, text) = (asked.store.clone(), text.clone());
         tokio::spawn(async move { store.read(move |store| history_items(store, &text)).await })
     };
-    let scan = Arc::new(Scan::default());
-    let scanning = asked.scan.map(|slot| {
-        let (scan, text, cwd) = (Arc::clone(&scan), text.clone(), asked.cwd.clone());
-        tokio::task::spawn_blocking(move || {
-            // The surface may scan again once this one has ended, stopped or not.
-            let _slot = slot;
-            paths::scan(&text, cwd.as_ref(), &scan)
-        })
-    });
     let kernel = match asked.host {
         Some(host) => {
             let (reply, answer) = oneshot::channel();
@@ -771,23 +770,26 @@ async fn answer_completion(
         }
         None => Err(asked.not_asked),
     };
-    let (history, history_cut) = match tokio::time::timeout_at(end, &mut history_read).await {
-        Ok(Ok(Ok(items))) => (items, false),
-        // The store is gone; nothing to wait for.
-        Ok(Ok(Err(_)) | Err(_)) => (Vec::new(), false),
-        Err(_) => {
-            // Not queued yet, or answering into the void: it holds no place in the store's
-            // queue for longer than its read.
-            history_read.abort();
-            (Vec::new(), true)
-        }
-    };
     let completions = match kernel {
         Ok(completions) => {
-            scan.stop();
+            let grace = (Instant::now() + HISTORY_GRACE).min(end);
+            let (history, history_cut) = history_by(&mut history_read, grace).await;
             with_history(completions, history, history_cut, &text)
         }
         Err(kernel) => {
+            // The kernel will not answer: path names, in what is left of the deadline, unless
+            // the surface's last scan still runs.
+            let scan = Arc::new(Scan::default());
+            let slot = (Instant::now() < end).then(|| asked.scans.take(asked.surface)).flatten();
+            let scanning = slot.map(|slot| {
+                let (scan, text, cwd) = (Arc::clone(&scan), text.clone(), asked.cwd.clone());
+                tokio::task::spawn_blocking(move || {
+                    // The surface may scan again once this one has ended, stopped or not.
+                    let _slot = slot;
+                    paths::scan(&text, cwd.as_ref(), &scan)
+                })
+            });
+            let (history, history_cut) = history_by(&mut history_read, end).await;
             let finished = match scanning {
                 Some(scanning) => match tokio::time::timeout_at(end, scanning).await {
                     Ok(Ok(finished)) => finished,
@@ -795,7 +797,7 @@ async fn answer_completion(
                     // It stops at its next name; what it found so far is used.
                     Err(_) => false,
                 },
-                // The surface's last scan still runs.
+                // The surface's last scan still runs, or no time was left.
                 None => false,
             };
             scan.stop();
@@ -808,6 +810,24 @@ async fn answer_completion(
     };
     let answer = Answer::Completions((&completions).into());
     let _ = reply.reply(message(request_id, answer));
+}
+
+/// The earlier commands the read found by `until`, and whether it was cut off then. A read cut
+/// off is abandoned: not queued yet, or answering into the void, it holds no place in the
+/// store's queue for longer than its read.
+async fn history_by(
+    read: &mut tokio::task::JoinHandle<Result<Vec<CompletionItem>, crate::storage::StoreGone>>,
+    until: Instant,
+) -> (Vec<CompletionItem>, bool) {
+    match tokio::time::timeout_at(until, &mut *read).await {
+        Ok(Ok(Ok(items))) => (items, false),
+        // The store is gone; nothing to wait for.
+        Ok(Ok(Err(_)) | Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            read.abort();
+            (Vec::new(), true)
+        }
+    }
 }
 
 /// The kernel's completions followed by Console's earlier commands (spec §3.3 "Console adds

@@ -14,10 +14,11 @@
 //!   queue is long (`conn`). A reply that finds no room at all (only possible if that rule was
 //!   broken) disconnects the client too.
 //! * A reply that is built later, off the hub (a read on the store thread, a completion), has
-//!   its bytes **reserved** when its request is handled ([`Outlet::reserve`]): the reservation
-//!   counts towards the size at which the connection stops reading requests
-//!   ([`Outlet::pending_bytes`]), so a client that sends many such requests at once is held
-//!   back like one whose replies are queued already, not disconnected when they all arrive.
+//!   its bytes **reserved** when its request is handled ([`Outlet::reserve`], the reply's own
+//!   bound): the connection stops reading requests while the reservations reach a threshold
+//!   of their own ([`Outlet::reserved_bytes`], `crate::hub::Limits::reply_reserve_bytes`), so
+//!   a client that sends many such requests at once is held back, not disconnected when they
+//!   all arrive, while a few of them never hold back the keystrokes that follow.
 //!
 //! Stream frames are counted on their own as well ([`Outlet::stream_room`]): only the hub, under
 //! its lock, queues them, and the writer only takes frames away, so a check of the stream's
@@ -139,11 +140,11 @@ impl Outlet {
         self.queued_bytes.load(Ordering::SeqCst)
     }
 
-    /// Encoded bytes queued, and reserved for replies still being built: what decides whether
-    /// the connection reads further requests (`conn`).
+    /// Bytes reserved for replies still being built ([`Outlet::reserve`]): with the queue,
+    /// what decides whether the connection reads further requests (`conn`).
     #[must_use]
-    pub fn pending_bytes(&self) -> usize {
-        self.queued_bytes().saturating_add(self.reserved_bytes.load(Ordering::SeqCst))
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes.load(Ordering::SeqCst)
     }
 
     /// Whether the stream may have another frame: fewer than `bytes` bytes and `frames` frames
@@ -157,7 +158,7 @@ impl Outlet {
     }
 
     /// Reserves `bytes` for a reply that is built later: they count in
-    /// [`pending_bytes`](Self::pending_bytes) until the reply is queued with the returned
+    /// [`reserved_bytes`](Self::reserved_bytes) until the reply is queued with the returned
     /// [`ReplySlot`], or the slot is dropped.
     #[must_use]
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> ReplySlot {
@@ -429,14 +430,14 @@ mod tests {
         let outlet = Arc::new(outlet);
         let first = outlet.reserve(one);
         let second = outlet.reserve(one);
-        assert_eq!(outlet.pending_bytes(), 2 * one);
+        assert_eq!(outlet.reserved_bytes(), 2 * one);
         assert_eq!(outlet.queued_bytes(), 0);
         assert!(first.reply(sized(5, 1000)));
-        assert_eq!(outlet.pending_bytes(), 2 * one, "queued now instead of reserved");
+        assert_eq!((outlet.reserved_bytes(), outlet.queued_bytes()), (one, one), "queued now");
         drop(second);
-        assert_eq!(outlet.pending_bytes(), one, "a reply that never comes frees its bytes");
+        assert_eq!(outlet.reserved_bytes(), 0, "a reply that never comes frees its bytes");
         drain(&outlet, &mut receiver);
-        assert_eq!(outlet.pending_bytes(), 0);
+        assert_eq!(outlet.queued_bytes(), 0);
     }
 
     #[test]

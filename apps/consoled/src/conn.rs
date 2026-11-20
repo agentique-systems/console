@@ -9,9 +9,10 @@
 //! **Backpressure, in both directions (spec §6.5):**
 //!
 //! * *Replies.* While a client's queue holds [`Limits::reply_pause_mark`] frames or more, or
-//!   [`Limits::reply_pause_bytes`] counting the bytes reserved for replies still being built
-//!   (`crate::outlet::Outlet::pending_bytes`), the reader stops reading requests, and starts
-//!   again once the writer has brought the queue down to [`Limits::reply_resume_mark`]. The
+//!   [`Limits::reply_pause_bytes`], or the bytes reserved for its replies still being built
+//!   reach [`Limits::reply_reserve_bytes`] (`crate::outlet::Outlet::reserved_bytes`), the
+//!   reader stops reading requests, and starts again once the writer has brought the queue
+//!   down to [`Limits::reply_resume_mark`] and the reservations below their threshold. The
 //!   requests wait in the transport, which is what slows the client down. A client is never
 //!   disconnected for sending requests quickly, and a client that sends requests without
 //!   reading the answers only stalls itself.
@@ -447,14 +448,14 @@ pub async fn serve_connection<S>(
             // No longer a client: the hub or the outlet disconnected it.
             break End::Abort;
         };
-        let bytes = outlet.pending_bytes();
+        let (bytes, reserved) = (outlet.queued_bytes(), outlet.reserved_bytes());
         if paused {
-            if limits.may_resume(frames, bytes) {
+            if limits.may_resume(frames, bytes, reserved) {
                 paused = false;
                 inbound.restart_stall_clock();
             }
         } else {
-            paused = limits.should_pause(frames, bytes);
+            paused = limits.should_pause(frames, bytes, reserved);
         }
         tokio::select! {
             () = outlet.kicked() => break End::Abort,
