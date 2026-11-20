@@ -14,9 +14,10 @@
 //! **Fallback (spec §4.2).** If the kernel is not ready within [`HELLO_TIMEOUT`] (counted only
 //! while the engine takes output, so a hello that waits in the terminal for a daemon is not
 //! given up), or the hello is not K-0, or the channel cannot be moved or ends first, the host
-//! closes its ends of the channel and the session continues at Raw level: `kernel_hello` says
-//! Raw, and the daemon names the one live run with `submit_run`. A kernel that starts later
-//! finds its channel closed.
+//! closes the channel and the session continues at Raw level as the launch's fallback run
+//! (host.md "Fallback to Raw level"): `kernel_hello` says Raw, then `run_started` for that run,
+//! with the screen as it is; no daemon message is needed. A kernel that starts later finds its
+//! channel closed and gives the terminal back to the shell.
 //!
 //! **Runs.** `submit_run` → K-0 `run` with a fresh single-use token (only while the kernel is
 //! ready and no run is in progress). The run's boundaries are its markers with that token,
@@ -51,14 +52,15 @@
 //! no run handed over, a kernel that answers `complete` gets one throw-away request
 //! ([`WARM_UP`]), so that its shell loads its completion system before the user's first Tab.
 //!
-//! The kernel reads its channel in order, so a run submitted while a completion is outstanding
-//! goes to it at once and starts after the completion. An interrupt for such a run before its
-//! start writes Ctrl-C at once, for the completion, and holds one for the run: a kernel whose
-//! completion code runs with the user's SIGINT disposition (bash) abandons the completion and
-//! says `ready` again (the question is answered `busy`). PowerShell takes Ctrl-C as a key while
-//! idle, and its console host stops no pipeline inside `PSConsoleHostReadLine`, so
-//! `TabExpansion2` runs to its end; the key is type-ahead, discarded at the run's start (spec
-//! §4.4 item 4). Either way the run then starts and is interrupted: `Interrupted`.
+//! A run submitted while a completion is outstanding is handed over (`status` names it), but its
+//! `run` line waits in the host until the kernel is done with the completion. An interrupt for
+//! such a run withdraws it (host.md "Completion"): Ctrl-C goes to the kernel, for the
+//! completion, and the run ends `Interrupted` without starting. A kernel whose completion code
+//! runs with the user's SIGINT disposition (bash) abandons the completion and says `ready` again
+//! (the question is answered `busy`). PowerShell takes Ctrl-C as a key while idle, and its
+//! console host stops no pipeline inside `PSConsoleHostReadLine`, so `TabExpansion2` runs to its
+//! end (the key is type-ahead, discarded at the next run, spec §4.4 item 4); runs submitted
+//! meanwhile wait, and can be withdrawn the same way.
 //!
 //! The channel's end is not the shell's exit (K-0): a kernel whose channel ended takes no
 //! further runs, and the run in progress goes on until its end marker or the kernel's exit.
@@ -141,6 +143,8 @@ struct Run {
     finished: Option<String>,
     /// The wait for `finished` after the end marker.
     wait: Countdown,
+    /// Its `run` line, while a completion the kernel works on holds it in the host.
+    unsent: Option<Vec<u8>>,
 }
 
 /// A completion request the kernel is working on (spec §4.8, K-0 `complete`). The kernel is
@@ -220,10 +224,13 @@ const CTRL_C: u8 = 0x03;
 pub(super) enum InterruptFate {
     /// The run has started: write Ctrl-C now.
     Write,
-    /// The run has not started: Ctrl-C is held for its start marker, in order with its input.
-    /// With `completion` a completion is outstanding, which the run waits behind in the kernel:
-    /// Ctrl-C goes to it now as well.
-    Held { completion: bool },
+    /// The run went to the kernel and has not started: Ctrl-C is held for its start marker,
+    /// in order with its input.
+    Held,
+    /// The run is held in the host behind a completion: Ctrl-C goes to the kernel's completion
+    /// now, and the run is withdrawn (host.md "Completion": it ends `Interrupted` without
+    /// starting).
+    Withdraw,
     /// Not the handed run, or it has ended.
     Ignored,
 }
@@ -362,7 +369,6 @@ impl Full {
     /// An interrupt for `run`. Before the run's start marker Ctrl-C is held (the kernel takes
     /// it as a key between runs, and type-ahead is discarded at the start).
     pub(super) fn interrupt(&mut self, run: RunId) -> InterruptFate {
-        let completion = self.asked.is_some();
         let Some(handed) = self.run.as_mut().filter(|handed| handed.id == run) else {
             return InterruptFate::Ignored;
         };
@@ -372,9 +378,11 @@ impl Full {
         handed.interrupted = true;
         if handed.started {
             InterruptFate::Write
+        } else if handed.unsent.is_some() {
+            InterruptFate::Withdraw
         } else {
             handed.held.push(Held::Interrupt);
-            InterruptFate::Held { completion }
+            InterruptFate::Held
         }
     }
 
@@ -514,17 +522,28 @@ impl<S: VtScreen> Engine<S> {
         self.mode = Mode::Full(Box::new(Full::new(init, channel.rebind, self.hello_timeout)));
     }
 
-    /// The integration did not start (spec §4.2): the host closes its ends of the channel and
-    /// the session continues at Raw level; the daemon names its one live run.
+    /// The integration did not start (spec §4.2; host.md "Fallback to Raw level"): the host
+    /// closes the channel and the session continues at Raw level as the launch's fallback run,
+    /// which the host starts itself: `kernel_hello` Raw, then `run_started`. A launch without a
+    /// fallback run never falls back: the kernel stays without a level (its output stays
+    /// start-up output) until the daemon ends it.
     pub(super) fn fall_back(&mut self, why: &'static str) {
+        self.mode = Mode::Raw(None);
+        self.actions.push_back(Action::CloseChannel);
+        let Some(run) = self.fallback_run else {
+            tracing::warn!(
+                why,
+                "the kernel's integration did not start, and there is no fallback run"
+            );
+            return;
+        };
         tracing::warn!(
             why,
             "the kernel's integration did not start; the session runs at Raw level"
         );
-        self.mode = Mode::Raw(None);
-        self.actions.push_back(Action::CloseChannel);
         let cwd = self.cwd.clone();
         self.push_event(&HostEvent::KernelHello { level: KernelLevel::Raw, cwd });
+        self.start_fallback_run(run);
     }
 
     /// The kernel is ready at Full level in `cwd`, idle.
@@ -592,6 +611,24 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
+    /// The kernel is done with its completion (it answered, or abandoned it): the run held
+    /// behind it goes to the kernel now.
+    fn completion_over(&mut self) {
+        let Mode::Full(full) = &mut self.mode else { return };
+        if let Some(line) = full.run.as_mut().and_then(|run| run.unsent.take()) {
+            full.idle = None;
+            self.actions.push_back(Action::Channel(line));
+        }
+    }
+
+    /// An interrupt for the run held behind a completion (host.md "Completion"): Ctrl-C to the
+    /// kernel, for the completion, and the run is withdrawn: it never goes to the kernel and
+    /// ends `Interrupted` without starting.
+    pub(super) fn withdraw(&mut self) {
+        self.actions.push_back(Action::Interrupt);
+        self.end_unstarted();
+    }
+
     /// A daemon's question has waited [`COMPLETION_WAIT`]: it is answered `busy`. The kernel
     /// still works on it; its answer will be dropped by its request number.
     fn question_expired(&mut self, now: Duration) {
@@ -606,8 +643,8 @@ impl<S: VtScreen> Engine<S> {
         self.answer(question.epoch, &CompletionReply::busy(question.req));
     }
 
-    /// The handed run has not started and never will (its channel ended): it ends
-    /// `Interrupted` without starting, and the credit of input held for it is returned.
+    /// The handed run has not started and never will (withdrawn, or its channel ended): it
+    /// ends `Interrupted` without starting, and the credit of input held for it is returned.
     fn end_unstarted(&mut self) {
         let Mode::Full(full) = &mut self.mode else { return };
         let Some(run) = full.run.take() else { return };
@@ -740,7 +777,9 @@ impl<S: VtScreen> Engine<S> {
                 // started its loop over without answering (Ctrl-C stopped its completion code).
                 if full.asked.is_some() {
                     tracing::debug!("the kernel abandoned its completion");
+                    full.idle = Some(self.mono);
                     self.completion_abandoned(CompletionReply::busy);
+                    self.completion_over();
                 } else {
                     full.idle = Some(self.mono);
                 }
@@ -784,6 +823,7 @@ impl<S: VtScreen> Engine<S> {
                         self.answer(question.epoch, &reply);
                     }
                 }
+                self.completion_over();
             }
             ShellMessage::Completeness { .. } | ShellMessage::Prompt { .. } => {
                 tracing::debug!("a reply to a request the host did not send was ignored");
@@ -812,10 +852,16 @@ impl<S: VtScreen> Engine<S> {
         });
         match (token, line) {
             (Ok(token), Some(Ok(line))) => {
-                // The kernel reads its channel in order: while it works on a completion, the
-                // run line waits there.
-                full.idle = None;
-                self.actions.push_back(Action::Channel(line.into_bytes()));
+                // While the kernel works on a completion the run waits in the host (handed over
+                // all the same: `status` names it), so that an interrupt can still withdraw it.
+                let line = line.into_bytes();
+                let unsent = if full.asked.is_some() {
+                    Some(line)
+                } else {
+                    full.idle = None;
+                    self.actions.push_back(Action::Channel(line));
+                    None
+                };
                 full.run = Some(Run {
                     id: run,
                     token,
@@ -826,6 +872,7 @@ impl<S: VtScreen> Engine<S> {
                     end: None,
                     finished: None,
                     wait: Countdown::new(FINISHED_WAIT),
+                    unsent,
                 });
             }
             _ => {

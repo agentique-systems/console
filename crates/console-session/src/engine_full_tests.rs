@@ -2,9 +2,8 @@
 //! engine, a daemon that stores every reliable message, acknowledges it, and returns its credit
 //! at once, and a fake kernel that writes terminal bytes (with markers) and channel lines.
 //!
-//! The daemon side is written out here rather than taken from `consoled::hosts::Link`, which
-//! refuses a `kernel_hello` at Raw level (host protocol 1.0); the fallback of spec §4.2 sends
-//! one.
+//! The daemon side is written out here rather than taken from `consoled::hosts::Link`, so that
+//! the tests see every message (completion answers too) and control every acknowledgement.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -19,7 +18,6 @@ use console_domain::screen::ScreenUpdate;
 use console_domain::time::Timestamp;
 use console_kernel::{HostMessage, Marker, ShellMessage, Token};
 use console_protocol::Channel;
-use console_protocol::common::convert::optional_path;
 use console_protocol::host::{
     CompletionQuery, CompletionReply, DAEMON_UNFLUSHED_BUDGET, HostCommand, HostEvent,
     OutputStream, pb,
@@ -87,6 +85,8 @@ struct World {
     /// The monotonic clock, in milliseconds.
     now: u64,
     wall: u64,
+    /// The fallback run the launch names.
+    fallback: RunId,
 }
 
 impl World {
@@ -110,6 +110,7 @@ impl World {
             input_seq: 0,
             now: 1_000,
             wall: 1_700_000_000_000,
+            fallback: RunId::new(),
         };
         world.connect();
         world
@@ -170,7 +171,9 @@ impl World {
             level,
         };
         let size = TerminalSize::new(80, 24).unwrap();
-        self.send(&HostCommand::Launch { launch, size, raw_run: None });
+        // A Full-level launch names its fallback run (host 1.1).
+        let raw_run = Some(self.fallback);
+        self.send(&HostCommand::Launch { launch, size, raw_run });
     }
 
     /// Performs the engine's actions and takes its messages until there are none; whether there
@@ -227,17 +230,7 @@ impl World {
         if host::is_reliable(&body) {
             assert_eq!(received.seq, self.received + 1, "reliable messages in order, no gap");
             self.received = received.seq;
-            let event = match body {
-                HostBody::KernelHello(hello)
-                    if hello.level == common_pb::KernelLevel::Raw as i32 =>
-                {
-                    HostEvent::KernelHello {
-                        level: KernelLevel::Raw,
-                        cwd: optional_path(hello.cwd).unwrap(),
-                    }
-                }
-                body => HostEvent::try_from(body).expect("a valid event"),
-            };
+            let event = HostEvent::try_from(body).expect("a valid event");
             if let HostEvent::Output { stream, first_line, lines, .. } = &event {
                 let stored = self.lines.entry(*stream).or_default();
                 assert_eq!(*first_line as usize, stored.len(), "consecutive indexes in {stream:?}");
@@ -803,8 +796,11 @@ fn an_idle_kernel_that_completes_is_warmed_once() {
     world.tick(1);
     let (req, before) = world.asked().expect("the warm-up");
     assert_eq!(before, full::WARM_UP);
-    // A run goes to the kernel at once, behind the warm-up.
-    let (run, token) = world.submit("echo second");
+    // A run submitted now is handed over but waits in the host for the kernel's answer.
+    let run = RunId::new();
+    let sent = world.channel.len();
+    world.send(&HostCommand::SubmitRun { run, text: "echo second".into() });
+    assert_eq!(world.channel.len(), sent, "held");
     assert_eq!(world.engine.status().run, Some(run));
     world.line(&ShellMessage::Completions {
         req,
@@ -812,6 +808,12 @@ fn an_idle_kernel_that_completes_is_warmed_once() {
         items: vec!["Get-ChildItem".into()],
     });
     assert!(world.answers.is_empty(), "the warm-up's answer goes nowhere");
+    let Ok(HostMessage::Run { run_id, token, .. }) =
+        HostMessage::decode(world.channel.last().unwrap())
+    else {
+        panic!("the run goes out after the answer: {:?}", world.channel)
+    };
+    assert_eq!(run_id, run);
     world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode());
     world.pty(&Marker::End { run_id: run, token, exit: Some(0) }.encode());
     world.line(&ShellMessage::Finished { run_id: run, exit: Some(0), cwd: absolute("x") });
@@ -867,20 +869,26 @@ fn a_late_answer_is_dropped_and_the_kernel_is_busy_until_it_answers() {
     assert_eq!(world.asked().map(|(_, before)| before).as_deref(), Some("again"));
 }
 
-/// Host 1.1 (contract round 2), spec §4.8: a run submitted while the kernel completes goes to
-/// the kernel at once and starts after the completion. An interrupt for it before its start
-/// writes Ctrl-C at once, for the completion it waits behind, and holds one for the run: a
-/// kernel that abandons its completion says `ready` (the question is answered `busy`); either
-/// way the run then starts and is interrupted, `Interrupted`.
+/// Host 1.1, host.md "Completion": a run submitted while the kernel completes is handed over
+/// but held in the host; an interrupt for it is the way out of a completion that does not end:
+/// Ctrl-C goes to the kernel, and the run is withdrawn (`run_finished` `Interrupted`, no
+/// `run_started`, its line never sent). The completion then ends with the kernel's answer, or
+/// with its `ready` when it abandoned it (bash; the question is answered `busy`); the kernel is
+/// idle again and takes the next question and run.
 #[test]
-fn an_interrupt_for_a_run_behind_a_completion_stops_the_completion() {
+fn an_interrupt_withdraws_a_run_held_behind_a_completion() {
     for abandoned in [true, false] {
         let mut world = completing_world();
         world.ask(1, "stuck");
         let (req, _) = world.asked().unwrap();
-        let (run, token) = world.submit("echo after");
+        let run = RunId::new();
+        world.send(&HostCommand::SubmitRun { run, text: "echo after".into() });
+        world.input(run, InputEvent::Text("typed".into()));
         world.send(&HostCommand::Interrupt(run));
         assert_eq!(world.interrupts, 1, "Ctrl-C for the completion");
+        assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Interrupted));
+        assert!(!world.started(run));
+        assert_eq!(world.engine.status().run, None);
         if abandoned {
             world.line(&ShellMessage::Ready { cwd: absolute("home") });
             assert_eq!(world.answers, [CompletionReply::busy(1)]);
@@ -893,15 +901,14 @@ fn an_interrupt_for_a_run_behind_a_completion_stops_the_completion() {
             assert_eq!(world.answers.len(), 1);
             assert_eq!(world.answers[0].completions.kernel, KernelCompletion::Answered);
         }
-        assert!(world.written.is_empty());
-        world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 1 }.encode());
-        assert_eq!(world.written, b"\x03", "the held Ctrl-C");
-        world.pty(&Marker::End { run_id: run, token, exit: Some(0) }.encode());
-        world.line(&ShellMessage::Finished { run_id: run, exit: Some(0), cwd: absolute("x") });
-        assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Interrupted));
-        world.line(&ShellMessage::Ready { cwd: absolute("x") });
+        let runs = world.channel.iter().filter(|line| line.starts_with("run ")).count();
+        assert_eq!(runs, 0, "the withdrawn run never goes to the kernel");
+        assert!(world.written.is_empty(), "nothing typed for it");
         world.ask(2, "free");
         assert_eq!(world.asked().map(|(_, before)| before).as_deref(), Some("free"), "{abandoned}");
+        let (req, _) = world.asked().unwrap();
+        world.line(&ShellMessage::Completions { req, replaced: String::new(), items: Vec::new() });
+        world.run("echo next", b"next\r\n", Some(0), &absolute("x"));
     }
 }
 
@@ -912,7 +919,8 @@ fn an_interrupt_for_a_run_behind_a_completion_stops_the_completion() {
 fn a_question_outstanding_when_the_channel_ends_or_the_kernel_exits_is_unavailable() {
     let mut world = completing_world();
     world.ask(1, "a");
-    let (run, _) = world.submit("echo never");
+    let run = RunId::new();
+    world.send(&HostCommand::SubmitRun { run, text: "echo never".into() });
     world.engine.channel_closed();
     world.pump();
     assert_eq!(world.answers, [CompletionReply::unavailable(1)]);
@@ -961,12 +969,14 @@ fn clears_are_marker_lines_in_the_stream() {
     assert_eq!(burst.last().map(String::as_str), Some(CLEARED), "{burst:?}");
 }
 
-/// Spec §4.2: a kernel that is not ready within the hello timeout falls back to Raw level: the
-/// host closes the channel, `kernel_hello` says Raw, the daemon names the one live run, which
-/// starts with the screen as it is (what the shell waits for) and takes input. A hello that
-/// comes later is no boundary.
+/// Spec §4.2, host.md "Fallback to Raw level": a kernel that is not ready within the hello
+/// timeout falls back to Raw level by itself: the host closes the channel and sends
+/// `kernel_hello` Raw, then `run_started` for the launch's fallback run, which starts with the
+/// screen as it is (what the shell waits for), takes input, and is what `status` names. A
+/// hello that comes later is no boundary; `submit_run` is refused (a repetition of the fallback
+/// run is ignored). Without a fallback run the kernel never falls back.
 #[test]
-fn no_hello_in_time_falls_back_to_raw_level_with_the_screen_kept() {
+fn no_hello_in_time_falls_back_to_raw_level_as_the_fallback_run() {
     let mut world = full_world();
     world.engine.set_hello_timeout(Duration::from_secs(5));
     world.launch(KernelLevel::Full);
@@ -978,14 +988,17 @@ fn no_hello_in_time_falls_back_to_raw_level_with_the_screen_kept() {
     assert!(world.closed, "the channel is closed");
     assert_eq!(world.hellos(), [(KernelLevel::Raw, path(&absolute("start")))]);
     assert_eq!(world.engine.level(), Some(KernelLevel::Raw));
-    // A command cannot run at Raw level: it never starts (it is not dropped as if it had run).
-    let command = RunId::new();
-    world.send(&HostCommand::SubmitRun { run: command, text: "dir".into() });
-    assert_eq!(world.finished(command).map(|f| f.0), Some(RunStatus::Interrupted));
-    assert!(!world.started(command));
-    let run = RunId::new();
+    let run = world.fallback;
+    let hello_at = world.events.iter().position(|e| matches!(e, HostEvent::KernelHello { .. }));
+    let started_at = world.events.iter().position(
+        |e| matches!(e, HostEvent::RunStarted { run: r, type_ahead_discarded: 0, .. } if *r == run),
+    );
+    assert_eq!(started_at, hello_at.map(|at| at + 1), "run_started right after kernel_hello");
+    assert_eq!(world.engine.status().run, Some(run));
     world.send(&HostCommand::SubmitRun { run, text: String::new() });
-    assert!(world.started(run));
+    assert!(
+        world.try_send(&HostCommand::SubmitRun { run: RunId::new(), text: "dir".into() }).is_err()
+    );
     world.send(&HostCommand::WatchScreen { run, watch: true });
     world.tick(10);
     let screen = world.screens.first().expect("a screen");
@@ -1006,7 +1019,32 @@ fn no_hello_in_time_falls_back_to_raw_level_with_the_screen_kept() {
     world.engine.pty_closed(world.at());
     world.pump();
     assert!(world.run_lines(run).iter().any(|line| line.contains("untrusted publisher")));
+    assert!(world.finished(run).is_none(), "the fallback run ends with the kernel");
     assert!(world.engine.is_done());
+
+    // A launch without a fallback run: no fallback, and the output stays start-up output.
+    let mut world = full_world();
+    world.engine.set_hello_timeout(Duration::from_secs(1));
+    let launch = LaunchSpec {
+        env: ExecEnv::Host,
+        program: absolute("pwsh"),
+        args: Vec::new(),
+        cwd: None,
+        env_overrides: Vec::new(),
+        level: KernelLevel::Full,
+    };
+    let size = TerminalSize::new(80, 24).unwrap();
+    world.send(&HostCommand::Launch { launch, size, raw_run: None });
+    world.tick(0);
+    world.tick(1_100);
+    assert!(world.closed, "the channel is closed");
+    assert!(world.hellos().is_empty());
+    assert_eq!(world.engine.level(), None);
+    world.pty(b"still startup\r\n");
+    world.engine.kernel_exited(KernelExit::Code(0), world.at());
+    world.engine.pty_closed(world.at());
+    world.pump();
+    assert_eq!(world.lines.get(&OutputStream::Startup).map(Vec::len), Some(1));
 }
 
 /// Spec §4.2: the wait for the hello counts only while the engine takes output, so a hello

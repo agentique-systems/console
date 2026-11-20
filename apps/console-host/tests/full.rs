@@ -659,8 +659,9 @@ fn background_output_between_runs_is_a_burst_of_its_own(kind: Kind) {
 }
 
 /// Spec §4.2: a startup file that waits for input keeps the kernel from saying hello; after
-/// the hello timeout the session continues at Raw level (`kernel_hello` says so), the daemon
-/// names the one live run, and the user answers in it. The kernel then finds its channel
+/// the hello timeout the session continues at Raw level: `kernel_hello` says so and the host
+/// starts the launch's fallback run itself (host.md "Fallback to Raw level"), in which the user
+/// answers. The kernel then finds its channel
 /// closed (the host has closed both ends: its late hello goes nowhere, and what it writes after
 /// that fails) and gives the terminal back to the shell's own line editor: the shell works as an
 /// ordinary shell in the live run, and its exit status is the session's.
@@ -676,9 +677,9 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
         let mut daemon = session.daemon().await;
         wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
         assert_eq!(daemon.hello, Some(KernelLevel::Raw), "{kind:?}\n{}", session.log());
-        let live = RunId::new();
-        daemon.submit(live, "").await.expect("name the live run");
-        wait(&session, &mut daemon, "the live run starts", |daemon| {
+        // The host starts the launch's fallback run by itself.
+        let live = daemon.fallback.expect("a fallback run");
+        wait(&session, &mut daemon, "the fallback run starts", |daemon| {
             daemon.runs.get(&live).is_some_and(|r| r.started)
         })
         .await;

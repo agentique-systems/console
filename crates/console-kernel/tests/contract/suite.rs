@@ -387,7 +387,7 @@ fn value_after(text: &str, key: &str) -> Option<String> {
 /// Whether the kernel appends to the history file of this PSReadLine version (kernel.ps1:
 /// the versions whose lock this suite compares with PSReadLine's own).
 fn psreadline_appends(version: &str) -> bool {
-    ["2.0.", "2.3.", "2.4."].iter().any(|minor| version.starts_with(minor))
+    ["2.0.", "2.4."].iter().any(|minor| version.starts_with(minor))
 }
 
 /// Waits until `path` exists.
@@ -403,7 +403,7 @@ fn wait_for_file(path: &Path, what: &str) {
 /// lock. Its name as PSReadLine computes it (test-only reflection on PSReadLine's private
 /// `GetHistorySaveFileMutexName`) is the kernel's; while another process of the session holds
 /// it, the kernel skips the line instead of writing beside PSReadLine, and the file stays
-/// whole. The append is only for PSReadLine 2.0 and 2.3, the versions checked here; with
+/// whole. The append is only for PSReadLine 2.0 and 2.4, the versions checked here; with
 /// another one the file gets nothing.
 pub fn psreadline_history_lock_is_psreadlines_own(shell: &Shell, backend: &PtyBackend) {
     if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {

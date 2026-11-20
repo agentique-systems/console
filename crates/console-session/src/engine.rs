@@ -29,8 +29,9 @@
 //! (`engine_full.rs`): the host starts it with the channel, finds the end of its start-up output
 //! at the hello marker, and from then on attributes every byte by the in-band markers of runs
 //! that carry their single-use tokens. If the integration does not start, the session falls
-//! back to Raw level: the daemon names its one live run with `submit_run`. Prompt level is not
-//! served yet; a Prompt-level launch falls back the same way.
+//! back to Raw level by itself: the kernel becomes the fallback run the launch named (host 1.1;
+//! host.md "Fallback to Raw level"). Prompt level is not served yet; a Prompt-level launch falls
+//! back the same way.
 //!
 //! **Attribution (spec §4.5).** Every line the emulator produces belongs to exactly one stream:
 //! the start-up output until the hello marker; a run between its start (or output) marker and
@@ -387,8 +388,8 @@ enum Sink {
 enum Mode {
     /// Not launched, or a Full-level launch whose kernel has not been spawned yet.
     Unset,
-    /// Raw level: the session is one run, `None` while the daemon has not named it (after a
-    /// fallback).
+    /// Raw level: the session is one run, `None` for a kernel whose integration did not come
+    /// up and that has no fallback run (it stays without a level).
     Raw(Option<RunId>),
     /// Full level: the kernel channel.
     Full(Box<full::Full>),
@@ -422,6 +423,9 @@ pub struct Engine<S: VtScreen> {
     launched: bool,
     /// The level the launch asked for.
     requested: KernelLevel,
+    /// The run a Full or Prompt kernel becomes if its integration does not come up (the
+    /// launch's `raw_run`, host 1.1); without one it never falls back to Raw level.
+    fallback_run: Option<RunId>,
     mode: Mode,
     /// The kernel's working directory as last known: the launch's, then what the kernel
     /// reported over its channel (validated).
@@ -506,6 +510,7 @@ impl<S: VtScreen> Engine<S> {
             kernel: KernelPhase::NotLaunched,
             launched: false,
             requested: KernelLevel::Raw,
+            fallback_run: None,
             mode: Mode::Unset,
             cwd: None,
             size: TerminalSize::clamped(80, 24),
@@ -572,12 +577,13 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// The level the session runs at once it is known: the requested one, or Raw after a
-    /// fallback (spec §4.2). `None` before the launch, and while a Full-level kernel starts.
+    /// fallback (spec §4.2). `None` before the launch, while a Full-level kernel starts, and for
+    /// one whose integration did not come up without a fallback run.
     #[must_use]
     pub fn level(&self) -> Option<KernelLevel> {
         match &self.mode {
             Mode::Unset => None,
-            Mode::Raw(_) => Some(KernelLevel::Raw),
+            Mode::Raw(run) => run.map(|_| KernelLevel::Raw),
             Mode::Full(full) => full.is_ready().then_some(KernelLevel::Full),
         }
     }
@@ -872,13 +878,9 @@ impl<S: VtScreen> Engine<S> {
                             self.actions.push_back(Action::Interrupt);
                         }
                         Mode::Full(full) => match full.interrupt(run) {
-                            // Also the completion the run waits behind in the kernel.
-                            full::InterruptFate::Write
-                            | full::InterruptFate::Held { completion: true } => {
-                                self.actions.push_back(Action::Interrupt);
-                            }
-                            full::InterruptFate::Held { completion: false }
-                            | full::InterruptFate::Ignored => {}
+                            full::InterruptFate::Write => self.actions.push_back(Action::Interrupt),
+                            full::InterruptFate::Withdraw => self.withdraw(),
+                            full::InterruptFate::Held | full::InterruptFate::Ignored => {}
                         },
                         _ => {}
                     }
@@ -911,8 +913,8 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// `submit_run` (spec §3.6, §4.4; host.md "Resume after a daemon restart"): a repetition of
-    /// the run handed over last is ignored; a Raw session that fell back takes it as the name
-    /// of its one live run; a Full kernel gets it over its channel.
+    /// the run handed over last is ignored (also the fallback run, which the host started
+    /// itself); a Full kernel gets it over its channel; a Raw-level kernel takes none.
     fn submit_run(&mut self, run: RunId, text: &str) -> Result<(), ProtocolError> {
         let mut probe = self.handed;
         if probe.submit(run) == Ok(Submission::AlreadyHandedOver) {
@@ -923,29 +925,17 @@ impl<S: VtScreen> Engine<S> {
             return Ok(());
         }
         match &self.mode {
-            Mode::Raw(None) if self.kernel == KernelPhase::Running => {
-                if text.is_empty() {
-                    self.start_raw_run(run);
-                } else {
-                    // A command for a kernel that fell back: nothing can run it, and it must not
-                    // vanish as if it had run: it never starts.
-                    tracing::debug!(%run, "a Raw-level session takes no command text");
-                    let _ = self.handed.submit(run);
-                    self.never_started(run);
-                }
-                Ok(())
-            }
             Mode::Raw(_) => Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel")),
             Mode::Unset => Err(ProtocolError::Unexpected("submit_run before the kernel is ready")),
             Mode::Full(_) => self.submit_full(run, text),
         }
     }
 
-    /// The daemon named the live run of a session that fell back to Raw level: it starts at
-    /// once, with the screen as it is (it shows what the shell waits for), and everything from
-    /// here on is its output.
-    fn start_raw_run(&mut self, run: RunId) {
-        // Nothing is in progress (checked by the caller), so this executes.
+    /// The kernel fell back to Raw level (spec §4.2; host.md "Fallback to Raw level"): it is its
+    /// fallback run from now on, which starts at once, with the screen as it is (it shows what
+    /// the shell waits for); everything from here on is its output.
+    fn start_fallback_run(&mut self, run: RunId) {
+        // Nothing was handed over before (the kernel never was ready), so this executes.
         let _ = self.handed.submit(run);
         self.mode = Mode::Raw(Some(run));
         self.set_sink(Sink::Run(run));
@@ -976,11 +966,12 @@ impl<S: VtScreen> Engine<S> {
                 self.mode = Mode::Raw(Some(run));
                 self.sink = Sink::Run(run);
             }
-            // The conversion of `launch` guarantees a run exactly for a Raw-level kernel.
+            // The conversion of `launch` guarantees a run for a Raw-level kernel.
             (KernelLevel::Raw, None) => {
                 return Err(ProtocolError::Unexpected("a Raw-level launch without its run"));
             }
-            (KernelLevel::Full | KernelLevel::Prompt, _) => {
+            (KernelLevel::Full | KernelLevel::Prompt, fallback_run) => {
+                self.fallback_run = fallback_run;
                 self.mode = Mode::Unset;
                 self.sink = Sink::Startup;
             }

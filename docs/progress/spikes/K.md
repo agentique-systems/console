@@ -858,7 +858,10 @@ for the kernels themselves.
 * **Fallback (spec §4.2).** No ready kernel within 20 s *(tunable)*, counted only while the host
   takes output (a hello that waits in the terminal for a daemon is not given up), a `hello` that
   is not K-0, a failed or late `rebind`, or a channel that ends first: the host closes its ends of
-  the channel and the session runs at Raw level. A kernel that starts later finds the channel
+  the channel and the session runs at Raw level as the launch's fallback run (host 1.1
+  `launch.raw_run`): the host sends `kernel_hello` Raw and `run_started` for it by itself, with
+  the screen as it is (it shows what the shell waits for). A launch without a fallback run does
+  not fall back (its output stays start-up output). A kernel that starts later finds the channel
   ended: the host's write ends are closed at once, and each read end as soon as its reader wakes
   (at the kernel's next line, which goes nowhere); a kernel write after that fails (bash and zsh
   ignore SIGPIPE in the kernel's own code, so the failed write does not end the shell). **Every
@@ -885,17 +888,19 @@ for the kernels themselves.
   items), without empty items or items with control characters, at most 4,096. An answer goes
   back only on the connection its question came on. A question waits for the kernel at most 1 s
   *(tunable; the longest daemon deadline)*, then it is answered `busy` and the late answer is
-  dropped by its request number; the kernel counts as busy until it answers. Run lines are not
-  held: the kernel reads its channel in order, so a run submitted during a completion starts
-  after it. An interrupt for a run that has not started while a completion is outstanding writes
-  Ctrl-C at once (for the completion) and holds one for the run: bash runs completion functions
+  dropped by its request number; the kernel counts as busy until it answers. A run submitted
+  during a completion is handed over but its `run` line waits in the host until the kernel is
+  done with the completion (its answer, or its `ready`). An interrupt for that held run is the
+  way out of a completion that does not end (host.md "Completion"): Ctrl-C goes to the kernel
+  and the run is withdrawn, `Interrupted` without `run_started`. bash runs completion functions
   with the user's SIGINT disposition, so Ctrl-C abandons the completion and the kernel says
-  `ready` again (the host answers that question `busy`); PowerShell takes Ctrl-C as a key while
-  idle, and its console host stops no pipeline inside `PSConsoleHostReadLine` (ConsoleHost's
-  break handler stops only its executor's pipelines; an exception there would also make the
-  console host fall back to its own `ReadLine`), so `TabExpansion2` runs to its end and the key
-  is discarded as type-ahead at the next run. **A `TabExpansion2` that never returns therefore
-  still holds a PowerShell kernel** until terminate or kill (open point for the contract). One
+  `ready` again (the host answers that question `busy`). **Known difference: PowerShell's
+  `TabExpansion2` cannot be stopped.** PowerShell takes Ctrl-C as a key while idle, and its
+  console host stops no pipeline inside `PSConsoleHostReadLine` (ConsoleHost's break handler
+  stops only its executor's pipelines; an exception there would also make the console host
+  fall back to its own `ReadLine`), so `TabExpansion2` runs to its end and the key is discarded
+  as type-ahead at the next run; until then each run submitted waits and can be withdrawn, and
+  one that never returns holds the kernel until terminate or kill. One
   throw-away `complete` (`Get-ChildIt`) warms the shell's completion system once the kernel has
   been idle for 1 s *(tunable)* with no run handed over, so that a first run does not wait
   behind it.
@@ -911,13 +916,13 @@ for the kernels themselves.
   repeat under `HistoryNoDuplicates`. Test `psreadline_history_gets_every_run` (a test-local
   `HistorySavePath`). Only while the session has the PSReadLine module loaded (`Get-Module`; a
   user who removed it is never given it back) and its options come from
-  `PSConsoleReadLine::GetOptions()`. The append is only for PSReadLine 2.0, 2.3, and 2.4. Test
-  `psreadline_history_lock_is_psreadlines_own` reads PSReadLine's own lock name by reflection
-  (`GetHistorySaveFileMutexName`), compares it with the kernel's, holds the lock from another
-  process of the session, and checks that the kernel skips the line meanwhile and that the file
-  stays whole: passed on EC2 with 2.0.0 (Windows PowerShell 5.1) and 2.4.5 (PowerShell 7.6,
-  Windows and Linux). 2.3 is included because its method and hash are the same code as in
-  2.0.0 and 2.4 (read in 2.0.0, 2.3.4, and today's source); no builder has it. With any other
-  version the line stays in the session history only. On POSIX a .NET named mutex is local to
+  `PSConsoleReadLine::GetOptions()`. The append is only for the PSReadLine versions a builder
+  verifies, 2.0 and 2.4: test `psreadline_history_lock_is_psreadlines_own` reads PSReadLine's
+  own lock name by reflection (`GetHistorySaveFileMutexName`), compares it with the kernel's,
+  holds the lock from another process of the session, and checks that the kernel skips the line
+  meanwhile and that the file stays whole: passed on EC2 with 2.0.0 (Windows PowerShell 5.1) and
+  2.4.5 (PowerShell 7.6, Windows and Linux). With any other version (2.3 included, although its
+  code is the same as in 2.0.0 and 2.4: no builder has it) the line stays in the session
+  history only. On POSIX a .NET named mutex is local to
   the Unix session (PSReadLine's lock does not exclude another terminal either); the kernel
   takes the same lock as PSReadLine there.

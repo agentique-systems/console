@@ -29,7 +29,7 @@
 # otherwise appends it to PSReadLine's history file as PSReadLine would: its file format, its
 # file lock (a named mutex), and its settings (save style, the handler that keeps sensitive
 # lines in memory only, no duplicates). The append is only for the PSReadLine versions whose
-# lock name and format the contract tests compare with PSReadLine's own (2.0, 2.3, 2.4); with
+# lock name and format the contract tests compare with PSReadLine's own (2.0, 2.4); with
 # another version the line stays in the session history. A session from which the user removed
 # PSReadLine is left without it.
 #
@@ -150,7 +150,7 @@
         # Only versions whose lock and file format were checked against PSReadLine itself;
         # otherwise the line stays in the session history.
         $v = $module[0].Version
-        if (-not ($v.Major -eq 2 -and (@(0, 3, 4) -contains $v.Minor))) { return }
+        if (-not ($v.Major -eq 2 -and (@(0, 4) -contains $v.Minor))) { return }
         try {
             $o = [Microsoft.PowerShell.PSConsoleReadLine]::GetOptions()
             if ([string]$o.HistorySaveStyle -cne 'SaveIncrementally') { return }

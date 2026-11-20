@@ -948,31 +948,49 @@ fn submit_run_repeating_the_raw_run_is_ignored_and_any_other_is_an_error() {
     }
 }
 
-/// Spec §4.2: a Full- or Prompt-level launch the driver could start only without a kernel
-/// channel falls back to Raw level at once (`kernel_hello` says Raw); a second launch is an
-/// error.
+/// Spec §4.2, host.md "Fallback to Raw level": a Full- or Prompt-level launch the driver could
+/// start only without a kernel channel falls back to Raw level at once: `kernel_hello` Raw, then
+/// `run_started` for the launch's fallback run; without a fallback run there is no fallback (no
+/// `kernel_hello`). A second launch is an error.
 #[test]
 fn a_launch_without_its_integration_falls_back_to_raw_and_a_second_launch_is_an_error() {
-    for level in [KernelLevel::Full, KernelLevel::Prompt] {
+    for (level, fallback) in [
+        (KernelLevel::Full, Some(RunId::new())),
+        (KernelLevel::Prompt, Some(RunId::new())),
+        (KernelLevel::Full, None),
+    ] {
         let mut world = World::new(Vec::new());
         world.connect(true, true);
         let launch = LaunchSpec { level, ..raw_launch() };
         world
             .link
-            .command(&HostCommand::Launch { launch, size: size(80, 24), raw_run: None })
+            .command(&HostCommand::Launch { launch, size: size(80, 24), raw_run: fallback })
             .unwrap();
         world.pump_daemon();
         world.deliver_to_host(usize::MAX);
-        assert_eq!(world.engine.level(), Some(KernelLevel::Raw), "{level:?}");
-        let mut hello = None;
+        let expected = fallback.map(|_| KernelLevel::Raw);
+        assert_eq!(world.engine.level(), expected, "{level:?}");
+        let mut events = Vec::new();
         while let Some(frame) = world.engine.poll_message() {
-            if let (message, _) = decoded(&frame)
-                && let Some(pb::host_message::Body::KernelHello(kernel)) = message.body
-            {
-                hello = Some(kernel.level);
+            match decoded(&frame).0.body {
+                Some(pb::host_message::Body::KernelHello(kernel)) => {
+                    events.push(format!("hello {}", kernel.level));
+                }
+                Some(pb::host_message::Body::RunStarted(started)) => {
+                    let run = RunId::from_wire(&started.run).unwrap();
+                    assert_eq!(Some(run), fallback, "{level:?}");
+                    events.push("run_started".to_owned());
+                }
+                _ => {}
             }
         }
-        assert_eq!(hello, Some(common_pb::KernelLevel::Raw as i32), "{level:?}");
+        let wanted: Vec<String> = match fallback {
+            Some(_) => {
+                vec![format!("hello {}", common_pb::KernelLevel::Raw as i32), "run_started".into()]
+            }
+            None => Vec::new(),
+        };
+        assert_eq!(events, wanted, "{level:?}");
         let again = HostCommand::Launch {
             launch: raw_launch(),
             size: size(80, 24),

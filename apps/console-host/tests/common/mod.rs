@@ -30,7 +30,7 @@ use console_domain::screen::ScreenUpdate;
 use console_platform::registry::{Registration, kernel_session_of};
 use console_protocol::Channel;
 use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
-use consoled::hosts::{ConnectionError, DaemonIdentity, FromHost, HostConnection, LinkError};
+use consoled::hosts::{ConnectionError, DaemonIdentity, FromHost, HostConnection};
 
 /// Selects the role of a re-executed test binary.
 pub const ROLE: &str = "CONSOLE_HOST_TEST_ROLE";
@@ -364,6 +364,8 @@ pub struct Daemon {
     pub lines: Vec<String>,
     /// The level of `kernel_hello`, once it arrived.
     pub hello: Option<KernelLevel>,
+    /// The fallback run of a Full- or Prompt-level launch.
+    pub fallback: Option<RunId>,
     /// Lines of every other stream (start-up output, runs of a Full-level kernel, background
     /// bursts), by index.
     pub streams: HashMap<OutputStream, Vec<String>>,
@@ -410,6 +412,7 @@ impl Daemon {
             conn,
             lines,
             hello: None,
+            fallback: None,
             streams: HashMap::new(),
             runs: HashMap::new(),
             events: Vec::new(),
@@ -439,9 +442,13 @@ impl Daemon {
         Ok(run)
     }
 
-    /// Launches `launch` as a Full- or Prompt-level kernel.
+    /// Launches `launch` as a Full- or Prompt-level kernel, with a fallback run (host 1.1,
+    /// host.md "Fallback to Raw level"), kept in [`Daemon::fallback`].
     pub async fn launch_level(&mut self, launch: LaunchSpec) -> anyhow::Result<()> {
-        self.conn.send(&HostCommand::Launch { launch, size: size(), raw_run: None }).await?;
+        let fallback = RunId::new();
+        let launch = HostCommand::Launch { launch, size: size(), raw_run: Some(fallback) };
+        self.conn.send(&launch).await?;
+        self.fallback = Some(fallback);
         Ok(())
     }
 
@@ -471,27 +478,8 @@ impl Daemon {
     }
 
     /// Handles the next message; `false` when the host closed the connection.
-    ///
-    /// Host protocol 1.0 has no `kernel_hello` at Raw level, which the fallback of spec §4.2
-    /// sends (a contract change is requested): the link refuses to decode it. A reliable message
-    /// that does not decode while no hello has arrived is taken here as that hello, and
-    /// acknowledged like any other.
     pub async fn step(&mut self) -> anyhow::Result<bool> {
-        let received = match self.conn.next().await {
-            Err(ConnectionError::Link(LinkError::Convert(error))) if self.hello.is_none() => {
-                eprintln!(
-                    "a reliable message that does not decode, taken as the Raw hello: {error}"
-                );
-                self.hello = Some(KernelLevel::Raw);
-                let seq = self.conn.link().received_through();
-                self.stored = seq;
-                self.conn.ack(seq).await?;
-                self.acked = seq;
-                return Ok(true);
-            }
-            other => other?,
-        };
-        let Some(received) = received else { return Ok(false) };
+        let Some(received) = self.conn.next().await? else { return Ok(false) };
         match received {
             FromHost::Status(_) => bail!("a second status"),
             FromHost::Screen(update) => self.screens.push(update),
