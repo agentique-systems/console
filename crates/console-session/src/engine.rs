@@ -452,6 +452,9 @@ enum EchoFate {
     Dropped,
     /// It is the first echo of this run, whose output starts after it: dropped.
     Attribute(RunId),
+    /// It starts with the echo, and the rest of it (the row after the echo's last row) is
+    /// output; with the run whose output starts there.
+    Split(console_terminal::OutputLine, Option<RunId>),
 }
 
 /// Which bytes of the terminal stream are shown text, as opposed to escape sequences, and the
@@ -544,6 +547,66 @@ impl Shown {
             shown.iter().rposition(|&byte| byte == b'\r' || byte == b'\n').map_or(0, |at| at + 1);
         shown[start..].trim_ascii_end().to_vec()
     }
+}
+
+/// `line` starts with the echo of `typed`, padded with blanks to the end of a row, and the
+/// next row's text is part of it as one wrapped line (PSReadLine pads a redrawn line with blanks
+/// to the margin, and the console host then continues in a wrapped row): the text after the
+/// echo, as a line of its own. `None` when the blanks after the echo do not end a row of
+/// `cols` cells.
+fn after_padded_echo(
+    line: &console_terminal::OutputLine,
+    typed: &str,
+    cols: u16,
+) -> Option<console_terminal::OutputLine> {
+    let end = line.text.find(typed)? + typed.len();
+    let rest = &line.text[end..];
+    let start = end + (rest.len() - rest.trim_start_matches(' ').len());
+    if start == end || start == line.text.len() || cols == 0 {
+        return None;
+    }
+    let width = |text: &str, wide: bool| text.chars().count() * if wide { 2 } else { 1 };
+    let cells: usize = line
+        .runs
+        .iter()
+        .map(|run| {
+            let (from, to) = (run.start as usize, (run.start + run.len) as usize);
+            if to <= start {
+                usize::from(run.cells)
+            } else if from < start {
+                width(&line.text[from..start], run.wide)
+            } else {
+                0
+            }
+        })
+        .sum();
+    if cells % usize::from(cols) != 0 {
+        return None;
+    }
+    let runs = line
+        .runs
+        .iter()
+        .filter(|run| (run.start + run.len) as usize > start)
+        .map(|run| {
+            let (from, to) = ((run.start as usize).max(start), (run.start + run.len) as usize);
+            let cells = if from == run.start as usize {
+                run.cells
+            } else {
+                u16::try_from(width(&line.text[from..to], run.wide)).unwrap_or(u16::MAX)
+            };
+            console_terminal::StyleRun {
+                start: u32::try_from(from - start).unwrap_or(u32::MAX),
+                len: u32::try_from(to - from).unwrap_or(u32::MAX),
+                cells,
+                ..*run
+            }
+        })
+        .collect();
+    Some(console_terminal::OutputLine {
+        text: line.text[start..].to_owned(),
+        runs,
+        continues: line.continues,
+    })
 }
 
 /// What the live run's programs reported for display (spec §5.6): kept per run, sent with the
@@ -1605,6 +1668,15 @@ impl<S: VtScreen> Engine<S> {
                     self.set_sink(Sink::Run(run));
                     continue;
                 }
+                EchoFate::Split(rest, attribute) => {
+                    if let Some(run) = attribute {
+                        self.emit_lines(std::mem::take(&mut lines));
+                        self.set_sink(Sink::Run(run));
+                    }
+                    lines.extend(convert::segments(&rest));
+                    self.after_marker = false;
+                    continue;
+                }
             }
             match event {
                 OutputEvent::Line(line) => {
@@ -1672,6 +1744,7 @@ impl<S: VtScreen> Engine<S> {
     /// What `event` is with an echo of typed text expected (see [`Echo`]); the expectation
     /// moves on with it.
     fn is_echo(&mut self, event: &OutputEvent) -> EchoFate {
+        let cols = self.size.cols();
         let (expected, seen, attribute) = match &mut self.echo {
             Echo::None => return EchoFate::Output,
             Echo::Continuing => {
@@ -1690,6 +1763,20 @@ impl<S: VtScreen> Engine<S> {
             OutputEvent::Line(line) => line,
         };
         let echo = expected.front().is_some_and(|typed| line.text.trim_end().ends_with(typed));
+        let split = if echo {
+            None
+        } else {
+            expected.front().and_then(|typed| after_padded_echo(line, typed, cols))
+        };
+        if let Some(rest) = split {
+            expected.pop_front();
+            *seen = true;
+            let attribute = attribute.take();
+            if expected.is_empty() {
+                self.echo = Echo::None;
+            }
+            return EchoFate::Split(rest, attribute);
+        }
         if !echo {
             tracing::debug!("a line after the typing is not the echo of the typed text: output");
             // A run whose output starts at its echo waits for it: this line belongs to the

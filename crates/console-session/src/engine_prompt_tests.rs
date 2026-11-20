@@ -714,3 +714,28 @@ fn a_repainted_cmd_prompt_still_counts() {
     assert_eq!(world.typed.len(), 1, "text after a cmd prompt: no typing");
     assert!(!world.started(held));
 }
+
+/// Review round 2 item 2: an echo that PSReadLine padded with blanks to the margin (it does
+/// when the line before was longer) wraps into the run's first output row, so the two arrive as
+/// one wrapped line: the echo is found, and the rest of the line is the run's output.
+#[test]
+fn an_echo_padded_to_the_margin_is_split_from_the_output() {
+    let shell = Shell::new(PS);
+    let mut world = shell.ready();
+    let run = world.submit_text("Write-Output 'ck-x'");
+    let echo = "PS> Write-Output 'ck-x'";
+    let pad = " ".repeat(80 - echo.len());
+    world.pty(format!("{echo}{pad}ck-x\r\n").as_bytes());
+    world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
+    assert_eq!(world.run_lines(run), ["ck-x"]);
+    assert!(world.background().is_empty(), "{:?}", world.background());
+
+    // A long typed line, wrapped by the terminal, is one line: its echo is found too.
+    let long = format!("Write-Output 'ck-{}'", "y".repeat(120));
+    let wide = world.submit_text(&long);
+    world.quiet();
+    world.pty(format!("PS> {long}\r\nck-{}\r\n", "y".repeat(120)).as_bytes());
+    world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
+    assert_eq!(world.run_lines(wide), [format!("ck-{}", "y".repeat(120))]);
+}
