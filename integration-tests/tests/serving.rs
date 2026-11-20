@@ -656,7 +656,7 @@ fn completion() -> anyhow::Result<()> {
             .filter(|item| item.source == CompletionSource::Path)
             .map(|item| (item.text.clone(), item.kind))
             .collect();
-        found.sort();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
         let separator = std::path::MAIN_SEPARATOR;
         let expected = vec![
             ("alpha.txt".to_owned(), Some(CompletionKind::File)),

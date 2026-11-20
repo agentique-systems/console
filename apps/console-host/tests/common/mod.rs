@@ -411,6 +411,7 @@ impl Daemon {
             FromHost::Status(_) => bail!("a second status"),
             FromHost::Screen(update) => self.screens.push(update),
             FromHost::InputCredit(_) => {}
+            FromHost::Completions(_) => bail!("completions this daemon did not ask for"),
             FromHost::Event { seq, event, credit } => {
                 self.store(event)?;
                 self.stored = seq;
