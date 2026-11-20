@@ -8,7 +8,7 @@
 //!
 //! * **The command.** One `cargo bench` for the bench targets of `console-benchmarks`
 //!   (codec, local endpoint), `console-host` (M-04 through a session host), `console-kernel`
-//!   (M-05 per shell), and `console-terminal` (emulator throughput). Every target gets the same `--run-id`, judges its own
+//!   (M-05 per shell), `console-benchmarks` (`m05e2e`: M-05 through a daemon and a session host), and `console-terminal` (emulator throughput). Every target gets the same `--run-id`, judges its own
 //!   metrics on the builder, and writes its results below `target/criterion/`, which `remote
 //!   run` brings back.
 //! * **The reference builder.** One fixed instance type per OS ([`reference_type`]), never
@@ -74,7 +74,7 @@ pub struct Args {
 const PACKAGES: [&str; 4] =
     ["console-benchmarks", "console-host", "console-kernel", "console-terminal"];
 /// The bench targets: the driver is `harness = false` in each, so no libtest target may be run.
-const TARGETS: [&str; 4] = ["suite", "m04", "m05", "vt"];
+const TARGETS: [&str; 5] = ["suite", "m04", "m05", "m05e2e", "vt"];
 
 /// Whether `id` is usable as a `--metric` value: ASCII letters, digits, `.`, `_`, `-`.
 fn valid_metric(id: &str) -> bool {
@@ -311,7 +311,10 @@ mod tests {
         }
         assert!(line.contains("--no-fail-fast --bench suite"), "{line}");
         assert!(!line.contains("--features"), "{line}");
-        assert!(line.contains("--bench suite --bench m04 --bench m05 --bench vt"), "{line}");
+        assert!(
+            line.contains("--bench suite --bench m04 --bench m05 --bench m05e2e --bench vt"),
+            "{line}"
+        );
         assert!(line.contains("--config env.CK_REMOTE_BUILDER='1'"), "{line}");
         assert!(line.ends_with("-- --run-id bench-1"), "{line}");
         // Never a release build (COMMON.md): `cargo bench` is already optimised.

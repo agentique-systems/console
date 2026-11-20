@@ -38,6 +38,7 @@ fn main() {
         ("scenario_d_a_full_screen_program_leaves_one_cell", d_full_screen),
         ("scenario_e_a_repl_answers_and_the_queued_command_runs_after", e_repl),
         ("scenario_f_interrupt_ends_the_program_and_keeps_the_kernel_state", f_interrupt),
+        ("scenario_f_ctrl_c_in_the_live_cell_shows_interrupted", f_ctrl_c_key),
     ];
     runner::main(scenarios)
 }
@@ -84,7 +85,8 @@ impl Repo {
     fn expected_status(&self) -> anyhow::Result<Vec<String>> {
         let out = Command::new("git").args(["status"]).current_dir(self.path()).output()?;
         ensure!(out.status.success(), "git status failed");
-        Ok(trimmed(&String::from_utf8_lossy(&out.stdout)))
+        // A terminal expands the tab before a file name to the next multiple of 8 columns.
+        Ok(trimmed(&String::from_utf8_lossy(&out.stdout).replace('\t', "        ")))
     }
 }
 
@@ -285,7 +287,8 @@ fn a_first_notebook() -> anyhow::Result<()> {
         let cwd = format!("{:?}", run.cwd_after.context("the working directory")?);
         ensure!(cwd.contains(&path_name(repo.path())), "cwd {cwd} is the repository");
         let shown = trimmed(&follower.output(run.id)?.join("\n"));
-        ensure!(shown == repo.expected_status()?, "output {shown:?} vs git's");
+        let expected = repo.expected_status()?;
+        ensure!(shown == expected, "output {shown:?}, expected {expected:?}");
         // The cell is one command cell holding the run, and the editor may go on.
         let document = follower.document()?;
         let cell = document.cell(run.cell).context("the run's cell")?;
@@ -342,7 +345,7 @@ fn c_close_and_return() -> anyhow::Result<()> {
         ensure!(now >= seen + 8, "ticks produced while away are on the screen: {seen} -> {now}");
 
         // Stop it; its output holds every tick once, in order, including those from while away.
-        follower.client().input(run, &ctrl('c'))?;
+        follower.client().interrupt_run(notebook.document, run)?;
         let finished = follower.finished(run, RUN)?;
         ensure!(finished.status == RunStatus::Interrupted, "{:?}", finished.status);
         let lines = follower.output(run)?;
@@ -426,18 +429,33 @@ fn e_repl() -> anyhow::Result<()> {
     })
 }
 
-/// Scenario F (spec §18): Ctrl-C in a live `ping -t localhost` ends the program, the run shows
-/// Interrupted, and the kernel is idle with its working directory and variables intact.
+/// Scenario F with the interrupt request the GUI sends for an empty editor's Ctrl-C (spec §3.5).
 fn f_interrupt() -> anyhow::Result<()> {
+    interrupt_ping("scenf", false)
+}
+
+/// Scenario F as written (spec §18): Ctrl-C pressed in the live cell is a key event.
+fn f_ctrl_c_key() -> anyhow::Result<()> {
+    interrupt_ping("scenk", true)
+}
+
+/// Scenario F (spec §18): Ctrl-C in a live `ping -t localhost` ends the program, the run shows
+/// Interrupted, and the kernel is idle with its working directory and variables intact. `key`:
+/// Ctrl-C is a key event of the live cell, else the daemon's interrupt request.
+fn interrupt_ping(tag: &str, key: bool) -> anyhow::Result<()> {
     let dir = tempfile::Builder::new().prefix("scen-").tempdir()?;
-    with_default_notebook("scenf", |_, follower, notebook| {
+    with_default_notebook(tag, |_, follower, notebook| {
         run_to_end(follower, notebook, "$marker = 4242")?;
         run_to_end(follower, notebook, &enter(dir.path()))?;
         let ping = submit(follower, notebook.document, "ping -t localhost")?;
         running(follower, ping)?;
         follower.watch(ping)?;
         follower.until("a reply", RUN, |f| f.screen_text(ping).contains("Reply from"))?;
-        follower.client().input(ping, &ctrl('c'))?;
+        if key {
+            follower.client().input(ping, &ctrl('c'))?;
+        } else {
+            follower.client().interrupt_run(notebook.document, ping)?;
+        }
         let ended = follower.finished(ping, RUN)?;
         ensure!(ended.status == RunStatus::Interrupted, "{:?}", ended.status);
         idle(follower, notebook)?;
