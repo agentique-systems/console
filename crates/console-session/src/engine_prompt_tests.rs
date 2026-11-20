@@ -339,6 +339,22 @@ fn type_ahead_shifts_no_runs_output() {
     assert!(world.background().contains(&"ahead".to_owned()), "{:?}", world.background());
 }
 
+/// A cmd or PowerShell run whose program waits for input, with the run's echo still on the
+/// screen, keeps its output however long it waits: no background burst ends there.
+#[test]
+fn a_run_that_waits_before_its_echo_is_seen_keeps_its_output() {
+    let shell = Shell::new(PS);
+    let mut world = shell.ready();
+    let run = world.submit_text("Read-Host");
+    world.pty(b"Read-Host\r\nck-question ");
+    world.tick(5_000);
+    world.pty(b"y\r\nck-after\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
+    assert_eq!(world.run_lines(run), ["ck-question y", "ck-after"]);
+    assert!(world.background().is_empty(), "{:?}", world.background());
+}
+
 /// A shell without bracketed paste (cmd) gets multi-line text one line at a time, each at its
 /// next prompt, as a user types it; the run ends at the prompt after its last line, and its
 /// output is the output of each line without the prompts and echoes between them.

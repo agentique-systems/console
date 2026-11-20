@@ -1431,9 +1431,12 @@ impl<S: VtScreen> Engine<S> {
                     self.pending.pop_front();
                     self.pending_taken = 0;
                 }
+                // A Prompt-level run typed and waiting for its echo is no background burst: its
+                // screen stays whole until the echo says whose lines they are.
+                let typed = matches!(self.echo, Echo::Waiting { attribute: Some(_), .. });
                 match self.sink {
                     Sink::Run(_) if emulator.modes().alt_screen => self.live.alternate = true,
-                    Sink::Background => {
+                    Sink::Background if !typed => {
                         self.burst_open = true;
                         self.background_fed = true;
                     }
