@@ -17,7 +17,7 @@ use console_ui::editor::{self, EditorEvent, HistoryPage, InputEditor, Prompt};
 use console_ui::keys::{self, LiveInput, LiveInputEvent};
 use gpui::{
     App, Bounds, Context, Entity, Focusable, Render, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    WindowBounds, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
 use serde_json::json;
 
@@ -95,7 +95,8 @@ pub(crate) fn run(args: AppArgs) -> Result<(), String> {
     gpui_platform::application().run(move |cx: &mut App| {
         editor::init(cx);
         keys::init(cx);
-        let bounds = Bounds::centered(None, size(px(780.), px(560.)), cx);
+        // At the top of the 800 × 600 desktop, clear of the taskbar.
+        let bounds = Bounds::new(point(px(10.), px(0.)), size(px(780.), px(540.)));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some(TITLE.into()), ..Default::default() }),

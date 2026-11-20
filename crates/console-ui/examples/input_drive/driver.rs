@@ -629,23 +629,43 @@ impl Session {
     }
 }
 
-/// Candidate windows near the caret: a new visible window that is not the app's, whose top-left
-/// corner is within 250 px horizontally and from 60 px above to 150 px below the caret.
-fn candidates_near(caret: Option<[f64; 4]>, windows: &[TopWindow], app: HWND) -> Value {
+/// The input method's windows: visible top-level windows of other processes that are not as
+/// large as a desktop or taskbar (the modern input methods keep their candidate window in a
+/// shared host process, so it need not be new).
+fn input_method_windows(app_pid: u32) -> Vec<TopWindow> {
+    screen::top_level_windows()
+        .into_iter()
+        .filter(|window| window.visible && window.pid != app_pid)
+        .filter(|window| {
+            let (width, height) =
+                (window.rect[2] - window.rect[0], window.rect[3] - window.rect[1]);
+            width > 0 && height > 0 && width < 700 && height < 400
+        })
+        .collect()
+}
+
+/// A candidate window at the caret: its left edge within 250 px of the caret, and its top
+/// within 60 px above to 150 px below the caret's bottom, or its bottom within 60 px of the
+/// caret's top (an input method opens the list above the caret when there is no room below).
+fn candidates_near(caret: Option<[f64; 4]>, windows: &[TopWindow]) -> Value {
     let mut found = Vec::new();
     let mut near = false;
-    for window in windows.iter().filter(|window| window.hwnd != app.0 as isize) {
-        let (dx, dy) = match caret {
-            Some(caret) => {
-                (f64::from(window.rect[0]) - caret[0], f64::from(window.rect[1]) - caret[3])
-            }
-            None => (f64::NAN, f64::NAN),
+    for window in windows {
+        let (dx, below, above) = match caret {
+            Some(caret) => (
+                f64::from(window.rect[0]) - caret[0],
+                f64::from(window.rect[1]) - caret[3],
+                caret[1] - f64::from(window.rect[3]),
+            ),
+            None => (f64::NAN, f64::NAN, f64::NAN),
         };
-        let close = dx.abs() <= 250.0 && (-60.0..=150.0).contains(&dy);
+        let close = dx.abs() <= 250.0
+            && ((-60.0..=150.0).contains(&below) || (-10.0..=60.0).contains(&above));
         near |= close;
         let mut entry = window.json();
         entry["dx_from_caret"] = json!(dx);
-        entry["dy_below_caret"] = json!(dy);
+        entry["dy_below_caret"] = json!(below);
+        entry["dy_above_caret"] = json!(above);
         entry["near_caret"] = json!(close);
         found.push(entry);
     }
@@ -1052,7 +1072,7 @@ fn case_emoji_panel(driver: &Driver) -> Result<Outcome, String> {
     let before = screen::top_level_windows();
     session.chord(&[LWIN], PERIOD);
     // The panel's first start on a fresh desktop is slow.
-    sleep(Duration::from_millis(6000));
+    sleep(Duration::from_millis(10000));
     session.screenshot("open");
     let appeared = screen::new_or_moved(&before, &screen::top_level_windows());
     session.tap(ENTER);
@@ -1220,7 +1240,7 @@ fn case_ime(driver: &Driver, case: &ImeCase, area: Area) -> Result<Outcome, Stri
     let ime = session.set_ime(case.conversion);
     session.settle();
     let start = session.count();
-    let before = screen::top_level_windows();
+    let app_pid = session.child.id();
     for c in case.typing.chars() {
         if let Some((scan, _)) = us_key(c) {
             session.tap(sc(scan));
@@ -1230,13 +1250,13 @@ fn case_ime(driver: &Driver, case: &ImeCase, area: Area) -> Result<Outcome, Stri
     sleep(Duration::from_millis(400));
     session.screenshot("composing");
     let caret = session.system_caret();
-    let mut windows = screen::new_or_moved(&before, &screen::top_level_windows());
+    let mut windows = input_method_windows(app_pid);
     if let Some(convert) = case.convert {
         session.tap(convert);
         session.settle();
         sleep(Duration::from_millis(600));
         session.screenshot("converted");
-        windows = screen::new_or_moved(&before, &screen::top_level_windows());
+        windows.extend(input_method_windows(app_pid));
     }
     session.tap(case.commit);
     session.settle();
@@ -1300,7 +1320,7 @@ fn case_ime(driver: &Driver, case: &ImeCase, area: Area) -> Result<Outcome, Stri
         }
     }
     if case.candidates {
-        let placement = candidates_near(caret, &windows, session.hwnd);
+        let placement = candidates_near(caret, &windows);
         checks.check(
             "candidate window at the caret (system caret)",
             placement["near"] == true,
