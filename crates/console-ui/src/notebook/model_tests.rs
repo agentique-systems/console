@@ -78,6 +78,7 @@ impl Daemon {
             state,
             size: TerminalSize::new(80, 24).unwrap(),
             cwd: Some(EnvPath::Host(PathBuf::from("C:\\src"))),
+            fallback_run: None,
         })
     }
 
