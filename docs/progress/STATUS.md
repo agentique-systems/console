@@ -43,14 +43,15 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 | M2-11 flood speed (credit on write, chunk v2 append in place) | review APPROVE_WITH_FOLLOWUPS → round 1 accepted; M-08 38.5 MB/s (was 29; target 50); **merged** |
 | M2-12 clipboard and keys end to end | reviews CHANGES_REQUIRED ×3 (type-ahead allow, click hijack, activation click) → accepted round 3; **merged** |
 | M2-04 palette | briefed; dispatch after trial build 3 (memory: ≤ 2 local watchers) |
-| M2-13 Git Bash Prompt-level fixes | working |
+| M2-13 Git Bash Prompt-level fixes | **merged** (f6cb5cd): resizes kept apart from pastes bash has not taken, readline woken (space, backspace) before the first paste after a resize — `[200~` measured 1/32 before, 0 after; a redrawn prompt is no output cell (6 stray cells in 50 runs before, 0 after); Windows 122/122 targeted |
 
-**Main (2026-11-20 evening):** `lead-int3` at 727508c merged after all four gates passed
-(windows ci 2718, windows ci --gui 493, linux ci 2510, linux ci --gui 488). First runs after the AWS
-outage found a store-thread panic (Tokio timeout made outside its runtime) and test bugs, all
-fixed. Since then on `lead-int3`: M2-02's restart fix (a second restart or a resize during a
-restart stopped the daemon). In progress: M2-13 Git Bash fixes (`[200~` in commands when a resize
-meets a paste; the redrawn prompt became an output cell). Trial build 3 after M2-13.
+**Main (2026-11-20 evening):** f6cb5cd. `lead-int3` merged twice after green gates: 727508c
+(windows ci 2718, ci --gui 493, linux ci 2510, ci --gui 488) and 73af240 (linux ci 2519, windows ci
+2727; GUI crates unchanged). First runs after the AWS outage found a store-thread panic (Tokio
+timeout made outside its runtime) and test bugs, all fixed. Then: M2-02's restart race (a resize
+or a second restart during a restart stopped the daemon) and M2-13's Git Bash fixes. Trial build 3
+building. The PC ran short of memory (the human was using it): at most two local watchers, no
+local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
 ## Trial build (current): 2 (2026-11-20)
 
