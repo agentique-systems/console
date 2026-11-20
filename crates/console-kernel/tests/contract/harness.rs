@@ -57,71 +57,6 @@ pub struct Shell {
     pub env: Vec<(String, String)>,
 }
 
-/// Reads the files of the PowerShell installation `kind` uses once per machine, before the
-/// first test with that shell starts, so that start and first completion are not timed against
-/// a disposable builder's disk.
-///
-/// A builder's volume is restored lazily from its image: the first read of each block is a
-/// network fetch (measured 2026-11-18: 17 MiB of Windows PowerShell 5.1 in 12 s and 283 MiB of
-/// PowerShell 7 in 55 s, then 0.7 s per start; `docs/progress/spikes/K.md`, "Cold start"). The
-/// tests run as separate processes, so one reads at a time (a lock file in the temporary
-/// directory) and the others wait for its marker, instead of fetching blocks side by side.
-/// Only on a builder (every farm job sets `CONSOLE_DEV_CACHE`): a developer's machine has the
-/// files local already and is spared the read. The files are only read; nothing about the shell
-/// or the kernel changes. To be replaced by hydrating the volume at boot (STATUS follow-up).
-fn warm_shell_files(kind: ShellKind) {
-    fn read_tree(dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                read_tree(&path);
-            } else {
-                let _ = std::fs::read(&path);
-            }
-        }
-    }
-    let root =
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
-    let (name, trees) = match kind {
-        ShellKind::WindowsPowerShell => (
-            "windows-powershell",
-            vec![
-                root.join("System32\\WindowsPowerShell"),
-                root.join("Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation"),
-                PathBuf::from("C:\\Program Files\\WindowsPowerShell"),
-            ],
-        ),
-        ShellKind::Pwsh => ("pwsh", vec![PathBuf::from("C:\\Program Files\\PowerShell")]),
-        _ => return,
-    };
-    let done = std::env::temp_dir().join(format!("console-kernel-tests-warm-{name}.done"));
-    let lock = std::env::temp_dir().join("console-kernel-tests-warm.lock");
-    // A reader that never finishes ends the wait.
-    let until = Instant::now() + Duration::from_secs(240);
-    while !done.exists() && Instant::now() < until {
-        if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
-            for tree in &trees {
-                read_tree(tree);
-            }
-            let _ = std::fs::write(&done, b"");
-            let _ = std::fs::remove_file(&lock);
-        } else {
-            // A lock older than any reader needs belongs to a killed process (builders are
-            // reused between runs).
-            let stale = std::fs::metadata(&lock)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|time| time.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(150));
-            if stale {
-                let _ = std::fs::remove_file(&lock);
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-}
-
 impl Shell {
     /// Finds `kind` with a Full-level kernel on this machine, or prints a visible skip reason
     /// and returns `None`.
@@ -157,12 +92,7 @@ impl Shell {
             env.push(("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT".into(), "1".into()));
         }
         match found {
-            Some(program) => {
-                if windows() && std::env::var_os("CONSOLE_DEV_CACHE").is_some() {
-                    warm_shell_files(kind);
-                }
-                Some(Shell { kind, program, relay: None, env })
-            }
+            Some(program) => Some(Shell { kind, program, relay: None, env }),
             None => {
                 eprintln!("SKIP {test}: {} is not installed on this machine", kind.name());
                 None
@@ -260,9 +190,11 @@ pub enum Home {
 
 /// What everything the terminal wrote is kept in.
 #[derive(Default)]
-struct Screen {
-    bytes: Vec<u8>,
-    ended: bool,
+pub struct Screen {
+    /// The bytes, in order.
+    pub bytes: Vec<u8>,
+    /// The terminal's output ended.
+    pub ended: bool,
 }
 
 /// Everything the shell wrote to the channel, as `(when, line)`.
@@ -272,22 +204,25 @@ struct Lines {
     ended: bool,
 }
 
-struct Shared<T> {
+/// A value with a condition variable for those who wait for it to change.
+pub struct Shared<T> {
     state: Mutex<T>,
     changed: Condvar,
 }
 
 impl<T> Shared<T> {
-    fn new(value: T) -> Arc<Shared<T>> {
+    /// A new shared value.
+    pub fn new(value: T) -> Arc<Shared<T>> {
         Arc::new(Shared { state: Mutex::new(value), changed: Condvar::new() })
     }
 
-    fn lock(&self) -> MutexGuard<'_, T> {
+    /// Locks the value.
+    pub fn lock(&self) -> MutexGuard<'_, T> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Waits until `ready` holds, up to `timeout`; returns the guard and whether it held.
-    fn wait_until(
+    pub fn wait_until(
         &self,
         timeout: Duration,
         mut ready: impl FnMut(&T) -> bool,
@@ -409,7 +344,7 @@ pub fn powershell_profile(kind: ShellKind, home: &Path) -> PathBuf {
 /// own variables, without the agent's process-scope execution policy (so that PowerShell runs
 /// under the machine's real policy, COMMON "execution policy"), without PowerShell's module
 /// path (each PowerShell computes its own), and with a hermetic home where asked.
-fn environment(home: Option<&Path>) -> Vec<(String, String)> {
+pub fn environment(home: Option<&Path>) -> Vec<(String, String)> {
     let dropped = |name: &str| {
         let upper = name.to_ascii_uppercase();
         upper.starts_with("CONSOLE_")
@@ -507,7 +442,7 @@ impl Kernel {
         let mut plan = plan(&BootstrapRequest {
             spec: &spec,
             base_env: &base,
-            channel: &names,
+            channel: Some(&names),
             integration_dir: integration.path(),
             // The test relay stands in for descriptors: bash then gets its POSIX plan.
             windows: windows() && shell.relay.is_none(),
@@ -851,7 +786,7 @@ fn replies(bytes: &[u8], new_from: usize) -> Vec<&'static [u8]> {
 
 /// Reads the terminal to its end on a thread, answering the queries of [`QUERIES`], also those
 /// in the start-up sequence the reader hands out separately.
-fn capture_screen(
+pub fn capture_screen(
     mut reader: PtyReader,
     screen: Arc<Shared<Screen>>,
     input: Arc<Mutex<PtyWriter>>,

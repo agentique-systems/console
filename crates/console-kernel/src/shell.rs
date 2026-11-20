@@ -1,25 +1,28 @@
-//! The shells this crate has a kernel for (spec §4.2: Full level for PowerShell 7, Windows
-//! PowerShell 5.1, bash, zsh, and fish; §13.1 rule 5: integration is per shell, not per OS).
+//! The shells this crate integrates (spec §4.2: Full level for PowerShell 7, Windows PowerShell
+//! 5.1, bash, zsh, and fish; Prompt level for cmd.exe and for the shells where Full fails Spike
+//! K, ADR-102; §13.1 rule 5: integration is per shell, not per OS).
 
-/// A shell with a Full-level kernel bootstrap.
+/// A shell Console has an integration for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShellKind {
     /// PowerShell 7 (`pwsh`).
     Pwsh,
     /// Windows PowerShell 5.1 (`powershell.exe`).
     WindowsPowerShell,
-    /// bash.
+    /// bash. On a Windows host an MSYS2 or Cygwin build (Git Bash), which runs at Prompt level.
     Bash,
     /// zsh.
     Zsh,
     /// fish.
     Fish,
+    /// The Windows command interpreter (`cmd.exe`): Prompt level only (spec §4.4 table, §13.6).
+    Cmd,
 }
 
 impl ShellKind {
     /// The shell a program is, judged by its file name (`pwsh`, `pwsh.exe`, `/usr/bin/bash`,
-    /// `C:\Program Files\Git\bin\bash.exe`, …; letter case is ignored on the name). `None` for
-    /// any other program, which runs at Raw level (spec §4.2).
+    /// `C:\Program Files\Git\bin\bash.exe`, `C:\Windows\System32\cmd.exe`, …; letter case is
+    /// ignored on the name). `None` for any other program, which runs at Raw level (spec §4.2).
     ///
     /// `System32\bash.exe` (and `Sysnative`, `SysWOW64`) is the WSL launcher, not a bash, and
     /// is `None` (WSL2 kernels go through the WSL agent, spec §6.10).
@@ -38,6 +41,7 @@ impl ShellKind {
             "bash" => Some(ShellKind::Bash),
             "zsh" => Some(ShellKind::Zsh),
             "fish" => Some(ShellKind::Fish),
+            "cmd" => Some(ShellKind::Cmd),
             _ => None,
         }
     }
@@ -50,6 +54,7 @@ impl ShellKind {
             ShellKind::Bash => "bash",
             ShellKind::Zsh => "zsh",
             ShellKind::Fish => "fish",
+            ShellKind::Cmd => "cmd",
         }
     }
 }
@@ -74,9 +79,11 @@ mod tests {
             ("/opt/homebrew/bin/fish", Some(ShellKind::Fish)),
             ("C:\\Windows\\System32\\bash.exe", None),
             ("C:/Windows/Sysnative/BASH.EXE", None),
-            ("C:\\Windows\\System32\\cmd.exe", None),
+            ("C:\\Windows\\System32\\cmd.exe", Some(ShellKind::Cmd)),
+            ("C:\\WINDOWS\\system32\\CMD.EXE", Some(ShellKind::Cmd)),
             ("/usr/bin/python3", None),
             ("bashful", None),
+            ("cmdlet.exe", None),
         ] {
             assert_eq!(ShellKind::detect(program), kind, "{program}");
         }

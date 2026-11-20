@@ -1,6 +1,8 @@
 //! The kernel process in its pseudoterminal, contained (spec §6.3, §6.7): a Job Object with
 //! ConPTY on Windows, its own session and process group on POSIX (`console_pty`), and, for a
-//! Full-level kernel, its kernel channel (spec §4.3, K-0).
+//! Full-level kernel, its kernel channel (spec §4.3, K-0). A Prompt-level kernel (cmd.exe, Git
+//! Bash) is started from its plan without a channel; the host types its runs into the terminal
+//! through the writer (spec §4.2).
 //!
 //! Four threads serve one kernel, and none of them polls:
 //!
@@ -41,7 +43,7 @@ use console_kernel::{BootstrapRequest, ChannelNames, LineReader, MessageError};
 use console_platform::fs::{create_private_dir_all, write_atomic};
 use console_platform::procenv::{self, EnvBlock, LoginEnv, LoginEnvOptions, SessionIdentity};
 use console_pty::{InheritedPipe, Pty, PtyBackend, PtyError, PtySize, SpawnSpec};
-use console_session::{KernelChannel, WriteCredit};
+use console_session::{Integration, KernelChannel, WriteCredit};
 use tokio::sync::mpsc;
 
 /// Largest chunk the reader hands over.
@@ -98,10 +100,20 @@ pub enum ChannelEvent {
     Closed(u64),
 }
 
+/// What a write is, for what happens once its bytes are written.
+enum Written {
+    /// An input event: its credit returns to the engine.
+    Input(WriteCredit),
+    /// Replies to the program's queries, counted in [`MAX_QUEUED_REPLIES`].
+    Reply,
+    /// A run's text typed into a Prompt-level shell.
+    Typed,
+}
+
 /// One write for the writer thread.
 struct WriteJob {
     bytes: Vec<u8>,
-    credit: Option<WriteCredit>,
+    kind: Written,
 }
 
 /// One job for the channel writer.
@@ -238,19 +250,38 @@ fn windows() -> bool {
     std::env::consts::OS == "windows"
 }
 
-/// A kernel started with its channel: what [`spawn`] starts, and the host's ends of the pipes.
-struct Prepared {
-    spec: SpawnSpec,
+/// A Full-level kernel's channel: the ends the shell inherits, and the host's ends.
+struct ChannelEnds {
     inherited: Vec<InheritedPipe>,
     to_shell: PipeWriter,
     from_shell: PipeReader,
 }
 
-/// The bootstrap plan of a Full-level launch (spec §4.4, `console_kernel::plan`) with a fresh
-/// channel, its files written. `None` when the launch has no plan (another program, arguments
-/// that would replace the loop, a POSIX shell on Windows) or the files cannot be written: the
-/// kernel is then started as the launch says, without integration, and the session runs at Raw
-/// level (spec §4.2).
+/// A kernel started with its integration: what [`spawn`] starts, how it is integrated, and the
+/// channel of a Full-level one.
+struct Prepared {
+    spec: SpawnSpec,
+    integration: Integration,
+    channel: Option<ChannelEnds>,
+}
+
+/// A fresh kernel channel: two anonymous pipes, the shell's ends inheritable.
+fn channel_ends() -> Option<ChannelEnds> {
+    let (from_host_read, to_shell) = console_pty::anonymous_pipe().ok()?;
+    let (from_shell, to_host_write) = console_pty::anonymous_pipe().ok()?;
+    let inherited = vec![
+        InheritedPipe::reader(from_host_read).ok()?,
+        InheritedPipe::writer(to_host_write).ok()?,
+    ];
+    Some(ChannelEnds { inherited, to_shell, from_shell })
+}
+
+/// The bootstrap plan of a Full- or Prompt-level launch (spec §4.2, §4.4, `console_kernel::plan`)
+/// with its files written and, at Full level, a fresh channel. A Full-level launch of a shell
+/// that has only a Prompt level on this host (cmd.exe, Git Bash) gets its Prompt-level plan.
+/// `None` when the launch has no plan (another program, arguments that would replace the loop)
+/// or the files cannot be written: the kernel is then started as the launch says, without
+/// integration, and the session runs at Raw level (spec §4.2).
 fn prepare(
     launch: &LaunchSpec,
     env: Vec<(OsString, OsString)>,
@@ -258,14 +289,11 @@ fn prepare(
     size: TerminalSize,
     integration_dir: Option<&Path>,
 ) -> Option<Prepared> {
-    let (from_host_read, to_shell) = console_pty::anonymous_pipe().ok()?;
-    let (from_shell, to_host_write) = console_pty::anonymous_pipe().ok()?;
-    let inherited = vec![
-        InheritedPipe::reader(from_host_read).ok()?,
-        InheritedPipe::writer(to_host_write).ok()?,
-    ];
-    let names =
-        ChannelNames { from_host: inherited[0].child_name(), to_host: inherited[1].child_name() };
+    let ends = if launch.level == KernelLevel::Full { Some(channel_ends()?) } else { None };
+    let names = ends.as_ref().map(|ends| ChannelNames {
+        from_host: ends.inherited[0].child_name(),
+        to_host: ends.inherited[1].child_name(),
+    });
     // The plan works on text; a variable that is not text passes through as it is, unless it
     // is one the plan sets itself.
     let (mut text, mut other) = (Vec::new(), Vec::new());
@@ -283,14 +311,26 @@ fn prepare(
     let request = BootstrapRequest {
         spec: launch,
         base_env: &text,
-        channel: &names,
+        channel: names.as_ref(),
         integration_dir: dir,
         windows: windows(),
     };
     let plan = match console_kernel::plan(&request) {
         Ok(plan) => plan,
         Err(error) => {
-            tracing::info!(%error, "no Full-level integration for this launch");
+            tracing::info!(%error, "no integration for this launch");
+            return None;
+        }
+    };
+    let (integration, channel) = match (plan.level, plan.prompt) {
+        (KernelLevel::Full, prompt) => {
+            let channel = KernelChannel { rebind: windows(), prompt };
+            (Integration::Full(channel), ends)
+        }
+        // A Prompt-level plan has no channel: the pipes made for a Full-level launch go.
+        (_, Some(markers)) => (Integration::Prompt(markers), None),
+        (_, None) => {
+            tracing::warn!("a Prompt-level plan without prompt markers");
             return None;
         }
     };
@@ -319,17 +359,17 @@ fn prepare(
         env,
         size: PtySize::new(size.cols(), size.rows()),
     };
-    Some(Prepared { spec, inherited, to_shell, from_shell })
+    Some(Prepared { spec, integration, channel })
 }
 
-/// Starts `launch` in a pseudoterminal of `size` and the threads that serve it. A Full-level
-/// launch gets its kernel channel when it has a bootstrap plan; the second value says so (see
-/// `console_session::Engine::spawned`).
+/// Starts `launch` in a pseudoterminal of `size` and the threads that serve it. A Full- or
+/// Prompt-level launch gets its integration when it has a bootstrap plan (a Full-level one its
+/// kernel channel); the second value says how (see `console_session::Engine::spawned`).
 pub fn spawn(
     launch: &LaunchSpec,
     size: TerminalSize,
     context: SpawnContext<'_>,
-) -> Result<(Kernel, Option<KernelChannel>), FailureReason> {
+) -> Result<(Kernel, Option<Integration>), FailureReason> {
     if launch.env != ExecEnv::Host {
         // WSL2 kernels run through the WSL agent (spec §6.10, M3).
         return Err(FailureReason::EnvironmentUnavailable);
@@ -341,19 +381,23 @@ pub fn spawn(
     };
     let program = program(launch)?;
     let env = environment(launch, context.kernel_session)?;
-    let prepared = if launch.level == KernelLevel::Full {
-        prepare(launch, env.clone(), cwd.clone(), size, context.integration_dir)
-    } else {
+    let prepared = if launch.level == KernelLevel::Raw {
         None
+    } else {
+        prepare(launch, env.clone(), cwd.clone(), size, context.integration_dir)
     };
     let backend = backend().map_err(|error| {
         tracing::warn!(%error, "no pseudoterminal backend");
         FailureReason::HostUnavailable
     })?;
     let degraded = backend.is_degraded();
-    let (spec, inherited, ends) = match prepared {
-        Some(Prepared { spec, inherited, to_shell, from_shell }) => {
-            (spec, inherited, Some((to_shell, from_shell)))
+    let (spec, inherited, ends, integration) = match prepared {
+        Some(Prepared { spec, integration, channel: Some(channel) }) => {
+            let ChannelEnds { inherited, to_shell, from_shell } = channel;
+            (spec, inherited, Some((to_shell, from_shell)), Some(integration))
+        }
+        Some(Prepared { spec, integration, channel: None }) => {
+            (spec, Vec::new(), None, Some(integration))
         }
         None => {
             let spec = SpawnSpec {
@@ -363,7 +407,7 @@ pub fn spawn(
                 env,
                 size: PtySize::new(size.cols(), size.rows()),
             };
-            (spec, Vec::new(), None)
+            (spec, Vec::new(), None, None)
         }
     };
     let (pty, reader, writer) =
@@ -371,7 +415,7 @@ pub fn spawn(
             tracing::warn!(%error, "the kernel could not be started");
             failure(&error)
         })?;
-    tracing::info!(pid = pty.pid(), degraded, channel = ends.is_some(), "kernel started");
+    tracing::info!(pid = pty.pid(), degraded, ?integration, "kernel started");
     let pty = Arc::new(pty);
     let queued_replies = Arc::new(AtomicU64::new(0));
 
@@ -416,11 +460,7 @@ pub fn spawn(
         }
         return Err(FailureReason::Other);
     }
-    let kernel_channel = channel.as_ref().map(|_| KernelChannel { rebind: windows() });
-    Ok((
-        Kernel { pty, writer: jobs, interrupts, queued_replies, degraded, channel },
-        kernel_channel,
-    ))
+    Ok((Kernel { pty, writer: jobs, interrupts, queued_replies, degraded, channel }, integration))
 }
 
 fn read_loop(mut reader: console_pty::PtyReader, output: &mpsc::Sender<Output>) {
@@ -475,14 +515,15 @@ fn write_loop(
                 }
             }
         }
-        match job.credit {
+        match job.kind {
             // Written, or dropped because the terminal is gone: consumed either way.
-            Some(credit) => {
+            Written::Input(credit) => {
                 let _ = events.send(Event::Written(credit));
             }
-            None => {
+            Written::Reply => {
                 queued_replies.fetch_sub(job.bytes.len() as u64, Ordering::Relaxed);
             }
+            Written::Typed => {}
         }
     }
 }
@@ -603,16 +644,27 @@ impl Kernel {
     /// Queues `bytes` for the pseudoterminal. Replies (no credit) beyond
     /// [`MAX_QUEUED_REPLIES`] are dropped.
     pub fn write(&self, bytes: Vec<u8>, credit: Option<WriteCredit>) {
-        if credit.is_none() {
-            let len = bytes.len() as u64;
-            if self.queued_replies.load(Ordering::Relaxed) + len > MAX_QUEUED_REPLIES {
-                tracing::debug!(bytes = len, "replies are not read by the program; dropped");
-                return;
+        let kind = match credit {
+            Some(credit) => Written::Input(credit),
+            None => {
+                let len = bytes.len() as u64;
+                if self.queued_replies.load(Ordering::Relaxed) + len > MAX_QUEUED_REPLIES {
+                    tracing::debug!(bytes = len, "replies are not read by the program; dropped");
+                    return;
+                }
+                self.queued_replies.fetch_add(len, Ordering::Relaxed);
+                Written::Reply
             }
-            self.queued_replies.fetch_add(len, Ordering::Relaxed);
-        }
+        };
         // The writer thread lives as long as this kernel.
-        let _ = self.writer.send(WriteJob { bytes, credit });
+        let _ = self.writer.send(WriteJob { bytes, kind });
+    }
+
+    /// Queues a run's text, typed into a Prompt-level shell, for the pseudoterminal, in order
+    /// with every other write; never dropped (it is bounded by the size of a run's text).
+    pub fn type_text(&self, bytes: Vec<u8>) {
+        // The writer thread lives as long as this kernel.
+        let _ = self.writer.send(WriteJob { bytes, kind: Written::Typed });
     }
 
     /// Resizes the pseudoterminal.

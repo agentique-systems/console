@@ -52,6 +52,11 @@ harness = false
 name = "full"
 harness = false
 
+# Prompt-level kernels through the real binary: cmd.exe and Git Bash (Windows).
+[[test]]
+name = "prompt"
+harness = false
+
 # Spike H load and measurement tests (EC2 only).
 [[test]]
 name = "load"

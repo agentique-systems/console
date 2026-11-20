@@ -10,6 +10,7 @@ mod fishprobe;
 mod harness;
 mod msys;
 mod probe;
+mod prompt;
 mod suite;
 mod tools;
 

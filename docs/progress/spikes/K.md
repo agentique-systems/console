@@ -833,8 +833,10 @@ before starting anything took 11.8 s for 17 MiB (`System32\WindowsPowerShell`) a
 it is not the module-analysis cache; the completion code is not on the path (the kernel
 answers in about the shell's own `TabExpansion2` time).
 
-Fix for the tests: the harness reads each Windows shell's installation once before the first
-start (`warm_shell_files`). The image-side fix is in the M0-25 report.
+Fix for the tests: the harness read each Windows shell's installation once before the first
+start (`warm_shell_files`), until the Windows image hydrated the shell trees at boot (M1-06);
+the pre-read is gone since M1-10 (both PowerShell completion tests passed on the first run of a
+freshly launched builder, see "Prompt level (M1-10)").
 
 For M1: a first completion on cold storage can take tens of seconds. The spec's completion
 deadline is 150 ms with "a late answer is discarded" (§4.8); the daemon must apply the
@@ -926,3 +928,169 @@ for the kernels themselves.
   history only. On POSIX a .NET named mutex is local to
   the Unix session (PSReadLine's lock does not exclude another terminal either); the kernel
   takes the same lock as PSReadLine there.
+
+* **A late Ctrl-C (M1-10 review round 4).** Contract test `interrupt_at_the_end_of_a_run`
+  failed now and then (Windows PowerShell 5.1, a Ctrl-C 15 ms after a 300 ms run's end): the
+  next run ended at once with no output. The console host had made the Ctrl-C a signal (the
+  run had Ctrl-C as a signal, `TreatControlCAsInput` off), and PowerShell's break handler,
+  which stops the pipeline running at that moment, ran only after the next run had been read:
+  it stopped the read step (the run was started and ended empty) or the next run itself. The
+  kernel now takes Ctrl-C as a key from the moment the run's pipeline ends (the first thing its
+  prompt does) and says `ready` only 100 ms *(tunable)* after that: a late stop lands in that
+  wait, where it only starts the read step again; the next run is read after it. A Ctrl-C
+  typed in that wait is a key, discarded at the next run like other type-ahead.
+
+## Prompt level (M1-10)
+
+cmd.exe and Git Bash (any MSYS2 or Cygwin bash on a Windows host) run at **Prompt** level
+(ADR-102), and a Full-level PowerShell whose kernel does not start continues at Prompt level
+before Raw (spec §4.2). Code: the prompt markers in `src/marker.rs`, the plans in
+`src/bootstrap.rs`, `src/scripts/prompt.bash`, the Prompt prompt of `kernel.ps1` (`$toPrompt`),
+the host side in `crates/console-session/src/engine_prompt.rs`. Tests: `tests/contract/prompt.rs`
+(the shells from their plans in the pinned ConPTY, bytes printed as evidence),
+`apps/console-host/tests/prompt.rs` and `full.rs` (through the host binary),
+`engine_prompt_tests.rs` (the engine).
+
+**Markers** (OSC 7711, no per-run token, so unverified, spec §4.9): `A;STATUS;DISCARDED;NONCE`
+first in every prompt (the status of the line before, empty for cmd; type-ahead the prompt
+dropped), the directory as OSC 9;9, `B;NONCE` last in the prompt, and (Git Bash) `C;NONCE`
+first in `PS0`. NONCE (32 hex digits) is made by the integration for the session and kept where
+no program the shell starts can read it (bash: variables never exported, which `PS1`/`PS0` only
+name, made with allexport and xtrace off, also when `SHELLOPTS` turned them on, and `A` made
+the same way; PowerShell: the global state); the host learns it from the first prompt that
+settles and takes no marker without it as a boundary. cmd has none: its `PROMPT` is in every
+program's environment. A PowerShell transcript (often on by Group Policy) records the prompt
+text with `B;NONCE` in it (the prompt function returns it); `A` is written with
+`[Console]::Write` and is not in the transcript, so printing a transcript forges no prompt
+today (a `B` alone is no boundary); a later change that moves `A` into the returned text would
+change that. A program that reads the transcript file learns the nonce, like one that reads the
+shell's variables.
+
+| Shell | How the prompt is marked | Status | Echo of the typed line | Type-ahead |
+|---|---|---|---|---|
+| cmd.exe | `PROMPT` in the launch environment wraps the user's (default `$P$G`); `/k <System32>\chcp.com 65001` (Console's own text, no file) | none (`Unknown`, §3.4) | the run's output starts at the first line that ends with the typed line | read by cmd right after its prompt, which therefore never settles: the line runs as part of the run it was typed into |
+| Git Bash | `--rcfile prompt.bash`: loads the user's files (login files when asked), `PROMPT_COMMAND` first keeps `$?`, last drops type-ahead and makes `A` and the directory (`cygpath -w`, only after a `cd`); `PS1` starts with `A` and ends with `B`; `PS0` starts with `C`; bracketed paste on; `chcp.com 65001` once | `$?` | everything up to `C`; without `C` (a line bash did not run) only lines that end with the typed text | dropped and counted at the next prompt |
+| PowerShell (kernel did not start) | the kernel wraps the user's `prompt` (no channel, a closed one, or a language mode that forbids the kernel); the prompt text is made before `A` | `$?` and a native program's `$LASTEXITCODE`, as for an end marker | as cmd (PSReadLine draws the line) | dropped and counted, except after a kernel let go of a channel that ended (the session may be at Raw level) |
+
+**Whose prompt, and when to type** (review rounds 1 and 2). A cmd prompt counts once it has
+*settled*: `B` is the last shown text and the terminal shows nothing for 150 ms *(tunable)*;
+escape sequences (the console host's `CSI 6 n`, cursor moves) are not shown text, and the
+prompt's own last line shown again (an in-box ConPTY repaints it on resize) is no other text.
+The first bash or PowerShell prompt counts the same way, and its nonce becomes the session's
+(start-up output that looks like a prompt and is followed by a question teaches nothing; a
+later prompt marker replaces one that has not settled; the wait for the first prompt, with its
+fallback to Raw level, goes on until one counts); later prompts with the nonce count at their
+`B`. A run is typed only at a prompt that counts, after
+150 ms without shown text (after a bash or PowerShell prompt shown text restarts the wait; after
+a cmd prompt only the next prompt does): one bracketed paste and Enter when the shell has
+bracketed paste on (Git Bash), otherwise one line and Enter at a time, the next at the next
+prompt or at the continuation prompt (`More? `, `>> `) once that is the last shown text and the
+terminal is quiet. What the terminal shows from `A` is held: dropped with the prompt, output if
+`B` does not follow within 2 s *(tunable)* or a cmd prompt does not settle. A run whose `C`
+(bash) or echo (cmd, PowerShell) never came ends `Unknown`; one the host interrupted
+`Interrupted`, and so does one a Ctrl-C key it wrote ended (review rounds 3 and 4, also at
+Full level: the status is 130 or STATUS_CONTROL_C_EXIT, or, with no status, the run ended
+within 1 s of the key with no other key after it). `run_started` when the text is
+typed. A run that waits for the prompt is withdrawn by an interrupt (never typed). A prompt
+marked while a Full-level kernel starts no longer ends that start (a profile can print one); it
+is replayed once the host gives up on the kernel (unless text was shown after it), and a shell
+with Prompt level to continue at gets the hello timeout also without a fallback run.
+**Evidence** (EC2 Windows Server 2025, pinned ConPTY, runs `20261120-024009-5dc0`,
+`20261120-025357-9fe9`):
+
+* The pinned ConPTY asks the terminal for the cursor position (`CSI 6 n`) whenever a console
+  program starts to read, and draws the echo at the answered position. cmd's prompt arrives in
+  one piece with the markers in order (`A`, OSC 9;9, prompt text, `B`). PSReadLine redraws the
+  typed line once per character it takes (21 redraws for `Write-Output 'ck-one'`), on one row.
+* Git Bash: readline turns bracketed paste on before every prompt; a pasted two-line text runs
+  as one line with one prompt after it and one `C` per command; the job notice (`[1]+ Done`)
+  comes before the next prompt, inside the next run. Under MSYS2 a Ctrl-C gives `$?` 130 (the
+  status bug of finding 7 was the loop's, fixed in the Linux round): interrupt to prompt 129 ms
+  (probe), interrupt to `run_finished` 206 ms through the host; cmd 9-10 ms.
+* **MSYS2 type-ahead (finding 7's "1 of 15 bytes"):** a timed `read -N 4096 -t 0.001` returns
+  after the first byte (MSYS2 reads the console a byte at a time and the timeout ends the
+  read), so the first version dropped one byte and bash ran the rest (`cho ck-typed-ahead`:
+  command not found). The prompt now reads on while a read gets anything (10 ms timeout).
+* First prompt: cmd 47-137 ms, Git Bash (login shell) 0.8-1.3 s, PowerShell from its Prompt plan
+  0.6-2.6 s.
+* **ConPTY's coordinates.** The host clears its emulator's screen at every prompt (the prompt is
+  not output), while the console host keeps its own buffer. The two agree again because the
+  pinned ConPTY asks the terminal for the cursor position when a program starts to read and
+  the emulator answers. When the host takes no terminal output for a while (no daemon reads:
+  spec §6.5), that query goes unanswered in time, and the console host then draws at its own
+  coordinates: in one test whose daemon did not read for 1.5 s, the next run's echo landed
+  below its output, so the echo was not the first line and stayed in the output. A daemon
+  reads continuously, so this needs a daemon that stops reading while a prompt is drawn; the
+  same clear happens at every Full-level boundary (spec §5.3). Not fixed here; a follow-up in
+  the M1-10 report.
+* Type-ahead through the host: Git Bash drops and counts all of it (22 bytes: `echo
+  'ck-typed-ahead'` and Enter); PowerShell's Prompt-level prompt too (30 bytes:
+  `Write-Output 'ck-typed-ahead'` and Enter).
+* **Round 1** (runs `20261120-041753-ca04`, `20261120-042456-b839`, and the gate in the report):
+  markers as in the table, the nonce in `A` and `B` (bash and PowerShell, also in `C`); first
+  prompt cmd 37 ms, Git Bash 749 ms, pwsh 943 ms, Windows PowerShell 2.4 s. cmd read a line
+  typed ahead into `ping` only after its prompt had been quiet for 150 ms (both runs), so the
+  prompt settled, the line ran as background output between the two runs, and the next run had
+  exactly its own output. A cooked read's echo (`[Console]::ReadLine`, `set /p`, `read`) is
+  drawn with an absolute cursor position at the answered position, and the program's output
+  after it comes before the shell's next prompt marker (probe "read after a forged prompt").
+  Interrupt to `run_finished` through the host: cmd 160 ms (the 150 ms quiet included), Git
+  Bash 227 ms, pwsh 27 ms.
+* **Round 2** (gate runs in the report): a profile that prints a prompt with a nonce and then
+  asks (`read -r -s -p`, `Read-Host -AsSecureString -Prompt`) leaves the session waiting for a
+  prompt that settles; with a 4 s hello timeout it fell back to Raw level, the question in the
+  fallback run, nothing typed. A typed line of 158 characters: cmd's echo and PSReadLine's both
+  wrap as one line and are found. After such a line PSReadLine pads its next redrawn line with
+  blanks to the margin, and the console host continues the run's first output in that wrapped
+  row: echo and output arrived as one line (`Write-Output 'ck-still-works'`, 51 blanks,
+  `ck-still-works`), the run's output went to background output, and the run ended `Unknown`.
+  The host now finds an echo whose blanks end a row and takes the rest of the line as output.
+* **Rounds 3 and 4** (gate runs in the report): Ctrl+C typed into a run as a key (no
+  `interrupt`) ends it `Interrupted` when it ended the program: `ping -t` under PowerShell 7
+  and 5.1 at Full level (M1-08's desktop Scenario F had `Failed` with STATUS_CONTROL_C_EXIT),
+  cmd, Git Bash, and PowerShell at Prompt level; `sleep 600` under bash, zsh, and pwsh on
+  Linux (no 130). The Python REPL takes Ctrl+C and goes on: after `exit()` the run is
+  `Succeeded` (bash, zsh on Linux).
+* A learned nonce seen again on a later prompt is the shell's (review round 4): it is never
+  learned again for the session.
+
+**Known differences at Prompt level** (beyond Full level's):
+
+* Boundaries and status are unverified. bash and PowerShell: a program cannot forge a boundary
+  (the nonce), but anything that reads the shell's variables can, and start-up output that
+  prints a prompt and then reads without showing text (`read -s` without `-p`), or has a
+  silent step after it, can be taken for the first prompt, like cmd's below. Then the shell's
+  own prompts carry another nonce: when one settles while a typed run was never shown taken
+  (bash: no `C` with the learned nonce; PowerShell: no echo) and the learned nonce was never
+  seen on a later prompt, the run ends `Unknown` and the shell's nonce is learned; a PowerShell run whose echo was seen keeps waiting for a prompt with
+  the learned nonce (the host logs "prompt markers with an unknown nonce keep settling"; ending
+  the run's program does not help, ending the session does).
+* A genuine first prompt that never settles (a start-up background job prints within 150 ms
+  after it, every time) is never taken: with a fallback run the session falls back to Raw level
+  after the hello timeout; without one it waits (after a Full-level start that was given up,
+  for the hello timeout too, then without a level).
+* cmd: a prompt printed by a
+  program counts if it is the last thing shown before the program reads the terminal without
+  showing anything (`set /p x=` without a question) or shows its question only after the quiet
+  period: the next run is typed into that program.
+  A cmd started inside a run inherits `PROMPT`, and its settled prompt ends the run.
+* cmd: shown text at an idle prompt (a `start /b` program's output) holds the next run until
+  the next prompt, which only typing brings (an interrupt withdraws the waiting run); a partial
+  line typed ahead (no Enter) shows after the prompt, so the run it was typed into stays live
+  until the user ends the line or interrupts; `echo off` in a run hides the prompt and with it
+  the markers; a run that changes the code page leaves it changed; Tab in the typed text
+  completes file names, as typed.
+* Continued lines are typed at `More? `/`>> ` when that is the last shown text: a program the
+  first line started that asks with text ending in `More? `/`>> ` would get the next line.
+* Git Bash: a prompt framework that rewrites `PROMPT_COMMAND` order (bash-preexec's install)
+  can move the kernel's first entry, so `$?` may be the framework's; a run that replaces
+  `PROMPT_COMMAND` ends the marking. Type-ahead is dropped also in a session that fell back to
+  Raw level (a rare path: the first prompt did not come in time).
+* PowerShell at Prompt level: a run that replaces `prompt` ends the marking. After a fallback,
+  the replayed prompt's directory is not taken (the launch's stays until the next prompt).
+* The echo rule (cmd, PowerShell): a typed line the shell shows differently (cmd's Tab
+  completion) never starts the run's output: the run ends `Unknown` with its output as
+  background output. The live screen of a run shows the echoed line on its first row while the
+  run is live (only its finished output drops it).
+* A Raw-level session that fell back from Prompt level keeps the shell's prompt markers; they
+  are removed from its output and make no boundary.

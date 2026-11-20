@@ -13,6 +13,9 @@ use crate::harness::{
     Finished, Home, Kernel, Options, START_TIMEOUT, Shell, TIMEOUT, printable, visible, windows,
 };
 
+/// The suite runs Full-level kernels; cmd has none (`Shell::find` never gives one).
+const FULL_ONLY: &str = "the contract suite runs Full-level kernels only, and cmd has none";
+
 fn hermetic(shell: &Shell, backend: &PtyBackend) -> Kernel {
     let dialect = Dialect(shell.kind);
     Kernel::start(
@@ -159,6 +162,15 @@ pub fn type_ahead_is_discarded_and_counted(shell: &Shell, backend: &PtyBackend) 
     );
     let after = kernel.run(&dialect.echo("ck-after"));
     assert_eq!(after.started.discarded, 0, "reported once");
+    if matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
+        // Host 1.1 "Completion": the Ctrl-C of a withdrawn run reaches the idle kernel, which
+        // takes Ctrl-C as a key between runs. It is no typed text: discarded, not counted.
+        kernel.type_keys(b"\x03");
+        std::thread::sleep(Duration::from_millis(300));
+        let next = kernel.run(&dialect.echo("ck-after-ctrl-c"));
+        assert_contains(&next, "ck-after-ctrl-c");
+        assert_eq!(next.started.discarded, 0, "a Ctrl-C is not counted");
+    }
 }
 
 /// Spec §4.4 item 5: Ctrl-C ends the run's foreground program and the kernel goes back to its
@@ -404,9 +416,17 @@ fn wait_for_file(path: &Path, what: &str) {
 /// `GetHistorySaveFileMutexName`) is the kernel's; while another process of the session holds
 /// it, the kernel skips the line instead of writing beside PSReadLine, and the file stays
 /// whole. The append is only for PSReadLine 2.0 and 2.4, the versions checked here; with
-/// another one the file gets nothing.
+/// another one the file gets nothing. Builder only: the reflection over non-public members is
+/// on script-block logging's suspicious list, so it never runs on a developer's machine.
 pub fn psreadline_history_lock_is_psreadlines_own(shell: &Shell, backend: &PtyBackend) {
     if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
+        return;
+    }
+    if !crate::tools::builder_job() {
+        eprintln!(
+            "SKIP: PSReadLine's private lock name is read only in a builder's test job \
+             (CK_REMOTE_BUILDER=1, CONSOLE_DEV_CACHE, the runner account)"
+        );
         return;
     }
     let kind = shell.kind;
@@ -655,6 +675,7 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
                      complete -F _ck_probe_complete ck-probecmd\n"
                 ),
             ),
+            ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
         };
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
         std::fs::write(path, text).expect("startup file");
@@ -717,6 +738,7 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
         }
         ShellKind::Fish => format!("env CK_PROBE='run;{all}' '{exe}' {args}"),
         ShellKind::Bash | ShellKind::Zsh => format!("CK_PROBE='run;{all}' '{exe}' {args}"),
+        ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
     });
     // libtest prints its own `test probe::channel_probe ... ` in front of the report.
     let run_text = run.text();
@@ -756,6 +778,7 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
             assert!(profile.iter().all(|s| s == "absent"), "{profile:?}");
             assert!(run.iter().all(|s| s == "absent"), "{run:?}");
         }
+        ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
     }
     // The channel still works.
     assert_eq!(kernel.run(&Dialect(shell.kind).echo("ck-after-probes")).exit, Some(0));
@@ -819,7 +842,7 @@ pub fn incomplete_and_empty_text(shell: &Shell, backend: &PtyBackend) {
             Some("Write-Output @'\nck-incomplete-heredoc")
         }
         ShellKind::Bash | ShellKind::Zsh => Some("cat <<CKEOF\nck-incomplete-heredoc"),
-        ShellKind::Fish => None,
+        ShellKind::Fish | ShellKind::Cmd => None,
     };
     if let Some(text) = heredoc {
         let run = kernel.run(text);
@@ -1099,8 +1122,8 @@ pub fn user_hook_output_belongs_to_the_run(shell: &Shell, backend: &PtyBackend) 
              function ck_post --on-event fish_postexec; echo ck-hook-after; end\n",
             true,
         ),
-        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
-            eprintln!("SKIP: PowerShell has no prompt hooks of its own");
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell | ShellKind::Cmd => {
+            eprintln!("SKIP: {:?} has no prompt hooks of its own", shell.kind);
             return;
         }
     };
@@ -1147,6 +1170,7 @@ pub fn a_run_that_sets_the_prompt(shell: &Shell, backend: &PtyBackend) {
         ShellKind::Bash => "PS1='CKRUNPROMPT$ '",
         ShellKind::Zsh => "PS1='CKRUNPROMPT%# '",
         ShellKind::Fish => "function fish_prompt; echo -n 'CKRUNPROMPT> '; end",
+        ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
     };
     let mut kernel = hermetic(shell, backend);
     kernel.run(set);
