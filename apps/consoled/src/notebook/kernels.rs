@@ -998,6 +998,14 @@ impl Notebook {
             }
             HostEvent::RunStarted { run, at, cwd, type_ahead_discarded } => {
                 let Some(kernel) = self.kernel_mut(id) else { return };
+                // A host only starts a run it was handed. The next queued run starting means
+                // it was handed over by the daemon before this one, whose hand-over the store
+                // does not record (a daemon restart, spec §10.4): it executes.
+                if kernel.session.state().run().is_none()
+                    && kernel.session.queued().next() == Some(run)
+                {
+                    let _ = kernel.session.dispatch();
+                }
                 let number = match kernel.session.run_started(run) {
                     Ok(number) => number,
                     Err(error) => {

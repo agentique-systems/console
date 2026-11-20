@@ -1208,3 +1208,63 @@ fn a_raw_session_restored_from_the_store_hands_nothing_over() {
     assert!(commands(&notebook.host_connected(info.id, &status, at(4))).is_empty());
     assert!(notebook.document(document).unwrap().run(run).unwrap().started_at.is_some());
 }
+
+/// Spec §10.4: the store does not record that a run was handed over (only that it started).
+/// A daemon killed in between restores the run as queued; the host, which holds it, resends
+/// its start, and the run executes with its lines kept.
+#[test]
+fn a_run_handed_over_by_the_daemon_before_starts_when_its_host_says_so() {
+    for level in [KernelLevel::Raw, KernelLevel::Full] {
+        let (mut notebook, surface, document) = notebook(level);
+        let (info, _) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
+        let kernel = info.id;
+        // What the store holds: the session as it was stored, before any host message.
+        let run = if level == KernelLevel::Raw {
+            notebook.live(kernel).raw_run().unwrap()
+        } else {
+            notebook.host_connected(kernel, &fresh(kernel), at(2));
+            hello(&mut notebook, kernel);
+            let (run, plan) = submit(&mut notebook, document, "one");
+            assert_eq!(commands(&plan).len(), 1, "handed over");
+            run
+        };
+        let mut record = notebook.live(kernel).record();
+        let seq = notebook.stored_seq(kernel);
+        if level == KernelLevel::Full {
+            // The hand-over is not recorded: the record says Idle.
+            record.info.state = KernelState::Idle;
+        }
+        notebook.kernels.remove(&kernel);
+        notebook.restore_kernel(&record, seq, |_| Ok(StreamSize::default())).expect("restored");
+
+        let status =
+            HostStatus { launched: true, next_seq: seq + 3, run: Some(run), ..fresh(kernel) };
+        assert!(commands(&notebook.host_connected(kernel, &status, at(10))).is_empty());
+        notebook.host_event(
+            kernel,
+            seq + 1,
+            HostEvent::RunStarted { run, at: Timestamp(11), cwd: None, type_ahead_discarded: 0 },
+            0,
+            at(11),
+        );
+        assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(run), "{level:?}");
+        let plan = notebook.host_event(
+            kernel,
+            seq + 2,
+            HostEvent::Output {
+                stream: OutputStream::Run(run),
+                first_line: 0,
+                lines: vec![line("kept")],
+                at: Timestamp(12),
+            },
+            0,
+            at(12),
+        );
+        assert!(
+            plan.steps().iter().any(|s| matches!(s, Step::Append { .. })),
+            "{level:?}: the run takes its lines"
+        );
+        let doc = notebook.document(document).unwrap();
+        assert!(doc.run(run).unwrap().started_at.is_some());
+    }
+}
