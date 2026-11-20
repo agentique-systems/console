@@ -19,7 +19,8 @@
 //!        │          ├─▶ replies ──▶ Action::Write
 //!        │          └─▶ screen changes ──tick──▶ `screen` (the live run, only while watched)
 //!        └─▶ markers at their byte position: run boundaries (OSC 7711), title and directory
-//!            (OSC 0/2/7/9;9)
+//!            (OSC 0/2/7/9;9), clipboard writes (OSC 52) ──▶ Action::Clipboard, kitty
+//!            graphics (APC) rejected or discarded (spec §9.4, §12.2)
 //! channel lines ──channel_line──▶ hello, ready, finished ──▶ run events
 //! daemon `submit_run` ──▶ Action::Channel(`run …`); `input` ──▶ Action::Write
 //! ```
@@ -226,6 +227,34 @@ pub enum Action {
     /// the session continues at Raw level (spec §4.2). A kernel that starts later finds the
     /// channel closed.
     CloseChannel,
+    /// Pass a program's clipboard write (OSC 52) to the daemon, which asks the user once per
+    /// kernel session unless the request says they allowed it (spec §12.2). The engine keeps
+    /// nothing of it. Host protocol 1.1 has no message for it: until one exists the driver drops
+    /// it, and the clipboard stays as it was, as when the user does not allow a write.
+    Clipboard(ClipboardRequest),
+}
+
+/// A program's clipboard write (OSC 52), for the user to allow (spec §5.6, §12.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardRequest {
+    /// The live run, if one was live when the program wrote it (otherwise it came from
+    /// background output, spec §4.7).
+    pub run: Option<RunId>,
+    /// What to write, decoded and bounded ([`osc::ClipboardWrite`]).
+    pub write: osc::ClipboardWrite,
+    /// The user already allowed clipboard writes for this kernel session: write it without
+    /// asking. Otherwise ask.
+    pub allowed: bool,
+}
+
+/// The user's decision about clipboard writes (OSC 52) for one kernel session (spec §12.2:
+/// asked once per kernel session, or decided by the workspace's setting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardDecision {
+    /// Write without asking.
+    Allow,
+    /// Never write: the engine drops further writes without passing them on.
+    Deny,
 }
 
 /// The daemon broke host protocol 1.0, or refused this host. The driver closes the connection;
@@ -782,6 +811,8 @@ pub struct Engine<S: VtScreen> {
     screen_dirty: bool,
     last_screen: Option<Duration>,
     sync_since: Option<Duration>,
+    /// The user's decision about clipboard writes, once there is one (spec §12.2).
+    clipboard: Option<ClipboardDecision>,
     actions: VecDeque<Action>,
 }
 
@@ -827,7 +858,9 @@ impl<S: VtScreen> Engine<S> {
             input_order: InputSequence::default(),
             encoder: InputEncoder::new(),
             hello_timeout: full::HELLO_TIMEOUT,
-            scanner: MarkerScanner::default().with_extra_osc(osc::EXTRA_OSC),
+            scanner: MarkerScanner::default()
+                .with_extra_osc(osc::EXTRA_OSC)
+                .with_osc_limit(osc::CLIPBOARD_OSC, osc::CLIPBOARD_OSC_LIMIT),
             pending: VecDeque::new(),
             pending_taken: 0,
             sink: Sink::Startup,
@@ -853,8 +886,16 @@ impl<S: VtScreen> Engine<S> {
             screen_dirty: false,
             last_screen: None,
             sync_since: None,
+            clipboard: None,
             actions: VecDeque::new(),
         }
+    }
+
+    /// The user's decision about clipboard writes (OSC 52) for this kernel session, which the
+    /// daemon passes on (spec §12.2): it holds for the rest of the session, until another one.
+    /// Until there is one, every write is passed on to be asked about.
+    pub fn clipboard_decision(&mut self, decision: ClipboardDecision) {
+        self.clipboard = Some(decision);
     }
 
     /// How long a Full-level kernel has to say hello, and a Prompt-level shell to show its first
@@ -1651,7 +1692,8 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// A sequence the scanner took out, at its position (spec §5.6).
+    /// A sequence the scanner took out, at its position (spec §5.6). None of them is ever
+    /// answered, and none can open a file or invoke an action (spec §12.2).
     fn marker(&mut self, marker: vt::Marker) {
         match marker {
             vt::Marker::Osc { number: CONSOLE_OSC, payload } => self.kernel_marker(&payload),
@@ -1660,18 +1702,46 @@ impl<S: VtScreen> Engine<S> {
                     self.report(Report::Cwd(cwd));
                 }
             }
+            vt::Marker::Osc { number: osc::CLIPBOARD_OSC, payload } => self.clipboard(&payload),
             vt::Marker::Osc { number, payload } => {
                 if let Some(report) = osc::report(number, &payload) {
                     self.report(report);
                 }
             }
-            // OSC 133 never makes boundaries of a session's runs (spec §4.3, §4.10); kitty
-            // graphics are P1 (§9.4).
-            vt::Marker::Osc133 { .. } | vt::Marker::Apc { .. } => {
+            vt::Marker::Apc { payload } => match vt::graphics::classify(&payload) {
+                vt::graphics::Graphics::Rejected(medium) => {
+                    tracing::debug!(
+                        ?medium,
+                        "a kitty graphics command that names a source was rejected"
+                    );
+                }
+                vt::graphics::Graphics::Discarded | vt::graphics::Graphics::NotGraphics => {
+                    tracing::trace!("an APC was removed; images are not shown yet (spec §9.4)");
+                }
+            },
+            // OSC 133 never makes boundaries of a session's runs (spec §4.3, §4.10).
+            vt::Marker::Osc133 { .. } => {
                 tracing::trace!("a sequence Console does not use yet was removed");
             }
             vt::Marker::Oversized { dropped, .. } => {
                 tracing::debug!(dropped, "an oversized sequence was removed");
+            }
+        }
+    }
+
+    /// An OSC 52 at its position (spec §5.6, §12.2): a read is denied and never answered; a
+    /// write goes to the user unless they denied writes for this session.
+    fn clipboard(&mut self, payload: &str) {
+        match osc::clipboard(payload) {
+            None => tracing::debug!("a malformed or oversized clipboard request was removed"),
+            Some(osc::Clipboard::Read) => tracing::debug!("a clipboard read was denied"),
+            Some(osc::Clipboard::Write(_)) if self.clipboard == Some(ClipboardDecision::Deny) => {
+                tracing::debug!("a clipboard write was denied for this kernel session");
+            }
+            Some(osc::Clipboard::Write(write)) => {
+                let allowed = self.clipboard == Some(ClipboardDecision::Allow);
+                let run = self.live_run();
+                self.actions.push_back(Action::Clipboard(ClipboardRequest { run, write, allowed }));
             }
         }
     }

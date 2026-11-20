@@ -83,6 +83,8 @@ struct World {
     /// Bytes written to the pseudoterminal for input.
     written: Vec<u8>,
     writes: VecDeque<WriteCredit>,
+    /// Clipboard requests the engine passed on.
+    clipboard: Vec<ClipboardRequest>,
     pty: Vec<u8>,
     fed: usize,
     /// The pseudoterminal's output ended.
@@ -162,6 +164,7 @@ impl World {
             screens: 0,
             written: Vec::new(),
             writes: VecDeque::new(),
+            clipboard: Vec::new(),
             pty,
             fed: 0,
             closed: false,
@@ -391,6 +394,7 @@ impl World {
                         self.writes.push_back(credit);
                     }
                 }
+                Action::Clipboard(request) => self.clipboard.push(request),
                 Action::Resize(_)
                 | Action::Interrupt
                 | Action::Terminate
@@ -1106,6 +1110,181 @@ fn a_resize_reaches_the_pseudoterminal_and_the_status() {
     assert_eq!(world.engine.poll_action(), Some(Action::Resize(size(100, 40))));
     assert_eq!(world.engine.status().size, size(100, 40));
     assert_eq!(world.engine.emulator().unwrap().size(), (100, 40));
+}
+
+/// What a program sets before it asks in the tests below: a title and an icon name that are
+/// shell commands, colours, the pen, a scroll region, and the cursor at row 5, column 10.
+const PROGRAM_STATE: &[u8] = b"\x1b]2;$(touch /tmp/pwned)\x07\x1b]1;rm -rf ~\x07\
+    \x1b]4;1;rgb:12/34/56\x07\x1b]10;#123456\x07\x1b[1;38;2;1;2;3m\x1b[2;20r\x1b[5;10H";
+
+/// Spec §12.2, §15.2, Scenario O: the bytes the engine writes to the pseudoterminal for every
+/// query of the policy table (`console_terminal` `replies.rs`): numbers and fixed text only,
+/// nothing a program set, and in order.
+#[test]
+fn queries_are_answered_with_fixed_text_and_numbers_only() {
+    let answered: &[(&[u8], &[u8])] = &[
+        (b"\x1b[c", b"\x1b[?62;22c"),
+        (b"\x1b[>c", b"\x1b[>1;0;0c"),
+        (b"\x1b[=c", b"\x1bP!|00000000\x1b\\"),
+        (b"\x1b[5n", b"\x1b[0n"),
+        (b"\x1b[6n", b"\x1b[5;10R"),
+        (b"\x1b[?6n", b"\x1b[?5;10;1R"),
+        (b"\x1b[?2004$p", b"\x1b[?2004;2$y"),
+        (b"\x1b[?u", b"\x1b[?0u"),
+    ];
+    let unanswered: &[&[u8]] = &[
+        b"\x1b[21t",
+        b"\x1b[20t",
+        b"\x1b[14t",
+        b"\x1b[18t",
+        b"\x1bP$qm\x1b\\",
+        b"\x1bP$qr\x1b\\",
+        b"\x1bP+q544e\x1b\\",
+        b"\x1b]4;1;?\x1b\\",
+        b"\x1b]10;?\x07",
+        b"\x1b]11;?\x07",
+        b"\x1b]52;c;?\x07",
+        b"\x1b]52;;?\x1b\\",
+        b"\x1b]5522;type=read\x07",
+        b"\x05",
+        b"\x1b_Gi=1,a=q;AAAA\x1b\\",
+    ];
+    let mut pty = PROGRAM_STATE.to_vec();
+    let mut expected = Vec::new();
+    for (index, (query, reply)) in answered.iter().enumerate() {
+        pty.extend_from_slice(query);
+        expected.extend_from_slice(reply);
+        // An unanswered query between every two answered ones: nothing of it in between.
+        pty.extend_from_slice(unanswered[index % unanswered.len()]);
+    }
+    for query in unanswered {
+        pty.extend_from_slice(query);
+    }
+    pty.extend_from_slice(b"\x1b[>q");
+    expected.extend_from_slice(
+        format!("\x1bP>|Console {}\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes(),
+    );
+    let mut world = World::new(pty);
+    world.connect(true, true);
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert_eq!(world.written.escape_ascii().to_string(), expected.escape_ascii().to_string());
+    assert!(world.clipboard.is_empty(), "a clipboard read is no request");
+}
+
+/// The text a test's `OSC 52` writes, base64-encoded: "hello".
+const HELLO: &str = "aGVsbG8=";
+
+/// Spec §5.6, §12.2: an OSC 52 read is never answered; a write is passed on as a request,
+/// whole even when it spans many reads, to be asked about until the user decides; after
+/// *Allow* it says so, after *Deny* nothing is passed on. Nothing of it reaches the emulator,
+/// and nothing is written to the pseudoterminal.
+#[test]
+fn clipboard_reads_are_denied_and_writes_go_to_the_user() {
+    let mut world = World::new(format!("\x1b]52;c;?\x07\x1b]52;c;{HELLO}\x07").into_bytes());
+    world.connect(true, true);
+    world.launch();
+    world.settle();
+    world.run_out();
+    let hello = osc::ClipboardWrite { clipboard: true, primary: false, text: "hello".into() };
+    let run = Some(world.run);
+    let request = |allowed| ClipboardRequest { run, write: hello.clone(), allowed };
+    assert_eq!(world.clipboard, [request(false)]);
+
+    // A long write spans many reads of the pseudoterminal and arrives whole.
+    let long = "QUFB".repeat(150_000);
+    world.pty.extend_from_slice(format!("\x1b]52;p;{long}\x1b\\").as_bytes());
+    world.run_out();
+    let last = world.clipboard.last().unwrap();
+    assert_eq!((last.write.clipboard, last.write.primary, last.allowed), (false, true, false));
+    assert_eq!(last.write.text, "A".repeat(450_000));
+
+    world.engine.clipboard_decision(ClipboardDecision::Allow);
+    world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07").as_bytes());
+    world.run_out();
+    assert_eq!(world.clipboard.last(), Some(&request(true)));
+
+    world.engine.clipboard_decision(ClipboardDecision::Deny);
+    let count = world.clipboard.len();
+    world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;?\x07").as_bytes());
+    // Longer than the limit: dropped whole by the scanner, never shown.
+    let over = "QUFB".repeat(osc::CLIPBOARD_OSC_LIMIT / 4 + 1);
+    world.pty.extend_from_slice(format!("\x1b]52;c;{over}\x07after").as_bytes());
+    world.run_out();
+    assert_eq!(world.clipboard.len(), count, "denied: nothing is passed on");
+    assert!(world.written.is_empty(), "nothing is ever answered");
+    assert_eq!(world.engine.scanner.buffered(), 0);
+    let screen: Vec<String> =
+        (0..24).map(|row| world.engine.emulator().unwrap().row(row).text).collect();
+    assert!(screen.iter().any(|row| row == "after"), "{screen:?}");
+    assert!(!screen.iter().any(|row| row.contains("QUFB")), "nothing of it is shown");
+}
+
+/// Spec §9.4, §12.2, Scenario O: kitty graphics commands that name a file, a temporary file, or
+/// shared memory are rejected; direct transmissions of any length are discarded chunk by chunk,
+/// with at most one chunk held; none is answered, and a file a command names is untouched.
+#[test]
+fn kitty_graphics_commands_read_nothing_and_are_never_answered() {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir()
+        .join(format!("tty-graphics-protocol-engine-{}-{n}.rgb", std::process::id()));
+    std::fs::write(&path, [7u8, 8, 9]).unwrap();
+    let named = base64(path.to_string_lossy().as_bytes());
+    let mut pty = Vec::new();
+    for medium in ["f", "t", "s"] {
+        pty.extend_from_slice(
+            format!("\x1b_Gi=4{medium},a=T,t={medium},f=24,s=1,v=1;{named}\x1b\\").as_bytes(),
+        );
+    }
+    pty.extend_from_slice(b"\x1b_Gi=9,a=q,s=1,v=1,f=24;AAAA\x1b\\");
+    // 8 MiB of direct transmission in chunks of 4 KiB of base64, and one chunk over the limit.
+    let chunk = "A".repeat(4096);
+    pty.extend_from_slice(format!("\x1b_Ga=T,f=24,s=2048,v=1024,m=1;{chunk}\x1b\\").as_bytes());
+    for _ in 0..2048 {
+        pty.extend_from_slice(format!("\x1b_Gm=1;{chunk}\x1b\\").as_bytes());
+    }
+    pty.extend_from_slice(format!("\x1b_Gm=1;{}\x1b\\", "A".repeat(16 * 1024)).as_bytes());
+    pty.extend_from_slice(b"\x1b_Gm=0;\x1b\\after\r\n");
+    let mut world = World::new(pty);
+    world.connect(true, true);
+    world.launch();
+    world.settle();
+    // At most one chunk is ever held.
+    let bound =
+        console_terminal::ScanLimits::default().max_apc_payload + console_terminal::SCAN_OVERHEAD;
+    while world.fed < world.pty.len() {
+        world.settle();
+        if world.feed(4096) == 0 {
+            world.settle();
+            assert!(world.feed(4096) > 0, "the engine stopped taking output");
+        }
+        assert!(world.engine.scanner.buffered() <= bound);
+    }
+    world.finish();
+    assert_eq!(world.store.lines, ["after"]);
+    assert!(world.written.is_empty(), "no command is answered");
+    assert_eq!(std::fs::read(&path).unwrap(), [7, 8, 9], "the file is untouched");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Standard base64 with padding (RFC 4648), for the tests' payloads.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = chunk.iter().fold(0u32, |word, &byte| word << 8 | u32::from(byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(char::from(ALPHABET[(word >> (18 - 6 * index) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// One step of the property test.

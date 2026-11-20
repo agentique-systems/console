@@ -98,7 +98,12 @@ fn probe() {
         let mut emulator = DefaultEmulator::new(80, 24, ScreenOptions::default()).unwrap();
         emulator.feed_all(query);
         let filtered = emulator.take_replies();
-        println!("PROBE {:<48} library={:<40} filtered={}", esc(query), esc(&library), esc(&filtered));
+        println!(
+            "PROBE {:<48} library={:<40} filtered={}",
+            esc(query),
+            esc(&library),
+            esc(&filtered)
+        );
     }
     // A resize with mode 2048 on.
     let mut emulator = DefaultEmulator::new(80, 24, ScreenOptions::default()).unwrap();

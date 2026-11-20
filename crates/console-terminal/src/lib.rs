@@ -3,18 +3,21 @@
 //! Hides the selected VT library (ADR-103) behind Console's own types so it can be
 //! replaced. UI crates never see VT-library internals (spec §12).
 //!
-//! The crate has four parts, all sans-I/O:
+//! The crate has five parts, all sans-I/O:
 //!
 //! * [`MarkerScanner`] splits a PTY byte stream into plain VT bytes and markers (OSC 133,
 //!   OSC 7, the Console-private OSC 7711, APC) at their exact byte positions (spec §5.3, §5.4).
 //! * [`Emulator`] is the adapter a session host uses (spec v2.0 §5.2, §5.3, §7.4, §12.2): run
-//!   output as logical lines, clear markers, live-screen updates with changed rows, filtered
-//!   replies. It works over any [`VtScreen`].
+//!   output as logical lines, clear markers, live-screen updates with changed rows, replies
+//!   filtered by the query policy of spec §12.2 (the table is in `replies.rs`). It works over any
+//!   [`VtScreen`].
 //! * [`VtScreen`] is the seam to the emulator library, libghostty-vt through Console's own
 //!   binding ([`GhosttyScreen`]; the library is built by `cargo xtask vt`). [`DefaultScreen`]
 //!   names it.
 //! * [`input`] is the key encoder: key, text, mouse, focus, and paste events into the bytes a
 //!   program reads, with the emulator's current [`Modes`] (spec §5.5, ADR-105).
+//! * [`graphics`] is the policy for kitty graphics commands the scanner takes out (spec §9.4,
+//!   §12.2): file-based media rejected, the rest discarded while rendering is off.
 //!
 //! A session wires them together like this (the block controller of spec §5.3 decides which
 //! screen is active; that logic lives in `console-blocks`):
@@ -44,6 +47,7 @@
 mod emulator;
 #[allow(unsafe_code, reason = "FFI binding to the libghostty-vt C ABI")]
 mod ghostty;
+pub mod graphics;
 pub mod input;
 mod parse;
 mod replies;
