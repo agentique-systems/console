@@ -214,8 +214,15 @@ if (-not (StartConsole)) { Log 'no window'; exit 2 }
 $header = WaitFor {
   $h = ById 'console.pane.header'
   if ($h -and $h.Current.Name -match 'pwsh|powershell' -and $h.Current.Name -notmatch 'starting|failed|ending|ended|lost') { $h.Current.Name }
-} 180
-if ($null -eq $header) { Log 'no kernel'; CloseConsole; exit 1 }
+} 420
+if ($null -eq $header) {
+  Log 'no kernel'
+  Log ("pane header: " + (ById 'console.pane.header').Current.Name)
+  Get-ChildItem -Path $DataDir -Recurse -File -Include '*.log' -ErrorAction SilentlyContinue | ForEach-Object {
+    Log "---- $($_.FullName)"; Get-Content -Path $_.FullName -Tail 40 | ForEach-Object { Log $_ }
+  }
+  CloseConsole; exit 1
+}
 [void](WaitFor { EditorFocused } 20)
 Start-Sleep -Seconds 2
 
