@@ -49,7 +49,9 @@
 
 pub mod cell;
 pub mod daemon;
+pub mod editor;
 pub mod input;
+pub mod keys;
 pub mod notebook;
 mod root;
 pub mod terminal;
