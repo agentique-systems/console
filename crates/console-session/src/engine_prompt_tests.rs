@@ -869,6 +869,8 @@ fn a_ctrl_c_key_typed_at_prompt_level_ends_the_run_interrupted_when_a_ctrl_c_end
         for event in after {
             world.input(run, event.clone());
         }
+        // The driver ticks right after it hands over input: the key's time.
+        world.tick(0);
         world.tick(wait);
         world.pty(b"^C\r\n");
         world.pty(&cmd.prompt(None, 0, &home(), "C:\\>"));
