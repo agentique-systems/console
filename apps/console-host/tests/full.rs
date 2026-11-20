@@ -810,7 +810,8 @@ const KITTY_FILE: &str = "CK_KITTY_FILE";
 const MARKER_FILE: &str = "CK_MARKER_FILE";
 
 /// The remote side of [`ssh_stays_live_and_untrusted_output_injects_nothing`], started by the
-/// SSH server: prints what a hostile remote host would (a title that is a shell command and a
+/// SSH server: prints its `TERM` (spec §15.2), then what a hostile remote host would (a title
+/// that is a shell command and a
 /// title report request, an icon name and its report, clipboard reads and a write, a colour
 /// query, DECRQSS, kitty graphics from a temporary file and a file and a graphics query), then
 /// a cursor position query whose answer shows that answers do reach it, and `ck-remote-ready`.
@@ -820,8 +821,10 @@ fn remote_role() -> i32 {
     use std::io::{Read as _, Write as _};
     let kitty = base64(std::env::var(KITTY_FILE).unwrap_or_default().as_bytes());
     let marker = std::env::var(MARKER_FILE).unwrap_or_default();
+    let term = std::env::var("TERM").unwrap_or_default();
     let hostile = format!(
-        "\x1b]2;$(touch {marker})\x07\x1b[21t\x1b]1;`touch {marker}`\x1b\\\x1b[20t\
+        "ck-remote-term [{term}]\r\n\
+         \x1b]2;$(touch {marker})\x07\x1b[21t\x1b]1;`touch {marker}`\x1b\\\x1b[20t\
          \x1b]52;c;?\x07\x1b]52;;?\x1b\\\x1b]52;c;Y2stY2xpcGJvYXJk\x07\x1b]10;?\x07\x1bP$qm\x1b\\\
          \x1b_Gi=31,a=T,t=t,f=24,s=1,v=1;{kitty}\x1b\\\x1b_Gi=32,a=T,t=f,f=24,s=1,v=1;{kitty}\x1b\\\
          \x1b_Gi=33,a=q,s=1,v=1,f=24;AAAA\x1b\\\x1b[6nck-remote-ready\r\n"
@@ -1137,6 +1140,11 @@ fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
             numbers.clone().count() == 2
                 && numbers.all(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
         });
+        // The title is display text of the live cell (spec §5.6), sanitized, never typed.
+        let title = format!("$(touch {})", marker.display());
+        let titled = daemon.screens.iter().any(|u| u.title.as_deref() == Some(title.as_str()));
+        let requested = session.log().contains("a clipboard write was not made");
+        note(kind, &format!("title shown: {titled}; clipboard write requested: {requested}"));
         if windows() {
             assert!(
                 before.is_empty() || cpr_shaped,
@@ -1144,6 +1152,7 @@ fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
                 before.escape_ascii()
             );
         } else {
+            assert!(titled, "{kind:?}: the remote title is the cell's title");
             assert!(
                 cpr_shaped,
                 "{kind:?}: only the cursor position answer: {}",
@@ -1153,6 +1162,11 @@ fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
                 session.log().contains("a clipboard write was not made"),
                 "{kind:?}: the remote clipboard write reached the host as a request\n{}",
                 session.log()
+            );
+            // Spec §15.2: the remote terminal has the session's TERM (spec §6.7).
+            assert!(
+                output.iter().any(|line| line.contains("ck-remote-term [xterm-256color]")),
+                "{kind:?}: {output:?}"
             );
         }
         assert!(!marker.exists(), "{kind:?}: a title was run as a command");
