@@ -119,7 +119,8 @@ pub(crate) fn enforce(
     let mut files = Vec::new();
     let over: Vec<([u8; 16], u64)> = tx
         .prepare_cached("SELECT id, output_bytes FROM documents WHERE output_bytes > ?1")?
-        .query_map([budgets.surface], |row| Ok((row.get(0)?, row.get(1)?)))?
+        // SQLite integers are signed: a budget above `i64::MAX` is no budget at all.
+        .query_map([budgets.surface.min(i64::MAX as u64)], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (document, held) in over {
         let excess = held - low_water(budgets.surface);

@@ -20,6 +20,11 @@
 //!   it, and this command copies them into `benchmarks/baselines/<os>/` for review and commit.
 //! * **Exit status.** That of the remote command: non-zero when a metric regressed by more than
 //!   10 %, could not be measured, or could not be compared.
+//! * **M-08 runs alone** (`--metric M-08`): the output flood goes through the real daemon and
+//!   session hosts, which must start detached, so it is the test `console-benchmarks/tests/
+//!   flood.rs` run by `cargo-nextest` directly (`remote run --direct-nextest`), in the bench
+//!   profile, after the `consoled` and `console-host` binaries of that profile are built. It
+//!   writes its results and baseline candidates where the bench targets do.
 
 use std::fs;
 use std::io::{BufRead as _, BufReader};
@@ -76,6 +81,14 @@ const PACKAGES: [&str; 4] =
 /// The bench targets: the driver is `harness = false` in each, so no libtest target may be run.
 const TARGETS: [&str; 4] = ["suite", "m04", "m05", "vt"];
 
+/// The metric family that runs on its own ([`flood_args`]).
+const FLOOD: &str = "M-08";
+
+/// Whether `id` selects the flood's metrics: `M-08` or an ID below it.
+fn is_flood(id: &str) -> bool {
+    id == FLOOD || id.strip_prefix(FLOOD).is_some_and(|rest| rest.starts_with('.'))
+}
+
 /// Whether `id` is usable as a `--metric` value: ASCII letters, digits, `.`, `_`, `-`.
 fn valid_metric(id: &str) -> bool {
     !id.is_empty()
@@ -115,12 +128,73 @@ impl Args {
         if self.save_baseline && self.slow.is_some() {
             bail!("--slow cannot be combined with --save-baseline: a slowed run is not a baseline");
         }
+        if self.flood() {
+            if self.metrics.iter().any(|id| !is_flood(id)) {
+                bail!("--metric {FLOOD} runs alone: it is a test of its own (see bench.md)");
+            }
+            if self.slow.is_some() {
+                bail!("--slow does not apply to {FLOOD}");
+            }
+        }
         Ok(())
     }
+
+    /// Whether the run measures the flood (M-08), which runs alone.
+    fn flood(&self) -> bool {
+        self.metrics.iter().any(|id| is_flood(id))
+    }
+}
+
+/// The arguments of `xtask remote …` that run the flood test (M-08) on the reference builder:
+/// `cargo-nextest` directly, so that its session hosts start detached, in the bench profile,
+/// after building the binaries it starts.
+fn flood_args(args: &Args) -> Vec<String> {
+    let os = args.os();
+    let mut out: Vec<String> = vec!["remote".to_owned()];
+    if let Some(profile) = &args.profile {
+        out.extend(["--profile".to_owned(), profile.clone()]);
+    }
+    if let Some(region) = &args.region {
+        out.extend(["--region".to_owned(), region.clone()]);
+    }
+    out.extend(
+        [
+            "run",
+            "--os",
+            os.name(),
+            "--wp",
+            "bench",
+            "--exclusive",
+            "--instance-type",
+            reference_type(os).unwrap_or_default(),
+            "--direct-nextest",
+            "--prepare",
+            "build --profile bench -p consoled -p console-host",
+            "--",
+            "nextest",
+            "run",
+            "--cargo-profile",
+            "bench",
+            "--profile",
+            "ci",
+            "--no-capture",
+            "-p",
+            "console-benchmarks",
+            "--features",
+            "console-benchmarks/flood",
+            "--test",
+            "flood",
+        ]
+        .map(str::to_owned),
+    );
+    out
 }
 
 /// The arguments of `xtask remote …` that run the benchmarks with run ID `run_id`.
 fn remote_args(args: &Args, run_id: &str) -> Vec<String> {
+    if args.flood() {
+        return flood_args(args);
+    }
     let os = args.os();
     let mut out: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| out.extend(items.iter().map(|s| (*s).to_owned()));
@@ -316,6 +390,34 @@ mod tests {
         assert!(line.ends_with("-- --run-id bench-1"), "{line}");
         // Never a release build (COMMON.md): `cargo bench` is already optimised.
         assert!(!line.contains("--release"));
+    }
+
+    #[test]
+    fn the_flood_runs_alone_through_nextest_in_the_bench_profile() {
+        let a = args(&["--os", "windows", "--metric", "M-08"]);
+        a.check().unwrap();
+        let out = remote_args(&a, "bench-3");
+        let line = out.join(" ");
+        assert!(
+            line.starts_with(
+                "remote run --os windows --wp bench --exclusive --instance-type c7i.2xlarge                  --direct-nextest --prepare"
+            ),
+            "{line}"
+        );
+        assert!(out.contains(&"build --profile bench -p consoled -p console-host".to_owned()));
+        assert!(line.ends_with(
+            "-- nextest run --cargo-profile bench --profile ci --no-capture -p console-benchmarks              --features console-benchmarks/flood --test flood"
+        ));
+        assert!(!line.contains("--release"));
+        assert!(out.iter().all(|word| !word.contains('"')), "{out:?}");
+        assert!(args(&["--metric", "M-08.flood.ingest", "--save-baseline"]).check().is_ok());
+        for bad in [
+            &["--metric", "M-08", "--metric", "M-04"][..],
+            &["--metric", "M-08", "--slow", "M-08.flood.ingest=5"],
+        ] {
+            assert!(args(bad).check().is_err(), "{bad:?} was accepted");
+        }
+        assert!(!args(&["--metric", "M-080"]).flood());
     }
 
     #[test]

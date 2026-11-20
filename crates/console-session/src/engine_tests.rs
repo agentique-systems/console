@@ -1246,3 +1246,83 @@ proptest! {
         }
     }
 }
+
+/// Spec §10.3: "Binary or pathological output never causes unbounded allocation; invalid UTF-8
+/// is replaced at decode time." Bytes that are not UTF-8 arrive as U+FFFD between the text
+/// around them.
+#[test]
+fn invalid_utf8_is_replaced_and_the_text_around_it_kept() {
+    let bytes = b"ok \xff\xfe bad \xc3( end \xe2\x82\r\nnext\r\n".to_vec();
+    let (mut world, _) = started_with(bytes, Vec::new());
+    world.finish();
+    let first = &world.store.lines[0];
+    assert!(first.starts_with("ok "), "{first:?}");
+    assert!(first.contains('\u{FFFD}'), "{first:?}");
+    assert!(first.contains(" bad "), "{first:?}");
+    assert!(first.contains("( end"), "{first:?}");
+    assert_eq!(world.store.lines[1], "next");
+}
+
+/// Spec §10.3: a line far longer than a segment and an escape sequence of a megabyte are taken
+/// in bounded pieces: within the budget at every step (the world checks it), every segment at
+/// most 16 KiB of text, no character of the long line lost, and the text after them arrives.
+#[test]
+fn a_line_without_end_and_a_megabyte_escape_sequence_are_taken_in_bounded_pieces() {
+    const LONG: usize = 4 << 20;
+    let mut bytes = vec![b'y'; LONG];
+    bytes.extend_from_slice(b"\r\n\x1b]2;");
+    bytes.extend(std::iter::repeat_n(b't', 1 << 20));
+    bytes.extend_from_slice(b"\x1b\\after\r\n");
+    let (mut world, _) = started_with(bytes, Vec::new());
+    world.finish();
+    let lines = &world.store.lines;
+    let limit = console_domain::limits::MAX_TEXT_BYTES;
+    assert!(lines.iter().all(|line| line.len() <= limit), "a segment over {limit} bytes");
+    let ys: usize = lines.iter().map(|line| line.bytes().filter(|b| *b == b'y').count()).sum();
+    assert_eq!(ys, LONG, "every character of the long line");
+    assert!(lines.len() > LONG / limit, "the long line is carried in segments");
+    assert_eq!(lines.last().map(String::as_str), Some("after"), "{:?}", lines.last());
+}
+
+/// Pathological pieces of output: arbitrary bytes (mostly not UTF-8), a line without end,
+/// an escape sequence that does not end, thousands of parameters, broken multi-byte
+/// characters.
+fn pathological_part() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..2048),
+        (0usize..40_000).prop_map(|n| vec![b'x'; n]),
+        (0usize..8192).prop_map(|n| {
+            let mut bytes = b"\x1b]0;".to_vec();
+            bytes.extend(std::iter::repeat_n(b'a', n));
+            bytes
+        }),
+        (0usize..4000).prop_map(|n| {
+            let mut bytes = b"\x1b[".to_vec();
+            for _ in 0..n {
+                bytes.extend_from_slice(b"7;");
+            }
+            bytes
+        }),
+        Just(b"\xff\xfe\xc3(\xe2\x82\xf0\x9f\x98".to_vec()),
+        Just(b"\r\n".to_vec()),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+
+    /// Spec §10.3, §6.3: whatever the output, the engine takes all of it within its budget (the
+    /// world checks the budget and the credit at every step), the session ends normally, and
+    /// every line is valid text of at most one segment.
+    #[test]
+    fn pathological_output_is_taken_within_the_budget_as_bounded_valid_text(
+        parts in proptest::collection::vec(pathological_part(), 1..24),
+    ) {
+        let (mut world, _) = started_with(parts.concat(), Vec::new());
+        world.finish();
+        let limit = console_domain::limits::MAX_TEXT_BYTES;
+        for line in &world.store.lines {
+            prop_assert!(line.len() <= limit, "a segment of {} bytes", line.len());
+        }
+    }
+}
