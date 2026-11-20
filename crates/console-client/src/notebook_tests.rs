@@ -319,15 +319,20 @@ fn search_pages_through_output_no_client_has_loaded() {
     let document = daemon.document();
     client.subscribe_document(document.id(), None).unwrap();
     let mut replica = receive_snapshot(&events);
-    let first = running_command(&daemon, &client, &events, &mut replica);
-    let second = client.submit_command(document.id(), "python").unwrap().id;
-    receive_delta(&events, &mut replica);
-    daemon.change(|d| d.start_run(second, 2, Timestamp(2), Some(cwd()), true, 0)).unwrap();
-    receive_delta(&events, &mut replica);
     let out = |texts: &[&str]| texts.iter().map(|t| line(t)).collect::<Vec<_>>();
+    let first = running_command(&daemon, &client, &events, &mut replica);
     daemon
         .append_output(OutputSource::Run(first), out(&["Error: one", "fine", "an ERROR"]))
         .unwrap();
+    receive_delta(&events, &mut replica);
+    daemon
+        .change(|d| d.finish_run(first, RunStatus::Succeeded, Timestamp(2), None, false))
+        .unwrap();
+    receive_delta(&events, &mut replica);
+    let second = client.submit_command(document.id(), "python").unwrap().id;
+    receive_delta(&events, &mut replica);
+    daemon.change(|d| d.start_run(second, 2, Timestamp(3), Some(cwd()), true, 0)).unwrap();
+    receive_delta(&events, &mut replica);
     daemon.append_output(OutputSource::Run(second), out(&["error again"])).unwrap();
     // A logical line in two segments: the match runs on into the second one.
     let split = vec![
