@@ -16,17 +16,19 @@ Plan: `docs/progress/m2-plan.md`. Phase 1 dispatched while M1-11 finishes M1's e
 M2-01 (contract C-2.2), M2-02 (daemon workbench), M2-06 (budgets, flood), M2-07 (upgrade
 survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 
-## Trial build 1 (2026-11-20)
+## Trial build (current): 2 (2026-11-20)
 
-`%LOCALAPPDATA%\console-dev\try\20261120-054030-a5b1\` — release build of main at 4fae894,
-built by `xtask remote try` (fresh builder, no compile cache; manifest through SSM; 6 files
-verified; not started). What it does: a PowerShell 7 notebook — commands become cells with
-status, exit code, duration, cwd; finished output laid out at the window's width; interactive
-programs (Python, Neovim, ping) run live in the cell and take keys; Escape returns to the editor;
-Tab completion and history (Up/Down, Ctrl+R) in the editor; closing and reopening the window
-keeps the kernel, the cells, and the draft. Known gaps: Ctrl+C in a live cell shows Failed
-(0xC000013A) instead of Interrupted (fixed in M1-10, not in this build); Git Bash and cmd come
-with M1-10; one window, one pane, no sidebar yet (M2). Start line and stop line: README.txt there.
+`%LOCALAPPDATA%\console-dev\try\20261120-065759-df56\` — release build of main at 99a2d29
+(all of M1's building blocks), built by `xtask remote try` (fresh builder, no compile cache,
+manifest through SSM, 6 files verified, not started). Trial 1 (main 4fae894) removed.
+What it does: a PowerShell 7 notebook — commands become cells with status, exit code, duration,
+cwd; finished output laid out at the window's width; interactive programs (Python, Neovim, ping)
+run live and take keys; Escape returns to the editor; Tab completion and history (Up/Down,
+Ctrl+R); Ctrl+C in a live cell ends the program and the cell shows Interrupted; closing and
+reopening the window keeps the kernel, the cells, and the draft. Not yet: choosing another
+profile (Windows PowerShell, Git Bash, cmd work underneath but the window opens only the default
+profile until M2's sidebar), several notebooks, sidebar, palette, search (M2). Start and stop
+lines: README.txt there.
 
 ## M1 planned (2026-11-19)
 
