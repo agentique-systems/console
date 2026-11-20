@@ -833,7 +833,10 @@ fn an_idle_kernel_that_completes_is_warmed_once() {
 #[test]
 fn a_late_answer_is_dropped_and_the_kernel_is_busy_until_it_answers() {
     let mut world = completing_world();
-    world.tick(0);
+    // The warm-up first, out of the way.
+    world.tick(WARM_UP_IDLE_MS);
+    let (warm_up, _) = world.asked().expect("the warm-up");
+    world.line(&ShellMessage::Completions { req: warm_up, replaced: String::new(), items: vec![] });
     world.ask(1, "slow");
     let (req, _) = world.asked().unwrap();
     world.tick(COMPLETION_WAIT_MS - 1);
