@@ -679,7 +679,6 @@ struct Driver {
     out: PathBuf,
     exe: PathBuf,
     uia: Option<Uia>,
-    env: Vec<(String, String)>,
 }
 
 impl Driver {
@@ -691,7 +690,6 @@ impl Driver {
             .arg("--log")
             .arg(&log)
             .args(["--focus", area.as_str(), "--exit-after", "180"])
-            .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .spawn()
             .map_err(|error| format!("cannot start the app: {error}"))?;
         let pid = child.id();
@@ -767,7 +765,7 @@ pub(crate) fn run(args: DriveArgs) -> Result<(), String> {
             None
         }
     };
-    let mut driver = Driver { out: args.out.clone(), exe, uia, env: Vec::new() };
+    let driver = Driver { out: args.out.clone(), exe, uia };
     let windows_version = Command::new("cmd")
         .args(["/c", "ver"])
         .output()
@@ -781,37 +779,26 @@ pub(crate) fn run(args: DriveArgs) -> Result<(), String> {
     println!("ENV {environment}");
     let mut results = Vec::new();
     let mut summary = Vec::new();
-    let variants: Vec<(&str, Vec<(String, String)>)> = vec![
-        ("base", vec![]),
-        ("textinput", vec![("M109_DIAG_TEXTINPUT".into(), "1".into())]),
-        ("nocaret", vec![("M109_DIAG_NOCARET".into(), "1".into())]),
-        ("noa11y", vec![("M109_DIAG_NOA11Y".into(), "1".into())]),
-    ];
-    for (variant, env) in variants {
-        driver.env = env;
-        println!("=== variant {variant}");
-        for (name, case) in cases() {
-            if !args.only.is_empty()
-                && !args.only.iter().any(|prefix| name.starts_with(prefix.as_str()))
-            {
-                continue;
-            }
-            println!("--- {name}");
-            let started = Instant::now();
-            let outcome = case(&driver).unwrap_or_else(|error| {
-                let mut checks = Checks::default();
-                checks.check("case ran", false, json!(error));
-                Outcome { case: name.to_owned(), checks, evidence: Value::Null }
-            });
-            outcome.print();
-            println!("  ({:.1} s)", started.elapsed().as_secs_f64());
-            summary.push(format!("{name}: {}", outcome.checks.verdict()));
-            let _ = variant;
-            results.push(outcome.json());
-            let report = json!({"environment": environment, "results": results});
-            let text = serde_json::to_string_pretty(&report).unwrap_or_default();
-            fs::write(args.out.join("results.json"), text).map_err(|error| error.to_string())?;
+    for (name, case) in cases() {
+        if !args.only.is_empty()
+            && !args.only.iter().any(|prefix| name.starts_with(prefix.as_str()))
+        {
+            continue;
         }
+        println!("--- {name}");
+        let started = Instant::now();
+        let outcome = case(&driver).unwrap_or_else(|error| {
+            let mut checks = Checks::default();
+            checks.check("case ran", false, json!(error));
+            Outcome { case: name.to_owned(), checks, evidence: Value::Null }
+        });
+        outcome.print();
+        println!("  ({:.1} s)", started.elapsed().as_secs_f64());
+        summary.push(format!("{name}: {}", outcome.checks.verdict()));
+        results.push(outcome.json());
+        let report = json!({"environment": environment, "results": results});
+        let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+        fs::write(args.out.join("results.json"), text).map_err(|error| error.to_string())?;
     }
     println!("M1-09 SUMMARY");
     for line in &summary {

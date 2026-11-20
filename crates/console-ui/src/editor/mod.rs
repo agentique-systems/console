@@ -1242,11 +1242,7 @@ impl Render for InputEditor {
         let popup = self.completion_popup(cx);
         div()
             .id(A11Y_ID)
-            .role(if std::env::var_os("M109_DIAG_TEXTINPUT").is_some() {
-                Role::TextInput
-            } else {
-                Role::MultilineTextInput
-            })
+            .role(Role::MultilineTextInput)
             .accessibility_id(A11Y_ID)
             .aria_label(A11Y_LABEL)
             .aria_description(self.prompt.text())
@@ -1294,11 +1290,7 @@ impl Render for InputEditor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .when(std::env::var_os("M109_DIAG_NOA11Y").is_none(), |el| {
-                el.a11y_synthetic_children(move |builder| {
-                    text_field_a11y(builder, &text, anchor, head)
-                })
-            })
+            .a11y_synthetic_children(move |builder| text_field_a11y(builder, &text, anchor, head))
             .w_full()
             .px(px(8.))
             .py(px(6.))
