@@ -324,6 +324,15 @@ impl Store {
         history::query(&self.conn, query)
     }
 
+    /// One page of the history for a client's query, every filter applied by SQLite
+    /// ([`history::HistoryPageQuery`]), newest first.
+    pub fn history_page(
+        &self,
+        query: &history::HistoryPageQuery,
+    ) -> Result<Vec<HistoryEntry>, StoreError> {
+        history::page(&self.conn, query)
+    }
+
     /// The operations answered at `since` or later, oldest first: what a daemon that starts
     /// remembers of the idempotency window (spec §7.5, [`crate::operations`]).
     pub fn operations(

@@ -53,14 +53,27 @@
 //! client that does not keep up with its stream messages, which this library prevents on the
 //! transport level by always reading; a slow consumer shows up as a closed [`EventReceiver`]
 //! instead.
+//!
+//! # A notebook
+//!
+//! Typed requests for what a notebook surface shows and sends ([`Client::subscribe_document`],
+//! [`Client::fetch_output`], [`Client::subscribe_screen`], [`Client::input`],
+//! [`Client::paste`], [`Client::resize`], [`Client::complete`], [`Client::query_history`],
+//! [`Client::subscribe_kernel_sessions`], …) decode their replies into the domain's types, and
+//! [`StreamMessage::decode`] does the same for what arrives on [`Client::events`] (spec §7.4).
+//! With feature `fake`, `fake::NotebookDaemon` serves one notebook in the test process.
 
 mod client;
 mod error;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
+mod notebook;
 #[cfg(test)]
-mod fake;
+mod notebook_tests;
 mod operation;
 mod options;
 mod start;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -70,6 +83,8 @@ pub use client::{
 };
 pub use console_platform::spawn::{SpawnMethod, Spawned};
 pub use error::ClientError;
+pub use notebook::{HistoryPage, OutputLines, PASTE_PART_BYTES, PASTE_RETRY_PAUSES, paste_parts};
 pub use operation::{Operation, OperationStream};
 pub use options::{Autostart, ClientOptions, default_daemon_program};
 pub use start::{DAEMON_PROGRAM_NAME, DAEMON_STDIO_LOG};
+pub use stream::{StreamMessage, Subscription, Unsubscribed, UnsubscribedReason};

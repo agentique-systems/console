@@ -8,14 +8,18 @@
 //!
 //! **Backpressure, in both directions (spec §6.5):**
 //!
-//! * *Replies.* While a client's queue holds [`Limits::reply_pause_mark`] frames or more, the
-//!   reader stops reading requests, and starts again once the writer has brought the queue
-//!   down to [`Limits::reply_resume_mark`]. The requests wait in the transport, which is what
-//!   slows the client down. A client is never disconnected for sending requests quickly, and
-//!   a client that sends requests without reading the answers only stalls itself.
-//! * *Stream frames.* A client whose queue is full when another stream frame is due does not
-//!   keep up with its stream; the outlet disconnects it and this task tears the connection
-//!   down.
+//! * *Replies.* While a client's queue holds [`Limits::reply_pause_mark`] frames or more, or
+//!   [`Limits::reply_pause_bytes`] counting the bytes reserved for replies still being built
+//!   (`crate::outlet::Outlet::pending_bytes`), the reader stops reading requests, and starts
+//!   again once the writer has brought the queue down to [`Limits::reply_resume_mark`]. The
+//!   requests wait in the transport, which is what slows the client down. A client is never
+//!   disconnected for sending requests quickly, and a client that sends requests without
+//!   reading the answers only stalls itself.
+//! * *Stream frames.* The serving layer queues a client's stream messages only while its queue
+//!   has room, and again when the writer made room (`crate::hub::Hub::pump`), so a slow client
+//!   gets coalesced screens or `unsubscribed` instead of a full queue. A client whose queue is
+//!   full when another stream frame is due anyway does not keep up; the outlet disconnects it
+//!   and this task tears the connection down.
 //!
 //! Whatever a peer sends, only its own connection is affected (spec §12.2 "IPC: ... typed
 //! validation of every message"):
@@ -346,7 +350,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     while let Some(first) = frames.recv().await {
         let mut next = Some(first);
         while let Some(queued) = next {
-            outlet.taken(queued.bytes);
+            outlet.taken(&queued);
             if let Err(error) = outbound.push(&queued.frame) {
                 // Only a message larger than the frame limit; the daemon builds none.
                 tracing::error!(conn, error = %sanitized(&error), "closing: a frame cannot be encoded");
@@ -443,7 +447,7 @@ pub async fn serve_connection<S>(
             // No longer a client: the hub or the outlet disconnected it.
             break End::Abort;
         };
-        let bytes = outlet.queued_bytes();
+        let bytes = outlet.pending_bytes();
         if paused {
             if limits.may_resume(frames, bytes) {
                 paused = false;
@@ -456,8 +460,10 @@ pub async fn serve_connection<S>(
             () = outlet.kicked() => break End::Abort,
             () = stopping(&mut stop) => break End::Flush,
             _ = &mut writer_task.0 => break End::WriterDone,
-            // Held back: the next thing to wait for is the writer making room.
-            () = outlet.drained(), if paused => {}
+            // The writer made room: the client's next stream messages follow (the serving
+            // layer pulls them only while its queue has room, `crate::hub::Hub::pump`), and a
+            // held-back connection may read requests again.
+            () = outlet.drained() => lock(&hub).pump(conn),
             next = inbound.next(limits.frame_stall_timeout), if !paused => match next {
                 Ok(Some(frame)) => {
                     // A place in the store's queue first, outside the lock: a change is

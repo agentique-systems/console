@@ -1,0 +1,22 @@
+[package]
+name = "console-sync"
+description = "Sans-I/O sync service of the daemon: document snapshots and deltas with resume, output line pages, live screens with per-client coalescing, kernel session status (spec §6.4, §6.5, §7.4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+console-domain.workspace = true
+console-protocol.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The GUI's document replica is the model client of the convergence property test.
+console-document-view.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -388,11 +388,11 @@ struct Link {
     shared: Arc<Shared>,
     tunables: Tunables,
     next_request: AtomicU64,
-    /// The connection's own stream of sequenced IDs, for requests that are not repeated.
-    stream: StreamId,
-    /// Its next counter. Taken and advanced under the writer's lock, so that counters are on the
-    /// wire in order, with no gap (the daemon refuses a skipped counter).
-    next_counter: AtomicU64,
+    /// The next sequenced ID of the connection's own stream, for requests that are not
+    /// repeated. Taken and advanced under the writer's lock, so that counters are on the wire in
+    /// order, with no gap (the daemon refuses a skipped counter). Replaced by a new stream when
+    /// the daemon refuses one of its requests (see [`Link::request`]).
+    sequence: Mutex<SequencedId>,
     reader: Option<JoinHandle<()>>,
     watchdog: Option<JoinHandle<()>>,
 }
@@ -418,8 +418,7 @@ impl Link {
             tunables,
             // 0 is reserved for stream messages (spec §7.5).
             next_request: AtomicU64::new(1),
-            stream: StreamId::new(),
-            next_counter: AtomicU64::new(1),
+            sequence: Mutex::new(SequencedId { stream: StreamId::new(), counter: 1 }),
             reader: Some(reader),
             watchdog: None,
         };
@@ -437,6 +436,14 @@ impl Link {
     /// The request gets its ID (and, with [`Key::NextOnConnection`], its counter), is entered in
     /// the router's books and is written, all under the writer's lock: requests are on the wire
     /// in the order they were registered, and for one thread that is the order of its calls.
+    ///
+    /// When the daemon answers a request of the connection's stream with `UNSUPPORTED`, the
+    /// stream may be stuck: a refusal for a skipped or repeated counter is not remembered, so
+    /// every later counter would skip too, for the 5 minutes the daemon remembers the stream.
+    /// The connection then continues on a new stream, which the daemon takes from any counter
+    /// (client.md "Operation IDs"). A request the daemon carried out and answered `UNSUPPORTED`
+    /// (a paste part out of order, say) leaves the old stream intact; replacing it then costs
+    /// only the daemon's memory of one more stream.
     fn request(&self, body: Request, key: Key, wait: Duration) -> Result<Answer, ClientError> {
         let expected = expected_reply(&body);
         let hello = matches!(body, Request::Hello(_));
@@ -445,13 +452,11 @@ impl Link {
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
         lock(&self.shared.router).register(request_id, waiter, hello)?;
 
-        let counter = self.next_counter.load(Ordering::Relaxed);
+        let sequenced = *lock(&self.sequence);
         let operation_id = match key {
             Key::None => Vec::new(),
             Key::Given(key) => key.to_wire(),
-            Key::NextOnConnection => {
-                OperationKey::Sequenced(SequencedId { stream: self.stream, counter }).to_wire()
-            }
+            Key::NextOnConnection => OperationKey::Sequenced(sequenced).to_wire(),
         };
         let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
         self.shared.writing.store(request_id, Ordering::SeqCst);
@@ -462,7 +467,10 @@ impl Link {
         // A counter is used once its frame may have reached the daemon: unless the frame was
         // refused before a byte was written, the next request takes the next counter.
         if matches!(key, Key::NextOnConnection) && !matches!(written, Err(IpcError::Frame(_))) {
-            self.next_counter.store(counter + 1, Ordering::Relaxed);
+            let mut sequence = lock(&self.sequence);
+            if sequence.stream == sequenced.stream {
+                sequence.counter = sequenced.counter + 1;
+            }
         }
         self.shared.writing.store(0, Ordering::SeqCst);
         drop(writer);
@@ -486,7 +494,16 @@ impl Link {
         }
 
         match answer.recv_timeout(wait) {
-            Ok(Some(Answer::Error(error))) => Err(ClientError::Remote(error.into())),
+            Ok(Some(Answer::Error(error))) => {
+                let error = RemoteError::from(error);
+                if matches!(key, Key::NextOnConnection) && error.code == ErrorCode::Unsupported {
+                    let mut sequence = lock(&self.sequence);
+                    if sequence.stream == sequenced.stream {
+                        *sequence = SequencedId { stream: StreamId::new(), counter: 1 };
+                    }
+                }
+                Err(ClientError::Remote(error))
+            }
             Ok(Some(answer)) => match (expected, reply_kind(&answer)) {
                 (Some(expected), Some(kind)) if kind == expected => Ok(answer),
                 // The handshake's answer has no reply kind.
@@ -700,8 +717,11 @@ impl Client {
     /// A mutating request is sent with a fresh operation ID; on a connection of client protocol
     /// 2.1 the high-rate ones (`input`, `resize`, `set_pane_state`) take the next sequenced ID
     /// of the connection's own stream instead, so that the daemon remembers one stream rather
-    /// than every keystroke. A caller that wants to repeat a request after a lost connection
-    /// uses [`Client::perform`] with an [`Operation`] instead.
+    /// than every keystroke. Every connection has a stream of its own, so nothing numbered on it
+    /// ever reaches another daemon process; after an `UNSUPPORTED` answer the connection goes on
+    /// with a new stream (a refused counter would otherwise block the stream). A caller that
+    /// wants to repeat a request after a lost connection uses [`Client::perform`] with an
+    /// [`Operation`] instead.
     ///
     /// Never blocks forever: [`ClientError::Timeout`] when the daemon does not answer within
     /// 30 s, and [`ClientError::Disconnected`] when the connection ends first, including when
@@ -731,6 +751,11 @@ impl Client {
     /// operation IDs ([`ClientError::OperationExpired`]), or when it was sent to another daemon
     /// process before ([`ClientError::AnotherDaemon`]): in both cases a repeat could carry it
     /// out twice.
+    ///
+    /// A sequenced operation answered `UNSUPPORTED` may have been refused for its counter (a
+    /// skipped or stale one), which the daemon does not remember: the stream cannot continue,
+    /// so the caller performs its later operations on a new [`crate::OperationStream`]. So does
+    /// a caller that finds another daemon process (another instance ID).
     pub fn perform(&self, operation: &Operation) -> Result<Answer, ClientError> {
         self.check_version(operation.body())?;
         operation.claim(self.inner.daemon.instance)?;

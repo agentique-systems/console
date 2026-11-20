@@ -75,6 +75,8 @@
 //! * [`hosts`] — the host protocol and the task per session host.
 //! * [`executor`] — effects after commits, host task starts.
 //! * [`seam`] — what the serving layer (subscriptions, fetches, input) builds on.
+//! * [`serving`] — the serving layer's state: the sync service, input order and pastes, size
+//!   authority; its requests are served in [`hub`] (spec §7.3–§7.6).
 //! * [`ops`] — the operation IDs of mutating requests (spec §7.5).
 //! * [`outlet`] — one client's bounded outbound queue.
 //! * [`conn`] — one client connection: handshake, request loop.
@@ -107,6 +109,7 @@ pub mod ops;
 pub mod outlet;
 pub mod seam;
 pub mod server;
+pub mod serving;
 pub mod storage;
 
 use console_platform::control::{CLOSE_GRACE, ControlHandler};

@@ -912,3 +912,83 @@ fn a_sequenced_operation_is_repeated_with_its_stream_and_counter() {
         Some(OperationKey::Sequenced(SequencedId { stream: stream.id(), counter: 2 }))
     );
 }
+
+/// M1-01 review finding 3: the daemon does not remember a request it refused for its counter,
+/// so a stream with a refused counter would stay blocked for 5 minutes. After an
+/// `UNSUPPORTED` answer the connection numbers its next request on a new stream, from 1.
+#[test]
+fn after_an_unsupported_answer_the_connection_continues_on_a_new_stream() {
+    let channel = unique_channel("rot");
+    let seen: Recorded = Arc::default();
+    let recorded = Arc::clone(&seen);
+    let refusals = Arc::new(AtomicU32::new(0));
+    let _daemon = FakeDaemon::start(
+        &channel,
+        after_handshake(&channel, move |request| {
+            let Some(body) = request.body.clone() else { return Act::Close };
+            recorded.lock().unwrap().push((request.operation_id.clone(), body));
+            // The second request is refused, as the daemon refuses a skipped counter.
+            if refusals.fetch_add(1, Ordering::SeqCst) == 1 {
+                let refusal = RemoteError::new(ErrorCode::Unsupported, "skipped a counter");
+                return error(request.request_id, refusal);
+            }
+            Act::Send(vec![frame(
+                request.request_id,
+                Answer::InputAccepted(pb::InputAccepted { seq: 1 }),
+            )])
+        }),
+    );
+    let client = Client::connect(&options(&channel)).unwrap();
+    client.request(input()).unwrap();
+    let refused = client.request(input());
+    assert!(matches!(&refused, Err(e) if e.code() == Some(ErrorCode::Unsupported)), "{refused:?}");
+    client.request(input()).unwrap();
+    client.request(input()).unwrap();
+
+    let seen = seen.lock().unwrap();
+    let ids: Vec<SequencedId> = seen
+        .iter()
+        .map(|(id, _)| match OperationKey::from_wire(id).unwrap() {
+            Some(OperationKey::Sequenced(id)) => id,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!((ids[0].counter, ids[1].counter), (1, 2));
+    assert_eq!(ids[1].stream, ids[0].stream);
+    assert_ne!(ids[2].stream, ids[0].stream, "a new stream after the refusal");
+    assert_eq!((ids[2].counter, ids[3].counter), (1, 2));
+    assert_eq!(ids[3].stream, ids[2].stream);
+}
+
+/// M1-01 review finding 1: after another daemon instance, nothing numbered for the first one is
+/// repeated, and numbering starts again on a new stream.
+#[test]
+fn another_daemon_process_gets_a_new_stream_and_no_repeat() {
+    let channel = unique_channel("inst");
+    let seen = Arc::default();
+    let first = recording_daemon(&channel, CURRENT, DaemonInstanceId::new(), &seen, true);
+    let stream = OperationStream::new();
+    let lost = stream.operation(input()).unwrap();
+    let client = Client::connect(&options(&channel)).unwrap();
+    assert!(matches!(client.perform(&lost), Err(ClientError::Disconnected)));
+    drop(client);
+    drop(first);
+
+    let _second = recording_daemon(&channel, CURRENT, DaemonInstanceId::new(), &seen, false);
+    let client = Client::connect(&options(&channel)).unwrap();
+    let refused = client.perform(&lost);
+    assert!(matches!(refused, Err(ClientError::AnotherDaemon)), "{refused:?}");
+    client.request(input()).unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "the unanswered input was not repeated: {seen:?}");
+    let Some(OperationKey::Sequenced(first_id)) = OperationKey::from_wire(&seen[0].0).unwrap()
+    else {
+        panic!("sequenced")
+    };
+    let Some(OperationKey::Sequenced(next)) = OperationKey::from_wire(&seen[1].0).unwrap() else {
+        panic!("sequenced")
+    };
+    assert_ne!(next.stream, first_id.stream);
+    assert_eq!(next.counter, 1);
+}

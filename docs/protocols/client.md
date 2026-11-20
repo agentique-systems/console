@@ -226,7 +226,10 @@ Three kinds of data, one mechanism each. No message lays text out for a client's
    without control characters (spec §12.2), valid paths.
 
 After `subscribe_kernel_sessions` the daemon sends `kernel_session_changed` for every kernel
-session it holds, one per frame, then one for each change. `unsubscribed` tells a client that
+session it holds, one per frame, then one for each change, in the order the changes happened;
+a client that falls behind may get only the latest state of a session (never one session's
+change before another session's earlier one: a restarted kernel's end comes before its
+successor's start). `unsubscribed` tells a client that
 the daemon ended a subscription (deleted, run finished, or the client fell behind its bounded
 queue: subscribe again).
 

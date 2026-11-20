@@ -1,0 +1,208 @@
+//! Kernel session status for the clients that subscribed to it (spec §3.1 kernel manager, §6.6,
+//! §7.3 "Subscriptions: kernel session status").
+//!
+//! A subscriber receives every kernel session the daemon holds, one per message, then one
+//! message for each change, in the order the changes happened (client.md). A change of a
+//! session whose earlier change the subscriber has not received yet takes that change's place
+//! with the latest state: a subscriber that falls behind may get only the latest state of a
+//! session, but never one session's change before another session's earlier one (the old
+//! session's end always comes before its restart's start). What is held per subscriber is the
+//! queue of the sessions it has still to receive, one entry per session, and the latest record
+//! is kept only while a subscriber still has to receive it.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use console_domain::ids::KernelSessionId;
+use console_domain::kernel::KernelSessionInfo;
+use console_protocol::client::pb;
+use console_protocol::common::pb as common_pb;
+
+use crate::SyncError;
+
+/// The kernel session publisher. See the module documentation.
+#[derive(Debug)]
+pub(crate) struct KernelSessions<C> {
+    /// The latest record of each kernel session a subscriber has still to receive.
+    latest: BTreeMap<KernelSessionId, common_pb::KernelSessionInfo>,
+    /// Per subscriber, the kernel sessions it has still to receive, in the order of their
+    /// first change it has not received; each at most once.
+    pending: BTreeMap<C, VecDeque<KernelSessionId>>,
+}
+
+impl<C> Default for KernelSessions<C> {
+    fn default() -> Self {
+        Self { latest: BTreeMap::new(), pending: BTreeMap::new() }
+    }
+}
+
+impl<C: Copy + Ord> KernelSessions<C> {
+    /// Subscribes `client` (again); it will receive every session of `sessions`.
+    pub(crate) fn subscribe<'a>(
+        &mut self,
+        client: C,
+        sessions: impl IntoIterator<Item = &'a KernelSessionInfo>,
+    ) -> Result<(), SyncError> {
+        let mut ids = VecDeque::new();
+        for info in sessions {
+            self.latest.insert(info.id, common_pb::KernelSessionInfo::try_from(info)?);
+            if !ids.contains(&info.id) {
+                ids.push_back(info.id);
+            }
+        }
+        self.pending.insert(client, ids);
+        self.collect();
+        Ok(())
+    }
+
+    /// Ends the subscription of `client`; false when it had none.
+    pub(crate) fn unsubscribe(&mut self, client: C) -> bool {
+        let removed = self.pending.remove(&client).is_some();
+        self.collect();
+        removed
+    }
+
+    /// A kernel session was added or changed. Returns the subscribers.
+    pub(crate) fn changed(&mut self, info: &KernelSessionInfo) -> Result<Vec<C>, SyncError> {
+        if self.pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.latest.insert(info.id, common_pb::KernelSessionInfo::try_from(info)?);
+        for ids in self.pending.values_mut() {
+            if !ids.contains(&info.id) {
+                ids.push_back(info.id);
+            }
+        }
+        Ok(self.pending.keys().copied().collect())
+    }
+
+    /// The next status message for `client`, if any.
+    pub(crate) fn pull(&mut self, client: C) -> Option<pb::server_message::Body> {
+        let id = self.pending.get_mut(&client)?.pop_front()?;
+        let info = self.latest.get(&id).cloned();
+        if !self.pending.values().any(|ids| ids.contains(&id)) {
+            self.latest.remove(&id);
+        }
+        info.map(|info| {
+            pb::server_message::Body::KernelSessionChanged(pb::KernelSessionChanged {
+                kernel_session: Some(info),
+            })
+        })
+    }
+
+    /// Drops the records no subscriber has still to receive.
+    fn collect(&mut self) {
+        let wanted: BTreeSet<KernelSessionId> = self.pending.values().flatten().copied().collect();
+        self.latest.retain(|id, _| wanted.contains(id));
+    }
+
+    /// Records held (for tests and diagnostics).
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.latest.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use console_domain::env::{EnvPath, ExecEnv};
+    use console_domain::ids::{RunId, SurfaceId};
+    use console_domain::kernel::KernelExit;
+    use console_domain::kernel::{KernelLevel, KernelState, LaunchSpec, TerminalSize};
+
+    use super::*;
+
+    fn info(state: KernelState) -> KernelSessionInfo {
+        let launch = LaunchSpec {
+            env: ExecEnv::Wsl { distro: "Ubuntu".into() },
+            program: "bash".into(),
+            args: Vec::new(),
+            cwd: None,
+            env_overrides: Vec::new(),
+            level: KernelLevel::Full,
+        };
+        KernelSessionInfo {
+            id: KernelSessionId::new(),
+            surface: SurfaceId::new(),
+            launch,
+            level: KernelLevel::Full,
+            state,
+            size: TerminalSize::new(80, 24).unwrap(),
+            cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home/u".into() }),
+            fallback_run: Some(RunId::new()),
+        }
+    }
+
+    fn ended() -> KernelState {
+        KernelState::Ended(KernelExit::Code(0))
+    }
+
+    fn ids(sessions: &mut KernelSessions<u32>, client: u32) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| sessions.pull(client))
+            .map(|body| match body {
+                pb::server_message::Body::KernelSessionChanged(changed) => {
+                    changed.kernel_session.unwrap().id
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_subscriber_gets_every_session_then_the_latest_of_each_change() {
+        let mut sessions = KernelSessions::default();
+        let a = info(KernelState::Starting);
+        let b = info(KernelState::Idle);
+        sessions.subscribe(1, [&a, &b]).unwrap();
+        assert_eq!(ids(&mut sessions, 1).len(), 2);
+        assert_eq!(sessions.held(), 0, "nothing is held once delivered");
+
+        let mut a2 = a.clone();
+        a2.state = KernelState::Idle;
+        let mut a3 = a.clone();
+        a3.state = ended();
+        assert_eq!(sessions.changed(&a2).unwrap(), [1]);
+        assert_eq!(sessions.changed(&a3).unwrap(), [1]);
+        let body = sessions.pull(1).unwrap();
+        let pb::server_message::Body::KernelSessionChanged(changed) = body else { panic!() };
+        let latest = KernelSessionInfo::try_from(changed.kernel_session.unwrap()).unwrap();
+        assert_eq!(latest, a3, "only the latest state");
+        assert!(sessions.pull(1).is_none());
+    }
+
+    #[test]
+    fn changes_arrive_in_the_order_they_happened() {
+        let mut sessions = KernelSessions::default();
+        let old = info(KernelState::Idle);
+        sessions.subscribe(1, [&old]).unwrap();
+        assert_eq!(ids(&mut sessions, 1).len(), 1);
+        // A restart: the old session ends, then its successor starts and changes again before
+        // the subscriber reads anything.
+        let ended = KernelSessionInfo { state: ended(), ..old.clone() };
+        let new = info(KernelState::Starting);
+        let new_idle = KernelSessionInfo { state: KernelState::Idle, ..new.clone() };
+        sessions.changed(&ended).unwrap();
+        sessions.changed(&new).unwrap();
+        sessions.changed(&new_idle).unwrap();
+        let received: Vec<KernelSessionInfo> = std::iter::from_fn(|| sessions.pull(1))
+            .map(|body| match body {
+                pb::server_message::Body::KernelSessionChanged(changed) => {
+                    KernelSessionInfo::try_from(changed.kernel_session.unwrap()).unwrap()
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(received, [ended, new_idle], "the old end first; the new one coalesced");
+    }
+
+    #[test]
+    fn without_subscribers_nothing_is_held() {
+        let mut sessions = KernelSessions::<u32>::default();
+        assert!(sessions.changed(&info(KernelState::Idle)).unwrap().is_empty());
+        assert_eq!(sessions.held(), 0);
+        sessions.subscribe(1, [&info(KernelState::Idle)]).unwrap();
+        assert_eq!(sessions.held(), 1);
+        assert!(sessions.unsubscribe(1));
+        assert_eq!(sessions.held(), 0);
+        assert!(sessions.pull(1).is_none());
+    }
+}

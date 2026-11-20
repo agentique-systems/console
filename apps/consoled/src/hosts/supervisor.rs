@@ -22,14 +22,16 @@
 //! with a growing backoff while the host stays registered, for at most [`RECONNECT_LIMIT`].
 //! Nothing here ends a process: the host ends its own kernel on `terminate` and `kill`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use console_domain::ids::KernelSessionId;
+use console_domain::ids::{KernelSessionId, RunId};
+use console_domain::input::InputEvent;
 use console_platform::spawn::SpawnError;
 use console_protocol::Channel;
+use console_protocol::host::{CompletionQuery, CompletionReply};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -38,7 +40,8 @@ use super::connection::{
 };
 use super::link::{DaemonIdentity, FromHost, LinkError};
 use crate::hub::{SharedHub, lock};
-use crate::notebook::{HostFailure, HostRequest, InputRefused};
+use crate::notebook::{HostFailure, HostRequest};
+use crate::serving::InputTicket;
 
 /// How long a host that was just started may take to listen *(tunable)*. A fresh Windows
 /// builder took up to a second to start a host and its kernel (ADR-104); the margin covers a
@@ -262,6 +265,36 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
+/// What one connection keeps besides the link: input that waits for the host's credit, and
+/// the completions asked of the kernel and not answered yet.
+#[derive(Default)]
+struct Pending {
+    /// Input events in their order, each sent once the host's input window has room for it.
+    /// Bounded by the session's input gate (`crate::serving::InputGate`).
+    input: VecDeque<(RunId, u64, InputEvent, Option<InputTicket>)>,
+    /// Who waits for the answer to each `complete`, by its `req`. An answer nobody waits for
+    /// any more (the asker's deadline passed) is dropped.
+    completions: HashMap<u64, oneshot::Sender<CompletionReply>>,
+    next_req: u64,
+}
+
+impl Pending {
+    /// Sends the waiting input that fits the host's window, in order.
+    async fn send_input(&mut self, conn: &mut HostConnection) -> Result<(), ConnectionError> {
+        while let Some((run, seq, event, ticket)) = self.input.pop_front() {
+            match conn.input_with_seq(run, seq, event.clone()).await {
+                Ok(()) => drop(ticket),
+                Err(ConnectionError::Link(LinkError::NoCredit)) => {
+                    self.input.push_front((run, seq, event, ticket));
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Serves one connection (see the module documentation).
 async fn serve(
     hub: &SharedHub,
@@ -282,6 +315,7 @@ async fn serve(
         lock(hub).host_connected(kernel, &status, negotiated, permit);
     }
     tracing::info!(kernel_session = %kernel, resumed_from = stored, next = status.next_seq, "connected to the session host");
+    let mut pending = Pending::default();
     loop {
         let deadline = lock(hub).host_deadline(kernel);
         tokio::select! {
@@ -291,7 +325,16 @@ async fn serve(
                     lock(hub).host_event(kernel, seq, event, credit, permit);
                 }
                 Ok(Some(FromHost::Screen(update))) => lock(hub).host_screen(kernel, update),
-                Ok(Some(FromHost::InputCredit(_))) => {}
+                Ok(Some(FromHost::InputCredit(_))) => {
+                    if let Err(error) = pending.send_input(&mut conn).await {
+                        return Ended::Broken(error.to_string());
+                    }
+                }
+                Ok(Some(FromHost::Completions(reply))) => {
+                    if let Some(asker) = pending.completions.remove(&reply.req) {
+                        let _ = asker.send(reply);
+                    }
+                }
                 Ok(Some(FromHost::Status(_))) => {
                     return Ended::Broken("a second status on one connection".into());
                 }
@@ -304,7 +347,7 @@ async fn serve(
             },
             request = requests.recv() => {
                 let Some(request) = request else { return Ended::DaemonStopping };
-                if let Err(error) = carry_out(&mut conn, request).await {
+                if let Err(error) = carry_out(&mut conn, request, &mut pending).await {
                     return Ended::Broken(error.to_string());
                 }
             }
@@ -316,8 +359,12 @@ async fn serve(
     }
 }
 
-/// Carries out one of the notebook's requests on the connection.
-async fn carry_out(conn: &mut HostConnection, request: HostRequest) -> Result<(), ConnectionError> {
+/// Carries out one of the notebook's or the serving layer's requests on the connection.
+async fn carry_out(
+    conn: &mut HostConnection,
+    request: HostRequest,
+    pending: &mut Pending,
+) -> Result<(), ConnectionError> {
     match request {
         HostRequest::Command(command) => conn.send(&command).await,
         HostRequest::Durable { seq, credit } => {
@@ -329,19 +376,21 @@ async fn carry_out(conn: &mut HostConnection, request: HostRequest) -> Result<()
             }
             Ok(())
         }
-        HostRequest::Input { run, event, reply } => match conn.input(run, event).await {
-            Ok(seq) => {
-                let _ = reply.send(Ok(seq));
-                Ok(())
+        HostRequest::Input { run, seq, event, ticket } => {
+            pending.input.push_back((run, seq, event, ticket));
+            pending.send_input(conn).await
+        }
+        HostRequest::Complete { text, reply } => {
+            if !conn.link().completes() {
+                // A host of protocol 1.0 has no `complete` (host.md "Versions").
+                let _ = reply.send(CompletionReply::unavailable(1));
+                return Ok(());
             }
-            Err(ConnectionError::Link(LinkError::NoCredit)) => {
-                let _ = reply.send(Err(InputRefused::NoCredit));
-                Ok(())
-            }
-            Err(error) => {
-                let _ = reply.send(Err(InputRefused::NoHost));
-                Err(error)
-            }
-        },
+            pending.next_req += 1;
+            let req = pending.next_req;
+            conn.complete(&CompletionQuery { req, text }).await?;
+            pending.completions.insert(req, reply);
+            Ok(())
+        }
     }
 }
