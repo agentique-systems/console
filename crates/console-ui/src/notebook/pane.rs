@@ -366,9 +366,12 @@ pub struct NotebookPane {
     renders: u64,
     /// The timer that lets held output streams be asked again.
     fetch_retry: Option<Task<()>>,
-    /// The clipboard question about this notebook's kernel session, laid over the bottom of
-    /// the output (spec §12.2).
+    /// The clipboard question about this notebook's kernel session, at the bottom of the
+    /// output (spec §12.2).
     clipboard_bar: Option<Entity<ClipboardBar>>,
+    /// The height the bar was last painted with: the output keeps clear of it, so that the
+    /// live cell's cursor row and prompt stay in sight.
+    clipboard_inset: Rc<StdCell<Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -421,6 +424,7 @@ impl NotebookPane {
             renders: 0,
             fetch_retry: None,
             clipboard_bar: None,
+            clipboard_inset: Rc::new(StdCell::new(px(0.))),
             _subscriptions: subscriptions,
         }
     }
@@ -432,9 +436,12 @@ impl NotebookPane {
     }
 
     /// Shows the clipboard question's bar over the bottom of the output, or none. It takes no
-    /// focus and moves no row.
+    /// focus; once painted, the output keeps clear of it (its rows may move, the bar does not).
     pub fn set_clipboard_bar(&mut self, bar: Option<Entity<ClipboardBar>>, cx: &mut Context<Self>) {
         if self.clipboard_bar != bar {
+            if bar.is_none() {
+                self.clipboard_inset.set(px(0.));
+            }
             self.clipboard_bar = bar;
             cx.notify();
         }
@@ -1075,6 +1082,9 @@ impl Render for NotebookPane {
         self.screens.retain(|key, _| used_screens.contains(key));
         self.shown = shown;
 
+        // The output keeps clear of the clipboard question's bar: its region, and so the
+        // terminal size, ends above it.
+        let inset = if self.clipboard_bar.is_some() { self.clipboard_inset.get() } else { px(0.) };
         let measured = Rc::clone(&self.body);
         let pane = cx.weak_entity();
         let measure = canvas(
@@ -1092,7 +1102,31 @@ impl Render for NotebookPane {
             |_, _, _, _| {},
         )
         .absolute()
-        .size_full();
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom(inset);
+
+        // The clipboard question lies over the bottom of the body, in the room the inset
+        // leaves: the bar never moves. Its height is measured where it is painted.
+        let bar = self.clipboard_bar.clone().map(|bar| {
+            let height = Rc::clone(&self.clipboard_inset);
+            let this = cx.weak_entity();
+            let watch = canvas(
+                move |bounds, _window, cx| {
+                    if height.get() != bounds.size.height {
+                        height.set(bounds.size.height);
+                        cx.defer(move |cx| {
+                            this.update(cx, |_, cx| cx.notify()).ok();
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full();
+            div().absolute().left_0().right_0().bottom_0().child(watch).child(bar)
+        });
 
         let body = div()
             .id("console.pane.body")
@@ -1101,17 +1135,13 @@ impl Render for NotebookPane {
             .min_h_0()
             .flex()
             .flex_col()
+            .pb(inset)
             .on_scroll(
                 cx.listener(|pane, event: &ScrollEvent, _window, cx| pane.on_scroll(event, cx)),
             )
             .child(measure)
             .child(body)
-            // The clipboard question lies over the bottom of the output: no row moves.
-            .children(
-                self.clipboard_bar
-                    .clone()
-                    .map(|bar| div().absolute().left_0().right_0().bottom_0().child(bar)),
-            );
+            .children(bar);
 
         let pane = self.pane_id();
         let node_id: SharedString = match pane {

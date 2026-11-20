@@ -967,12 +967,10 @@ fn a_clipboard_question_never_takes_the_focus_and_type_ahead_never_answers(
     daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
     settle(&mut cx, &daemon);
     assert_eq!(focus(&pane, &mut cx), (false, true), "the live cell has the keyboard");
-    let live = painted(&mut cx, live_screen_id(run));
     cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
 
     daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "secret\u{1b}[2J", true)));
     settle(&mut cx, &daemon);
-    assert_eq!(painted(&mut cx, live_screen_id(run)), live, "the bar lies over: no row moves");
     painted(&mut cx, bar_id::BAR.to_owned());
     painted(&mut cx, bar_id::TEXT.to_owned());
     painted(&mut cx, bar_id::ALLOW.to_owned());
@@ -1085,6 +1083,9 @@ fn the_focused_question_answers_only_deliberate_keys(cx: &mut TestAppContext) {
 fn a_click_allows_only_after_the_bar_stood_still(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
     let (window, mut cx) = open(cx, &daemon);
+    // A press on an inactive window never counts (see the next test).
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx, &daemon);
     let pane = pane_of(window, &cx);
     let (cell, run) = (CellId::new(), RunId::new());
     let kernel = daemon.lock().kernel.id;
@@ -1185,4 +1186,76 @@ fn ctrl_shift_f6_reaches_the_question_from_a_running_program(cx: &mut TestAppCon
     settle(&mut cx, &daemon);
     assert_eq!(clip_answers(&daemon), [true]);
     assert_eq!(focus(&pane, &mut cx), (false, true), "the focus goes back to the program");
+}
+
+/// Spec §12.2: the window becoming active starts the grace time again. A press while another
+/// window is active, or the press that activates this one, never allows.
+#[gpui::test]
+fn a_press_that_activates_the_window_never_allows(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_, mut cx) = open(cx, &daemon);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx, &daemon);
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "one", true)));
+    settle(&mut cx, &daemon);
+    let allow = painted(&mut cx, bar_id::ALLOW.to_owned());
+
+    // Another window is active: a press on Allow, long after the bar appeared, counts not.
+    cx.deactivate_window();
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "an inactive window");
+
+    // The press that activates the window: the activation comes first and starts the grace
+    // time again.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "the activating press");
+
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [true]);
+}
+
+/// Spec §12.2, §5.4: while a bar is shown, the output keeps clear of it. The terminal is made
+/// to fit above the bar, so a full-screen program's last row, with its cursor, stays in
+/// sight; the bar itself does not move.
+#[gpui::test]
+fn the_live_cursor_row_stays_above_the_bar(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_, run) = daemon.command("nvim notes.txt", &[]);
+    daemon.lock().screens.insert(run, screen(run, 40, 10, true, &[(0, "~")]));
+    let (window, mut cx) = open(cx, &daemon);
+    let size_now = |cx: &VisualTestContext| {
+        window
+            .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).terminal_size())
+            .unwrap()
+            .expect("measured once the pane was painted")
+    };
+    // The program fills the terminal it is given; its cursor is on the last row.
+    let fill = |size: TerminalSize| {
+        let last = size.rows() - 1;
+        let mut update = screen(run, size.cols(), size.rows(), true, &[(last, "last row")]);
+        update.cursor.row = last;
+        update.cursor.visible = true;
+        DaemonEvent::Screen(update)
+    };
+    let before = size_now(&cx);
+    daemon.say(fill(before));
+    settle(&mut cx, &daemon);
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "x", true)));
+    settle(&mut cx, &daemon);
+    let bar = painted(&mut cx, bar_id::BAR.to_owned());
+    let after = size_now(&cx);
+    assert!(after.rows() < before.rows(), "{after:?} vs {before:?}");
+    daemon.say(fill(after));
+    settle(&mut cx, &daemon);
+    let live = painted(&mut cx, live_screen_id(run));
+    assert!(live.bottom() <= bar.top(), "the last row {live:?} is under the bar {bar:?}");
+    assert_eq!(painted(&mut cx, bar_id::BAR.to_owned()), bar, "the bar does not move");
 }

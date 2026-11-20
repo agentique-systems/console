@@ -9,15 +9,18 @@
 //!   the window that allowed (the kernel session's one writer) gets; never on a settlement and
 //!   never on the window's own answer; questions wait for the user and end with a settlement,
 //!   an allowed write, their kernel session, or the connection.
-//! * Each pane whose notebook's kernel session asks shows the question as a bar laid over the
-//!   bottom of its output ([`bar`]): no row moves. A question whose notebook no shown pane
-//!   displays is counted in the status bar and marked on the views that show it.
+//! * Each pane whose notebook's kernel session asks shows the question as a bar at the bottom
+//!   of its output ([`bar`]); the output keeps clear of it, and the bar never moves while it is
+//!   shown. A question whose notebook no shown pane displays is counted in the status bar and
+//!   marked on the views that show it.
 //! * The bar never takes the keyboard focus by itself, not even on a click: keys typed
 //!   meanwhile go where they went. A keyboard user moves the focus to it on purpose (F6, the
 //!   action *Answer clipboard question*, Ctrl+Shift+F6 from a running program). Then Enter and
-//!   Escape deny and Alt+A allows; a click on *Allow* allows. [`AnswerGuard`] lets nothing
-//!   answer within [`KEY_GRACE`] of the bar appearing, moving, changing its size or its text,
-//!   or of the focus; no key held from before the focus, and no repeat.
+//!   Escape deny and Alt+A allows; a click on *Allow*, or assistive technology's default action
+//!   on it, allows. [`AnswerGuard`] lets nothing answer within [`KEY_GRACE`] of the bar
+//!   appearing, moving, changing its size or its text, of its window becoming active or being
+//!   shown again, or of the focus; no press that activates the window, no key held from before
+//!   the focus, and no repeat.
 //! * The text is shown framed, in the terminal font, as text from the program ([`preview`]):
 //!   plain, never interpreted, invisible and control characters made visible.
 
@@ -168,8 +171,9 @@ impl AnswerGuard {
         self.grace
     }
 
-    /// The bar appeared, moved, or changed its size or its text at `now`: the grace time
-    /// starts again, and a press on *Allow* before it counts no more.
+    /// The bar appeared, moved, or changed its size or its text, or its window became active
+    /// or was shown again, at `now`: the grace time starts again, and a press on *Allow*
+    /// before it counts no more.
     pub fn changed(&mut self, now: Instant) {
         self.changed_at = Some(now);
         self.press = false;
@@ -228,9 +232,17 @@ impl AnswerGuard {
     }
 
     /// The left button went down on *Allow* at `now`: it may become a click that answers only
-    /// if the grace time since the last change is over.
-    pub fn allow_pressed(&mut self, now: Instant) {
-        self.press = self.settled(now);
+    /// if the grace time since the last change is over and the window was active before the
+    /// press (`window_active`: false for a press that activates the window).
+    pub fn allow_pressed(&mut self, now: Instant, window_active: bool) {
+        self.press = window_active && self.settled(now);
+    }
+
+    /// Assistive technology carried out *Allow* (its default action) at `now`: a deliberate
+    /// step, which allows once the grace time since the last change is over.
+    pub fn allow_activated(&mut self, now: Instant) -> bool {
+        self.press = false;
+        self.settled(now)
     }
 
     /// The button came up on *Allow* after going down there: whether this click allows (the
@@ -410,21 +422,39 @@ mod tests {
         let start = Instant::now();
         let after = |ms: u64| start + Duration::from_millis(ms);
         let mut guard = AnswerGuard::new(KEY_GRACE);
-        guard.allow_pressed(after(5_000));
+        guard.allow_pressed(after(5_000), true);
         assert!(!guard.allow_clicked(), "never seen: no click counts");
         guard.changed(start);
-        guard.allow_pressed(after(100));
+        guard.allow_pressed(after(100), true);
         assert!(!guard.allow_clicked(), "right after it appeared");
-        guard.allow_pressed(after(800));
+        guard.allow_pressed(after(800), true);
         assert!(guard.allow_clicked(), "after the grace time");
         assert!(!guard.allow_clicked(), "one click, one answer");
-        guard.allow_pressed(after(900));
+        guard.allow_pressed(after(900), true);
         guard.changed(after(950));
         assert!(!guard.allow_clicked(), "the text changed under the pointer");
-        guard.allow_pressed(after(1_000));
+        guard.allow_pressed(after(1_000), true);
         assert!(!guard.allow_clicked(), "right after the change");
-        guard.allow_pressed(after(1_700));
+        guard.allow_pressed(after(1_700), false);
+        assert!(!guard.allow_clicked(), "a press that activates the window");
+        guard.allow_pressed(after(1_700), true);
         assert!(guard.allow_clicked());
+    }
+
+    /// Assistive technology's default action on *Allow* is deliberate, and still waits out
+    /// the grace time.
+    #[test]
+    fn an_assistive_technology_action_allows_after_the_grace_time() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut guard = AnswerGuard::new(KEY_GRACE);
+        assert!(!guard.allow_activated(after(5_000)), "never seen");
+        guard.changed(start);
+        assert!(!guard.allow_activated(after(100)));
+        assert!(guard.allow_activated(after(750)));
+        guard.allow_pressed(after(800), true);
+        assert!(guard.allow_activated(after(800)));
+        assert!(!guard.allow_clicked(), "the action took the press with it");
     }
 
     #[test]

@@ -9,12 +9,12 @@
 #   S  side by side: Ctrl+Shift+N, "Git Bash": a second notebook to the right of PowerShell; a
 #      command runs in each; Alt+Left / Alt+Right move the focus between them.
 #   C  a program's clipboard write (spec §12.2, OSC 52): a PowerShell one-liner asks first in a
-#      bar over its pane that takes no focus; Alt+A and a command typed ahead go to the editor
-#      and answer nothing; Shift+F6 reaches the bar, Tab and Enter deny, and the kernel session
-#      asks no more; a Git Bash printf asks, a click on Allow within the grace time answers
-#      nothing and moves no focus, one after it allows once for the kernel session, the window
-#      writes the text, and the next write goes without asking. The builder's clipboard is read
-#      back after each step.
+#      bar at the bottom of its pane that takes no focus; Alt+A and a command typed ahead go to
+#      the editor and answer nothing; Shift+F6 reaches the bar, Tab and Enter deny, and the
+#      kernel session asks no more; a Git Bash printf asks, an Invoke (UI Automation) and a
+#      click on Allow within the grace time answer nothing and move no focus, a click after it
+#      allows once for the kernel session, the window writes the text, and the next write goes
+#      without asking. The builder's clipboard is read back after each step.
 #   R  resize by keyboard: Alt+Shift+Right widens the focused pane.
 #   M  Scenario M: `exit` in PowerShell, then Restart kernel (the notebook's menu): a "Kernel
 #      restarted" cell, execution numbers from 1, the last working directory, earlier cells kept.
@@ -447,11 +447,18 @@ Keys '{ENTER}'
 $askedBash = WaitFor { if ((QuestionPart 'text') -match 'ck-clip-allow') { ById 'console.clipboard-question' } } 30
 $seen = Get-Date
 Check 'C' 'a Git Bash printf asks first' ($null -ne $askedBash) "$(QuestionPart 'headline') | $(QuestionPart 'text')"
-# A click within the grace time: nothing answers, and the focus stays in the editor.
+# Assistive technology's default action (UI Automation Invoke) and a click within the grace
+# time: nothing answers, and the focus stays in the editor.
+$invoked = $false
+try {
+  (ById 'console.clipboard-question.allow').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+  $invoked = $true
+} catch { Log "Allow offers no Invoke: $_" }
 [void](ClickId 'console.clipboard-question.allow')
 $clickedAfter = ((Get-Date) - $seen).TotalMilliseconds
 Start-Sleep -Seconds 1
-Check 'C' 'a click on Allow within the grace time answers nothing' (($null -ne (ById 'console.clipboard-question')) -and (ClipboardText) -eq 'ck-sentinel') "clicked $([int]$clickedAfter) ms after the bar was seen; $(ClipboardText)"
+Check 'C' 'Allow offers assistive technology its default action (Invoke)' $invoked
+Check 'C' 'an Invoke and a click on Allow within the grace time answer nothing' (($null -ne (ById 'console.clipboard-question')) -and (ClipboardText) -eq 'ck-sentinel') "clicked $([int]$clickedAfter) ms after the bar was seen; $(ClipboardText)"
 Check 'C' 'a click on the bar moves no focus' ([bool](EditorFocusedIn $bash))
 Shot 'c-2-asked'
 Start-Sleep -Milliseconds ($ClipboardGrace + 500)

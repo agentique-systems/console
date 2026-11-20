@@ -19,7 +19,7 @@
 //!
 //! Dialogs are modal (spec §8.3): while one is open it has the keyboard focus and covers the
 //! window. A program's clipboard question (spec §12.2) is no dialog: each pane of its notebook
-//! shows a bar over the bottom of its output that never takes the focus; F6, Ctrl+Shift+F6 or
+//! shows a bar at the bottom of its output that never takes the focus; F6, Ctrl+Shift+F6 or
 //! *Answer clipboard question* reaches it. The status bar counts the questions no shown pane
 //! displays, and the sidebar marks the views that show them.
 //! Closing a window ends nothing (spec §3.10 invariant).

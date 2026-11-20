@@ -1,7 +1,9 @@
-//! The clipboard question as a bar laid over the bottom of a notebook pane's output (spec
-//! §12.2, §8.5): non-modal, moving no row, never focused by itself (not even by a click),
+//! The clipboard question as a bar at the bottom of a notebook pane's output (spec §12.2,
+//! §8.5): non-modal, still while shown, never focused by itself (not even by a click),
 //! answered by a click on its buttons, or from the keyboard once a user moved the focus to it
-//! on purpose. [`super::AnswerGuard`] decides which keys and clicks count.
+//! on purpose, or by assistive technology's default action. [`super::AnswerGuard`] decides
+//! which keys, clicks, and actions count; the window becoming active or being shown again
+//! starts its grace time again, as the bar appearing does.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -9,9 +11,9 @@ use std::time::Duration;
 
 use console_domain::ids::KernelSessionId;
 use gpui::{
-    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton, Pixels, Role, SharedString, Subscription, Window, canvas,
-    div, prelude::*, px, rgb,
+    AccessibleAction, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, Pixels, Role, SharedString,
+    Subscription, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use super::{AnswerGuard, QuestionKey, modifier};
@@ -39,7 +41,8 @@ pub const TEXT_LABEL: &str = "Text from the program";
 
 /// What the bar tells assistive technology besides its question.
 pub const DESCRIPTION: &str = "F6, or Ctrl+Shift+F6 from a running program, moves the focus \
-                               here. Then Enter or Escape denies and Alt+A allows.";
+                               here. Then Enter or Escape denies and Alt+A allows. Allow takes \
+                               effect only once the question has stood still for a moment.";
 
 /// The answer the user gave in the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,9 +102,13 @@ impl ClipboardBar {
     ) -> Self {
         let focus = cx.focus_handle();
         let guard = Rc::new(RefCell::new(AnswerGuard::new(grace)));
-        let subscriptions = vec![cx.on_blur(&focus, window, |bar, _, _| {
-            bar.guard.borrow_mut().blurred();
-        })];
+        let subscriptions = vec![
+            cx.on_blur(&focus, window, |bar, _, _| bar.guard.borrow_mut().blurred()),
+            // A window that becomes active, or is shown again (from minimized, say), shows the
+            // bar anew: the grace time starts again.
+            cx.observe_window_activation(window, |bar, _, cx| bar.restart(cx)),
+            cx.observe_window_visibility(window, |bar, _, _, cx| bar.restart(cx)),
+        ];
         Self {
             kernel,
             headline,
@@ -146,6 +153,10 @@ impl ClipboardBar {
     /// The bar is shown again after it was not (its pane was hidden): the grace time starts
     /// again.
     pub fn reappeared(&self, cx: &App) {
+        self.restart(cx);
+    }
+
+    fn restart(&self, cx: &App) {
         self.guard.borrow_mut().changed(cx.background_executor().now());
     }
 
@@ -176,10 +187,20 @@ impl ClipboardBar {
         }
     }
 
-    /// The left button went down on *Allow*.
-    fn allow_pressed(&mut self, cx: &mut Context<Self>) {
+    /// The left button went down on *Allow*. A press that activates the window counts not.
+    fn allow_pressed(&mut self, event: &MouseDownEvent, window: &Window, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
-        self.guard.borrow_mut().allow_pressed(now);
+        let active = window.is_window_active() && !event.first_mouse;
+        self.guard.borrow_mut().allow_pressed(now, active);
+    }
+
+    /// Assistive technology carried out *Allow*.
+    fn allow_activated(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let counts = self.guard.borrow_mut().allow_activated(now);
+        if counts {
+            self.answer(true, cx);
+        }
     }
 
     /// The left button came up on *Allow* after going down there.
@@ -241,10 +262,21 @@ impl Render for ClipboardBar {
         };
         let deny = button(bar_id::DENY, "Deny")
             .on_click(cx.listener(|bar, _, _, cx| bar.answer(false, cx)));
+        let this = cx.weak_entity();
         let allow = button(bar_id::ALLOW, "Allow once for this kernel session (Alt+A)")
             .aria_keyshortcuts("Alt+A")
-            .on_mouse_down(MouseButton::Left, cx.listener(|bar, _, _, cx| bar.allow_pressed(cx)))
-            .on_click(cx.listener(|bar, _, _, cx| bar.allow_clicked(cx)));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|bar, event: &MouseDownEvent, window, cx| {
+                    bar.allow_pressed(event, window, cx);
+                }),
+            )
+            .on_click(cx.listener(|bar, _, _, cx| bar.allow_clicked(cx)))
+            // Assistive technology's default action: its own path, so that it never depends
+            // on a pointer press.
+            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                this.update(cx, |bar, cx| bar.allow_activated(cx)).ok();
+            });
         div()
             .id(bar_id::BAR)
             .accessibility_id(bar_id::BAR)
