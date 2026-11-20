@@ -12,7 +12,7 @@ dev instance (M0-24). Items carried into M1 are listed in the exit report.
 
 ## Trial build 1 (2026-11-20)
 
-`%LOCALAPPDATA%\console-dev	ry61120-054030-a5b1\` — release build of main at 4fae894,
+`%LOCALAPPDATA%\console-dev\try\20261120-054030-a5b1\` — release build of main at 4fae894,
 built by `xtask remote try` (fresh builder, no compile cache; manifest through SSM; 6 files
 verified; not started). What it does: a PowerShell 7 notebook — commands become cells with
 status, exit code, duration, cwd; finished output laid out at the window's width; interactive
