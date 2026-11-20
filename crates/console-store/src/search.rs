@@ -722,7 +722,16 @@ impl Reading<'_> {
                 continue;
             }
             if row.unreadable {
+                // Its lines cannot be searched: the logical line in progress ends before them,
+                // and the lines after them start afresh.
                 tracing::warn!(stream = ?self.source, "output that cannot be read is not searched");
+                if let Some(mut earlier) = search.take() {
+                    let found = earlier.finish();
+                    page.finished = earlier.next_position().or(page.finished);
+                    if page.take(found) {
+                        return Ok(Flow::Stop(page.last()));
+                    }
+                }
                 searched_to = row.end;
                 continue;
             }
