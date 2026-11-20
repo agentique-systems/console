@@ -30,13 +30,19 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 
 | M2 WP | State |
 |---|---|
-| M2-01 contract C-2.2 (search, KeyEvent, clipboard) | working |
-| M2-02 daemon workbench | review CHANGES_REQUIRED (one commit per action) → round 1 done, re-review |
-| M2-03 GUI workbench | working |
-| M2-06 budgets, flood | working |
-| M2-07 upgrade survival | working |
-| M2-08 untrusted output, SSH | review APPROVE_WITH_FOLLOWUPS → round 2 |
+| M2-01 contract C-2.2 (search, KeyEvent, clipboard) | reviews CHANGES_REQUIRED (clipboard authority) → APPROVE_WITH_FOLLOWUPS; round 2 done; in `lead-int2`, gates pending (AWS) |
+| M2-02 daemon workbench | reviews CHANGES_REQUIRED ×2 → APPROVE_WITH_FOLLOWUPS; in `lead-int2`, gates pending (AWS) |
+| M2-03 GUI workbench | PARTIAL: built, gates passed before AWS expiry; UIA round 1 (fetch retry, cache drawn after the window is up); desktop run pending; in `lead-int2` |
+| M2-06 budgets, flood | review APPROVE_WITH_FOLLOWUPS; round 2 done; schema v5; M-08 29 MB/s (50 → M2-11); in `lead-int2`, gates pending |
+| M2-07 upgrade survival | reviews CHANGES_REQUIRED (never kill on release) → APPROVE_WITH_FOLLOWUPS; round 2 (discovery per registration) lead-checked; in `lead-int2`, gates pending |
+| M2-08 untrusted output, SSH | review APPROVE_WITH_FOLLOWUPS; round 2 done; in `lead-int2`, gates pending |
 | M2-09 M1 carry-overs | **merged** (834f743): deterministic serving test, §12.4 elevated peers refused, Apple cross-check scope, DECBKM |
+| M2-04 palette, M2-05 search, M2-11 flood speed, M2-12 clipboard and keys end to end | briefed; dispatch after `lead-int2` reaches main |
+
+Integration branch `lead-int2` (worktree `.claude/worktrees/lead-int`) holds every finished package
+above merged together with the integration fixes; non-GUI clippy `-D warnings` and hygiene pass
+locally. **AWS SSO expired at ~10:15 on 2026-11-20**: the 4-run gate, the M2-03 desktop run and
+the M2-07 upgrade summaries wait for `aws sso login --profile agentique-lab`.
 
 ## Trial build (current): 2 (2026-11-20)
 
