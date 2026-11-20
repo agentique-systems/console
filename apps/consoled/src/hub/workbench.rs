@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use console_domain::ids::SurfaceId;
 use console_protocol::client::{OperationKey, pb};
+use console_protocol::common::{ErrorCode, RemoteError};
 use tokio::time::Instant;
 
 use super::{ConnId, Hub, Next, Order, Outcome, durable, message};
@@ -40,6 +41,10 @@ pub(crate) struct Waiter {
 
 /// The deletions that wait for their kernels' end, with who waits for each.
 pub(crate) type Waiting = HashMap<SurfaceId, Vec<Waiter>>;
+
+/// The most requests that wait for one deletion *(tunable)*: repeats of one request, and the
+/// deletions of the same surface by other clients. Beyond it a request is answered `BUSY`.
+const MAX_WAITERS: usize = 64;
 
 impl Hub {
     /// `delete_surface` (spec §3.10 "Delete surface"): answered now when the surface goes in
@@ -63,8 +68,17 @@ impl Hub {
                 Outcome::Planned(Answer::Done(pb::Done {}), plan)
             }
             Ok(SurfaceDeletion { surface, plan, done: false }) => {
+                let waiting = core.waiting.entry(surface).or_default();
+                if waiting.len() >= MAX_WAITERS {
+                    // Only a request that joins a deletion gets here: its plan is empty.
+                    let error = RemoteError::new(
+                        ErrorCode::Busy,
+                        "too many requests wait for this deletion; try again later",
+                    );
+                    return Outcome::Now(Answer::Error(error.into()), Next::Continue);
+                }
                 let waiter = Waiter { conn, request_id, key, request: request.clone(), outlet };
-                core.waiting.entry(surface).or_default().push(waiter);
+                waiting.push(waiter);
                 Outcome::Later(plan)
             }
         }

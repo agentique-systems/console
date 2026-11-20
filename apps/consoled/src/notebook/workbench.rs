@@ -205,7 +205,7 @@ impl Notebook {
         let current = self.workspaces.get(&workspace_id).ok_or_else(|| not_found("workspace"))?;
         let view = View::new(ViewId::new(), workspace_id, create.name.clone(), layout)
             .map_err(|e| edit_error(&e))?;
-        self.check_panes(view.layout.as_ref())?;
+        self.check_panes(view.layout.as_ref(), None)?;
         let mut workspace = current.clone();
         let expected = workspace.revision;
         workspace.add_view(view.id).map_err(|e| edit_error(&e))?;
@@ -273,7 +273,7 @@ impl Notebook {
         if let Some(layout) = &layout {
             layout.validate().map_err(|e| edit_error(&EditError::Layout(e)))?;
         }
-        self.check_panes(layout.as_ref())?;
+        self.check_panes(layout.as_ref(), view.layout.as_ref())?;
         let expected = view.revision;
         view.apply_layout(expected, layout).map_err(|e| edit_error(&e))?;
         Ok(self.store_view(view, expected, Plan::default()))
@@ -287,13 +287,20 @@ impl Notebook {
         (answer, plan)
     }
 
-    /// Every pane of `layout` shows a surface that exists and is not being deleted.
-    fn check_panes(&self, layout: Option<&LayoutNode>) -> Result<(), RemoteError> {
+    /// Every pane of `layout` shows a surface that exists, and no surface that is being deleted
+    /// gets a place it does not have in `current` already (it goes with its panes soon).
+    fn check_panes(
+        &self,
+        layout: Option<&LayoutNode>,
+        current: Option<&LayoutNode>,
+    ) -> Result<(), RemoteError> {
         for pane in layout.map(LayoutNode::panes).unwrap_or_default() {
             if !self.surfaces.contains_key(&pane.surface) {
                 return Err(not_found("surface"));
             }
-            if self.deleting.contains(&pane.surface) {
+            if self.deleting.contains(&pane.surface)
+                && !current.is_some_and(|current| current.contains_surface(pane.surface))
+            {
                 return Err(busy("a pane shows a surface that is being deleted"));
             }
         }

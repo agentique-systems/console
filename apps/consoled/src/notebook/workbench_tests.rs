@@ -460,6 +460,21 @@ fn deleting_a_surface_waits_for_its_kernel_and_takes_its_panes_along() {
     assert_eq!(serve(&mut notebook, rename, at(43)).unwrap_err(), ErrorCode::Busy);
     let again = notebook.delete_surface(&delete(revision, Some(ka)), at(43)).unwrap();
     assert!(!again.done && again.plan.is_empty());
+    // A layout transaction may keep the panes it has (a resize, say); none gets a new one.
+    let current = notebook.views.get(&shared).unwrap().clone();
+    let keep = Request::ApplyLayout(pb::ApplyLayout {
+        view: shared.to_wire(),
+        expected_revision: current.revision,
+        layout: current.layout.as_ref().map(Into::into),
+    });
+    serve(&mut notebook, keep, at(43)).unwrap();
+    let elsewhere = create_view(&mut notebook, workspace, LayoutNode::single(pane(b)));
+    let add = Request::ApplyLayout(pb::ApplyLayout {
+        view: elsewhere.to_wire(),
+        expected_revision: 1,
+        layout: Some((&row(vec![pane(b), pane(a)])).into()),
+    });
+    assert_eq!(serve(&mut notebook, add, at(43)).unwrap_err(), ErrorCode::Busy);
 
     // The kernel ends; its host task is not over yet: nothing can go.
     let exit = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(44) };
