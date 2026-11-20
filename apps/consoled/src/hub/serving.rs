@@ -280,23 +280,9 @@ impl Hub {
     /// then the paste refuses other input as it did.
     pub(super) fn serving_client_left(&mut self, conn: ConnId) {
         let Some(core) = self.core.as_mut() else { return };
-        let serving = &mut core.serving;
-        let unwatched = serving.sync.client_left(conn);
-        let pasting: Vec<KernelSessionId> = serving
-            .pastes
-            .iter()
-            .filter(|(_, order)| order.open().is_some_and(|(client, _)| client == conn))
-            .map(|(kernel, _)| *kernel)
-            .collect();
-        for sizes in serving.sizes.values_mut() {
-            sizes.left(conn);
+        if core.serving.client_left(conn) {
+            self.wake_at(Instant::now());
         }
-        if unwatched.is_empty() && pasting.is_empty() {
-            return;
-        }
-        serving.unwatched.extend(unwatched);
-        serving.left_pastes.extend(pasting.into_iter().map(|kernel| (kernel, conn)));
-        self.wake_at(Instant::now());
     }
 
     /// Asks the executor for a [`Hub::serving_tick`] at `at`.
@@ -317,25 +303,10 @@ impl Hub {
         let serving = &mut core.serving;
         let mut plan = Plan::after_queued_work();
         let mut any = false;
-        for (kernel, conn) in std::mem::take(&mut serving.left_pastes) {
-            let ended = serving.pastes.get_mut(&kernel).and_then(|order| order.client_gone(conn));
-            if let Some((run, ending)) = ended {
-                serving.paste_deadlines.remove(&kernel);
-                let (kernel, request) = serving.own_input(kernel, run, ending);
-                plan.effect(Effect::Host { kernel, request });
-                any = true;
-            }
-        }
-        for run in std::mem::take(&mut serving.unwatched) {
-            // Watched again meanwhile: that watch was sent after this departure, and stays.
-            if serving.sync.is_watched(run) {
-                continue;
-            }
-            if let Some(kernel) = core.notebook.executing(run) {
-                let unwatch = HostCommand::WatchScreen { run, watch: false };
-                plan.effect(Effect::Host { kernel, request: HostRequest::Command(unwatch) });
-                any = true;
-            }
+        let notebook = &core.notebook;
+        for (kernel, request) in serving.take_left(|run| notebook.executing(run)) {
+            plan.effect(Effect::Host { kernel, request });
+            any = true;
         }
         let timed_out: Vec<KernelSessionId> = serving
             .paste_deadlines
@@ -811,46 +782,64 @@ async fn answer_completion(
             (Vec::new(), true)
         }
     };
-    let mut completions =
-        match kernel {
-            Ok(mut completions) => {
-                scan.stop();
-                let lines: HashSet<String> = completions
-                    .items
-                    .iter()
-                    .filter_map(|item| item.apply(&text).map(|(line, _)| line))
-                    .collect();
-                // Each earlier command once, unless the kernel offered the same line.
-                completions.items.extend(history.into_iter().filter(|item| {
-                    item.apply(&text).is_some_and(|(line, _)| !lines.contains(&line))
-                }));
-                completions.truncated |= history_cut;
-                completions
-            }
-            Err(kernel) => {
-                let finished = match scanning {
-                    Some(scanning) => match tokio::time::timeout_at(end, scanning).await {
-                        Ok(Ok(finished)) => finished,
-                        Ok(Err(_)) => true,
-                        // It stops at its next name; what it found so far is used.
-                        Err(_) => false,
-                    },
-                    // The surface's last scan still runs.
-                    None => false,
-                };
-                scan.stop();
-                let (path_items, paths_cut) = paths::items(&text, scan.found());
-                let mut items = history;
-                items.extend(path_items);
-                Completions { items, truncated: history_cut || paths_cut || !finished, kernel }
-            }
-        };
+    let completions = match kernel {
+        Ok(completions) => {
+            scan.stop();
+            with_history(completions, history, history_cut, &text)
+        }
+        Err(kernel) => {
+            let finished = match scanning {
+                Some(scanning) => match tokio::time::timeout_at(end, scanning).await {
+                    Ok(Ok(finished)) => finished,
+                    Ok(Err(_)) => true,
+                    // It stops at its next name; what it found so far is used.
+                    Err(_) => false,
+                },
+                // The surface's last scan still runs.
+                None => false,
+            };
+            scan.stop();
+            let (path_items, paths_cut) = paths::items(&text, scan.found());
+            let mut items = history;
+            items.extend(path_items);
+            let truncated = history_cut || paths_cut || !finished;
+            bounded(Completions { items, truncated, kernel })
+        }
+    };
+    let answer = Answer::Completions((&completions).into());
+    let _ = reply.reply(message(request_id, answer));
+}
+
+/// The kernel's completions followed by Console's earlier commands (spec §3.3 "Console adds
+/// history-based suggestions"), each resulting line once: a command whose line a kernel item
+/// gives already is left out. `history_cut`: the history was not read in time.
+fn with_history(
+    mut completions: Completions,
+    history: Vec<CompletionItem>,
+    history_cut: bool,
+    text: &CompletionRequest,
+) -> Completions {
+    let lines: HashSet<String> = completions
+        .items
+        .iter()
+        .filter_map(|item| item.apply(text).map(|(line, _)| line))
+        .collect();
+    completions.items.extend(
+        history
+            .into_iter()
+            .filter(|item| item.apply(text).is_some_and(|(line, _)| !lines.contains(&line))),
+    );
+    completions.truncated |= history_cut;
+    bounded(completions)
+}
+
+/// At most [`MAX_COMPLETION_ITEMS`] items, `truncated` when some were left out.
+fn bounded(mut completions: Completions) -> Completions {
     if completions.items.len() > MAX_COMPLETION_ITEMS {
         completions.items.truncate(MAX_COMPLETION_ITEMS);
         completions.truncated = true;
     }
-    let answer = Answer::Completions((&completions).into());
-    let _ = reply.reply(message(request_id, answer));
+    completions
 }
 
 /// Earlier commands that start with the line typed so far, newest first, each once: each
@@ -887,4 +876,53 @@ fn history_items(store: &Store, text: &CompletionRequest) -> Vec<CompletionItem>
         }
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(text: &str, replace_before: usize, source: CompletionSource) -> CompletionItem {
+        CompletionItem {
+            text: text.into(),
+            replace_before: u32_len(replace_before),
+            replace_after: 0,
+            display: None,
+            description: None,
+            kind: None,
+            source,
+        }
+    }
+
+    #[test]
+    fn earlier_commands_follow_the_kernels_items_each_line_once() {
+        let text = CompletionRequest { before: "git st".into(), after: String::new() };
+        let kernel = Completions {
+            items: vec![item("status", 2, CompletionSource::Kernel)],
+            truncated: false,
+            kernel: KernelCompletion::Answered,
+        };
+        let history = vec![
+            item("git status", 6, CompletionSource::History),
+            item("git stash", 6, CompletionSource::History),
+        ];
+        let merged = with_history(kernel.clone(), history.clone(), false, &text);
+        let texts: Vec<&str> = merged.items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["status", "git stash"], "`git status` is the kernel's line already");
+        assert!(!merged.truncated);
+        assert_eq!(merged.kernel, KernelCompletion::Answered);
+        assert!(with_history(kernel, history, true, &text).truncated, "history read too late");
+
+        let many = Completions {
+            items: (0..MAX_COMPLETION_ITEMS)
+                .map(|n| item(&format!("s{n}"), 2, CompletionSource::Kernel))
+                .collect(),
+            truncated: false,
+            kernel: KernelCompletion::Answered,
+        };
+        let stash = vec![item("git stash", 6, CompletionSource::History)];
+        let merged = with_history(many, stash, false, &text);
+        assert_eq!(merged.items.len(), MAX_COMPLETION_ITEMS);
+        assert!(merged.truncated, "the bound cut the history");
+    }
 }

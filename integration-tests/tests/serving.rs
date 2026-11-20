@@ -450,6 +450,23 @@ fn fetch_100k() -> anyhow::Result<()> {
         let expected: Vec<String> = (0..LINES).map(|n| format!("line {n}")).collect();
         ensure!(printed.len() == expected.len(), "{} lines", printed.len());
         ensure!(printed == expected, "the lines in order");
+        // Many full-frame fetches at once: the connection holds requests back while their
+        // replies are being built, instead of disconnecting a client that reads them all.
+        let client = &follower.client;
+        let pages: Vec<anyhow::Result<usize>> = std::thread::scope(|scope| {
+            let fetches: Vec<_> = (0..16u64)
+                .map(|n| {
+                    scope.spawn(move || {
+                        let page = client.fetch_output(OutputSource::Run(run.id), n * 1_000, 0)?;
+                        Ok(page.lines.len())
+                    })
+                })
+                .collect();
+            fetches.into_iter().map(|f| f.join().expect("a fetch thread")).collect()
+        });
+        for page in pages {
+            ensure!(page? > 0, "every pipelined fetch is answered");
+        }
         drop(follower);
         harness.stop()
     })

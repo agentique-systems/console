@@ -105,7 +105,7 @@ impl<C: Copy + Ord> KernelSessions<C> {
 #[cfg(test)]
 mod tests {
     use console_domain::env::{EnvPath, ExecEnv};
-    use console_domain::ids::SurfaceId;
+    use console_domain::ids::{RunId, SurfaceId};
     use console_domain::kernel::KernelExit;
     use console_domain::kernel::{KernelLevel, KernelState, LaunchSpec, TerminalSize};
 
@@ -128,6 +128,7 @@ mod tests {
             state,
             size: TerminalSize::new(80, 24).unwrap(),
             cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home/u".into() }),
+            fallback_run: Some(RunId::new()),
         }
     }
 

@@ -27,7 +27,7 @@ use std::time::Duration;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::{InputEvent, PasteOrder};
 use console_domain::kernel::TerminalSize;
-use console_protocol::host::HOST_INPUT_WINDOW;
+use console_protocol::host::{HOST_INPUT_WINDOW, HostCommand};
 use console_sync::{SyncLimits, SyncService};
 use tokio::time::Instant;
 
@@ -258,6 +258,56 @@ impl Serving {
         (kernel, HostRequest::Input { run, seq, event, ticket: None })
     }
 
+    /// `conn` left: its subscriptions end and it is no longer a size authority. The runs nobody
+    /// watches any more, and its open pastes, are kept for [`Serving::take_left`] at the next
+    /// tick; until then each paste stays open and refuses other input. Returns whether
+    /// anything was kept.
+    pub fn client_left(&mut self, conn: ConnId) -> bool {
+        let unwatched = self.sync.client_left(conn);
+        let pasting: Vec<KernelSessionId> = self
+            .pastes
+            .iter()
+            .filter(|(_, order)| order.open().is_some_and(|(client, _)| client == conn))
+            .map(|(kernel, _)| *kernel)
+            .collect();
+        for sizes in self.sizes.values_mut() {
+            sizes.left(conn);
+        }
+        let kept = !unwatched.is_empty() || !pasting.is_empty();
+        self.unwatched.extend(unwatched);
+        self.left_pastes.extend(pasting.into_iter().map(|kernel| (kernel, conn)));
+        kept
+    }
+
+    /// What departed clients left to do, as host requests to plan at once (under the lock that
+    /// numbers input): the end of each of their open pastes, numbered now, so after every event
+    /// numbered before; and `watch_screen` to stop for each run nobody watches again by now
+    /// (one watched again keeps the watch sent since). `executing` gives the kernel session
+    /// that executes a run.
+    pub(crate) fn take_left(
+        &mut self,
+        executing: impl Fn(RunId) -> Option<KernelSessionId>,
+    ) -> Vec<(KernelSessionId, HostRequest)> {
+        let mut requests = Vec::new();
+        for (kernel, conn) in std::mem::take(&mut self.left_pastes) {
+            let ended = self.pastes.get_mut(&kernel).and_then(|order| order.client_gone(conn));
+            if let Some((run, ending)) = ended {
+                self.paste_deadlines.remove(&kernel);
+                requests.push(self.own_input(kernel, run, ending));
+            }
+        }
+        for run in std::mem::take(&mut self.unwatched) {
+            if self.sync.is_watched(run) {
+                continue;
+            }
+            if let Some(kernel) = executing(run) {
+                let unwatch = HostCommand::WatchScreen { run, watch: false };
+                requests.push((kernel, HostRequest::Command(unwatch)));
+            }
+        }
+        requests
+    }
+
     /// The earliest time something is due: a resize, the end of a paste, or what a client's
     /// departure left to do (now).
     #[must_use]
@@ -331,6 +381,56 @@ mod tests {
         assert!(gate.enter(1).is_none(), "too many bytes");
         drop(big);
         assert!(gate.enter(1).is_some());
+    }
+
+    fn seq(request: &HostRequest) -> Option<u64> {
+        match request {
+            HostRequest::Input { seq, .. } => Some(*seq),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_departed_clients_paste_ends_in_its_place_and_an_unwatch_yields_to_a_new_watch() {
+        use console_domain::input::{PastePart, PasteRefusal};
+        use console_domain::time::Timestamp;
+
+        let mut serving = Serving::default();
+        let (kernel, run, at) = (KernelSessionId::new(), RunId::new(), Timestamp(1_000));
+        let part = PastePart { text: "pasted".into(), first: true, last: false };
+        let order = serving.pastes.entry(kernel).or_default();
+        order.admit(1, run, &InputEvent::Paste(part), at).unwrap();
+        assert_eq!(serving.orders.entry(kernel).or_default().assign(), 1, "the part");
+        assert!(serving.sync.subscribe_screen(1, run));
+        let watched_too = RunId::new();
+        serving.sync.subscribe_screen(1, watched_too);
+
+        // Client 1 leaves. Nothing is numbered yet, and the paste still refuses other input.
+        assert!(serving.client_left(1));
+        assert_eq!(serving.deadline().map(|due| due <= Instant::now()), Some(true));
+        let order = serving.pastes.get_mut(&kernel).unwrap();
+        let typed = InputEvent::Text("x".into());
+        assert_eq!(order.admit(2, run, &typed, at), Err(PasteRefusal::PasteOpen));
+        // Client 2 watches one of the runs again before the tick.
+        assert!(serving.sync.subscribe_screen(2, watched_too));
+
+        let requests = serving.take_left(|_| Some(kernel));
+        let seqs: Vec<Option<u64>> = requests.iter().map(|(_, request)| seq(request)).collect();
+        assert_eq!(seqs, [Some(2), None], "the paste end, numbered at the tick; one unwatch");
+        let unwatches: Vec<RunId> = requests
+            .iter()
+            .filter_map(|(_, request)| match request {
+                HostRequest::Command(HostCommand::WatchScreen { run, watch: false }) => Some(*run),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unwatches, [run], "the run watched again keeps its watch");
+        // Input admitted now follows the end.
+        let order = serving.pastes.get_mut(&kernel).unwrap();
+        assert_eq!(order.admit(2, run, &typed, at), Ok(()));
+        assert_eq!(serving.orders.entry(kernel).or_default().assign(), 3);
+        assert!(serving.take_left(|_| Some(kernel)).is_empty(), "done once");
+        assert_eq!(serving.deadline(), None);
     }
 
     #[test]

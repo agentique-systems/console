@@ -328,6 +328,7 @@ fn kernel_sessions_are_listed_then_followed() {
         state: KernelState::Starting,
         size: TerminalSize::new(80, 24).unwrap(),
         cwd: None,
+        fallback_run: Some(RunId::new()),
     };
     daemon.kernel_session_changed(info.clone());
     let client = daemon.connect().unwrap();
