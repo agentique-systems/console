@@ -23,7 +23,7 @@ use console_domain::document::{Delta, Document, OutputCell, SystemNotice};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::HistoryEntry;
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId,
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
 use console_domain::input::{InputEvent, Key, KeyAction};
 use console_domain::kernel::{
@@ -33,11 +33,11 @@ use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
 use console_domain::time::Timestamp;
-use console_domain::workspace::Surface;
+use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
 use console_ui::cell::{CellAction, action_id};
 use console_ui::daemon::{
     ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
-    LinkFuture, OutputLines, Placement, STABLE_CONNECTION,
+    LinkFuture, OutputLines, STABLE_CONNECTION, WorkbenchState,
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
@@ -168,6 +168,13 @@ impl Daemon {
                     DaemonRequest::SubscribeDocument { .. } => {
                         answers.push(DaemonEvent::Snapshot(state.document.snapshot()));
                     }
+                    DaemonRequest::GetPaneDraft { view, pane } => {
+                        answers.push(DaemonEvent::PaneDraft {
+                            view: *view,
+                            pane: *pane,
+                            draft: state.draft.clone(),
+                        });
+                    }
                     DaemonRequest::Fetch { source, first_line, max_lines } => {
                         let lines = state.lines.get(source).cloned().unwrap_or_default();
                         let start = (*first_line as usize).min(lines.len());
@@ -269,15 +276,26 @@ impl Connector for FakeConnector {
             let (requests, incoming) = async_channel::unbounded();
             let mut state = self.0.lock();
             state.connects += 1;
-            let placement = Placement {
-                view: state.view,
-                pane: state.pane,
-                surface: state.surface.clone(),
-                draft: state.draft.clone(),
-                scroll: None,
-                follow: true,
+            // One workspace whose view shows the surface in one pane (spec §2.2).
+            let pane =
+                Pane { id: state.pane, surface: state.surface.id, scroll: None, follow: true };
+            let mut workspace =
+                Workspace::new(WorkspaceId::new(), "Default".to_owned(), Vec::new()).unwrap();
+            let view = View::new(
+                state.view,
+                workspace.id,
+                "Main".to_owned(),
+                Some(LayoutNode::single(pane)),
+            )
+            .unwrap();
+            workspace.views.push(view.id);
+            let workbench = WorkbenchState {
+                workspaces: vec![workspace],
+                views: vec![view],
+                surfaces: vec![state.surface.clone()],
+                profiles: Vec::new(),
             };
-            events.try_send(Ok(DaemonEvent::Placement(Some(placement)))).expect("unbounded");
+            events.try_send(Ok(DaemonEvent::Workbench(Box::new(workbench)))).expect("unbounded");
             events.try_send(Ok(DaemonEvent::Kernel(state.kernel.clone()))).expect("unbounded");
             state.events = Some(events);
             state.requests = Some(incoming);
@@ -341,7 +359,9 @@ fn settle(cx: &mut VisualTestContext, daemon: &Daemon) {
 }
 
 fn shown(window: WindowHandle<RootView>, cx: &VisualTestContext) -> PaneText {
-    window.read_with(cx, |root, cx| root.pane().read(cx).shown().clone()).expect("open")
+    window
+        .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).shown().clone())
+        .expect("open")
 }
 
 fn bounds_of(cx: &mut VisualTestContext, id: String) -> Option<Bounds<Pixels>> {
@@ -392,8 +412,16 @@ fn the_pane_shows_the_surface_its_kernel_and_finished_output(cx: &mut TestAppCon
     let (resizes, others): (Vec<DaemonRequest>, Vec<DaemonRequest>) = daemon
         .received()
         .into_iter()
+        .filter(|request| !matches!(request, DaemonRequest::GetPaneDraft { .. }))
         .partition(|request| matches!(request, DaemonRequest::Resize { claim: false, .. }));
     assert_eq!(resizes.len(), 1, "{resizes:?}");
+    // The pane's draft is asked for once (spec §3.3).
+    let drafts = daemon
+        .received()
+        .into_iter()
+        .filter(|request| matches!(request, DaemonRequest::GetPaneDraft { .. }))
+        .count();
+    assert_eq!(drafts, 1);
     assert_eq!(
         others,
         [
@@ -564,7 +592,9 @@ fn the_terminal_size_follows_the_pane(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
     let (window, mut cx) = open(cx, &daemon);
     let size_now = |cx: &VisualTestContext| {
-        window.read_with(cx, |root, cx| root.pane().read(cx).terminal_size()).unwrap()
+        window
+            .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).terminal_size())
+            .unwrap()
     };
     let wide = size_now(&cx).expect("measured once the pane was painted");
 
@@ -629,7 +659,9 @@ fn an_idle_pane_renders_no_frame(cx: &mut TestAppContext) {
         .unwrap();
     let (window, mut cx) = open(cx, &daemon);
     let renders = |cx: &VisualTestContext| {
-        window.read_with(cx, |root, cx| root.pane().read(cx).render_count()).unwrap()
+        window
+            .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).render_count())
+            .unwrap()
     };
     let before = renders(&cx);
     for _ in 0..100 {
@@ -657,6 +689,7 @@ fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppCont
                     | DaemonRequest::SubscribeScreen(_)
                     | DaemonRequest::Fetch { .. }
                     | DaemonRequest::Resize { .. }
+                    | DaemonRequest::GetPaneDraft { .. }
             ),
             "{request:?}"
         );
@@ -668,7 +701,7 @@ fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppCont
 // --- the input editor and the keyboard focus (spec §3.3, §3.5, §8.3) ------------------------------
 
 fn pane_of(window: WindowHandle<RootView>, cx: &VisualTestContext) -> Entity<NotebookPane> {
-    window.read_with(cx, |root, _| root.pane().clone()).expect("open")
+    window.read_with(cx, |root, _| root.pane().cloned().expect("a pane")).expect("open")
 }
 
 /// Which of the editor and the live cell has the keyboard focus.

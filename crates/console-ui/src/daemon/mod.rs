@@ -15,8 +15,9 @@
 //! # Rules this module keeps
 //!
 //! * **The GUI owns nothing** (spec §2.2 "Clients own no state that matters", §3.10). Closing a
-//!   window drops the worker and with it the connection. No request that stops the daemon or
-//!   ends a kernel exists in [`DaemonRequest`], so no code path here can send one.
+//!   window drops the worker and with it the connection. No request stops the daemon, and the
+//!   only ones that end a kernel are lifecycle operations the user chose in the window
+//!   ([`WorkbenchOp`]); nothing here sends one on its own.
 //! * **Nothing blocks the main thread.** The worker is a background task; the blocking client
 //!   library runs on helper threads; results reach a view as an entity update.
 //! * **Nothing polls** (spec §1.5 M-09). The worker is woken by a message of the daemon, the end
@@ -45,7 +46,8 @@ pub use client::{ClientConnector, DaemonStart};
 pub use connection::DaemonConnection;
 pub use link::{
     ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
-    LinkFuture, OutputLines, Placement, RequestKind,
+    LinkFuture, OutputLines, Placement, RequestError, RequestKind, WorkbenchOp, WorkbenchReply,
+    WorkbenchState,
 };
 pub use status::{DETAIL_MAX_COLS, DaemonStatus, ERROR_MAX_COLS, VERSION_MAX_COLS, display_line};
 pub use worker::ConnectionMessage;

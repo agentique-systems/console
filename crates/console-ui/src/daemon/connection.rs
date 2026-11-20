@@ -7,15 +7,16 @@
 //!
 //! ```text
 //! worker (background task) ──newest status──▶ DaemonConnection ──notify──▶ views
-//!                          ──messages, in order──────────────────────────▶ the notebook
+//!                          ──messages, in order──────────────────────────▶ the root view
 //! ```
 //!
 //! * Nothing on the main thread waits for the daemon: the worker runs on GPUI's background
 //!   executor, and its results arrive as entity updates.
 //! * The entity notifies its observers only when the status has changed, so an unchanged
 //!   state costs no frame (spec §1.5 M-09).
-//! * What the daemon says ([`ConnectionMessage`]) goes to one consumer, the notebook pane,
-//!   which takes the receiving end once ([`DaemonConnection::take_messages`]).
+//! * What the daemon says ([`ConnectionMessage`]) goes to one consumer, the window's root view,
+//!   which takes the receiving end once ([`DaemonConnection::take_messages`]) and hands each
+//!   message to the workbench or to the notebook panes it concerns.
 //! * Dropping the entity (the window closes) drops the worker. The connection closes; the
 //!   daemon is not touched (spec §3.10).
 

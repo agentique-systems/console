@@ -6,8 +6,8 @@
 //! polls it and without polling:
 //!
 //! * a **connect** runs on a short-lived helper thread ([`run_blocking`]); the future completes
-//!   when the thread hands its result over. It also finds the pane the window shows and
-//!   subscribes kernel status.
+//!   when the thread hands its result over. It also lists the workbench and subscribes kernel
+//!   status.
 //! * the connection's **requests and stream messages** are carried by its own threads
 //!   ([`super::serving`]), blocking in their queues.
 //!
@@ -222,7 +222,7 @@ fn open(existing: &ClientOptions, start: Option<&ClientOptions>, abandoned: &Ato
             Err(OpenError::Other("the connection attempt was abandoned".to_owned()))
         }
         Ok(client) => {
-            serving::attach(client, Box::new(serving::find_placement)).map_err(OpenError::Other)
+            serving::attach(client, Arc::new(serving::list_workbench)).map_err(OpenError::Other)
         }
         Err(error) => Err(OpenError::Client(error)),
     };

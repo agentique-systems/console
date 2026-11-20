@@ -64,13 +64,30 @@ impl From<Cli> for AppOptions {
             placement,
             daemon,
             data_dir: cli.data_dir,
+            // Found by `main` (`gui_cache_dir`): it reads the environment.
+            cache_dir: None,
         }
     }
 }
 
 fn main() -> anyhow::Result<()> {
-    let options = AppOptions::from(Cli::parse());
+    let mut options = AppOptions::from(Cli::parse());
+    options.cache_dir = gui_cache_dir(&options);
     console_ui::run(options).context("Console could not start its window")
+}
+
+/// Where the window keeps its own cache of the workbench (spec §10.4): `gui` in the data
+/// directory a daemon this window starts uses, else in the channel's per-user data directory
+/// (spec §10.1). Created private to the user (spec §10.5). `None` when it cannot be: the window
+/// then simply waits for the daemon.
+fn gui_cache_dir(options: &AppOptions) -> Option<PathBuf> {
+    let data = match &options.data_dir {
+        Some(dir) => dir.clone(),
+        None => console_platform::dirs::Dirs::for_channel(&options.channel).ok()?.data,
+    };
+    let dir = data.join("gui");
+    console_platform::fs::create_private_dir_all(&dir).ok()?;
+    Some(dir)
 }
 
 #[cfg(test)]
@@ -132,6 +149,7 @@ mod tests {
                 placement: WindowPlacement::Default,
                 daemon: DaemonLaunch::Autostart,
                 data_dir: None,
+                cache_dir: None,
             }
         );
         assert_eq!(AppOptions::default().daemon, DaemonLaunch::Offline);

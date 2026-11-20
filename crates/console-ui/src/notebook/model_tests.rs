@@ -50,15 +50,14 @@ impl Daemon {
         Self { document: Document::new(document_id, surface_id), surface, kernel }
     }
 
-    fn placement(&self) -> DaemonEvent {
-        DaemonEvent::Placement(Some(Placement {
+    fn placement(&self) -> Placement {
+        Placement {
             view: ViewId::new(),
             pane: PaneId::new(),
             surface: self.surface.clone(),
-            draft: String::new(),
             scroll: None,
             follow: true,
-        }))
+        }
     }
 
     fn snapshot(&self) -> DaemonEvent {
@@ -148,7 +147,7 @@ fn connected(daemon: &Daemon) -> NotebookModel {
     model.set_geometry(Geometry { cols: 80, row_height: ROW, cell_chrome: CHROME, metrics: 1 });
     model.set_viewport_height(VIEWPORT);
     model.connected(INSTANCE);
-    model.apply(daemon.placement());
+    model.place(Some(daemon.placement()));
     model.apply(daemon.snapshot());
     model
 }
@@ -171,9 +170,13 @@ fn a_placed_surface_subscribes_to_its_document_and_shows_the_snapshot() {
     let (cell, _run, _) = daemon.submit("git status");
 
     let mut model = NotebookModel::new();
-    assert_eq!(model.apply(daemon.placement()), Vec::new(), "nothing is asked while disconnected");
+    assert_eq!(
+        model.place(Some(daemon.placement())),
+        Vec::new(),
+        "nothing is asked while disconnected"
+    );
     model.connected(INSTANCE);
-    let requests = model.apply(daemon.placement());
+    let requests = model.place(Some(daemon.placement()));
     assert_eq!(
         requests,
         vec![DaemonRequest::SubscribeDocument {
@@ -420,7 +423,7 @@ fn reconnecting_resumes_with_the_same_daemon_and_starts_over_with_another() {
     assert!(model.screen(run).is_some(), "what is shown stays while disconnected");
     assert!(fetches(&model.frame(0).requests).is_empty(), "nothing is asked without a connection");
     model.connected(INSTANCE);
-    let requests = model.apply(daemon.placement());
+    let requests = model.place(Some(daemon.placement()));
     assert_eq!(
         requests,
         vec![
@@ -437,7 +440,7 @@ fn reconnecting_resumes_with_the_same_daemon_and_starts_over_with_another() {
     model.connected([2; 16]);
     assert!(model.document().is_none());
     assert!(model.screen(run).is_none());
-    let requests = model.apply(daemon.placement());
+    let requests = model.place(Some(daemon.placement()));
     assert_eq!(
         requests,
         vec![DaemonRequest::SubscribeDocument {
@@ -454,7 +457,7 @@ fn another_surface_starts_from_nothing() {
     let mut model = connected(&daemon);
     assert!(model.document().is_some());
     let other = Daemon::new();
-    model.apply(other.placement());
+    model.place(Some(other.placement()));
     assert!(model.document().is_none());
     // A snapshot of a document this pane does not show is ignored.
     model.apply(daemon.snapshot());

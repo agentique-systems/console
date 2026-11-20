@@ -29,9 +29,9 @@
 //!
 //! # What it never does (spec §3.10)
 //!
-//! It never stops the daemon and never ends anything in it; [`super::DaemonRequest`] has no such
-//! request. When the window closes, the task is dropped: the connection closes and the daemon
-//! carries on.
+//! It never stops the daemon and never ends anything in it on its own: it only carries the
+//! window's requests. When the window closes, the task is dropped: the connection closes and
+//! the daemon carries on.
 
 use gpui::BackgroundExecutor;
 

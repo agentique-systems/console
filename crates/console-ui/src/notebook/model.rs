@@ -253,11 +253,43 @@ impl NotebookModel {
         }
     }
 
+    /// Places the pane: the surface it shows, where (spec §2.2); `None` shows nothing. Returns
+    /// what to ask next (the document's subscription, once connected).
+    pub fn place(&mut self, placement: Option<Placement>) -> Vec<DaemonRequest> {
+        self.set_placement(placement);
+        self.subscriptions()
+    }
+
+    /// The document this pane shows, if it is placed.
+    #[must_use]
+    pub fn document_id(&self) -> Option<DocumentId> {
+        self.placement.as_ref().map(|placement| placement.surface.document)
+    }
+
+    /// Whether `source` is output of the document this pane shows: a run of it, or a cell of
+    /// it that holds output.
+    #[must_use]
+    pub fn has_source(&self, source: OutputSource) -> bool {
+        self.size_of(source).is_some()
+    }
+
+    /// Whether the pane watches the live screen of `run`.
+    #[must_use]
+    pub fn watches_screen(&self, run: RunId) -> bool {
+        self.screens.contains_key(&run)
+            || self.asked.as_ref().is_some_and(|a| a.screens.contains(&run))
+    }
+
+    /// The live screens the pane watches: their subscriptions end when the pane is closed.
+    #[must_use]
+    pub fn watched_screens(&self) -> Vec<RunId> {
+        self.asked.as_ref().map(|asked| asked.screens.iter().copied().collect()).unwrap_or_default()
+    }
+
     /// Applies what the daemon said, and returns what to ask next.
     pub fn apply(&mut self, event: DaemonEvent) -> Vec<DaemonRequest> {
         let mut requests = Vec::new();
         match event {
-            DaemonEvent::Placement(placement) => self.place(placement),
             DaemonEvent::Kernel(info) => {
                 if self.surface() == Some(info.surface) {
                     self.kernels.insert(info.id, info);
@@ -304,9 +336,18 @@ impl NotebookModel {
                 }
                 self.screens.remove(&run);
             }
-            DaemonEvent::Lines(lines) => self.store_lines(lines),
-            // The input editor's answers: the pane passes them on.
-            DaemonEvent::Completions { .. } | DaemonEvent::History { .. } => {}
+            DaemonEvent::Lines(lines) => {
+                if self.has_source(lines.source) {
+                    self.store_lines(lines);
+                }
+            }
+            // The input editor's answers: the pane passes them on. The workbench's are the
+            // window's.
+            DaemonEvent::Completions { .. }
+            | DaemonEvent::History { .. }
+            | DaemonEvent::Workbench(_)
+            | DaemonEvent::Answered { .. }
+            | DaemonEvent::PaneDraft { .. } => {}
             DaemonEvent::Failed { request, error } => {
                 // The daemon's messages carry no terminal output and no command text
                 // (`docs/protocols/client.md` "Errors"); still, debug level only.
@@ -329,7 +370,7 @@ impl NotebookModel {
         self.placement.as_ref().map(|placement| placement.surface.id)
     }
 
-    fn place(&mut self, placement: Option<Placement>) {
+    fn set_placement(&mut self, placement: Option<Placement>) {
         let same_surface = self.surface() == placement.as_ref().map(|p| p.surface.id);
         if !same_surface {
             // Another surface: start from nothing (a view holds one document).
