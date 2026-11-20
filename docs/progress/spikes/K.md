@@ -1032,6 +1032,10 @@ with Prompt level to continue at gets the hello timeout also without a fallback 
   row: echo and output arrived as one line (`Write-Output 'ck-still-works'`, 51 blanks,
   `ck-still-works`), the run's output went to background output, and the run ended `Unknown`.
   The host now finds an echo whose blanks end a row and takes the rest of the line as output.
+* **Round 3** (runs `20261120-051553-e548`, `20261120-051553-b261`): Ctrl+C typed into a run as
+  a key (no `interrupt`) ends it `Interrupted`: `ping -t` under PowerShell 7 and 5.1 at Full
+  level (M1-08's desktop Scenario F had `Failed` with STATUS_CONTROL_C_EXIT), cmd, Git Bash,
+  and PowerShell at Prompt level; `sleep 600` under bash, zsh, and pwsh on Linux (no 130).
 
 **Known differences at Prompt level** (beyond Full level's):
 
