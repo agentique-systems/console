@@ -65,7 +65,8 @@
 //!   that are sent (and resent), so the memory they take is what the budget counts.
 //! * **Screens only while watched.** After a (re)connection no `screen` is sent until
 //!   `watch_screen`; the first one after it is a reset carrying the whole screen. Screens are
-//!   of the live run only: a Raw run, or a Full run between its start and end markers.
+//!   of the live run only: a Raw run, a Full run between its start and end markers, or a
+//!   Prompt run from its typing to the next prompt.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -177,8 +178,9 @@ pub struct WriteCredit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Start the kernel in a pseudoterminal of `size`, contained (spec §6.3), then report
-    /// [`Engine::spawned`] or [`Engine::spawn_failed`]. A Full-level launch is started with a
-    /// kernel channel when the driver can prepare one (spec §4.3, `console_kernel::plan`).
+    /// [`Engine::spawned`] or [`Engine::spawn_failed`]. A Full- or Prompt-level launch is
+    /// started with its integration (a Full-level one with a kernel channel) when the driver
+    /// has a plan for it (spec §4.2, §4.3, `console_kernel::plan`).
     Spawn {
         /// What to start.
         launch: LaunchSpec,
@@ -593,9 +595,9 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// How long a Full-level kernel has to say hello before the session falls back to Raw level
-    /// (spec §4.2); [`full::HELLO_TIMEOUT`] unless set. It counts only while the engine takes
-    /// output.
+    /// How long a Full-level kernel has to say hello, and a Prompt-level shell to show its first
+    /// prompt, before the session falls back (spec §4.2); [`full::HELLO_TIMEOUT`] unless set. It
+    /// counts only while the engine takes output, and only for a launch with a fallback run.
     pub fn set_hello_timeout(&mut self, timeout: Duration) {
         self.hello_timeout = timeout;
     }
