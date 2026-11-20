@@ -23,12 +23,14 @@ fn with_output() -> (TempDir, std::path::PathBuf, Store, Notebook, CellId, CellI
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
     let mut store = Store::open(&root).unwrap();
+    // Every publish closes its chunk, so the fixture has a chunk per publish (chunk format v2
+    // keeps a chunk open for more frames until it reaches the open-chunk size).
+    store.set_open_chunk_bytes(1);
     let mut nb = notebook(&mut store);
     let run = start_run(&mut store, &mut nb, "build");
     let source = OutputSource::Run(run);
     let mut writer = store.output_writer(source).unwrap();
     for batch in 0..2u64 {
-        // Large enough that each publish closes its chunk.
         let lines: Vec<_> = (batch * 1000..(batch + 1) * 1000).map(|i| line(0, i)).collect();
         writer.append(batch * 1000, &lines).unwrap();
         let mut txn = store.begin().unwrap();

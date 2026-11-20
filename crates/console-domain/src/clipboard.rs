@@ -263,13 +263,10 @@ pub struct ClipboardRequest {
 mod tests {
     use super::*;
 
+    /// A write of `text` by one and the same run, so two writes of one text are equal.
     fn write(text: &str) -> ClipboardWrite {
-        ClipboardWrite {
-            run: Some(RunId::new()),
-            clipboard: true,
-            primary: false,
-            text: text.into(),
-        }
+        static RUN: std::sync::LazyLock<RunId> = std::sync::LazyLock::new(RunId::new);
+        ClipboardWrite { run: Some(*RUN), clipboard: true, primary: false, text: text.into() }
     }
 
     #[test]
