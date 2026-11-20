@@ -120,14 +120,11 @@ mod real {
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(&script)
-            .arg("-Exe")
-            .arg(&console)
-            .args(["-Channel", channel.as_str()])
-            .arg("-DataDir")
-            .arg(&data_dir)
-            .arg("-Out")
-            .arg(&out)
-            .args(["-BuildProfile", profile])
+            .env("M111_EXE", &console)
+            .env("M111_CHANNEL", channel.as_str())
+            .env("M111_DATA_DIR", &data_dir)
+            .env("M111_OUT", &out)
+            .env("M111_PROFILE", profile)
             .status();
         drop(daemon);
         let status = status.expect("powershell.exe starts");

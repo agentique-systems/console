@@ -17,14 +17,12 @@
 #
 # Output: one JSON file, -Out/latency.json (and its own console lines). Exit code 0 when both
 # metrics were measured, 1 otherwise, 2 when no window.
-param(
-  [Parameter(Mandatory = $true)] [string] $Exe,
-  [Parameter(Mandatory = $true)] [string] $Channel,
-  [Parameter(Mandatory = $true)] [string] $DataDir,
-  [Parameter(Mandatory = $true)] [string] $Out,
-  [Parameter(Mandatory = $true)] [string] $BuildProfile,
-  [int] $Samples = 100
-)
+# The run's settings come from the environment (the test sets them): M111_EXE, M111_CHANNEL,
+# M111_DATA_DIR, M111_OUT, M111_PROFILE, and optionally M111_SAMPLES.
+$Exe = $env:M111_EXE; $Channel = $env:M111_CHANNEL; $DataDir = $env:M111_DATA_DIR
+$Out = $env:M111_OUT; $BuildProfile = $env:M111_PROFILE
+$Samples = if ($env:M111_SAMPLES) { [int]$env:M111_SAMPLES } else { 100 }
+if (-not ($Exe -and $Channel -and $DataDir -and $Out -and $BuildProfile)) { [Console]::Out.WriteLine('settings missing'); exit 3 }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
