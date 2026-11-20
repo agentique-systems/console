@@ -45,6 +45,10 @@ console-client.workspace = true
 # version.
 async-channel.workspace = true
 
+# The window's cache of the workbench (`src/workbench/cache.rs`, spec §10.4) is written in the
+# client protocol's own encoding. Not a new package in the build: console-protocol depends on it.
+prost.workspace = true
+
 # Linux: the windowing backends. They are also what compiles the AccessKit AT-SPI adapter
 # (`accesskit_unix` is optional in `gpui_linux` and enabled only by `wayland` or `x11`), so a
 # Linux build without them has neither windows nor an accessibility tree (spec §8.5).
@@ -79,6 +83,8 @@ gpui = { workspace = true, features = ["test-support"] }
 console-client = { workspace = true, features = ["fake"] }
 # Spike I (`examples/text_input.rs`, spec §19.2): the app's event log is JSON lines.
 serde_json.workspace = true
+# The workbench cache's tests write into a directory of their own.
+tempfile.workspace = true
 
 # Spike I runs on a Windows desktop only. None of these adds a package to the build: GPUI's
 # Windows backend already depends on the same versions.

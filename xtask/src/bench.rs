@@ -8,9 +8,13 @@
 //!
 //! * **The command.** One `cargo bench` for the bench targets of `console-benchmarks`
 //!   (codec, local endpoint), `console-host` (M-04 through a session host), `console-kernel`
-//!   (M-05 per shell), and `console-terminal` (emulator throughput). Every target gets the same `--run-id`, judges its own
-//!   metrics on the builder, and writes its results below `target/criterion/`, which `remote
-//!   run` brings back.
+//!   (M-05 per shell), and `console-terminal` (emulator throughput). Every target gets the same
+//!   `--run-id`, judges its own metrics on the builder, and writes its results below
+//!   `target/criterion/`, which `remote run` brings back.
+//! * **M-05 end to end (Windows).** `console-benchmarks`' test target `m05e2e` needs session
+//!   hosts started detached, which `cargo bench`'s job object forbids, so a second remote command
+//!   on a second reference builder runs it with `--direct-nextest` ([`e2e_remote_args`]); its
+//!   results and baselines join those of the first.
 //! * **The reference builder.** One fixed instance type per OS ([`reference_type`]), never
 //!   shared with another run while it measures (`remote run --instance-type <type>
 //!   --exclusive`). The type is part of every result through the machine facts the results
@@ -20,6 +24,11 @@
 //!   it, and this command copies them into `benchmarks/baselines/<os>/` for review and commit.
 //! * **Exit status.** That of the remote command: non-zero when a metric regressed by more than
 //!   10 %, could not be measured, or could not be compared.
+//! * **M-08 runs alone** (`--metric M-08`): the output flood goes through the real daemon and
+//!   session hosts, which must start detached, so it is the test `console-benchmarks/tests/
+//!   flood.rs` run by `cargo-nextest` directly (`remote run --direct-nextest`), in the bench
+//!   profile, after the `consoled` and `console-host` binaries of that profile are built. It
+//!   writes its results and baseline candidates where the bench targets do.
 
 use std::fs;
 use std::io::{BufRead as _, BufReader};
@@ -76,6 +85,14 @@ const PACKAGES: [&str; 4] =
 /// The bench targets: the driver is `harness = false` in each, so no libtest target may be run.
 const TARGETS: [&str; 4] = ["suite", "m04", "m05", "vt"];
 
+/// The metric family that runs on its own ([`flood_args`]).
+const FLOOD: &str = "M-08";
+
+/// Whether `id` selects the flood's metrics: `M-08` or an ID below it.
+fn is_flood(id: &str) -> bool {
+    id == FLOOD || id.strip_prefix(FLOOD).is_some_and(|rest| rest.starts_with('.'))
+}
+
 /// Whether `id` is usable as a `--metric` value: ASCII letters, digits, `.`, `_`, `-`.
 fn valid_metric(id: &str) -> bool {
     !id.is_empty()
@@ -115,12 +132,73 @@ impl Args {
         if self.save_baseline && self.slow.is_some() {
             bail!("--slow cannot be combined with --save-baseline: a slowed run is not a baseline");
         }
+        if self.flood() {
+            if self.metrics.iter().any(|id| !is_flood(id)) {
+                bail!("--metric {FLOOD} runs alone: it is a test of its own (see bench.md)");
+            }
+            if self.slow.is_some() {
+                bail!("--slow does not apply to {FLOOD}");
+            }
+        }
         Ok(())
     }
+
+    /// Whether the run measures the flood (M-08), which runs alone.
+    fn flood(&self) -> bool {
+        self.metrics.iter().any(|id| is_flood(id))
+    }
+}
+
+/// The arguments of `xtask remote …` that run the flood test (M-08) on the reference builder:
+/// `cargo-nextest` directly, so that its session hosts start detached, in the bench profile,
+/// after building the binaries it starts.
+fn flood_args(args: &Args) -> Vec<String> {
+    let os = args.os();
+    let mut out: Vec<String> = vec!["remote".to_owned()];
+    if let Some(profile) = &args.profile {
+        out.extend(["--profile".to_owned(), profile.clone()]);
+    }
+    if let Some(region) = &args.region {
+        out.extend(["--region".to_owned(), region.clone()]);
+    }
+    out.extend(
+        [
+            "run",
+            "--os",
+            os.name(),
+            "--wp",
+            "bench",
+            "--exclusive",
+            "--instance-type",
+            reference_type(os).unwrap_or_default(),
+            "--direct-nextest",
+            "--prepare",
+            "build --profile bench -p consoled -p console-host",
+            "--",
+            "nextest",
+            "run",
+            "--cargo-profile",
+            "bench",
+            "--profile",
+            "ci",
+            "--no-capture",
+            "-p",
+            "console-benchmarks",
+            "--features",
+            "console-benchmarks/flood",
+            "--test",
+            "flood",
+        ]
+        .map(str::to_owned),
+    );
+    out
 }
 
 /// The arguments of `xtask remote …` that run the benchmarks with run ID `run_id`.
 fn remote_args(args: &Args, run_id: &str) -> Vec<String> {
+    if args.flood() {
+        return flood_args(args);
+    }
     let os = args.os();
     let mut out: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| out.extend(items.iter().map(|s| (*s).to_owned()));
@@ -156,6 +234,53 @@ fn remote_args(args: &Args, run_id: &str) -> Vec<String> {
     out
 }
 
+/// The arguments of the second `xtask remote …` command of a Windows run: the end-to-end M-05
+/// scenarios of `console-benchmarks` under `cargo-nextest`, which takes its arguments for the
+/// suite's driver from `CONSOLE_BENCH_ARGS`.
+fn e2e_remote_args(args: &Args, run_id: &str) -> Vec<String> {
+    let os = args.os();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |items: &[&str]| out.extend(items.iter().map(|s| (*s).to_owned()));
+    push(&["remote"]);
+    if let Some(profile) = &args.profile {
+        push(&["--profile", profile]);
+    }
+    if let Some(region) = &args.region {
+        push(&["--region", region]);
+    }
+    push(&["run", "--os", os.name(), "--wp", "bench", "--exclusive", "--instance-type"]);
+    push(&[reference_type(os).unwrap_or_default()]);
+    push(&["--direct-nextest", "--", "nextest", "run"]);
+    for package in ["console-benchmarks", "consoled", "console-host"] {
+        push(&["-p", package]);
+    }
+    // Optimised like the `cargo bench` targets, one scenario at a time (`--no-capture`).
+    push(&["--cargo-profile", "bench", "--no-capture", "-E", "binary(m05e2e)", "--no-fail-fast"]);
+    let mut bench = format!("--bench;--run-id;{run_id}");
+    for metric in &args.metrics {
+        bench.push_str(&format!(";--metric;{metric}"));
+    }
+    if args.save_baseline {
+        bench.push_str(";--save-baseline;quiet");
+    }
+    push(&["--config", &format!("env.CONSOLE_BENCH_ARGS='{bench}'")]);
+    if let Some(slow) = &args.slow {
+        push(&["--config", &format!("env.CONSOLE_BENCH_SLOWDOWN='{slow}'")]);
+    }
+    out
+}
+
+/// Whether this invocation also runs the end-to-end M-05 scenarios: on Windows, when no metric
+/// is chosen or one at or below `M-05` is.
+fn runs_e2e(args: &Args) -> bool {
+    args.os() == Os::Windows
+        && (args.metrics.is_empty()
+            || args
+                .metrics
+                .iter()
+                .any(|m| "M-05.e2e".starts_with(m.as_str()) || m.starts_with("M-05.e2e")))
+}
+
 /// A run ID for the bench targets of one invocation.
 fn new_run_id() -> String {
     let seconds = std::time::SystemTime::now()
@@ -178,7 +303,7 @@ fn json_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 /// Copies the result files of the run in `run_dir` (the download of `remote run`) into
-/// `results` (replacing what a previous run left there), and, when the run saved baselines,
+/// `results` (replacing what a previous run left there when `clear`), and, when the run saved baselines,
 /// those into `baselines` (adding to or replacing files of the same metric, so a run of a few
 /// metrics updates only those). Returns the number of results and of baselines copied.
 fn collect(
@@ -186,10 +311,11 @@ fn collect(
     results: &Path,
     baselines: &Path,
     saved: bool,
+    clear: bool,
 ) -> anyhow::Result<(usize, usize)> {
     let measured = run_dir.join("criterion").join("console-bench");
     let files = if measured.is_dir() { json_files(&measured)? } else { Vec::new() };
-    if results.is_dir() {
+    if clear && results.is_dir() {
         for old in json_files(results)? {
             fs::remove_file(&old).with_context(|| format!("removing {}", old.display()))?;
         }
@@ -218,25 +344,19 @@ fn collect(
     Ok((files.len(), stored))
 }
 
-/// Runs `cargo xtask bench`.
-pub fn run(args: Args) -> anyhow::Result<()> {
-    args.check()?;
-    let root = crate::hygiene::workspace_root();
-    let os = args.os();
-    let run_id = new_run_id();
-    let exe = std::env::current_exe().context("the path of this program")?;
-    println!(
-        "bench {run_id}: {} on a reference builder ({})",
-        os.name(),
-        reference_type(os).unwrap_or_default()
-    );
+/// Starts `xtask remote <args>` as a child process, prints its output, and returns its exit code
+/// and the ID of the run (its first line names the run's directory below target/remote/).
+fn stream_remote(
+    exe: &Path,
+    root: &Path,
+    remote_args: &[String],
+) -> anyhow::Result<(i32, Option<String>)> {
     let mut child = Command::new(exe)
-        .current_dir(&root)
-        .args(remote_args(&args, &run_id))
+        .current_dir(root)
+        .args(remote_args)
         .stdout(Stdio::piped())
         .spawn()
         .context("starting `xtask remote run`")?;
-    // The run's own first line names its directory below target/remote/.
     let mut remote_run: Option<String> = None;
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines() {
@@ -251,30 +371,66 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         }
     }
     let status = child.wait()?;
-    let code = status.code().unwrap_or(1);
-    let Some(remote_run) = remote_run else {
-        bail!("`xtask remote run` printed no run ID (exit status {code})");
-    };
-    let run_dir = root.join("target").join("remote").join(&remote_run);
+    Ok((status.code().unwrap_or(1), remote_run))
+}
+
+/// Whether the `cargo bench` command has anything to measure: no metric is chosen, or one is
+/// that the end-to-end scenarios do not own.
+fn runs_cargo_bench(args: &Args) -> bool {
+    args.metrics.is_empty() || args.metrics.iter().any(|m| !m.starts_with("M-05.e2e"))
+}
+
+/// Runs `cargo xtask bench`.
+pub fn run(args: Args) -> anyhow::Result<()> {
+    args.check()?;
+    let root = crate::hygiene::workspace_root();
+    let os = args.os();
+    let run_id = new_run_id();
+    let exe = std::env::current_exe().context("the path of this program")?;
+    println!(
+        "bench {run_id}: {} on a reference builder ({})",
+        os.name(),
+        reference_type(os).unwrap_or_default()
+    );
+    let mut commands = Vec::new();
+    if runs_cargo_bench(&args) {
+        commands.push(remote_args(&args, &run_id));
+    }
+    if runs_e2e(&args) {
+        commands.push(e2e_remote_args(&args, &run_id));
+    }
     let results = root.join("benchmarks").join("results").join(os.name());
     let baselines = root.join("benchmarks").join("baselines").join(os.name());
-    match collect(&run_dir, &results, &baselines, args.save_baseline && code == 0) {
-        Ok((measured, stored)) => {
-            println!("results: {measured} file(s) in {}", results.display());
-            if stored > 0 {
-                println!(
-                    "baselines: {stored} file(s) in {}: review the diff and commit",
-                    baselines.display()
-                );
+    let mut failed = 0;
+    for (index, command) in commands.iter().enumerate() {
+        let (code, remote_run) = stream_remote(&exe, &root, command)?;
+        let Some(remote_run) = remote_run else {
+            bail!("`xtask remote run` printed no run ID (exit status {code})");
+        };
+        let run_dir = root.join("target").join("remote").join(&remote_run);
+        // The first command's results replace the last invocation's; the second adds to them.
+        let saved = args.save_baseline && code == 0;
+        match collect(&run_dir, &results, &baselines, saved, index == 0) {
+            Ok((measured, stored)) => {
+                println!("results: {measured} file(s) in {}", results.display());
+                if stored > 0 {
+                    println!(
+                        "baselines: {stored} file(s) in {}: review the diff and commit",
+                        baselines.display()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("bench: {e:#}");
+                failed = if code == 0 { 1 } else { code };
             }
         }
-        Err(e) => {
-            eprintln!("bench: {e:#}");
-            std::process::exit(if code == 0 { 1 } else { code });
+        if code != 0 {
+            failed = code;
         }
     }
-    if code != 0 {
-        std::process::exit(code);
+    if failed != 0 {
+        std::process::exit(failed);
     }
     Ok(())
 }
@@ -316,6 +472,34 @@ mod tests {
         assert!(line.ends_with("-- --run-id bench-1"), "{line}");
         // Never a release build (COMMON.md): `cargo bench` is already optimised.
         assert!(!line.contains("--release"));
+    }
+
+    #[test]
+    fn the_flood_runs_alone_through_nextest_in_the_bench_profile() {
+        let a = args(&["--os", "windows", "--metric", "M-08"]);
+        a.check().unwrap();
+        let out = remote_args(&a, "bench-3");
+        let line = out.join(" ");
+        assert!(
+            line.starts_with(
+                "remote run --os windows --wp bench --exclusive --instance-type c7i.2xlarge --direct-nextest --prepare"
+            ),
+            "{line}"
+        );
+        assert!(out.contains(&"build --profile bench -p consoled -p console-host".to_owned()));
+        assert!(line.ends_with(
+            "-- nextest run --cargo-profile bench --profile ci --no-capture -p console-benchmarks --features console-benchmarks/flood --test flood"
+        ));
+        assert!(!line.contains("--release"));
+        assert!(out.iter().all(|word| !word.contains('"')), "{out:?}");
+        assert!(args(&["--metric", "M-08.flood.ingest", "--save-baseline"]).check().is_ok());
+        for bad in [
+            &["--metric", "M-08", "--metric", "M-04"][..],
+            &["--metric", "M-08", "--slow", "M-08.flood.ingest=5"],
+        ] {
+            assert!(args(bad).check().is_err(), "{bad:?} was accepted");
+        }
+        assert!(!args(&["--metric", "M-080"]).flood());
     }
 
     #[test]
@@ -365,6 +549,30 @@ mod tests {
     }
 
     #[test]
+    fn the_end_to_end_m05_runs_under_nextest_on_windows_only() {
+        let all = args(&["--os", "windows"]);
+        assert!(runs_e2e(&all) && runs_cargo_bench(&all));
+        let line = e2e_remote_args(&all, "bench-3").join(" ");
+        assert!(
+            line.starts_with(
+                "remote run --os windows --wp bench --exclusive --instance-type c7i.2xlarge \
+                 --direct-nextest -- nextest run -p console-benchmarks -p consoled -p console-host"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("--cargo-profile bench --no-capture -E binary(m05e2e)"), "{line}");
+        assert!(line.contains("--config env.CONSOLE_BENCH_ARGS='--bench;--run-id;bench-3'"));
+        assert!(!line.contains("--release"));
+        let only = args(&["--os", "windows", "--metric", "M-05.e2e.pwsh", "--save-baseline"]);
+        assert!(runs_e2e(&only) && !runs_cargo_bench(&only));
+        let line = e2e_remote_args(&only, "r").join(" ");
+        assert!(line.contains("'--bench;--run-id;r;--metric;M-05.e2e.pwsh;--save-baseline;quiet'"));
+        let other = args(&["--os", "windows", "--metric", "M-04"]);
+        assert!(!runs_e2e(&other) && runs_cargo_bench(&other));
+        assert!(!runs_e2e(&args(&["--os", "linux-arm64"])));
+    }
+
+    #[test]
     fn results_replace_the_previous_run_and_baselines_add() {
         let dir = tempfile::tempdir().unwrap();
         let run = dir.path().join("run");
@@ -383,19 +591,19 @@ mod tests {
         fs::write(baselines.join("M-04.a.json"), "{\"old\":1}").unwrap();
         fs::write(baselines.join("M-05.b.json"), "{\"keep\":1}").unwrap();
 
-        assert_eq!(collect(&run, &results, &baselines, false).unwrap(), (1, 0));
+        assert_eq!(collect(&run, &results, &baselines, false, true).unwrap(), (1, 0));
         assert!(!results.join("old.json").exists());
         assert!(results.join("M-04.a.json").is_file());
         assert!(!results.join("notes.txt").exists());
         assert_eq!(fs::read_to_string(baselines.join("M-04.a.json")).unwrap(), "{\"old\":1}");
 
-        assert_eq!(collect(&run, &results, &baselines, true).unwrap(), (1, 1));
+        assert_eq!(collect(&run, &results, &baselines, true, true).unwrap(), (1, 1));
         assert_eq!(fs::read_to_string(baselines.join("M-04.a.json")).unwrap(), "{\"new\":1}");
         assert_eq!(fs::read_to_string(baselines.join("M-05.b.json")).unwrap(), "{\"keep\":1}");
 
         // A run that stored nothing is an error, and leaves the baselines alone.
         fs::remove_file(saved.join("M-04.a.json")).unwrap();
-        assert!(collect(&run, &results, &baselines, true).is_err());
+        assert!(collect(&run, &results, &baselines, true, true).is_err());
         assert_eq!(fs::read_to_string(baselines.join("M-04.a.json")).unwrap(), "{\"new\":1}");
     }
 }

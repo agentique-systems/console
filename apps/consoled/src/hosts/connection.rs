@@ -15,6 +15,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use console_domain::clipboard::ClipboardVerdict;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::InputEvent;
 use console_platform::ipc::{self, Connection, FrameReader, FrameWriter, HostEndpoint, IpcError};
@@ -160,13 +161,22 @@ impl HostConnection {
         self.flush().await
     }
 
+    /// Tells the host the daemon's verdict on its OSC 52 writes ([`Link::clipboard_verdict`]).
+    pub async fn clipboard_verdict(
+        &mut self,
+        verdict: ClipboardVerdict,
+    ) -> Result<(), ConnectionError> {
+        self.link.clipboard_verdict(verdict)?;
+        self.flush().await
+    }
+
     /// Acknowledges everything through `through_seq` as durable.
     pub async fn ack(&mut self, through_seq: u64) -> Result<(), ConnectionError> {
         self.link.ack(through_seq)?;
         self.flush().await
     }
 
-    /// Returns the credit of flushed output.
+    /// Returns the credit of output whose lines are written to their chunk files.
     pub async fn consumed(&mut self, credit: u64) -> Result<(), ConnectionError> {
         self.link.consumed(credit);
         self.flush().await
@@ -250,10 +260,23 @@ pub fn spawn_host(command: &HostCommandLine) -> Result<Spawned, SpawnError> {
     })
 }
 
-/// Every session host registered in `dir` whose endpoint is served, in no particular order
-/// (spec §6.3, §10.4: how a restarted daemon finds its hosts). A missing directory holds none.
-/// Files that are not registrations, or whose name does not match the kernel session they
-/// name, are skipped with a warning.
+/// What [`discover`] found in a registry directory.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Discovered {
+    /// The registered hosts whose endpoint is served, in no particular order.
+    pub found: Vec<Registration>,
+    /// The kernel sessions, named by the file's name, whose registration cannot be read or is
+    /// not one of this format (a newer build's, say): whether their host runs is not known, so
+    /// they are neither found nor gone.
+    pub unknown: Vec<KernelSessionId>,
+}
+
+/// The session hosts registered in `dir` (spec §6.3, §10.4: how a restarted daemon finds its
+/// hosts). A missing directory holds none, and files that are not named as registrations are
+/// no concern. A registration that cannot be read is read again with a growing pause (a
+/// scanner may hold a file that was just written); one that still cannot be read, or that is
+/// not one of this format, or that names another session, is [`Discovered::unknown`], never
+/// taken for a host that is gone. Only a directory that cannot be listed fails the discovery.
 ///
 /// A registration whose endpoint answers [`IpcError::NotRunning`] is stale and is deleted: its
 /// host crashed, or the registry outlived a reboot (on Windows it lives in the data directory,
@@ -267,23 +290,34 @@ pub fn spawn_host(command: &HostCommandLine) -> Result<Spawned, SpawnError> {
 /// switches to a new connection only once its daemon has answered with a `hello_ack` the host
 /// accepts (spec §6.3). Of the connections that have not answered yet a host keeps only the
 /// newest, so a daemon calls this before it connects to its hosts, not while it does.
-pub async fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
+pub async fn discover(dir: &Path) -> Result<Discovered, RegistryError> {
     let io_error = |source| RegistryError::Io { path: dir.to_path_buf(), source };
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Discovered::default());
+        }
         Err(error) => return Err(io_error(error)),
     };
     let mut registered = Vec::new();
+    let mut unknown = Vec::new();
     for entry in entries {
         let path = entry.map_err(io_error)?.path();
         let Some(named) = kernel_session_of(&path) else { continue };
-        match Registration::read(&path) {
-            Ok(registration) if registration.kernel_session == named => {
+        match read_registration(&path).await {
+            Ok(Some(registration)) if registration.kernel_session == named => {
                 registered.push(registration);
             }
-            Ok(_) => tracing::warn!(path = %path.display(), "a registration names another session"),
-            Err(error) => tracing::warn!(path = %path.display(), %error, "skipped a registration"),
+            // Removed meanwhile: its host unregistered.
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                tracing::warn!(path = %path.display(), "a registration names another session");
+                unknown.push(named);
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "a registration cannot be read");
+                unknown.push(named);
+            }
         }
     }
     let mut found = Vec::with_capacity(registered.len());
@@ -310,7 +344,35 @@ pub async fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
             }
         }
     }
-    Ok(found)
+    Ok(Discovered { found, unknown })
+}
+
+/// How often a registration that cannot be read is read again, and the first pause before it
+/// is *(tunable)*: pauses of 10, 20, 40, … ms, about 0.6 s in all.
+const READ_TRIES: u32 = 6;
+const READ_PAUSE: Duration = Duration::from_millis(10);
+
+/// Reads the registration at `path`, again with a growing pause while it cannot be read.
+/// `Ok(None)` when it is gone.
+async fn read_registration(path: &Path) -> Result<Option<Registration>, RegistryError> {
+    let mut pause = READ_PAUSE;
+    let mut tries = 0;
+    loop {
+        match Registration::read(path) {
+            Ok(registration) => return Ok(Some(registration)),
+            Err(RegistryError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(RegistryError::Io { .. }) if tries < READ_TRIES => {
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+                tries += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -325,7 +387,7 @@ mod tests {
     async fn discovery_finds_what_is_registered_and_skips_everything_else() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("hosts").join("t");
-        assert!(discover(&dir).await.unwrap().is_empty(), "a missing directory holds none");
+        assert_eq!(discover(&dir).await.unwrap(), Discovered::default(), "none in a missing one");
         let first = Registration::of_this_process(KernelSessionId::new());
         let second =
             Registration { pid: 7, ..Registration::of_this_process(KernelSessionId::new()) };
@@ -334,20 +396,27 @@ mod tests {
             .map(|registration| Listener::bind_host(&registration.endpoint()).unwrap());
         register(&dir, &first).unwrap();
         register(&dir, &second).unwrap();
-        // A foreign file, a registration under another session's name, an oversized file.
+        // A foreign file; a registration under another session's name and an oversized file
+        // (not of this format), whose sessions are not known to have no host.
         std::fs::write(dir.join("notes.txt"), "x").unwrap();
-        let misnamed = dir.join(format!("{}.host", KernelSessionId::new()));
+        let misnamed_session = KernelSessionId::new();
+        let misnamed = dir.join(format!("{misnamed_session}.host"));
         std::fs::write(&misnamed, first.to_text()).unwrap();
-        std::fs::write(dir.join(format!("{}.host", KernelSessionId::new())), "x".repeat(9_000))
-            .unwrap();
-        let mut found = discover(&dir).await.unwrap();
-        found.sort_by_key(|registration| registration.kernel_session);
+        let oversized = KernelSessionId::new();
+        std::fs::write(dir.join(format!("{oversized}.host")), "x".repeat(9_000)).unwrap();
+        let mut discovered = discover(&dir).await.unwrap();
+        discovered.found.sort_by_key(|registration| registration.kernel_session);
+        discovered.unknown.sort();
         let mut expected = vec![first.clone(), second.clone()];
         expected.sort_by_key(|registration| registration.kernel_session);
-        assert_eq!(found, expected);
+        let mut unknown = vec![misnamed_session, oversized];
+        unknown.sort();
+        assert_eq!(discovered, Discovered { found: expected, unknown: unknown.clone() });
         assert!(misnamed.exists(), "a file that is no valid registration is left alone");
         unregister(&dir, first.kernel_session).unwrap();
-        assert_eq!(discover(&dir).await.unwrap(), vec![second]);
+        let mut discovered = discover(&dir).await.unwrap();
+        discovered.unknown.sort();
+        assert_eq!(discovered, Discovered { found: vec![second], unknown });
     }
 
     /// A registration whose host does not run (it crashed, or the registry outlived a reboot,
@@ -362,10 +431,25 @@ mod tests {
             Registration { pid: 7, ..Registration::of_this_process(KernelSessionId::new()) };
         register(&dir, &running).unwrap();
         register(&dir, &stale).unwrap();
-        assert_eq!(discover(&dir).await.unwrap(), vec![running.clone()]);
+        assert_eq!(discover(&dir).await.unwrap().found, vec![running.clone()]);
         assert!(!registration_path(&dir, stale.kernel_session).exists(), "deleted");
         assert!(registration_path(&dir, running.kernel_session).exists(), "kept");
-        assert_eq!(discover(&dir).await.unwrap(), vec![running]);
+        assert_eq!(discover(&dir).await.unwrap().found, vec![running]);
+    }
+
+    /// A registration that cannot be read (here: a directory under its name) is not taken for
+    /// a host that is gone: its session is unknown, and the healthy one next to it is found.
+    #[tokio::test]
+    async fn a_registration_that_cannot_be_read_leaves_its_session_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("hosts").join("t");
+        let unreadable = KernelSessionId::new();
+        std::fs::create_dir_all(dir.join(format!("{unreadable}.host"))).unwrap();
+        let healthy = Registration::of_this_process(KernelSessionId::new());
+        let _endpoint = Listener::bind_host(&healthy.endpoint()).unwrap();
+        register(&dir, &healthy).unwrap();
+        let discovered = discover(&dir).await.unwrap();
+        assert_eq!(discovered, Discovered { found: vec![healthy], unknown: vec![unreadable] });
     }
 
     #[test]
@@ -436,7 +520,7 @@ mod tests {
                 };
                 let status = HostBody::Status(pb::HostStatus::from(&status));
                 write.write_all(&encoded(&message(0, status))).await.unwrap();
-                // The daemon resumes (`ack` through 0, then `credit`); then the session ends.
+                // The daemon resumes (`ack` through 0, `credit`); then the session ends.
                 let resumed = daemon_says(&mut reader).await;
                 assert!(matches!(resumed, DaemonBody::Ack(pb::Ack { through_seq: 0 })));
                 assert!(matches!(daemon_says(&mut reader).await, DaemonBody::Credit(_)));

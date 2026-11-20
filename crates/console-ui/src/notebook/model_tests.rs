@@ -50,15 +50,14 @@ impl Daemon {
         Self { document: Document::new(document_id, surface_id), surface, kernel }
     }
 
-    fn placement(&self) -> DaemonEvent {
-        DaemonEvent::Placement(Some(Placement {
+    fn placement(&self) -> Placement {
+        Placement {
             view: ViewId::new(),
             pane: PaneId::new(),
             surface: self.surface.clone(),
-            draft: String::new(),
             scroll: None,
             follow: true,
-        }))
+        }
     }
 
     fn snapshot(&self) -> DaemonEvent {
@@ -148,7 +147,7 @@ fn connected(daemon: &Daemon) -> NotebookModel {
     model.set_geometry(Geometry { cols: 80, row_height: ROW, cell_chrome: CHROME, metrics: 1 });
     model.set_viewport_height(VIEWPORT);
     model.connected(INSTANCE);
-    model.apply(daemon.placement());
+    model.place(Some(daemon.placement()));
     model.apply(daemon.snapshot());
     model
 }
@@ -171,9 +170,13 @@ fn a_placed_surface_subscribes_to_its_document_and_shows_the_snapshot() {
     let (cell, _run, _) = daemon.submit("git status");
 
     let mut model = NotebookModel::new();
-    assert_eq!(model.apply(daemon.placement()), Vec::new(), "nothing is asked while disconnected");
+    assert_eq!(
+        model.place(Some(daemon.placement())),
+        Vec::new(),
+        "nothing is asked while disconnected"
+    );
     model.connected(INSTANCE);
-    let requests = model.apply(daemon.placement());
+    let requests = model.place(Some(daemon.placement()));
     assert_eq!(
         requests,
         vec![DaemonRequest::SubscribeDocument {
@@ -328,6 +331,40 @@ fn large_output_shows_head_and_tail_until_expanded() {
     assert!(model.is_collapsed(cell), "back to head and tail");
 }
 
+/// Spec §3.8: find goes to a match in output no client has loaded, here in the hidden middle
+/// of a collapsed output: the output is shown whole, the pane scrolls there, and the next frame
+/// fetches the lines around it.
+#[test]
+fn revealing_a_line_not_loaded_shows_it_and_fetches_it() {
+    let mut daemon = Daemon::new();
+    let (first_cell, first_run, _) = daemon.submit("cargo test");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(first_run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(first_run, 10_000)));
+    model.apply(DaemonEvent::Delta(daemon.finish(first_run, RunStatus::Succeeded)));
+    let (second_cell, _, queued) = daemon.submit("ls");
+    model.apply(DaemonEvent::Delta(queued));
+    assert_eq!(model.place_of(first_cell), Some(0));
+    assert_eq!(model.place_of(second_cell), Some(1));
+    assert_eq!(model.place_of(CellId::new()), None);
+    assert!(model.is_collapsed(first_cell));
+    let source = OutputSource::Run(first_run);
+    model.frame(0);
+
+    assert!(model.reveal(first_cell, source, 5_000));
+    assert!(!model.is_collapsed(first_cell), "shown whole");
+    assert!(!model.follows_output());
+    let asked = fetches(&model.frame(0).requests);
+    let covers = |line: u64| {
+        asked
+            .iter()
+            .any(|(s, first, n)| *s == source && (*first..first + u64::from(*n)).contains(&line))
+    };
+    assert!(covers(5_000), "{asked:?}");
+    assert!(!covers(100) && !covers(9_999), "only around the line: {asked:?}");
+    assert!(!model.reveal(CellId::new(), source, 1), "a cell the document does not hold");
+}
+
 #[test]
 fn small_output_is_hidden_and_shown_by_the_toggle() {
     let mut daemon = Daemon::new();
@@ -386,6 +423,62 @@ fn a_failed_fetch_is_not_repeated_until_the_stream_changes() {
     assert!(fetches(&model.frame(0).requests).is_empty());
 }
 
+/// The daemon announced lines it could not serve yet (a flush in progress) and the run then
+/// finished: the stream does not change again, so the lines are asked for again a few times,
+/// each when the pane's retry delay has passed, and then left alone.
+#[test]
+fn an_empty_answer_is_retried_a_bounded_number_of_times() {
+    let mut daemon = Daemon::new();
+    let (_cell, run, _) = daemon.submit("git status");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 9)));
+    model.apply(DaemonEvent::Delta(daemon.finish(run, RunStatus::Succeeded)));
+    let source = OutputSource::Run(run);
+    let empty = || {
+        DaemonEvent::Lines(OutputLines {
+            source,
+            first_line: 0,
+            lines: Vec::new(),
+            size: OutputSize::default(),
+        })
+    };
+    assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 9)]);
+    assert!(!model.fetch_retry_pending());
+    model.apply(empty());
+    assert!(fetches(&model.frame(0).requests).is_empty(), "held until the retry is due");
+    for _ in 0..MAX_FETCH_RETRIES {
+        assert!(model.fetch_retry_pending());
+        assert!(model.retry_fetches());
+        assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 9)], "asked again");
+        model.apply(empty());
+    }
+    assert!(!model.fetch_retry_pending(), "the retries are used up");
+    assert!(!model.retry_fetches());
+    assert!(fetches(&model.frame(0).requests).is_empty());
+
+    // Lines that do come (a later look, say after a reconnect) clear the hold.
+    model.apply(lines(source, 0, 9));
+    assert!(!model.fetch_retry_pending());
+    assert!(fetches(&model.frame(0).requests).is_empty(), "all nine are cached");
+}
+
+/// A fetch that could not even be queued is not left in flight.
+#[test]
+fn a_fetch_that_was_not_sent_is_asked_for_again() {
+    let mut daemon = Daemon::new();
+    let (_cell, run, _) = daemon.submit("ls");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 3)));
+    let source = OutputSource::Run(run);
+    assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 3)]);
+    assert!(fetches(&model.frame(0).requests).is_empty(), "in flight");
+    model.fetch_failed(source, 0);
+    assert!(model.retry_fetches());
+    assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 3)]);
+}
+
 #[test]
 fn a_delta_that_does_not_apply_subscribes_again() {
     let mut daemon = Daemon::new();
@@ -420,7 +513,7 @@ fn reconnecting_resumes_with_the_same_daemon_and_starts_over_with_another() {
     assert!(model.screen(run).is_some(), "what is shown stays while disconnected");
     assert!(fetches(&model.frame(0).requests).is_empty(), "nothing is asked without a connection");
     model.connected(INSTANCE);
-    let requests = model.apply(daemon.placement());
+    let requests = model.place(Some(daemon.placement()));
     assert_eq!(
         requests,
         vec![
@@ -437,7 +530,7 @@ fn reconnecting_resumes_with_the_same_daemon_and_starts_over_with_another() {
     model.connected([2; 16]);
     assert!(model.document().is_none());
     assert!(model.screen(run).is_none());
-    let requests = model.apply(daemon.placement());
+    let requests = model.place(Some(daemon.placement()));
     assert_eq!(
         requests,
         vec![DaemonRequest::SubscribeDocument {
@@ -454,7 +547,7 @@ fn another_surface_starts_from_nothing() {
     let mut model = connected(&daemon);
     assert!(model.document().is_some());
     let other = Daemon::new();
-    model.apply(other.placement());
+    model.place(Some(other.placement()));
     assert!(model.document().is_none());
     // A snapshot of a document this pane does not show is ignored.
     model.apply(daemon.snapshot());

@@ -15,8 +15,11 @@
 //!   queue when its request is handled (`crate::outlet::Outlet::reserve`), so the connection
 //!   stops reading requests before their replies could overfill it.
 //! * **Input** is numbered here, in one order per kernel session across clients (spec §4.6),
-//!   answered at once with its number, and queued behind the work already queued on the store
-//!   thread, so it never overtakes a `submit_run` or `launch` planned before it. Input is taken
+//!   answered at once with its number, and sent to the host at once, unless commands or input
+//!   for the same kernel session still wait in plans queued on the store thread
+//!   (`crate::hub::Core::host_order`): then it is queued behind the store's queue, so it never
+//!   overtakes a `submit_run` or `launch` planned before it. Output of other sessions queued
+//!   on the store thread never holds it back (spec §6.5, §1.5 M-08). Input is taken
 //!   only while the kernel's session host is connected to this daemon: the numbering continues
 //!   above what the host applied, which the daemon learns when it connects. One paste is open
 //!   per kernel session (`PasteOrder`); its end is sent by the daemon when the pasting client
@@ -172,6 +175,7 @@ impl Hub {
             Request::Resize(resize) => self.resize(conn, resize),
             Request::Complete(complete) => self.complete(conn, request_id, complete),
             Request::QueryHistory(query) => self.query_history(conn, request_id, query),
+            Request::DecideClipboard(decide) => self.decide_clipboard(conn, decide),
             _ => return None,
         })
     }
@@ -179,18 +183,26 @@ impl Hub {
     // --- stream messages ----------------------------------------------------------------------
 
     /// Queues the next stream messages of `conn` while its queue holds less than
-    /// [`PUMP_BYTES`] and [`PUMP_FRAMES`] of them (`crate::serving`). Called after an answer,
-    /// after published changes, and when the client's writer made room (`crate::conn`). Only
-    /// this, under the hub's lock, queues stream frames, so the room it saw is still there when
-    /// it queues one, whatever replies arrive meanwhile (`crate::outlet`).
+    /// [`PUMP_BYTES`] and [`PUMP_FRAMES`] of them (`crate::serving`): clipboard messages whose
+    /// turn has come first (module `clipboard`), then the sync service's. Called after an
+    /// answer, after published changes, and when the client's writer made room (`crate::conn`).
+    /// Only this, under the hub's lock, queues stream frames, so the room it saw is still there
+    /// when it queues one, whatever replies arrive meanwhile (`crate::outlet`).
     pub fn pump(&mut self, conn: ConnId) {
         let Some(outlet) = self.clients.get(&conn).cloned() else { return };
-        let Some(core) = self.core.as_mut() else { return };
         while outlet.stream_room(PUMP_BYTES, PUMP_FRAMES) {
-            let Some(body) = core.serving.sync.next(conn) else { break };
+            let (body, request) = match self.next_clipboard(conn, outlet.stream_frames()) {
+                Some(next) => next,
+                None => {
+                    let Some(core) = self.core.as_mut() else { break };
+                    let Some(body) = core.serving.sync.next(conn) else { break };
+                    (body, None)
+                }
+            };
             if !outlet.stream(message(0, body)) {
                 break;
             }
+            self.clipboard_queued(conn, request);
         }
     }
 
@@ -202,7 +214,7 @@ impl Hub {
 
     /// Hands the notebook's changes to the sync service, in order: deltas to document
     /// subscribers, the end of a run to its screen's watchers, kernel session records to their
-    /// subscribers.
+    /// subscribers, and the deletion of a document to its subscribers.
     pub(super) fn publish_to_clients(&mut self, changes: &Changes) {
         let Some(core) = self.core.as_mut() else { return };
         let serving = &mut core.serving;
@@ -233,7 +245,12 @@ impl Hub {
             }
             if info.state.is_final() {
                 serving.kernel_ended(info.id);
+                core.clipboards.kernel_ended(info.id);
             }
+        }
+        for document in &changes.deleted_documents {
+            // Its subscribers are told: `unsubscribed` (`DELETED`).
+            woken.extend(serving.sync.document_deleted(*document));
         }
         self.pump_all(woken);
     }
@@ -289,6 +306,8 @@ impl Hub {
         if core.serving.client_left(conn) {
             self.wake_at(Instant::now());
         }
+        // A question it was the last asked client of closes (client.md "Clipboard").
+        self.clipboard_client_left(conn);
     }
 
     /// Asks the executor for a [`Hub::serving_tick`] at `at`.
@@ -299,7 +318,8 @@ impl Hub {
     }
 
     /// What is due in the serving layer: the end of pastes whose client left or that saw no
-    /// part for 5 s, the unwatching of runs nobody watches any more, and debounced resizes.
+    /// part for 5 s, the unwatching of runs nobody watches any more, debounced resizes, and what
+    /// the workbench has due (`super::workbench`).
     /// Queued behind the work queued before it, with `permit` (`None` when the store is gone:
     /// nothing is queued then). Input is numbered here, under the hub's lock, as the plan is
     /// queued, so it takes its place after every event queued before.
@@ -347,7 +367,14 @@ impl Hub {
                 any = true;
             }
         }
-        let next = core.serving.deadline();
+        let serving_next = core.serving.deadline();
+        // What the workbench has due: deletions whose kernels have ended, views archived for
+        // their time (`super::workbench`).
+        any |= self.workbench_due(&mut plan, now);
+        let next = match (serving_next, self.workbench_deadline(now)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if any {
             self.submit(plan, permit);
         }
@@ -500,12 +527,19 @@ impl Hub {
         if !connected {
             return refuse(busy("the kernel's session host is not connected"));
         }
+        let host_takes = core.notebook.kernel(kernel).is_some_and(|k| k.host_takes(&event));
         let applied = core.notebook.kernel_size(kernel);
         let now = Now::current();
         let serving = &mut core.serving;
+        // Behind the commands and input still queued for this session, if any; otherwise at
+        // once, whatever the store's queue holds for other sessions.
+        let mut plan = if core.host_order.contains_key(&kernel) {
+            Plan::after_queued_work()
+        } else {
+            Plan::default()
+        };
         // An open paste that saw no part for 5 s ends first, in order before this event, also
         // when this event is refused.
-        let mut plan = Plan::after_queued_work();
         let mut planned = false;
         let expired = serving.pastes.entry(kernel).or_default().expire(now.wall);
         if let Some((ended, ending)) = expired {
@@ -521,6 +555,15 @@ impl Hub {
                 refuse(error)
             }
         };
+        // A host below 1.2 cannot decode a key of 1.2 or later: nothing is sent and no input
+        // number is used (host.md "Keys (1.2)").
+        if !host_takes {
+            let error = RemoteError::new(
+                ErrorCode::Unsupported,
+                "the kernel's session host does not take this key (host protocol below 1.2)",
+            );
+            return refused(error, plan);
+        }
         let bytes = (common_pb::InputEvent::from(&event).encoded_len() + 64) as u64;
         let Some(ticket) = serving.gate(kernel).enter(bytes) else {
             return refused(busy("the kernel session's input is backed up"), plan);
@@ -630,12 +673,20 @@ impl Hub {
 
 /// Reads lines `range` of `source` (whose size is `size`) into one reply that fits a frame,
 /// in batches (`console_sync::fetch`).
+///
+/// Retention may have removed lines that the document does not say are removed yet: the store
+/// reports a removal after its commit, and the document's delta follows once the hub has a
+/// place in the store's queue for it (`crate::storage::Done::Pruned`). The reply's size starts
+/// at the store's first kept line then, so that it never claims removed lines exist.
 fn read_lines(
     store: &Store,
     source: OutputSource,
     range: std::ops::Range<u64>,
-    size: OutputSize,
+    mut size: OutputSize,
 ) -> Answer {
+    if let Ok(stored) = store.output_size(source) {
+        size.first_line = size.first_line.max(stored.first_line).min(size.lines);
+    }
     let mut page = OutputPage::new(source, range.start, size, REPLY_LINE_BYTES);
     let mut next = range.start;
     'reading: while next < range.end {

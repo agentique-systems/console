@@ -256,6 +256,8 @@ impl LiveInput {
                 text: String::new(),
                 // The Escape key's HID usage.
                 physical: Some(0x29),
+                shifted: None,
+                windows_vk: None,
             }));
         }
         self.emit_all(out, cx);
@@ -533,6 +535,8 @@ fn key_down(info: native::KeyInfo, repeat: bool, key_char: Option<String>) -> Ke
         modifiers: info.modifiers,
         key_char,
         physical: info.physical,
+        shifted: info.shifted,
+        windows_vk: info.windows_vk,
     }
 }
 

@@ -2,8 +2,8 @@
 
 Spec §7. Authoritative schema: `crates/console-protocol/proto/console/client/v1/client.proto`,
 with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
-`console_protocol::client` and `console_protocol::common`. Contract version C-2.1, protocol
-version **2.1** (a daemon of this build also serves 2.0 clients; see "Versions").
+`console_protocol::client` and `console_protocol::common`. Contract version C-2.2, protocol
+version **2.2** (a daemon of this build also serves 2.0 and 2.1 clients; see "Versions").
 
 ## Transport and framing
 
@@ -19,7 +19,8 @@ version **2.1** (a daemon of this build also serves 2.0 clients; see "Versions")
   splits deep (a view is then about 25 KiB), pane drafts 256 KiB each in their own record, 16
   roots and 256 views per workspace, paths 32 KiB, launch specs 128 KiB, line segments 16 KiB,
   completion items 4 KiB of text and of display text and 1 KiB of description (a reply is cut
-  to three quarters of a frame), history entries one command and one path.
+  to three quarters of a frame), history entries one command and one path, search texts 4 KiB,
+  search pages 4,096 matches of under 100 bytes each, OSC 52 clipboard texts 768 KiB.
 
 ## Handshake
 
@@ -42,12 +43,13 @@ are applied at most once within 5 minutes, across reconnects; the others carry n
 
 | Family (spec §7.3) | Requests |
 |---|---|
-| Queries | `list_workspaces`, `list_views`, `list_surfaces`, `list_kernel_sessions`, `list_profiles` (paged), `get_pane_draft` |
+| Queries | `list_workspaces`, `list_views`, `list_surfaces`, `list_kernel_sessions`, `list_profiles` (paged), `get_pane_draft`, `search` (paged; 2.2) |
 | Workspace and layout | `create/rename/delete_workspace`, `create/rename/close/reopen_view`, `apply_layout`, `set_pane_state`, `create/rename/delete_surface` |
 | Document | `insert_cell`, `edit_cell`, `move_cell`, `delete_cell`, `submit_command`, `run_cell`, `interrupt_run`, `cancel_run`, `clear_output` |
 | Kernel | `start_kernel`, `restart_kernel`, `end_kernel`, `resize` (with `claim_authority`) |
-| Input | `input`: key, text, paste part, mouse, focus events for one running run |
+| Input | `input`: key, text, paste part, mouse, focus events for one running run (2.2: modifier and media keys) |
 | Input editor (spec §3.3, §4.8; 2.1) | `complete`, `query_history` (paged) |
+| Clipboard (spec §12.2; 2.2) | `decide_clipboard`; the stream messages `clipboard_request`, `clipboard_settled` |
 | Subscriptions | `subscribe/unsubscribe_document`, `_screen`, `_kernel_sessions` |
 | Fetches | `fetch_output` |
 | Daemon control (spec §6.1, F-044) | `daemon_status`, `stop_daemon` |
@@ -60,7 +62,11 @@ younger than 4 minutes and 30 seconds, so a repeat sent just inside the window a
 late is never carried out again.
 
 The daemon also stores a plain operation ID with its answer, in the transaction of the change
-(ADR-112), so a daemon started after a crash answers a repeat as the one before did. One such
+(ADR-112), so a daemon started after a crash answers a repeat as the one before did. A `BUSY`
+answer under a plain operation ID is not remembered: it says only that the target's state did
+not allow the request, nothing was carried out, and a repeat with the same ID is carried out
+once the state allows it. Sequenced streams (below) are unchanged: every answer, `BUSY` too, is
+remembered and moves the stream's counter on. One such
 answer can name something that was never stored: `restart_kernel` answers at once with the new
 kernel session, which is stored only once the old one has ended, and a crash before that drops
 the restart. A client that does not see that kernel session appear (`list_kernel_sessions`, the
@@ -137,6 +143,122 @@ ignoring the case of ASCII letters (`console_domain::history::HistoryQuery::matc
 mutating. The kernel adds each run's text to the shell's own history itself; the host protocol
 has no `add_history`.
 
+**Search** (spec §3.4 "search within output", §3.8, §10.5, F-019; 2.2).
+`search(scope, text, ignore_case, after, limit)` answers `search_results`: a page of matches
+in output, including output no client has loaded (`console_domain::search`). Not mutating.
+
+- *Scope:* one cell (the output of each of its runs, its run history included, or the output an
+  `Output` or startup-output `System` cell holds) or one surface (every cell of its document).
+  `NOT_FOUND` for an unknown cell or surface; a scope of a later minor reads as none
+  (`UNSUPPORTED`). Cross-surface search is P1.
+- *What matches:* a literal text of 1 to 4,096 bytes without control characters (`UNSUPPORTED`
+  otherwise; regular expressions may come in a later minor). With `ignore_case`, two characters
+  match when their folded forms are equal: the lowercase mapping of each character as Rust's
+  `char::to_lowercase` gives it at the daemon's `char::UNICODE_VERSION`, where that mapping is
+  one character; a character whose lowercase form is several characters stands for itself
+  (`search::fold_case`). Every searcher folds with that function; an index built at another
+  Unicode version is rebuilt. Matches are leftmost first and do not overlap
+  (`SearchQuery::find`). A logical line is searched whole: its segments are joined, so a match
+  can start in one segment and run on into the next; a marker line ("cleared here") is no text
+  and ends a logical line. A line of any length is searched in bounded memory
+  (`search::OutputSearch` holds at most the query's longest match behind the newest segment and
+  finds exactly what a whole-line search finds).
+- *What is never searched:* lines removed by retention or a clear, and deleted cells and
+  surfaces (spec §10.5: "Search never returns deleted or ephemeral content"). An ephemeral
+  surface, or a cell of one, is not searched at all, and the reply says so: `unsearchable`, with
+  no match and no `next`, apart from a search that found nothing. The text of cells (commands,
+  drafts, Markdown) is document metadata that every subscribed client holds and searches itself
+  with the same rule; the rows of a live screen become output lines when they scroll off or the
+  run finishes, and a client searches the screen it shows itself. A run still running may gain
+  lines after the search has passed it; a new search finds them.
+- *A match* is `(cell, at, len)`: the run's cell or the cell holding the output; the position
+  `at` = (output source, line, byte offset in that line segment) where it starts; and its length
+  in bytes of the logical line's text, which runs on into the following segments when it is
+  longer than the rest of its segment (at most 16 KiB: four bytes per character of the text).
+- *Order and pages.* Matches come in the order of `SearchPosition`: output sources by ID
+  (UUIDv7, the order they were created, so a cell's runs come in the order they ran), then line,
+  then offset. It does not depend on where cells are in the document, so a search continues
+  correctly while the document changes; a client that shows matches in document order sorts
+  them itself. With `after` a page holds only matches after it, by comparison
+  (`search::comes_after`), whether or not the source it names still exists. `limit` caps the
+  count (0: the daemon's choice; at most 4,096, a larger limit is taken as 4,096). The daemon
+  may end a page early, also with no match, to bound the work of one request; `next` is then
+  present: every match up to and including `next` has been answered, `next` is after the
+  request's `after`, and it is the position of the page's last match or a position after the
+  end of every match answered. The client continues with `after = next` until a page comes
+  without `next`. Pages, not a stream: every page fits a frame (4,096 matches are under
+  400 KiB), and the daemon keeps no search state between requests, apart from which search of
+  a scope is the newest on a connection: a page still waiting when the same connection sends a
+  newer search of the same scope is answered `BUSY` (it was replaced, not failed). A client
+  that still wants that page asks for it again; one that moved on ignores the answer.
+- *Where a search resumes.* `after` is the position of a match received or a `next`. The search
+  resumes there as a search of the whole line would (`SearchQuery::resume_after`): when the
+  text matches at `after`, at `after` plus the length of that match; otherwise at the character
+  after `after`. Either way it finds exactly the whole line's matches that start after `after`.
+
+**Clipboard** (spec §5.6, §12.2; 2.2; `console_domain::clipboard`). A program may ask to write
+the clipboard (OSC 52 with data); a read is denied in the session host and never reaches the
+daemon. The daemon is the one authority: it keeps, per kernel session and in its memory only,
+a `ClipboardSession` (the verdict Allow, Deny, or Undecided; at most one open question; at most
+one write held behind it) and the one client that writes. It decides from its own clipboard
+setting for the workspaces that show the kernel session's surface (the strictest of Deny, Ask,
+Allow; default Ask: "ask once per kernel session") and from the user's answer, never from
+anything the session host says. The setting is kept by the daemon per workspace; 2.2 has no
+request to change it: every workspace has Ask until a later minor adds workspace settings, or
+Deny when the daemon was started with `--clipboard deny` (a daemon a client starts on demand
+has Ask). Under Deny the setting decides at once; under Ask:
+
+- *One question.* The first write asks: it goes as `clipboard_request` with `ask` to every
+  client of 2.2 subscribed to the surface's document. Writes that arrive while the question is
+  open replace one held write and are never asked about. With no such client subscribed (a 2.0
+  or 2.1 client never sees a write) the write is dropped and the session stays undecided: no
+  session-long deny, and the next write, once a client is attached, asks. When every asked
+  client is gone without answering, the question closes the same way.
+- *The answer.* `decide_clipboard(kernel_session, allow)` answers `clipboard_decided`: the
+  kernel session and the verdict in effect. Only an answer to the open question counts: the
+  first one decides; a repeat, and an answer while no question is open (a stale prompt
+  answered after a reconnect, or after its question closed), change nothing and are answered
+  with the verdict in effect, so the request is not mutating and carries no operation ID, and a
+  stale prompt never makes a write happen. Every asked client gets `clipboard_settled` (the
+  same message, as a stream message) and closes its prompt; then the session host is told.
+  `NOT_FOUND` for a kernel session the daemon does not hold or that has ended. A verdict lasts
+  for the kernel session (a restarted kernel is a new one) and lives in the daemon's memory
+  only: a daemon that restarts asks again, as intended.
+- *One writer per machine.* An allow makes the client that answered the kernel session's
+  writer, and only the writer ever gets a write of it: first, as an allowed request before the
+  settlement, the newest of the question's write and the write held behind it; then every
+  later write. A write the session host held while the question was open reaches the daemon,
+  and so the writer, only after the settlement. The other asked clients only close their
+  prompts. When the writer's connection ends, the kernel session is undecided again: the
+  session host is told, and its next write asks again. A deny stays when the client that
+  answered leaves.
+- *`clipboard_request`* (stream message): the kernel session, its surface, the write (the run in
+  progress or none, the clipboard and/or primary selection, the text: at most 768 KiB, without
+  NUL, empty clears), and `ask`. With `ask` the client asks the user and answers; a later
+  request with `ask` for the same kernel session replaces the earlier one. Without `ask` the
+  client is the writer: it writes the text to the named selections. A client writes the
+  clipboard only for a request without `ask`: never on `clipboard_settled`, never on the reply to
+  its own `decide_clipboard`. When its connection ends it drops the requests it holds and closes
+  its prompts (a later write asks again). Of a kernel session at most two writes are on their
+  way to the writer: one in its queue, and one waiting in the daemon behind it, a newer one
+  replacing that one; so a program that writes in a loop never floods a client. The text passes
+  through and is never stored. These are events, not one of the three kinds of synchronized
+  data (spec §7.4): they go to the clients subscribed when they happen and are never replayed.
+- *Verdicts on the wire* (`ClipboardVerdict`): `UNSPECIFIED` and a value the receiver does not
+  know read as Undecided, never as an allow.
+
+**Keys** (spec §5.5; 2.2). A key event may carry the character the key produces with Shift on
+the current layout (`shifted`, character keys only) and its Windows virtual-key code
+(`windows_vk`, 1 to 254), where the platform provides them. The modifier keys (left and right
+Shift, Control, Alt, Super) are keys of their own, and so are the media keys (`NamedKey` 50 to
+70); a modifier key's event holds the other modifiers held and may hold its own, which the
+session host's encoder applies itself. A named key the receiver does not know is a key of a
+later minor: it reads as `NamedKey::Other`, a key that produces nothing, and is passed on with
+its value; it never makes an `input` invalid (common.proto, evolution rules). Even on a 2.2
+connection an `input` of a key of 2.2 can be answered `UNSUPPORTED`: when the kernel's session
+host speaks a host protocol below 1.2 (host.md "Keys (1.2)"), the daemon sends it nothing. A
+client treats that answer as "key not delivered": it shows no error and does not repeat it.
+
 **Paging.** A list request carries `after` (the ID of the last item already received; empty
 from the start) and `limit` (0: the daemon's choice). Items come in ID order; the daemon ends
 a page early so that it fits a frame, never with no item while items remain, and sets `more`
@@ -162,9 +284,17 @@ close) finds them as they were.
 answered `QUOTA_EXCEEDED` (spec §3.6 sets no maximum; the bound keeps a cell within a frame).
 
 **Lifecycle rules** (spec §3.10): `close_view` and `delete_workspace` end only the kernels
-listed in `end_kernels`, and only those of surfaces shown nowhere else (`PERMISSION_DENIED`
-otherwise); `delete_surface` needs its kernel ended or named. Nothing ends a kernel because a
-connection closed.
+listed in `end_kernels`, and only those of surfaces shown in no open view the action leaves
+(`PERMISSION_DENIED` otherwise, and nothing changes). A client lists them for its dialog with
+`console_domain::workspace::lifecycle::close_impact` over the views of `list_views`, the
+surfaces of `list_surfaces`, and `list_kernel_sessions`, as the daemon does. The kernels' ends
+and the action's own change are one transaction; the kernels are told to end after it.
+`delete_surface` needs its kernel ended or named in `end_kernel`; it is answered `done` once the
+deletion is durable: the named kernel is ending, every pane that showed the surface has left its
+view (open or closed, each at a new revision), and the surface takes no new kernel, pane, or
+title (`BUSY`). The surface is still listed until its kernel has ended; then it goes with its
+document, runs, output, kernel session records, and history, also after a daemon restart.
+Nothing ends a kernel because a connection closed.
 
 **Daemon control.** `daemon_status` answers the daemon version, channel, instance ID, uptime,
 connected clients, and live kernel sessions. `stop_daemon` is refused with `BUSY` while kernel
@@ -186,7 +316,11 @@ around the whole paste (spec §4.6, §12.2).
 `complete`, `query_history`, and sequenced IDs are answered `UNSUPPORTED`, and a 2.1 client does
 not send them there (a 2.0 daemon would close the connection for an unknown request). Fields
 added in 2.1 (`Line.kind`, `Run.type_ahead_discarded`) are ignored by a 2.0 receiver: a marker
-line reads as an empty line.
+line reads as an empty line. On a 2.0 or 2.1 connection `search`, `decide_clipboard`, and an
+`input` whose key is a named key of 2.2 or later (`client::introduced_in`) are answered
+`UNSUPPORTED`, and a 2.2 client does not send them there (`console-client` refuses them
+without sending); the daemon sends no `clipboard_request` or `clipboard_settled` there. The fields added to a key
+event in 2.2 (`shifted`, `windows_vk`) are ignored by an earlier receiver.
 ## Errors
 
 Exactly the codes of spec §7.3: `STALE_REVISION`, `NOT_FOUND`, `PERMISSION_DENIED`,
@@ -235,5 +369,6 @@ queue: subscribe again).
 
 ## Not in this version
 
-Additive later (new minor): search (§3.8), activity and notifications (§3.11), rich output and
-assets (§9), agents (§11), `is_complete` and the user's own prompt (§3.3, P1).
+Additive later (new minor): search across surfaces (§3.8, P1) and by regular expression,
+activity and notifications (§3.11), rich output and assets (§9), agents (§11), `is_complete`
+and the user's own prompt (§3.3, P1).

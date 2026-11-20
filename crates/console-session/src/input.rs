@@ -93,6 +93,8 @@ mod tests {
             modifiers,
             text: text.into(),
             physical: None,
+            shifted: None,
+            windows_vk: None,
         })
     }
 
@@ -396,6 +398,8 @@ mod tests {
             modifiers: Modifiers::empty(),
             text: "é".into(),
             physical: Some(0x1F),
+            shifted: None,
+            windows_vk: None,
         });
         assert_eq!(host.send(e_acute), b"\x1b[50;3;233;1;0;1_");
         // A program in VT-input mode sets DECCKM: the record stays the same, the console host

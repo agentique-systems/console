@@ -130,7 +130,15 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn event(key: Key, modifiers: Modifiers, text: &str, physical: Option<u16>) -> KeyEvent {
-    KeyEvent { key, action: KeyAction::Press, modifiers, text: text.into(), physical }
+    KeyEvent {
+        key,
+        action: KeyAction::Press,
+        modifiers,
+        text: text.into(),
+        physical,
+        shifted: None,
+        windows_vk: None,
+    }
 }
 
 fn named(key: NamedKey, modifiers: Modifiers) -> KeyEvent {

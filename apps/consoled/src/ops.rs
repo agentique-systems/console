@@ -259,6 +259,15 @@ impl OperationLog {
         }
     }
 
+    /// What [`OperationLog::check`] would say about `key` now, without forgetting expired
+    /// entries first (so an entry the check would forget may still answer `Repeat` here).
+    pub fn peek(&self, key: OperationKey, request: &Request) -> Result<Check, RemoteError> {
+        match key {
+            OperationKey::Unique(id) => self.check_unique(ConnId::MAX, id, request),
+            OperationKey::Sequenced(id) => self.check_sequenced(ConnId::MAX, id, request),
+        }
+    }
+
     fn check_unique(
         &self,
         conn: ConnId,

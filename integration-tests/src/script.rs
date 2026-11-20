@@ -809,6 +809,26 @@ fn kernel(args: &[String]) -> i32 {
             }
             0
         }
+        // OSC 52 writes: `w <text>` writes `<text>` to the clipboard (selection `c`) and
+        // reports `wrote <text>`; `quit` ends.
+        Some("clipboard") => {
+            std::thread::spawn(|| {
+                std::thread::sleep(KERNEL_LIFETIME);
+                std::process::exit(0);
+            });
+            if writeln!(out, "ready").and_then(|()| out.flush()).is_err() {
+                return 1;
+            }
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { return 1 };
+                let Some(text) = line.trim().strip_prefix("w ") else { return 0 };
+                let osc = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+                if writeln!(out, "{osc}wrote {text}").and_then(|()| out.flush()).is_err() {
+                    return 1;
+                }
+            }
+            0
+        }
         Some("print") => {
             let count: u64 = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10);
             let code: i32 = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -849,6 +869,24 @@ fn kernel(args: &[String]) -> i32 {
         }
         _ => EXIT_USAGE,
     }
+}
+
+/// Standard base64 (RFC 4648 §4) of `bytes`, padded: the data of an OSC 52 write.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let byte = |at: usize| u32::from(chunk.get(at).copied().unwrap_or(0));
+        let word = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for at in 0..4 {
+            if at <= chunk.len() {
+                out.push(char::from(ALPHABET[(word >> (18 - 6 * at) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// The whole of `main` of the helper client executable. Returns the process exit code.

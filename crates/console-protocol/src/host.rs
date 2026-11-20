@@ -5,6 +5,7 @@
 //! The schema is `proto/console/host/v1/host.proto` ([`pb`]); its header describes the
 //! connection, reliability, and flow-control rules that the helpers here implement.
 
+use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionRequest, CompletionSource, Completions, KernelCompletion,
 };
@@ -18,10 +19,11 @@ use console_domain::time::Timestamp;
 
 use crate::common::MAX_FRAME_LEN;
 use crate::common::convert::{
-    ConvertError, WireId, completion_items_to_wire, failure_from_wire, failure_to_wire, id,
-    kernel_completion_from_wire, kernel_completion_to_wire, kernel_level_from_wire,
-    kernel_level_to_wire, optional_id, optional_id_bytes, optional_path, reported_path,
-    run_status_from_wire, run_status_to_wire,
+    ConvertError, WireId, clipboard_verdict_from_wire, clipboard_verdict_to_wire,
+    completion_items_to_wire, failure_from_wire, failure_to_wire, id, kernel_completion_from_wire,
+    kernel_completion_to_wire, kernel_level_from_wire, kernel_level_to_wire, needs_c2_2_keys,
+    optional_id, optional_id_bytes, optional_path, reported_path, run_status_from_wire,
+    run_status_to_wire,
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
@@ -41,12 +43,17 @@ pub const V1_0: ProtocolVersion = ProtocolVersion::new(1, 0);
 /// `kernel_hello` RAW).
 pub const V1_1: ProtocolVersion = ProtocolVersion::new(1, 1);
 
-/// The host protocol version this build implements.
-pub const CURRENT: ProtocolVersion = V1_1;
+/// Host protocol 1.2 (contract C-2.2): the modifier and media keys, and a key's shifted
+/// character and Windows virtual key, in `input`; OSC 52 clipboard writes (`clipboard_write`,
+/// `clipboard_decision`).
+pub const V1_2: ProtocolVersion = ProtocolVersion::new(1, 2);
 
-/// Versions a daemon of this build serves: 1.0 and 1.1 hosts, by negotiation. A daemon supports
-/// the current and the previous host protocol major, so that it reconnects to the hosts of the
-/// release before (spec §6.8); 1 is the first major, so there is no previous one yet.
+/// The host protocol version this build implements.
+pub const CURRENT: ProtocolVersion = V1_2;
+
+/// Versions a daemon of this build serves: 1.0, 1.1, and 1.2 hosts, by negotiation. A daemon
+/// supports the current and the previous host protocol major, so that it reconnects to the hosts
+/// of the release before (spec §6.8); 1 is the first major, so there is no previous one yet.
 pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[CURRENT];
 
 /// Versions a session host of this build speaks.
@@ -89,6 +96,40 @@ pub fn supports_fallback(negotiated: ProtocolVersion) -> bool {
     negotiated >= V1_1
 }
 
+/// Whether a connection that negotiated `negotiated` carries `event` in an `input`: every event
+/// from 1.2, and before it every event but a key event of a named key that is not of C-2.0
+/// (the modifier and media keys of 1.2, and keys of later minors), which a host below 1.2
+/// cannot decode ([`crate::common::convert::needs_c2_2_keys`]). The daemon sends nothing for
+/// such an event to such a host and answers its client `UNSUPPORTED`. The fields 1.2 added to
+/// a key event need no check: a host below 1.2 ignores them.
+#[must_use]
+pub fn supports_input(negotiated: ProtocolVersion, event: &InputEvent) -> bool {
+    negotiated >= V1_2 || !needs_c2_2_keys(event)
+}
+
+/// Whether a connection that negotiated `negotiated` carries OSC 52 clipboard writes (host
+/// 1.2): the host sends `clipboard_write` and the daemon `clipboard_decision` only there. A
+/// daemon below 1.2 would end the connection for a `clipboard_write`.
+#[must_use]
+pub fn supports_clipboard(negotiated: ProtocolVersion) -> bool {
+    negotiated >= V1_2
+}
+
+/// The `clipboard_decision` that tells a host of 1.2 the daemon's verdict: on every connection
+/// of 1.2, when the verdict changes, and after a write dropped for want of a client to ask
+/// ([`ClipboardVerdict::Undecided`]).
+#[must_use]
+pub fn clipboard_decision(verdict: ClipboardVerdict) -> pb::ClipboardDecision {
+    pb::ClipboardDecision { verdict: clipboard_verdict_to_wire(verdict) }
+}
+
+/// The verdict a `clipboard_decision` carries: an unknown or unspecified one reads as
+/// [`ClipboardVerdict::Undecided`], never as an allow.
+#[must_use]
+pub fn clipboard_verdict(decision: &pb::ClipboardDecision) -> ClipboardVerdict {
+    clipboard_verdict_from_wire(decision.verdict)
+}
+
 /// The `launch` a daemon sends on a connection that negotiated `negotiated`. `raw_run` is the
 /// run of the kernel at Raw level: a Raw launch's one run, which it always names; or a Full or
 /// Prompt launch's fallback run, which it names only where [`supports_fallback`] (without one the
@@ -126,11 +167,11 @@ pub fn is_reliable(body: &HostBody) -> bool {
     )
 }
 
-/// True when a host message counts against the credit the daemon granted: only data, `output`
-/// and `screen`. Control never waits for credit (spec §6.5).
+/// True when a host message counts against the credit the daemon granted: only data, `output`,
+/// `screen`, and (1.2) `clipboard_write`. Control never waits for credit (spec §6.5).
 #[must_use]
 pub fn host_message_uses_credit(body: &HostBody) -> bool {
-    matches!(body, HostBody::Output(_) | HostBody::Screen(_))
+    matches!(body, HostBody::Output(_) | HostBody::Screen(_) | HostBody::ClipboardWrite(_))
 }
 
 /// True when a daemon message counts against the credit the host granted: only `input`.
@@ -331,8 +372,8 @@ impl Window {
         }
     }
 
-    /// `len` bytes were consumed (flushed to the store, written to the pseudoterminal). Returns
-    /// the grant to send back promptly: exactly the bytes consumed.
+    /// `len` bytes were consumed (written to the store's chunk files, written to the
+    /// pseudoterminal). Returns the grant to send back promptly: exactly the bytes consumed.
     pub fn consumed(&mut self, len: u64) -> u64 {
         let len = len.min(self.held);
         self.held -= len;
@@ -344,9 +385,11 @@ impl Window {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consumption {
     /// At once, on receipt: a `screen` update applied to the relay's screen state, an `output`
-    /// the daemon already has (resent after a reconnect), an `input` the host drops.
+    /// the daemon already has (resent after a reconnect), a `clipboard_write` (passed on or
+    /// dropped, never stored), an `input` the host drops.
     Now,
-    /// Once the daemon has flushed the lines of an `output` to its store (spec §10.2).
+    /// Once the daemon has written the lines of an `output` to their chunk files (not
+    /// necessarily durable, ADR-114; only `ack` says that, spec §10.2).
     WhenFlushed,
     /// Once the host has written an `input` to the pseudoterminal.
     WhenWritten,
@@ -359,7 +402,7 @@ pub fn host_data_consumption(body: &HostBody, delivery: Option<Delivery>) -> Opt
     match body {
         HostBody::Output(_) if delivery == Some(Delivery::Duplicate) => Some(Consumption::Now),
         HostBody::Output(_) => Some(Consumption::WhenFlushed),
-        HostBody::Screen(_) => Some(Consumption::Now),
+        HostBody::Screen(_) | HostBody::ClipboardWrite(_) => Some(Consumption::Now),
         _ => None,
     }
 }
@@ -408,6 +451,84 @@ impl ScreenWatch {
     #[must_use]
     pub fn may_send(&self, run: RunId) -> bool {
         self.run == Some(run)
+    }
+}
+
+/// The session host's OSC 52 writes of its kernel session (host 1.2; host.md "Clipboard
+/// (1.2)"; spec §12.2). The daemon is the one authority: the host keeps no verdict across
+/// connections. Until it hears the daemon's verdict on a connection (`clipboard_decision`,
+/// which the daemon sends on every connection of 1.2) it holds at most one write, a newer one
+/// replacing it. On [`ClipboardVerdict::Undecided`] it reports one write, the question, and
+/// holds at most one more until the next verdict; on [`ClipboardVerdict::Allow`] it reports
+/// the one held and every later write; on [`ClipboardVerdict::Deny`] none. The host reports a
+/// write only where this returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardGate {
+    verdict: Option<ClipboardVerdict>,
+    asking: bool,
+    held: Option<ClipboardWrite>,
+}
+
+impl ClipboardGate {
+    /// No verdict heard, nothing held.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The verdict heard on this connection, if any.
+    #[must_use]
+    pub fn verdict(&self) -> Option<ClipboardVerdict> {
+        self.verdict
+    }
+
+    /// The write held, if any.
+    #[must_use]
+    pub fn held(&self) -> Option<&ClipboardWrite> {
+        self.held.as_ref()
+    }
+
+    /// A program asked to write: the write to report now, if any; otherwise it is held (until
+    /// the next verdict) or dropped (after a deny).
+    pub fn write(&mut self, write: ClipboardWrite) -> Option<ClipboardWrite> {
+        match self.verdict {
+            Some(ClipboardVerdict::Allow) => Some(write),
+            Some(ClipboardVerdict::Deny) => None,
+            Some(ClipboardVerdict::Undecided) if !self.asking => {
+                self.asking = true;
+                Some(write)
+            }
+            _ => {
+                self.held = Some(write);
+                None
+            }
+        }
+    }
+
+    /// The daemon's `clipboard_decision`: the write held, to report now after an allow, or as
+    /// the next question after an undecided.
+    pub fn heard(&mut self, verdict: ClipboardVerdict) -> Option<ClipboardWrite> {
+        self.verdict = Some(verdict);
+        self.asking = false;
+        match verdict {
+            ClipboardVerdict::Allow => self.held.take(),
+            ClipboardVerdict::Deny => {
+                self.held = None;
+                None
+            }
+            ClipboardVerdict::Undecided => {
+                let held = self.held.take();
+                self.asking = held.is_some();
+                held
+            }
+        }
+    }
+
+    /// A new daemon connection (of 1.2 or not), or none: the host forgets the verdict and holds
+    /// writes until it hears one.
+    pub fn connection_changed(&mut self) {
+        self.verdict = None;
+        self.asking = false;
     }
 }
 
@@ -803,7 +924,8 @@ impl TryFrom<HostBody> for HostEvent {
             | HostBody::Status(_)
             | HostBody::Credit(_)
             | HostBody::Screen(_)
-            | HostBody::Completions(_) => {
+            | HostBody::Completions(_)
+            | HostBody::ClipboardWrite(_) => {
                 return Err(ConvertError::Invalid {
                     field: "body",
                     reason: "not a reliable host event".into(),
@@ -885,7 +1007,8 @@ impl TryFrom<DaemonBody> for HostCommand {
             | DaemonBody::HelloAck(_)
             | DaemonBody::Credit(_)
             | DaemonBody::Ack(_)
-            | DaemonBody::Complete(_) => {
+            | DaemonBody::Complete(_)
+            | DaemonBody::ClipboardDecision(_) => {
                 return Err(ConvertError::Invalid {
                     field: "body",
                     reason: "not a host command".into(),

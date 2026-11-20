@@ -5,10 +5,12 @@
 //! **Windows:** the key message GPUI is dispatching comes from the patched `gpui_windows`
 //! (`current_key_message()`: virtual key, scan code, extended flag; ADR-110), and the modifier
 //! state from `GetKeyState` of the sided virtual keys, which is synchronised with the message
-//! being processed. No message hook is installed.
+//! being processed. The message's virtual key is sent with the key, and a character key's
+//! character with Shift comes from the layout (`ToUnicodeEx` with Shift alone, which leaves
+//! dead-key state alone): C-2.2. No message hook is installed.
 //!
 //! **Elsewhere** (M3, M4): GPUI's modifier booleans (the left bit for each), the key from
-//! GPUI's name, no physical key.
+//! GPUI's name, no physical key, no virtual key, no shifted character.
 
 use console_domain::input::{Key, Modifiers, NamedKey};
 use gpui::{Bounds, Pixels, Window};
@@ -23,6 +25,12 @@ pub(crate) struct KeyInfo {
     pub(crate) physical: Option<u16>,
     /// Pairs the key's release with its press.
     pub(crate) id: PressId,
+    /// For a character key, the character it produces with Shift and no other modifier on the
+    /// current layout, locks off (C-2.2); the session host's encoder reports it to programs
+    /// that ask the kitty keyboard protocol for alternate keys.
+    pub(crate) shifted: Option<char>,
+    /// The Windows virtual-key code of the key (C-2.2, 1 to 254): win32-input-mode records.
+    pub(crate) windows_vk: Option<u16>,
 }
 
 /// The details of a GPUI key-down (`up == false`) or key-up; `None` for a key the protocol has
@@ -117,7 +125,7 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetFocus, GetKeyState, GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW, ToUnicodeEx,
         VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-        VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+        VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreateCaret, SetCaretPos};
 
@@ -154,7 +162,43 @@ mod imp {
             ),
             None => (None, hashed(key)),
         };
-        Some(KeyInfo { key, modifiers: modifiers_now(), physical, id })
+        let windows_vk =
+            message.as_ref().map(|message| message.vk).filter(|vk| (1..=0xFE).contains(vk));
+        let shifted = match (key, &message) {
+            (Key::Char(_), Some(message)) => shifted_char(message.vk, message.scan),
+            _ => None,
+        };
+        Some(KeyInfo { key, modifiers: modifiers_now(), physical, id, shifted, windows_vk })
+    }
+
+    /// The character a key produces with Shift and no other modifier on the thread's layout,
+    /// locks off; `None` for a dead key, a key that produces no single character, or a control
+    /// character.
+    fn shifted_char(vk: u16, scan: u16) -> Option<char> {
+        let mut state = [0u8; 256];
+        for shift in [VK_SHIFT, VK_LSHIFT] {
+            state[usize::from(shift.0)] = 0x80;
+        }
+        let mut buffer = [0u16; 8];
+        // SAFETY: valid state and output buffers; flag 0x4 leaves the keyboard state (dead
+        // keys) untouched, so the key's own text that follows is not changed.
+        let produced = unsafe {
+            ToUnicodeEx(
+                u32::from(vk),
+                u32::from(scan),
+                &state,
+                &mut buffer,
+                0x4,
+                Some(GetKeyboardLayout(0)),
+            )
+        };
+        // A dead key gives a negative count, nothing gives 0.
+        let count = usize::try_from(produced).ok().filter(|count| *count > 0)?;
+        let mut chars = char::decode_utf16(buffer[..count.min(buffer.len())].iter().copied());
+        match (chars.next(), chars.next()) {
+            (Some(Ok(c)), None) if !c.is_control() => Some(c),
+            _ => None,
+        }
     }
 
     pub(super) fn modifiers(_: &gpui::Modifiers) -> Modifiers {
@@ -290,7 +334,14 @@ mod imp {
         _up: bool,
     ) -> Option<KeyInfo> {
         let key = named(gpui_key).or_else(|| single_char(gpui_key))?;
-        Some(KeyInfo { key, modifiers: modifiers(gpui_modifiers), physical: None, id: hashed(key) })
+        Some(KeyInfo {
+            key,
+            modifiers: modifiers(gpui_modifiers),
+            physical: None,
+            id: hashed(key),
+            shifted: None,
+            windows_vk: None,
+        })
     }
 
     pub(super) fn modifiers(gpui_modifiers: &gpui::Modifiers) -> Modifiers {

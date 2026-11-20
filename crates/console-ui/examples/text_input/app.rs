@@ -974,6 +974,8 @@ impl LiveCell {
             modifiers,
             text: String::new(),
             physical: native.and_then(|native| native.physical()),
+            shifted: None,
+            windows_vk: None,
         };
         if event.keystroke.key_char.is_some() && !command {
             // The text arrives through the input handler (WM_CHAR after TranslateMessage, with
@@ -1010,6 +1012,8 @@ impl LiveCell {
             modifiers: keys::modifiers(),
             text: String::new(),
             physical: native.and_then(|native| native.physical()),
+            shifted: None,
+            windows_vk: None,
         };
         self.emit_key(release, false, cx);
         cx.stop_propagation();

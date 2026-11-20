@@ -1,6 +1,6 @@
 //! The client requests the notebook serves (spec §3.6, §3.10, §7.3): the queries, document
-//! operations, kernel operations, and the workspace, view, and surface operations that M1's one
-//! surface in one window needs. Every other request is answered by the hub, or `UNSUPPORTED`.
+//! operations, kernel operations, and the workspace, view, layout, and surface operations
+//! (`super::workbench`). Every other request is answered by the hub, or `UNSUPPORTED`.
 //!
 //! Every handler checks before it changes anything, so a refused request changes nothing.
 
@@ -82,8 +82,17 @@ impl Notebook {
             Request::ListSurfaces(list) => self.list_surfaces(list),
             Request::ListKernelSessions(list) => self.list_kernel_sessions(list),
             Request::ListProfiles(list) => self.list_profiles(list),
+            Request::CreateWorkspace(create) => self.create_workspace(create),
+            Request::RenameWorkspace(rename) => self.rename_workspace(rename),
+            Request::DeleteWorkspace(delete) => self.delete_workspace(delete, now),
+            Request::CreateView(create) => self.create_view(create),
+            Request::RenameView(rename) => self.rename_view(rename),
+            Request::CloseView(close) => self.close_view(close, now),
+            Request::ReopenView(reopen) => self.reopen_view(reopen),
+            Request::ApplyLayout(apply) => self.apply_layout(apply),
             Request::CreateSurface(create) => self.create_surface(create),
             Request::RenameSurface(rename) => self.rename_surface(rename),
+            Request::DeleteSurface(delete) => self.delete_surface(delete, now),
             Request::SetPaneState(state) => self.set_pane_state(state),
             Request::InsertCell(insert) => self.insert_cell(insert),
             Request::EditCell(edit) => self.edit_cell(edit),
@@ -170,6 +179,9 @@ impl Notebook {
 
     fn rename_surface(&mut self, rename: &pb::RenameSurface) -> Served {
         let id: SurfaceId = parse("surface", &rename.surface)?;
+        if self.deleting.contains(&id) {
+            return Err(busy("the surface is being deleted"));
+        }
         let surface = self.surfaces.get_mut(&id).ok_or_else(|| not_found("surface"))?;
         let expected = surface.revision;
         surface.rename(rename.expected_revision, rename.title.clone()).map_err(|e| match e {

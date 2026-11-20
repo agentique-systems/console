@@ -9,6 +9,8 @@
 //!   can gate, watch, kill, or put into a job object.
 //! * [`raw`] — [`RawClient`]: a connection below the client library, for version skew,
 //!   foreign client kinds, never reading, and garbage.
+//! * [`follower`] — [`follower::Follower`]: a replica of a document and its watched live
+//!   screens, and the keys the end-to-end scenarios type.
 //! * [`os`] — process handles, job objects, process groups, and process statistics.
 //! * [`runner`] — the `main` of a test executable that may start the daemon.
 //! * [`notebook`] — notebooks and kernel sessions through the daemon and real session hosts:
@@ -17,6 +19,7 @@
 //! Every process a scenario starts is one it can stop, and nothing here ever acts on a
 //! process the test did not start; [`harness`], [`os`], and [`notebook`] say how.
 
+pub mod follower;
 pub mod harness;
 pub mod notebook;
 pub mod os;

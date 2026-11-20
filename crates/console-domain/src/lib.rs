@@ -13,8 +13,10 @@
 //! * [`output`] — logical output lines with styles and hyperlinks, output sizes (§7.4, §10.3).
 //! * [`screen`] — live screens (§3.5, §7.4).
 //! * [`input`] — input events for live runs (§4.6, §5.5).
+//! * [`clipboard`] — OSC 52 clipboard writes and the clipboard policy (§5.6, §12.2).
 //! * [`completion`] — completion requests, items, and replies for the input editor (§3.3, §4.8).
 //! * [`history`] — Console's command history and its queries (§3.3, §4.8).
+//! * [`search`] — search within output: queries, matches, their order and pages (§3.8, §10.5).
 //! * [`workspace`] — workspaces, views, layouts, surfaces, lifecycle rules (§2.2, §3.9, §3.10).
 //! * [`limits`] — size limits (§12.2, §10.3).
 //! * [`time`] — timestamps.
@@ -23,6 +25,7 @@
 //! `env::LaunchSpec` and the crate-root re-exports are not part of the spec §2 model; new code
 //! does not use them.
 
+pub mod clipboard;
 pub mod completion;
 pub mod document;
 pub mod env;
@@ -35,6 +38,7 @@ pub mod limits;
 pub mod output;
 pub mod run;
 pub mod screen;
+pub mod search;
 pub mod time;
 pub mod workspace;
 

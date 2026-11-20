@@ -3,9 +3,10 @@
 
 use std::path::PathBuf;
 
+use console_domain::clipboard::ClipboardVerdict;
 use console_domain::completion::CompletionItem;
 use console_domain::env::{EnvPath, ExecEnv};
-use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers};
+use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey};
 use console_domain::output::StyledText;
 use prost::Message;
 
@@ -482,13 +483,18 @@ fn credit_bounds_data_and_never_blocks_control() {
         DaemonBody::Error(Default::default()),
         DaemonBody::HelloAck(Default::default()),
         DaemonBody::Complete(Default::default()),
+        DaemonBody::ClipboardDecision(Default::default()),
     ] {
         assert!(!daemon_message_uses_credit(&control), "{control:?}");
     }
-    // Host to daemon: only output and screen count; run events and status never wait for it.
+    // Host to daemon: only output, screen, and clipboard writes count; run events and status
+    // never wait for it.
     let output = HostBody::from(&events()[2]);
     assert!(host_message_uses_credit(&output));
     assert!(host_message_uses_credit(&HostBody::Screen(Default::default())));
+    let clipboard = HostBody::ClipboardWrite(Default::default());
+    assert!(host_message_uses_credit(&clipboard) && !is_reliable(&clipboard));
+    assert_eq!(host_data_consumption(&clipboard, None), Some(Consumption::Now), "never stored");
     for (i, event) in events().iter().enumerate().filter(|(i, _)| ![2, 3, 4].contains(i)) {
         let body = HostBody::from(event);
         assert!(!host_message_uses_credit(&body), "event {i}");
@@ -584,6 +590,8 @@ fn host_commands_round_trip() {
         modifiers: Modifiers::CTRL_LEFT,
         text: String::new(),
         physical: Some(0x06),
+        shifted: Some('C'),
+        windows_vk: Some(0x43),
     });
     for command in [
         HostCommand::Launch { launch: launch.clone(), size, raw_run: None },
@@ -614,7 +622,7 @@ fn host_commands_round_trip() {
 #[test]
 fn hosts_and_daemons_of_this_build_agree() {
     assert_eq!(negotiate(HOST_SUPPORTED, DAEMON_SUPPORTED), Ok(CURRENT));
-    assert_eq!(CURRENT, V1_1);
+    assert_eq!(CURRENT, V1_2);
     let offer = hello(ClientKind::Host, "0.1.0", HOST_SUPPORTED, &[]);
     assert!(accept_hello(&offer, DAEMON_SUPPORTED, ACCEPTED_KINDS).is_ok());
     let gui = hello(ClientKind::Gui, "0.1.0", HOST_SUPPORTED, &[]);
@@ -633,6 +641,193 @@ fn the_daemon_serves_hosts_of_1_0_and_1_1_and_asks_only_1_1_hosts_to_complete() 
     assert!(supports_completion(accepted.negotiated));
     // A host of this build also serves a 1.0 daemon.
     assert_eq!(negotiate(HOST_SUPPORTED, &[V1_0]), Ok(V1_0));
+    let host_1_1 = hello(ClientKind::Host, "0.1.9", &[V1_1], &[]);
+    let accepted = accept_hello(&host_1_1, DAEMON_SUPPORTED, ACCEPTED_KINDS).unwrap();
+    assert_eq!(accepted.negotiated, V1_1);
+    assert!(supports_completion(accepted.negotiated));
+}
+
+#[test]
+fn keys_of_1_2_go_only_to_hosts_of_1_2() {
+    // Contract C-2.2: a host below 1.2 cannot decode a modifier or media key, or a key of a
+    // later minor; it ignores the new fields of a key event.
+    let key = |key: Key| {
+        InputEvent::Key(KeyEvent {
+            key,
+            action: KeyAction::Press,
+            modifiers: Modifiers::empty(),
+            text: String::new(),
+            physical: None,
+            shifted: None,
+            windows_vk: None,
+        })
+    };
+    let old_keys = [
+        key(Key::Named(NamedKey::Escape)),
+        key(Key::Named(NamedKey::KeypadBegin)),
+        key(Key::Char('a')),
+        key(Key::Function(35)),
+        InputEvent::Focus(true),
+        InputEvent::Text("é".into()),
+    ];
+    let new_keys = [
+        key(Key::Named(NamedKey::ShiftLeft)),
+        key(Key::Named(NamedKey::VolumeMute)),
+        key(Key::Named(NamedKey::Other(4_000))),
+    ];
+    for version in [V1_0, V1_1, V1_2] {
+        for event in &old_keys {
+            assert!(supports_input(version, event), "{version} {event:?}");
+        }
+        for event in &new_keys {
+            assert_eq!(supports_input(version, event), version == V1_2, "{version} {event:?}");
+        }
+    }
+    // What a 1.1 host reads of a 1.2 key event with the new fields: the key it knows.
+    let two = KeyEvent {
+        key: Key::Char('2'),
+        action: KeyAction::Press,
+        modifiers: Modifiers::SHIFT_LEFT,
+        text: "@".into(),
+        physical: Some(0x1F),
+        shifted: Some('@'),
+        windows_vk: Some(0x32),
+    };
+    let wire = crate::common::pb::InputEvent::from(&InputEvent::Key(two));
+    let Some(crate::common::pb::input_event::Event::Key(wire)) = wire.event else {
+        panic!("a key event")
+    };
+    let old = OldKeyEvent::decode(wire.encode_to_vec().as_slice()).unwrap();
+    let expected = OldKeyEvent {
+        key: Some(OldKey::Char(u32::from('2'))),
+        action: crate::common::pb::KeyAction::Press as i32,
+        modifiers: 1,
+        text: "@".into(),
+        physical: Some(0x1F),
+    };
+    assert_eq!(old, expected);
+}
+
+#[test]
+fn clipboard_writes_and_decisions_survive_the_wire_and_fit_a_frame() {
+    use console_domain::clipboard::ClipboardWrite;
+    use console_domain::limits::MAX_CLIPBOARD_BYTES;
+    // Spec §12.2: only on 1.2 connections; a host below 1.2 never sends one.
+    assert!(supports_clipboard(V1_2) && !supports_clipboard(V1_1) && !supports_clipboard(V1_0));
+    // The largest write: the longest text, of 4-byte characters, in a host message.
+    let write = ClipboardWrite {
+        run: Some(RunId::new()),
+        clipboard: true,
+        primary: true,
+        text: "😀".repeat(MAX_CLIPBOARD_BYTES / 4),
+    };
+    let message = pb::HostMessage {
+        seq: 0,
+        body: Some(HostBody::ClipboardWrite(crate::common::pb::ClipboardWrite::from(&write))),
+    };
+    assert!(check_host_message(&message).is_ok(), "unsequenced");
+    let bytes = message.encode_to_vec();
+    assert!(bytes.len() <= crate::common::MAX_FRAME_LEN, "{} bytes", bytes.len());
+    assert!(u64::try_from(bytes.len()).unwrap() <= DAEMON_UNFLUSHED_BUDGET, "fits the window");
+    let decoded = pb::HostMessage::decode(bytes.as_slice()).unwrap();
+    let Some(HostBody::ClipboardWrite(wire)) = decoded.body else { panic!("a clipboard write") };
+    assert_eq!(ClipboardWrite::try_from(wire.clone()), Ok(write));
+    assert!(HostEvent::try_from(HostBody::ClipboardWrite(wire.clone())).is_err(), "no event");
+    // One byte more, a write with no selection, or NUL is refused.
+    let mut long = wire.clone();
+    long.text.push('x');
+    assert!(matches!(ClipboardWrite::try_from(long), Err(ConvertError::Invalid { .. })));
+    let nowhere = crate::common::pb::ClipboardWrite { clipboard: false, primary: false, ..wire };
+    assert!(matches!(ClipboardWrite::try_from(nowhere), Err(ConvertError::Invalid { .. })));
+    // The verdict: every value survives the wire; unknown and unspecified read as undecided.
+    for verdict in [ClipboardVerdict::Allow, ClipboardVerdict::Deny, ClipboardVerdict::Undecided] {
+        let decision = pb::DaemonMessage {
+            body: Some(DaemonBody::ClipboardDecision(clipboard_decision(verdict))),
+        };
+        let decoded = pb::DaemonMessage::decode(decision.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, decision);
+        let Some(DaemonBody::ClipboardDecision(wire)) = decoded.body else { unreachable!() };
+        assert_eq!(clipboard_verdict(&wire), verdict);
+        assert!(HostCommand::try_from(DaemonBody::ClipboardDecision(wire)).is_err(), "apart");
+    }
+    for unknown in [0, 4, 77, -1] {
+        let wire = pb::ClipboardDecision { verdict: unknown };
+        assert_eq!(clipboard_verdict(&wire), ClipboardVerdict::Undecided, "never an allow");
+    }
+}
+
+#[test]
+fn the_host_holds_one_write_until_it_hears_the_daemon() {
+    use console_domain::clipboard::ClipboardWrite;
+    let write = |text: &str| ClipboardWrite {
+        run: None,
+        clipboard: true,
+        primary: false,
+        text: text.into(),
+    };
+    let mut gate = ClipboardGate::new();
+    // Nothing heard yet: the newest write waits.
+    assert_eq!(gate.write(write("a")), None);
+    assert_eq!(gate.write(write("b")), None);
+    assert_eq!(gate.held(), Some(&write("b")), "a newer write replaces the one held");
+    // Undecided: the one held is the question; one more is held until the next verdict.
+    assert_eq!(gate.heard(ClipboardVerdict::Undecided), Some(write("b")));
+    assert_eq!(gate.write(write("c")), None);
+    assert_eq!(gate.write(write("d")), None);
+    assert_eq!(gate.held(), Some(&write("d")));
+    // Allowed: the one held goes, then every write.
+    assert_eq!(gate.heard(ClipboardVerdict::Allow), Some(write("d")));
+    assert_eq!(gate.write(write("e")), Some(write("e")));
+    // A new connection: the host forgets the verdict and waits for the daemon's.
+    gate.connection_changed();
+    assert_eq!(gate.verdict(), None);
+    assert_eq!(gate.write(write("f")), None, "held until the daemon speaks");
+    assert_eq!(gate.heard(ClipboardVerdict::Allow), Some(write("f")));
+
+    // Denied: the one held is dropped, and so is every write until another verdict.
+    let mut gate = ClipboardGate::new();
+    assert_eq!(gate.heard(ClipboardVerdict::Undecided), None, "nothing to ask with");
+    assert_eq!(gate.write(write("a")), Some(write("a")));
+    assert_eq!(gate.write(write("b")), None);
+    assert_eq!(gate.heard(ClipboardVerdict::Deny), None);
+    assert_eq!(gate.held(), None);
+    assert_eq!(gate.write(write("c")), None);
+    assert_eq!(gate.held(), None, "dropped, not held");
+
+    // The daemon dropped the question (nobody to ask) and stays undecided: the held write
+    // asks next.
+    let mut gate = ClipboardGate::new();
+    gate.heard(ClipboardVerdict::Undecided);
+    assert_eq!(gate.write(write("a")), Some(write("a")));
+    assert_eq!(gate.write(write("b")), None);
+    assert_eq!(gate.heard(ClipboardVerdict::Undecided), Some(write("b")));
+    assert_eq!(gate.write(write("c")), None, "one question at a time");
+}
+
+/// `KeyEvent` of contract C-2.1, as a host of 1.1 decodes it.
+#[derive(Clone, PartialEq, prost::Message)]
+struct OldKeyEvent {
+    #[prost(oneof = "OldKey", tags = "1, 2, 3")]
+    key: Option<OldKey>,
+    #[prost(int32, tag = "4")]
+    action: i32,
+    #[prost(uint32, tag = "5")]
+    modifiers: u32,
+    #[prost(string, tag = "6")]
+    text: String,
+    #[prost(uint32, optional, tag = "7")]
+    physical: Option<u32>,
+}
+
+/// The key of [`OldKeyEvent`].
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum OldKey {
+    #[prost(uint32, tag = "1")]
+    Char(u32),
+    #[prost(int32, tag = "2")]
+    Named(i32),
+    #[prost(uint32, tag = "3")]
+    Function(u32),
 }
 
 fn kernel_item(text: &str) -> CompletionItem {

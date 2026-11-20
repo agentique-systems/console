@@ -30,6 +30,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 console-client.workspace = true
+# The lifecycle rules over any views, surfaces, and kernels (spec §3.10).
+proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

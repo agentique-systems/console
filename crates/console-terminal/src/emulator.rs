@@ -17,13 +17,15 @@
 //! * **Replies** (§12.2): answers to queries pass through an allow-list filter (`replies.rs`).
 //! * **Bounds** (§10.3): [`Emulator::feed`] stops when [`MAX_PENDING_ROWS`] rows or
 //!   [`MAX_PENDING_BYTES`] bytes of output wait, and a logical line longer than
-//!   [`MAX_LINE_BYTES`] is split into parts of at most that size.
+//!   [`MAX_LINE_BYTES`] is split into parts of at most that size. An OSC string longer than
+//!   [`MAX_OSC_BYTES`] (§12.2) is cut, whichever introducer started it: the library gets a CAN
+//!   in place of the rest, which is dropped.
 //!
 //! The adapter is sans-I/O and keeps no clock.
 
 use std::mem;
 
-use crate::parse::{CAN, ESC, Follower, ParserDialect, Step};
+use crate::parse::{BEL, CAN, ESC, Follower, ParserDialect, SUB, Step};
 use crate::replies::filter_replies;
 use crate::screen::{
     CursorState, MAX_PENDING_BYTES, MAX_PENDING_ROWS, Modes, MouseEncoding, MouseTracking, Row,
@@ -34,6 +36,12 @@ use crate::screen::{
 /// longer line is output in parts of at most this size, each but the last with
 /// [`OutputLine::continues`] set. A part ends at a cluster boundary.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Longest OSC string the library is given, in bytes after its introducer (`ESC ]`, or 0x9D
+/// where 8-bit controls act): spec §12.2's limit for OSC strings. The rest of a longer one is
+/// dropped up to the byte that ends it, and the library gets a CAN in its place, so it never
+/// holds more of one string than this (libghostty-vt would otherwise keep up to 8 MiB of some).
+pub const MAX_OSC_BYTES: usize = 1 << 20;
 
 /// Largest slice of input handed to the library in one call. Larger slices let a library
 /// batch its own work; output is still bounded by [`MAX_PENDING_ROWS`].
@@ -217,41 +225,86 @@ impl KeyModes {
     }
 }
 
+/// Where [`EraseScanner::scan`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// After the final byte of an erase: which one, and where in the scanned bytes its sequence
+    /// started (0 when it began in an earlier call).
+    Erase(Erase, usize),
+    /// An OSC string reached [`MAX_OSC_BYTES`]: the library gets a CAN here, and the rest of
+    /// the string is dropped ([`EraseScanner::drop_rest`]).
+    Cut,
+}
+
+/// The first byte that ends OSC data: `ESC` (and with it ST), BEL, CAN, SUB. One vectorised
+/// search for the first three, then one for SUB only in the bytes before what it found (OSC
+/// data such as a long hyperlink or an OSC 52 payload is scanned a word at a time, not a byte).
+fn osc_end(bytes: &[u8]) -> Option<usize> {
+    let first = memchr::memchr3(ESC, BEL, CAN, bytes);
+    let before = &bytes[..first.unwrap_or(bytes.len())];
+    memchr::memchr(SUB, before).or(first)
+}
+
 /// Recognizes ED 2 and ED 3 (`CSI 2 J`, `CSI 3 J`) at their exact byte positions across feeds,
-/// and follows the [`KeyModes`] on the way.
+/// follows the [`KeyModes`] on the way, and finds OSC strings longer than [`MAX_OSC_BYTES`]
+/// (spec §12.2).
 ///
 /// Libraries do not report these, so the adapter follows the library's parser state
 /// (`parse.rs`): escape sequences start anywhere, CAN and SUB cancel, C0 controls inside a
 /// control sequence are executed without ending it, and 8-bit C1 controls act inside sequences
-/// when the library honours them, and `CSI … J` is read with the library's parameter rules
-/// ([`VtScreen::PARSER`]).
+/// when the library honours them (0x9D starts an OSC there), and `CSI … J` is read with the
+/// library's parameter rules ([`VtScreen::PARSER`]).
 #[derive(Debug, Clone, Copy)]
 struct EraseScanner {
     parse: Follower,
     dialect: ParserDialect,
     keys: KeyModes,
+    /// Bytes of the OSC string being read, after its introducer.
+    osc_len: usize,
+    /// The rest of a cut OSC string is being dropped.
+    dropping: bool,
 }
 
 impl EraseScanner {
     fn new(dialect: ParserDialect) -> Self {
-        Self { parse: Follower::new(dialect), dialect, keys: KeyModes::default() }
+        Self {
+            parse: Follower::new(dialect),
+            dialect,
+            keys: KeyModes::default(),
+            osc_len: 0,
+            dropping: false,
+        }
     }
 
     /// The parser back in the ground state; the key modes persist (spec §5.3).
     fn restart(&mut self) {
         self.parse = Follower::new(self.dialect);
+        self.dropping = false;
     }
 
-    /// Scans `bytes` up to and including the final byte of the first ED 2 or ED 3. Returns how
-    /// many bytes it scanned and, if it stopped at an erase, which one and where in `bytes` the
-    /// sequence started (0 when it began in an earlier call).
-    fn scan(&mut self, bytes: &[u8]) -> (usize, Option<(Erase, usize)>) {
+    /// Scans `bytes` up to and including the final byte of the first ED 2 or ED 3, or up to the
+    /// byte at which an OSC string would grow beyond [`MAX_OSC_BYTES`]. Returns how many bytes
+    /// it scanned and where it stopped, if it did. Not called while [`EraseScanner::dropping`].
+    fn scan(&mut self, bytes: &[u8]) -> (usize, Option<Stop>) {
         let mut index = 0;
         let mut start = 0;
         while index < bytes.len() {
-            if self.parse.passive() {
-                // Text or string payload: only ESC can start an erase (CAN, SUB, and BEL lead to
-                // a state that is the same as far as erases go).
+            if self.parse.in_osc() {
+                // OSC data up to the byte that can end it.
+                let rest = &bytes[index..];
+                let data = osc_end(rest).unwrap_or(rest.len());
+                let room = MAX_OSC_BYTES - self.osc_len;
+                if data > room {
+                    return (index + room, Some(Stop::Cut));
+                }
+                self.osc_len += data;
+                index += data;
+                if index == bytes.len() {
+                    break;
+                }
+            } else if self.parse.passive() {
+                // Text or other string payload: only ESC can start an erase or an OSC (CAN,
+                // SUB, and BEL lead to a state that is the same as far as these go).
                 match memchr::memchr(ESC, &bytes[index..]) {
                     Some(offset) => index += offset,
                     None => return (bytes.len(), None),
@@ -261,6 +314,11 @@ impl EraseScanner {
             index += 1;
             let step = self.parse.step(byte);
             self.keys.follow(step);
+            if self.parse.in_osc() {
+                // An OSC string starts here: the byte that ended the last one never leaves the
+                // follower in OSC data.
+                self.osc_len = 0;
+            }
             match step {
                 Step::Started => start = index - 1,
                 Step::Csi(csi) => {
@@ -269,12 +327,32 @@ impl EraseScanner {
                         Some(3) => Erase::Scrollback,
                         _ => continue,
                     };
-                    return (index, Some((erase, start)));
+                    return (index, Some(Stop::Erase(erase, start)));
                 }
                 _ => {}
             }
         }
         (bytes.len(), None)
+    }
+
+    /// The OSC string being read is cut where [`EraseScanner::scan`] stopped: the CAN the
+    /// library gets in its place is followed, and the rest of the string is dropped from here.
+    fn cut(&mut self) {
+        self.parse.step(CAN);
+        self.dropping = true;
+    }
+
+    /// Drops the rest of a cut OSC string from the start of `bytes`: up to an `ESC` (which
+    /// starts the next sequence, as it would have ended the string), or through BEL, CAN, or
+    /// SUB. Returns how many bytes it dropped.
+    fn drop_rest(&mut self, bytes: &[u8]) -> usize {
+        match osc_end(bytes) {
+            None => bytes.len(),
+            Some(at) => {
+                self.dropping = false;
+                if bytes[at] == ESC { at } else { at + 1 }
+            }
+        }
     }
 }
 
@@ -309,8 +387,14 @@ impl<S: VtScreen> std::fmt::Debug for Emulator<S> {
 impl<S: VtScreen> Emulator<S> {
     /// Creates an emulator with a blank screen of `cols` by `rows` cells.
     pub fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError> {
-        Ok(Self {
-            screen: S::new(cols, rows, options)?,
+        Ok(Self::with_screen(S::new(cols, rows, options)?))
+    }
+
+    /// An emulator over a library instance made elsewhere (tests measure the library's
+    /// allocations through one).
+    pub(crate) fn with_screen(screen: S) -> Self {
+        Self {
+            screen,
             erase: EraseScanner::new(S::PARSER),
             open: None,
             events: Vec::new(),
@@ -320,7 +404,7 @@ impl<S: VtScreen> Emulator<S> {
             published: None,
             #[cfg(test)]
             hard_resets: 0,
-        })
+        }
     }
 
     /// Processes the next bytes of the program's output, in order, and returns how many were
@@ -329,7 +413,8 @@ impl<S: VtScreen> Emulator<S> {
     /// [`take_output`](Self::take_output) and calls again with the rest (spec §6.5: the host
     /// stops reading the pseudoterminal instead of buffering). A call with non-empty input
     /// always consumes something. Beyond the bounds, one call adds at most what one call of the
-    /// library adds ([`VtScreen::feed`]).
+    /// library adds ([`VtScreen::feed`]). The dropped rest of an OSC string longer than
+    /// [`MAX_OSC_BYTES`] counts as consumed.
     #[must_use = "bytes that were not consumed must be fed again after taking the output"]
     pub fn feed(&mut self, bytes: &[u8]) -> usize {
         let mut consumed = 0;
@@ -341,10 +426,17 @@ impl<S: VtScreen> Emulator<S> {
                 break;
             }
             let rest = &bytes[consumed..];
+            if self.erase.dropping {
+                consumed += self.erase.drop_rest(rest);
+                continue;
+            }
             let chunk = &rest[..rest.len().min(FEED_CHUNK)];
             let before = self.erase;
-            let (scanned, erase) = self.erase.scan(chunk);
-            let plain = erase.map_or(scanned, |(_, start)| start);
+            let (scanned, stop) = self.erase.scan(chunk);
+            let plain = match stop {
+                Some(Stop::Erase(_, start)) => start,
+                _ => scanned,
+            };
             // Everything before an erase goes to the library in one call; the library may stop
             // early when enough output waits.
             if plain > 0 {
@@ -362,11 +454,20 @@ impl<S: VtScreen> Emulator<S> {
             // that left the screen before it and those that leave after it. Its final byte goes
             // alone: control characters inside the sequence (a line feed) act before the erase,
             // and the rows they scroll are output, not dropped with the erased ones.
-            if let Some((erase, start)) = erase {
-                self.screen.feed_all(&chunk[start..scanned - 1]);
-                self.collect(None);
-                self.screen.feed_all(&chunk[scanned - 1..scanned]);
-                self.collect(Some(erase));
+            match stop {
+                Some(Stop::Erase(erase, start)) => {
+                    self.screen.feed_all(&chunk[start..scanned - 1]);
+                    self.collect(None);
+                    self.screen.feed_all(&chunk[scanned - 1..scanned]);
+                    self.collect(Some(erase));
+                }
+                // Spec §12.2: the library holds no more of one OSC string than the limit.
+                Some(Stop::Cut) => {
+                    self.screen.feed_all(&[CAN]);
+                    self.erase.cut();
+                    self.collect(None);
+                }
+                None => {}
             }
             consumed += scanned;
         }
@@ -644,6 +745,31 @@ fn mode_sequences(modes: &Modes) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn osc_end_finds_the_first_of_its_four_bytes() {
+        let naive = |bytes: &[u8]| bytes.iter().position(|&b| matches!(b, ESC | BEL | CAN | SUB));
+        let enders = [ESC, BEL, CAN, SUB];
+        for len in 0..80 {
+            let mut bytes: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            assert_eq!(osc_end(&bytes), None, "{len}");
+            for at in 0..len {
+                for &first in &enders {
+                    bytes[at] = first;
+                    assert_eq!(osc_end(&bytes), Some(at), "{first:#x} at {at} of {len}");
+                    for later in at + 1..len.min(at + 8) {
+                        for &second in &enders {
+                            let kept = bytes[later];
+                            bytes[later] = second;
+                            assert_eq!(osc_end(&bytes), naive(&bytes));
+                            bytes[later] = kept;
+                        }
+                    }
+                    bytes[at] = b'a' + (at % 26) as u8;
+                }
+            }
+        }
+    }
+
     fn scan_all(parts: &[&[u8]]) -> Vec<(usize, Erase)> {
         scan_all_with(ParserDialect::Ghostty, parts)
     }
@@ -655,8 +781,8 @@ mod tests {
         for part in parts {
             let mut at = 0;
             while at < part.len() {
-                let (used, erase) = scanner.scan(&part[at..]);
-                if let Some((erase, start)) = erase {
+                let (used, stop) = scanner.scan(&part[at..]);
+                if let Some(Stop::Erase(erase, start)) = stop {
                     found.push((offset + at + used, erase));
                     assert!(start < used, "the sequence starts inside the scanned bytes");
                 }
@@ -822,6 +948,108 @@ mod tests {
 
     fn emulator() -> crate::DefaultEmulator {
         crate::DefaultEmulator::new(20, 4, ScreenOptions::default()).unwrap()
+    }
+
+    /// The default library, keeping every byte it was given.
+    struct Recording(crate::DefaultScreen, Vec<u8>);
+
+    impl VtScreen for Recording {
+        const PARSER: ParserDialect = <crate::DefaultScreen as VtScreen>::PARSER;
+
+        fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError> {
+            Ok(Self(crate::DefaultScreen::new(cols, rows, options)?, Vec::new()))
+        }
+
+        fn feed(&mut self, bytes: &[u8]) -> usize {
+            let used = self.0.feed(bytes);
+            self.1.extend_from_slice(&bytes[..used]);
+            used
+        }
+
+        fn resize(&mut self, cols: u16, rows: u16) {
+            self.0.resize(cols, rows);
+        }
+
+        fn size(&self) -> (u16, u16) {
+            self.0.size()
+        }
+
+        fn cursor(&self) -> CursorState {
+            self.0.cursor()
+        }
+
+        fn modes(&self) -> Modes {
+            self.0.modes()
+        }
+
+        fn row(&self, row: u16) -> Row {
+            self.0.row(row)
+        }
+
+        fn take_scrolled_rows(&mut self) -> crate::Scrolled {
+            self.0.take_scrolled_rows()
+        }
+
+        fn take_replies(&mut self) -> Vec<u8> {
+            self.0.take_replies()
+        }
+
+        fn end_synchronized_update(&mut self) {
+            self.0.end_synchronized_update();
+        }
+    }
+
+    /// Where two byte strings first differ, for a readable failure.
+    fn first_difference(got: &[u8], expected: &[u8]) -> Option<usize> {
+        (0..got.len().max(expected.len())).find(|&at| got.get(at) != expected.get(at))
+    }
+
+    /// Spec §12.2: of an OSC string longer than [`MAX_OSC_BYTES`] the library gets the limit,
+    /// then a CAN; the rest is dropped up to the byte that ends it, whichever introducer started
+    /// it (7-bit, or 0x9D after `ESC` or inside a control sequence), in any split of the stream.
+    /// What follows passes unchanged, and so does a string within the limit.
+    #[test]
+    fn osc_strings_are_cut_at_the_limit() {
+        let long = vec![b'A'; MAX_OSC_BYTES + 3000];
+        let introducers: [(&[u8], &[u8]); 3] =
+            [(b"\x1b]", b"5522;"), (b"\x1b\x9d", b"52;c;"), (b"\x1b[1\x9d", b"66;")];
+        for (introducer, number) in introducers {
+            let data = [number, &long].concat();
+            for end in [&b"\x07"[..], b"\x1b\\", b"\x18", b"\x1a"] {
+                let stream = [introducer, &data, end, b"after"].concat();
+                // An ST's ESC starts a sequence of its own (`ESC \` alone does nothing).
+                let kept_end: &[u8] = if end[0] == ESC { end } else { b"" };
+                let expected =
+                    [introducer, &data[..MAX_OSC_BYTES], &[CAN], kept_end, b"after"].concat();
+                for piece in [stream.len(), 4096, 7777] {
+                    let mut emulator =
+                        Emulator::<Recording>::new(20, 4, ScreenOptions::default()).unwrap();
+                    for part in stream.chunks(piece) {
+                        emulator.feed_all(part);
+                    }
+                    let given = &emulator.screen().1;
+                    assert_eq!(
+                        first_difference(given, &expected),
+                        None,
+                        "{} … {}, pieces of {piece}",
+                        introducer.escape_ascii(),
+                        end.escape_ascii()
+                    );
+                    assert_eq!(emulator.row(0).text, "after");
+                    assert!(!emulator.erase.dropping);
+                }
+            }
+        }
+        let within = [&b"\x1b]5522;"[..], &vec![b'A'; MAX_OSC_BYTES - 5], b"\x07after"].concat();
+        let mut emulator = Emulator::<Recording>::new(20, 4, ScreenOptions::default()).unwrap();
+        for part in within.chunks(5000) {
+            emulator.feed_all(part);
+        }
+        assert_eq!(first_difference(&emulator.screen().1, &within), None);
+        // 0x9D in the ground state is data, not an introducer.
+        let mut emulator = Emulator::<Recording>::new(20, 4, ScreenOptions::default()).unwrap();
+        emulator.feed_all(b"\x9d2;x\x07y");
+        assert_eq!(emulator.screen().1, b"\x9d2;x\x07y");
     }
 
     /// Spec §5.5: the key modes the library does not keep are followed at their byte

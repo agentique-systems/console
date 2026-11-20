@@ -17,17 +17,22 @@
 //! * a run's lines are published before the delta that finishes it, and every writer of a
 //!   kernel session before its acknowledged sequence number (every commit for a kernel session
 //!   publishes all its writers first, then its writes, then the sequence number);
-//! * host messages are acknowledged and their output credit returned only after that commit.
+//! * host messages are acknowledged only after that commit; the output credit of their lines
+//!   returns once the lines are written to their chunk files, which may be before it
+//!   (ADR-114).
 //!
-//! The kernel manager is in [`kernels`], the client requests in [`requests`], and the first-run
-//! workspace in [`first_run`]. What the serving layer (M1-07) builds on is in `crate::seam`.
+//! The kernel manager is in [`kernels`], the client requests in [`requests`], workspaces, views,
+//! layouts, surfaces, and the lifecycle rules in [`workbench`], and the first-run workspace in
+//! [`first_run`]. What the serving layer builds on is in `crate::seam`.
 
 pub mod first_run;
 pub mod kernels;
 pub mod requests;
+mod retention;
 pub mod serving;
+pub mod workbench;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,6 +66,8 @@ pub struct Tunables {
     /// The terminal size of a kernel started without a client's size (first run, spec
     /// Scenario A); the client's pane resizes it.
     pub default_size: TerminalSize,
+    /// How long a closed view is archived, reopenable, before it is deleted (spec §3.10: 7 days).
+    pub view_archive: Duration,
 }
 
 impl Default for Tunables {
@@ -70,6 +77,7 @@ impl Default for Tunables {
             flush_interval: console_store::output::FLUSH_INTERVAL,
             flush_bytes: console_store::output::FLUSH_BYTES,
             default_size: TerminalSize::clamped(80, 24),
+            view_archive: Duration::from_secs(7 * 24 * 60 * 60),
         }
     }
 }
@@ -111,6 +119,13 @@ pub enum HostRequest {
         /// Output credit to return.
         credit: u64,
     },
+    /// The lines of `output` messages worth `credit` bytes are written to their chunk files and
+    /// out of the daemon's memory, not yet durable: return the credit, acknowledge nothing
+    /// (`docs/protocols/host.md` "Flow control", ADR-114).
+    Credit {
+        /// Output credit to return.
+        credit: u64,
+    },
     /// An input event for `run` with its place in the session's input order (spec §4.6), which
     /// the serving layer assigned (`crate::serving::InputOrder`). The host task sends it once the
     /// host's input credit allows, in order; it is lost with a broken connection (the host never
@@ -135,6 +150,11 @@ pub enum HostRequest {
         /// Where the answer goes.
         reply: oneshot::Sender<console_protocol::host::CompletionReply>,
     },
+    /// The daemon's verdict on the kernel session's OSC 52 writes changed, or a write was
+    /// dropped with nobody to ask (host 1.2 `clipboard_decision`; `crate::hub` module
+    /// `clipboard`). Not ordered with commands or input; dropped with a broken connection (the
+    /// next one hears the verdict when it resumes).
+    Clipboard(console_domain::clipboard::ClipboardVerdict),
 }
 
 /// Something to do once everything planned before it is durable.
@@ -158,6 +178,10 @@ pub enum Effect {
     StartHost(KernelSessionId),
     /// Wake whoever waits for everything queued before this to be durable.
     Notify(oneshot::Sender<()>),
+    /// The ordered requests (commands and input) that a plan queued on the store thread had
+    /// for the hosts of these kernel sessions, one entry per request, were carried out
+    /// (`crate::hub::Hub::submit`): input to them need not wait for the store's queue any more.
+    HostOrderDone(Vec<KernelSessionId>),
 }
 
 /// What an operation of the [`Notebook`] needs done: store steps in order, effects after them
@@ -266,6 +290,26 @@ impl Plan {
         Job { steps: self.steps.into_iter().filter(|s| !is_empty_commit(s)).collect() }
     }
 
+    /// The kernel sessions whose hosts this plan sends ordered requests (commands or input),
+    /// one entry per request: what input to those sessions must not overtake (spec §4.6).
+    #[must_use]
+    pub fn ordered_host_requests(&self) -> Vec<KernelSessionId> {
+        self.steps
+            .iter()
+            .flat_map(|step| match step {
+                Step::Effects(effects) => effects.as_slice(),
+                _ => &[],
+            })
+            .filter_map(|effect| match effect {
+                Effect::Host {
+                    kernel,
+                    request: HostRequest::Command(_) | HostRequest::Input { .. },
+                } => Some(*kernel),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The steps, for tests.
     #[must_use]
     pub fn steps(&self) -> &[Step] {
@@ -278,21 +322,24 @@ fn is_empty_commit(step: &Step) -> bool {
 }
 
 /// What changed since the hub last took it ([`Notebook::take_changes`]): every document delta
-/// in the order it was applied (per document, sequence numbers increase by exactly 1), and
-/// every new record of a kernel session. The serving layer publishes them (`crate::seam`).
+/// in the order it was applied (per document, sequence numbers increase by exactly 1), every
+/// new record of a kernel session, and the documents deleted with their surfaces. The serving
+/// layer publishes them (`crate::seam`).
 #[derive(Debug, Default)]
 pub struct Changes {
     /// The document deltas, in order.
     pub deltas: Vec<Arc<Delta>>,
     /// The kernel session records, in order.
     pub kernels: Vec<KernelSessionInfo>,
+    /// Documents deleted with their surfaces, after their last delta (spec §3.10).
+    pub deleted_documents: Vec<DocumentId>,
 }
 
 impl Changes {
     /// Whether nothing changed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.deltas.is_empty() && self.kernels.is_empty()
+        self.deltas.is_empty() && self.kernels.is_empty() && self.deleted_documents.is_empty()
     }
 }
 /// The daemon's registries and documents (see the module documentation).
@@ -305,6 +352,8 @@ pub struct Notebook {
     pub(crate) surfaces: BTreeMap<SurfaceId, Surface>,
     pub(crate) documents: BTreeMap<DocumentId, Document>,
     pub(crate) kernels: BTreeMap<KernelSessionId, KernelEntry>,
+    /// Surfaces whose deletion waits for their kernels' end (`workbench`, spec §3.10).
+    pub(crate) deleting: BTreeSet<SurfaceId>,
     /// Changes not yet taken by the hub.
     changes: Changes,
 }
@@ -324,6 +373,7 @@ impl Notebook {
             surfaces: BTreeMap::new(),
             documents: BTreeMap::new(),
             kernels: BTreeMap::new(),
+            deleting: BTreeSet::new(),
             changes: Changes::default(),
         }
     }
@@ -351,6 +401,8 @@ impl Notebook {
             notebook.documents.insert(document.id(), document);
             notebook.surfaces.insert(surface.id, surface);
         }
+        // Deletions that wait for their kernels' end go on (`workbench`, spec §3.10).
+        notebook.deleting = store.deleting_surfaces()?.into_iter().collect();
         let mut live = Vec::new();
         for record in store.kernel_sessions()? {
             if record.info.state.is_live() {

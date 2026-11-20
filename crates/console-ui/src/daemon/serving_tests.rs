@@ -10,7 +10,7 @@ use console_domain::completion::CompletionRequest;
 use console_domain::document::{Document, NewCell};
 use console_domain::env::ExecEnv;
 use console_domain::history::HistoryQuery;
-use console_domain::ids::{CellId, PaneId, ProfileId, ViewId};
+use console_domain::ids::{CellId, ProfileId, SurfaceId, ViewId};
 use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::{
     KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
@@ -19,6 +19,7 @@ use console_domain::output::{LogicalLine, OutputSource, StyledText};
 use console_domain::run::RunStatus;
 use console_domain::screen::{Cursor, ScreenModes, ScreenUpdate};
 use console_domain::time::Timestamp;
+use console_domain::workspace::Surface;
 use console_protocol::client::snapshot_pages;
 
 use super::*;
@@ -71,28 +72,56 @@ fn eventually(check: impl Fn() -> bool) {
     }
 }
 
-fn placement_of(daemon: &NotebookDaemon) -> Placement {
+/// The workbench of `daemon` as a test gives it: one workspace with one view showing the one
+/// surface (the stand-in daemon serves no lists).
+fn workbench_of(daemon: &NotebookDaemon) -> WorkbenchState {
+    use console_domain::ids::WorkspaceId;
+    use console_domain::workspace::{LayoutNode, Pane, View, Workspace};
     let document = daemon.document();
     let surface =
         Surface::new(document.surface(), "Notebook".to_owned(), document.id(), ProfileId::new())
             .expect("a valid surface");
-    Placement {
-        view: ViewId::new(),
-        pane: PaneId::new(),
-        surface,
-        draft: "echo draft".to_owned(),
-        scroll: None,
-        follow: true,
+    let mut workspace =
+        Workspace::new(WorkspaceId::new(), "Default".to_owned(), Vec::new()).expect("valid");
+    let view = View::new(
+        ViewId::new(),
+        workspace.id,
+        "Main".to_owned(),
+        Some(LayoutNode::single(Pane::new(surface.id))),
+    )
+    .expect("a valid view");
+    workspace.views = vec![view.id];
+    WorkbenchState {
+        workspaces: vec![workspace],
+        views: vec![view],
+        surfaces: vec![surface],
+        profiles: Vec::new(),
     }
 }
 
-/// A connection to `daemon` through the serving link, with a fixed placement.
-fn open(daemon: &NotebookDaemon) -> (Connected, Placement) {
+/// A connection to `daemon` through the serving link, with a fixed workbench; the count of
+/// listings goes up by one each time the link lists it.
+fn open_counting(
+    daemon: &NotebookDaemon,
+) -> (Connected, WorkbenchState, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let client = daemon.connect().expect("the stand-in daemon answers");
-    let placement = placement_of(daemon);
-    let given = placement.clone();
-    let connected = attach(client, Box::new(move |_| Ok(Some(given)))).expect("the link starts");
-    (connected, placement)
+    let workbench = workbench_of(daemon);
+    let given = workbench.clone();
+    let listings = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&listings);
+    let list: ListWorkbench = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(given.clone())
+    });
+    let connected = attach(client, list).expect("the link starts");
+    (connected, workbench, listings)
+}
+
+/// A connection to `daemon` through the serving link, with a fixed workbench.
+fn open(daemon: &NotebookDaemon) -> (Connected, WorkbenchState) {
+    let (connected, workbench, _) = open_counting(daemon);
+    (connected, workbench)
 }
 
 fn kernel(daemon: &NotebookDaemon) -> KernelSessionInfo {
@@ -127,11 +156,11 @@ fn send(requests: &async_channel::Sender<DaemonRequest>, request: DaemonRequest)
 #[test]
 fn a_connection_carries_the_notebook_both_ways() {
     let daemon = NotebookDaemon::start("ui-serve");
-    let (Connected { daemon: identity, mut link, requests }, placement) = open(&daemon);
+    let (Connected { daemon: identity, mut link, requests }, workbench) = open(&daemon);
     let link = link.as_mut();
     assert_eq!(identity.instance, daemon.instance().to_bytes());
-    // The placement comes first; kernel status is subscribed by the link itself.
-    assert_eq!(next(link), Ok(DaemonEvent::Placement(Some(placement))));
+    // The workbench comes first; kernel status is subscribed by the link itself.
+    assert_eq!(next(link), Ok(DaemonEvent::Workbench(Box::new(workbench))));
     daemon.kernel_session_changed(kernel(&daemon));
     let DaemonEvent::Kernel(info) = until(link, |e| matches!(e, DaemonEvent::Kernel(_))) else {
         unreachable!()
@@ -329,31 +358,57 @@ fn ended_subscriptions_say_what_to_do() {
     assert_eq!(translate(Answer::Done(pb::Done {}), &mut assembler), Translated::Nothing);
 }
 
+/// Workbench operations go to their own thread and are answered by id; the workbench is listed
+/// again after them, and on a refresh (spec §3.9: the client refreshes after a stale revision).
 #[test]
-fn the_first_open_view_and_its_first_pane_are_shown() {
-    use console_domain::ids::{SurfaceId, WorkspaceId};
-    use console_domain::workspace::LayoutNode;
-    let workspace_id = WorkspaceId::new();
-    let mut workspace =
-        Workspace::new(workspace_id, "Default".to_owned(), Vec::new()).expect("a workspace");
-    let pane = |surface| Pane::new(surface);
-    let (closed_pane, shown_pane) = (pane(SurfaceId::new()), pane(SurfaceId::new()));
-    let mut closed = View::new(
-        ViewId::new(),
-        workspace_id,
-        "Old".to_owned(),
-        Some(LayoutNode::single(closed_pane)),
-    )
-    .expect("a view");
-    closed.archived_at = Some(Timestamp(1));
-    let open = View::new(
-        ViewId::new(),
-        workspace_id,
-        "Main".to_owned(),
-        Some(LayoutNode::single(shown_pane.clone())),
-    )
-    .expect("a view");
-    workspace.views = vec![closed.id, open.id];
-    assert_eq!(first_pane(&workspace, &[open.clone(), closed]), Some((open.id, shown_pane)));
-    assert_eq!(first_pane(&workspace, &[]), None);
+fn workbench_operations_are_answered_by_id_and_followed_by_a_new_listing() {
+    use std::sync::atomic::Ordering;
+    let daemon = NotebookDaemon::start("ui-wb");
+    let (Connected { mut link, requests, .. }, workbench, listings) = open_counting(&daemon);
+    let link = link.as_mut();
+    assert!(matches!(next(link), Ok(DaemonEvent::Workbench(_))));
+    assert_eq!(listings.load(Ordering::SeqCst), 1);
+
+    // The stand-in daemon serves no workspace operation: the refusal comes back by id, with the
+    // daemon's code, and the workbench is listed again.
+    let op = WorkbenchOp::CreateWorkspace { name: "Second".to_owned() };
+    send(&requests, DaemonRequest::Workbench { id: 41, op });
+    let answered = until(link, |e| matches!(e, DaemonEvent::Answered { .. }));
+    let DaemonEvent::Answered { id: 41, result: Err(error) } = answered else {
+        panic!("{answered:?}")
+    };
+    assert_eq!(error.code, Some(ErrorCode::Unsupported));
+    assert_eq!(next(link), Ok(DaemonEvent::Workbench(Box::new(workbench.clone()))));
+    assert_eq!(listings.load(Ordering::SeqCst), 2);
+
+    send(&requests, DaemonRequest::Refresh);
+    assert_eq!(next(link), Ok(DaemonEvent::Workbench(Box::new(workbench))));
+    assert_eq!(listings.load(Ordering::SeqCst), 3);
+
+    // A document subscription is answered while the workbench thread is busy elsewhere.
+    let document = daemon.document().id();
+    send(&requests, DaemonRequest::SubscribeDocument { document, resume_after: None });
+    until(link, |e| matches!(e, DaemonEvent::Snapshot(_)));
+}
+
+#[test]
+fn only_a_successful_layout_transaction_or_rename_skips_the_listing() {
+    use console_domain::ids::WorkspaceId;
+    let view = ViewId::new();
+    let layout = WorkbenchOp::ApplyLayout { view, revision: 1, layout: None };
+    let rename = WorkbenchOp::RenameView { view, revision: 1, name: "V".to_owned() };
+    let workspace = WorkbenchOp::RenameWorkspace {
+        workspace: WorkspaceId::new(),
+        revision: 1,
+        name: "W".into(),
+    };
+    for op in [&layout, &rename, &workspace] {
+        assert!(!op.refreshes_after(true), "{op:?}");
+        assert!(op.refreshes_after(false), "{op:?}: a refused one is followed by a listing");
+    }
+    let close = WorkbenchOp::CloseView { view, revision: 1, end_kernels: Vec::new() };
+    let delete =
+        WorkbenchOp::DeleteSurface { surface: SurfaceId::new(), revision: 1, end_kernel: None };
+    assert!(close.refreshes_after(true));
+    assert!(delete.refreshes_after(true));
 }

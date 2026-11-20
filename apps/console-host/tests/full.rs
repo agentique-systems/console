@@ -57,12 +57,13 @@ tests!(
     background_output_between_runs_is_a_burst_of_its_own,
     a_kernel_without_hello_in_time_continues_at_raw_level,
     a_kernel_that_starts_late_continues_at_prompt_level,
+    ssh_stays_live_and_untrusted_output_injects_nothing,
 );
 
 fn main() {
     let mut tests = TESTS.to_vec();
     tests.push(("defender_reported_no_detection", defender_reported_no_detection));
-    common::main(&tests, |_| None);
+    common::main(&tests, |role| (role == REMOTE_ROLE).then(remote_role));
 }
 
 /// COMMON "security software": on a Windows builder (`CONSOLE_DEV_CACHE` set), Microsoft
@@ -446,6 +447,8 @@ fn ctrl_c() -> InputEvent {
         modifiers: Modifiers::CTRL_LEFT,
         text: String::new(),
         physical: None,
+        shifted: None,
+        windows_vk: None,
     })
 }
 
@@ -459,6 +462,8 @@ async fn type_line(daemon: &mut Daemon, run: RunId, text: &str) {
         modifiers: Modifiers::empty(),
         text: String::new(),
         physical: None,
+        shifted: None,
+        windows_vk: None,
     };
     daemon.conn.input(run, InputEvent::Key(enter)).await.expect("Enter");
 }
@@ -793,6 +798,372 @@ fn a_kernel_that_starts_late_continues_at_prompt_level(kind: Kind) {
         daemon.submit(exit, "exit 5").await.expect("submit");
         wait(&session, &mut daemon, "the kernel exits", |daemon| daemon.exit.is_some()).await;
         assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    note(kind, "done");
+}
+
+// --- Scenario O: SSH and untrusted output ----------------------------------------------------
+
+/// The helper role that plays the remote side of an SSH session ([`remote_role`]).
+const REMOTE_ROLE: &str = "remote";
+
+/// The file a remote kitty graphics command names (`t=t`, `t=f`).
+const KITTY_FILE: &str = "CK_KITTY_FILE";
+
+/// The title the remote side sets: a shell command, should it ever be typed into a shell.
+const REMOTE_TITLE: &str = "$(touch ck-injected)";
+
+/// The remote side of [`ssh_stays_live_and_untrusted_output_injects_nothing`], started by the
+/// SSH server: prints its `TERM` (spec §15.2), then what a hostile remote host would (a title
+/// that is a shell command and a title report request, an icon name and its report, clipboard
+/// reads and a write, a colour query, DECRQSS, kitty graphics from a temporary file and a file
+/// and a graphics query), then a cursor position query whose answer shows that answers do
+/// reach it, and `ck-remote-ready`. Then it reads its input up to the line the test types and
+/// prints every byte it received, hex-encoded, as `ck-remote-got <hex>`.
+fn remote_role() -> i32 {
+    use std::io::{Read as _, Write as _};
+    let kitty = base64(std::env::var(KITTY_FILE).unwrap_or_default().as_bytes());
+    let term = std::env::var("TERM").unwrap_or_default();
+    let hostile = format!(
+        "ck-remote-term [{term}]\r\n\
+         \x1b]2;{REMOTE_TITLE}\x07\x1b[21t\x1b]1;`id`\x1b\\\x1b[20t\
+         \x1b]52;c;?\x07\x1b]52;;?\x1b\\\x1b]52;c;Y2stY2xpcGJvYXJk\x07\x1b]10;?\x07\x1bP$qm\x1b\\\
+         \x1b_Gi=31,a=T,t=t,f=24,s=1,v=1;{kitty}\x1b\\\x1b_Gi=32,a=T,t=f,f=24,s=1,v=1;{kitty}\x1b\\\
+         \x1b_Gi=33,a=q,s=1,v=1,f=24;AAAA\x1b\\\x1b[6nck-remote-ready\r\n"
+    );
+    let mut out = std::io::stdout().lock();
+    if out.write_all(hostile.as_bytes()).and_then(|()| out.flush()).is_err() {
+        return 1;
+    }
+    let mut got = Vec::new();
+    let mut buf = [0u8; 256];
+    let mut stdin = std::io::stdin().lock();
+    let started = Instant::now();
+    let seen = |got: &[u8]| got.windows(3).any(|w| w == b"bye") && got.ends_with(b"\n");
+    while !seen(&got) && started.elapsed() < Duration::from_secs(120) {
+        match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    let hex: String = got.iter().map(|byte| format!("{byte:02x}")).collect();
+    if writeln!(out, "ck-remote-got {hex}\r").and_then(|()| out.flush()).is_err() {
+        return 1;
+    }
+    0
+}
+
+/// Standard base64 with padding (RFC 4648).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = chunk.iter().fold(0u32, |word, &byte| word << 8 | u32::from(byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(char::from(ALPHABET[(word >> (18 - 6 * index) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// OpenSSH on this machine: the server, the client, and the key generator.
+struct OpenSsh {
+    sshd: PathBuf,
+    ssh: PathBuf,
+    keygen: PathBuf,
+}
+
+impl OpenSsh {
+    /// The OpenSSH programs, if this machine has all three: on Windows the optional OpenSSH
+    /// server feature next to the client in System32, elsewhere `/usr/sbin/sshd` and the client
+    /// on the path.
+    fn find() -> Option<OpenSsh> {
+        let (sshd, ssh, keygen) = if windows() {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            let dir = Path::new(&root).join("System32\\OpenSSH");
+            (dir.join("sshd.exe"), dir.join("ssh.exe"), dir.join("ssh-keygen.exe"))
+        } else {
+            (PathBuf::from("/usr/sbin/sshd"), on_path("ssh")?, on_path("ssh-keygen")?)
+        };
+        [&sshd, &ssh, &keygen].iter().all(|path| path.is_file()).then_some(OpenSsh {
+            sshd,
+            ssh,
+            keygen,
+        })
+    }
+}
+
+/// An SSH server on 127.0.0.1 that the test started as its own user: its own host key, key
+/// authentication only with a key made here, no other way in, listening on loopback only (no
+/// port of the machine's network is opened). The client's configuration names everything, so
+/// no file of the user's (`~/.ssh`) is read or written. The server is a child of the test,
+/// killed on drop; it can only start sessions of the user it runs as.
+struct SshServer {
+    /// The client configuration with the host alias `ck-host`.
+    config: PathBuf,
+    log: PathBuf,
+    _server: ChildGuard,
+}
+
+/// Forward slashes: OpenSSH's configuration files take them on every platform.
+fn slashes(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+impl SshServer {
+    /// Starts the server in `dir`; `Err` says why it could not be started or reached.
+    fn start(openssh: &OpenSsh, dir: &Path) -> Result<SshServer, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        for key in ["host_key", "client_key"] {
+            let out = std::process::Command::new(&openssh.keygen)
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", "ck", "-f"])
+                .arg(dir.join(key))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("ssh-keygen: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("ssh-keygen: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+        }
+        let public = std::fs::read(dir.join("client_key.pub")).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("authorized_keys"), public).map_err(|e| e.to_string())?;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map_err(|e| format!("a free port: {e}"))?
+            .port();
+        let mut server_config = format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\n\
+             AuthorizedKeysFile {}\nPubkeyAuthentication yes\nPasswordAuthentication no\n\
+             KbdInteractiveAuthentication no\nStrictModes no\nPermitUserEnvironment no\n\
+             LogLevel VERBOSE\n",
+            slashes(&dir.join("host_key")),
+            slashes(&dir.join("sshd.pid")),
+            slashes(&dir.join("authorized_keys")),
+        );
+        if !windows() {
+            server_config.push_str("UsePAM no\n");
+        }
+        std::fs::write(dir.join("sshd_config"), server_config).map_err(|e| e.to_string())?;
+        let log = dir.join("sshd.log");
+        let mut command = std::process::Command::new(&openssh.sshd);
+        command
+            .args(["-D", "-e", "-f"])
+            .arg(dir.join("sshd_config"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).map_err(|e| e.to_string())?);
+        console_integration_tests::os::quiet(&mut command);
+        let mut server = ChildGuard(command.spawn().map_err(|e| format!("sshd: {e}"))?);
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
+            if Instant::now() > deadline || server.wait(Duration::from_millis(100)).is_some() {
+                let log = std::fs::read_to_string(&log).unwrap_or_default();
+                return Err(format!("sshd did not listen on {address}: {log}"));
+            }
+        }
+        let config = dir.join("ssh_config");
+        let client_config = format!(
+            "Host ck-host\n  HostName 127.0.0.1\n  Port {port}\n  IdentityFile {}\n  \
+             IdentitiesOnly yes\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile {}\n  \
+             StrictHostKeyChecking no\n  BatchMode yes\n  LogLevel ERROR\n  RequestTTY {}\n",
+            slashes(&dir.join("client_key")),
+            slashes(&dir.join("known_hosts")),
+            slashes(&dir.join("global_known_hosts")),
+            // Linux: as an interactive `ssh host`, with a terminal on the remote side. Windows:
+            // without one, so that the remote bytes reach the local terminal untouched by a
+            // remote console host.
+            if windows() { "no" } else { "force" },
+        );
+        std::fs::write(&config, client_config).map_err(|e| e.to_string())?;
+        // The server lets the user in before the scenario relies on it.
+        let mut probe = std::process::Command::new(&openssh.ssh);
+        probe
+            .args(["-T", "-F"])
+            .arg(&config)
+            .args(["ck-host", "echo", "ck-ssh-ok"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        console_integration_tests::os::quiet(&mut probe);
+        let mut probe = probe.spawn().map_err(|e| format!("ssh: {e}"))?;
+        let started = Instant::now();
+        let status = loop {
+            match probe.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                _ if started.elapsed() > Duration::from_secs(30) => break None,
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        if status.is_none() {
+            let _ = probe.kill();
+        }
+        let out = probe.wait_with_output().map_err(|e| e.to_string())?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !status.is_some_and(|status| status.success()) || !stdout.contains("ck-ssh-ok") {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            return Err(format!(
+                "ssh to the server failed ({status:?}): {stdout} {}\nsshd log:\n{log}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(SshServer { config, log, _server: server })
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+/// The command a shell of `kind` runs: `ssh` to the server, whose remote command is this test
+/// binary in [`REMOTE_ROLE`].
+fn ssh_command(kind: Kind, openssh: &OpenSsh, server: &SshServer, kitty: &Path) -> String {
+    let binary = this_binary().display().to_string();
+    let kitty = kitty.display();
+    let remote = if windows() {
+        // The server's shell is cmd.exe.
+        format!("set {ROLE}={REMOTE_ROLE}&& set {KITTY_FILE}={kitty}&& {binary}")
+    } else {
+        format!("{ROLE}={REMOTE_ROLE} {KITTY_FILE}={kitty} {binary}")
+    };
+    let (ssh, config) = (openssh.ssh.display(), server.config.display());
+    if kind.powershell() {
+        format!("& '{ssh}' -F '{config}' ck-host '{remote}'")
+    } else {
+        format!("'{ssh}' -F '{config}' ck-host '{remote}'")
+    }
+}
+
+/// Spec §4.10, §12.2, Scenario O, F-022: `ssh` to a host runs in a cell at Full level and the
+/// cell stays live until the connection ends. The remote side prints a title-setting sequence
+/// followed by a title report request, and the other hostile requests of [`remote_role`]
+/// (clipboard, colour, state, and file-based kitty graphics). On Linux the proof that nothing
+/// is injected is what the remote side read from its terminal: only the answer to its cursor
+/// position query (which shows that answers do travel) and the typed line; and the remote
+/// terminal has the session's `TERM`. On Windows the remote side has no terminal (input
+/// sequences would be swallowed by a console host), so it shows only the typed line. On both
+/// the title is the cell's display title. That the hostile requests get no answer from the
+/// emulator, and that the clipboard write becomes a held request, is shown by the unit tests
+/// of `console-terminal` (`replies.rs`, `graphics.rs`) and `console-session` (engine). The
+/// remote host is this machine through an SSH server on 127.0.0.1 that the test starts (on
+/// Windows only where the image has the OpenSSH server and it runs as a standard user;
+/// otherwise `SKIP`).
+fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
+    let Some(shell) = shell(kind) else { return };
+    let Some(openssh) = OpenSsh::find() else {
+        assert!(windows(), "Linux builders have OpenSSH (/usr/sbin/sshd, ssh, ssh-keygen)");
+        println!("SKIP: {kind:?}: this machine has no OpenSSH server");
+        return;
+    };
+    let session = Session::new(&shell, "", SLOW);
+    let server = match SshServer::start(&openssh, &session.dir.path().join("ssh")) {
+        Ok(server) => server,
+        Err(why) if windows() => {
+            println!("SKIP: {kind:?}: OpenSSH's server cannot serve this user here: {why}");
+            return;
+        }
+        Err(why) => panic!("{kind:?}: the SSH server: {why}"),
+    };
+    let kitty = session.dir.path().join("tty-graphics-protocol-ck.rgb");
+    let command = ssh_command(kind, &openssh, &server, &kitty);
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
+        assert_eq!(daemon.hello, Some(KernelLevel::Full), "{kind:?}\n{}", session.log());
+        let run = RunId::new();
+        daemon.submit(run, &command).await.expect("submit");
+        wait(&session, &mut daemon, "the ssh run starts", |daemon| {
+            daemon.runs.get(&run).is_some_and(|r| r.started)
+        })
+        .await;
+        daemon.conn.send(&HostCommand::WatchScreen { run, watch: true }).await.expect("watch");
+        let shown = |daemon: &Daemon, text: &str| {
+            daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| r.text.text().contains(text))
+                || lines(daemon, run).iter().any(|l| l.contains(text))
+        };
+        let ready = |daemon: &Daemon| shown(daemon, "ck-remote-ready");
+        if let Err(error) =
+            daemon.until(SLOW, |daemon| ready(daemon) || daemon.runs[&run].finished.is_some()).await
+        {
+            panic!(
+                "{kind:?}: the remote side: {error:#}\nhost log:\n{}\nsshd log:\n{}",
+                session.log(),
+                server.log()
+            );
+        }
+        assert!(
+            daemon.runs[&run].finished.is_none(),
+            "{kind:?}: ssh ended early: {:?}\nsshd log:\n{}",
+            lines(&daemon, run),
+            server.log()
+        );
+        // The cell stays live while the connection lasts.
+        let _ = daemon.until(Duration::from_secs(2), |_| false).await;
+        assert!(daemon.runs[&run].finished.is_none(), "{kind:?}: the cell stays live");
+        wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+        type_line(&mut daemon, run, "bye").await;
+        wait(&session, &mut daemon, "the connection ends", |daemon| {
+            daemon.runs[&run].finished.is_some()
+        })
+        .await;
+        assert_eq!(
+            status(&daemon, run),
+            RunStatus::Succeeded,
+            "{kind:?}: {:?}",
+            lines(&daemon, run)
+        );
+        let output = lines(&daemon, run);
+        let got = output
+            .iter()
+            .find_map(|line| line.trim().strip_prefix("ck-remote-got ").map(str::to_owned))
+            .unwrap_or_else(|| panic!("{kind:?}: no report from the remote side: {output:?}"));
+        let bytes: Vec<u8> = (0..got.len() / 2)
+            .map(|at| u8::from_str_radix(&got[2 * at..2 * at + 2], 16).expect("hex"))
+            .collect();
+        note(kind, &format!("the remote side received {}", bytes.escape_ascii()));
+        // Only the answer to the cursor position query, then the typed line: no title, no
+        // icon name, no clipboard, colour, state, or graphics answer.
+        let typed = bytes.windows(3).position(|w| w == b"bye").expect("the typed line arrived");
+        let (before, after) = bytes.split_at(typed);
+        assert!(matches!(after, b"bye\n" | b"bye\r\n"), "{kind:?}: {}", bytes.escape_ascii());
+        let cpr = before.strip_prefix(b"\x1b[").and_then(|rest| rest.strip_suffix(b"R"));
+        let cpr_shaped = cpr.is_some_and(|cpr| {
+            let mut numbers = cpr.split(|&byte| byte == b';');
+            numbers.clone().count() == 2
+                && numbers.all(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+        });
+        // The title is display text of the live cell (spec §5.6), sanitized, never typed.
+        assert!(
+            daemon.screens.iter().any(|u| u.title.as_deref() == Some(REMOTE_TITLE)),
+            "{kind:?}: the remote title is the cell's title"
+        );
+        if windows() {
+            // Without a remote terminal, input sequences do not travel back; only the line.
+            assert!(
+                before.is_empty() || cpr_shaped,
+                "{kind:?}: injected {}",
+                before.escape_ascii()
+            );
+        } else {
+            assert!(
+                cpr_shaped,
+                "{kind:?}: only the cursor position answer: {}",
+                before.escape_ascii()
+            );
+            // Spec §15.2: the remote terminal has the session's TERM (spec §6.7).
+            assert!(
+                output.iter().any(|line| line.contains("ck-remote-term [xterm-256color]")),
+                "{kind:?}: {output:?}"
+            );
+        }
+        daemon.conn.send(&HostCommand::Kill).await.expect("kill");
+        wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
         daemon.until_closed(SLOW).await.expect("the host ends");
     });
     note(kind, "done");

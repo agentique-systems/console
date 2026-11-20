@@ -1,11 +1,12 @@
 //! Stream messages decoded into the domain's types (spec §7.4): what arrives on
 //! [`Client::events`](crate::Client::events) after a subscription.
 
+use console_domain::clipboard::ClipboardRequest;
 use console_domain::document::Delta;
 use console_domain::ids::{DocumentId, RunId};
 use console_domain::kernel::KernelSessionInfo;
 use console_domain::screen::ScreenUpdate;
-use console_protocol::client::pb;
+use console_protocol::client::{ClipboardSettled, pb};
 use console_protocol::common::ConvertError;
 use console_protocol::common::convert::id;
 
@@ -61,6 +62,17 @@ pub enum StreamMessage {
     KernelSession(Box<KernelSessionInfo>),
     /// The daemon ended a subscription.
     Unsubscribed(Unsubscribed),
+    /// A program asked to write the clipboard (OSC 52, client protocol 2.2; client.md
+    /// "Clipboard"): without `ask` this client is the kernel session's one writer and writes
+    /// the text; with `ask` it asks the user and answers with
+    /// [`Client::decide_clipboard`](crate::Client::decide_clipboard). Keep per kernel session
+    /// only the latest question, and drop it when the connection ends. A request without `ask`
+    /// is the only time a client writes the clipboard.
+    Clipboard(ClipboardRequest),
+    /// A client answered the question about a kernel session's writes (`clipboard_settled`):
+    /// close the prompt. Nothing is written because of it: the writer, the client that
+    /// allowed, gets the writes as requests without `ask`.
+    ClipboardSettled(ClipboardSettled),
 }
 
 impl StreamMessage {
@@ -77,6 +89,10 @@ impl StreamMessage {
                 StreamMessage::KernelSession(Box::new(info.try_into()?))
             }
             Answer::Unsubscribed(notice) => StreamMessage::Unsubscribed(unsubscribed(&notice)?),
+            Answer::ClipboardRequest(request) => StreamMessage::Clipboard(request.try_into()?),
+            Answer::ClipboardSettled(settled) => {
+                StreamMessage::ClipboardSettled(settled.try_into()?)
+            }
             _ => {
                 return Err(ConvertError::Invalid {
                     field: "stream",
@@ -149,6 +165,30 @@ mod tests {
         assert_eq!(
             StreamMessage::decode(Answer::Unsubscribed(notice)),
             Ok(StreamMessage::Unsubscribed(expected))
+        );
+        let clipboard = ClipboardRequest {
+            kernel_session: console_domain::ids::KernelSessionId::new(),
+            surface: SurfaceId::new(),
+            write: console_domain::clipboard::ClipboardWrite {
+                run: Some(run),
+                clipboard: true,
+                primary: false,
+                text: "copied".into(),
+            },
+            ask: true,
+        };
+        let wire = pb::ClipboardRequest::from(&clipboard);
+        let settled = ClipboardSettled {
+            kernel_session: clipboard.kernel_session,
+            verdict: console_domain::clipboard::ClipboardVerdict::Deny,
+        };
+        assert_eq!(
+            StreamMessage::decode(Answer::ClipboardRequest(wire)),
+            Ok(StreamMessage::Clipboard(clipboard))
+        );
+        assert_eq!(
+            StreamMessage::decode(Answer::ClipboardSettled((&settled).into())),
+            Ok(StreamMessage::ClipboardSettled(settled))
         );
         let newer = pb::Unsubscribed {
             target: Some(pb::unsubscribed::Target::KernelSessions(true)),

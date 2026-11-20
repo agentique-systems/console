@@ -97,7 +97,13 @@ pub struct Seeded {
 /// workspace whose one view shows a surface of that profile, with no kernel. The daemon that
 /// starts next loads it (spec §10.4).
 pub fn seed(harness: &DaemonHarness, launch: LaunchSpec) -> anyhow::Result<Seeded> {
-    let mut store = Store::open(&store_root(harness)).context("open the store to seed it")?;
+    seed_store(&store_root(harness), launch)
+}
+
+/// [`seed`] for the store at `root` (a daemon of any channel and data directory that does not
+/// run yet: the desktop scenarios start the real window against one).
+pub fn seed_store(root: &Path, launch: LaunchSpec) -> anyhow::Result<Seeded> {
+    let mut store = Store::open(root).context("open the store to seed it")?;
     let profile = Profile { id: ProfileId::new(), name: "Test kernel".into(), launch };
     let surface = Surface::new(SurfaceId::new(), "Test".into(), DocumentId::new(), profile.id)?;
     let workspace = Workspace::new(WorkspaceId::new(), "Tests".into(), Vec::new())?;
@@ -281,7 +287,7 @@ fn end_registered(channel: &Channel, registry: &Path) -> usize {
         return 0;
     };
     runtime.block_on(async {
-        let found = consoled::hosts::discover(registry).await.unwrap_or_default();
+        let found = consoled::hosts::discover(registry).await.map(|d| d.found).unwrap_or_default();
         let identity = DaemonIdentity::new("it-cleanup", channel.clone());
         for registration in &found {
             let ended =
@@ -306,7 +312,10 @@ async fn end_host(kernel: KernelSessionId, identity: &DaemonIdentity) -> anyhow:
         }
         Err(error) => return Err(error.into()),
     };
-    conn.resume(0).await?;
+    // Everything the host sent counts as taken: nobody stores it here, and a host that dropped
+    // what an earlier daemon acknowledged refuses to be resumed below that.
+    let sent = conn.status().next_seq - 1;
+    conn.resume(sent).await?;
     let command = if conn.status().launched { HostCommand::Kill } else { HostCommand::Terminate };
     conn.send(&command).await?;
     loop {

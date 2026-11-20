@@ -5,15 +5,28 @@
 //! writers, and takes [`Job`]s from a bounded queue ([`JOB_QUEUE`]), strictly in order. A job is
 //! a list of [`Step`]s:
 //!
-//! * [`Step::Append`] hands a stream's lines to its writer, which holds them until the next
-//!   commit that publishes the writers of its kernel session;
+//! * [`Step::Append`] hands a stream's lines to its writer, which holds them in memory;
+//! * [`Step::Write`] writes the lines the writers of a kernel session hold to their chunk
+//!   files, neither flushed nor recorded (ADR-114): they leave the daemon's memory, and the
+//!   effect after it returns their output credit;
 //! * [`Step::Commit`] is one transaction: it publishes every writer of the kernel session named
-//!   in it (spec §10.2: the chunk files first), then applies the metadata writes, then records
-//!   the acknowledged host sequence number, all committed together;
+//!   in it (spec §10.2: the lines still in memory written, every chunk file flushed, before the
+//!   rows), then applies the metadata writes, then keeps
+//!   the disk budgets when it published output (spec §10.3: the store removes the oldest output
+//!   and the thread reports it, [`Done::Pruned`]), then records the acknowledged host sequence
+//!   number, all committed together;
 //! * [`Step::Effects`] hands effects back to the daemon once everything before them is
 //!   durable: the reply to a mutating request, a `submit_run` for a queued run, the
-//!   acknowledgement of host messages;
+//!   acknowledgement of host messages, the output credit of written lines;
 //! * [`Step::Read`] runs a read against the store, in order with the writes before it.
+//!
+//! While no job waits, the thread indexes output for search a bounded step at a time
+//! (`console_store::Store::index_output`, `IndexLimits::DEFAULT`): a job that arrives meanwhile
+//! waits for one step at most. Indexing pauses for [`INDEX_PAUSE`] after output is written or
+//! published, so that output is never slowed by indexing it (spec §1.5 M-08), and stops for good
+//! after a step fails (searches stay exact, reading what is not indexed). The index counts
+//! against the total disk budget up to its share: a step that takes the store past it is
+//! followed by a transaction that removes the oldest output, reported as after a commit.
 //!
 //! Because the queue is in order, a reply never overtakes the commit of its change, and a run
 //! is committed before its `submit_run` goes out (C-2.0 host protocol). Callers reserve a place
@@ -26,17 +39,22 @@
 
 use std::collections::HashMap;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use console_domain::document::Delta;
 use console_domain::env::EnvPath;
-use console_domain::ids::{KernelSessionId, PaneId, RunId, ViewId};
+use console_domain::ids::{KernelSessionId, PaneId, RunId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::Profile;
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
 use console_domain::workspace::{Pane, Surface, View, Workspace};
-use console_store::{KernelSessionRecord, NewHistoryEntry, OutputWriter, Store, StoreError, Txn};
+use console_store::{
+    IndexError, IndexLimits, KernelSessionRecord, NewHistoryEntry, OutputWriter, Pruned, Store,
+    StoreError, Txn,
+};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::notebook::Effect;
 
@@ -84,6 +102,13 @@ pub enum Step {
         /// The lines.
         lines: Vec<LogicalLine>,
     },
+    /// Write the lines every writer of this kernel session holds in memory to their chunk
+    /// files, unflushed and unrecorded (`console_store::Store::write_output`); the next
+    /// commit that publishes the session's writers makes them durable.
+    Write {
+        /// The kernel session.
+        kernel: KernelSessionId,
+    },
     /// One transaction.
     Commit(Commit),
     /// Effects to carry out once everything before them is durable.
@@ -102,6 +127,7 @@ impl std::fmt::Debug for Step {
                 .field("first_line", first_line)
                 .field("lines", &lines.len())
                 .finish(),
+            Step::Write { kernel } => f.debug_struct("Write").field("kernel", kernel).finish(),
             Step::Commit(commit) => f.debug_tuple("Commit").field(commit).finish(),
             Step::Effects(effects) => f.debug_tuple("Effects").field(&effects.len()).finish(),
             Step::Read(_) => f.write_str("Read"),
@@ -112,9 +138,10 @@ impl std::fmt::Debug for Step {
 /// One transaction (spec §6.4 "revisioned transactions", §10.2).
 #[derive(Debug, Default)]
 pub struct Commit {
-    /// Publish every writer of this kernel session that holds lines, before the writes: a
-    /// run's lines are published before the delta that finishes it, and every writer of the
-    /// session before its acknowledged sequence number (C-2.0 host protocol).
+    /// Publish every writer of this kernel session that holds lines no row records yet (in
+    /// memory or written), before the writes: a run's lines are published before the delta
+    /// that finishes it, and every writer of the session before its acknowledged sequence
+    /// number (C-2.0 host protocol).
     pub publish: Option<KernelSessionId>,
     /// The sizes the published streams have afterwards, as the daemon counted them
     /// (`console_store::StreamSize`). A difference is a defect and fails the store.
@@ -142,14 +169,24 @@ pub enum Write {
     Profile(Profile),
     /// [`Txn::insert_workspace`].
     InsertWorkspace(Workspace),
+    /// [`Txn::update_workspace`] at the given expected revision.
+    UpdateWorkspace(Workspace, u64),
+    /// [`Txn::delete_workspace`] at the given expected revision.
+    DeleteWorkspace(WorkspaceId, u64),
     /// [`Txn::insert_view`].
     InsertView(View),
     /// [`Txn::update_view`] at the given expected revision.
     UpdateView(View, u64),
+    /// [`Txn::delete_view`] at the given expected revision.
+    DeleteView(ViewId, u64),
     /// [`Txn::insert_surface`].
     InsertSurface(Surface),
     /// [`Txn::update_surface`] at the given expected revision.
     UpdateSurface(Surface, u64),
+    /// [`Txn::delete_surface`] at the given expected revision.
+    DeleteSurface(SurfaceId, u64),
+    /// [`Txn::mark_surface_deleting`]: the surface goes once its kernels have ended.
+    SurfaceDeleting(SurfaceId),
     /// [`Txn::insert_kernel_session`].
     InsertKernel(KernelSessionRecord),
     /// [`Txn::update_kernel_session`].
@@ -181,6 +218,11 @@ pub enum Write {
 pub enum Done {
     /// Everything before these effects is durable: carry them out.
     Effects(Vec<Effect>),
+    /// A commit removed this output to keep the disk budgets (spec §10.3); it is durable.
+    /// The documents say so once the hub has a place in the store's queue for the delta
+    /// (`crate::notebook::Notebook::output_pruned`); fetches meanwhile already report the
+    /// store's first kept line (`crate::hub` `read_lines`).
+    Pruned(Vec<Pruned>),
     /// The store failed; the thread took no further job. The text names the failure, never
     /// stored content (spec §12.2).
     Failed(String),
@@ -236,16 +278,133 @@ pub fn start(
 /// The writers of open streams, with the kernel session each belongs to.
 type Writers = HashMap<OutputSource, (KernelSessionId, OutputWriter)>;
 
-fn run(mut store: Store, mut queue: mpsc::Receiver<Job>, done: &mpsc::UnboundedSender<Done>) {
-    let mut writers = Writers::new();
-    while let Some(job) = queue.blocking_recv() {
-        for step in job.steps {
-            if let Err(error) = execute(&mut store, &mut writers, step, done) {
-                tracing::error!(%error, "the store failed; the daemon stops");
-                let _ = done.send(Done::Failed(error.to_string()));
-                return;
+/// How long indexing for search waits after output was last written or published *(tunable)*:
+/// while a session prints, the store thread is its output's (spec §1.5 M-08).
+pub const INDEX_PAUSE: Duration = Duration::from_millis(250);
+
+/// When the store thread indexes output for search (`console_store::Store::index_output`).
+#[derive(Debug)]
+struct Indexing {
+    /// Output may wait to be indexed: at the start (an older store) and after every job.
+    waiting: bool,
+    /// A step failed: indexing stops for the rest of the process. Searches stay exact, reading
+    /// what is not indexed (lead decision: an index error never stops the daemon).
+    stopped: bool,
+    /// When output was last written or published.
+    last_output: Option<Instant>,
+}
+
+/// What the thread does while no job waits.
+enum Idle {
+    /// Take a step of indexing.
+    Index,
+    /// Wait for a job, at most this long.
+    Wait(Duration),
+    /// Wait for a job.
+    Sleep,
+}
+
+impl Indexing {
+    fn idle(&self, now: Instant) -> Idle {
+        if !self.waiting || self.stopped {
+            return Idle::Sleep;
+        }
+        match self.last_output.map(|at| now.saturating_duration_since(at)) {
+            Some(since) if since < INDEX_PAUSE => Idle::Wait(INDEX_PAUSE - since),
+            _ => Idle::Index,
+        }
+    }
+}
+
+/// What waiting for a job came to.
+enum Waited {
+    Job(Job),
+    TimedOut,
+    Closed,
+}
+
+/// Waits for the next job, at most `limit` when one is given and the thread has a timer.
+fn wait(
+    queue: &mut mpsc::Receiver<Job>,
+    timer: Option<&tokio::runtime::Runtime>,
+    limit: Option<Duration>,
+) -> Waited {
+    let received = match (timer, limit) {
+        (Some(timer), Some(limit)) => {
+            // The timeout is made inside the runtime: its timer needs the runtime's time driver
+            // when it is created, not only when it is polled.
+            match timer.block_on(async { tokio::time::timeout(limit, queue.recv()).await }) {
+                Ok(job) => job,
+                Err(_) => return Waited::TimedOut,
             }
         }
+        (Some(timer), None) => timer.block_on(queue.recv()),
+        (None, _) => queue.blocking_recv(),
+    };
+    received.map_or(Waited::Closed, Waited::Job)
+}
+
+fn run(mut store: Store, mut queue: mpsc::Receiver<Job>, done: &mpsc::UnboundedSender<Done>) {
+    let failed = |error: StoreError| {
+        tracing::error!(%error, "the store failed; the daemon stops");
+        let _ = done.send(Done::Failed(error.to_string()));
+    };
+    // The timer for the pause of indexing after output. Without one (it cannot be built), the
+    // thread indexes only right after the jobs that come once the pause is over.
+    let timer = tokio::runtime::Builder::new_current_thread().enable_time().build();
+    if let Err(error) = &timer {
+        tracing::warn!(%error, "the store thread has no timer; it indexes output only between jobs");
+    }
+    let timer = timer.ok();
+    let mut writers = Writers::new();
+    let mut indexing = Indexing { waiting: true, stopped: false, last_output: None };
+    loop {
+        let job = match queue.try_recv() {
+            Ok(job) => job,
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => {
+                let limit = match indexing.idle(Instant::now()) {
+                    Idle::Index => {
+                        match store.index_output(IndexLimits::DEFAULT) {
+                            Ok(more) => {
+                                indexing.waiting = more;
+                                if let Err(error) = make_room_for_index(&mut store, done) {
+                                    return failed(error);
+                                }
+                            }
+                            Err(IndexError::Step(error)) => {
+                                tracing::warn!(
+                                    %error,
+                                    "indexing output for search failed; it stops until the daemon starts again, and searches read the output that is not indexed"
+                                );
+                                indexing.stopped = true;
+                            }
+                            Err(IndexError::Durability(error)) => return failed(error),
+                        }
+                        continue;
+                    }
+                    Idle::Wait(limit) if timer.is_some() => Some(limit),
+                    Idle::Wait(_) | Idle::Sleep => None,
+                };
+                match wait(&mut queue, timer.as_ref(), limit) {
+                    Waited::Job(job) => job,
+                    Waited::TimedOut => continue,
+                    Waited::Closed => return,
+                }
+            }
+        };
+        let output = job.steps.iter().any(|step| {
+            matches!(step, Step::Write { .. } | Step::Commit(Commit { publish: Some(_), .. }))
+        });
+        for step in job.steps {
+            if let Err(error) = execute(&mut store, &mut writers, step, done) {
+                return failed(error);
+            }
+        }
+        if output {
+            indexing.last_output = Some(Instant::now());
+        }
+        indexing.waiting = true;
     }
 }
 
@@ -265,7 +424,20 @@ fn execute(
             };
             writer.append(first_line, &lines)?;
         }
-        Step::Commit(commit) => commit_one(store, writers, commit)?,
+        Step::Write { kernel } => {
+            for (owner, writer) in writers.values_mut() {
+                if *owner == kernel {
+                    store.write_output(writer)?;
+                }
+            }
+        }
+        Step::Commit(commit) => {
+            let pruned = commit_one(store, writers, commit)?;
+            if !pruned.is_empty() {
+                // The daemon may be gone already at shutdown; the removal is durable anyway.
+                let _ = done.send(Done::Pruned(pruned));
+            }
+        }
         Step::Effects(effects) => {
             // The daemon may be gone already at shutdown; nothing waits then.
             let _ = done.send(Done::Effects(effects));
@@ -275,12 +447,37 @@ fn execute(
     Ok(())
 }
 
-fn commit_one(store: &mut Store, writers: &mut Writers, commit: Commit) -> Result<(), StoreError> {
+/// After a step of indexing: the index counts against the total budget (up to its share), so
+/// a step can take the store past it; the oldest output is then removed in a transaction of
+/// its own, durable as after a publish, and the daemon is told as after a commit.
+fn make_room_for_index(
+    store: &mut Store,
+    done: &mpsc::UnboundedSender<Done>,
+) -> Result<(), StoreError> {
+    if !store.over_total_budget()? {
+        return Ok(());
+    }
+    let mut txn = store.begin()?;
+    let pruned = txn.enforce_budgets()?;
+    txn.commit()?;
+    if !pruned.is_empty() {
+        // The daemon may be gone already at shutdown; the removal is durable anyway.
+        let _ = done.send(Done::Pruned(pruned));
+    }
+    Ok(())
+}
+
+/// Runs one commit; returns the output it removed to keep the disk budgets.
+fn commit_one(
+    store: &mut Store,
+    writers: &mut Writers,
+    commit: Commit,
+) -> Result<Vec<Pruned>, StoreError> {
     let Commit { publish, expect, writes, acked, close } = commit;
     let mut txn = store.begin()?;
     if let Some(kernel) = publish {
         for (source, (owner, writer)) in writers.iter_mut() {
-            if *owner != kernel || writer.pending_lines() == 0 {
+            if *owner != kernel || !writer.unpublished() {
                 continue;
             }
             let size = txn.publish(writer)?;
@@ -302,6 +499,8 @@ fn commit_one(store: &mut Store, writers: &mut Writers, commit: Commit) -> Resul
     for write in writes {
         apply(&mut txn, write)?;
     }
+    // Only output that grew can take a budget past its limit.
+    let pruned = if publish.is_some() { txn.enforce_budgets()? } else { Vec::new() };
     if let Some((kernel, seq)) = acked {
         txn.set_acked_seq(kernel, seq)?;
     }
@@ -309,17 +508,22 @@ fn commit_one(store: &mut Store, writers: &mut Writers, commit: Commit) -> Resul
     for source in close {
         writers.remove(&source);
     }
-    Ok(())
+    Ok(pruned)
 }
 
 fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
     match write {
         Write::Profile(profile) => txn.put_profile(&profile),
         Write::InsertWorkspace(workspace) => txn.insert_workspace(&workspace),
+        Write::UpdateWorkspace(workspace, expected) => txn.update_workspace(&workspace, expected),
+        Write::DeleteWorkspace(workspace, expected) => txn.delete_workspace(workspace, expected),
         Write::InsertView(view) => txn.insert_view(&view),
         Write::UpdateView(view, expected) => txn.update_view(&view, expected),
+        Write::DeleteView(view, expected) => txn.delete_view(view, expected),
         Write::InsertSurface(surface) => txn.insert_surface(&surface),
         Write::UpdateSurface(surface, expected) => txn.update_surface(&surface, expected),
+        Write::DeleteSurface(surface, expected) => txn.delete_surface(surface, expected),
+        Write::SurfaceDeleting(surface) => txn.mark_surface_deleting(surface),
         Write::InsertKernel(record) => txn.insert_kernel_session(&record),
         Write::UpdateKernel(record) => txn.update_kernel_session(&record),
         Write::Delta(delta) => txn.apply_delta(&delta),
@@ -372,8 +576,14 @@ mod tests {
 
     /// A store with a surface whose kernel session runs one run, behind its thread.
     fn fixture() -> Fixture {
+        fixture_with(console_store::Budgets::default())
+    }
+
+    /// [`fixture`] with these disk budgets.
+    fn fixture_with(budgets: console_store::Budgets) -> Fixture {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+        store.set_budgets(budgets);
         let launch = LaunchSpec {
             env: ExecEnv::Host,
             program: "kernel".into(),
@@ -476,6 +686,82 @@ mod tests {
         fx.thread.join().unwrap();
     }
 
+    /// Waits for the next effects the store thread reports and wakes whoever waits for them.
+    async fn carry_out_next_effects(reports: &mut mpsc::UnboundedReceiver<Done>) {
+        match reports.recv().await {
+            Some(Done::Effects(effects)) => {
+                for effect in effects {
+                    if let Effect::Notify(done) = effect {
+                        done.send(()).unwrap();
+                    }
+                }
+            }
+            other => panic!("expected effects, got {other:?}"),
+        }
+    }
+
+    /// ADR-114: a write takes the lines out of memory into their chunk file, and the effects
+    /// after it (the output credit) come back at once, but nothing is durable, readable, or
+    /// acknowledged until the next commit that publishes the session's writers records them.
+    #[tokio::test]
+    async fn a_write_takes_lines_out_of_memory_and_only_the_next_commit_records_them() {
+        let mut fx = fixture();
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let lines = vec![line("one"), line("two")];
+        let mut counted = StreamSize::default();
+        counted.append(0, &lines).unwrap();
+        let (written, credit) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Append { kernel, source, first_line: 0, lines },
+                Step::Write { kernel },
+                Step::Effects(vec![Effect::Notify(written)]),
+            ],
+        });
+        carry_out_next_effects(&mut fx.reports).await;
+        credit.await.unwrap();
+        let (size, acked) = fx
+            .handle
+            .read(move |store| {
+                (store.output_size(source).unwrap(), store.acked_seq(kernel).unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!((size.lines, acked), (0, 0), "written is neither durable nor acknowledged");
+
+        let (done, durable) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, counted.size())],
+                    acked: Some((kernel, 3)),
+                    ..Commit::default()
+                }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ],
+        });
+        carry_out_next_effects(&mut fx.reports).await;
+        durable.await.unwrap();
+        let (lines, acked) = fx
+            .handle
+            .read(move |store| {
+                let lines = store.read_lines(source, 0..10).unwrap();
+                (
+                    lines.lines.iter().map(|l| l.text.text().to_owned()).collect::<Vec<_>>(),
+                    store.acked_seq(kernel).unwrap(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(lines, ["one", "two"]);
+        assert_eq!(acked, 3);
+        drop(fx.handle);
+        fx.thread.join().unwrap();
+    }
+
     /// A published size that differs from the daemon's count is a defect: the store thread
     /// reports a failure and takes no further job.
     #[tokio::test]
@@ -497,6 +783,127 @@ mod tests {
         assert!(matches!(fx.reports.recv().await, Some(Done::Failed(_))));
         assert!(fx.reports.recv().await.is_none(), "the thread ended");
         assert!(fx.handle.reserve().await.is_err());
+        fx.thread.join().unwrap();
+    }
+
+    /// Spec §10.3: a commit that takes a surface past its budget removes the oldest output in
+    /// the same transaction, and the thread reports the removal once it is committed, before
+    /// the effects queued after that commit (the documents learn it later, through a plan of
+    /// their own).
+    #[tokio::test]
+    async fn a_commit_past_the_budget_removes_the_oldest_output_and_says_so() {
+        let budget = 16 * 1024;
+        let mut fx = fixture_with(console_store::Budgets { surface: budget, total: u64::MAX });
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let mut counted = StreamSize::default();
+        let mut pruned_to = 0;
+        for round in 0..8u64 {
+            let first_line = counted.next_line();
+            let lines: Vec<LogicalLine> = (0..100)
+                .map(|i| line(&format!("round {round} line {i} {}", "x".repeat(40))))
+                .collect();
+            counted.append(first_line, &lines).unwrap();
+            let (done, durable) = oneshot::channel();
+            let permit = fx.handle.reserve().await.unwrap();
+            permit.send(Job {
+                steps: vec![
+                    Step::Append { kernel, source, first_line, lines },
+                    Step::Commit(Commit {
+                        publish: Some(kernel),
+                        expect: vec![(source, counted.size())],
+                        ..Commit::default()
+                    }),
+                    Step::Effects(vec![Effect::Notify(done)]),
+                ],
+            });
+            loop {
+                match fx.reports.recv().await {
+                    Some(Done::Pruned(pruned)) => {
+                        assert_eq!(pruned.len(), 1);
+                        assert_eq!(pruned[0].source, source);
+                        assert!(pruned[0].first_line > pruned_to);
+                        pruned_to = pruned[0].first_line;
+                    }
+                    Some(Done::Effects(effects)) => {
+                        for effect in effects {
+                            if let Effect::Notify(done) = effect {
+                                done.send(()).unwrap();
+                            }
+                        }
+                        break;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            durable.await.unwrap();
+        }
+        assert!(pruned_to > 0, "the running run lost its oldest lines");
+        let (size, held) = fx
+            .handle
+            .read(move |store| {
+                (store.output_size(source).unwrap(), store.output_disk_bytes(None).unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!((size.first_line, size.lines), (pruned_to, counted.next_line()));
+        assert!(held <= budget, "{held} bytes held");
+        drop(fx.handle);
+        fx.thread.join().unwrap();
+    }
+
+    /// M2-05 round 2, decision 2: the search index counts with the chunk files against the
+    /// total budget, up to its share. Output that fits the budget alone takes the store past it
+    /// once the idle thread indexes it: the oldest output is then removed in a transaction of
+    /// its own, and the thread says so as after a commit.
+    #[tokio::test]
+    async fn indexing_past_the_total_budget_removes_the_oldest_output_and_says_so() {
+        // 200 lines of 1,000 hexadecimal digits: about 200 KB of chunk files, within the
+        // budget; every piece of 64 KiB holds all 4,096 trigrams of hexadecimal digits, which
+        // the index counts at more than its share of 45,000 bytes.
+        let total = 225_000;
+        let mut fx = fixture_with(console_store::Budgets { surface: u64::MAX, total });
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut digit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from_digit((state % 16) as u32, 16).expect("a hexadecimal digit")
+        };
+        let lines: Vec<LogicalLine> =
+            (0..200).map(|_| line(&(0..1_000).map(|_| digit()).collect::<String>())).collect();
+        let mut counted = StreamSize::default();
+        counted.append(0, &lines).unwrap();
+        let (done, durable) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Append { kernel, source, first_line: 0, lines },
+                Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, counted.size())],
+                    ..Commit::default()
+                }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ],
+        });
+        // The commit removes nothing: the chunk files alone are within the budget.
+        carry_out_next_effects(&mut fx.reports).await;
+        durable.await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(30), fx.reports.recv())
+            .await
+            .expect("the idle thread indexes the output and removes the oldest");
+        match report {
+            Some(Done::Pruned(pruned)) => {
+                assert_eq!(pruned.len(), 1);
+                assert_eq!(pruned[0].source, source);
+                assert!(pruned[0].first_line > 0, "{pruned:?}");
+            }
+            other => panic!("expected a removal, got {other:?}"),
+        }
+        let over = fx.handle.read(|store| store.over_total_budget().unwrap()).await.unwrap();
+        assert!(!over, "within the budget again");
+        drop(fx.handle);
         fx.thread.join().unwrap();
     }
 }

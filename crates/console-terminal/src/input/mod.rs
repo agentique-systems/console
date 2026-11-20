@@ -75,9 +75,10 @@
 //!     keys are reported. Caps Lock and Num Lock count as modifier keys (reported only when all
 //!     keys are); Scroll Lock is an ordinary functional key.
 //! 11. Associated text is reported for presses and repeats only, never with Control, Alt, or
-//!     Super held. The shifted alternate is the event's single-character text when Shift is
-//!     held (or the upper case of a letter); the base-layout alternate comes from the physical
-//!     key, only when it differs from the key.
+//!     Super held. The shifted alternate, when Shift is held, is the event's own shifted
+//!     character (C-2.2: the layout's character with Shift, so also with Control held);
+//!     without one, the upper case of a letter or the event's single-character text. The
+//!     base-layout alternate comes from the physical key, only when it differs from the key.
 //!
 //! **AltGr**
 //! 12. A key event with [`Modifiers::ALT_GRAPH`](console_domain::input::Modifiers::ALT_GRAPH)
@@ -92,19 +93,21 @@
 //!     character (macOS) reports it as AltGr.
 //!
 //! **win32-input-mode records**
-//! 13. The contract carries no Windows key codes, so the record is derived (Microsoft Learn,
-//!     "Virtual-Key Codes", and the keyboard scan code set 1): the virtual key of a letter or
-//!     digit is that character's code; of another character key, the code the US layout gives
-//!     the physical key; of a named key, its fixed code. The scan code comes from the physical
-//!     key (USB HID usage), or for a character key without one from the US layout. `Uc` is the
-//!     key's text, or with Control the control character Windows produces (letters and
-//!     `[ \ ]`; Space stays a space). `Cs` carries the modifier sides, AltGr as left Control
-//!     plus right Alt, the lock states, and `ENHANCED_KEY` for the keys Windows marks.
-//!     Modifier keys are not keys of their own in the contract; the console host takes
-//!     Shift, Control, and Alt from the key's state, but recognizes AltGr only from its own
-//!     key events, so a key with AltGr is wrapped in left-Control and right-Alt records, as
-//!     Windows delivers it. A key the record cannot describe (Super held, no virtual key and
-//!     no character, or text of more than one UTF-16 unit) falls through to the next mode.
+//! 13. The record is derived from the event (Microsoft Learn, "Virtual-Key Codes", and the
+//!     keyboard scan code set 1). The virtual key of a character key is the event's own
+//!     Windows virtual key (C-2.2) where the client sent it; otherwise that of a letter or
+//!     digit is that character's code, and of another character key the code the US layout
+//!     gives the physical key. A named key has its fixed code. The scan code comes from the
+//!     physical key (USB HID usage),
+//!     or for a character key without one from the US layout. `Uc` is the key's text, or with
+//!     Control the control character Windows produces (letters and `[ \ ]`; Space stays a
+//!     space). `Cs` carries the modifier sides, AltGr as left Control plus right Alt, the lock
+//!     states, and `ENHANCED_KEY` for the keys Windows marks. The console host takes Shift,
+//!     Control, and Alt from each key's state, but recognizes AltGr only from its own key
+//!     events, so a key with AltGr is wrapped in left-Control and right-Alt records, as
+//!     Windows delivers it (and the modifier keys' own events send none, rule 17). A key the
+//!     record cannot describe (Super held, no virtual key and no character, or text of more
+//!     than one UTF-16 unit) falls through to the next mode.
 //!
 //! **Paste**
 //! 14. Every C0 and C1 control and DEL is removed from pasted text except tab and line breaks;
@@ -118,6 +121,18 @@
 //!     limits ctlseqs gives. The caller reports motion once per cell.
 //! 16. With mouse tracking off, on the alternate screen, and with alternate scroll (1007) set,
 //!     a wheel step up or down is a press and release of the Up or Down key.
+//!
+//! **Keys of contract C-2.2**
+//! 17. Modifier keys pressed and released as keys of their own (left and right Shift,
+//!     Control, Alt, Super) are reported only when the program asked the kitty protocol for
+//!     all keys, like Caps Lock and Num Lock, as `CSI LEFT_SHIFT … RIGHT_SUPER u`, with "the
+//!     modifier state including the effect for the current event": the key's own side is held
+//!     on a press or repeat and released on a release, whatever the client reported, so the
+//!     modifier stays set while the other side is down. Media keys are `CSI MEDIA_PLAY …
+//!     MUTE_VOLUME u` once disambiguate or report-all-keys is set (they generate no text).
+//!     Neither has a legacy, modifyOtherKeys, or win32-input-mode encoding: they send nothing
+//!     there.
+//! 18. A named key of a later contract (`NamedKey::Other`) sends nothing in any mode.
 
 mod key;
 mod kitty;
@@ -126,6 +141,8 @@ mod mok;
 mod mouse;
 mod paste;
 mod physical;
+#[cfg(test)]
+mod tests;
 mod win32;
 
 pub use key::encode_key;

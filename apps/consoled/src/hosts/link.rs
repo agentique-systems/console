@@ -8,18 +8,26 @@
 //!   returned at once), and a gap is a protocol error ([`ReliableReceiver`]). The caller stores a
 //!   new message, then acknowledges it ([`Link::ack`]); spec §10.2: acknowledge after flush.
 //! * **Flow control.** The output window opens at [`Link::resume`]; `output` credit returns when
-//!   the caller says its lines are flushed ([`Link::consumed`]), `screen` credit at once. Input
+//!   the caller says its lines are written to their chunk files ([`Link::consumed`], ADR-114:
+//!   before they are durable, which only the acknowledgement says), `screen` credit at once. Input
 //!   is sent only within the host's window: with sequence numbers that continue from
 //!   `status.last_input_seq` ([`Link::input`]), or with the number the daemon's serving layer
 //!   assigned ([`Link::input_with_seq`], spec §4.6).
 //! * **Completion** (host protocol 1.1): `complete` goes only to a host that speaks 1.1
 //!   ([`Link::complete`]), and only such a host may send `completions`.
+//! * **Clipboard** (host protocol 1.2): the caller tells a host of 1.2 the daemon's verdict on
+//!   its OSC 52 writes after it resumed the connection, and whenever the verdict changes
+//!   ([`Link::clipboard_verdict`]). A `clipboard_write` is consumed on receipt and handed to
+//!   the caller ([`FromHost::Clipboard`]), which decides; a malformed one is dropped and, when
+//!   the host asked with it, answered undecided, so the host may ask again. Neither reaches a
+//!   host below 1.2, and such a host may send no write.
 //!
 //! It is sans I/O: the session host's engine tests drive it with in-memory queues, and
 //! [`super::HostConnection`] drives it over the host's endpoint.
 
 use std::collections::VecDeque;
 
+use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::InputEvent;
 use console_domain::screen::ScreenUpdate;
@@ -110,7 +118,7 @@ pub enum FromHost {
     /// [`Link::resume`] next.
     Status(HostStatus),
     /// A new reliable message: store it, then acknowledge `seq` ([`Link::ack`]) and, for
-    /// `output`, return `credit` once its lines are flushed ([`Link::consumed`]). `credit` is 0
+    /// `output`, return `credit` once its lines are written ([`Link::consumed`]). `credit` is 0
     /// for every other kind.
     Event {
         /// Its sequence number.
@@ -127,6 +135,10 @@ pub enum FromHost {
     InputCredit(u64),
     /// The answer to a `complete` (host protocol 1.1, spec §4.8).
     Completions(CompletionReply),
+    /// A program asked to write the clipboard (OSC 52, host protocol 1.2): the daemon decides
+    /// (`console_domain::clipboard::ClipboardSession`) and answers with
+    /// [`Link::clipboard_verdict`] where its verdict changes. Its credit is returned already.
+    Clipboard(ClipboardWrite),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +173,8 @@ pub struct Link {
     ended: Option<u64>,
     /// Everything through this sequence number is acknowledged on this connection.
     acked: u64,
+    /// The clipboard verdict told last on this connection.
+    told: Option<ClipboardVerdict>,
 }
 
 fn daemon_message(body: DaemonBody) -> pb::DaemonMessage {
@@ -186,6 +200,7 @@ impl Link {
             credit_to_return: 0,
             ended: None,
             acked: 0,
+            told: None,
         }
     }
 
@@ -294,6 +309,24 @@ impl Link {
             (Phase::Ready, HostBody::Completions(completions)) if self.completes() => {
                 Ok(Some(FromHost::Completions(CompletionReply::try_from(completions)?)))
             }
+            (Phase::Ready, HostBody::ClipboardWrite(write)) if self.takes_clipboard() => {
+                // Consumed on receipt and never stored (host.md "Clipboard (1.2)").
+                let window = self.window.as_mut().ok_or(LinkError::Unexpected("clipboard"))?;
+                window.received(len)?;
+                self.credit_to_return += window.consumed(len);
+                match ClipboardWrite::try_from(write) {
+                    Ok(write) => Ok(Some(FromHost::Clipboard(write))),
+                    Err(error) => {
+                        // Dropped; it never ends the connection. A host that asked with it
+                        // (undecided) may ask again.
+                        tracing::debug!(%error, "a malformed clipboard write was dropped");
+                        if self.told == Some(ClipboardVerdict::Undecided) {
+                            self.tell_clipboard(ClipboardVerdict::Undecided);
+                        }
+                        Ok(None)
+                    }
+                }
+            }
             (Phase::Ready, body) if host::is_reliable(&body) => {
                 if matches!(body, HostBody::KernelExited(_) | HostBody::SpawnFailed(_)) {
                     self.ended = Some(seq);
@@ -342,6 +375,34 @@ impl Link {
         Ok(())
     }
 
+    /// Whether the host speaks host protocol 1.2 and reports OSC 52 writes
+    /// ([`host::supports_clipboard`]).
+    #[must_use]
+    pub fn takes_clipboard(&self) -> bool {
+        self.negotiated().is_some_and(host::supports_clipboard)
+    }
+
+    /// Tells the host the daemon's verdict on its OSC 52 writes (`clipboard_decision`, host.md
+    /// "Clipboard (1.2)"): once the connection is resumed, which every connection of 1.2 needs
+    /// before the host reports a write, and whenever the verdict changes. A host below 1.2 is
+    /// told nothing.
+    pub fn clipboard_verdict(&mut self, verdict: ClipboardVerdict) -> Result<(), LinkError> {
+        if self.phase != Phase::Ready {
+            return Err(LinkError::Misuse("the clipboard verdict follows resume"));
+        }
+        self.tell_clipboard(verdict);
+        Ok(())
+    }
+
+    /// Sends the host the daemon's verdict on its OSC 52 writes, on a connection of 1.2.
+    fn tell_clipboard(&mut self, verdict: ClipboardVerdict) {
+        if self.takes_clipboard() {
+            let decision = host::clipboard_decision(verdict);
+            self.out.push_back(daemon_message(DaemonBody::ClipboardDecision(decision)));
+            self.told = Some(verdict);
+        }
+    }
+
     /// Everything up to `through_seq` is durable: tell the host (spec §10.2).
     pub fn ack(&mut self, through_seq: u64) -> Result<(), LinkError> {
         if self.phase != Phase::Ready || through_seq > self.receiver.last() {
@@ -352,7 +413,8 @@ impl Link {
         Ok(())
     }
 
-    /// The lines of `output` messages worth `credit` bytes are flushed: return the credit.
+    /// The lines of `output` messages worth `credit` bytes are written to their chunk files and
+    /// out of the daemon's memory: return the credit.
     pub fn consumed(&mut self, credit: u64) {
         if let Some(window) = self.window.as_mut() {
             self.credit_to_return += window.consumed(credit);
@@ -439,5 +501,110 @@ impl Link {
             return Some(daemon_message(DaemonBody::Credit(pb::Credit { bytes })));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use console_domain::clipboard::ClipboardWrite;
+    use console_domain::kernel::TerminalSize;
+    use console_protocol::common::handshake::{ClientKind, hello};
+    use console_protocol::common::pb as common_pb;
+
+    use super::*;
+
+    /// A link to a host of `version`, resumed, with the daemon's messages so far.
+    fn resumed(version: ProtocolVersion) -> (Link, Vec<DaemonBody>) {
+        let kernel_session = KernelSessionId::new();
+        let mut link = Link::new(DaemonIdentity::new("test", Channel::dev()), Some(kernel_session));
+        let hello = hello(ClientKind::Host, "test-host", &[version], &[]);
+        let message = |body| pb::HostMessage { seq: 0, body: Some(body) };
+        link.receive(message(HostBody::Hello(hello)), 0).unwrap();
+        let status = HostStatus {
+            kernel_session,
+            launched: true,
+            next_seq: 1,
+            size: TerminalSize::clamped(80, 24),
+            run: None,
+            last_input_seq: 0,
+        };
+        link.receive(message(HostBody::Status((&status).into())), 0).unwrap();
+        link.resume(0).unwrap();
+        let said = std::iter::from_fn(|| link.poll_message()).filter_map(|m| m.body).collect();
+        (link, said)
+    }
+
+    /// What the link sends next.
+    fn sent(link: &mut Link) -> Vec<DaemonBody> {
+        std::iter::from_fn(|| link.poll_message()).filter_map(|m| m.body).collect()
+    }
+
+    fn verdict(body: &DaemonBody) -> Option<ClipboardVerdict> {
+        match body {
+            DaemonBody::ClipboardDecision(decision) => Some(host::clipboard_verdict(decision)),
+            _ => None,
+        }
+    }
+
+    /// Host 1.2 (host.md "Clipboard (1.2)"): the host hears the verdict the caller tells it
+    /// once the connection is resumed; a write is consumed on receipt and handed to the caller;
+    /// a malformed one is dropped, answered undecided when the host asked with it, and never
+    /// ends the connection.
+    #[test]
+    fn a_host_of_1_2_hears_the_verdict_and_its_writes_reach_the_caller() {
+        let (mut link, said) = resumed(host::V1_2);
+        assert!(
+            matches!(
+                said[..],
+                [DaemonBody::HelloAck(_), DaemonBody::Ack(_), DaemonBody::Credit(_)]
+            ),
+            "no verdict before the caller's: {said:?}"
+        );
+        link.clipboard_verdict(ClipboardVerdict::Undecided).unwrap();
+        let told: Vec<_> = sent(&mut link).iter().map(verdict).collect();
+        assert_eq!(told, [Some(ClipboardVerdict::Undecided)]);
+        let write = ClipboardWrite { run: None, clipboard: true, primary: false, text: "x".into() };
+        let wire = common_pb::ClipboardWrite::from(&write);
+        let message = pb::HostMessage { seq: 0, body: Some(HostBody::ClipboardWrite(wire)) };
+        let len = message.encoded_len() as u64;
+        assert_eq!(link.receive(message, len), Ok(Some(FromHost::Clipboard(write))));
+        let returned = sent(&mut link);
+        assert!(
+            matches!(returned[..], [DaemonBody::Credit(pb::Credit { bytes })] if bytes == len),
+            "consumed on receipt: {returned:?}"
+        );
+        // A malformed write: dropped, and the host, which asked with it, may ask again.
+        let nowhere = common_pb::ClipboardWrite { clipboard: false, ..Default::default() };
+        let bad = pb::HostMessage { seq: 0, body: Some(HostBody::ClipboardWrite(nowhere)) };
+        assert_eq!(link.receive(bad.clone(), 4), Ok(None));
+        assert_eq!(link.output_held(), 0, "consumed on receipt");
+        let answered = sent(&mut link);
+        assert_eq!(answered.first().and_then(verdict), Some(ClipboardVerdict::Undecided));
+        // After an allow the host asks nothing: a malformed write is only dropped.
+        link.clipboard_verdict(ClipboardVerdict::Allow).unwrap();
+        sent(&mut link);
+        assert_eq!(link.receive(bad, 4), Ok(None));
+        assert!(sent(&mut link).iter().all(|body| verdict(body).is_none()));
+    }
+
+    #[test]
+    fn the_verdict_follows_resume() {
+        let kernel_session = KernelSessionId::new();
+        let mut link = Link::new(DaemonIdentity::new("test", Channel::dev()), Some(kernel_session));
+        let early = link.clipboard_verdict(ClipboardVerdict::Allow);
+        assert!(matches!(early, Err(LinkError::Misuse(_))), "{early:?}");
+    }
+
+    #[test]
+    fn a_host_below_1_2_hears_no_verdict_and_may_send_no_write() {
+        let (mut link, said) = resumed(host::V1_1);
+        assert!(!said.iter().any(|body| matches!(body, DaemonBody::ClipboardDecision(_))));
+        link.clipboard_verdict(ClipboardVerdict::Allow).unwrap();
+        assert!(sent(&mut link).is_empty(), "nothing for a host of 1.1");
+        let message = pb::HostMessage {
+            seq: 0,
+            body: Some(HostBody::ClipboardWrite(common_pb::ClipboardWrite::default())),
+        };
+        assert!(matches!(link.receive(message, 2), Err(LinkError::Unexpected(_))));
     }
 }

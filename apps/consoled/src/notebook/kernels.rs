@@ -15,6 +15,22 @@
 //! `console_store::StreamSize`, so document deltas can carry the size a flush makes durable),
 //! the host messages handled and stored, and the escalation of an end request (§6.7: graceful,
 //! then forced after 5 s *(tunable)*).
+//!
+//! **Flushes** (spec §10.2): output is published every [`super::Tunables::flush_interval`] or
+//! once [`super::Tunables::flush_bytes`] of host messages wait, but at most one acknowledgement
+//! of a session is on its way at a time: output that reaches the flush size while the commit
+//! before it is still queued on the store thread waits for it and goes with the next flush,
+//! which then carries more (group commit, ADR-113). Each commit costs the store a flush of its
+//! files and of its log whatever it carries, so a flood is written in fewer, larger commits
+//! instead of queueing one commit per 256 KB.
+//!
+//! **Credit and acknowledgement are separate** (ADR-114, `docs/protocols/host.md` "Flow
+//! control"): every [`super::Tunables::flush_bytes`] of host messages, and before every flush,
+//! their lines are written to their chunk files (`Step::Write`) and their output credit
+//! returns once that is done; the acknowledgement follows the commit that makes them durable,
+//! as before. So the credit window (1 MB, spec §10.3) bounds the lines in the daemon's memory,
+//! not the lines waiting for a commit: those are in their chunk files, and the host keeps
+//! them unacknowledged within its 8 MB.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -72,8 +88,8 @@ pub enum HostPhase {
     /// A restart's successor: it starts when its predecessor has ended, and is not stored
     /// before that (a surface binds at most one live kernel session, spec §2.2).
     Deferred,
-    /// Restored from the store at the daemon's start; its host is not looked for yet (the
-    /// registry of session hosts could not be read, `crate::seam::resume_at_start`). Nothing
+    /// Restored from the store at the daemon's start; its host is not looked for yet (its
+    /// registration could not be read, `crate::seam::resume_at_start`). Nothing but its end
     /// can be done to it until then.
     Waiting,
     /// Its host task starts the session host and connects.
@@ -94,6 +110,30 @@ enum EndStep {
     GiveUp,
 }
 
+/// The end of a kernel, checked and computed, not carried out yet
+/// ([`Notebook::prepare_ends`], [`Notebook::carry_out_ends`]).
+#[derive(Debug)]
+pub(super) enum PreparedEnd {
+    /// It is ending or has ended already: nothing to do.
+    Nothing,
+    /// A restart's successor that never started: dropped, with this final state.
+    Drop {
+        /// The successor.
+        id: KernelSessionId,
+        /// Its state machine, failed.
+        session: KernelSession,
+    },
+    /// Ended: its state machine with the end requested; its host is told when `connected`.
+    End {
+        /// The kernel session.
+        id: KernelSessionId,
+        /// Its state machine, ending.
+        session: KernelSession,
+        /// Whether its host is connected (else the end goes out when it connects).
+        connected: bool,
+    },
+}
+
 /// Why a kernel session's host could not be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostFailure {
@@ -112,10 +152,26 @@ struct OutputBook {
     streams: HashMap<OutputSource, StreamSize>,
     /// Streams with lines that are not published yet.
     dirty: BTreeSet<OutputSource>,
-    /// Credit of the host's `output` messages since the last flush, returned after it.
+    /// Credit of the host's `output` messages whose lines are not written to their chunk files
+    /// yet: in the daemon's memory, within the credit window. Returned once they are written,
+    /// by a write or by the flush that publishes them.
     credit: u64,
+    /// Bytes of the host's `output` messages since the last flush, written or not: what the
+    /// next flush makes durable.
+    unflushed: u64,
     /// When the oldest unflushed output arrived.
     since: Option<Instant>,
+    /// Acknowledgements planned for the session's host and not carried out yet: the commits
+    /// they follow are still queued on the store thread (`Notebook::durable_carried_out`).
+    acks_queued: u32,
+}
+
+impl OutputBook {
+    /// Whether the output waiting has reached `flush_bytes` and no acknowledgement is on its
+    /// way: it is flushed now.
+    fn full(&self, flush_bytes: u64) -> bool {
+        self.since.is_some() && self.unflushed >= flush_bytes && self.acks_queued == 0
+    }
 }
 
 /// A kernel session started or reconnected by this daemon.
@@ -134,6 +190,8 @@ pub struct Kernel {
     catch_up: Option<u64>,
     /// The run the host held when it was last connected to (`HostStatus::run`).
     host_run: Option<RunId>,
+    /// The host protocol version of the last connection to its host.
+    host_version: Option<ProtocolVersion>,
     /// Restored from the store and not connected to its host yet: the daemon before this one
     /// may have handed the first queued run over (the store records starts, not hand-overs).
     handed_unknown: bool,
@@ -161,6 +219,7 @@ impl Kernel {
             routed: 0,
             catch_up: None,
             host_run: None,
+            host_version: None,
             handed_unknown: false,
             output: OutputBook::default(),
             startup: None,
@@ -191,6 +250,13 @@ impl Kernel {
     #[must_use]
     pub fn phase(&self) -> HostPhase {
         self.phase
+    }
+
+    /// Whether its host takes `event` (`host::supports_input`): a host below 1.2 cannot decode
+    /// a key of 1.2 or later. False while no host connection was made.
+    #[must_use]
+    pub fn host_takes(&self, event: &console_domain::input::InputEvent) -> bool {
+        self.host_version.is_some_and(|version| host::supports_input(version, event))
     }
 
     /// The record the store keeps.
@@ -266,8 +332,10 @@ fn adopt_held_run(kernel: &mut Kernel, held: RunId) {
 }
 
 impl Notebook {
-    /// A session restored at the daemon's start whose host is not looked for yet (the
-    /// registry could not be read): nothing can be done to it until it is.
+    /// A session restored at the daemon's start whose host is not looked for yet (its
+    /// registration could not be read): it can be ended (the end reaches the host once it is
+    /// found, as for a host that is reconnecting), and nothing else can be done to it until it
+    /// is.
     pub fn await_host(&mut self, id: KernelSessionId) {
         if let Some(kernel) = self.kernel_mut(id)
             && kernel.phase == HostPhase::Connecting
@@ -299,7 +367,7 @@ impl Notebook {
         })
     }
 
-    /// Whether the session waits for the registry of session hosts to be read: nothing can be
+    /// Whether the session waits for its registration to be read: nothing but its end can be
     /// done to it until then.
     #[must_use]
     pub fn waits_for_host(&self, kernel: KernelSessionId) -> bool {
@@ -352,6 +420,9 @@ impl Notebook {
         now: Now,
     ) -> Result<(KernelSessionInfo, Plan), RemoteError> {
         let current = self.surfaces.get(&surface).ok_or_else(|| not_found("surface"))?.kernel;
+        if self.deleting.contains(&surface) {
+            return Err(busy("the surface is being deleted"));
+        }
         if let Some(current) = current
             && self.kernels.get(&current).is_some_and(KernelEntry::is_live)
         {
@@ -475,6 +546,9 @@ impl Notebook {
         now: Now,
     ) -> Result<(KernelSessionInfo, Plan), RemoteError> {
         let current = self.surfaces.get(&surface).ok_or_else(|| not_found("surface"))?.kernel;
+        if self.deleting.contains(&surface) {
+            return Err(busy("the surface is being deleted"));
+        }
         let live = current.filter(|id| self.kernels.get(id).is_some_and(KernelEntry::is_live));
         let Some(current) = live else {
             return self.start_kernel(surface, size, None, now);
@@ -512,14 +586,28 @@ impl Notebook {
 
     /// `end_kernel` (spec §3.10, §6.7): asks the kernel to end gracefully, then forcibly after
     /// [`super::Tunables::end_step`]. Ending a kernel that has ended already changes nothing.
-    /// The end is recorded before the host is told.
+    /// The end is recorded before the host is told; a host that is not connected (it is
+    /// reconnecting, or waits to be found after the daemon's start) is told once it is.
     pub fn end_kernel(&mut self, id: KernelSessionId, now: Now) -> Result<Plan, RemoteError> {
+        let end = self.prepare_end(id)?;
         let mut plan = Plan::default();
-        let step = self.tunables.end_step;
-        let Some(kernel) = self.kernel_mut(id) else {
+        let mut effects = Vec::new();
+        self.carry_out_ends(vec![end], &mut plan, &mut effects, now);
+        for effect in effects {
+            plan.effect(effect);
+        }
+        Ok(plan)
+    }
+
+    /// The end of `id`, checked against its state and computed on a copy of its state machine:
+    /// nothing changes here, and [`Notebook::carry_out_ends`] cannot fail. `BUSY` for a session
+    /// this daemon cannot end yet (its host is from before the daemon's start and not
+    /// reconnected), `NOT_FOUND` for an unknown one.
+    fn prepare_end(&self, id: KernelSessionId) -> Result<PreparedEnd, RemoteError> {
+        let Some(kernel) = self.kernel(id) else {
             return match self.kernels.get(&id) {
                 Some(entry) if entry.is_live() => Err(unreconnected()),
-                Some(_) => Ok(plan),
+                Some(_) => Ok(PreparedEnd::Nothing),
                 None => Err(not_found("kernel session")),
             };
         };
@@ -527,36 +615,78 @@ impl Notebook {
             kernel.session.state(),
             KernelState::Starting | KernelState::Idle | KernelState::Busy(_)
         ) {
-            return Ok(plan);
+            return Ok(PreparedEnd::Nothing);
         }
-        if kernel.phase == HostPhase::Waiting {
-            return Err(unreconnected());
-        }
+        // A session waiting for its registration to be read is ended like a reconnecting one:
+        // the end is recorded now and its host is told once it is found (M2-07).
+        let mut session = kernel.session.clone();
         if kernel.phase == HostPhase::Deferred {
             // A restart's successor that never started is dropped: it was never stored.
-            kernel
-                .session
-                .apply(KernelEvent::SpawnFailed(FailureReason::Other))
-                .map_err(internal)?;
-            let info = kernel.session.info();
-            self.kernels.remove(&id);
-            self.unlink_successor(id);
-            self.publish_kernel(info);
-            return Ok(plan);
+            session.apply(KernelEvent::SpawnFailed(FailureReason::Other)).map_err(internal)?;
+            return Ok(PreparedEnd::Drop { id, session });
         }
-        kernel.session.apply(KernelEvent::EndRequested).map_err(internal)?;
-        let connected = kernel.phase == HostPhase::Connected;
-        if connected {
-            kernel.ending = Some((EndStep::Kill, now.mono + step));
+        session.apply(KernelEvent::EndRequested).map_err(internal)?;
+        Ok(PreparedEnd::End { id, session, connected: kernel.phase == HostPhase::Connected })
+    }
+
+    /// The ends of `kernels` that a lifecycle action ends because the user chose them (spec
+    /// §3.10 "Close view", "Delete workspace", "Delete surface"), every one checked before
+    /// anything changes ([`Notebook::prepare_end`]). A restart that waits for one of them is
+    /// called off: its successor, never stored, is dropped first, so the end can never start it.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal; nothing changed then.
+    pub(super) fn prepare_ends(
+        &self,
+        kernels: &[KernelSessionId],
+    ) -> Result<Vec<PreparedEnd>, RemoteError> {
+        let mut ends = Vec::new();
+        for id in kernels {
+            if let Some(successor) = self.kernel(*id).and_then(|kernel| kernel.successor) {
+                ends.push(self.prepare_end(successor)?);
+            }
+            ends.push(self.prepare_end(*id)?);
         }
-        self.write_kernel(&mut plan, id, false);
-        if connected {
-            plan.effect(Effect::Host {
-                kernel: id,
-                request: HostRequest::Command(HostCommand::Terminate),
-            });
+        Ok(ends)
+    }
+
+    /// Carries out prepared ends: each ended kernel's record goes into the current commit of
+    /// `plan` (all of them into one, with whatever the caller writes next), and the requests that
+    /// tell their hosts go to `effects`, for the caller to plan after that commit. Cannot fail.
+    pub(super) fn carry_out_ends(
+        &mut self,
+        ends: Vec<PreparedEnd>,
+        plan: &mut Plan,
+        effects: &mut Vec<Effect>,
+        now: Now,
+    ) {
+        let step = self.tunables.end_step;
+        for end in ends {
+            match end {
+                PreparedEnd::Nothing => {}
+                PreparedEnd::Drop { id, session } => {
+                    let info = session.info();
+                    self.kernels.remove(&id);
+                    self.unlink_successor(id);
+                    self.publish_kernel(info);
+                }
+                PreparedEnd::End { id, session, connected } => {
+                    let Some(kernel) = self.kernel_mut(id) else { continue };
+                    kernel.session = session;
+                    if connected {
+                        kernel.ending = Some((EndStep::Kill, now.mono + step));
+                    }
+                    self.write_kernel(plan, id, false);
+                    if connected {
+                        effects.push(Effect::Host {
+                            kernel: id,
+                            request: HostRequest::Command(HostCommand::Terminate),
+                        });
+                    }
+                }
+            }
         }
-        Ok(plan)
     }
     /// Forgets a deferred successor in its predecessor.
     fn unlink_successor(&mut self, successor: KernelSessionId) {
@@ -610,6 +740,7 @@ impl Notebook {
         let Some(kernel) = self.kernel_mut(id) else { return plan };
         kernel.phase = HostPhase::Connected;
         kernel.host_run = status.run;
+        kernel.host_version = Some(negotiated);
         // The host says which run it holds: one the daemon before handed over executes,
         // whatever this daemon's order of its queue.
         if let Some(held) = status.run.filter(|_| status.launched) {
@@ -763,7 +894,12 @@ impl Notebook {
     #[must_use]
     pub fn deadline(&self, id: KernelSessionId) -> Option<Instant> {
         let kernel = self.kernel(id)?;
-        let flush = kernel.output.since.map(|since| since + self.tunables.flush_interval);
+        let flush = if kernel.output.full(self.tunables.flush_bytes) {
+            // Due now: the oldest output's arrival is in the past.
+            kernel.output.since
+        } else {
+            kernel.output.since.map(|since| since + self.tunables.flush_interval)
+        };
         let end = kernel.ending.map(|(_, at)| at);
         match (flush, end) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -777,8 +913,10 @@ impl Notebook {
         let mut plan = Plan::default();
         let interval = self.tunables.flush_interval;
         let step = self.tunables.end_step;
+        let flush_bytes = self.tunables.flush_bytes;
         let Some(kernel) = self.kernel_mut(id) else { return plan };
-        let flush_due = kernel.output.since.is_some_and(|since| now.mono >= since + interval);
+        let flush_due = kernel.output.since.is_some_and(|since| now.mono >= since + interval)
+            || kernel.output.full(flush_bytes);
         let end_due = kernel.ending.filter(|(_, at)| now.mono >= *at).map(|(next, _)| next);
         if flush_due {
             self.flush(id, &mut plan, now);
@@ -808,7 +946,8 @@ impl Notebook {
     }
 
     /// One reliable message of a kernel session's host (spec §6.2 "run events, output
-    /// lines"). `credit` is the output credit it took, returned after its lines are flushed.
+    /// lines"). `credit` is the output credit it took, returned once its lines are written to
+    /// their chunk files; the message is acknowledged once they are flushed.
     pub fn host_event(
         &mut self,
         id: KernelSessionId,
@@ -829,9 +968,12 @@ impl Notebook {
             self.output(id, previous, stream, first_line, lines, at, &mut plan, now);
             let Some(kernel) = self.kernel_mut(id) else { return plan };
             kernel.output.credit += credit;
+            kernel.output.unflushed += credit;
             kernel.output.since.get_or_insert(now.mono);
-            if kernel.output.credit >= flush_bytes {
+            if kernel.output.full(flush_bytes) {
                 self.flush(id, &mut plan, now);
+            } else if kernel.output.credit >= flush_bytes {
+                self.write_out(id, &mut plan);
             }
         } else {
             self.flush_writes(id, &mut plan);
@@ -863,6 +1005,7 @@ impl Notebook {
             .filter_map(|source| kernel.output.streams.get(&source).map(|size| (source, *size)))
             .collect();
         kernel.output.since = None;
+        kernel.output.unflushed = 0;
         let commit = plan.commit();
         commit.publish = Some(id);
         for (source, size) in &dirty {
@@ -883,12 +1026,37 @@ impl Notebook {
         let Some(kernel) = self.kernel_mut(id) else { return };
         let seq = kernel.routed;
         let credit = std::mem::take(&mut kernel.output.credit);
+        kernel.output.acks_queued += 1;
         plan.commit().acked = Some((id, seq));
         plan.effect(Effect::Host { kernel: id, request: HostRequest::Durable { seq, credit } });
     }
 
-    /// Publishes the unflushed lines of `id` and acknowledges what they came with.
+    /// An acknowledgement planned for the host of `id` is carried out: the commit before it is
+    /// durable. When it was the last one on its way and the output that waited meanwhile has
+    /// reached the flush size, [`Notebook::deadline`] says the flush is due now; the host task
+    /// that receives the acknowledgement asks for its next deadline right after.
+    pub fn durable_carried_out(&mut self, id: KernelSessionId) {
+        if let Some(kernel) = self.kernel_mut(id) {
+            kernel.output.acks_queued = kernel.output.acks_queued.saturating_sub(1);
+        }
+    }
+
+    /// Writes the lines of `id` that are in memory to their chunk files and returns their
+    /// output credit once that is done, ahead of the commit that makes them durable (ADR-114).
+    fn write_out(&mut self, id: KernelSessionId, plan: &mut Plan) {
+        let Some(kernel) = self.kernel_mut(id) else { return };
+        let credit = std::mem::take(&mut kernel.output.credit);
+        if credit == 0 {
+            return;
+        }
+        plan.step(Step::Write { kernel: id });
+        plan.effect(Effect::Host { kernel: id, request: HostRequest::Credit { credit } });
+    }
+
+    /// Publishes the unflushed lines of `id` and acknowledges what they came with: their credit
+    /// returns once they are written, before the commit, and the acknowledgement after it.
     pub(super) fn flush(&mut self, id: KernelSessionId, plan: &mut Plan, _now: Now) {
+        self.write_out(id, plan);
         self.flush_writes(id, plan);
         self.durable(id, plan);
     }
@@ -1022,6 +1190,7 @@ impl Notebook {
         self.flush_writes(id, plan);
         let Some(kernel) = self.kernel_mut(id) else { return };
         let credit = std::mem::take(&mut kernel.output.credit);
+        kernel.output.acks_queued += 1;
         plan.commit().acked = Some((id, previous));
         plan.effect(Effect::Host {
             kernel: id,
@@ -1315,6 +1484,8 @@ impl Notebook {
                     tracing::warn!(kernel_session = %id, %error, "a lost session was refused")
                 }
             }
+            // It has no host task: only its record is kept, as when one ends.
+            self.host_task_ended(id);
             return plan;
         }
         let document = self.document_of_surface(record.info.surface);
@@ -1516,6 +1687,26 @@ impl Notebook {
                 CellKind::Output(_) | CellKind::System(SystemNotice::StartupOutput(_))
             )
         })
+    }
+
+    /// Retention removed the lines of `source` below `first_line` (spec §10.3): a stream that
+    /// still takes lines counts from there, so that the sizes its next flush puts in the
+    /// document keep the removed lines removed.
+    pub(super) fn stream_pruned(&mut self, source: OutputSource, first_line: u64) {
+        for entry in self.kernels.values_mut() {
+            if let KernelEntry::Live(kernel) = entry
+                && let Some(size) = kernel.output.streams.get_mut(&source)
+            {
+                let first_line = first_line.max(size.size().first_line);
+                *size = size.with_first_line(first_line);
+            }
+        }
+    }
+
+    /// The size a kernel session counts for a stream that takes lines, for tests.
+    #[cfg(test)]
+    pub(crate) fn counted(&self, id: KernelSessionId, source: OutputSource) -> Option<StreamSize> {
+        self.kernel(id)?.output.streams.get(&source).copied()
     }
 
     /// Shares a kernel session's state for tests.

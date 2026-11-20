@@ -1,12 +1,13 @@
-//! Typed requests for a notebook surface and its input editor (spec §3.3, §4.6, §4.8, §7.4,
-//! §7.6): each one builds its request, sends it with [`Client::request`], and decodes the reply
-//! into the domain's types, checked. Stream messages are decoded with
+//! Typed requests for a notebook surface, its input editor, and search (spec §3.3, §3.8, §4.6,
+//! §4.8, §7.4, §7.6): each one builds its request, sends it with [`Client::request`], and
+//! decodes the reply into the domain's types, checked. Stream messages are decoded with
 //! [`StreamMessage::decode`](crate::StreamMessage::decode).
 //!
 //! What follows a subscription arrives on [`Client::events`]; call it before subscribing.
 
 use std::time::Duration;
 
+use console_domain::clipboard::ClipboardVerdict;
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
@@ -14,7 +15,8 @@ use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::TerminalSize;
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::Run;
-use console_protocol::client::{Reply, complete_request, pb};
+use console_domain::search::{SearchPage, SearchRequest};
+use console_protocol::client::{ClipboardSettled, Reply, complete_request, pb};
 use console_protocol::common::convert::optional_id_bytes;
 use console_protocol::common::{ConvertError, ErrorCode, RemoteError, WireId, pb as common_pb};
 
@@ -314,6 +316,52 @@ impl Client {
             .collect::<Result<_, _>>()
             .map_err(ClientError::Malformed)?;
         Ok(HistoryPage { entries, more: reply.more })
+    }
+
+    // --- OSC 52 clipboard writes (spec §12.2; client protocol 2.2) ------------------------------
+
+    /// Answers a [`crate::StreamMessage::Clipboard`] that asked: the user's decision on the OSC
+    /// 52 writes of `kernel_session` (client.md "Clipboard"). Only an answer to the open question
+    /// counts, the first one; a repeat, or an answer while no question is open (a stale prompt),
+    /// changes nothing. An allow that counts makes this client the kernel session's one writer.
+    /// Returns the verdict in effect, for the prompt; the client writes nothing because of it:
+    /// it writes only a [`crate::StreamMessage::Clipboard`] without `ask`, which only the writer
+    /// gets. `NOT_FOUND` for a kernel session the daemon does not hold or that has ended;
+    /// `UNSUPPORTED` without sending on a 2.0 or 2.1 connection.
+    pub fn decide_clipboard(
+        &self,
+        kernel_session: KernelSessionId,
+        allow: bool,
+    ) -> Result<ClipboardVerdict, ClientError> {
+        let request = pb::DecideClipboard { kernel_session: kernel_session.to_wire(), allow };
+        match self.request(Request::DecideClipboard(request))? {
+            Answer::ClipboardDecided(decided) => ClipboardSettled::try_from(decided)
+                .map(|settled| settled.verdict)
+                .map_err(ClientError::Malformed),
+            _ => Err(unexpected(Reply::ClipboardDecided)),
+        }
+    }
+
+    // --- search (spec §3.4, §3.8, F-019; client protocol 2.2) -----------------------------------
+
+    /// One page of a search of output (client.md "Search"): the matches of `request` after its
+    /// `after`, in the order of [`console_domain::search::SearchPosition`], including output no
+    /// client has loaded, checked against the request. Ask again with the page's `next` as
+    /// `after` until a page comes without one; a page may hold no match and still have a
+    /// `next`. `UNSUPPORTED` without sending on a 2.0 or 2.1 connection.
+    pub fn search(&self, request: &SearchRequest) -> Result<SearchPage, ClientError> {
+        request.query.validate().map_err(|error| refused(format!("invalid search: {error}")))?;
+        let Answer::SearchResults(reply) = self.request(Request::Search(request.into()))? else {
+            return Err(unexpected(Reply::SearchResults));
+        };
+        let page = SearchPage::try_from(reply).map_err(ClientError::Malformed)?;
+        page.validate(request.after.as_ref()).map_err(|error| {
+            ClientError::Malformed(ConvertError::Invalid {
+                field: "search_results",
+                reason: error.to_string(),
+            })
+        })?;
+        Ok(page)
     }
 }
 

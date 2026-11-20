@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "metric": "M-05.e2e.gitbash",
+  "unit": "ns",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 40,
+    "min": 3928200.0,
+    "p50": 4223000.0,
+    "p95": 5308800.0,
+    "p99": 9906400.0,
+    "max": 9906400.0,
+    "mean": 4638710.0
+  },
+  "repeats": [
+    {
+      "count": 40,
+      "min": 2211200.0,
+      "p50": 4244700.0,
+      "p95": 5193300.0,
+      "p99": 16527100.0,
+      "max": 16527100.0,
+      "mean": 4629332.5
+    },
+    {
+      "count": 40,
+      "min": 3975200.0,
+      "p50": 4390000.0,
+      "p95": 5643600.0,
+      "p99": 10957900.0,
+      "max": 10957900.0,
+      "mean": 4911435.0
+    },
+    {
+      "count": 40,
+      "min": 3928200.0,
+      "p50": 4223000.0,
+      "p95": 5308800.0,
+      "p99": 9906400.0,
+      "max": 9906400.0,
+      "mean": 4638710.0
+    }
+  ],
+  "conditions": {
+    "dataset": "`echo m05` submitted to an idle kernel",
+    "excludes": "program time, rendering",
+    "gating": "informational (one baseline run: spread not measured yet)",
+    "includes": "client request, daemon store thread and kernel manager, host hop, delta to the client",
+    "kernel_level": "Prompt",
+    "repeats": "3",
+    "samples": "40 per repeat after 10 untimed runs",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "session": "one daemon, one session host, runs back to back",
+    "shell": "Git Bash (Prompt level)",
+    "timer": "std::time::Instant in the client: before submit_command to the delta that starts the run"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795195627",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "f2c7b2a37021aa5422cced82715e93d4260f646f",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}

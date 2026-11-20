@@ -76,6 +76,11 @@ pub(crate) enum Key {
     PrintScreen,
     Pause,
     Menu,
+    /// A modifier key pressed or released as a key of its own (C-2.2), by the modifier bit of
+    /// its side.
+    Modifier(domain::Modifiers),
+    /// A media key (C-2.2): [`NamedKey::MediaPlay`] to [`NamedKey::VolumeMute`].
+    Media(NamedKey),
 }
 
 /// Keys of the numeric keypad: the character keys when Num Lock makes them type, the
@@ -106,8 +111,11 @@ pub(crate) enum KeypadKey {
 }
 
 impl Key {
+    /// The key, or `None` for a key no encoder knows: a control character, or a named key of a
+    /// later contract ([`NamedKey::Other`]).
     fn from_domain(key: domain::Key) -> Option<Key> {
         use KeypadKey as Kp;
+        use domain::Modifiers as M;
         Some(match key {
             domain::Key::Char(' ') => Key::Space,
             domain::Key::Char(c) if c.is_control() => return None,
@@ -163,6 +171,28 @@ impl Key {
                 NamedKey::KeypadInsert => Key::Keypad(Kp::Insert),
                 NamedKey::KeypadDelete => Key::Keypad(Kp::Delete),
                 NamedKey::KeypadBegin => Key::Keypad(Kp::Begin),
+                NamedKey::ShiftLeft => Key::Modifier(M::SHIFT_LEFT),
+                NamedKey::ShiftRight => Key::Modifier(M::SHIFT_RIGHT),
+                NamedKey::ControlLeft => Key::Modifier(M::CTRL_LEFT),
+                NamedKey::ControlRight => Key::Modifier(M::CTRL_RIGHT),
+                NamedKey::AltLeft => Key::Modifier(M::ALT_LEFT),
+                NamedKey::AltRight => Key::Modifier(M::ALT_RIGHT),
+                NamedKey::SuperLeft => Key::Modifier(M::SUPER_LEFT),
+                NamedKey::SuperRight => Key::Modifier(M::SUPER_RIGHT),
+                NamedKey::MediaPlay
+                | NamedKey::MediaPause
+                | NamedKey::MediaPlayPause
+                | NamedKey::MediaReverse
+                | NamedKey::MediaStop
+                | NamedKey::MediaFastForward
+                | NamedKey::MediaRewind
+                | NamedKey::MediaTrackNext
+                | NamedKey::MediaTrackPrevious
+                | NamedKey::MediaRecord
+                | NamedKey::VolumeDown
+                | NamedKey::VolumeUp
+                | NamedKey::VolumeMute => Key::Media(named),
+                NamedKey::Other(_) => return None,
             },
         })
     }
@@ -236,7 +266,8 @@ pub(crate) struct Resolved<'a> {
     pub kind: KeyAction,
     /// The modifiers to encode.
     pub mods: Mods,
-    /// The modifiers as the client sent them, with side and AltGr (win32-input-mode).
+    /// The modifiers as the client sent them, with side and AltGr (win32-input-mode); for a
+    /// modifier key's own event, with its effect applied.
     pub modifiers: domain::Modifiers,
     /// The layout's text. `Some` only when it has no control character and neither Control,
     /// Alt, nor Super remains in `mods`.
@@ -250,6 +281,11 @@ pub(crate) struct Resolved<'a> {
     pub base_layout_key: Option<char>,
     /// The physical key as a USB HID usage on the Keyboard/Keypad page.
     pub physical: Option<u16>,
+    /// The character the key produces with Shift on the client's layout (C-2.2), where the
+    /// client sent it: never a control character.
+    pub shifted: Option<char>,
+    /// The key's Windows virtual-key code (C-2.2), where the client sent it: 1 to 254.
+    pub windows_vk: Option<u16>,
 }
 
 impl<'a> Resolved<'a> {
@@ -257,9 +293,18 @@ impl<'a> Resolved<'a> {
         let key = Key::from_domain(event.key)?;
         let raw_text = Some(event.text.as_str()).filter(|t| !t.is_empty() && !has_control(t));
         let mut text = raw_text;
-        let mut mods = Mods::from_domain(event.modifiers);
+        // A modifier key's own event carries "the modifier state including the effect for the
+        // current event" (kitty keyboard protocol, "Modifiers"): its side is held on a press or
+        // repeat and released on a release, whatever the client reported; the other side keeps
+        // the modifier held when it is down.
+        let modifiers = match (key, event.action) {
+            (Key::Modifier(side), KeyAction::Release) => event.modifiers.without(side),
+            (Key::Modifier(side), _) => event.modifiers | side,
+            _ => event.modifiers,
+        };
+        let mut mods = Mods::from_domain(modifiers);
         let mut composed = false;
-        if event.modifiers.contains(domain::Modifiers::ALT_GRAPH) && text.is_some() {
+        if modifiers.contains(domain::Modifiers::ALT_GRAPH) && text.is_some() {
             mods.ctrl = false;
             mods.alt = false;
             composed = true;
@@ -271,12 +316,16 @@ impl<'a> Resolved<'a> {
             key,
             kind: event.action,
             mods,
-            modifiers: event.modifiers,
+            modifiers,
             text,
             composed_text: if composed { text } else { None },
             raw_text,
             base_layout_key: event.physical.and_then(physical::base_char),
             physical: event.physical,
+            // `InputEvent::validate` holds them to this already; an event that was not
+            // validated cannot widen what the encoder writes.
+            shifted: event.shifted.filter(|c| !c.is_control()),
+            windows_vk: event.windows_vk.filter(|vk| (1..=domain::MAX_WINDOWS_VK).contains(vk)),
         })
     }
 

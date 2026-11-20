@@ -30,9 +30,189 @@ Optimised (`cargo bench` profile, never `--release`).
 | `M-04.host.{console_share,input_to_pty_written,pty_read_to_screen}` | Console's share of a keystroke through a session host (Spike H method), ns |
 | `M-05.pwsh`, `M-05.bash` (Linux only) | submit to running (Spike K method), ns |
 | `vt.throughput.{plain,sgr,tui}` | emulator throughput through the adapter, MiB/s |
+| `M-05.e2e.{pwsh,winps,gitbash}` (Windows only) | submit to running end to end: `submit_command` → the delta that starts the run, through a real daemon and session host; trivial command, program time excluded; PowerShell 7, Windows PowerShell 5.1, Git Bash (Prompt level), ns |
 
-Not registered yet: M-01, M-02, M-03, M-06, M-08 (flood), M-09, M-10 (they need the GUI, the
-daemon, or long runs).
+The end-to-end M-05 is the test target `benchmarks/tests/m05e2e.rs`, not a `cargo bench` target:
+session hosts start detached from the daemon's job (spec §6.3), which `cargo bench`'s job object
+forbids on Windows. `cargo xtask bench` therefore runs a second remote command on the Windows
+reference builder (`remote run --direct-nextest ... --cargo-profile bench --no-capture -E
+'binary(m05e2e)'`), whose driver arguments travel in `CONSOLE_BENCH_ARGS` (`;`-separated); its
+results and baselines join those of the `cargo bench` command. The test installs the pinned
+ConPTY pair beside the programs, as an installation does (optimised builds load it only from
+there). Each sample waits for the kernel to be idle and then 250 ms more, because a PowerShell
+kernel says "ready" 100 ms after a run ended (`SettleMs` in `kernel.ps1`, which absorbs a late
+Ctrl-C): a command submitted within 100 ms of the previous run's end waits for the rest. That
+is not part of M-05 (idle kernel), but it is a visible cost of back-to-back commands; with the
+settle inside the sample, the p50 was 104 ms and the p95 112 ms.
+
+Not registered yet: M-01, M-06, M-09, M-10 (they need the GUI, the daemon, or long runs). M-02
+and M-03 are measured on an EC2 desktop, see below, and not gated. M-08 runs on its own; see
+"M-08: the output flood" below.
+
+## M-08: the output flood
+
+`cargo xtask bench --os windows --metric M-08 [--save-baseline]` runs
+`benchmarks/tests/flood.rs` (feature `flood`) on the reference builder: `remote run --exclusive
+--instance-type <reference> --direct-nextest --prepare "build --profile bench -p consoled -p
+console-host" -- nextest run --cargo-profile bench --profile ci -p console-benchmarks --features
+console-benchmarks/flood --test flood`. It cannot be a `cargo bench` target: the daemon starts
+session hosts detached, which cargo's job forbids on Windows. It runs alone (`--metric M-08`
+only, no `--slow`), writes its results like the bench targets, always offers them as baseline
+candidates (collected with `--save-baseline`), and judges them when baselines of M-08 exist.
+
+| Id | What |
+|---|---|
+| `M-08.flood.ingest` | 1 GB of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel through the real daemon, session host, and pseudoterminal: kernel bytes per second from the run's first growth to its end in the client's document deltas, per quarter of the flood, MB/s; the daemon publishes a size delta when it plans the commit, at most one commit before it is durable, which over 1 GB leaves the rate unchanged |
+| `M-08.flood.live_cell` | meanwhile, key event sent by a client into another surface's live cell → the screen update with its echo at the client, ns (p95); no GUI |
+| `M-08.idle.live_cell` | the same with nothing else running: the reference of the "× 2" rule |
+| `M-08.stage.pty` | the kernel through the pseudoterminal alone (pinned ConPTY on Windows), read and thrown away, MB/s |
+| `M-08.stage.host` | the kernel through a `console-host` binary to a stand-in daemon that acknowledges at once (pseudoterminal, scanner, emulator, line conversion, framing), MB/s |
+| `M-08.stage.store` | the store's work for the same lines: writer, the lines written to the chunk file every 256 KB (ADR-114), a transaction (chunk files flushed, rows, size delta, budget check, acknowledged sequence) every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, MB/s; a second line with 1 MiB commits |
+
+The test also fails on the functional parts of Scenario H and §10.3: the flood finishes within
+90 s with every line, its last lines are fetched back, its oldest lines were removed while it ran
+(surface budget 500 MB), its surface holds at most 500 MB of chunk files afterwards, and the
+daemon's working set grows by less than 128 MiB. It prints `TARGET met / NOT met` for ≥ 50 MB/s
+and for the live cell's p95 within twice its idle p95; those are reported, not gated.
+
+Not measured: the GUI's part of M-02/M-03 under the flood (the M-02/M-03 desktop driver of M1-11
+would have to type while this runs), and "search finds a line near the end" (M2-05).
+
+### Numbers (windows, c7i.2xlarge, exclusive)
+
+| Stage | Run 1 (8f2c, before fixes) | Run 2 (f629) | Run 3 (c159, baselines) |
+|---|---:|---:|---:|
+| pty (pinned ConPTY 1.25) | 34.0 MB/s (Rust console stdout) | 165.3 MB/s (64 KiB writes) | 162.9 MB/s |
+| host (pty + session host) | 32.2 MB/s | 48.5 MB/s | 47.1 MB/s |
+| store (256 KB commits) | 20.3 MB/s | 22.0 MB/s | 21.8 MB/s |
+| store (1 MiB commits) | | | 48.5 MB/s |
+| end to end (ingest, p50 of quarters) | 13.2 MB/s (19.6, 11.7, 8.9, 18.1) | 30.1 MB/s (29.7, 30.5, 29.7, 30.3) | 29.0 MB/s (28.2, 29.7, 28.2, 30.0) |
+| live cell p95, idle / during the flood | 0.39 ms / 29.3 ms | 0.24 ms / 1.00 ms | 0.35 ms / 0.85 ms |
+| daemon working set before / peak | 13 / 20 MiB | 13 / 24 MiB | 13 / 24 MiB |
+| after: lines / first kept / chunk bytes kept | 12,500,001 / 7,276,613 / 475 MB | 12,500,001 / 7,343,950 / 469 MB | 12,500,001 / 7,327,530 / 471 MB |
+
+Run 1 findings: (1) input to the echo cell waited behind every job on the store thread, the
+flood's flushes included (`Plan::after_queued_work`); (2) one commit per 256 KB costs the store
+a new chunk file and three flushes to disk (the chunk before and after its rename, the WAL),
+whatever it carries: about 12 ms per 256 KB on this builder; (3) the pinned ConPTY alone
+moves 34 MB/s with the kernel writing through Rust's console stdout (UTF-16 pieces of 8 KiB).
+
+Fixes before run 2 (all in `9e9f910`): input waits only behind commands and input of its own
+kernel session still queued on the store thread (`consoled` hub, `Core::host_order`); a
+session's output that reaches the flush size while its previous acknowledgement is still on its
+way waits for it and goes with the next flush (group commit, ADR-113); the flood
+kernel writes 64 KiB blocks with one write each, as `cat` does. The pinned ConPTY is not the
+limit (165 MB/s); the session host is just below the target and the store is the limit end to
+end.
+
+Run 3 breaks the store's commit down (per commit, Windows reference builder): 256 KB — 12.0 ms:
+lines 1.05 ms, chunk file 8.1 ms, rows 0.03 ms, commit 2.8 ms; 1 MiB — 20.2 ms: lines 4.1 ms,
+chunk file 12.2 ms, rows 0.05 ms, commit 3.9 ms. So a commit costs about 9.3 ms whatever it
+carries (a new chunk file flushed before and after its rename, §10.2, and the WAL flush) plus
+about 10.9 ms per MiB. The daemon's commits under the flood average about half the 1 MB credit
+window (§10.3: the unflushed tail of a session), which bounds the store at about 35 MB/s;
+end to end it is 29–30 MB/s. M-08's 50 MB/s needs the fixed cost of a commit to fall well below
+10 ms or commits to carry more than the 1 MB window allows (see the M2-06 report: proposals).
+The session host alone is at 47–48 MB/s (emulator, line conversion, framing).
+
+Baselines: none stored. Run 3's M-08 baselines were removed at integration: committed baselines
+must all come from one commit (`compare_cli`), and M-08 runs alone (`--metric M-08`). They come
+back with the next full `--save-baseline` once M2-11 is measured; until then the six metrics are
+informational (`NOT_GATED`).
+
+### M2-11: credit on write, chunks appended in place (ADR-114) — measurement pending
+
+What changed after run 3 (not measured yet: AWS SSO expired during M2-11):
+
+* **Credit separate from acknowledgement.** The daemon writes a session's lines to their chunk
+  file every 256 KB of host messages and before every flush, and returns their credit then; it
+  acknowledges after the commit, as before. With one store thread a write still waits behind a
+  queued commit, so the gain expected is mostly the cheaper commit below; an I/O thread for the
+  flushes (M2-11 step 3) is the likely next lever (ADR-114 "Expected gain").
+* **Append in place.** A commit flushes the frames appended to the open chunk (one data flush)
+  and the WAL; a new chunk file (two flushes and a rename) only every 2 MiB
+  (`OPEN_CHUNK_BYTES`, was 64 KiB with a rewrite per publish).
+* **CRC slicing-by-8** for chunk checksums; `memchr3` in the session host's OSC scan.
+* `stage.store` now writes every 256 KB and prints the commit's parts as: lines, writes, chunk
+  files durable, rows, commit. Its two lines (256 KB and 1 MiB commits) stay comparable with
+  runs 1–3 in what they carry per commit, not in how.
+
+Left to run: `cargo xtask bench --os windows --metric M-08` three times on fresh reference
+instances (the numbers per stage, the spread, then `--save-baseline` for the six metrics).
+
+### M2-05: the search index
+
+The index of output for search (`crates/console-store/src/search.rs`, "Disk") is built while
+the store thread is idle, in steps of at most 3 ms or 64 KiB of text, and pauses for 250 ms
+after output, so M-08 does not pay for it. `stage.store` indexes everything it wrote afterwards
+and prints the index's size in pages (`dbstat`), the size it is counted at, the text indexed
+per second, and the median and slowest step.
+
+* **Counted size.** Each indexed row counts 160 bytes plus, per distinct trigram of its text,
+  10 bytes plus the trigram's own bytes (13 for ASCII, 19 for three CJK characters): what a
+  trigram new to a segment takes (its key, the row's ID, its place in the page index). Merged
+  segments hold each key once, so the count stays above the pages.
+  `search_tests::the_estimate_is_at_least_what_the_index_takes_on_disk` asserts it for ASCII
+  words, base64 and CJK text and prints both numbers.
+* **Its share of the budget.** The index may take 20 % of the total budget
+  (`INDEX_SHARE_PERCENT`, 800 MB of 4 GB). Past its share it takes its oldest rows out
+  (`indexed = 3`; searches read them as text not indexed) and indexes them again, newest first,
+  once it is below seven eighths of its share. Retention counts the chunk files plus the index,
+  up to its share, against the total: a publish prunes the oldest output to make room, and so
+  does the store thread after an index step that took the store past the total (a transaction of
+  its own, durable, reported like a commit's pruning). The per-surface budget counts chunk files
+  only.
+* **Deletion.** `search_tests::deleting_a_full_surface_takes_its_index_out_with_it` deletes the
+  output of a full surface (500 MB: 7,629 indexed rows of 64 KiB) and prints the time, and the
+  part of it that the index's size bookkeeping takes (one update per row, by trigger).
+
+Measured at fac8085 in the test build (`nextest`, SQLite at `opt-level = 1`), Windows
+c6i.2xlarge and linux-arm64 c6g.4xlarge; the sizes are the same on both:
+
+| Text (640 KiB) | Rows | Counted | Pages (`dbstat`) | Counted / pages |
+|---|---:|---:|---:|---:|
+| ASCII words | 14 | 3,356,435 B | 1,359,872 B | 2.5 |
+| base64 | 18 | 5,992,877 B | 1,409,024 B | 4.3 |
+| CJK (2,000 characters) | 11 | 4,223,512 B | 2,928,640 B | 1.4 |
+
+Per row and distinct trigram the pages take about 13 bytes for CJK (keys rarely repeat across
+rows), 5 for the ASCII words and 2 for base64 (merged segments hold a repeated key once), so
+the count is safe and, for repeated text, generous: the index then holds less than its share.
+
+| Deletion of a full surface's output | Windows | linux-arm64 |
+|---|---:|---:|
+| in all (7,629 indexed rows, one transaction) | 93.2 ms | 107.3 ms |
+| of which the size bookkeeping (one update per row) | 6.6 ms | 9.6 ms |
+
+The deletion is about 100 ms in a test build; the per-row size bookkeeping is under a tenth of
+it, the rest is FTS5's deletion of each row's entries and the rows themselves. Doing the
+bookkeeping once per statement would save at most those 7–10 ms and needs a schema change
+(version 7, the triggers), so it is kept per row (lead decision 6: proposal, not done).
+**M-08 at fac8085** (run 20261120-180335-34ee, Windows c7i.2xlarge, exclusive, `bench` profile;
+the first builder was lost to a spot interruption and the run went again on a new one; the
+installed `xtask.exe` of 07:08 predates M-08 in `xtask bench`, so the flood command of
+`xtask/src/bench.rs` was run with `remote run` directly):
+
+| Stage | Result |
+|---|---|
+| pty | 168.2 MB/s |
+| host | 48.0 MB/s |
+| store, 256 KB commits | 26.9 MB/s; per commit 9.75 ms: lines 1.04, writes 0.43, chunk files durable 4.98, rows 0.06, commit 3.23 ms |
+| store, 1 MiB commits | 52.5 MB/s; per commit 19.82 ms |
+| index after the 256 KB stage | 1.1 MB in pages (1.8 % of 59.5 MB of chunk files), counted at 10.8 MB, built at 17.8 MB/s in 438 steps: median 4.27 ms, slowest 143.3 ms |
+| index after the 1 MiB stage | 1.2 MB in pages (1.9 % of 64.0 MB), counted at 11.6 MB, 18.9 MB/s, 465 steps: median 4.22 ms, slowest 144.7 ms |
+| end to end (ingest, p50 of quarters) | 38.5 MB/s (38.1, 39.1, 38.5, 38.5): TARGET NOT met (50) |
+| live cell p95, idle / during the flood | 0.38 ms / 0.84 ms (ratio 2.21): TARGET met |
+| daemon working set before / peak | 14 / 25 MiB |
+| after: lines / first kept / chunk bytes kept | 12,500,001 / 7,153,004 / 487 MB |
+
+The flood's lines repeat their filler, so their index is small (2 % of the text) and counted at
+ten times its pages. A step takes a piece of at least one row (64 KiB of text), about 4 ms here.
+The slowest steps take about 140 ms. That is either FTS5 merging segments (automerge, and a
+crisis merge of a whole level) or a WAL checkpoint at the step's commit. Either way it is how long
+a store job that arrives during idle indexing can wait (a fetch of lines, a commit; the indexing
+pauses for 250 ms after output, so a flood never meets it). Not fixed here; see the M2-05
+report's follow-ups.
 
 ## Noise and gating
 
@@ -113,3 +293,40 @@ M-04.host.*, M-05.pwsh, M-07.ipc.connect, the three vt.throughput.*.
   binary, as an installation would (optimised builds load only from there, spec §13.2).
 * The session-host benchmark on Windows ran with the ConPTY the host selects on that image.
 * M0-12's v1 baselines and results are retired (`docs/progress/archive-v1/M0-12-results.md`).
+
+## M-05 end to end (Windows, c7i.2xlarge, optimised build)
+
+Measured on the reference builder in three runs at different commits (pwsh and winps at d43d05e, Git Bash at 24fcee2). **No baseline is stored yet**: `compare_cli::committed_baselines_for_this_platform_are_usable_by_the_gate` requires every committed baseline to come from one commit, so the e2e baselines must be saved together with the others by one `cargo xtask bench --os windows --save-baseline` (my attempt stopped on an expired AWS SSO session). Until then `xtask bench` reports these three as having no baseline. They are listed in `NOT_GATED` (spread unknown).
+
+| Metric | p50 | p95 | Target | n |
+|---|---:|---:|---:|---:|
+| M-05.e2e.pwsh (PowerShell 7) | 4.72 ms | 5.71 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.winps (Windows PowerShell 5.1) | 4.90 ms | 5.79 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.gitbash (Git Bash, Prompt level) | 4.30 ms | 5.24 ms | p95 ≤ 15 ms | 3 × 40 |
+
+Machine: Windows Server 2025 (10.0.26100), Intel Xeon Platinum 8375C, 8 logical cores, 16 GiB;
+the `bench` profile. The kernel-level `M-05.pwsh` (above, 0.6 ms) is the part inside the shell;
+the rest is the client's request, the daemon's store thread and kernel manager, the host hop, and
+the delta back.
+
+## M-02 and M-03 on an EC2 desktop (indicative)
+
+`integration-tests/tests/scenarios_desktop.rs` (`the_latency_on_a_desktop`, ignored unless
+asked for) runs `crates/console-ui/examples/m1_scenarios/latency.ps1` against the real
+`console.exe` of an optimised (`bench`) build on a Windows desktop builder (`remote run --desktop`).
+Method: the script reads the clock (`QueryPerformanceCounter`), sends one key with `keybd_event`,
+and copies a 120 × 40 pixel rectangle of the **composed desktop** (`CopyFromScreen`, so DWM's
+composition is included) in a tight loop, until at least half of the pixels the glyph changes
+(calibrated by typing the key five times first) differ from the rectangle before the key. The
+sample is the time to that copy; its resolution is one copy (about 1-2 ms). Backspace restores
+the text between samples. M-02: the glyph `m` typed in the empty input editor; M-03: the same key
+at the prompt of Python in a live cell (the echo goes key → session host → daemon → window).
+Results (`latency.json`) name the hardware, OS, display and its refresh rate as Windows reports
+it, and the build profile. A builder has no GPU: rendering is software, so these numbers are
+**indicative** and carry no gate (lead decision 5 of the M1 plan).
+First results (run 20261120-085101-7775, `bench` build, EC2 desktop, 100 samples each after 10
+untimed): M-02 p50 46.9 ms, p95 62.6 ms, max 77.9 ms; M-03 p50 46.9 ms, p95 62.5 ms, max 91.1 ms.
+The two are the same to 0.1 ms with a floor of 46.6 ms and steps of about 16 ms, so the probe is
+limited by the basic display adapter's composition (Windows reports 1 Hz) and cannot separate the
+editor from a live cell; see `docs/progress/m1-exit.md`. A GPU instance or an in-process
+frame-presented timestamp is needed for a real M-02/M-03.

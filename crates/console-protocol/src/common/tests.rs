@@ -445,12 +445,20 @@ fn input_event() -> impl Strategy<Value = InputEvent> {
         Just(NamedKey::KeypadBegin),
         Just(NamedKey::PageDown),
         Just(NamedKey::Menu),
+        Just(NamedKey::ShiftLeft),
+        Just(NamedKey::SuperRight),
+        Just(NamedKey::MediaRecord),
+        Just(NamedKey::VolumeMute),
+        (71i32..10_000).prop_map(NamedKey::Other),
     ];
+    let printable = any::<char>().prop_filter("printable", |c| !c.is_control());
     let key = prop_oneof![
-        any::<char>().prop_filter("printable", |c| !c.is_control()).prop_map(Key::Char),
-        named.prop_map(Key::Named),
-        (1u8..=35).prop_map(Key::Function),
+        (printable.clone(), proptest::option::of(printable))
+            .prop_map(|(c, shifted)| (Key::Char(c), shifted)),
+        named.prop_map(|named| (Key::Named(named), None::<char>)),
+        (1u8..=35).prop_map(|n| (Key::Function(n), None::<char>)),
     ];
+    let windows_vk = proptest::option::of(1u16..=0xFE);
     let action =
         prop_oneof![Just(KeyAction::Press), Just(KeyAction::Repeat), Just(KeyAction::Release)];
     let text = "[a-zA-Z0-9 äöüß@€日本]{0,4}";
@@ -461,11 +469,18 @@ fn input_event() -> impl Strategy<Value = InputEvent> {
         Just(MouseButton::Forward),
     ];
     prop_oneof![
-        (key, action, modifiers.clone(), text, proptest::option::of(any::<u16>())).prop_map(
-            |(key, action, modifiers, text, physical)| {
-                InputEvent::Key(KeyEvent { key, action, modifiers, text, physical })
-            }
-        ),
+        (key, action, modifiers.clone(), text, proptest::option::of(any::<u16>()), windows_vk)
+            .prop_map(|((key, shifted), action, modifiers, text, physical, windows_vk)| {
+                InputEvent::Key(KeyEvent {
+                    key,
+                    action,
+                    modifiers,
+                    text,
+                    physical,
+                    shifted,
+                    windows_vk,
+                })
+            }),
         "[a-z日本]{1,8}".prop_map(InputEvent::Text),
         (".{1,64}", any::<bool>(), any::<bool>())
             .prop_map(|(text, first, last)| InputEvent::Paste(PastePart { text, first, last })),
@@ -531,6 +546,90 @@ proptest! {
         let decoded = pb::Line::decode(wire.encode_to_vec().as_slice()).unwrap();
         prop_assert_eq!(LogicalLine::try_from(decoded), Ok(line));
     }
+}
+
+#[test]
+fn named_keys_of_a_later_minor_decode_as_keys_that_produce_nothing() {
+    use super::convert::{
+        is_c2_0_named_key, named_key_from_wire, named_key_to_wire, needs_c2_2_keys,
+    };
+    use console_domain::input::KNOWN_NAMED_KEY_VALUES;
+    // The C-2.1 lesson: an unknown enum value never invalidates a whole message.
+    let mut wire = pb::KeyEvent {
+        key: Some(pb::key_event::Key::Named(4_000)),
+        action: pb::KeyAction::Press as i32,
+        ..Default::default()
+    };
+    let event = |key: &pb::KeyEvent| {
+        InputEvent::try_from(pb::InputEvent {
+            event: Some(pb::input_event::Event::Key(key.clone())),
+        })
+    };
+    let decoded = event(&wire).expect("an unknown key decodes");
+    let InputEvent::Key(key) = &decoded else { panic!("a key event") };
+    assert_eq!(key.key, Key::Named(NamedKey::Other(4_000)));
+    assert!(needs_c2_2_keys(&decoded));
+    // It is passed on with its value.
+    assert_eq!(
+        pb::InputEvent::from(&decoded).event,
+        Some(pb::input_event::Event::Key(wire.clone()))
+    );
+    wire.key = Some(pb::key_event::Key::Named(-7));
+    assert!(event(&wire).is_ok(), "negative values are unknown keys too");
+    // UNSPECIFIED is still malformed.
+    wire.key = Some(pb::key_event::Key::Named(0));
+    assert_eq!(event(&wire), Err(ConvertError::UnknownEnum("named")));
+    // The domain's table and the schema agree: every known value is a key of its own, the
+    // modifier and media keys are of C-2.2, and the first unknown value is the domain's bound.
+    for value in 1..=KNOWN_NAMED_KEY_VALUES {
+        let key = named_key_from_wire(value).unwrap();
+        assert!(!matches!(key, NamedKey::Other(_)), "{value}");
+        assert_eq!(named_key_to_wire(key), value);
+        assert_eq!(is_c2_0_named_key(value), value <= 49, "{value}");
+    }
+    assert_eq!(
+        named_key_from_wire(KNOWN_NAMED_KEY_VALUES + 1),
+        Ok(NamedKey::Other(KNOWN_NAMED_KEY_VALUES + 1))
+    );
+    // An unknown key that aliases a known one is refused when checked.
+    let alias = InputEvent::Key(KeyEvent {
+        key: Key::Named(NamedKey::Other(1)),
+        action: KeyAction::Press,
+        modifiers: Modifiers::empty(),
+        text: String::new(),
+        physical: None,
+        shifted: None,
+        windows_vk: None,
+    });
+    assert!(matches!(
+        InputEvent::try_from(pb::InputEvent::from(&alias)),
+        Ok(InputEvent::Key(KeyEvent { key: Key::Named(NamedKey::Escape), .. }))
+    ));
+    assert!(alias.validate().is_err());
+}
+
+#[test]
+fn shifted_characters_and_virtual_keys_are_checked_on_receipt() {
+    let key = |shifted: Option<u32>, windows_vk: Option<u32>| {
+        InputEvent::try_from(pb::InputEvent {
+            event: Some(pb::input_event::Event::Key(pb::KeyEvent {
+                key: Some(pb::key_event::Key::Char(u32::from('2'))),
+                action: pb::KeyAction::Press as i32,
+                shifted,
+                windows_vk,
+                ..Default::default()
+            })),
+        })
+    };
+    let InputEvent::Key(two) = key(Some(u32::from('@')), Some(0x32)).unwrap() else {
+        panic!("a key event")
+    };
+    assert_eq!((two.shifted, two.windows_vk), (Some('@'), Some(0x32)));
+    assert_eq!(key(Some(0xD800), None), Err(ConvertError::OutOfRange("shifted")));
+    assert!(matches!(key(Some(0x1B), None), Err(ConvertError::Invalid { .. })), "a control");
+    assert!(matches!(key(None, Some(0)), Err(ConvertError::Invalid { .. })));
+    assert!(matches!(key(None, Some(0xFF)), Err(ConvertError::Invalid { .. })));
+    assert_eq!(key(None, Some(0x1_0000)), Err(ConvertError::OutOfRange("windows_vk")));
 }
 
 #[test]

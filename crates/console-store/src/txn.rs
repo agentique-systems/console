@@ -17,13 +17,13 @@
 //! transaction after an I/O error), the transaction is marked failed: every later operation
 //! and [`commit`](Txn::commit) are refused with [`StoreError::TxnFailed`], and dropping it
 //! rolls everything back. A chunk file that a failed [`publish`](Txn::publish) already put in
-//! place is left as a crash would leave it (see [`crate::output`]): an orphan, or a rewritten
-//! open chunk whose row still describes a prefix of it.
+//! place is left as a crash would leave it (see [`crate::output`]): an orphan, or an open chunk
+//! with frames after the prefix its row records; the writer records them at its next publish.
 //!
 //! # Ordering against files (spec §10.2)
 //!
-//! * Chunk files are published during [`Txn::publish`], before the rows that reference them
-//!   are committed.
+//! * Chunk files are made durable during [`Txn::publish`] (a new one published, frames
+//!   appended in place flushed), before the rows that reference them are committed.
 //! * Chunk files of deleted output are removed by [`Txn::commit`], after the commit.
 //!
 //! So a crash at any point leaves at worst files that no row references, which
@@ -49,7 +49,7 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use crate::StoreError;
 use crate::codec::{cell_body, cell_kind, encode, run_body, run_status};
 use crate::history::{self, NewHistoryEntry};
-use crate::output::{self, OutputWriter, Staged};
+use crate::output::{self, Budgets, OutputWriter, Pruned, Staged};
 use crate::read::KernelSessionRecord;
 use crate::store::{Failpoint, Failpoints, Paths};
 
@@ -73,6 +73,7 @@ pub struct Txn<'s> {
     tx: Transaction<'s>,
     paths: &'s Paths,
     failpoints: Failpoints,
+    budgets: Budgets,
     staged: Vec<(&'s mut OutputWriter, Staged)>,
     removals: Vec<PathBuf>,
     /// An operation failed and could not be undone: nothing may be committed.
@@ -95,8 +96,21 @@ fn sql_int(what: &'static str, value: u64) -> Result<i64, StoreError> {
 }
 
 impl<'s> Txn<'s> {
-    pub(crate) fn new(tx: Transaction<'s>, paths: &'s Paths, failpoints: Failpoints) -> Self {
-        Txn { tx, paths, failpoints, staged: Vec::new(), removals: Vec::new(), failed: false }
+    pub(crate) fn new(
+        tx: Transaction<'s>,
+        paths: &'s Paths,
+        failpoints: Failpoints,
+        budgets: Budgets,
+    ) -> Self {
+        Txn {
+            tx,
+            paths,
+            failpoints,
+            budgets,
+            staged: Vec::new(),
+            removals: Vec::new(),
+            failed: false,
+        }
     }
 
     /// Runs one public operation inside a savepoint (module documentation): on success the
@@ -600,6 +614,31 @@ impl<'s> Txn<'s> {
         Ok(())
     }
 
+    /// Marks a surface as being deleted (spec §3.10 "Delete surface"): it goes once its kernels
+    /// have ended, also after a restart of the daemon ([`Store::deleting_surfaces`]). Marking it
+    /// again changes nothing; the mark goes with the surface ([`Txn::delete_surface`]).
+    ///
+    /// [`Store::deleting_surfaces`]: crate::Store::deleting_surfaces
+    pub fn mark_surface_deleting(&mut self, surface: SurfaceId) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.mark_surface_deleting_op(surface))
+    }
+
+    fn mark_surface_deleting_op(&mut self, surface: SurfaceId) -> Result<(), StoreError> {
+        let exists = self
+            .tx
+            .prepare_cached("SELECT 1 FROM surfaces WHERE id = ?1")?
+            .query_row([surface.to_bytes()], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(StoreError::not_found("surface", surface));
+        }
+        self.tx
+            .prepare_cached("INSERT OR IGNORE INTO surface_deletions (surface) VALUES (?1)")?
+            .execute([surface.to_bytes()])?;
+        Ok(())
+    }
+
     /// Stores a new kernel session record (spec §6.6). It must belong to a stored surface; a
     /// surface has at most one live kernel session ([`StoreError::Constraint`] otherwise).
     pub fn insert_kernel_session(
@@ -756,7 +795,12 @@ impl<'s> Txn<'s> {
                         cell_body(cell)
                     ])?;
                 if let Some(output) = cell.output() {
-                    output::create_stream(&self.tx, OutputSource::Cell(cell.id), output.sealed)?;
+                    output::create_stream(
+                        &self.tx,
+                        OutputSource::Cell(cell.id),
+                        document,
+                        output.sealed,
+                    )?;
                 }
             }
             DocumentChange::CellUpdated(cell) => {
@@ -868,7 +912,12 @@ impl<'s> Txn<'s> {
                         run_status(run),
                         body
                     ])?;
-                output::create_stream(&self.tx, OutputSource::Run(run.id), run.is_finished())?;
+                output::create_stream(
+                    &self.tx,
+                    OutputSource::Run(run.id),
+                    document,
+                    run.is_finished(),
+                )?;
             }
         }
         if run.is_finished() {
@@ -948,19 +997,22 @@ impl<'s> Txn<'s> {
     // Output
     // -----------------------------------------------------------------------------------------
 
-    /// Publishes the writer's pending lines (spec §10.2; see the write path in
-    /// [`crate::output`]): the chunk file is durable when this returns, and its rows are part
-    /// of this transaction. Returns the stream's size as it will be once committed; the
-    /// writer takes it as durable at [`commit`](Self::commit). Lines below `size.lines` may
-    /// then be acknowledged to the session host.
+    /// Publishes every line of the writer that no row records yet (spec §10.2; see the write
+    /// path in [`crate::output`]): the lines still in memory are written, every chunk file
+    /// written since the last commit is durable when this returns (a new chunk published under
+    /// its final name, frames appended in place flushed), and the rows are part of this
+    /// transaction. Returns the stream's size as it will be once committed; the writer takes
+    /// it as durable at [`commit`](Self::commit). Lines below `size.lines` may then be
+    /// acknowledged to the session host.
     ///
     /// Refused with [`StoreError::OutputClosed`] unless the stream's run is running or its
     /// cell is unsealed, and with [`StoreError::StaleWriter`] if another writer published to
     /// the stream since this one was created.
     ///
-    /// On any error the writer is unchanged and nothing of the publish is in the transaction;
-    /// a chunk file it already put in place is an orphan or an extended open chunk, as after a
-    /// crash. Retry with the same writer, in this transaction or a new one.
+    /// On any error nothing of the publish is in the transaction. What the writer already
+    /// wrote, flushed, or put under its final name stays so (on disk it is a temporary file, an
+    /// orphan, or frames after a recorded prefix, as after a crash), and the writer knows it:
+    /// a retry with the same writer, in this transaction or a new one, records it.
     pub fn publish(&mut self, writer: &'s mut OutputWriter) -> Result<OutputSize, StoreError> {
         self.atomically(move |txn| txn.publish_op(writer))
     }
@@ -1003,6 +1055,36 @@ impl<'s> Txn<'s> {
         let (size, files) = output::remove(&self.tx, &self.paths.output, source, first_line)?;
         self.removals.extend(files);
         Ok(size)
+    }
+
+    /// Brings output within the store's [`Budgets`] (spec §10.3; see
+    /// [`Store::set_budgets`](crate::Store::set_budgets)): while a surface holds more than its
+    /// budget, or the store more than the total (chunk files, and the search index up to its
+    /// share: [`Store::over_total_budget`](crate::Store::over_total_budget)), the oldest output
+    /// is removed, a chunk at a
+    /// time, down to 15/16 of the budget; output marked kept ([`Txn::set_output_kept`]) goes
+    /// last, and a running run loses its oldest lines while it runs. Rows go now, files after
+    /// the commit, as for [`Txn::remove_output`]; at most
+    /// [`MAX_PRUNED_CHUNKS`](crate::output::MAX_PRUNED_CHUNKS) chunks per call, so a larger
+    /// excess goes down over the next calls.
+    ///
+    /// Returns what was removed, one entry per stream: the daemon tells its clients through a
+    /// document delta (`Document::remove_output`), which the store needs no part of (output
+    /// sizes in deltas are ignored, [`Txn::apply_delta`]). Call it after the publishes and
+    /// writes of a transaction; it costs three indexed reads when every budget holds.
+    pub fn enforce_budgets(&mut self) -> Result<Vec<Pruned>, StoreError> {
+        let budgets = self.budgets;
+        self.atomically(|txn| {
+            let (pruned, files) = output::enforce(&txn.tx, &txn.paths.output, budgets)?;
+            txn.removals.extend(files);
+            Ok(pruned)
+        })
+    }
+
+    /// Marks the output of a run or an output cell as kept or not: the output of a pinned or
+    /// bookmarked run, which retention removes last (spec §10.3).
+    pub fn set_output_kept(&mut self, source: OutputSource, kept: bool) -> Result<(), StoreError> {
+        self.atomically(|txn| output::set_kept(&txn.tx, source, kept))
     }
 
     // -----------------------------------------------------------------------------------------

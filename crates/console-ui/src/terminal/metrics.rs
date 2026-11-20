@@ -139,10 +139,18 @@ pub fn terminal_font(family: &str) -> Font {
 
 /// The default terminal font on this machine: the first installed family of
 /// [`DEFAULT_FONT_FAMILIES`], as a [`terminal_font`].
+///
+/// The family is picked once per process: listing the system's fonts can take a moment, and
+/// every pane and window asks. A window that is busy while it opens does not answer UI
+/// Automation (spec §8.5), so the work is not repeated there.
 #[must_use]
 pub fn default_terminal_font(cx: &App) -> Font {
-    let available = cx.text_system().all_font_names();
-    terminal_font(pick_family(DEFAULT_FONT_FAMILIES, &available))
+    static FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let family = FAMILY.get_or_init(|| {
+        let available = cx.text_system().all_font_names();
+        pick_family(DEFAULT_FONT_FAMILIES, &available)
+    });
+    terminal_font(family)
 }
 
 #[cfg(test)]

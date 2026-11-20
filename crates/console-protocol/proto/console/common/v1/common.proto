@@ -8,7 +8,9 @@
 //   * Receivers ignore unknown fields. An unknown enum value or oneof arm in a message a
 //     receiver must act on makes the message invalid (it is never silently defaulted), except
 //     where an enum says how an unknown value reads: `LineKind` (a marker without text) and
-//     `CompletionKind` (UNSPECIFIED), which only choose how something is shown.
+//     `CompletionKind` (UNSPECIFIED), which only choose how something is shown, and `NamedKey`
+//     (a key that produces nothing where it is not known), whose events are passed on as they
+//     are.
 //   * Entity IDs are 16-byte UUIDv7 values (spec §2.4). An empty `bytes` ID means "none".
 //   * Times are milliseconds since the Unix epoch, UTC.
 //
@@ -538,6 +540,11 @@ message ScreenUpdate {
 // Input (spec §4.6, §5.5)
 // ---------------------------------------------------------------------------
 
+// A key that produces no character of its own (spec §5.5). Since client 2.2 and host 1.2 the
+// modifier keys are keys of their own, and the media keys follow; a connection of an earlier
+// version never carries them (client.md, host.md "Versions"). A value the receiver does not
+// know is a key of a later minor: the event reads as a key that produces nothing and is
+// passed on with its value, never refused for it (console_domain::input::NamedKey::Other).
 enum NamedKey {
   NAMED_KEY_UNSPECIFIED = 0;
   NAMED_KEY_ESCAPE = 1;
@@ -589,6 +596,31 @@ enum NamedKey {
   NAMED_KEY_KEYPAD_INSERT = 47;
   NAMED_KEY_KEYPAD_DELETE = 48;
   NAMED_KEY_KEYPAD_BEGIN = 49;
+  // Modifier keys as keys of their own (since 2.2 / host 1.2). The event's `modifiers` holds
+  // the other modifiers held and may or may not hold the key's own: an encoder applies the
+  // event's effect itself (kitty keyboard protocol, "Modifiers").
+  NAMED_KEY_SHIFT_LEFT = 50;
+  NAMED_KEY_SHIFT_RIGHT = 51;
+  NAMED_KEY_CONTROL_LEFT = 52;
+  NAMED_KEY_CONTROL_RIGHT = 53;
+  NAMED_KEY_ALT_LEFT = 54;
+  NAMED_KEY_ALT_RIGHT = 55;
+  NAMED_KEY_SUPER_LEFT = 56;
+  NAMED_KEY_SUPER_RIGHT = 57;
+  // Media keys (since 2.2 / host 1.2).
+  NAMED_KEY_MEDIA_PLAY = 58;
+  NAMED_KEY_MEDIA_PAUSE = 59;
+  NAMED_KEY_MEDIA_PLAY_PAUSE = 60;
+  NAMED_KEY_MEDIA_REVERSE = 61;
+  NAMED_KEY_MEDIA_STOP = 62;
+  NAMED_KEY_MEDIA_FAST_FORWARD = 63;
+  NAMED_KEY_MEDIA_REWIND = 64;
+  NAMED_KEY_MEDIA_TRACK_NEXT = 65;
+  NAMED_KEY_MEDIA_TRACK_PREVIOUS = 66;
+  NAMED_KEY_MEDIA_RECORD = 67;
+  NAMED_KEY_VOLUME_DOWN = 68;
+  NAMED_KEY_VOLUME_UP = 69;
+  NAMED_KEY_VOLUME_MUTE = 70;
 }
 
 enum KeyAction {
@@ -614,6 +646,13 @@ message KeyEvent {
   string text = 6;
   // USB HID usage ID, Keyboard/Keypad page.
   optional uint32 physical = 7;
+  // Since 2.2 / host 1.2 (an earlier receiver ignores both). For a `char` key, the character it
+  // produces with Shift and no other modifier on the current layout, locks off (`@` for the 2
+  // key of a US layout): a Unicode scalar value, never a control character; only a `char` key
+  // has one.
+  optional uint32 shifted = 8;
+  // The Windows virtual-key code of the key (VK_*, 1..=254), where the platform provides it.
+  optional uint32 windows_vk = 9;
 }
 
 enum MouseButton {
@@ -732,6 +771,31 @@ message CompletionItem {
   optional string description = 5;
   CompletionKind kind = 6;
   CompletionSource source = 7;
+}
+
+// A program's request to write the clipboard: OSC 52 with data (spec §5.6, §12.2; since client
+// 2.2 / host 1.2; console_domain::clipboard). Reads are denied in the session host and never
+// reported. The text passes through the daemon and is never stored.
+message ClipboardWrite {
+  // The run in progress when the program asked; empty: none (background output).
+  bytes run = 1;
+  // The selections to write: the clipboard (OSC 52 `c`) and the primary selection (`p`, `s`).
+  // At least one.
+  bool clipboard = 2;
+  bool primary = 3;
+  // Decoded from the program's base64, valid UTF-8, at most 768 KiB, without NUL; empty clears.
+  string text = 4;
+}
+
+// The daemon's verdict on a kernel session's OSC 52 writes (since client 2.2 / host 1.2;
+// console_domain::clipboard::ClipboardVerdict). UNSPECIFIED, and a value the receiver does not
+// know, read as UNDECIDED: never as an allow.
+enum ClipboardVerdict {
+  CLIPBOARD_VERDICT_UNSPECIFIED = 0;
+  CLIPBOARD_VERDICT_ALLOW = 1;
+  CLIPBOARD_VERDICT_DENY = 2;
+  // No verdict yet: the session host may ask with one write.
+  CLIPBOARD_VERDICT_UNDECIDED = 3;
 }
 
 // One submitted command of Console's history (spec §3.3).

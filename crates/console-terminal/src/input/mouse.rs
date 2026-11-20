@@ -160,6 +160,8 @@ fn alternate_scroll(event: &MouseEvent, modes: &Modes, out: &mut Vec<u8>) -> boo
         modifiers: Modifiers::from_bits(lock_states).unwrap_or_default(),
         text: String::new(),
         physical: None,
+        shifted: None,
+        windows_vk: None,
     };
     let release = KeyEvent { action: KeyAction::Release, ..press.clone() };
     let pressed = encode_key(&press, modes, out);

@@ -643,7 +643,7 @@ fn a_reconnect_finds_the_same_instance_and_a_restart_a_new_one() -> anyhow::Resu
             roots: Vec::new(),
         }))?;
         let answer = first.perform(&operation);
-        ensure!(answer.as_ref().err().and_then(ClientError::code) == Some(ErrorCode::Unsupported));
+        ensure!(answer.is_ok(), "the workspace was created: {answer:?}");
         drop(first);
 
         // A new connection to the same process.
@@ -670,12 +670,11 @@ fn a_reconnect_finds_the_same_instance_and_a_restart_a_new_one() -> anyhow::Resu
                 && logged[1].1 == instance_of(&fresh),
             "{logged:?}"
         );
-        measure(&format!(
+        measure(
             "reconnect: same instance on reconnect; after a crash the new daemon has another \
-             instance; an unfinished operation was repeated to the same daemon ({}) and refused \
-             for the new one",
-            answer.as_ref().err().map(ToString::to_string).unwrap_or_default()
-        ));
+             instance; an unfinished operation was repeated to the same daemon (its first \
+             answer) and refused for the new one",
+        );
         Ok(())
     })
 }

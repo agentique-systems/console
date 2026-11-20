@@ -14,7 +14,9 @@
 //!   is not a marker: its bytes are handed to the VT stream unchanged, where the VT parser
 //!   discards them the way any terminal would.
 //! * A payload over the limit is dropped up to its terminator and reported once as
-//!   [`Marker::Oversized`]. At most `limit + 16` bytes are ever buffered.
+//!   [`Marker::Oversized`]. At most the largest limit plus [`SCAN_OVERHEAD`] bytes are ever
+//!   buffered ([`MarkerScanner::max_buffered`]). An OSC number may have a limit of its own
+//!   ([`MarkerScanner::with_osc_limit`]: an OSC 52 clipboard write is longer than a marker).
 //! * OSC payloads are decoded as UTF-8 with replacement and stripped of control characters
 //!   (§5.4 rule 5). APC payloads are returned as raw bytes.
 //! * Every input byte ends up in exactly one place: a [`Chunk::Vt`] slice, a marker, or the
@@ -51,6 +53,10 @@ const MAX_OSC_DIGITS: u8 = 10;
 /// Bytes the scanner may hold beyond the payload limit: `ESC ]`, ten digits, `;`, and one `ESC`
 /// that may start `ST`.
 pub const SCAN_OVERHEAD: usize = 16;
+
+/// Capacity the buffer of held bytes keeps once a sequence is done. A longer sequence (an OSC
+/// with a limit of its own) gives its memory back when it ends (spec §10.3).
+const HOLD_KEEP: usize = 16 * 1024;
 
 /// Size limits of the scanner (spec §5.4 rule 5: 4 KiB, tunable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,18 +206,21 @@ enum State {
 
 /// Splits a PTY byte stream at exact byte positions into plain VT bytes and markers.
 ///
-/// Sans-I/O and allocation-bounded: the scanner keeps at most
-/// `max(max_osc_payload, max_apc_payload) + SCAN_OVERHEAD` bytes between feeds, and its state
-/// survives any split of the stream into feeds (spec §5.3, §5.4 rule 5, §6.4).
+/// Sans-I/O and allocation-bounded: the scanner keeps at most [`MarkerScanner::max_buffered`]
+/// bytes between feeds, and its state survives any split of the stream into feeds (spec §5.3,
+/// §5.4 rule 5, §6.4).
 ///
 /// OSC 133, OSC 7, the Console-private OSC 7711 (ADR-102), and APC are always intercepted;
 /// further OSC numbers (OSC 9 for the `9;9` working directory of `cmd.exe`) are added with
-/// [`MarkerScanner::with_extra_osc`]. Every other sequence passes through byte for byte. The
+/// [`MarkerScanner::with_extra_osc`], or with a payload limit of their own with
+/// [`MarkerScanner::with_osc_limit`]. Every other sequence passes through byte for byte. The
 /// only byte the scanner adds is one `CAN` in place of each removed sequence.
 #[derive(Debug)]
 pub struct MarkerScanner {
     limits: ScanLimits,
     extra_osc: Vec<u32>,
+    /// OSC numbers with a payload limit other than `limits.max_osc_payload`.
+    osc_limits: Vec<(u32, usize)>,
     state: State,
     /// Raw bytes of a pending sequence that started in an earlier feed.
     hold: Vec<u8>,
@@ -225,6 +234,7 @@ impl MarkerScanner {
         Self {
             limits,
             extra_osc: Vec::new(),
+            osc_limits: Vec::new(),
             state: State::Ground,
             hold: Vec::new(),
             flushed: OnceCell::new(),
@@ -237,6 +247,25 @@ impl MarkerScanner {
         self
     }
 
+    /// Also intercepts OSC `number`, with a payload limit of `max_payload` bytes instead of
+    /// [`ScanLimits::max_osc_payload`]. The scanner then holds up to that many bytes of one such
+    /// sequence that spans feeds ([`MarkerScanner::max_buffered`]).
+    pub fn with_osc_limit(mut self, number: u32, max_payload: usize) -> Self {
+        if !self.extra_osc.contains(&number) {
+            self.extra_osc.push(number);
+        }
+        self.osc_limits.retain(|(known, _)| *known != number);
+        self.osc_limits.push((number, max_payload));
+        self
+    }
+
+    /// The most bytes the scanner holds between feeds: the largest payload limit plus
+    /// [`SCAN_OVERHEAD`].
+    pub fn max_buffered(&self) -> usize {
+        let longest = self.osc_limits.iter().map(|(_, limit)| *limit).max().unwrap_or(0);
+        self.limits.max_osc_payload.max(self.limits.max_apc_payload).max(longest) + SCAN_OVERHEAD
+    }
+
     /// Scans the next piece of the stream.
     ///
     /// The returned iterator yields the chunks of `bytes` in stream order. It must be drained:
@@ -246,8 +275,10 @@ impl MarkerScanner {
         // Bytes lent to the previous feed are no longer referenced.
         self.flushed = OnceCell::new();
         Feed {
+            bound: self.max_buffered(),
             limits: self.limits,
             extra_osc: &self.extra_osc,
+            osc_limits: &self.osc_limits,
             state: &mut self.state,
             hold: &mut self.hold,
             flushed: &self.flushed,
@@ -297,8 +328,11 @@ impl Default for MarkerScanner {
 #[must_use = "the chunks of a feed must be drained, otherwise terminal bytes are lost"]
 #[derive(Debug)]
 pub struct Feed<'a> {
+    /// [`MarkerScanner::max_buffered`]: the held bytes never take more memory than this.
+    bound: usize,
     limits: ScanLimits,
     extra_osc: &'a [u32],
+    osc_limits: &'a [(u32, usize)],
     state: &'a mut State,
     hold: &'a mut Vec<u8>,
     flushed: &'a OnceCell<Vec<u8>>,
@@ -317,6 +351,33 @@ pub struct Feed<'a> {
 impl<'a> Feed<'a> {
     fn intercepted(&self, number: u32) -> bool {
         number == 133 || number == 7 || number == CONSOLE_OSC || self.extra_osc.contains(&number)
+    }
+
+    fn osc_limit(&self, number: u32) -> usize {
+        self.osc_limits
+            .iter()
+            .find(|(known, _)| *known == number)
+            .map_or(self.limits.max_osc_payload, |(_, limit)| *limit)
+    }
+
+    /// Appends `bytes` to the held bytes. The buffer grows as a vector does, but never beyond
+    /// the scanner's bound, which the held bytes never exceed: a sequence at its limit takes no
+    /// more memory than the limit.
+    fn hold_extend(&mut self, bytes: &[u8]) {
+        let needed = self.hold.len() + bytes.len();
+        if needed > self.hold.capacity() {
+            let target = (self.hold.capacity() * 2).max(needed).min(self.bound.max(needed));
+            self.hold.reserve_exact(target - self.hold.len());
+        }
+        self.hold.extend_from_slice(bytes);
+    }
+
+    /// Empties the held bytes; memory beyond [`HOLD_KEEP`] is given back.
+    fn release_hold(&mut self) {
+        self.hold.clear();
+        if self.hold.capacity() > HOLD_KEEP {
+            self.hold.shrink_to(HOLD_KEEP);
+        }
     }
 
     /// Hands held bytes from earlier feeds to the VT stream. With `keep_trailing_esc`, the
@@ -386,9 +447,10 @@ impl<'a> Feed<'a> {
         let (before, marker) = if self.hold.is_empty() {
             (&self.input[self.vt_start..self.seq_start], build(&self.input[self.seq_start..end]))
         } else {
-            self.hold.extend_from_slice(&self.input[..end]);
+            let input = self.input;
+            self.hold_extend(&input[..end]);
             let marker = build(self.hold.as_slice());
-            self.hold.clear();
+            self.release_hold();
             (&self.input[..0], marker)
         };
         self.vt_start = end;
@@ -400,7 +462,7 @@ impl<'a> Feed<'a> {
     fn overflow(&mut self, source: MarkerSource) -> Option<Chunk<'a>> {
         let dropped = self.hold.len() + (self.pos - self.seq_start);
         let before = &self.input[self.vt_start..self.seq_start];
-        self.hold.clear();
+        self.release_hold();
         self.vt_start = self.pos;
         *self.state = State::Discard { source, dropped, esc: false };
         (!before.is_empty()).then_some(Chunk::Vt(before))
@@ -421,9 +483,9 @@ impl<'a> Feed<'a> {
             State::Ground => &self.input[self.vt_start..],
             State::Discard { .. } => &self.input[len..],
             State::Esc | State::OscNum { .. } | State::Osc { .. } | State::Apc { .. } => {
-                let before = &self.input[self.vt_start..self.seq_start];
-                self.hold.extend_from_slice(&self.input[self.seq_start..]);
-                before
+                let input = self.input;
+                self.hold_extend(&input[self.seq_start..]);
+                &input[self.vt_start..self.seq_start]
             }
         };
         self.vt_start = len;
@@ -433,7 +495,7 @@ impl<'a> Feed<'a> {
     /// Scans a string payload (OSC or APC) from `pos`. Returns the chunk to yield, if any.
     fn scan_payload(&mut self, source: MarkerSource, len: usize, esc: bool) -> Option<Chunk<'a>> {
         let (limit, bel_terminates) = match source {
-            MarkerSource::Osc(_) => (self.limits.max_osc_payload, true),
+            MarkerSource::Osc(number) => (self.osc_limit(number), true),
             MarkerSource::Apc => (self.limits.max_apc_payload, false),
         };
         let set = |state: &mut State, len: usize, esc: bool| {

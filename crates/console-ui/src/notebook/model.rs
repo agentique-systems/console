@@ -41,6 +41,7 @@ use console_domain::kernel::{KernelLevel, KernelSessionInfo};
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::run::{Run, RunStatus};
 use console_domain::screen::{Screen, ScreenUpdate};
+use console_domain::search::SearchMatch;
 use console_domain::workspace::ScrollAnchor as PaneAnchor;
 
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
@@ -49,6 +50,45 @@ use crate::terminal::used_rows;
 /// Layout units per logical pixel. Heights are integers so that a long document adds up
 /// exactly (`console-document-view`, "Units").
 pub const UNITS_PER_PX: u64 = 64;
+
+/// How often a stream whose fetch failed or came back empty is asked again at the same size
+/// *(tunable)*, each time after the pane's retry delay; then not until the stream changes.
+///
+/// The daemon may announce that a run's output grew a moment before it can serve the lines
+/// (they are being flushed, spec §10.2), and a run that has finished does not grow again: a
+/// failure that were never retried would leave those rows blank for good.
+pub const MAX_FETCH_RETRIES: u32 = 5;
+
+/// Rows shown above a line that find scrolls to ([`NotebookModel::reveal`], *tunable*).
+pub const REVEAL_CONTEXT_ROWS: u64 = 2;
+
+/// Bytes of a match's segment before it that the find bar reads out with it *(tunable)*.
+const MATCH_EXCERPT_BEFORE: usize = 20;
+
+/// Where a match of a find is among the rows of its cell ([`NotebookModel::match_place`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchPlace {
+    /// The cell.
+    pub cell: CellId,
+    /// The output row its logical line starts at (counted as `DocumentView::output_rows`
+    /// counts them).
+    pub row: u64,
+    /// Its bytes in the text of its logical line.
+    pub bytes: Range<usize>,
+    /// The text of its segment from a little before it (untrusted output).
+    pub excerpt: String,
+}
+
+/// A stream whose last fetch failed or came back empty (spec §7.4 kind 2).
+#[derive(Debug, Clone, Copy)]
+struct FetchFailure {
+    /// The stream's size when it failed.
+    size: OutputSize,
+    /// Retries made at this size.
+    retries: u32,
+    /// Not asked again until [`NotebookModel::retry_fetches`] lets it, or the size changes.
+    held: bool,
+}
 
 /// Logical pixels as layout units, rounded; nothing below zero.
 #[must_use]
@@ -161,7 +201,7 @@ pub struct FrameCell {
 }
 
 /// What the pane draws in one frame, and what to ask the daemon for.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PaneFrame {
     /// The visible cells, in document order.
     pub cells: Vec<FrameCell>,
@@ -194,9 +234,9 @@ pub struct NotebookModel {
     expanded: BTreeSet<CellId>,
     /// Cells the document view was given a live screen's rows for.
     live_cells: BTreeSet<CellId>,
-    /// Streams whose last fetch failed or came back empty, at the size they had then: not
-    /// asked again until the stream changes.
-    failed: HashMap<OutputSource, OutputSize>,
+    /// Streams whose last fetch failed or came back empty, at the size they had then: held
+    /// until a retry is due ([`MAX_FETCH_RETRIES`]) or the stream changes.
+    failed: HashMap<OutputSource, FetchFailure>,
     /// `None` while there is no connection.
     asked: Option<Asked>,
     /// Runs that started since [`Self::take_started`] was last called, in order.
@@ -253,11 +293,43 @@ impl NotebookModel {
         }
     }
 
+    /// Places the pane: the surface it shows, where (spec §2.2); `None` shows nothing. Returns
+    /// what to ask next (the document's subscription, once connected).
+    pub fn place(&mut self, placement: Option<Placement>) -> Vec<DaemonRequest> {
+        self.set_placement(placement);
+        self.subscriptions()
+    }
+
+    /// The document this pane shows, if it is placed.
+    #[must_use]
+    pub fn document_id(&self) -> Option<DocumentId> {
+        self.placement.as_ref().map(|placement| placement.surface.document)
+    }
+
+    /// Whether `source` is output of the document this pane shows: a run of it, or a cell of
+    /// it that holds output.
+    #[must_use]
+    pub fn has_source(&self, source: OutputSource) -> bool {
+        self.size_of(source).is_some()
+    }
+
+    /// Whether the pane watches the live screen of `run`.
+    #[must_use]
+    pub fn watches_screen(&self, run: RunId) -> bool {
+        self.screens.contains_key(&run)
+            || self.asked.as_ref().is_some_and(|a| a.screens.contains(&run))
+    }
+
+    /// The live screens the pane watches: their subscriptions end when the pane is closed.
+    #[must_use]
+    pub fn watched_screens(&self) -> Vec<RunId> {
+        self.asked.as_ref().map(|asked| asked.screens.iter().copied().collect()).unwrap_or_default()
+    }
+
     /// Applies what the daemon said, and returns what to ask next.
     pub fn apply(&mut self, event: DaemonEvent) -> Vec<DaemonRequest> {
         let mut requests = Vec::new();
         match event {
-            DaemonEvent::Placement(placement) => self.place(placement),
             DaemonEvent::Kernel(info) => {
                 if self.surface() == Some(info.surface) {
                     self.kernels.insert(info.id, info);
@@ -304,9 +376,22 @@ impl NotebookModel {
                 }
                 self.screens.remove(&run);
             }
-            DaemonEvent::Lines(lines) => self.store_lines(lines),
-            // The input editor's answers: the pane passes them on.
-            DaemonEvent::Completions { .. } | DaemonEvent::History { .. } => {}
+            DaemonEvent::Lines(lines) => {
+                if self.has_source(lines.source) {
+                    self.store_lines(lines);
+                }
+            }
+            // The input editor's and the find bar's answers: the pane passes them on. The
+            // workbench's and the clipboard's are the window's.
+            DaemonEvent::Completions { .. }
+            | DaemonEvent::History { .. }
+            | DaemonEvent::SearchResults { .. }
+            | DaemonEvent::SearchBusy { .. }
+            | DaemonEvent::Workbench(_)
+            | DaemonEvent::Answered { .. }
+            | DaemonEvent::PaneDraft { .. }
+            | DaemonEvent::Clipboard(_)
+            | DaemonEvent::ClipboardSettled(_) => {}
             DaemonEvent::Failed { request, error } => {
                 // The daemon's messages carry no terminal output and no command text
                 // (`docs/protocols/client.md` "Errors"); still, debug level only.
@@ -314,10 +399,7 @@ impl NotebookModel {
                 // A failed subscription is not asked for again on this connection; a stream
                 // whose fetch failed is not asked again until it changes.
                 if let RequestKind::Fetch { source, first_line } = request {
-                    self.view.fetch_failed(source, first_line);
-                    if let Some(size) = self.size_of(source) {
-                        self.failed.insert(source, size);
-                    }
+                    self.fetch_failed(source, first_line);
                 }
             }
         }
@@ -329,7 +411,7 @@ impl NotebookModel {
         self.placement.as_ref().map(|placement| placement.surface.id)
     }
 
-    fn place(&mut self, placement: Option<Placement>) {
+    fn set_placement(&mut self, placement: Option<Placement>) {
         let same_surface = self.surface() == placement.as_ref().map(|p| p.surface.id);
         if !same_surface {
             // Another surface: start from nothing (a view holds one document).
@@ -411,15 +493,47 @@ impl NotebookModel {
     fn store_lines(&mut self, fetched: OutputLines) {
         let OutputLines { source, first_line, lines, size: _ } = fetched;
         if lines.is_empty() {
-            // Nothing from there: not asked again until the stream changes, so that a stream
-            // whose lines were removed meanwhile is not asked for in a loop.
-            self.view.fetch_failed(source, first_line);
-            if let Some(size) = self.size_of(source) {
-                self.failed.insert(source, size);
-            }
+            // Nothing from there: held, so that a stream whose lines were removed meanwhile is
+            // not asked for in a loop; retried a few times, in case they were not there yet.
+            self.fetch_failed(source, first_line);
             return;
         }
+        self.failed.remove(&source);
         self.view.receive_lines(source, first_line, lines);
+    }
+
+    /// A fetch of `source` failed, came back empty, or could not be sent: the range is not in
+    /// flight any more, and the stream is held at its size until a retry is due.
+    pub fn fetch_failed(&mut self, source: OutputSource, first_line: u64) {
+        self.view.fetch_failed(source, first_line);
+        let Some(size) = self.size_of(source) else { return };
+        let retries = self
+            .failed
+            .get(&source)
+            .filter(|failure| failure.size == size)
+            .map_or(0, |f| f.retries);
+        self.failed.insert(source, FetchFailure { size, retries, held: true });
+    }
+
+    /// Whether a held stream may still be retried: the pane then calls
+    /// [`Self::retry_fetches`] after its retry delay.
+    #[must_use]
+    pub fn fetch_retry_pending(&self) -> bool {
+        self.failed.values().any(|failure| failure.held && failure.retries < MAX_FETCH_RETRIES)
+    }
+
+    /// Lets the next frame ask again for every held stream that has retries left. Returns
+    /// whether any was let go.
+    pub fn retry_fetches(&mut self) -> bool {
+        let mut any = false;
+        for failure in self.failed.values_mut() {
+            if failure.held && failure.retries < MAX_FETCH_RETRIES {
+                failure.held = false;
+                failure.retries += 1;
+                any = true;
+            }
+        }
+        any
     }
 
     /// The document and live-screen subscriptions to ask for now.
@@ -655,6 +769,86 @@ impl NotebookModel {
         self.view.scroll_to_end(self.viewport);
     }
 
+    /// The place of `cell` in the document, from 0; `None` when the document does not hold
+    /// it. Find visits matches in this order (spec §3.8).
+    #[must_use]
+    pub fn place_of(&self, cell: CellId) -> Option<usize> {
+        self.view.index().index_of(cell)
+    }
+
+    /// Where match `found` is among the rows of its cell, once the lines it is in are fetched
+    /// (spec §3.8): the row its logical line starts at, its bytes in that logical line, and the
+    /// text of its segment from a little before it, for the find bar to read out. `None` while
+    /// a segment of its logical line before it is not fetched, or the cell does not show it.
+    #[must_use]
+    pub fn match_place(&self, found: &SearchMatch) -> Option<MatchPlace> {
+        let source = found.at.source;
+        let (shown, size) = self.output_of(found.cell)?;
+        if shown != source {
+            return None;
+        }
+        let cache = self.view.cache();
+        let segment = cache.peek(source, found.at.line)?;
+        let offset = usize::try_from(found.at.offset).ok()?;
+        // The logical line's first segment: back while the segment before continues it.
+        let (mut start, mut before) = (found.at.line, 0usize);
+        while start > size.first_line {
+            let previous = cache.peek(source, start - 1)?;
+            if !previous.continues || previous.is_marker() {
+                break;
+            }
+            before += previous.text.text().len();
+            start -= 1;
+        }
+        let row = self.view.output_row_of(found.cell, source, start)?;
+        let text = segment.text.text();
+        let mut from = offset.saturating_sub(MATCH_EXCERPT_BEFORE).min(text.len());
+        while !text.is_char_boundary(from) {
+            from -= 1;
+        }
+        let at = before + offset;
+        Some(MatchPlace {
+            cell: found.cell,
+            row,
+            bytes: at..at + usize::try_from(found.len).unwrap_or(0),
+            excerpt: text[from..].to_owned(),
+        })
+    }
+
+    /// Scrolls so that line `line` of `source` shows [`REVEAL_CONTEXT_ROWS`] rows below the top
+    /// of the pane: a match that find goes to (spec §3.8). `source` is the output of `cell` or
+    /// of one of its runs. Output that is hidden, or collapsed with the line in its hidden
+    /// middle, is shown first; the lines there are fetched by the next frame like any others
+    /// (spec §7.4 "viewport-sized IPC"). The rows above the line are the wrapped rows the view
+    /// has counted at the pane's width, one row each for lines it has not fetched yet
+    /// (`DocumentView::output_row_of`). A cell shows only its latest run: a line of an earlier
+    /// run scrolls to the cell. Returns `false` when the document does not hold the cell.
+    pub fn reveal(&mut self, cell: CellId, source: OutputSource, line: u64) -> bool {
+        if self.view.index().offset_of(cell).is_none() {
+            return false;
+        }
+        let mut rows_above = 0;
+        if self.output_of(cell).is_some_and(|(shown, _)| shown == source) {
+            if self.is_hidden(cell) {
+                self.view.set_output_hidden(cell, false);
+            }
+            if self.view.is_collapsed(cell) && self.view.output_row_of(cell, source, line).is_none()
+            {
+                self.expanded.insert(cell);
+                self.view.set_expanded(cell, true);
+            }
+            rows_above = self.view.output_row_of(cell, source, line).unwrap_or(0);
+        }
+        let Some(top) = self.view.index().offset_of(cell) else { return false };
+        let row = self.geometry.row_height;
+        let target = top
+            .saturating_add(self.chrome_of(cell))
+            .saturating_add(rows_above.saturating_mul(row))
+            .saturating_sub(REVEAL_CONTEXT_ROWS.saturating_mul(row));
+        self.view.scroll_to_offset(self.viewport, target);
+        true
+    }
+
     /// Whether the pane follows new output (spec §8.2 "Follow mode").
     #[must_use]
     pub fn follows_output(&self) -> bool {
@@ -688,17 +882,22 @@ impl NotebookModel {
         };
         let mut requests = Vec::new();
         for fetch in frame.fetch {
-            let failed = self
-                .failed
-                .get(&fetch.source)
-                .is_some_and(|size| self.size_of(fetch.source).as_ref() == Some(size));
-            if failed || self.asked.is_none() {
-                // Not asked: the stream failed at this size, or there is no connection. Not in
-                // flight either, so that a later frame may ask.
+            let size = self.size_of(fetch.source);
+            let held = match self.failed.get(&fetch.source).copied() {
+                Some(failure) if Some(failure.size) == size => failure.held,
+                // The stream changed since it failed: it is asked afresh.
+                Some(_) => {
+                    self.failed.remove(&fetch.source);
+                    false
+                }
+                None => false,
+            };
+            if held || self.asked.is_none() {
+                // Not asked: the stream is held at this size, or there is no connection. Not
+                // in flight either, so that a later frame may ask.
                 self.view.fetch_failed(fetch.source, fetch.first_line);
                 continue;
             }
-            self.failed.remove(&fetch.source);
             requests.push(DaemonRequest::Fetch {
                 source: fetch.source,
                 first_line: fetch.first_line,

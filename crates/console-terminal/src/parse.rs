@@ -42,7 +42,7 @@ impl ParserDialect {
 pub(crate) const ESC: u8 = 0x1b;
 pub(crate) const CAN: u8 = 0x18;
 pub(crate) const SUB: u8 = 0x1a;
-const BEL: u8 = 0x07;
+pub(crate) const BEL: u8 = 0x07;
 
 /// Whether `byte` is an 8-bit C1 control.
 #[inline]
@@ -264,6 +264,13 @@ impl Follower {
     #[inline]
     pub(crate) fn at_ground(&self) -> bool {
         self.state == State::Ground
+    }
+
+    /// In OSC data (after `ESC ]`, or 0x9D where 8-bit controls act): only `ESC`, BEL, CAN, and
+    /// SUB end it.
+    #[inline]
+    pub(crate) fn in_osc(&self) -> bool {
+        self.state == State::Payload { osc: true }
     }
 
     /// Only `ESC`, CAN, SUB, and BEL can change what follows: text, or string payload in which

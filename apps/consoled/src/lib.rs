@@ -24,11 +24,23 @@
 //! channel's registry directory and log to `<logs>/hosts/<kernel session>.log`. The
 //! `console-host` executable is expected next to the daemon's own.
 //!
+//! # Builds and upgrades (spec §6.8)
+//!
+//! Installed, the daemon runs from a versioned build directory (`console_platform::builds`)
+//! and starts its session hosts from that same directory, so the hosts of an older build keep
+//! their own binaries after a newer daemon has adopted them (it serves the hosts of the
+//! previous host protocol version, `console_protocol::host::DAEMON_SUPPORTED`). For as long as
+//! it runs it holds its build in use; once it serves, it removes the builds of its channel
+//! installed before its own that no program uses any more ([`log_message::BUILDS_COLLECTED`]).
+//! Run from a
+//! directory that is no build (a cargo target directory) it does neither. Its `LISTENING`
+//! line names its build (`build=`, `none` outside a build directory).
+//!
 //! # Command line
 //!
 //! ```text
 //! consoled [--channel <name>] [--foreground] [--data-dir <path>]
-//!          [--idle-exit-secs <n>] [--log-level <level>]
+//!          [--idle-exit-secs <n>] [--log-level <level>] [--clipboard <setting>]
 //! ```
 //!
 //! * `--channel` — the release channel to serve; default `stable` (spec §6.8: one daemon per
@@ -46,6 +58,13 @@
 //!   piece of client text logged at `info` is the client's version string from its hello,
 //!   escaped and bounded by [`logging::sanitized`] (at most [`logging::MAX_LOGGED_CHARS`]
 //!   characters).
+//! * `--clipboard` — what becomes of a program's OSC 52 clipboard write (spec §12.2), for every
+//!   workspace until a request for workspace settings exists: `ask` (the default, and what a
+//!   daemon started on demand by a client always uses) asks the user once per kernel session
+//!   in a GUI that shows the surface, and only the GUI that allowed it writes; `deny` drops
+//!   every write. There is no `allow`. A setting other than `ask` is logged at `warn`. The
+//!   daemon itself never touches the clipboard; clipboard reads are always denied
+//!   ([`hub::clipboard`]).
 //!
 //! The daemon never detaches itself. Whoever starts it on demand detaches it
 //! (`console_client` does, with `console_platform::spawn::spawn_detached`, spec §6.8); started
@@ -91,6 +110,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use console_domain::clipboard::ClipboardPolicy;
+use console_platform::builds;
 use console_platform::dirs::Dirs;
 use console_platform::instance::InstanceLock;
 use console_platform::ipc::{self, IpcError, Listener};
@@ -146,8 +167,13 @@ pub mod exit_code {
 /// Fixed log messages that tests and operators search for.
 pub mod log_message {
     /// Logged once, at `info`, when the daemon has bound its endpoint and serves. The line
-    /// carries the process ID (`pid=`) and the daemon instance ID (`instance=`, 32 hex digits).
+    /// carries the process ID (`pid=`), the daemon instance ID (`instance=`, 32 hex digits),
+    /// and the build it runs from (`build=`, `none` outside a build directory).
     pub const LISTENING: &str = "daemon listening";
+    /// Logged at `info` once the daemon has removed the builds installed before its own that
+    /// no program uses (`removed=`, and `in_use=` for those kept); each one that could not be
+    /// removed is a `warn` line of its own.
+    pub const BUILDS_COLLECTED: &str = "older builds collected";
     /// Logged at `info` by a daemon that exits with [`ALREADY_RUNNING`].
     ///
     /// [`ALREADY_RUNNING`]: super::exit_code::ALREADY_RUNNING
@@ -203,10 +229,24 @@ pub struct Cli {
     /// Log verbosity: error, warn, info, debug, trace, or off.
     #[arg(long, value_name = "LEVEL", default_value = "info", value_parser = parse_level)]
     pub log_level: LevelFilter,
+
+    /// A program's clipboard write (OSC 52): ask once per kernel session, or deny.
+    #[arg(long, value_name = "SETTING", default_value = "ask", value_parser = parse_clipboard)]
+    pub clipboard: ClipboardPolicy,
 }
 
 fn parse_level(text: &str) -> Result<LevelFilter, String> {
     text.parse().map_err(|_| "expected error, warn, info, debug, trace, or off".to_owned())
+}
+
+/// `ask` or `deny`. Allowing every write without asking is no setting of this daemon: client.md
+/// "Clipboard" gives every workspace Ask until a request for workspace settings exists.
+fn parse_clipboard(text: &str) -> Result<ClipboardPolicy, String> {
+    match text {
+        "ask" => Ok(ClipboardPolicy::Ask),
+        "deny" => Ok(ClipboardPolicy::Deny),
+        _ => Err("expected ask or deny".to_owned()),
+    }
 }
 
 /// The directories of this run (spec §10.1): the per-user locations of the channel, or
@@ -361,12 +401,32 @@ pub fn store_root(data: &Path) -> PathBuf {
     data.join("store")
 }
 
-/// The `console-host` executable: next to the daemon's own (spec §6.8: binaries are installed
-/// together, at versioned paths).
+/// The `console-host` executable: next to the daemon's own, in the daemon's build directory
+/// when it runs from one (spec §6.8: binaries are installed together, at versioned paths; a
+/// daemon never starts another build's host).
 fn host_program() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe().context("the daemon's own path")?;
     let dir = exe.parent().context("the daemon's directory")?;
     Ok(dir.join(format!("console-host{}", std::env::consts::EXE_SUFFIX)))
+}
+
+/// Removes the builds of `channel` installed before `current` that no program uses (spec
+/// §6.8: "old versions are garbage-collected when unused"), and logs what it did.
+fn collect_older_builds(current: &builds::Build, channel: &Channel) {
+    match builds::collect_older(current, channel) {
+        Ok(collected) => {
+            for (name, why) in &collected.failed {
+                tracing::warn!(build = %name, %why, "an older build could not be removed");
+            }
+            tracing::info!(
+                removed = ?collected.removed,
+                in_use = ?collected.in_use,
+                "{}",
+                log_message::BUILDS_COLLECTED
+            );
+        }
+        Err(error) => tracing::warn!(%error, "the older builds could not be looked at"),
+    }
 }
 
 /// Becomes the channel's daemon and serves until it stops. Returns the exit code.
@@ -388,6 +448,9 @@ fn serve_channel(
     };
     // From here on this process is the channel's only daemon, and the log file is its own.
     log.allow_rotation();
+    // Its build stays in use while it runs: no collection removes the hosts it starts.
+    let build = builds::hold_current().context("the daemon's build")?;
+    let build_name = build.as_ref().map_or("none", |held| held.build().name()).to_owned();
 
     // The store has one owner: this daemon, which holds the channel's lock (spec §2.2, §10.4).
     let store = Store::open(&store_root(&dirs.data)).context("cannot open the store")?;
@@ -427,7 +490,10 @@ fn serve_channel(
         let instance = hex(&identity.instance.to_bytes());
         let (orders, ordered) = tokio::sync::mpsc::unbounded_channel();
         let registry = context.registry_dir.clone();
-        let core = Core::new(notebook, store, context, orders);
+        if cli.clipboard != ClipboardPolicy::Ask {
+            tracing::warn!(clipboard = ?cli.clipboard, "programs' clipboard writes are not asked about");
+        }
+        let core = Core::new(notebook, store, context, orders).with_clipboard_policy(cli.clipboard);
         let (mut hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
         hub.load_operations(operations);
         let hub = Arc::new(Mutex::new(hub));
@@ -437,13 +503,20 @@ fn serve_channel(
             pid,
             instance = %instance,
             version = env!("CARGO_PKG_VERSION"),
+            build = %build_name,
             endpoint = %ipc::endpoint_name(channel).unwrap_or_default(),
             instance_lock = lock.name(),
             idle_exit_secs = cli.idle_exit_secs,
             foreground = cli.foreground,
+            clipboard = ?cli.clipboard,
             "{}",
             log_message::LISTENING
         );
+        if let Some(held) = &build {
+            let (current, channel) = (held.build().clone(), channel.clone());
+            // Off the I/O thread: removing a directory can take a while.
+            tokio::task::spawn_blocking(move || collect_older_builds(&current, &channel));
+        }
         seam::resume_at_start(&hub, &registry, live).await;
         Ok(Some(server::serve(listener, hub, signals, control).await))
     })?;

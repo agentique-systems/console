@@ -7,7 +7,7 @@
 //! "KEY_EVENT_RECORD structure" (right Alt 0x1, left Alt 0x2, right Control 0x4, left Control
 //! 0x8, Shift 0x10, Num Lock 0x20, Caps Lock 0x80, enhanced key 0x100).
 
-use console_domain::input::{Modifiers, NamedKey};
+use console_domain::input::{KeyEvent, Modifiers, NamedKey};
 use console_terminal::Modes;
 use console_terminal::input::kitty_flags::{DISAMBIGUATE, REPORT_ALL_KEYS, REPORT_EVENT_TYPES};
 
@@ -108,6 +108,22 @@ fn the_e1_input_keys_records() {
     );
     // A repeat is the key alone.
     check_str(&repeat(altgr_q), &modes, "\x1b[81;16;64;1;9;1_");
+}
+
+/// C-2.2: a character key's virtual key is the client's layout's own where the client sent it
+/// (German `ö` is `VK_OEM_3`, 0xC0, on the key where the US layout has `;`, `VK_OEM_1`); the
+/// scan code still comes from the physical key.
+#[test]
+fn the_events_windows_virtual_key_is_the_records() {
+    let modes = win32_mode();
+    let o_umlaut = ch('ö', NONE).with_text("ö").with_physical(0x33);
+    check_str(&o_umlaut, &modes, "\x1b[186;39;246;1;0;1_");
+    let german = KeyEvent { windows_vk: Some(0xC0), ..o_umlaut };
+    check_str(&german, &modes, "\x1b[192;39;246;1;0;1_");
+    check_str(&release(german), &modes, "\x1b[192;39;246;0;0;1_");
+    // A named key keeps its fixed code.
+    let enter = KeyEvent { windows_vk: Some(0xC0), ..press(ENTER, NONE) };
+    check_str(&enter, &modes, "\x1b[13;28;13;1;0;1_");
 }
 
 #[test]

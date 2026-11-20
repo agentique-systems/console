@@ -2,9 +2,11 @@
 //! references)"), and one owner per store across processes.
 //!
 //! A child process opens the store and writes in a loop: blobs in one test, output lines with
-//! their acknowledged sequence and retention in the other. The parent kills it at a random
-//! moment, twenty times over, on the same store. After every kill the store must open, no row
-//! may lack its file, and everything committed must read back exactly.
+//! their acknowledged sequence and retention in the other (lines written to their chunk files
+//! before the commit, appended in place to open chunks, ADR-114). The parent kills it at a
+//! random moment, twenty times over, on the same store. After every kill the store must open,
+//! no row may lack its file or record more of it than whole frames, and everything committed
+//! must read back exactly.
 //!
 //! Every child is started by the test that holds its `Child` handle and is killed and reaped
 //! through that handle (`KillOnDrop` also on failure), so nothing outlives the test.
@@ -32,6 +34,8 @@ const SEED_ENV: &str = "CONSOLE_STORE_KILL_SEED";
 const READY_ENV: &str = "CONSOLE_STORE_KILL_READY";
 const PROBE_ENV: &str = "CONSOLE_STORE_PROBE_ROOT";
 const ROUNDS: u64 = 20;
+/// The open-chunk size of the output writer child: a new chunk every few publishes.
+const KILL_OPEN_CHUNK_BYTES: u64 = 4 * 1024;
 /// Exit code of the probe child when the store is in use by another process.
 const PROBE_BUSY: i32 = 3;
 
@@ -233,6 +237,8 @@ fn helper_kill_output_writer() {
     let mut rng = XorShift(seed | 1);
 
     let mut store = Store::open(Path::new(&root)).unwrap();
+    // Small open chunks: kills land in rollovers, renames, and reopens as well as in appends.
+    store.set_open_chunk_bytes(KILL_OPEN_CHUNK_BYTES);
     let streams = running_streams(&store);
     let mut writers: Vec<_> =
         streams.iter().map(|(_, source, _)| store.output_writer(*source).unwrap()).collect();
@@ -243,13 +249,18 @@ fn helper_kill_output_writer() {
         let pick = rng.below(streams.len() as u64) as usize;
         let (index, source, kernel) = streams[pick];
         let writer = &mut writers[pick];
-        // Mostly a few lines (the open chunk is rewritten), sometimes a burst (chunks close).
+        // Mostly a few lines (appended to the open chunk), sometimes a burst (chunks close).
         let count = if rng.below(6) == 0 { 300 + rng.below(700) } else { 1 + rng.below(30) };
         let start = writer.next_line();
         let lines: Vec<LogicalLine> = (start..start + count).map(|i| line(index, i)).collect();
         match writer.append(start, &lines) {
             Ok(_) | Err(StoreError::WriterFull { .. }) => {}
             Err(err) => panic!("append: {err}"),
+        }
+        if rng.below(2) == 0 {
+            // As the daemon does when it returns output credit: the lines go to their chunk
+            // file, unflushed and unrecorded, ahead of the commit.
+            store.write_output(writer).unwrap();
         }
         if rng.below(3) != 0 {
             // The acknowledged sequence encodes the durable line count of the stream: it

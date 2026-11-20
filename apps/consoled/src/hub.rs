@@ -27,9 +27,12 @@
 //! runs. A stop requested by a client with `force` ends the live kernel sessions first (spec
 //! §6.7) and stops once their hosts have exited.
 
+pub mod clipboard;
 pub(crate) mod durable;
 mod kernels;
+mod search;
 mod serving;
+mod workbench;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -39,7 +42,7 @@ use console_domain::ids::{KernelSessionId, PaneId, ViewId};
 use console_protocol::client::{self, OperationKey, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::handshake::DaemonInstanceId;
-use console_protocol::common::{ErrorCode, RemoteError, WireId};
+use console_protocol::common::{ErrorCode, RemoteError, WireId, pb as common_pb};
 use console_protocol::{Channel, ProtocolVersion};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -126,6 +129,15 @@ pub struct Core {
     durable: durable::DurableOperations,
     /// Every host (re)connection, once its status is handled (`crate::seam`).
     connected: broadcast::Sender<KernelSessionId>,
+    /// Per kernel session, the ordered host requests (commands and input) in plans queued on
+    /// the store thread and not carried out yet ([`Hub::submit`]). Input to a session with
+    /// none goes to its host at once instead of behind the store's whole queue, so that
+    /// output another session floods the store with does not hold typing back (spec §6.5
+    /// "other sessions are unaffected", §1.5 M-08).
+    host_order: HashMap<KernelSessionId, usize>,
+    /// OSC 52 writes: the daemon's setting, each kernel session's verdict and question, and
+    /// each client's clipboard messages (module `clipboard`).
+    clipboards: clipboard::Clipboards,
 }
 
 impl Core {
@@ -148,7 +160,23 @@ impl Core {
             stop_when_ended: false,
             durable: durable::DurableOperations::default(),
             connected: broadcast::channel(CONNECTED_CAPACITY).0,
+            host_order: HashMap::new(),
+            clipboards: clipboard::Clipboards::default(),
         }
+    }
+
+    /// The core with `policy` as the clipboard setting of every workspace (spec §12.2): the
+    /// daemon's `--clipboard`, Ask or Deny; [`ClipboardPolicy::Ask`] unless set. Only tests set
+    /// Allow.
+    ///
+    /// [`ClipboardPolicy::Ask`]: console_domain::clipboard::ClipboardPolicy::Ask
+    #[must_use]
+    pub fn with_clipboard_policy(
+        mut self,
+        policy: console_domain::clipboard::ClipboardPolicy,
+    ) -> Self {
+        self.clipboards = clipboard::Clipboards::new(policy);
+        self
     }
 
     /// The notebook.
@@ -339,6 +367,8 @@ pub struct Hub {
     /// The notebook and what serves it; `None` for a hub that only answers the daemon's own
     /// requests (its unit tests).
     core: Option<Core>,
+    /// The searches with pages on the store thread (`search`).
+    searches: search::Searches,
 }
 
 /// The two conditions the serving loop waits for.
@@ -416,8 +446,11 @@ impl Hub {
             idle_deadline,
             stop,
             core,
+            searches: search::Searches::default(),
         };
         hub.update_idle();
+        // Views closed long enough ago are deleted at the first tick (spec §3.10).
+        hub.arm_workbench();
         (hub, HubSignals { idle_deadline: idle_rx, stop: stop_rx })
     }
 
@@ -515,6 +548,7 @@ impl Hub {
         if let Some(outlet) = self.clients.remove(&conn) {
             outlet.close();
         }
+        self.searches.client_left(conn);
         if self.versions.remove(&conn).is_some() {
             self.serving_client_left(conn);
         }
@@ -700,9 +734,13 @@ impl Hub {
             Ok(Check::Repeat(answer)) => Outcome::Now(*answer, Next::Continue),
             Ok(Check::New) => {
                 let mut outcome = self.answer(conn, request_id, request);
+                // A `BUSY` answer under a plain operation ID is not remembered, so a repeat is
+                // carried out once the state allows it. A sequenced ID is remembered whatever
+                // its answer: its stream's counter moves on only so (`crate::ops`).
                 if let Outcome::Now(answer, _)
                 | Outcome::Planned(answer, _)
                 | Outcome::Stopping(answer, _) = &outcome
+                    && !(is_temporary(answer) && matches!(key, OperationKey::Unique(_)))
                 {
                     self.operations.remember(conn, key, request, answer);
                 }
@@ -732,6 +770,7 @@ impl Hub {
                 };
             }
             Request::GetPaneDraft(get) => return self.pane_draft(conn, request_id, get),
+            Request::Search(search) => return self.search(conn, request_id, search),
             _ => {}
         }
         if let Some(outcome) = self.serve_clients(conn, request_id, request) {
@@ -739,6 +778,10 @@ impl Hub {
         }
         let served =
             self.core.as_mut().and_then(|core| core.notebook.serve(request, Now::current()));
+        if matches!(request, Request::CloseView(_)) {
+            // A newly archived view is deleted after its archive time (spec §3.10).
+            self.arm_workbench();
+        }
         match served {
             Some(Ok((answer, plan))) if plan.is_empty() => Outcome::Now(answer, Next::Continue),
             Some(Ok((answer, plan))) => Outcome::Planned(answer, plan),
@@ -786,12 +829,49 @@ impl Hub {
         Outcome::Read(plan)
     }
 
+    /// Whether handling `frame` may plan work on the store thread, so that its connection must
+    /// take a place in the store's queue first. Answered under the same lock as the
+    /// [`Hub::handle`] that follows when it is `false`, so nothing changes in between.
+    ///
+    /// Only input is ever handled without a place (spec §1.5 M-08: a keystroke never waits for
+    /// a store job): input with a plain operation ID is recorded durably, a repeated one is
+    /// answered behind the queued work, and input to a session with commands or input still
+    /// queued on the store thread waits behind them (`Core::host_order`); other input plans
+    /// only effects for the host and the reply.
+    #[must_use]
+    pub fn needs_store_slot(&self, frame: &pb::ClientMessage) -> bool {
+        let Some(Request::Input(input)) = &frame.body else { return true };
+        let Some(core) = self.core.as_ref() else { return false };
+        let key = match OperationKey::from_wire(&frame.operation_id) {
+            Ok(Some(key @ OperationKey::Sequenced(_))) => key,
+            // A unique ID is recorded with the change; anything else is refused at once.
+            Ok(Some(OperationKey::Unique(_))) => return true,
+            Ok(None) | Err(_) => return false,
+        };
+        let request = Request::Input(input.clone());
+        if matches!(self.operations.peek(key, &request), Ok(Check::Repeat(_))) {
+            return true;
+        }
+        let Ok(run) = id::<console_domain::ids::RunId>("run", &input.run) else { return false };
+        core.notebook.executing(run).is_some_and(|kernel| core.host_order.contains_key(&kernel))
+    }
+
     /// Queues a plan on the store thread with `permit`, or carries out its effects at once when
-    /// it needs no store.
-    pub(crate) fn submit(&mut self, plan: Plan, permit: Option<Permit>) {
+    /// it needs no store. The ordered host requests of a queued plan are counted until they
+    /// are carried out (`Core::host_order`).
+    pub(crate) fn submit(&mut self, mut plan: Plan, permit: Option<Permit>) {
         if plan.needs_store() {
             match permit {
                 Some(permit) => {
+                    let ordered = plan.ordered_host_requests();
+                    if !ordered.is_empty()
+                        && let Some(core) = self.core.as_mut()
+                    {
+                        for kernel in &ordered {
+                            *core.host_order.entry(*kernel).or_default() += 1;
+                        }
+                        plan.effect(Effect::HostOrderDone(ordered));
+                    }
                     permit.send(plan.into_job());
                 }
                 None => {
@@ -812,6 +892,12 @@ impl Hub {
                     let _ = outlet.reply(frame);
                 }
                 Effect::Host { kernel, request } => {
+                    if matches!(request, HostRequest::Durable { .. })
+                        && let Some(core) = self.core.as_mut()
+                    {
+                        // The commit before it is durable: a flush that waited for it is due.
+                        core.notebook.durable_carried_out(kernel);
+                    }
                     let sent = self
                         .core
                         .as_ref()
@@ -824,6 +910,17 @@ impl Hub {
                 Effect::StartHost(kernel) => self.start_host(kernel, Start::Spawn),
                 Effect::Notify(done) => {
                     let _ = done.send(());
+                }
+                Effect::HostOrderDone(kernels) => {
+                    let Some(core) = self.core.as_mut() else { continue };
+                    for kernel in kernels {
+                        if let Some(queued) = core.host_order.get_mut(&kernel) {
+                            *queued = queued.saturating_sub(1);
+                            if *queued == 0 {
+                                core.host_order.remove(&kernel);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -956,5 +1053,18 @@ fn unsupported(why: &str) -> RemoteError {
     RemoteError::new(ErrorCode::Unsupported, why)
 }
 
+/// Whether an answer says only that the target's state does not allow the request now
+/// (`BUSY`): under a plain operation ID it is not remembered, so that a repeat with the same ID
+/// is carried out once the state allows it (spec §7.5).
+fn is_temporary(answer: &Answer) -> bool {
+    matches!(answer, Answer::Error(error) if error.code == common_pb::ErrorCode::Busy as i32)
+}
+
+#[cfg(test)]
+mod clipboard_tests;
+#[cfg(test)]
+mod order_tests;
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests;

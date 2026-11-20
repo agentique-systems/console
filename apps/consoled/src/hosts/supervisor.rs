@@ -7,10 +7,12 @@
 //!    runs already (a daemon restart, spec §10.4), and connects to its endpoint;
 //! 2. resumes from what the store holds (`Link::resume`) and tells the notebook, which answers
 //!    with `launch`, the end of the session, or nothing;
-//! 3. then hands every reliable host message to the notebook (with a place in the store's
-//!    queue reserved first), relays live screens to the serving layer, carries out the
-//!    notebook's requests in order (commands, acknowledgements with credit, input), and calls
-//!    the notebook's timer (flushes, escalation);
+//! 3. tells the host the daemon's verdict on its OSC 52 writes (host 1.2), then hands every
+//!    reliable host message to the notebook (with a place in the store's queue reserved
+//!    first), relays live screens and clipboard writes to the serving layer, carries out the
+//!    notebook's and the serving layer's requests in order (commands, output credit,
+//!    acknowledgements, input, clipboard verdicts), and calls the notebook's timer (flushes,
+//!    escalation);
 //! 4. ends when the host closes the connection after the end of its session, which is the
 //!    normal end once that end is acknowledged (`docs/protocols/host.md` "End of a session").
 //!
@@ -59,6 +61,10 @@ pub const RECONNECT_LIMIT: Duration = Duration::from_secs(120);
 
 /// The longest pause between two attempts to reconnect *(tunable)*.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Logged at `info` on every (re)connection to a session host, with the kernel session
+/// (`kernel_session=`) and the host protocol version both speak (`protocol=`).
+pub const CONNECTED: &str = "connected to the session host";
 
 /// What the daemon's host tasks share: who the daemon is and how hosts are started.
 #[derive(Debug, Clone)]
@@ -307,14 +313,27 @@ async fn serve(
     if let Err(error) = conn.resume(stored).await {
         return Ended::Broken(error.to_string());
     }
+    // Every connection of 1.2 hears the verdict before the host reports a write (host.md
+    // "Clipboard (1.2)"); a change after this read reaches this task as a request.
+    let verdict = lock(hub).clipboard_host_verdict(kernel);
+    if let Err(error) = conn.clipboard_verdict(verdict).await {
+        return Ended::Broken(error.to_string());
+    }
     let status = *conn.status();
+    // `negotiated` is known once the handshake is done, which `connect` waits for. A host of
+    // the build before speaks an earlier version (spec §6.8).
+    let negotiated = conn.link().negotiated().unwrap_or(console_protocol::host::V1_0);
     {
         let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
-        // `negotiated` is known once the handshake is done, which `connect` waits for.
-        let negotiated = conn.link().negotiated().unwrap_or(console_protocol::host::V1_0);
         lock(hub).host_connected(kernel, &status, negotiated, permit);
     }
-    tracing::info!(kernel_session = %kernel, resumed_from = stored, next = status.next_seq, "connected to the session host");
+    tracing::info!(
+        kernel_session = %kernel,
+        protocol = %negotiated,
+        resumed_from = stored,
+        next = status.next_seq,
+        "{CONNECTED}"
+    );
     let mut pending = Pending::default();
     loop {
         let deadline = lock(hub).host_deadline(kernel);
@@ -335,6 +354,7 @@ async fn serve(
                         let _ = asker.send(reply);
                     }
                 }
+                Ok(Some(FromHost::Clipboard(write))) => lock(hub).host_clipboard(kernel, write),
                 Ok(Some(FromHost::Status(_))) => {
                     return Ended::Broken("a second status on one connection".into());
                 }
@@ -376,6 +396,12 @@ async fn carry_out(
             }
             Ok(())
         }
+        HostRequest::Credit { credit } => {
+            if credit > 0 {
+                conn.consumed(credit).await?;
+            }
+            Ok(())
+        }
         HostRequest::Input { run, seq, event, ticket } => {
             pending.input.push_back((run, seq, event, ticket));
             pending.send_input(conn).await
@@ -392,5 +418,6 @@ async fn carry_out(
             pending.completions.insert(req, reply);
             Ok(())
         }
+        HostRequest::Clipboard(verdict) => conn.clipboard_verdict(verdict).await,
     }
 }

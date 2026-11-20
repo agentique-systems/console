@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
+use console_domain::clipboard::ClipboardWrite;
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
@@ -156,6 +157,38 @@ fn kernel_role(role: &str) -> Option<i32> {
             std::thread::sleep(Duration::from_secs(600));
             Some(0)
         }
+        // Writes the clipboard (OSC 52, selection `c`) for every line it reads: `w <text>`
+        // writes `<text>` and reports `wrote <text>`; `loop <n>` writes `n0` … `n<n-1>` at once
+        // and reports `looped <n>`. Ends at any other line or the end of input.
+        "clipboard" => {
+            let mut out = stdout.lock();
+            let started = Instant::now();
+            for line in std::io::stdin().lines() {
+                let Ok(line) = line else { break };
+                let line = line.trim_end_matches('\r');
+                let (texts, report): (Vec<String>, String) = if let Some(text) =
+                    line.strip_prefix("w ")
+                {
+                    (vec![text.to_owned()], format!("wrote {text}"))
+                } else if let Some(n) = line.strip_prefix("loop ").and_then(|n| n.parse().ok()) {
+                    ((0..n).map(|i: u32| format!("n{i}")).collect(), format!("looped {n}"))
+                } else {
+                    break;
+                };
+                if started.elapsed() > Duration::from_secs(600) {
+                    break;
+                }
+                for text in texts {
+                    if write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes())).is_err() {
+                        return Some(1);
+                    }
+                }
+                if writeln!(out, "{report}").and_then(|()| out.flush()).is_err() {
+                    return Some(1);
+                }
+            }
+            Some(0)
+        }
         // Echoes every line it reads as "got: <line>"; ends at "quit" or the end of input.
         "echo" => {
             let mut out = stdout.lock();
@@ -174,6 +207,24 @@ fn kernel_role(role: &str) -> Option<i32> {
         }
         _ => None,
     }
+}
+
+/// Standard base64 (RFC 4648 §4) of `bytes`, padded: the data of an OSC 52 write.
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let byte = |at: usize| u32::from(chunk.get(at).copied().unwrap_or(0));
+        let word = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for at in 0..4 {
+            if at <= chunk.len() {
+                out.push(char::from(ALPHABET[(word >> (18 - 6 * at) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// A detached start of `test` was refused because a job of this test process forbids
@@ -203,7 +254,7 @@ pub fn registrations(dir: &Path) -> Vec<Registration> {
 
 /// `consoled::hosts::discover` on a runtime of its own.
 pub fn discover(dir: &Path) -> Vec<Registration> {
-    runtime().block_on(consoled::hosts::discover(dir)).expect("the registry can be read")
+    runtime().block_on(consoled::hosts::discover(dir)).expect("the registry can be read").found
 }
 
 /// A channel name no other test uses.
@@ -387,6 +438,8 @@ pub struct Daemon {
     pub failed: Option<FailureReason>,
     /// Screen updates received.
     pub screens: Vec<ScreenUpdate>,
+    /// Clipboard writes received (host 1.2), in order.
+    pub clipboard: Vec<ClipboardWrite>,
     /// Do not acknowledge (a daemon whose store does not keep up).
     pub hold_acks: bool,
     /// Do not return credit (a daemon that does not flush).
@@ -423,6 +476,7 @@ impl Daemon {
             exit: None,
             failed: None,
             screens: Vec::new(),
+            clipboard: Vec::new(),
             hold_acks: false,
             hold_credit: false,
             ignore_output: false,
@@ -485,6 +539,7 @@ impl Daemon {
             FromHost::Screen(update) => self.screens.push(update),
             FromHost::InputCredit(_) => {}
             FromHost::Completions(_) => bail!("completions this daemon did not ask for"),
+            FromHost::Clipboard(write) => self.clipboard.push(write),
             FromHost::Event { seq, event, credit } => {
                 self.store(event)?;
                 self.stored = seq;

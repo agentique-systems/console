@@ -64,6 +64,22 @@ pub const NOT_GATED: &[(&str, &str, &str)] = &[
     ("windows", "vt.throughput.plain", "spread 19.4 % over 3 runs"),
     ("windows", "vt.throughput.sgr", "spread 12.7 % over 3 runs"),
     ("windows", "vt.throughput.tui", "spread 12.9 % over 3 runs"),
+    // The flood (M-08, `tests/flood.rs`): one run per platform so far, spread not measured.
+    ("linux-arm64", "M-08.flood.ingest", "spread not measured yet"),
+    ("linux-arm64", "M-08.flood.live_cell", "spread not measured yet"),
+    ("linux-arm64", "M-08.idle.live_cell", "spread not measured yet"),
+    ("linux-arm64", "M-08.stage.pty", "spread not measured yet"),
+    ("linux-arm64", "M-08.stage.host", "spread not measured yet"),
+    ("linux-arm64", "M-08.stage.store", "spread not measured yet"),
+    ("windows", "M-08.flood.ingest", "spread not measured yet"),
+    ("windows", "M-08.flood.live_cell", "spread not measured yet"),
+    ("windows", "M-08.idle.live_cell", "spread not measured yet"),
+    ("windows", "M-08.stage.pty", "spread not measured yet"),
+    ("windows", "M-08.stage.host", "spread not measured yet"),
+    ("windows", "M-08.stage.store", "spread not measured yet"),
+    ("windows", "M-05.e2e.pwsh", "one baseline run: spread not measured yet"),
+    ("windows", "M-05.e2e.winps", "one baseline run: spread not measured yet"),
+    ("windows", "M-05.e2e.gitbash", "one baseline run: spread not measured yet"),
 ];
 
 /// How long one bench target may run before it ends itself with a failure.
@@ -285,7 +301,13 @@ impl Args {
 /// measured or compared, 2 a usage error.
 #[must_use]
 pub fn main(tool: &str, groups: &[Group]) -> ExitCode {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    run(tool, groups, std::env::args().skip(1).collect())
+}
+
+/// [`main`] for a driver that has its arguments from elsewhere (a test target, which a test
+/// runner starts with arguments of its own), `raw` being what follows the program name.
+#[must_use]
+pub fn run(tool: &str, groups: &[Group], raw: Vec<String>) -> ExitCode {
     if raw.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;

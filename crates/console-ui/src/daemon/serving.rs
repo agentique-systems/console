@@ -1,29 +1,32 @@
-//! The link of a real connection (spec §7.3–§7.6): it finds where the window's surface is
-//! placed, carries the window's [`DaemonRequest`]s to the daemon through `console-client`'s typed
-//! API, and turns what arrives on the connection's event stream into [`DaemonEvent`]s.
+//! The link of a real connection (spec §7.3–§7.6): it lists the workbench, carries the window's
+//! [`DaemonRequest`]s to the daemon through `console-client`'s typed API, and turns what arrives
+//! on the connection's event stream into [`DaemonEvent`]s.
 //!
-//! `console-client` is blocking, so a connection has three threads, none of which polls:
+//! `console-client` is blocking, so a connection has four threads, none of which polls:
 //!
 //! * **events** blocks in the client's event receiver and decodes each stream message
 //!   ([`StreamMessage::decode`]); it assembles the pages of a document snapshot.
 //! * **requests** blocks in the window's request queue and performs each request in order;
-//!   answers that carry something (fetched lines, completions, history) and failures become
-//!   events.
+//!   answers that carry something (fetched lines, completions, history, drafts) and failures
+//!   become events.
 //! * **input** performs input events and resizes, in order, on their own thread, so that a key
 //!   never waits behind a fetch or a history page (spec §4.6). Input is numbered on the
 //!   connection's own stream by the client library (client protocol 2.1), and the later parts of
 //!   a paste are sent again after the daemon's `BUSY` (`PASTE_RETRY_PAUSES`).
+//! * **workbench** performs workspace, view, layout, surface, and kernel operations and lists
+//!   the workbench, in order, on their own thread: deleting a surface waits until its kernel has
+//!   ended (seconds), and no fetch or subscription waits behind it.
 //!
 //! When the window drops the link and the request queue, the request threads end and drop their
 //! clients, the connection closes, and the events thread ends with it. Nothing here stops the
-//! daemon or ends anything in it (spec §3.10).
+//! daemon or ends anything in it on its own (spec §3.10).
 //!
-//! # Where the surface is (spec §2.2, §18 Scenario A)
+//! # The workbench (spec §2.2, §18 Scenario A)
 //!
 //! A GUI's first connection to a daemon without a workspace makes the daemon create the default
 //! one: a workspace, its view, one pane, a notebook surface, and that surface's kernel. The link
-//! shows the first pane of the first open view of the first workspace (IDs are UUIDv7, so the
-//! first is the oldest), with the pane's draft, scroll anchor, and follow mode.
+//! lists everything ([`list_workbench`]) before it says anything else, so the first event of a
+//! connection is [`DaemonEvent::Workbench`].
 //!
 //! # Subscriptions the link keeps itself
 //!
@@ -31,22 +34,21 @@
 //! subscription, the link ends the connection and the window connects again, which subscribes
 //! everything afresh.
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use console_client::{
     Answer, Client, ClientError, ClientEvent, DisconnectReason, EventReceiver, PASTE_RETRY_PAUSES,
     Request, StreamMessage, Subscription,
 };
-use console_domain::ids::{DocumentId, RunId, SurfaceId, ViewId};
+use console_domain::ids::{DocumentId, RunId};
 use console_domain::input::InputEvent;
-use console_domain::workspace::{Pane, Surface, View, Workspace};
 use console_protocol::client::{SnapshotAssembler, pb};
 use console_protocol::common::convert::id;
-use console_protocol::common::{ConvertError, ErrorCode, WireId, pb as common_pb};
+use console_protocol::common::{ErrorCode, WireId, pb as common_pb};
 
 use super::link::{
     Connected, DaemonEvent, DaemonIdentity, DaemonRequest, Link, LinkFuture, OutputLines,
-    Placement, RequestKind,
+    RequestError, RequestKind, WorkbenchOp, WorkbenchReply, WorkbenchState,
 };
 
 /// Events the link holds for the window at most before its threads wait (spec §6.5): the
@@ -56,12 +58,15 @@ const EVENT_QUEUE: usize = 1024;
 /// Requests the input thread holds at most before the request thread waits.
 const INPUT_QUEUE: usize = 4096;
 
+/// Workbench requests the workbench thread holds at most before the request thread waits.
+const WORKBENCH_QUEUE: usize = 256;
+
 /// An event for the window, or why the connection ended.
 type Sent = Result<DaemonEvent, String>;
 
-/// How the placement of a connection is found: [`find_placement`], or a fixed one in tests.
-pub(super) type FindPlacement =
-    Box<dyn FnOnce(&Client) -> Result<Option<Placement>, ClientError> + Send>;
+/// How the workbench of a connection is listed: [`list_workbench`], or a fixed one in tests.
+pub(super) type ListWorkbench =
+    Arc<dyn Fn(&Client) -> Result<WorkbenchState, ClientError> + Send + Sync>;
 
 /// One connection, wrapped for the connection worker.
 pub(super) struct ServingLink {
@@ -81,30 +86,30 @@ impl Link for ServingLink {
     }
 }
 
-/// Wraps a connected client: finds the placement, subscribes kernel status, and starts the
+/// Wraps a connected client: lists the workbench, subscribes kernel status, and starts the
 /// connection's threads. Blocking: runs on the connect helper thread.
 ///
 /// # Errors
 ///
-/// A text when the placement cannot be read, kernel status cannot be subscribed, or a thread
+/// A text when the workbench cannot be listed, kernel status cannot be subscribed, or a thread
 /// cannot be started; the worker then connects again later.
-pub(super) fn attach(client: Client, find: FindPlacement) -> Result<Connected, String> {
+pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, String> {
     let info = client.daemon();
     let daemon =
         DaemonIdentity { version: info.version.clone(), instance: info.instance.to_bytes() };
     // The receiver exists before any subscription: nothing that follows one is missed.
     let source = client.events();
-    let placement =
-        find(&client).map_err(|error| format!("cannot find the notebook to show: {error}"))?;
+    let workbench = list(&client).map_err(|error| format!("cannot list the workbench: {error}"))?;
     client
         .subscribe_kernel_sessions()
         .map_err(|error| format!("cannot subscribe to kernel status: {error}"))?;
 
     let (sink, events) = async_channel::bounded(EVENT_QUEUE);
-    // The first event of every connection (`DaemonEvent::Placement`); the queue is empty.
-    let _ = sink.try_send(Ok(DaemonEvent::Placement(placement)));
+    // The first event of every connection; the queue is empty.
+    let _ = sink.try_send(Ok(DaemonEvent::Workbench(Box::new(workbench))));
     let (requests, incoming) = async_channel::bounded(super::worker::MESSAGE_QUEUE);
     let (input, input_queue) = mpsc::sync_channel(INPUT_QUEUE);
+    let (workbench_ops, workbench_queue) = mpsc::sync_channel(WORKBENCH_QUEUE);
 
     let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new()
@@ -128,20 +133,41 @@ pub(super) fn attach(client: Client, find: FindPlacement) -> Result<Connected, S
             }
         }),
     )?;
+    let (workbench_client, workbench_sink) = (client.clone(), sink.clone());
+    spawn(
+        "console-ui-workbench",
+        Box::new(move || {
+            while let Ok(request) = workbench_queue.recv() {
+                for event in perform_workbench(&workbench_client, &list, request) {
+                    if workbench_sink.send_blocking(Ok(event)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }),
+    )?;
     let request_client = client.clone();
     spawn(
         "console-ui-requests",
         Box::new(move || {
             while let Ok(request) = incoming.recv_blocking() {
-                if matches!(request, DaemonRequest::Input { .. } | DaemonRequest::Resize { .. }) {
-                    if input.send(request).is_err() {
-                        break;
+                let queued = match request {
+                    DaemonRequest::Input { .. } | DaemonRequest::Resize { .. } => {
+                        input.send(request).map_err(drop)
                     }
-                    continue;
-                }
-                if let Some(event) = perform(&request_client, request)
-                    && sink.send_blocking(Ok(event)).is_err()
-                {
+                    DaemonRequest::Refresh | DaemonRequest::Workbench { .. } => {
+                        workbench_ops.send(request).map_err(drop)
+                    }
+                    request => {
+                        if let Some(event) = perform(&request_client, request)
+                            && sink.send_blocking(Ok(event)).is_err()
+                        {
+                            break;
+                        }
+                        Ok(())
+                    }
+                };
+                if queued.is_err() {
                     break;
                 }
             }
@@ -150,12 +176,100 @@ pub(super) fn attach(client: Client, find: FindPlacement) -> Result<Connected, S
     Ok(Connected { daemon, link: Box::new(ServingLink { _client: client, events }), requests })
 }
 
+/// The error of a failed request, as the window sees it.
+fn request_error(error: &ClientError) -> RequestError {
+    RequestError { code: error.code(), message: error.to_string() }
+}
+
+/// Performs one workbench request; the events it produces, in order: the answer, then the
+/// workbench listed again when the operation calls for it ([`WorkbenchOp::refreshes_after`]).
+fn perform_workbench(
+    client: &Client,
+    list: &ListWorkbench,
+    request: DaemonRequest,
+) -> Vec<DaemonEvent> {
+    let mut events = Vec::new();
+    let refresh = match request {
+        DaemonRequest::Refresh => true,
+        DaemonRequest::Workbench { id, op } => {
+            let result = workbench_op(client, &op).map_err(|error| request_error(&error));
+            let refresh = op.refreshes_after(result.is_ok());
+            events.push(DaemonEvent::Answered { id, result });
+            refresh
+        }
+        _ => false,
+    };
+    if refresh {
+        events.push(match list(client) {
+            Ok(workbench) => DaemonEvent::Workbench(Box::new(workbench)),
+            Err(error) => {
+                DaemonEvent::Failed { request: RequestKind::Workbench, error: error.to_string() }
+            }
+        });
+    }
+    events
+}
+
+/// Carries out one workbench operation through the client's typed requests.
+fn workbench_op(client: &Client, op: &WorkbenchOp) -> Result<WorkbenchReply, ClientError> {
+    Ok(match op {
+        WorkbenchOp::CreateWorkspace { name } => {
+            WorkbenchReply::Workspace(client.create_workspace(name)?)
+        }
+        WorkbenchOp::RenameWorkspace { workspace, revision, name } => {
+            WorkbenchReply::Workspace(client.rename_workspace(*workspace, *revision, name)?)
+        }
+        WorkbenchOp::DeleteWorkspace { workspace, revision, end_kernels } => {
+            client.delete_workspace(*workspace, *revision, end_kernels)?;
+            WorkbenchReply::Done
+        }
+        WorkbenchOp::CreateView { workspace, name, layout } => {
+            WorkbenchReply::View(client.create_view(*workspace, name, layout.as_ref())?)
+        }
+        WorkbenchOp::RenameView { view, revision, name } => {
+            WorkbenchReply::View(client.rename_view(*view, *revision, name)?)
+        }
+        WorkbenchOp::CloseView { view, revision, end_kernels } => {
+            WorkbenchReply::View(client.close_view(*view, *revision, end_kernels)?)
+        }
+        WorkbenchOp::ReopenView { view, revision } => {
+            WorkbenchReply::View(client.reopen_view(*view, *revision)?)
+        }
+        WorkbenchOp::ApplyLayout { view, revision, layout } => {
+            WorkbenchReply::View(client.apply_layout(*view, *revision, layout.as_ref())?)
+        }
+        WorkbenchOp::CreateSurface { profile, title } => {
+            WorkbenchReply::Surface(client.create_surface(*profile, title)?)
+        }
+        WorkbenchOp::DeleteSurface { surface, revision, end_kernel } => {
+            client.delete_surface(*surface, *revision, *end_kernel)?;
+            WorkbenchReply::Done
+        }
+        WorkbenchOp::StartKernel { surface, size } => {
+            WorkbenchReply::Kernel(Box::new(client.start_kernel(*surface, *size)?))
+        }
+        WorkbenchOp::RestartKernel { surface, size } => {
+            WorkbenchReply::Kernel(Box::new(client.restart_kernel(*surface, *size)?))
+        }
+        WorkbenchOp::EndKernel { kernel } => {
+            client.end_kernel(*kernel)?;
+            WorkbenchReply::Done
+        }
+    })
+}
+
 /// Performs one request; what the window must hear about it, if anything.
 fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
     let failed = |request: RequestKind, error: ClientError| {
         Some(DaemonEvent::Failed { request, error: error.to_string() })
     };
     match request {
+        // Carried by the workbench thread.
+        DaemonRequest::Refresh | DaemonRequest::Workbench { .. } => None,
+        DaemonRequest::GetPaneDraft { view, pane } => match client.get_pane_draft(view, pane) {
+            Ok(draft) => Some(DaemonEvent::PaneDraft { view, pane, draft }),
+            Err(error) => failed(RequestKind::PaneDraft(pane), error),
+        },
         DaemonRequest::SubscribeDocument { document, resume_after } => {
             // What follows arrives on the event stream: snapshot pages, or the deltas after
             // `resume_after`.
@@ -163,6 +277,12 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
                 .subscribe_document(document, resume_after)
                 .err()
                 .and_then(|error| failed(RequestKind::SubscribeDocument(document), error))
+        }
+        DaemonRequest::UnsubscribeDocument(document) => {
+            if let Err(error) = client.unsubscribe_document(document) {
+                tracing::debug!(%error, "unsubscribing a document failed");
+            }
+            None
         }
         DaemonRequest::SubscribeScreen(run) => client
             .subscribe_screen(run)
@@ -203,7 +323,7 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
         DaemonRequest::Submit { document, text } => client
             .submit_command(document, &text)
             .err()
-            .and_then(|error| failed(RequestKind::Submit, error)),
+            .and_then(|error| failed(RequestKind::Submit(document), error)),
         DaemonRequest::Input { run, event } => {
             input(client, run, &event).err().and_then(|e| failed(RequestKind::Input(run), e))
         }
@@ -242,6 +362,20 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
                 Err(error) => failed(RequestKind::History(id), error),
             }
         }
+        // The reply writes nothing (client.md "Clipboard"): the settlement that follows does.
+        DaemonRequest::DecideClipboard { kernel, allow } => {
+            if let Err(error) = client.decide_clipboard(kernel, allow) {
+                tracing::debug!(%error, "a clipboard answer was refused");
+            }
+            None
+        }
+        DaemonRequest::Search { id, request } => match client.search(&request) {
+            Ok(page) => Some(DaemonEvent::SearchResults { id, page }),
+            Err(error) if error.code() == Some(ErrorCode::Busy) => {
+                Some(DaemonEvent::SearchBusy { id })
+            }
+            Err(error) => failed(RequestKind::Search(id), error),
+        },
     }
 }
 
@@ -351,133 +485,33 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
                 Translated::End("the daemon ended the kernel status subscription".to_owned())
             }
         },
+        // OSC 52 writes (spec §12.2): the window writes them or asks (`crate::clipboard`).
+        StreamMessage::Clipboard(request) => {
+            Translated::Event(Box::new(DaemonEvent::Clipboard(request)))
+        }
+        StreamMessage::ClipboardSettled(settled) => {
+            Translated::Event(Box::new(DaemonEvent::ClipboardSettled(settled)))
+        }
     }
 }
 
-/// Finds the pane the window shows: the first pane of the first open view of the first
-/// workspace, its surface, and its draft. `None` when the daemon holds no such pane.
+/// Lists the whole workbench (spec §7.3 "Queries"): every workspace with its views, open and
+/// closed, every surface, and every profile.
 ///
 /// # Errors
 ///
 /// When a request fails or an answer does not decode.
-pub(super) fn find_placement(client: &Client) -> Result<Option<Placement>, ClientError> {
-    let malformed = ClientError::Malformed;
-    let workspaces = list(|after| {
-        let request = Request::ListWorkspaces(pb::ListWorkspaces { after, limit: 0 });
-        match client.request(request)? {
-            Answer::Workspaces(page) => Ok((page.workspaces, page.more)),
-            _ => Err(unexpected()),
-        }
-    })?;
-    let Some(workspace) = workspaces.into_iter().next() else { return Ok(None) };
-    let workspace = Workspace::try_from(workspace).map_err(malformed)?;
-    let views = list(|after| {
-        let request = Request::ListViews(pb::ListViews {
-            workspace: workspace.id.to_wire(),
-            after,
-            limit: 0,
-        });
-        match client.request(request)? {
-            Answer::Views(page) => Ok((page.views, page.more)),
-            _ => Err(unexpected()),
-        }
-    })?;
-    let views: Vec<View> =
-        views.into_iter().map(View::try_from).collect::<Result<_, _>>().map_err(malformed)?;
-    let Some((view, pane)) = first_pane(&workspace, &views) else { return Ok(None) };
-    let Some(surface) = surface(client, pane.surface)? else { return Ok(None) };
-    let request =
-        Request::GetPaneDraft(pb::GetPaneDraft { view: view.to_wire(), pane: pane.id.to_wire() });
-    let draft = match client.request(request)? {
-        Answer::PaneDraft(draft) => draft.draft,
-        _ => return Err(unexpected()),
-    };
-    Ok(Some(Placement {
-        view,
-        pane: pane.id,
-        surface,
-        draft,
-        scroll: pane.scroll,
-        follow: pane.follow,
-    }))
-}
-
-/// The first pane of the first open view, in the workspace's order of views.
-fn first_pane(workspace: &Workspace, views: &[View]) -> Option<(ViewId, Pane)> {
-    let open = |id: &ViewId| views.iter().find(|view| view.id == *id && view.archived_at.is_none());
-    workspace.views.iter().filter_map(open).find_map(|view| {
-        let pane = view.layout.as_ref()?.panes().into_iter().next()?.clone();
-        Some((view.id, pane))
-    })
-}
-
-/// The surface with this ID, if the daemon holds it.
-fn surface(client: &Client, id: SurfaceId) -> Result<Option<Surface>, ClientError> {
-    let surfaces = list(|after| {
-        let request = Request::ListSurfaces(pb::ListSurfaces { after, limit: 0 });
-        match client.request(request)? {
-            Answer::Surfaces(page) => Ok((page.surfaces, page.more)),
-            _ => Err(unexpected()),
-        }
-    })?;
-    surfaces
-        .into_iter()
-        .map(Surface::try_from)
-        .find(|surface| surface.as_ref().is_ok_and(|surface| surface.id == id))
-        .transpose()
-        .map_err(ClientError::Malformed)
-}
-
-/// Every item of a paged list (client.md "Lists are paged"): `page(after)` returns one page
-/// and whether more follow; `after` is the wire ID of the last item received.
-fn list<T: HasWireId>(
-    mut page: impl FnMut(Vec<u8>) -> Result<(Vec<T>, bool), ClientError>,
-) -> Result<Vec<T>, ClientError> {
-    let mut items = Vec::new();
-    let mut after = Vec::new();
-    // Bounded: a daemon that says `more` for ever does not keep the window here.
-    for _ in 0..MAX_PAGES {
-        let (mut got, more) = page(after.clone())?;
-        let last = got.last().map(|item| item.wire_id().to_vec());
-        items.append(&mut got);
-        match last {
-            Some(last) if more => after = last,
-            _ => return Ok(items),
-        }
+pub(super) fn list_workbench(client: &Client) -> Result<WorkbenchState, ClientError> {
+    let workspaces = client.list_workspaces()?;
+    let mut views = Vec::new();
+    for workspace in &workspaces {
+        views.extend(client.list_views(workspace.id)?);
     }
-    Ok(items)
-}
-
-/// Pages of one list read at most.
-const MAX_PAGES: usize = 64;
-
-/// A listed item and its wire ID (the `after` of the next page).
-trait HasWireId {
-    fn wire_id(&self) -> &[u8];
-}
-
-impl HasWireId for common_pb::Workspace {
-    fn wire_id(&self) -> &[u8] {
-        &self.id
-    }
-}
-
-impl HasWireId for common_pb::View {
-    fn wire_id(&self) -> &[u8] {
-        &self.id
-    }
-}
-
-impl HasWireId for common_pb::Surface {
-    fn wire_id(&self) -> &[u8] {
-        &self.id
-    }
-}
-
-fn unexpected() -> ClientError {
-    ClientError::Malformed(ConvertError::Invalid {
-        field: "answer",
-        reason: "not the answer to this request".into(),
+    Ok(WorkbenchState {
+        workspaces,
+        views,
+        surfaces: client.list_surfaces()?,
+        profiles: client.list_profiles()?,
     })
 }
 

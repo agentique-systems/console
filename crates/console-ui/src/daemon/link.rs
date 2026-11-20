@@ -9,21 +9,38 @@
 //! and [`DaemonRequest`]s to it. The link translates both to and from the client protocol
 //! (`console-protocol`), so the notebook never sees an encoding.
 //!
-//! There is deliberately no request here that stops the daemon or ends a kernel: the GUI owns
-//! nothing (spec §2.2 "Clients own no state that matters", §3.10).
+//! # The workbench (spec §3.9, §3.10)
+//!
+//! The daemon sends no stream of workspace and view changes (contract C-2.1): clients list
+//! them. The link lists the whole workbench ([`WorkbenchState`]) when a connection opens, when
+//! the window asks ([`DaemonRequest::Refresh`]), and after every workbench operation
+//! ([`DaemonRequest::Workbench`]) except a layout transaction or a rename that succeeded, whose
+//! answer carries the one view or workspace that changed.
+//!
+//! Nothing ends a kernel unless the user chose it: the only requests here that end one are
+//! [`WorkbenchOp::EndKernel`], [`WorkbenchOp::RestartKernel`], and the kernels a user named in a
+//! lifecycle dialog ([`WorkbenchOp::CloseView`], [`WorkbenchOp::DeleteWorkspace`],
+//! [`WorkbenchOp::DeleteSurface`]). Closing a window, dropping an entity, or losing the
+//! connection sends none of them (spec §3.10 invariant). No request stops the daemon.
 
 use std::future::Future;
 use std::pin::Pin;
 
+use console_domain::clipboard::ClipboardRequest;
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, Snapshot};
 use console_domain::history::{HistoryEntry, HistoryQuery};
-use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId, SurfaceId, ViewId};
+use console_domain::ids::{
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
+};
 use console_domain::input::InputEvent;
-use console_domain::kernel::{KernelSessionInfo, TerminalSize};
+use console_domain::kernel::{KernelSessionInfo, Profile, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::screen::ScreenUpdate;
-use console_domain::workspace::{ScrollAnchor, Surface};
+use console_domain::search::{SearchPage, SearchRequest};
+use console_domain::workspace::{LayoutNode, ScrollAnchor, Surface, View, Workspace};
+use console_protocol::client::ClipboardSettled;
+use console_protocol::common::ErrorCode;
 
 /// A boxed future, as an object-safe trait method returns it.
 pub type LinkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -87,8 +104,8 @@ pub enum ConnectError {
     Failed(String),
 }
 
-/// Where the surface this window shows is placed (spec §2.2: workspace → view → pane →
-/// surface). The link finds it after each connect.
+/// Where the surface a notebook pane shows is placed (spec §2.2: workspace → view → pane →
+/// surface), as the window's workbench gives it to the pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     /// The view the pane belongs to.
@@ -97,13 +114,171 @@ pub struct Placement {
     pub pane: PaneId,
     /// The surface the pane shows.
     pub surface: Surface,
-    /// The pane's input draft as the daemon keeps it (`get_pane_draft`, spec §3.3); empty when
-    /// it has none.
-    pub draft: String,
     /// The pane's recorded scroll anchor (spec §2.1 "Pane", §8.2).
     pub scroll: Option<ScrollAnchor>,
     /// The pane's recorded follow mode (spec §8.2).
     pub follow: bool,
+}
+
+/// The workbench as the daemon lists it (spec §2.2, §7.3 "Queries"): every workspace, every
+/// view of each (closed ones included), every surface, and every profile, each in the daemon's
+/// order. Kernel sessions arrive by subscription ([`DaemonEvent::Kernel`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkbenchState {
+    /// The workspaces.
+    pub workspaces: Vec<Workspace>,
+    /// The views of every workspace, open and closed.
+    pub views: Vec<View>,
+    /// The surfaces.
+    pub surfaces: Vec<Surface>,
+    /// The profiles a notebook can be created from (spec §10.6).
+    pub profiles: Vec<Profile>,
+}
+
+/// One workspace, view, layout, surface, or kernel operation (spec §3.9, §3.10, §7.3). Each
+/// names its target by ID and carries the revision it is based on where the daemon checks one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkbenchOp {
+    /// Create a workspace.
+    CreateWorkspace {
+        /// Its name.
+        name: String,
+    },
+    /// Rename a workspace.
+    RenameWorkspace {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// Its revision.
+        revision: u64,
+        /// The new name.
+        name: String,
+    },
+    /// Delete a workspace and its views, ending exactly `end_kernels` (spec §3.10).
+    DeleteWorkspace {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// Its revision.
+        revision: u64,
+        /// The kernels the user chose to end.
+        end_kernels: Vec<KernelSessionId>,
+    },
+    /// Append a view to a workspace.
+    CreateView {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// The view's name.
+        name: String,
+        /// Its layout; `None` for a view without panes.
+        layout: Option<LayoutNode>,
+    },
+    /// Rename a view.
+    RenameView {
+        /// The view.
+        view: ViewId,
+        /// Its revision.
+        revision: u64,
+        /// The new name.
+        name: String,
+    },
+    /// Close (archive) a view, ending exactly `end_kernels` (spec §3.10).
+    CloseView {
+        /// The view.
+        view: ViewId,
+        /// Its revision.
+        revision: u64,
+        /// The kernels the user chose to end.
+        end_kernels: Vec<KernelSessionId>,
+    },
+    /// Reopen a closed view.
+    ReopenView {
+        /// The view.
+        view: ViewId,
+        /// Its revision.
+        revision: u64,
+    },
+    /// One layout transaction (spec §3.9).
+    ApplyLayout {
+        /// The view.
+        view: ViewId,
+        /// The revision the new layout is based on.
+        revision: u64,
+        /// The whole new layout, in canonical form; `None` leaves the view without panes.
+        layout: Option<LayoutNode>,
+    },
+    /// Create a notebook surface from a profile. Starts no kernel.
+    CreateSurface {
+        /// The profile.
+        profile: ProfileId,
+        /// The surface's title.
+        title: String,
+    },
+    /// Delete a surface with its document and history (spec §3.10, always confirmed).
+    DeleteSurface {
+        /// The surface.
+        surface: SurfaceId,
+        /// Its revision.
+        revision: u64,
+        /// Its live kernel, which the user chose to end with it.
+        end_kernel: Option<KernelSessionId>,
+    },
+    /// Start a kernel session on a surface without a live one.
+    StartKernel {
+        /// The surface.
+        surface: SurfaceId,
+        /// The terminal size; `None`: the daemon's default.
+        size: Option<TerminalSize>,
+    },
+    /// End the surface's kernel and start a new kernel session on it (spec §3.10).
+    RestartKernel {
+        /// The surface.
+        surface: SurfaceId,
+        /// The terminal size; `None`: the daemon's default.
+        size: Option<TerminalSize>,
+    },
+    /// End a kernel session (spec §3.10 "End kernel").
+    EndKernel {
+        /// The kernel session.
+        kernel: KernelSessionId,
+    },
+}
+
+impl WorkbenchOp {
+    /// Whether the window lists the workbench again after the operation's answer (see the
+    /// module documentation): every operation except a layout transaction or a rename that
+    /// succeeded.
+    #[must_use]
+    pub fn refreshes_after(&self, succeeded: bool) -> bool {
+        !(succeeded
+            && matches!(
+                self,
+                Self::ApplyLayout { .. } | Self::RenameView { .. } | Self::RenameWorkspace { .. }
+            ))
+    }
+}
+
+/// What a successful [`WorkbenchOp`] answered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkbenchReply {
+    /// The workspace as it is now.
+    Workspace(Workspace),
+    /// The view as it is now.
+    View(View),
+    /// The surface as it is now.
+    Surface(Surface),
+    /// The kernel session that was started.
+    Kernel(Box<KernelSessionInfo>),
+    /// Done; nothing to return.
+    Done,
+}
+
+/// Why a request failed: the daemon's typed error code, if it answered with one, and its text
+/// (untrusted: shown only through [`display_line`](super::display_line)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestError {
+    /// The daemon's error code (spec §7.3); `None` when the connection or the decoding failed.
+    pub code: Option<ErrorCode>,
+    /// What happened.
+    pub message: String,
 }
 
 /// Lines of one output stream, as a fetch returned them (spec §7.4 kind 2).
@@ -135,8 +310,8 @@ pub enum RequestKind {
     },
     /// A document operation (run again, interrupt).
     Document,
-    /// A command submitted from the input editor.
-    Submit,
+    /// A command submitted from the input editor to this document.
+    Submit(DocumentId),
     /// Input for this run.
     Input(RunId),
     /// Saving the pane's draft.
@@ -145,14 +320,36 @@ pub enum RequestKind {
     Complete(u64),
     /// The history query with this id.
     History(u64),
+    /// The search page with this id.
+    Search(u64),
+    /// Listing the workbench.
+    Workbench,
+    /// Reading this pane's draft.
+    PaneDraft(PaneId),
 }
 
 /// What the daemon said, as domain values (spec §7.3, §7.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DaemonEvent {
-    /// Where the surface this window shows is placed; `None` when the daemon has no view with
-    /// a pane yet. The first event of every connection.
-    Placement(Option<Placement>),
+    /// The workbench as the daemon lists it: the first event of every connection, and the
+    /// answer to [`DaemonRequest::Refresh`] and to most [`DaemonRequest::Workbench`] operations.
+    Workbench(Box<WorkbenchState>),
+    /// The answer to [`DaemonRequest::Workbench`] with this id.
+    Answered {
+        /// The request's id.
+        id: u64,
+        /// What the daemon answered.
+        result: Result<WorkbenchReply, RequestError>,
+    },
+    /// The answer to [`DaemonRequest::GetPaneDraft`]: the pane's draft, empty when it has none.
+    PaneDraft {
+        /// The view.
+        view: ViewId,
+        /// The pane.
+        pane: PaneId,
+        /// The draft.
+        draft: String,
+    },
     /// A kernel session the daemon holds, or a change of one (spec §6.6).
     Kernel(KernelSessionInfo),
     /// A whole document: after subscribing, or when the deltas since `resume_after` were not
@@ -186,6 +383,21 @@ pub enum DaemonEvent {
         /// Older entries exist.
         more: bool,
     },
+    /// The answer to [`DaemonRequest::Search`] (C-2.2 `search_results`), checked as far as it
+    /// can be without its request.
+    SearchResults {
+        /// The request's id.
+        id: u64,
+        /// The page.
+        page: SearchPage,
+    },
+    /// The daemon answered [`DaemonRequest::Search`] with `BUSY`: a newer search of the same
+    /// scope came on this connection while the page waited (client.md "Search"). Not a failure:
+    /// the page may be asked for again.
+    SearchBusy {
+        /// The request's id.
+        id: u64,
+    },
     /// A request failed; `error` is the daemon's text (untrusted, shown only bounded).
     Failed {
         /// What was asked for.
@@ -193,11 +405,34 @@ pub enum DaemonEvent {
         /// Why it failed.
         error: String,
     },
+    /// A program asked to write the clipboard (OSC 52, client protocol 2.2): write it, or with
+    /// `ask` ask the user (`crate::clipboard`).
+    Clipboard(ClipboardRequest),
+    /// The question about a kernel session's clipboard writes was answered (by any client).
+    ClipboardSettled(ClipboardSettled),
 }
 
 /// What the window asks of the daemon (spec §7.3). Every request names its target by ID.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DaemonRequest {
+    /// List the workbench again: answered with [`DaemonEvent::Workbench`].
+    Refresh,
+    /// A workspace, view, layout, surface, or kernel operation: answered with
+    /// [`DaemonEvent::Answered`] carrying `id`, then (see [`WorkbenchOp::refreshes_after`]) with
+    /// [`DaemonEvent::Workbench`].
+    Workbench {
+        /// Names the answer.
+        id: u64,
+        /// The operation.
+        op: WorkbenchOp,
+    },
+    /// Read a pane's draft: answered with [`DaemonEvent::PaneDraft`].
+    GetPaneDraft {
+        /// The view.
+        view: ViewId,
+        /// The pane.
+        pane: PaneId,
+    },
     /// Subscribe to a document's metadata; with `resume_after`, only the deltas after that
     /// sequence number (same daemon instance only, spec §7.2).
     SubscribeDocument {
@@ -206,6 +441,8 @@ pub enum DaemonRequest {
         /// The last sequence number applied, from the same daemon instance.
         resume_after: Option<u64>,
     },
+    /// End a document subscription: no pane shows the document any more.
+    UnsubscribeDocument(DocumentId),
     /// Subscribe to a running run's live screen.
     SubscribeScreen(RunId),
     /// End a live-screen subscription.
@@ -292,5 +529,21 @@ pub enum DaemonRequest {
         after: Option<RunId>,
         /// Most entries wanted.
         limit: u32,
+    },
+    /// The user's answer to the question about a kernel session's clipboard writes
+    /// (`decide_clipboard`, C-2.2, spec §12.2). What is written follows from the daemon's
+    /// [`DaemonEvent::ClipboardSettled`], never from this answer's reply.
+    DecideClipboard {
+        /// The kernel session.
+        kernel: KernelSessionId,
+        /// Allow its writes for the kernel session; `false` denies them.
+        allow: bool,
+    },
+    /// One page of a search of output (`search`, C-2.2, spec §3.8, F-019).
+    Search {
+        /// Names the answer ([`DaemonEvent::SearchResults`]).
+        id: u64,
+        /// The scope, the text, and where the page continues.
+        request: SearchRequest,
     },
 }

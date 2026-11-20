@@ -27,6 +27,8 @@ fn defaults_match_the_spec() {
     // Spec §6.1: the daemon exits after 10 minutes with no kernel sessions and no clients.
     assert_eq!(cli.idle_exit_secs, 600);
     assert_eq!(cli.log_level, LevelFilter::INFO);
+    // Spec §12.2: OSC 52 writes ask once per kernel session by default.
+    assert_eq!(cli.clipboard, ClipboardPolicy::Ask);
 }
 
 #[test]
@@ -42,6 +44,8 @@ fn every_flag_is_parsed() {
         "7",
         "--log-level",
         "debug",
+        "--clipboard",
+        "deny",
     ])
     .unwrap();
     assert_eq!(cli.channel, Channel::dev());
@@ -49,6 +53,7 @@ fn every_flag_is_parsed() {
     assert_eq!(cli.data_dir, Some(PathBuf::from("some/dir")));
     assert_eq!(cli.idle_exit_secs, 7);
     assert_eq!(cli.log_level, LevelFilter::DEBUG);
+    assert_eq!(cli.clipboard, ClipboardPolicy::Deny);
 }
 
 #[test]
@@ -57,6 +62,9 @@ fn invalid_values_are_usage_errors() {
         &["consoled", "--channel", "Not Valid"][..],
         &["consoled", "--log-level", "loud"],
         &["consoled", "--idle-exit-secs", "soon"],
+        &["consoled", "--clipboard", "sometimes"],
+        // No setting allows every write without asking (client.md "Clipboard").
+        &["consoled", "--clipboard", "allow"],
         &["consoled", "--no-such-flag"],
     ] {
         let error = Cli::try_parse_from(args).unwrap_err();
@@ -164,6 +172,7 @@ impl Setup {
             data_dir: Some(root),
             idle_exit_secs,
             log_level: LevelFilter::OFF,
+            clipboard: ClipboardPolicy::Ask,
         };
         let dirs = resolve_dirs(&cli).unwrap();
         Setup { cli, dirs, seen: Arc::new(Seen::default()), _dir: dir }

@@ -1,5 +1,5 @@
 //! Headless tests of the notebook pane against a scripted daemon (spec §3.1, §3.2, §3.4, §3.5,
-//! §5.4, §7.4, §7.6, §1.5 M-09).
+//! §5.4, §7.4, §7.6, §12.2, §1.5 M-09).
 //!
 //! The window is opened through [`open_main_window`] with a scripted connector in place of the
 //! IPC client: the real root view, connection worker and notebook pane run against
@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use console_domain::clipboard::{ClipboardRequest, ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
@@ -23,31 +24,37 @@ use console_domain::document::{Delta, Document, OutputCell, SystemNotice};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::HistoryEntry;
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId,
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
-use console_domain::input::{InputEvent, Key, KeyAction};
+use console_domain::input::{InputEvent, Key, KeyAction, NamedKey};
 use console_domain::kernel::{
     KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
 };
 use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
+use console_domain::search::{SearchPage, comes_after};
 use console_domain::time::Timestamp;
-use console_domain::workspace::Surface;
+use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
+use console_protocol::client::ClipboardSettled;
 use console_ui::cell::{CellAction, action_id};
+use console_ui::clipboard::KEY_GRACE;
+use console_ui::clipboard::bar::{ClipboardBar, bar_id};
 use console_ui::daemon::{
     ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
-    LinkFuture, OutputLines, Placement, STABLE_CONNECTION,
+    LinkFuture, OutputLines, STABLE_CONNECTION, WorkbenchState,
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
-    DRAFT_SAVE_DELAY, NotebookPane, PaneText, live_screen_id, local_time, output_id, pane_id,
+    DRAFT_SAVE_DELAY, FIND_DEBOUNCE, FIND_RETRY, NotebookPane, PaneText, find_id, live_screen_id,
+    local_time, output_id, pane_id,
 };
 use console_ui::terminal::{CellMetrics, default_terminal_font};
+use console_ui::workbench::AnswerClipboardQuestion;
 use console_ui::{AppOptions, RootView, open_main_window};
 use gpui::{
-    Bounds, Entity, Focusable, Modifiers, Pixels, TestAppContext, VisualTestContext, WindowHandle,
-    px, size,
+    Bounds, ClipboardItem, Entity, Focusable, Modifiers, Pixels, TestAppContext, VisualTestContext,
+    WindowHandle, px, size,
 };
 
 const INSTANCE: [u8; 16] = [7; 16];
@@ -75,6 +82,12 @@ struct State {
     draft: String,
     /// Commands submitted earlier, newest first.
     history: Vec<String>,
+    /// How many of the next fetches are answered with no lines (the daemon has not flushed
+    /// them yet).
+    empty_fetches: usize,
+    /// How many of the next searches are answered with `BUSY` (a newer search of the same
+    /// scope on the connection replaced them).
+    busy_searches: usize,
 }
 
 #[derive(Clone)]
@@ -123,6 +136,8 @@ impl Daemon {
             pane: PaneId::new(),
             draft: String::new(),
             history: Vec::new(),
+            empty_fetches: 0,
+            busy_searches: 0,
         })))
     }
 
@@ -168,8 +183,19 @@ impl Daemon {
                     DaemonRequest::SubscribeDocument { .. } => {
                         answers.push(DaemonEvent::Snapshot(state.document.snapshot()));
                     }
+                    DaemonRequest::GetPaneDraft { view, pane } => {
+                        answers.push(DaemonEvent::PaneDraft {
+                            view: *view,
+                            pane: *pane,
+                            draft: state.draft.clone(),
+                        });
+                    }
                     DaemonRequest::Fetch { source, first_line, max_lines } => {
-                        let lines = state.lines.get(source).cloned().unwrap_or_default();
+                        let mut lines = state.lines.get(source).cloned().unwrap_or_default();
+                        if state.empty_fetches > 0 {
+                            state.empty_fetches -= 1;
+                            lines.clear();
+                        }
                         let start = (*first_line as usize).min(lines.len());
                         let end = (start + *max_lines as usize).min(lines.len());
                         answers.push(DaemonEvent::Lines(OutputLines {
@@ -218,6 +244,24 @@ impl Daemon {
                             })
                             .collect();
                         answers.push(DaemonEvent::History { id: *id, entries, more: false });
+                    }
+                    DaemonRequest::Search { id, .. } if state.busy_searches > 0 => {
+                        state.busy_searches -= 1;
+                        answers.push(DaemonEvent::SearchBusy { id: *id });
+                    }
+                    // Every match in the lines held, in one page.
+                    DaemonRequest::Search { id, request } => {
+                        let mut matches = Vec::new();
+                        for run in state.document.runs() {
+                            let source = OutputSource::Run(run.id);
+                            let lines = state.lines.get(&source).cloned().unwrap_or_default();
+                            matches
+                                .extend(request.query.find_in_output(run.cell, source, 0, &lines));
+                        }
+                        matches.sort_by_key(|found| found.at);
+                        matches.retain(|found| comes_after(&found.at, request.after.as_ref()));
+                        let page = SearchPage { matches, next: None, unsearchable: false };
+                        answers.push(DaemonEvent::SearchResults { id: *id, page });
                     }
                     _ => {}
                 }
@@ -269,15 +313,26 @@ impl Connector for FakeConnector {
             let (requests, incoming) = async_channel::unbounded();
             let mut state = self.0.lock();
             state.connects += 1;
-            let placement = Placement {
-                view: state.view,
-                pane: state.pane,
-                surface: state.surface.clone(),
-                draft: state.draft.clone(),
-                scroll: None,
-                follow: true,
+            // One workspace whose view shows the surface in one pane (spec §2.2).
+            let pane =
+                Pane { id: state.pane, surface: state.surface.id, scroll: None, follow: true };
+            let mut workspace =
+                Workspace::new(WorkspaceId::new(), "Default".to_owned(), Vec::new()).unwrap();
+            let view = View::new(
+                state.view,
+                workspace.id,
+                "Main".to_owned(),
+                Some(LayoutNode::single(pane)),
+            )
+            .unwrap();
+            workspace.views.push(view.id);
+            let workbench = WorkbenchState {
+                workspaces: vec![workspace],
+                views: vec![view],
+                surfaces: vec![state.surface.clone()],
+                profiles: Vec::new(),
             };
-            events.try_send(Ok(DaemonEvent::Placement(Some(placement)))).expect("unbounded");
+            events.try_send(Ok(DaemonEvent::Workbench(Box::new(workbench)))).expect("unbounded");
             events.try_send(Ok(DaemonEvent::Kernel(state.kernel.clone()))).expect("unbounded");
             state.events = Some(events);
             state.requests = Some(incoming);
@@ -341,7 +396,9 @@ fn settle(cx: &mut VisualTestContext, daemon: &Daemon) {
 }
 
 fn shown(window: WindowHandle<RootView>, cx: &VisualTestContext) -> PaneText {
-    window.read_with(cx, |root, cx| root.pane().read(cx).shown().clone()).expect("open")
+    window
+        .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).shown().clone())
+        .expect("open")
 }
 
 fn bounds_of(cx: &mut VisualTestContext, id: String) -> Option<Bounds<Pixels>> {
@@ -392,8 +449,16 @@ fn the_pane_shows_the_surface_its_kernel_and_finished_output(cx: &mut TestAppCon
     let (resizes, others): (Vec<DaemonRequest>, Vec<DaemonRequest>) = daemon
         .received()
         .into_iter()
+        .filter(|request| !matches!(request, DaemonRequest::GetPaneDraft { .. }))
         .partition(|request| matches!(request, DaemonRequest::Resize { claim: false, .. }));
     assert_eq!(resizes.len(), 1, "{resizes:?}");
+    // The pane's draft is asked for once (spec §3.3).
+    let drafts = daemon
+        .received()
+        .into_iter()
+        .filter(|request| matches!(request, DaemonRequest::GetPaneDraft { .. }))
+        .count();
+    assert_eq!(drafts, 1);
     assert_eq!(
         others,
         [
@@ -564,7 +629,9 @@ fn the_terminal_size_follows_the_pane(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
     let (window, mut cx) = open(cx, &daemon);
     let size_now = |cx: &VisualTestContext| {
-        window.read_with(cx, |root, cx| root.pane().read(cx).terminal_size()).unwrap()
+        window
+            .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).terminal_size())
+            .unwrap()
     };
     let wide = size_now(&cx).expect("measured once the pane was painted");
 
@@ -629,7 +696,9 @@ fn an_idle_pane_renders_no_frame(cx: &mut TestAppContext) {
         .unwrap();
     let (window, mut cx) = open(cx, &daemon);
     let renders = |cx: &VisualTestContext| {
-        window.read_with(cx, |root, cx| root.pane().read(cx).render_count()).unwrap()
+        window
+            .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).render_count())
+            .unwrap()
     };
     let before = renders(&cx);
     for _ in 0..100 {
@@ -657,6 +726,7 @@ fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppCont
                     | DaemonRequest::SubscribeScreen(_)
                     | DaemonRequest::Fetch { .. }
                     | DaemonRequest::Resize { .. }
+                    | DaemonRequest::GetPaneDraft { .. }
             ),
             "{request:?}"
         );
@@ -668,7 +738,7 @@ fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppCont
 // --- the input editor and the keyboard focus (spec §3.3, §3.5, §8.3) ------------------------------
 
 fn pane_of(window: WindowHandle<RootView>, cx: &VisualTestContext) -> Entity<NotebookPane> {
-    window.read_with(cx, |root, _| root.pane().clone()).expect("open")
+    window.read_with(cx, |root, _| root.pane().cloned().expect("a pane")).expect("open")
 }
 
 /// Which of the editor and the live cell has the keyboard focus.
@@ -824,4 +894,485 @@ fn completion_and_history_come_from_the_daemon(cx: &mut TestAppContext) {
     settle(&mut cx, &daemon);
     assert!(daemon.received().iter().any(|r| matches!(r, DaemonRequest::QueryHistory { .. })));
     assert_eq!(editor_text(&pane, &mut cx), "cargo build");
+}
+
+/// Spec §3.8, F-019: Ctrl+F finds in the surface, through output no client has loaded. The
+/// pane goes to the first match, in the hidden middle of a collapsed output, and fetches the
+/// lines there; the bar says where it stands; Escape closes it and gives the keyboard back to
+/// the input editor.
+#[gpui::test]
+fn find_goes_to_a_match_in_output_not_loaded(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let lines: Vec<String> = (0..3_000)
+        .map(|n| if n == 2_500 { format!("{n} the NEEDLE") } else { format!("{n} hay") })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (_cell, run) = daemon.command("cat big.log", &lines);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let source = OutputSource::Run(run);
+    let fetched = |daemon: &Daemon, line: u64| {
+        daemon.received().iter().any(|request| {
+            matches!(request, DaemonRequest::Fetch { source: s, first_line, max_lines }
+                if *s == source && (*first_line..first_line + u64::from(*max_lines)).contains(&line))
+        })
+    };
+    assert!(!fetched(&daemon, 2_500), "collapsed (spec §3.4): the middle is not loaded");
+
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("needle");
+    settle(&mut cx, &daemon);
+    assert!(
+        !daemon.received().iter().any(|request| matches!(request, DaemonRequest::Search { .. })),
+        "nothing is asked before the text has rested"
+    );
+    cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    let searches = daemon
+        .received()
+        .iter()
+        .filter(|request| matches!(request, DaemonRequest::Search { .. }))
+        .count();
+    assert_eq!(searches, 1, "typing a word asks once");
+    assert!(daemon.received().iter().any(|request| matches!(
+        request,
+        DaemonRequest::Search { request, .. }
+            if request.query.text == "needle" && request.query.ignore_case
+    )));
+    assert!(fetched(&daemon, 2_500), "the pane went to the match and fetched its line");
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "1 of 1: 2500 the NEEDLE", "where it is, and its line");
+    painted(&mut cx, find_id::BAR.to_owned());
+
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert_eq!(cx.update(|_, cx| pane.read(cx).find_status(cx)), None);
+    assert_eq!(focus(&pane, &mut cx), (true, false), "the editor has the keyboard again");
+}
+
+/// M2-05 round 2, decision 3: a find whose page the daemon answers with `BUSY` (a newer search
+/// of the same scope on the connection, from another pane) is not a failure: the bar keeps
+/// searching and asks for the page again after a moment.
+#[gpui::test]
+fn a_find_answered_busy_asks_again_and_never_fails(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_cell, run) = daemon.command("cat small.log", &["one", "the NEEDLE", "three"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    daemon.lock().busy_searches = 2;
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let searches = |daemon: &Daemon| {
+        daemon.received().iter().filter(|r| matches!(r, DaemonRequest::Search { .. })).count()
+    };
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("needle");
+    cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(searches(&daemon), 1);
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "Searching…", "BUSY is not a failure");
+    for asked in 2..=3 {
+        cx.executor().advance_clock(FIND_RETRY + Duration::from_millis(20));
+        settle(&mut cx, &daemon);
+        assert_eq!(searches(&daemon), asked, "the same page again after a moment");
+    }
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "1 of 1: the NEEDLE");
+}
+
+/// Spec §8.5, Scenario A: the daemon announced the lines of a finished run a moment before it
+/// could serve them. The pane asks again after its retry delay, so the cell's output is not left
+/// with blank rows (on screen and for UI Automation).
+#[gpui::test]
+fn lines_that_were_not_there_yet_are_asked_for_again(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (cell, run) = daemon.command("git status", &["On branch master", "", "No commits yet"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    daemon.lock().empty_fetches = 1;
+    let (_window, mut cx) = open(cx, &daemon);
+    let fetches = |daemon: &Daemon| {
+        daemon.received().iter().filter(|r| matches!(r, DaemonRequest::Fetch { .. })).count()
+    };
+    assert_eq!(fetches(&daemon), 1, "the first answer came back empty");
+
+    cx.executor()
+        .advance_clock(console_ui::notebook::FETCH_RETRY_DELAY + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(fetches(&daemon), 2, "asked again once the retry is due");
+    assert!(daemon.received().contains(&DaemonRequest::Fetch {
+        source: OutputSource::Run(run),
+        first_line: 0,
+        max_lines: 3
+    }));
+    painted(&mut cx, output_id(cell, 0));
+    // Nothing more is asked: the lines are cached.
+    cx.executor().advance_clock(console_ui::notebook::FETCH_RETRY_DELAY * 4);
+    settle(&mut cx, &daemon);
+    assert_eq!(fetches(&daemon), 2);
+}
+
+// --- a program's clipboard write (spec §12.2; client.md "Clipboard") --------------------------------
+
+fn clip_request(daemon: &Daemon, run: Option<RunId>, text: &str, ask: bool) -> ClipboardRequest {
+    let state = daemon.lock();
+    ClipboardRequest {
+        kernel_session: state.kernel.id,
+        surface: state.surface.id,
+        write: ClipboardWrite { run, clipboard: true, primary: false, text: text.into() },
+        ask,
+    }
+}
+
+fn clip_settled(daemon: &Daemon, verdict: ClipboardVerdict) -> ClipboardSettled {
+    ClipboardSettled { kernel_session: daemon.lock().kernel.id, verdict }
+}
+
+/// The answers the window sent: `allow` of each `decide_clipboard`.
+fn clip_answers(daemon: &Daemon) -> Vec<bool> {
+    daemon
+        .received()
+        .into_iter()
+        .filter_map(|request| match request {
+            DaemonRequest::DecideClipboard { allow, .. } => Some(allow),
+            _ => None,
+        })
+        .collect()
+}
+
+fn clipboard_text(cx: &VisualTestContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+fn clipboard_bar(
+    window: WindowHandle<RootView>,
+    cx: &VisualTestContext,
+) -> Option<Entity<ClipboardBar>> {
+    window
+        .read_with(cx, |root, _| root.clipboard_bars().next().map(|(_, bar)| bar.clone()))
+        .expect("open")
+}
+
+/// Spec §12.2: the question is a bar in the notebook's pane that never takes the keyboard
+/// focus. Keys typed into the live cell while it appears go to the program, and none of them,
+/// Tab, Enter, or Alt+A, answers it. It names the notebook and the command that was running,
+/// not as the one that asked, and shows the program's text framed and plain.
+#[gpui::test]
+fn a_clipboard_question_never_takes_the_focus_and_type_ahead_never_answers(
+    cx: &mut TestAppContext,
+) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let (cell, run) = (CellId::new(), RunId::new());
+    let kernel = daemon.lock().kernel.id;
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> ")]));
+    daemon
+        .change(|d| d.append_command(cell, run, kernel, "python".into(), RunOrigin::User).unwrap());
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true), "the live cell has the keyboard");
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "secret\u{1b}[2J", true)));
+    settle(&mut cx, &daemon);
+    painted(&mut cx, bar_id::BAR.to_owned());
+    painted(&mut cx, bar_id::TEXT.to_owned());
+    painted(&mut cx, bar_id::ALLOW.to_owned());
+    assert_eq!(focus(&pane, &mut cx), (false, true), "the question takes no focus");
+    let bar = clipboard_bar(window, &cx).expect("a bar");
+    let (headline, preview) =
+        cx.update(|_, cx| (bar.read(cx).headline().to_owned(), bar.read(cx).preview().to_owned()));
+    assert!(headline.contains("(while \u{201c}python\u{201d} was running)"), "{headline}");
+    assert!(headline.starts_with("A program in"), "{headline}");
+    assert_eq!(preview, "secret⟨U+001B⟩[2J");
+
+    // Typed ahead: everything goes to the program; nothing answers.
+    cx.simulate_keystrokes("tab enter alt-a enter a");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.simulate_keystrokes("alt-a enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "no answer from type-ahead");
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("before"));
+    let enter_to_program = daemon.received().iter().any(|request| {
+        matches!(
+            request,
+            DaemonRequest::Input { run: to, event: InputEvent::Key(key) }
+                if *to == run && key.key == Key::Named(NamedKey::Enter)
+        ) || matches!(
+            request,
+            DaemonRequest::Input { run: to, event: InputEvent::Text(text) }
+                if *to == run && text.contains('\r')
+        )
+    });
+    assert!(enter_to_program, "the keys went to the program");
+    assert!(clipboard_bar(window, &cx).is_some(), "the question waits");
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+}
+
+/// Spec §12.2: a keyboard user reaches the question on purpose (Shift+F6). Then nothing
+/// answers within the grace time; Tab answers nothing and keeps the focus; Enter denies; only
+/// Alt+A (or a click) allows. The window writes the clipboard only when the daemon sends the
+/// allowed write, never on its own answer; another window's answer closes the question.
+#[gpui::test]
+fn the_focused_question_answers_only_deliberate_keys(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "one", true)));
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (true, false), "no focus taken");
+    let bar_focused = |cx: &mut VisualTestContext| {
+        let bar = clipboard_bar(window, cx).expect("a bar");
+        cx.update(|window, cx| bar.read(cx).focus_handle(cx).is_focused(window))
+    };
+
+    cx.simulate_keystrokes("shift-f6");
+    settle(&mut cx, &daemon);
+    assert!(bar_focused(&mut cx), "Shift+F6 from the pane reaches the question");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "too soon after the focus");
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_keystrokes("tab");
+    settle(&mut cx, &daemon);
+    assert!(bar_focused(&mut cx), "Tab answers nothing and keeps the focus");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [false], "Tab, Enter: Deny");
+    assert!(clipboard_bar(window, &cx).is_none());
+    assert_eq!(focus(&pane, &mut cx), (true, false), "the focus goes back to the pane");
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "two", true)));
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("shift-f6");
+    settle(&mut cx, &daemon);
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_keystrokes("alt-a");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [false, true], "Alt+A allows");
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("before"), "nothing on its own answer");
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "two", false)));
+    daemon.say(DaemonEvent::ClipboardSettled(clip_settled(&daemon, ClipboardVerdict::Allow)));
+    settle(&mut cx, &daemon);
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("two"), "the allowed write, as it came");
+
+    // The action *Answer clipboard question* reaches it too. Another window answered: the bar
+    // closes, nothing is written, and the focus goes back to the pane.
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "three", true)));
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    cx.dispatch_action(AnswerClipboardQuestion);
+    settle(&mut cx, &daemon);
+    assert!(bar_focused(&mut cx), "the action reaches the question");
+    daemon.say(DaemonEvent::ClipboardSettled(clip_settled(&daemon, ClipboardVerdict::Deny)));
+    settle(&mut cx, &daemon);
+    assert!(clipboard_bar(window, &cx).is_none());
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    // A click on Deny answers too.
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "four", true)));
+    settle(&mut cx, &daemon);
+    let deny = painted(&mut cx, bar_id::DENY.to_owned());
+    cx.simulate_click(deny.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [false, true, false]);
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("two"));
+}
+
+/// Spec §12.2: a click on *Allow* answers only when the bar stood still for the grace time:
+/// not right after it appeared, not right after its text changed. A click on the bar never
+/// moves the keyboard focus, and Alt+A without a deliberate focus goes to the program.
+#[gpui::test]
+fn a_click_allows_only_after_the_bar_stood_still(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    // A press on an inactive window never counts (see the next test).
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let (cell, run) = (CellId::new(), RunId::new());
+    let kernel = daemon.lock().kernel.id;
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> ")]));
+    daemon
+        .change(|d| d.append_command(cell, run, kernel, "python".into(), RunOrigin::User).unwrap());
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "one", true)));
+    settle(&mut cx, &daemon);
+    let allow = painted(&mut cx, bar_id::ALLOW.to_owned());
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "right after it appeared");
+    assert_eq!(focus(&pane, &mut cx), (false, true), "a click moves no focus");
+    let headline = painted(&mut cx, bar_id::HEADLINE.to_owned());
+    cx.simulate_click(headline.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true), "not even to the bar");
+
+    // New text starts the grace time again.
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "two", true)));
+    settle(&mut cx, &daemon);
+    let allow = painted(&mut cx, bar_id::ALLOW.to_owned());
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "right after the text changed");
+
+    // Alt+A without a deliberate focus is the program's.
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_keystrokes("alt-a");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new());
+
+    // The bar stood still: a click on Allow allows.
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [true]);
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("before"), "nothing on its own answer");
+    assert!(clipboard_bar(window, &cx).is_none());
+}
+
+/// Spec §12.2, §3.1: Ctrl+Shift+F6 from a running program moves the focus to the question and
+/// answers nothing; Alt+A after the grace time allows. With no question it is the program's.
+#[gpui::test]
+fn ctrl_shift_f6_reaches_the_question_from_a_running_program(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let (cell, run) = (CellId::new(), RunId::new());
+    let kernel = daemon.lock().kernel.id;
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> ")]));
+    daemon
+        .change(|d| d.append_command(cell, run, kernel, "python".into(), RunOrigin::User).unwrap());
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+    // Presses of F6 the program got.
+    let inputs = |daemon: &Daemon| {
+        daemon
+            .received()
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    DaemonRequest::Input { run: to, event: InputEvent::Key(key) }
+                        if *to == run
+                            && key.key == Key::Function(6)
+                            && key.action == KeyAction::Press
+                )
+            })
+            .count()
+    };
+    let before = inputs(&daemon);
+    cx.simulate_keystrokes("ctrl-shift-f6");
+    settle(&mut cx, &daemon);
+    assert!(inputs(&daemon) > before, "no question: the key is the program's");
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "live", true)));
+    settle(&mut cx, &daemon);
+    let before = inputs(&daemon);
+    cx.simulate_keystrokes("ctrl-shift-f6");
+    settle(&mut cx, &daemon);
+    let bar = clipboard_bar(window, &cx).expect("a bar");
+    assert!(cx.update(|window, cx| bar.read(cx).focus_handle(cx).is_focused(window)));
+    assert_eq!(inputs(&daemon), before, "the program got nothing");
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "moving the focus answers nothing");
+    cx.simulate_keystrokes("alt-a");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "within the grace time");
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_keystrokes("alt-a");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [true]);
+    assert_eq!(focus(&pane, &mut cx), (false, true), "the focus goes back to the program");
+}
+
+/// Spec §12.2: the window becoming active starts the grace time again. A press while another
+/// window is active, or the press that activates this one, never allows.
+#[gpui::test]
+fn a_press_that_activates_the_window_never_allows(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_, mut cx) = open(cx, &daemon);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx, &daemon);
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "one", true)));
+    settle(&mut cx, &daemon);
+    let allow = painted(&mut cx, bar_id::ALLOW.to_owned());
+
+    // Another window is active: a press on Allow, long after the bar appeared, counts not.
+    cx.deactivate_window();
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "an inactive window");
+
+    // The press that activates the window: the activation comes first and starts the grace
+    // time again.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "the activating press");
+
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [true]);
+}
+
+/// Spec §12.2, §5.4: while a bar is shown, the output keeps clear of it. The terminal is made
+/// to fit above the bar, so a full-screen program's last row, with its cursor, stays in
+/// sight; the bar itself does not move.
+#[gpui::test]
+fn the_live_cursor_row_stays_above_the_bar(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_, run) = daemon.command("nvim notes.txt", &[]);
+    daemon.lock().screens.insert(run, screen(run, 40, 10, true, &[(0, "~")]));
+    let (window, mut cx) = open(cx, &daemon);
+    let size_now = |cx: &VisualTestContext| {
+        window
+            .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).terminal_size())
+            .unwrap()
+            .expect("measured once the pane was painted")
+    };
+    // The program fills the terminal it is given; its cursor is on the last row.
+    let fill = |size: TerminalSize| {
+        let last = size.rows() - 1;
+        let mut update = screen(run, size.cols(), size.rows(), true, &[(last, "last row")]);
+        update.cursor.row = last;
+        update.cursor.visible = true;
+        DaemonEvent::Screen(update)
+    };
+    let before = size_now(&cx);
+    daemon.say(fill(before));
+    settle(&mut cx, &daemon);
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "x", true)));
+    settle(&mut cx, &daemon);
+    let bar = painted(&mut cx, bar_id::BAR.to_owned());
+    let after = size_now(&cx);
+    assert!(after.rows() < before.rows(), "{after:?} vs {before:?}");
+    daemon.say(fill(after));
+    settle(&mut cx, &daemon);
+    let live = painted(&mut cx, live_screen_id(run));
+    assert!(live.bottom() <= bar.top(), "the last row {live:?} is under the bar {bar:?}");
+    assert_eq!(painted(&mut cx, bar_id::BAR.to_owned()), bar, "the bar does not move");
 }

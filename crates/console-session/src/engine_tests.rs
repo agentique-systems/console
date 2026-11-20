@@ -83,6 +83,8 @@ struct World {
     /// Bytes written to the pseudoterminal for input.
     written: Vec<u8>,
     writes: VecDeque<WriteCredit>,
+    /// Clipboard writes the daemon received.
+    clipboard: Vec<ClipboardWrite>,
     pty: Vec<u8>,
     fed: usize,
     /// The pseudoterminal's output ended.
@@ -162,6 +164,7 @@ impl World {
             screens: 0,
             written: Vec::new(),
             writes: VecDeque::new(),
+            clipboard: Vec::new(),
             pty,
             fed: 0,
             closed: false,
@@ -194,9 +197,14 @@ impl World {
     /// A new daemon process connects and is accepted: the old connection's messages in flight
     /// are gone.
     fn reconnect_without_resuming(&mut self) {
+        self.reconnect_as(identity());
+    }
+
+    /// [`World::reconnect_without_resuming`] with a daemon of `identity`.
+    fn reconnect_as(&mut self, identity: DaemonIdentity) {
         self.to_daemon.clear();
         self.to_host.clear();
-        let (link, verdict) = self.answer_hello(identity());
+        let (link, verdict) = self.answer_hello(identity);
         verdict.expect("a daemon of the host's channel is accepted");
         self.link = link;
         self.daemon_gone = false;
@@ -322,6 +330,7 @@ impl World {
                 Some(FromHost::Screen(_)) => self.screens += 1,
                 Some(FromHost::InputCredit(_)) => {}
                 Some(FromHost::Completions(_)) => panic!("completions this daemon did not ask for"),
+                Some(FromHost::Clipboard(write)) => self.clipboard.push(write),
                 Some(FromHost::Event { seq, event, credit }) => {
                     self.store_event(seq, event);
                     self.store.stored_through = seq;
@@ -402,6 +411,13 @@ impl World {
                 | Action::Type(_) => {}
             }
         }
+    }
+
+    /// The daemon tells the host its clipboard verdict, and everything settles.
+    fn clipboard_verdict(&mut self, verdict: ClipboardVerdict) {
+        self.link.clipboard_verdict(verdict).unwrap();
+        self.pump_daemon();
+        self.settle();
     }
 
     fn complete_writes(&mut self) {
@@ -1108,6 +1124,332 @@ fn a_resize_reaches_the_pseudoterminal_and_the_status() {
     assert_eq!(world.engine.emulator().unwrap().size(), (100, 40));
 }
 
+/// What a program sets before it asks in the tests below: a title and an icon name that are
+/// shell commands, colours, the pen, a scroll region, and the cursor at row 5, column 10.
+const PROGRAM_STATE: &[u8] = b"\x1b]2;$(touch /tmp/pwned)\x07\x1b]1;rm -rf ~\x07\
+    \x1b]4;1;rgb:12/34/56\x07\x1b]10;#123456\x07\x1b[1;38;2;1;2;3m\x1b[2;20r\x1b[5;10H";
+
+/// Spec §12.2, §15.2, Scenario O: the bytes the engine writes to the pseudoterminal for every
+/// query of the policy table (`console_terminal` `replies.rs`): numbers and fixed text only,
+/// nothing a program set, and in order.
+#[test]
+fn queries_are_answered_with_fixed_text_and_numbers_only() {
+    let answered: &[(&[u8], &[u8])] = &[
+        (b"\x1b[c", b"\x1b[?62;22c"),
+        (b"\x1b[>c", b"\x1b[>1;0;0c"),
+        (b"\x1b[=c", b"\x1bP!|00000000\x1b\\"),
+        (b"\x1b[5n", b"\x1b[0n"),
+        (b"\x1b[6n", b"\x1b[5;10R"),
+        (b"\x1b[?6n", b"\x1b[?5;10;1R"),
+        (b"\x1b[?2004$p", b"\x1b[?2004;2$y"),
+        (b"\x1b[?u", b"\x1b[?0u"),
+    ];
+    let unanswered: &[&[u8]] = &[
+        b"\x1b[21t",
+        b"\x1b[20t",
+        b"\x1b[14t",
+        b"\x1b[18t",
+        b"\x1bP$qm\x1b\\",
+        b"\x1bP$qr\x1b\\",
+        b"\x1bP+q544e\x1b\\",
+        b"\x1b]4;1;?\x1b\\",
+        b"\x1b]10;?\x07",
+        b"\x1b]11;?\x07",
+        b"\x1b]52;c;?\x07",
+        b"\x1b]52;;?\x1b\\",
+        b"\x1b]5522;type=read\x07",
+        b"\x05",
+        b"\x1b_Gi=1,a=q;AAAA\x1b\\",
+    ];
+    let mut pty = PROGRAM_STATE.to_vec();
+    let mut expected = Vec::new();
+    for (index, (query, reply)) in answered.iter().enumerate() {
+        pty.extend_from_slice(query);
+        expected.extend_from_slice(reply);
+        // An unanswered query between every two answered ones: nothing of it in between.
+        pty.extend_from_slice(unanswered[index % unanswered.len()]);
+    }
+    for query in unanswered {
+        pty.extend_from_slice(query);
+    }
+    pty.extend_from_slice(b"\x1b[>q");
+    expected.extend_from_slice(
+        format!("\x1bP>|Console {}\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes(),
+    );
+    let mut world = World::new(pty);
+    world.connect(true, true);
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert_eq!(world.written.escape_ascii().to_string(), expected.escape_ascii().to_string());
+    assert!(world.clipboard.is_empty(), "a clipboard read is no request");
+}
+
+/// The text a test's `OSC 52` writes, base64-encoded: "hello".
+const HELLO: &str = "aGVsbG8=";
+
+/// A write of the test's kernel's run, as the daemon receives it.
+fn clipboard_write(world: &World, clipboard: bool, primary: bool, text: &str) -> ClipboardWrite {
+    ClipboardWrite { run: Some(world.run), clipboard, primary, text: text.into() }
+}
+
+/// Spec §5.6, §12.2, host.md "Clipboard (1.2)": an OSC 52 read is never answered. A write waits
+/// for the daemon's verdict on the connection: held until one arrives; on undecided it is the
+/// question, and only the latest later write is held (whole even when it spans many reads);
+/// on allow the held write goes, then every later one; after deny none. Nothing of it reaches
+/// the emulator, and nothing is written to the pseudoterminal.
+#[test]
+fn clipboard_reads_are_denied_and_writes_wait_for_the_daemons_verdict() {
+    let mut world = World::new(format!("\x1b]52;c;?\x07\x1b]52;c;{HELLO}\x07").into_bytes());
+    world.connect(true, true);
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert!(world.clipboard.is_empty(), "no verdict heard on this connection yet");
+    assert_eq!(world.engine.clipboard.held(), Some(&clipboard_write(&world, true, false, "hello")));
+
+    world.clipboard_verdict(ClipboardVerdict::Undecided);
+    assert_eq!(world.clipboard, [clipboard_write(&world, true, false, "hello")], "the question");
+    // While the question is open: a long write spans many reads and is held whole; a later one
+    // replaces it; nothing more is reported.
+    let long = "QUFB".repeat(150_000);
+    world.pty.extend_from_slice(format!("\x1b]52;p;{long}\x1b\\").as_bytes());
+    world.run_out();
+    let held = clipboard_write(&world, false, true, &"A".repeat(450_000));
+    assert_eq!(world.engine.clipboard.held(), Some(&held));
+    world.pty.extend_from_slice(b"\x1b]52;c;c2Vjb25k\x07");
+    world.run_out();
+    assert_eq!(
+        world.engine.clipboard.held(),
+        Some(&clipboard_write(&world, true, false, "second"))
+    );
+    assert_eq!(world.clipboard.len(), 1, "one question until the verdict");
+
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    assert_eq!(world.engine.clipboard.held(), None);
+    world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07").as_bytes());
+    world.run_out();
+    assert_eq!(
+        world.clipboard[1..],
+        [
+            clipboard_write(&world, true, false, "second"),
+            clipboard_write(&world, true, false, "hello")
+        ],
+        "the held write, then every write"
+    );
+
+    world.clipboard_verdict(ClipboardVerdict::Deny);
+    let count = world.clipboard.len();
+    world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;?\x07").as_bytes());
+    // Longer than the limit: dropped whole by the scanner, never shown.
+    let over = "QUFB".repeat(osc::CLIPBOARD_OSC_LIMIT / 4 + 1);
+    world.pty.extend_from_slice(format!("\x1b]52;c;{over}\x07after").as_bytes());
+    world.run_out();
+    assert_eq!(world.clipboard.len(), count, "denied: nothing is passed on");
+    assert!(world.written.is_empty(), "nothing is ever answered");
+    assert_eq!(world.engine.scanner.buffered(), 0);
+    let screen: Vec<String> =
+        (0..24).map(|row| world.engine.emulator().unwrap().row(row).text).collect();
+    assert!(screen.iter().any(|row| row == "after"), "{screen:?}");
+    assert!(!screen.iter().any(|row| row.contains("QUFB")), "nothing of it is shown");
+}
+
+/// Host.md "Clipboard (1.2)": a deny drops the held write and every later one; a verdict that
+/// comes before any write (the daemon's setting) holds from the start. The host keeps no
+/// verdict across connections: after a new daemon connects (a restart, which asks again)
+/// writes are held until it tells its verdict, and a write let through but not sent when the
+/// connection ended waits for that verdict too.
+#[test]
+fn a_deny_drops_the_held_write_and_a_new_connection_forgets_the_verdict() {
+    let two = format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;c2Vjb25k\x07");
+    let mut world = World::new(two.clone().into_bytes());
+    world.connect(true, true);
+    world.clipboard_verdict(ClipboardVerdict::Undecided);
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert_eq!(world.clipboard, [clipboard_write(&world, true, false, "hello")]);
+    assert!(world.engine.clipboard.held().is_some());
+    world.clipboard_verdict(ClipboardVerdict::Deny);
+    assert_eq!(world.engine.clipboard.held(), None);
+    world.pty.extend_from_slice(two.as_bytes());
+    world.run_out();
+    assert_eq!(world.clipboard.len(), 1, "nothing after the deny");
+
+    // A new daemon: the deny is forgotten; the write waits for its verdict, which allows.
+    world.connect(true, false);
+    world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07").as_bytes());
+    world.run_out();
+    assert_eq!(world.clipboard.len(), 1, "no verdict heard on the new connection");
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    assert_eq!(world.clipboard[1..], [clipboard_write(&world, true, false, "hello")]);
+
+    // Let through, then the connection ends before it is sent: it waits for the next verdict.
+    world.pty.extend_from_slice(b"\x1b]52;c;c2Vjb25k\x07");
+    world.feed(64 * 1024);
+    assert!(!world.engine.clipboard_out.is_empty(), "let through, not sent");
+    world.connect(true, false);
+    assert_eq!(
+        world.engine.clipboard.held(),
+        Some(&clipboard_write(&world, true, false, "second"))
+    );
+    assert_eq!(world.clipboard.len(), 2);
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    assert_eq!(world.clipboard[2..], [clipboard_write(&world, true, false, "second")]);
+
+    let mut world = World::new(two.into_bytes());
+    world.connect(true, true);
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert_eq!(world.clipboard.len(), 2, "allowed from the start: every write is reported");
+}
+
+/// Host.md "Clipboard (1.2)": the question (W1) is let through but not sent yet, a newer write
+/// (W2) is held behind it, and the connection ends: the next connection's verdict sees only
+/// W2, the newest.
+#[test]
+fn a_disconnect_keeps_only_the_newest_unsent_write() {
+    let mut world = World::new(Vec::new());
+    world.connect(true, true);
+    world.clipboard_verdict(ClipboardVerdict::Undecided);
+    world.launch();
+    world.settle_until(|world| world.store.started.is_some());
+    let two = format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;c2Vjb25k\x07");
+    world.pty.extend_from_slice(two.as_bytes());
+    // Fed, not sent.
+    world.feed(64 * 1024);
+    let second = clipboard_write(&world, true, false, "second");
+    assert_eq!(world.engine.clipboard_out.len(), 1, "W1, the question, waits to be sent");
+    assert_eq!(world.engine.clipboard.held(), Some(&second));
+    world.connect(true, false);
+    assert!(world.engine.clipboard_out.is_empty());
+    assert_eq!(world.engine.clipboard.held(), Some(&second), "only W2");
+    assert!(world.clipboard.is_empty());
+    world.clipboard_verdict(ClipboardVerdict::Undecided);
+    assert_eq!(world.clipboard, [second], "W2 is the question now");
+}
+
+/// A program that writes the clipboard between every two lines it prints, under allow: every
+/// line still arrives, in order (a write waiting for credit never holds output back: the engine
+/// takes no output while output waits to be sent); the daemon's window is never overrun (the
+/// test daemon's link would fail); the writes that arrive are in order and end with the last.
+#[test]
+fn a_looping_clipboard_writer_never_starves_output_or_overruns_the_window() {
+    let mut pty = Vec::new();
+    let mut lines = Vec::new();
+    for n in 0..3_000 {
+        let line = format!("line {n:06}");
+        let write = base64(format!("w{n}").as_bytes());
+        pty.extend_from_slice(format!("\x1b]52;c;{write}\x07{line}\r\n").as_bytes());
+        lines.push(line);
+    }
+    let mut world = World::new(pty);
+    world.connect(true, true);
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    world.launch();
+    world.settle_until(|world| world.store.started.is_some());
+    world.finish();
+    assert_eq!(world.store.lines, lines, "every line, in order");
+    let numbers: Vec<u32> =
+        world.clipboard.iter().map(|write| write.text[1..].parse().unwrap()).collect();
+    assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]), "{numbers:?}");
+    assert_eq!(numbers.last(), Some(&2_999), "the last write arrives");
+}
+
+/// Host.md "Clipboard (1.2)": a daemon below 1.2 gets no write (the host holds the newest one,
+/// nothing more), and a `clipboard_decision` on such a connection breaks the protocol.
+#[test]
+fn a_daemon_below_1_2_gets_no_clipboard_write() {
+    let two = format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;c2Vjb25k\x07");
+    let mut world = World::new(two.into_bytes());
+    world.reconnect_as(DaemonIdentity {
+        supported: vec![console_protocol::host::V1_1],
+        ..identity()
+    });
+    world.link.resume(0).unwrap();
+    world.pump_daemon();
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert!(world.store.started.is_some(), "the kernel runs");
+    assert!(world.clipboard.is_empty());
+    assert_eq!(
+        world.engine.clipboard.held(),
+        Some(&clipboard_write(&world, true, false, "second"))
+    );
+    let decision = console_protocol::host::clipboard_decision(ClipboardVerdict::Allow);
+    let decision = message(pb::daemon_message::Body::ClipboardDecision(decision));
+    assert!(world.engine.receive(decision, 2, world.at()).is_err());
+}
+
+/// Spec §9.4, §12.2, Scenario O: kitty graphics commands that name a file, a temporary file, or
+/// shared memory are rejected; direct transmissions of any length are discarded chunk by chunk,
+/// with at most one chunk held; none is answered, and a file a command names is untouched.
+#[test]
+fn kitty_graphics_commands_read_nothing_and_are_never_answered() {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir()
+        .join(format!("tty-graphics-protocol-engine-{}-{n}.rgb", std::process::id()));
+    std::fs::write(&path, [7u8, 8, 9]).unwrap();
+    let named = base64(path.to_string_lossy().as_bytes());
+    let mut pty = Vec::new();
+    for medium in ["f", "t", "s"] {
+        pty.extend_from_slice(
+            format!("\x1b_Gi=4{medium},a=T,t={medium},f=24,s=1,v=1;{named}\x1b\\").as_bytes(),
+        );
+    }
+    pty.extend_from_slice(b"\x1b_Gi=9,a=q,s=1,v=1,f=24;AAAA\x1b\\");
+    // 8 MiB of direct transmission in chunks of 4 KiB of base64, and one chunk over the limit.
+    let chunk = "A".repeat(4096);
+    pty.extend_from_slice(format!("\x1b_Ga=T,f=24,s=2048,v=1024,m=1;{chunk}\x1b\\").as_bytes());
+    for _ in 0..2048 {
+        pty.extend_from_slice(format!("\x1b_Gm=1;{chunk}\x1b\\").as_bytes());
+    }
+    pty.extend_from_slice(format!("\x1b_Gm=1;{}\x1b\\", "A".repeat(16 * 1024)).as_bytes());
+    pty.extend_from_slice(b"\x1b_Gm=0;\x1b\\after\r\n");
+    let mut world = World::new(pty);
+    world.connect(true, true);
+    world.launch();
+    world.settle();
+    // At most one chunk is ever held.
+    let bound =
+        console_terminal::ScanLimits::default().max_apc_payload + console_terminal::SCAN_OVERHEAD;
+    while world.fed < world.pty.len() {
+        world.settle();
+        if world.feed(4096) == 0 {
+            world.settle();
+            assert!(world.feed(4096) > 0, "the engine stopped taking output");
+        }
+        assert!(world.engine.scanner.buffered() <= bound);
+    }
+    world.finish();
+    assert_eq!(world.store.lines, ["after"]);
+    assert!(world.written.is_empty(), "no command is answered");
+    assert_eq!(std::fs::read(&path).unwrap(), [7, 8, 9], "the file is untouched");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Standard base64 with padding (RFC 4648), for the tests' payloads.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = chunk.iter().fold(0u32, |word, &byte| word << 8 | u32::from(byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(char::from(ALPHABET[(word >> (18 - 6 * index) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// One step of the property test.
 #[derive(Debug, Clone)]
 enum Step {
@@ -1243,6 +1585,86 @@ proptest! {
             let seq = *sequence_of.get(token).expect("only sent texts are written");
             prop_assert!(seq > previous, "{} written after {}: {}", token, previous, written);
             previous = seq;
+        }
+    }
+}
+
+/// Spec §10.3: "Binary or pathological output never causes unbounded allocation; invalid UTF-8
+/// is replaced at decode time." Bytes that are not UTF-8 arrive as U+FFFD between the text
+/// around them.
+#[test]
+fn invalid_utf8_is_replaced_and_the_text_around_it_kept() {
+    let bytes = b"ok \xff\xfe bad \xc3( end \xe2\x82\r\nnext\r\n".to_vec();
+    let (mut world, _) = started_with(bytes, Vec::new());
+    world.finish();
+    let first = &world.store.lines[0];
+    assert!(first.starts_with("ok "), "{first:?}");
+    assert!(first.contains('\u{FFFD}'), "{first:?}");
+    assert!(first.contains(" bad "), "{first:?}");
+    assert!(first.contains("( end"), "{first:?}");
+    assert_eq!(world.store.lines[1], "next");
+}
+
+/// Spec §10.3: a line far longer than a segment and an escape sequence of a megabyte are taken
+/// in bounded pieces: within the budget at every step (the world checks it), every segment at
+/// most 16 KiB of text, no character of the long line lost, and the text after them arrives.
+#[test]
+fn a_line_without_end_and_a_megabyte_escape_sequence_are_taken_in_bounded_pieces() {
+    const LONG: usize = 4 << 20;
+    let mut bytes = vec![b'y'; LONG];
+    bytes.extend_from_slice(b"\r\n\x1b]2;");
+    bytes.extend(std::iter::repeat_n(b't', 1 << 20));
+    bytes.extend_from_slice(b"\x1b\\after\r\n");
+    let (mut world, _) = started_with(bytes, Vec::new());
+    world.finish();
+    let lines = &world.store.lines;
+    let limit = console_domain::limits::MAX_TEXT_BYTES;
+    assert!(lines.iter().all(|line| line.len() <= limit), "a segment over {limit} bytes");
+    let ys: usize = lines.iter().map(|line| line.bytes().filter(|b| *b == b'y').count()).sum();
+    assert_eq!(ys, LONG, "every character of the long line");
+    assert!(lines.len() > LONG / limit, "the long line is carried in segments");
+    assert_eq!(lines.last().map(String::as_str), Some("after"), "{:?}", lines.last());
+}
+
+/// Pathological pieces of output: arbitrary bytes (mostly not UTF-8), a line without end,
+/// an escape sequence that does not end, thousands of parameters, broken multi-byte
+/// characters.
+fn pathological_part() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..2048),
+        (0usize..40_000).prop_map(|n| vec![b'x'; n]),
+        (0usize..8192).prop_map(|n| {
+            let mut bytes = b"\x1b]0;".to_vec();
+            bytes.extend(std::iter::repeat_n(b'a', n));
+            bytes
+        }),
+        (0usize..4000).prop_map(|n| {
+            let mut bytes = b"\x1b[".to_vec();
+            for _ in 0..n {
+                bytes.extend_from_slice(b"7;");
+            }
+            bytes
+        }),
+        Just(b"\xff\xfe\xc3(\xe2\x82\xf0\x9f\x98".to_vec()),
+        Just(b"\r\n".to_vec()),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+
+    /// Spec §10.3, §6.3: whatever the output, the engine takes all of it within its budget (the
+    /// world checks the budget and the credit at every step), the session ends normally, and
+    /// every line is valid text of at most one segment.
+    #[test]
+    fn pathological_output_is_taken_within_the_budget_as_bounded_valid_text(
+        parts in proptest::collection::vec(pathological_part(), 1..24),
+    ) {
+        let (mut world, _) = started_with(parts.concat(), Vec::new());
+        world.finish();
+        let limit = console_domain::limits::MAX_TEXT_BYTES;
+        for line in &world.store.lines {
+            prop_assert!(line.len() <= limit, "a segment of {} bytes", line.len());
         }
     }
 }

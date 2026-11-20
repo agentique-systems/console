@@ -10,8 +10,14 @@
 //! * [`OutputWriter`] — appends the lines of one output stream for [`Txn::publish`]; lines are
 //!   read back by range with [`Store::read_lines`] (§7.4 kind 2). [`StreamSize`] is the size
 //!   arithmetic it shares with the daemon.
+//! * [`Budgets`] / [`Txn::enforce_budgets`] — the disk budgets of output (§10.3): the oldest
+//!   output is removed first, kept output last, and a running run's oldest lines while it runs
+//!   ([`Pruned`]). Reads go through a byte-bounded cache of chunk files ([`CHUNK_CACHE_BYTES`]).
 //! * [`history`] — Console's own command history (§3.3), bounded, queried with
 //!   [`Store::history`].
+//! * [`Store::search`] — search within output, including output no client has loaded (§3.8,
+//!   F-019), through a full-text index of the output lines that leaves with the output it
+//!   indexes (§10.5); [`Store::index_output`] fills it in bounded steps.
 //! * [`migrate`] / [`MIGRATIONS`] / [`restore_backup`] — schema migrations that back the
 //!   database up first, run in one transaction, and are undone by restoring the backup (§10.2).
 //!
@@ -27,7 +33,7 @@
 //!
 //! | Operation | First | Second | A crash in between leaves |
 //! |---|---|---|---|
-//! | [`Txn::publish`] + [`Txn::commit`] | publish the chunk file durably | commit its rows | a chunk without a row, or a row describing a prefix of its rewritten file |
+//! | [`Txn::publish`] + [`Txn::commit`] | make the chunk files durable (publish a new one, flush frames appended in place) | commit their rows | a chunk without a row, or a row recording a prefix of its file |
 //! | delete output, a cell, a surface ([`Txn`]) | commit the row deletions | remove the files | files without rows |
 //! | [`Store::put_blob`] | publish the file durably | commit the row | a file without a row |
 //! | [`Store::delete_blob`] | commit the row deletion | remove the file | a file without a row |
@@ -60,24 +66,32 @@
 //!   create new writers and acknowledge what [`Store::acked_seq`] says is stored.
 //! * **Memory.** The real bound per kernel session is the credit window the daemon grants the
 //!   session host for output (`DAEMON_UNFLUSHED_BUDGET`, spec §10.3 "1 MB"): the daemon holds
-//!   no more unflushed output than that, so a writer holds at most twice that in the bytes its
-//!   lines take in a chunk file ([`output::WRITER_BUDGET`] is that bound, as a backstop). Each
-//!   writer also keeps its open chunk in memory, smaller than [`output::OPEN_CHUNK_BYTES`].
-//! * **Flush policy.** Publish when [`OutputWriter::pending_bytes`] reaches
-//!   [`output::FLUSH_BYTES`] or [`output::FLUSH_INTERVAL`] has passed with lines pending
-//!   (spec §10.2); return the output credit once the transaction has committed.
+//!   no more output in memory (not yet written to a chunk file) than that, so a writer holds
+//!   at most twice that in the bytes its lines take in a chunk file
+//!   ([`output::WRITER_BUDGET`] is that bound, as a backstop). Lines written with
+//!   [`Store::write_output`] are in their chunk file, not in memory; a writer keeps only the
+//!   handles of the chunk files it may still append to.
+//! * **Budgets.** Call [`Txn::enforce_budgets`] in the transactions that publish, after the
+//!   publishes, and tell clients what it removed (a `Document::remove_output` delta per
+//!   [`Pruned`]); a writer whose oldest chunks were removed goes on in a new chunk.
+//! * **Flush policy.** Publish when [`output::FLUSH_BYTES`] of lines wait or
+//!   [`output::FLUSH_INTERVAL`] has passed with lines waiting (spec §10.2). Lines may be
+//!   written to their chunk file before that ([`Store::write_output`]); return their output
+//!   credit once they are written, and acknowledge them only once the transaction that
+//!   publishes them has committed (ADR-114).
 //! * **Errors.** A failed operation of a [`Txn`] is undone and the transaction stays usable;
-//!   see [`Txn`] for the one case in which it must be dropped instead. A failed
-//!   [`Txn::publish`] leaves its writer as it was (the lines stay pending), so the daemon may
-//!   retry it with the same writer, in the same or a new transaction, before it treats the
-//!   store as failed (C-2.0 host protocol: report and exit, never hold the host waiting).
+//!   see [`Txn`] for the one case in which it must be dropped instead. After a failed
+//!   [`Txn::publish`] its writer still holds every line it did not record (in memory or
+//!   written), so the daemon may retry it with the same writer, in the same or a new
+//!   transaction, before it treats the store as failed (C-2.0 host protocol: report and
+//!   exit, never hold the host waiting).
 //!
 //! # Layout under the store root
 //!
 //! ```text
 //! db/console.db (+ console.db-wal)    metadata, and the files SQLite creates beside it
 //! output/<2 hex>/<stream>-<seq>.chunk  output chunk files (see `output::chunk` for the format)
-//! output/tmp/                          chunks being written; emptied at every open
+//! output/tmp/                          new chunks not published yet; emptied at every open
 //! blobs/<2 hex>/<64 hex sha-256>       published blobs
 //! blobs/tmp/                           blobs being written; emptied at every open
 //! backups/console-v<N>-<UTC time>.db   database copies taken before each migration
@@ -102,6 +116,7 @@ mod migrate;
 pub mod operations;
 pub mod output;
 mod read;
+mod search;
 mod store;
 #[cfg(test)]
 mod testing;
@@ -112,8 +127,9 @@ pub use error::{Corruption, StoreError};
 pub use history::{HistoryEntry, HistoryQuery, NewHistoryEntry, TextMatch};
 pub use migrate::{MIGRATIONS, Migration, MigrationReport, migrate, restore_backup};
 pub use operations::OperationRecord;
-pub use output::{LineRange, OutputWriter, StreamSize};
+pub use output::{Budgets, CHUNK_CACHE_BYTES, LineRange, OutputWriter, Pruned, StreamSize};
 pub use read::KernelSessionRecord;
+pub use search::{INDEX_PIECE_BYTES, INDEX_SHARE_PERCENT, IndexError, IndexLimits, SearchWork};
 pub use store::{RecoveryReport, Store};
 pub use txn::{Committed, Txn};
 

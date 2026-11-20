@@ -283,6 +283,26 @@ fn counted_lines_correct_the_estimate_and_move_the_layout() {
     assert_eq!(world.height(cell), (15 + (1 + 3 + 3 + 1) * ROW, true));
 }
 
+/// The row a line starts at counts the wrapped rows of the lines above it once they are
+/// counted, one row each before; a line the cell does not show has none.
+#[test]
+fn the_row_of_a_line_counts_the_wrapped_rows_above_it() {
+    let mut world = World::standard();
+    let (cell, run) = world.command();
+    world.grow(run, 4, 10);
+    assert_eq!(world.view.output_row_of(cell, source(run), 3), Some(3), "one row each");
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), true);
+    world.view.frame(viewport, 0).unwrap();
+    let lines = vec![seg("short"), seg(&"x".repeat(25)), seg(&"y".repeat(25)), seg("end")];
+    world.view.receive_lines(source(run), 0, lines);
+    world.view.frame(viewport, 0).unwrap();
+    // 1 + 3 + 3 rows above line 3, as `output_rows` lays them out.
+    assert_eq!(world.view.output_row_of(cell, source(run), 3), Some(7));
+    assert!(matches!(world.view.output_rows(cell, 7..8)[..], [OutputRow::Text { .. }]));
+    assert_eq!(world.view.output_row_of(cell, source(run), 4), None, "not a line it holds");
+    assert_eq!(world.view.output_row_of(cell, OutputSource::Run(RunId::new()), 0), None);
+}
+
 #[test]
 fn only_the_lines_of_a_tall_cell_that_are_visible_are_asked_for() {
     let config = ViewConfig {

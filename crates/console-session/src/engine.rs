@@ -19,7 +19,9 @@
 //!        │          ├─▶ replies ──▶ Action::Write
 //!        │          └─▶ screen changes ──tick──▶ `screen` (the live run, only while watched)
 //!        └─▶ markers at their byte position: run boundaries (OSC 7711), title and directory
-//!            (OSC 0/2/7/9;9)
+//!            (OSC 0/2/7/9;9), clipboard writes (OSC 52) ──▶ `clipboard_write` as the daemon's
+//!            verdict lets them (host 1.2), kitty graphics (APC) rejected or discarded (spec
+//!            §9.4, §12.2)
 //! channel lines ──channel_line──▶ hello, ready, finished ──▶ run events
 //! daemon `submit_run` ──▶ Action::Channel(`run …`); `input` ──▶ Action::Write
 //! ```
@@ -67,11 +69,20 @@
 //!   `watch_screen`; the first one after it is a reset carrying the whole screen. Screens are
 //!   of the live run only: a Raw run, a Full run between its start and end markers, or a
 //!   Prompt run from its typing to the next prompt.
+//! * **Clipboard writes only as the daemon decides** (host 1.2, `docs/protocols/host.md`
+//!   "Clipboard (1.2)"). An OSC 52 read is never answered. A write is reported only where the
+//!   verdict the daemon sent on the current connection lets it through
+//!   ([`host::ClipboardGate`]): the host keeps no verdict across connections and holds at most
+//!   one write until it hears one. Writes let through go out in order within the daemon's
+//!   credit; of those the credit does not cover yet only one waits, the newest. The newest not
+//!   sent when the connection ends waits for the next connection's verdict like any other.
+//!   Nothing goes to a daemon below 1.2.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
 use console_domain::env::EnvPath;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
@@ -297,7 +308,9 @@ enum Phase {
 struct Conn {
     epoch: u64,
     phase: Phase,
-    /// The daemon's window for `output` and `screen`.
+    /// The connection carries OSC 52 writes (host 1.2, [`host::supports_clipboard`]).
+    clipboard: bool,
+    /// The daemon's window for `output`, `screen`, and `clipboard_write`.
     credit: host::Credit,
     /// The window opened for the daemon's `input`; `None` until opened.
     input: Option<Window>,
@@ -322,10 +335,11 @@ fn unsequenced(body: HostBody) -> Frame {
 }
 
 impl Conn {
-    fn new(epoch: u64) -> Self {
+    fn new(epoch: u64, clipboard: bool) -> Self {
         Self {
             epoch,
             phase: Phase::Ack,
+            clipboard,
             credit: host::Credit::new(),
             input: None,
             watch: ScreenWatch::new(),
@@ -782,6 +796,14 @@ pub struct Engine<S: VtScreen> {
     screen_dirty: bool,
     last_screen: Option<Duration>,
     sync_since: Option<Duration>,
+    // --- OSC 52 writes (host 1.2, spec §12.2) ----------------------------------------------
+    /// Which writes the daemon's verdict on the current connection lets through.
+    clipboard: host::ClipboardGate,
+    /// Writes let through, in order, as they go on the wire, with their payload lengths: they
+    /// wait for a ready connection of 1.2 and the daemon's credit. Under allow every write is
+    /// reported; of the writes the credit does not cover yet only one waits, the newest
+    /// ([`Self::report_clipboard`]).
+    clipboard_out: VecDeque<(common_pb::ClipboardWrite, u64)>,
     actions: VecDeque<Action>,
 }
 
@@ -827,7 +849,9 @@ impl<S: VtScreen> Engine<S> {
             input_order: InputSequence::default(),
             encoder: InputEncoder::new(),
             hello_timeout: full::HELLO_TIMEOUT,
-            scanner: MarkerScanner::default().with_extra_osc(osc::EXTRA_OSC),
+            scanner: MarkerScanner::default()
+                .with_extra_osc(osc::EXTRA_OSC)
+                .with_osc_limit(osc::CLIPBOARD_OSC, osc::CLIPBOARD_OSC_LIMIT),
             pending: VecDeque::new(),
             pending_taken: 0,
             sink: Sink::Startup,
@@ -853,6 +877,8 @@ impl<S: VtScreen> Engine<S> {
             screen_dirty: false,
             last_screen: None,
             sync_since: None,
+            clipboard: host::ClipboardGate::new(),
+            clipboard_out: VecDeque::new(),
             actions: VecDeque::new(),
         }
     }
@@ -1023,7 +1049,7 @@ impl<S: VtScreen> Engine<S> {
         self.disconnected();
         self.epoch += 1;
         let status = pb::HostStatus::from(&self.status());
-        let mut conn = Conn::new(self.epoch);
+        let mut conn = Conn::new(self.epoch, host::supports_clipboard(accepted.negotiated));
         conn.control.push_back(unsequenced(HostBody::Status(status)));
         if self.old_input_held == 0 {
             conn.open_input_window();
@@ -1033,12 +1059,24 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// The daemon connection ended. Reliable messages stay for the next one; input of this
-    /// connection that still waits to be written keeps the next input window closed.
+    /// connection that still waits to be written keeps the next input window closed. The
+    /// daemon's clipboard verdict is forgotten: a write not sent yet waits for the next
+    /// connection's verdict (host.md "Clipboard (1.2)").
     pub fn disconnected(&mut self) {
         if let Some(conn) = self.conn.take()
             && let Some(window) = conn.input
         {
             self.old_input_held += window.held();
+        }
+        self.clipboard.connection_changed();
+        // Of the writes not sent, the newest waits for the next verdict: with no verdict heard
+        // the gate holds it, and a newer write it holds already wins.
+        let unsent = std::mem::take(&mut self.clipboard_out);
+        if let Some((wire, _)) = unsent.into_iter().next_back()
+            && self.clipboard.held().is_none()
+            && let Ok(write) = ClipboardWrite::try_from(wire)
+        {
+            let _ = self.clipboard.write(write);
         }
     }
 
@@ -1072,6 +1110,14 @@ impl<S: VtScreen> Engine<S> {
             (Phase::Ready, DaemonBody::Complete(complete)) => {
                 self.complete(host::CompletionQuery::try_from(complete)?);
                 Ok(())
+            }
+            (Phase::Ack | Phase::Ready, DaemonBody::ClipboardDecision(decision)) => {
+                if self.conn.as_ref().is_some_and(|conn| conn.clipboard) {
+                    self.clipboard_verdict(host::clipboard_verdict(&decision));
+                    Ok(())
+                } else {
+                    Err(ProtocolError::Unexpected("clipboard_decision below host protocol 1.2"))
+                }
             }
             (
                 Phase::Ready,
@@ -1391,6 +1437,9 @@ impl<S: VtScreen> Engine<S> {
             return false;
         }
         let fits = |len: u64| conn.credit.available() >= len;
+        if conn.clipboard && self.clipboard_out.front().is_some_and(|(_, len)| fits(*len)) {
+            return true;
+        }
         if conn.screen_parts.front().is_some_and(|(_, len)| fits(*len)) {
             return true;
         }
@@ -1404,9 +1453,9 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// The next frame for the daemon, if one may be sent now: control first, then returned
-    /// input credit, then live-screen parts and reliable messages within the daemon's credit.
-    /// The driver writes it as it is; a reliable message is the same frame every time it is
-    /// sent.
+    /// input credit, then a clipboard write, live-screen parts, and reliable messages within
+    /// the daemon's credit. The driver writes it as it is; a reliable message is the same frame
+    /// every time it is sent.
     pub fn poll_message(&mut self) -> Option<Frame> {
         let index = self.unsent_index();
         let conn = self.conn.as_mut()?;
@@ -1419,6 +1468,14 @@ impl<S: VtScreen> Engine<S> {
         }
         if conn.phase != Phase::Ready {
             return None;
+        }
+        if conn.clipboard
+            && let Some((_, len)) = self.clipboard_out.front()
+            && conn.credit.try_spend(*len)
+            && let Some((wire, _)) = self.clipboard_out.pop_front()
+        {
+            // Data, never resent: seq 0 (host.md "Clipboard (1.2)").
+            return Some(unsequenced(HostBody::ClipboardWrite(wire)));
         }
         if let Some((_, len)) = conn.screen_parts.front()
             && conn.credit.try_spend(*len)
@@ -1651,7 +1708,8 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// A sequence the scanner took out, at its position (spec §5.6).
+    /// A sequence the scanner took out, at its position (spec §5.6). None of them is ever
+    /// answered, and none can open a file or invoke an action (spec §12.2).
     fn marker(&mut self, marker: vt::Marker) {
         match marker {
             vt::Marker::Osc { number: CONSOLE_OSC, payload } => self.kernel_marker(&payload),
@@ -1660,20 +1718,98 @@ impl<S: VtScreen> Engine<S> {
                     self.report(Report::Cwd(cwd));
                 }
             }
+            vt::Marker::Osc { number: osc::CLIPBOARD_OSC, payload } => self.clipboard(&payload),
             vt::Marker::Osc { number, payload } => {
                 if let Some(report) = osc::report(number, &payload) {
                     self.report(report);
                 }
             }
-            // OSC 133 never makes boundaries of a session's runs (spec §4.3, §4.10); kitty
-            // graphics are P1 (§9.4).
-            vt::Marker::Osc133 { .. } | vt::Marker::Apc { .. } => {
+            vt::Marker::Apc { payload } => match vt::graphics::classify(&payload) {
+                vt::graphics::Graphics::Rejected(medium) => {
+                    tracing::debug!(
+                        ?medium,
+                        "a kitty graphics command that names a source was rejected"
+                    );
+                }
+                vt::graphics::Graphics::Discarded | vt::graphics::Graphics::NotGraphics => {
+                    tracing::trace!("an APC was removed; images are not shown yet (spec §9.4)");
+                }
+            },
+            // OSC 133 never makes boundaries of a session's runs (spec §4.3, §4.10).
+            vt::Marker::Osc133 { .. } => {
                 tracing::trace!("a sequence Console does not use yet was removed");
             }
             vt::Marker::Oversized { dropped, .. } => {
                 tracing::debug!(dropped, "an oversized sequence was removed");
             }
         }
+    }
+
+    /// An OSC 52 at its position (spec §5.6, §12.2): a read is denied and never answered; a
+    /// write is reported, held for the daemon's verdict, or dropped after a deny
+    /// ([`host::ClipboardGate`]).
+    fn clipboard(&mut self, payload: &str) {
+        let write = match osc::clipboard(payload) {
+            Some(osc::Clipboard::Write(write)) => write,
+            Some(osc::Clipboard::Read) => {
+                tracing::debug!("a clipboard read was denied");
+                return;
+            }
+            None => {
+                tracing::debug!("a malformed or oversized clipboard request was removed");
+                return;
+            }
+        };
+        let write = ClipboardWrite {
+            run: self.live_run(),
+            clipboard: write.clipboard,
+            primary: write.primary,
+            text: write.text,
+        };
+        match self.clipboard.write(write) {
+            Some(write) => self.report_clipboard(&write),
+            None if self.clipboard.verdict() == Some(ClipboardVerdict::Deny) => {
+                tracing::debug!("a clipboard write was denied for this kernel session");
+            }
+            None => tracing::debug!("a clipboard write is held for the daemon's verdict"),
+        }
+    }
+
+    /// The daemon's verdict on this kernel session's OSC 52 writes (`clipboard_decision`): the
+    /// write held for it is reported after an allow, or as the next question after an
+    /// undecided; after a deny none is, and a write not sent yet is dropped.
+    fn clipboard_verdict(&mut self, verdict: ClipboardVerdict) {
+        if verdict == ClipboardVerdict::Deny {
+            self.clipboard_out.clear();
+        }
+        if let Some(write) = self.clipboard.heard(verdict) {
+            self.report_clipboard(&write);
+        }
+    }
+
+    /// Queues `write` for the daemon after the writes before it (host.md "Clipboard (1.2)":
+    /// under allow every write is reported). The writes the daemon's credit covers now stay;
+    /// of the ones beyond, only the newest waits: `write` replaces a write that waits for
+    /// credit. A program that writes in a loop thus holds at most a window's worth and one more.
+    fn report_clipboard(&mut self, write: &ClipboardWrite) {
+        let wire = common_pb::ClipboardWrite::from(write);
+        let len = host_message(HostBody::ClipboardWrite(wire.clone())).encoded_len() as u64;
+        let available = self
+            .conn
+            .as_ref()
+            .filter(|conn| conn.clipboard)
+            .map_or(0, |conn| conn.credit.available());
+        let mut covered = 0u64;
+        let keep = self
+            .clipboard_out
+            .iter()
+            .take_while(|(_, len)| {
+                covered += len;
+                covered <= available
+            })
+            .count();
+        self.clipboard_out.truncate(keep);
+        self.clipboard_out.push_back((wire, len));
     }
 
     /// A title or directory a program reported: it belongs to the live run's display (spec
