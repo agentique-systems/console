@@ -1,8 +1,6 @@
 //! The typed notebook requests and stream messages against [`NotebookDaemon`], over the real
 //! endpoint (spec §7.4, §4.6, §4.8, §7.6).
 
-use std::path::PathBuf;
-
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
@@ -76,7 +74,8 @@ fn screen(run: RunId, reset: bool, rows: &[(u16, &str)]) -> ScreenUpdate {
 }
 
 fn cwd() -> EnvPath {
-    EnvPath::Host(PathBuf::from(if cfg!(windows) { "C:\\src" } else { "/src" }))
+    // An absolute path of this platform; nothing is read there.
+    EnvPath::Host(std::env::temp_dir().join("src"))
 }
 
 /// Submits a command and starts its run; returns the run.

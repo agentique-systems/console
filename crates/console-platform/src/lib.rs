@@ -13,6 +13,7 @@
 //! * [`registry`] — where session hosts register, so a restarted daemon finds them (spec §6.3).
 //! * [`fs`] — atomic publish, user-only permissions, transient-error retries (spec §10.1).
 //! * [`boot`] — when the operating system started (spec §10.4).
+//! * [`localfs`] — directories readable without reaching beyond this machine (spec §4.8).
 
 pub mod boot;
 pub mod control;
@@ -20,6 +21,7 @@ pub mod dirs;
 pub mod fs;
 pub mod instance;
 pub mod ipc;
+pub mod localfs;
 pub mod procenv;
 pub mod process;
 pub mod profiles;
