@@ -272,13 +272,13 @@ fn page_answers(document: &Document) -> Vec<Answer> {
 fn snapshot_pages_are_assembled_and_a_broken_one_resubscribes() {
     let mut document = Document::new(DocumentId::new(), SurfaceId::new());
     let mut after = None;
-    for _ in 0..5 {
+    for _ in 0..16 {
         let cell = CellId::new();
         document.insert_cell(cell, after, NewCell::Markdown("a note".into())).expect("insert");
         after = Some(cell);
     }
     let answers = page_answers(&document);
-    assert!(answers.len() > 1, "several pages");
+    assert!(answers.len() > 2, "at least three pages: {}", answers.len());
     let mut assembler = SnapshotAssembler::new();
     let mut whole = Vec::new();
     for answer in answers.clone() {
@@ -292,7 +292,6 @@ fn snapshot_pages_are_assembled_and_a_broken_one_resubscribes() {
 
     // Page 0 again starts the snapshot afresh; a page out of order makes the window subscribe
     // again.
-    assert!(answers.len() > 2, "at least three pages");
     let mut assembler = SnapshotAssembler::new();
     assert_eq!(translate(answers[0].clone(), &mut assembler), Translated::Nothing);
     assert_eq!(translate(answers[0].clone(), &mut assembler), Translated::Nothing);
