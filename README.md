@@ -133,7 +133,7 @@ fix each kind of violation):
 - OS-specific `cfg` only in the adapter crates (`console-platform`, `console-pty`,
   `console-wsl`) and the GPUI glue (spec §11.1 rule 4);
 - the crate dependency direction of spec §12 (domain and protocol crates have no GPUI and
-  no I/O; the pure crates `console-blocks`, `console-input`, and `console-render` have no
+  no I/O; the pure crates `console-text` and `console-document-view` have no
   GPUI and no Tokio; daemon crates have no GPUI; GUI crates have no PTY, store, or VT library);
 - no `todo!()`, no untagged `unimplemented!()`, and no `#[ignore]` without a
   `// STATUS: <reason>` comment.

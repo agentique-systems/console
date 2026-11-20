@@ -17,7 +17,7 @@ pub const HEADER_LEN: usize = 4;
 /// chunked by the messages that carry it.
 pub const DEFAULT_MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 
-/// Target upper bound for one *stream* frame (`DocumentDelta`, a `BlockRowsResponse` page):
+/// Target upper bound for one *stream* frame (a document delta, a page of output lines):
 /// 64 KiB *(tunable)*.
 ///
 /// A sender splits larger content into several frames. One large frame blocks every frame

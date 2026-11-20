@@ -114,20 +114,9 @@ id_type!(
     SurfaceId
 );
 id_type!(
-    /// Identifies a daemon-managed resource. Never reused, even after a restart (spec §6.2).
-    ResourceId
-);
-id_type!(
     /// Identifies a surface's content document (spec §5.1).
     DocumentId
 );
-id_type!(
-    /// Identifies a block inside a content document (spec §5.2).
-    BlockId
-);
-
-/// A terminal session is the v1 resource kind; its ID is a [`ResourceId`] (spec §3.3).
-pub type TerminalSessionId = ResourceId;
 
 id_type!(
     /// Identifies a cell of a document (spec §2.1 "Cell", §2.4).
@@ -169,7 +158,7 @@ mod tests {
     fn ids_created_later_sort_later() {
         // UUIDv7 is time-ordered (spec §3.3: index locality). The uuid crate guarantees
         // monotonic ordering within one process for `now_v7`.
-        let ids: Vec<BlockId> = (0..64).map(|_| BlockId::new()).collect();
+        let ids: Vec<CellId> = (0..64).map(|_| CellId::new()).collect();
         let mut sorted = ids.clone();
         sorted.sort();
         assert_eq!(ids, sorted);
@@ -177,9 +166,9 @@ mod tests {
 
     #[test]
     fn bytes_round_trip_and_preserve_order() {
-        let a = ResourceId::new();
-        let b = ResourceId::new();
-        assert_eq!(ResourceId::from_bytes(&a.to_bytes()), Ok(a));
+        let a = RunId::new();
+        let b = RunId::new();
+        assert_eq!(RunId::from_bytes(&a.to_bytes()), Ok(a));
         assert_eq!(a.cmp(&b), a.to_bytes().cmp(&b.to_bytes()));
     }
 

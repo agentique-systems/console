@@ -1070,24 +1070,19 @@ dependencies = [
  "console-benchmarks",
  "console-domain",
  "console-integration-tests",
+ "console-kernel",
  "console-platform",
  "console-protocol",
  "console-pty",
  "console-session",
  "console-terminal",
  "consoled",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "console-input"
-version = "0.1.0"
-dependencies = [
- "proptest",
 ]
 
 [[package]]
@@ -1179,6 +1174,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "console-domain",
+ "console-kernel",
  "console-protocol",
  "console-terminal",
  "consoled",
@@ -1236,7 +1232,6 @@ dependencies = [
  "console-client",
  "console-document-view",
  "console-domain",
- "console-input",
  "console-protocol",
  "console-text",
  "gpui",
@@ -1244,7 +1239,6 @@ dependencies = [
  "gpui_windows",
  "jiff",
  "png 0.18.1",
- "proptest",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

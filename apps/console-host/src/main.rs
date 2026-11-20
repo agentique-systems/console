@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! console-host --channel <channel> --kernel-session <id> [--registry-dir <dir>]
+//!              [--integration-dir <dir>] [--hello-timeout-ms <ms>]
 //!              [--foreground] [--log-level <level>]
 //! ```
 //!
@@ -39,6 +40,14 @@ struct Cli {
     /// Where to register; default: the channel's registry directory.
     #[arg(long)]
     registry_dir: Option<PathBuf>,
+    /// Below which the kernels' integration files go, in a directory per version; default: the
+    /// channel's data directory.
+    #[arg(long)]
+    integration_dir: Option<PathBuf>,
+    /// How long a Full-level kernel has to become ready before the session runs at Raw level,
+    /// in milliseconds *(tunable)*.
+    #[arg(long)]
+    hello_timeout_ms: Option<u64>,
     /// Stay attached to this terminal, for a debugger; Ctrl-C ends the kernel and the host.
     #[arg(long)]
     foreground: bool,
@@ -103,7 +112,11 @@ fn main() -> ExitCode {
         tracing::warn!(%error, "no handler for stop requests");
     }
 
-    let options = HostOptions { channel, kernel_session, registry_dir };
+    let options = HostOptions {
+        integration_dir: cli.integration_dir,
+        hello_timeout: cli.hello_timeout_ms.map(std::time::Duration::from_millis),
+        ..HostOptions::new(channel, kernel_session, registry_dir)
+    };
     let result = run(&options, shutdown);
     drop(handler);
     match result {

@@ -167,11 +167,7 @@ fn run(ctx: &Ctx<'_>) -> Result<Vec<BenchResult>, String> {
     let channel = unique_channel("m04");
     let identity = identity(&channel);
     let kernel_session = KernelSessionId::new();
-    let options = HostOptions {
-        channel: channel.clone(),
-        kernel_session,
-        registry_dir: dir.path().join("hosts"),
-    };
+    let options = HostOptions::new(channel.clone(), kernel_session, dir.path().join("hosts"));
     let (stop, shutdown) = tokio::sync::mpsc::unbounded_channel();
     let host = std::thread::spawn(move || console_host::run(&options, shutdown));
     let samples = runtime().block_on(async {

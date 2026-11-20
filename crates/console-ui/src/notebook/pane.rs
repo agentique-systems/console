@@ -21,32 +21,57 @@
 //!   clipped, in a wider one it is letterboxed, and its box shows how large the terminal is.
 //! * **The terminal size this pane wants** follows from the pane's size and the terminal font
 //!   ([`NotebookPane::terminal_size`]).
+//!
+//! # The input editor and the keyboard focus (spec §3.3, §3.5, §8.3)
+//!
+//! Below the cells is the input editor ([`InputEditor`]) with the kernel and directory as its
+//! prompt. What it submits becomes a command cell (`submit_command`; the daemon queues it while
+//! a run is in progress), Ctrl+C in it while it is empty interrupts the running cell, its Tab
+//! and history keys ask the daemon, and its text is saved as the pane's draft
+//! ([`DRAFT_SAVE_DELAY`] after the last change) and restored when the pane is placed again.
+//!
+//! The screen of the running run is wrapped in the live cell's key capture ([`LiveInput`]):
+//! everything typed there goes to the program as input events, Ctrl+C included.
+//!
+//! * The editor has the keyboard focus when the window opens.
+//! * A run that starts takes the focus (its live region; the capture is in place as soon as its
+//!   screen arrives).
+//! * Escape in the live cell gives it back to the editor (a second Escape at once goes to the
+//!   program); when the run ends, the editor gets it back too.
+//! * A click on either moves the focus there.
 
 use std::cell::Cell as StdCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use console_document_view::OutputRow;
-use console_domain::document::{CellKind, SystemNotice};
-use console_domain::ids::{CellId, RunId};
+use console_domain::completion::{Completions, KernelCompletion};
+use console_domain::document::{CellKind, Document, SystemNotice};
+use console_domain::history::HistoryQuery;
+use console_domain::ids::{CellId, PaneId, RunId};
 use console_domain::kernel::TerminalSize;
 use console_domain::run::RunStatus;
+use console_domain::screen::ScreenModes;
 use console_domain::time::Timestamp;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, Font, FontWeight, IntoElement, Pixels,
-    Render, Role, ScrollEvent, SharedString, Size, Stateful, Task, Window, canvas, div, prelude::*,
-    px, rgb,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, Focusable, Font, FontWeight, IntoElement,
+    Pixels, PromptLevel, Render, Role, ScrollEvent, SharedString, Size, Stateful, Subscription,
+    Task, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 
 use super::model::{CellView, FrameCell, Geometry, LiveScreen, NotebookModel, px_of, units};
-use super::text::{LIVE_TITLE_MAX_COLS, local_time, pane_header};
+use super::text::{LIVE_TITLE_MAX_COLS, editor_prompt, local_time, pane_header};
 use crate::cell::{
     CellAction, CellTheme, CommandHeaderModel, Notice, NoticeModel, cell_notice, collapsed_notice,
     command_header_from, display_body, display_cwd, header_content, notice_content,
 };
-use crate::daemon::{ConnectionMessage, DaemonConnection, DaemonRequest, display_line};
+use crate::daemon::{
+    ConnectionMessage, DaemonConnection, DaemonEvent, DaemonRequest, RequestKind, display_line,
+};
+use crate::editor::{EditorEvent, HistoryPage, InputEditor};
+use crate::keys::{GridGeometry, LiveInput, LiveInputEvent};
 use crate::terminal::{
     CellAttrs, CellMetrics, GridCache, GridOptions, GridRow, GridSnapshot, StyleRun, TerminalTheme,
     default_terminal_font, grid_size_for, screen_snapshot, terminal_grid, wrapped_row,
@@ -65,7 +90,13 @@ pub mod pane_id {
     pub const FULL_SCREEN: &str = "console.pane.full-screen";
     /// The text shown while there are no cells to show.
     pub const EMPTY: &str = "console.pane.empty";
+    /// The region of the input editor, below the cells.
+    pub const EDITOR: &str = "console.pane.editor";
 }
+
+/// How long after the last change the input editor's text is saved as the pane's draft
+/// *(tunable)*.
+pub const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 /// The id of the live screen of `run`.
 #[must_use]
@@ -123,11 +154,44 @@ pub struct PaneText {
     pub empty: Option<String>,
 }
 
+/// What the live cell's capture was last told about the screen it wraps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LiveSetup {
+    run: RunId,
+    grid: GridGeometry,
+    cursor: Option<(u16, u16)>,
+    modes: ScreenModes,
+    alternate: bool,
+}
+
+/// The pane's draft (spec §3.3 "The draft is per pane and persisted with the pane").
+#[derive(Debug, Default)]
+struct Draft {
+    /// The editor's text changed since it was last saved.
+    dirty: bool,
+    /// Counts scheduled saves; a save runs only if it is the latest one.
+    generation: u64,
+    /// A save is scheduled.
+    pending: bool,
+    /// The pane whose draft was restored into the editor.
+    restored: Option<PaneId>,
+}
+
 /// The pane that shows one notebook surface (spec §3.2).
 pub struct NotebookPane {
     model: NotebookModel,
     /// Where requests for the open connection go; `None` while disconnected.
     requests: Option<async_channel::Sender<DaemonRequest>>,
+    /// The input editor below the cells (spec §3.3).
+    editor: Entity<InputEditor>,
+    /// The live cell's key capture (spec §3.5, §8.3); it wraps the screen of `attached`.
+    live: Entity<LiveInput>,
+    /// The run whose live cell takes keys: the one that started last and still runs.
+    attached: Option<RunId>,
+    live_setup: Option<LiveSetup>,
+    draft: Draft,
+    /// The text of the last submission: given back to the editor if the daemon refuses it.
+    last_submission: Option<String>,
     theme: CellTheme,
     terminal_theme: Arc<TerminalTheme>,
     font: Font,
@@ -145,27 +209,48 @@ pub struct NotebookPane {
     renders: u64,
     /// Receives what the connection says. Dropping it stops listening.
     _messages: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl NotebookPane {
-    /// A pane that shows what `connection` says; without one, the pane stays empty.
+    /// A pane in `window` that shows what `connection` says; without one, the pane stays
+    /// empty. The input editor has the keyboard focus.
     #[must_use]
-    pub fn new(connection: Option<Entity<DaemonConnection>>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        connection: Option<Entity<DaemonConnection>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let messages =
             connection.and_then(|connection| connection.update(cx, |c, _| c.take_messages()));
         let listener = messages.map(|messages| {
-            cx.spawn(async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 while let Ok(message) = messages.recv().await {
-                    if this.update(cx, |pane, cx| pane.receive(message, cx)).is_err() {
+                    let received =
+                        this.update_in(cx, |pane, window, cx| pane.receive(message, window, cx));
+                    if received.is_err() {
                         // The pane is gone; so is the reason to listen.
                         break;
                     }
                 }
             })
         });
+        let editor = cx.new(InputEditor::new);
+        let live = cx.new(|cx| LiveInput::new(window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&editor, window, Self::on_editor),
+            cx.subscribe_in(&live, window, Self::on_live),
+        ];
+        window.focus(&editor.focus_handle(cx), cx);
         Self {
             model: NotebookModel::new(),
             requests: None,
+            editor,
+            live,
+            attached: None,
+            live_setup: None,
+            draft: Draft::default(),
+            last_submission: None,
             theme: CellTheme::dark(),
             terminal_theme: Arc::new(TerminalTheme::dark()),
             font: default_terminal_font(cx),
@@ -178,7 +263,26 @@ impl NotebookPane {
             shown: PaneText::default(),
             renders: 0,
             _messages: listener,
+            _subscriptions: subscriptions,
         }
+    }
+
+    /// The input editor.
+    #[must_use]
+    pub fn editor(&self) -> &Entity<InputEditor> {
+        &self.editor
+    }
+
+    /// The live cell's key capture.
+    #[must_use]
+    pub fn live_input(&self) -> &Entity<LiveInput> {
+        &self.live
+    }
+
+    /// The run whose live cell takes keys, if one runs.
+    #[must_use]
+    pub fn attached_run(&self) -> Option<RunId> {
+        self.attached
     }
 
     /// The notebook the pane shows.
@@ -206,22 +310,291 @@ impl NotebookPane {
         self.terminal_size
     }
 
-    fn receive(&mut self, message: ConnectionMessage, cx: &mut Context<Self>) {
+    fn receive(&mut self, message: ConnectionMessage, window: &mut Window, cx: &mut Context<Self>) {
         match message {
             ConnectionMessage::Connected { instance, requests } => {
                 self.model.connected(instance);
                 self.requests = Some(requests);
             }
-            ConnectionMessage::Event(event) => {
-                let requests = self.model.apply(*event);
-                self.send(requests);
-            }
+            ConnectionMessage::Event(event) => self.apply(*event, window, cx),
             ConnectionMessage::Disconnected => {
                 self.model.disconnected();
                 self.requests = None;
             }
         }
+        self.after_change(window, cx);
         cx.notify();
+    }
+
+    /// One thing the daemon said: the editor's answers go to the editor, the rest to the
+    /// model.
+    fn apply(&mut self, event: DaemonEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            DaemonEvent::Completions { id, completions } => {
+                self.editor.update(cx, |editor, cx| {
+                    editor.supply_completions(id, completions, window, cx);
+                });
+            }
+            DaemonEvent::History { id, entries, more } => {
+                self.editor.update(cx, |editor, cx| {
+                    editor.supply_history(id, HistoryPage { entries, more }, window, cx);
+                });
+            }
+            DaemonEvent::Failed { request: RequestKind::Complete(id), .. } => {
+                self.editor.update(cx, |editor, cx| {
+                    editor.supply_completions(id, no_completions(), window, cx);
+                });
+            }
+            DaemonEvent::Failed { request: RequestKind::History(id), .. } => {
+                self.editor.update(cx, |editor, cx| {
+                    editor.supply_history(id, HistoryPage::default(), window, cx);
+                });
+            }
+            DaemonEvent::Failed { request: RequestKind::Submit, error } => {
+                // The daemon's text is untrusted and carries no output; debug level only.
+                tracing::debug!(%error, "a submitted command was refused");
+                if let Some(text) = self.last_submission.take() {
+                    self.give_back(&text, cx);
+                }
+            }
+            event => {
+                let requests = self.model.apply(event);
+                self.send(requests);
+            }
+        }
+    }
+
+    /// Brings the editor's prompt, the restored draft, and the keyboard focus in line with what
+    /// the daemon said.
+    fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = editor_prompt(self.model.kernel());
+        self.editor.update(cx, |editor, cx| editor.set_prompt(prompt, cx));
+
+        // The draft of a pane that is placed for the first time (spec §3.3); text typed
+        // meanwhile wins.
+        if let Some(placement) = self.model.placement()
+            && self.draft.restored != Some(placement.pane)
+        {
+            self.draft.restored = Some(placement.pane);
+            let draft = placement.draft.clone();
+            let empty = self.editor.read(cx).text().is_empty();
+            if !draft.is_empty() && empty && !self.draft.dirty {
+                self.editor.update(cx, |editor, cx| editor.set_text(&draft, cx));
+            }
+        }
+        if self.draft.dirty && !self.draft.pending {
+            // Not saved for want of a connection or a placement: try again.
+            self.schedule_draft_save(cx);
+        }
+
+        // A run that starts takes the keyboard focus (spec §3.5).
+        let started = self.model.take_started().into_iter().next_back();
+        let live_focused = self.live.focus_handle(cx).is_focused(window);
+        if let Some(run) = started {
+            self.attached = Some(run);
+            window.focus(&self.live.focus_handle(cx), cx);
+        } else if self.attached.is_none_or(|run| !self.model.is_running(run)) {
+            // The attached run ended: the running one, if any, takes keys from now on (a pane
+            // that opens while a run is in progress attaches it without moving the focus).
+            self.attached = self.model.running_run();
+            if self.attached.is_none() && live_focused {
+                window.focus(&self.editor.focus_handle(cx), cx);
+            }
+        }
+    }
+
+    fn on_editor(
+        &mut self,
+        _editor: &Entity<InputEditor>,
+        event: &EditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            EditorEvent::Submit(text) => self.submit(text, cx),
+            EditorEvent::Interrupt => {
+                // Ctrl+C in an empty editor interrupts the running cell (spec §3.5).
+                if let (Some(run), Some(document)) =
+                    (self.model.running_run(), self.model.document().map(Document::id))
+                {
+                    self.send(vec![DaemonRequest::Interrupt { document, run }]);
+                }
+            }
+            EditorEvent::CompletionRequested { id, request } => {
+                let surface = self.model.placement().map(|placement| placement.surface.id);
+                match surface.filter(|_| self.requests.is_some()) {
+                    Some(surface) => self.send(vec![DaemonRequest::Complete {
+                        id: *id,
+                        surface,
+                        request: request.clone(),
+                    }]),
+                    None => self.editor.update(cx, |editor, cx| {
+                        editor.supply_completions(*id, no_completions(), window, cx);
+                    }),
+                }
+            }
+            EditorEvent::HistoryRequested(request) => {
+                if self.requests.is_some() {
+                    // Every surface's history, newest first; the editor filters by text.
+                    let query = HistoryQuery {
+                        workspace: None,
+                        directory: None,
+                        text: request.text.clone(),
+                    };
+                    self.send(vec![DaemonRequest::QueryHistory {
+                        id: request.id,
+                        query,
+                        after: request.after,
+                        limit: request.limit,
+                    }]);
+                } else {
+                    let id = request.id;
+                    self.editor.update(cx, |editor, cx| {
+                        editor.supply_history(id, HistoryPage::default(), window, cx);
+                    });
+                }
+            }
+            EditorEvent::DraftChanged => {
+                self.draft.dirty = true;
+                self.schedule_draft_save(cx);
+            }
+        }
+    }
+
+    /// Submits the editor's text as a command cell (spec §3.3), or gives it back when it
+    /// cannot be taken now.
+    fn submit(&mut self, text: &str, cx: &mut Context<Self>) {
+        let document = self.model.document().map(Document::id);
+        match document.filter(|_| self.requests.is_some() && self.model.takes_submissions()) {
+            Some(document) => {
+                self.last_submission = Some(text.to_owned());
+                self.send(vec![DaemonRequest::Submit { document, text: text.to_owned() }]);
+            }
+            None => self.give_back(text, cx),
+        }
+    }
+
+    /// Puts text the pane could not run back into an empty editor.
+    fn give_back(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.editor.read(cx).text().is_empty() {
+            return;
+        }
+        self.editor.update(cx, |editor, cx| editor.set_text(text, cx));
+        self.draft.dirty = true;
+        self.schedule_draft_save(cx);
+    }
+
+    fn on_live(
+        &mut self,
+        _live: &Entity<LiveInput>,
+        event: &LiveInputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            LiveInputEvent::Input(input) => {
+                if let Some(run) = self.attached {
+                    self.send(vec![DaemonRequest::Input { run, event: input.clone() }]);
+                }
+            }
+            LiveInputEvent::ReturnToEditor => window.focus(&self.editor.focus_handle(cx), cx),
+            LiveInputEvent::ConfirmPaste(text) => self.confirm_paste(text.clone(), window, cx),
+        }
+    }
+
+    /// Asks before pasting text with line breaks into a program that has not turned on
+    /// bracketed paste: each line may run as a command (spec §12.2).
+    fn confirm_paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let lines = text.lines().count();
+        let detail = format!(
+            "The program did not turn on bracketed paste, so each of the {lines} lines may run \
+             as a command."
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Paste text with line breaks?",
+            Some(&detail),
+            &["Paste", "Cancel"],
+            cx,
+        );
+        let live = self.live.downgrade();
+        cx.spawn(async move |_, cx| {
+            if matches!(answer.await, Ok(0)) {
+                live.update(cx, |live, cx| live.paste_confirmed(&text, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Saves the draft [`DRAFT_SAVE_DELAY`] after the last change.
+    fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
+        self.draft.generation += 1;
+        self.draft.pending = true;
+        let generation = self.draft.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DRAFT_SAVE_DELAY).await;
+            this.update(cx, |pane, cx| {
+                if pane.draft.generation == generation {
+                    pane.draft.pending = false;
+                    pane.save_draft(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Sends the draft (`set_pane_state`); without a connection or a placement it stays
+    /// unsaved until there is one.
+    fn save_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(placement) = self.model.placement() else { return };
+        if !self.draft.dirty || self.requests.is_none() {
+            return;
+        }
+        let request = DaemonRequest::SetDraft {
+            view: placement.view,
+            pane: placement.pane,
+            draft: self.editor.read(cx).text().to_owned(),
+        };
+        self.send(vec![request]);
+        self.draft.dirty = false;
+    }
+
+    /// Tells the live cell's capture where the attached run's screen is and what it shows.
+    fn sync_live_input(
+        &mut self,
+        metrics: &CellMetrics,
+        full_screen: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.attached else { return };
+        let Some(live) = self.model.screen(run) else { return };
+        let screen = &live.screen;
+        let rows = if full_screen { screen.rows().len() } else { live.rows() as usize };
+        let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+        let cursor = screen.cursor();
+        let setup = LiveSetup {
+            run,
+            grid: GridGeometry {
+                origin: point(px(0.), px(0.)),
+                cell: size(metrics.cell_width, metrics.line_height),
+                cols: screen.size().cols(),
+                rows,
+            },
+            cursor: (cursor.visible && cursor.row < rows).then_some((cursor.col, cursor.row)),
+            modes: screen.modes(),
+            alternate: screen.alternate(),
+        };
+        if self.live_setup == Some(setup) {
+            return;
+        }
+        self.live_setup = Some(setup);
+        self.live.update(cx, |input, cx| {
+            input.set_grid(setup.grid, cx);
+            input.set_cursor(setup.cursor, cx);
+            input.set_modes(setup.modes, cx);
+            input.set_alternate_screen(setup.alternate, cx);
+        });
     }
 
     fn send(&self, requests: Vec<DaemonRequest>) {
@@ -326,6 +699,7 @@ impl Render for NotebookPane {
         };
 
         let full_screen = self.model.full_screen_run();
+        self.sync_live_input(&metrics, full_screen.is_some(), cx);
         // The frame: visible cells, their output rows, and the lines to fetch (spec §8.2).
         let overdraw = self
             .body
@@ -356,6 +730,8 @@ impl Render for NotebookPane {
             used_grids: HashSet::new(),
             used_screens: HashSet::new(),
             shown: &mut shown,
+            capture: self.attached.map(|run| (run, &self.live)),
+            app: cx,
         };
         let body = match full_screen {
             Some(run) => painter.full_screen(run),
@@ -413,7 +789,19 @@ impl Render for NotebookPane {
             .flex_col()
             .child(pane_header_element(&header))
             .child(body)
+            .child(
+                identified(pane_id::EDITOR)
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(rgb(color::BORDER))
+                    .child(self.editor.clone()),
+            )
     }
+}
+
+/// An answer with no items: the editor closes its list.
+fn no_completions() -> Completions {
+    Completions { items: Vec::new(), truncated: false, kernel: KernelCompletion::Unavailable }
 }
 
 /// An element with one stable name for GPUI, assistive technology and tests.
@@ -456,6 +844,9 @@ struct Painter<'a> {
     used_grids: HashSet<SharedString>,
     used_screens: HashSet<(RunId, usize)>,
     shown: &'a mut PaneText,
+    /// The run whose screen takes keys, and the capture that wraps it.
+    capture: Option<(RunId, &'a Entity<LiveInput>)>,
+    app: &'a App,
 }
 
 impl Painter<'_> {
@@ -614,6 +1005,7 @@ impl Painter<'_> {
                 OutputRow::Text { line, span } => stretch.push(wrapped_row(&line.row(&span))),
                 OutputRow::Pending => stretch.push(GridRow::default()),
                 OutputRow::Removed => stretch.push(removed_row()),
+                OutputRow::Cleared => stretch.push(cleared_row()),
                 OutputRow::Hidden { lines } => {
                     let rows = std::mem::take(&mut stretch);
                     if let Some(element) = self.stretch(frame, stretch_start, rows, part) {
@@ -696,6 +1088,14 @@ impl Painter<'_> {
         let height = self.metrics.line_height * rows;
         let label = if full_screen { "Full-screen program" } else { "Live terminal" };
         let grid = self.grid(live_screen_id(run), label, snapshot);
+        let screen_box = div().w(width).h(height).bg(self.terminal_theme.background);
+        let screen_box = match self.capture {
+            // Keys, text, the mouse, and focus go to the program (spec §3.5, §8.3).
+            Some((attached, input)) if attached == run => {
+                screen_box.child(LiveInput::element(input, grid, self.app))
+            }
+            _ => screen_box.child(grid),
+        };
 
         let mut caption = Vec::new();
         if !screen.title().is_empty() {
@@ -720,13 +1120,7 @@ impl Painter<'_> {
             .flex_col()
             .gap_1()
             .children(caption)
-            .child(
-                div()
-                    .w_full()
-                    .overflow_hidden()
-                    .bg(rgb(color::LETTERBOX))
-                    .child(div().w(width).h(height).bg(self.terminal_theme.background).child(grid)),
-            )
+            .child(div().w_full().overflow_hidden().bg(rgb(color::LETTERBOX)).child(screen_box))
             .into_any_element()
     }
 
@@ -778,6 +1172,19 @@ fn removed_row() -> GridRow {
     GridRow {
         text: TEXT.to_owned(),
         runs: vec![StyleRun { cells: TEXT.len() as u16, attrs: dim, ..StyleRun::default() }],
+        soft_wrapped: false,
+    }
+}
+
+/// The separator row of a "cleared here" marker (spec §5.3): the program erased the display or
+/// the scrollback at this point of its output.
+fn cleared_row() -> GridRow {
+    const TEXT: &str = "── cleared here ──";
+    let dim = CellAttrs { dim: true, ..CellAttrs::default() };
+    let cells = u16::try_from(TEXT.chars().count()).unwrap_or(u16::MAX);
+    GridRow {
+        text: TEXT.to_owned(),
+        runs: vec![StyleRun { cells, attrs: dim, ..StyleRun::default() }],
         soft_wrapped: false,
     }
 }
