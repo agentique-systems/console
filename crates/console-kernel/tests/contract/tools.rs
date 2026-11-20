@@ -26,8 +26,11 @@ pub fn builder() -> bool {
 /// runner account (`console-runner` on Windows, `runner` on Linux), which no developer machine
 /// has.
 pub fn builder_job() -> bool {
-    let (variable, account) =
-        if cfg!(windows) { ("USERNAME", "console-runner") } else { ("USER", "runner") };
+    let (variable, account) = if std::env::consts::OS == "windows" {
+        ("USERNAME", "console-runner")
+    } else {
+        ("USER", "runner")
+    };
     builder()
         && std::env::var_os("CONSOLE_DEV_CACHE").is_some_and(|dir| !dir.is_empty())
         && std::env::var_os(variable).is_some_and(|name| name.eq_ignore_ascii_case(account))
