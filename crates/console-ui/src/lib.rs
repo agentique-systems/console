@@ -10,10 +10,12 @@
 //!
 //! # The window
 //!
-//! One window shows one pane with one notebook surface ([`notebook`], spec §3.1, §3.2): its
-//! cells with their chrome ([`cell`]), finished output and live screens on the terminal grid
-//! ([`terminal`]), the input editor below them ([`editor`], spec §3.3), and the key capture of the
-//! live cell ([`keys`], spec §3.5, §8.3). [`init`] binds their keys.
+//! One window is a workbench ([`workbench`], spec §3.1, §3.9, §3.10): a sidebar of workspaces
+//! and views, and the shown view as a split layout of notebook panes ([`notebook`], spec §3.2).
+//! Each pane shows a notebook surface: its cells with their chrome ([`cell`]), finished output
+//! and live screens on the terminal grid ([`terminal`]), the input editor below them ([`editor`],
+//! spec §3.3), and the key capture of the live cell ([`keys`], spec §3.5, §8.3). [`init`] binds
+//! their keys.
 //!
 //! # The daemon
 //!
@@ -55,6 +57,7 @@ pub mod keys;
 pub mod notebook;
 mod root;
 pub mod terminal;
+pub mod workbench;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -69,7 +72,10 @@ use gpui::{
 use crate::daemon::{ClientConnector, Connector, DaemonConnection, DaemonStart};
 
 pub use daemon::DaemonStatus;
-pub use root::{RootView, ShellText, a11y_id};
+pub use root::{
+    CACHE_DELAY, RootView, ShellText, TOAST_TIME, a11y_id, divider_id, sidebar_button_id,
+    sidebar_item_id,
+};
 
 /// Title of the main window (spec §3.1). It also labels the root of the accessibility tree.
 pub const WINDOW_TITLE: &str = "Console";
@@ -124,6 +130,9 @@ pub struct AppOptions {
     /// stores goes under this directory. `None`: the per-user locations of the channel
     /// (spec §10.1). Tests always set it.
     pub data_dir: Option<PathBuf>,
+    /// Where the window keeps its own cache of the workbench, shown before the daemon answers
+    /// (spec §10.4): a directory private to the user, which must exist. `None`: no cache.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for AppOptions {
@@ -136,6 +145,7 @@ impl Default for AppOptions {
             placement: WindowPlacement::Default,
             daemon: DaemonLaunch::Offline,
             data_dir: None,
+            cache_dir: None,
         }
     }
 }
@@ -246,8 +256,9 @@ pub fn main_window_options(cx: &App, options: &AppOptions) -> Result<WindowOptio
     })
 }
 
-/// Binds the keys of the input editor and of live cells (spec §3.3, §8.3) for the whole
-/// application. [`open_main_window`] calls it; calling it again does nothing.
+/// Binds the keys of the input editor, of live cells, and of the workbench (spec §3.3, §3.9,
+/// §8.3) for the whole application. [`open_main_window`] calls it; calling it again does
+/// nothing.
 pub fn init(cx: &mut App) {
     /// Marks an application whose keys are bound.
     struct KeysBound;
@@ -258,6 +269,7 @@ pub fn init(cx: &mut App) {
     cx.set_global(KeysBound);
     editor::init(cx);
     keys::init(cx);
+    workbench::init(cx);
 }
 
 /// Opens the main window with a [`RootView`] for the channel in `options` (spec §3.1), with
@@ -277,6 +289,7 @@ pub fn open_main_window(
     connector: Option<Box<dyn Connector>>,
 ) -> Result<WindowHandle<RootView>, RunError> {
     let channel = options.channel.clone();
+    let cache_dir = options.cache_dir.clone();
     let window_options = main_window_options(cx, options)?;
     init(cx);
     cx.open_window(window_options, |window, cx| {
@@ -285,7 +298,7 @@ pub fn open_main_window(
         window.set_window_title(WINDOW_TITLE);
         let connection =
             connector.map(|connector| cx.new(|cx| DaemonConnection::new(connector, cx)));
-        cx.new(|cx| RootView::new(channel, connection, window, cx))
+        cx.new(|cx| RootView::new(channel, connection, cache_dir, window, cx))
     })
     .map_err(|error| RunError::OpenWindow(error.into()))
 }
@@ -319,6 +332,7 @@ mod tests {
         assert_eq!(options.daemon, DaemonLaunch::Offline);
         assert_eq!(options.placement, WindowPlacement::Default);
         assert_eq!(options.data_dir, None);
+        assert_eq!(options.cache_dir, None);
         assert!(options.activate);
         assert!(client_connector(&options).is_none());
     }

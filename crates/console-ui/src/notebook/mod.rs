@@ -4,7 +4,7 @@
 //! | Part | What it is |
 //! |---|---|
 //! | [`NotebookModel`] | the pane's document view (`console-document-view`: replica, line cache, wrapping, height index, viewport, collapse), live screens, and what to ask the daemon next; no GPUI |
-//! | [`NotebookPane`] | the GPUI view: pane header, the visible cells with their chrome and output rows, live screens, full-screen programs, the input editor, and where the keyboard focus goes |
+//! | [`NotebookPane`] | the GPUI view: pane header with its buttons ([`PaneAction`]), the visible cells with their chrome and output rows, live screens, full-screen programs, the input editor, and where the keyboard focus goes |
 //! | [`pane_header`], [`kernel_label`], [`editor_prompt`], [`local_time`] | the words the pane shows about its surface and kernel |
 //!
 //! The pane is a projection (spec §2.2): it holds the document as the daemon sent it, and only
@@ -16,10 +16,13 @@ mod pane;
 mod text;
 
 pub use model::{
-    CellView, FrameCell, Geometry, LiveScreen, NotebookModel, PaneFrame, UNITS_PER_PX, px_of, units,
+    CellView, FrameCell, Geometry, LiveScreen, MAX_FETCH_RETRIES, NotebookModel, PaneFrame,
+    UNITS_PER_PX, px_of, units,
 };
 pub use pane::{
-    DRAFT_SAVE_DELAY, NotebookPane, PaneText, cell_id, live_screen_id, output_id, pane_id,
+    DRAFT_SAVE_DELAY, FETCH_RETRY_DELAY, NotebookPane, PaneAction, PaneChrome, PaneEvent, PaneText,
+    cell_id, editor_request_id, editor_request_tag, live_screen_id, output_id, pane_action_id,
+    pane_id, pane_node_id,
 };
 pub use text::{
     LIVE_TITLE_MAX_COLS, NO_SURFACE, PANE_CWD_MAX_COLS, TITLE_MAX_COLS, editor_prompt,

@@ -1006,9 +1006,11 @@ dependencies = [
  "anyhow",
  "clap",
  "console-client",
+ "console-platform",
  "console-protocol",
  "console-ui",
  "tempfile",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1260,7 +1262,9 @@ dependencies = [
  "gpui_windows",
  "jiff",
  "png 0.18.1",
+ "prost",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "unicode-segmentation",

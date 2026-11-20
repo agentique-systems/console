@@ -16,7 +16,13 @@
 //! * **Only what is visible is built** (spec §8.2 "Virtualization"): the cells the viewport
 //!   shows, plus a margin, and inside a tall cell only its visible output rows.
 //! * **Finished output** is painted on the terminal grid in the terminal font, wrapped at the
-//!   pane's width (spec §3.8).
+//!   pane's width (spec §3.8). Each stretch of output rows is one accessibility node
+//!   (`console.cell.<id>.output.<n>`, spec §8.5) whose value is the text of all its rows in the
+//!   frame (the visible ones and a viewport's margin), rebuilt every frame, bounded to 500 rows
+//!   and 64 KiB ([`region_text`](crate::terminal::region_text)). A row whose line is not
+//!   fetched yet is blank until it arrives; a fetch that came back empty or failed is asked
+//!   again after [`FETCH_RETRY_DELAY`] ([`MAX_FETCH_RETRIES`](super::MAX_FETCH_RETRIES) times
+//!   at one size), so a finished run's output is not left blank.
 //! * **A live screen** is painted at the terminal's size (spec §7.6): in a narrower pane it is
 //!   clipped, in a wider one it is letterboxed, and its box shows how large the terminal is.
 //! * **The terminal size this pane wants** follows from the pane's size and the terminal font
@@ -33,12 +39,22 @@
 //! The screen of the running run is wrapped in the live cell's key capture ([`LiveInput`]):
 //! everything typed there goes to the program as input events, Ctrl+C included.
 //!
-//! * The editor has the keyboard focus when the window opens.
-//! * A run that starts takes the focus (its live region; the capture is in place as soon as its
-//!   screen arrives).
+//! * The window gives the editor of its focused pane the keyboard focus.
+//! * A run that starts in the pane that has the focus takes it (its live region; the capture is
+//!   in place as soon as its screen arrives). A run that starts in another pane takes nothing.
 //! * Escape in the live cell gives it back to the editor (a second Escape at once goes to the
 //!   program); when the run ends, the editor gets it back too.
 //! * A click on either moves the focus there.
+//!
+//! # The window feeds the pane
+//!
+//! A window shows several panes over one connection. The window's root view receives what the
+//! connection says and hands each pane what concerns it ([`NotebookPane::connection_opened`],
+//! [`NotebookPane::daemon_event`], [`NotebookPane::place`]); the pane sends its requests on the
+//! connection's queue. Answers to the editor's completion and history requests are found again
+//! by their ids, which carry the pane's [`tag`](NotebookPane::tag) in their upper 32 bits
+//! ([`editor_request_id`]). The pane header's buttons ([`PaneAction`]) are the window's to carry
+//! out: the pane emits them ([`PaneEvent`]).
 
 use std::cell::Cell as StdCell;
 use std::collections::{HashMap, HashSet};
@@ -50,15 +66,15 @@ use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
 use console_domain::document::{CellKind, Document, SystemNotice};
 use console_domain::history::HistoryQuery;
-use console_domain::ids::{CellId, KernelSessionId, PaneId, RunId};
+use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId};
 use console_domain::kernel::TerminalSize;
 use console_domain::run::RunStatus;
 use console_domain::screen::ScreenModes;
 use console_domain::time::Timestamp;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, Focusable, Font, FontWeight, IntoElement,
-    Pixels, PromptLevel, Render, Role, ScrollEvent, SharedString, Size, Stateful, Subscription,
-    Task, Window, canvas, div, point, prelude::*, px, rgb, size,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    Font, FontWeight, IntoElement, Pixels, PromptLevel, Render, Role, ScrollEvent, SharedString,
+    Size, Stateful, Subscription, Task, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 
 use super::model::{CellView, FrameCell, Geometry, LiveScreen, NotebookModel, px_of, units};
@@ -67,9 +83,7 @@ use crate::cell::{
     CellAction, CellTheme, CommandHeaderModel, Notice, NoticeModel, cell_notice, collapsed_notice,
     command_header_from, display_body, display_cwd, header_content, notice_content,
 };
-use crate::daemon::{
-    ConnectionMessage, DaemonConnection, DaemonEvent, DaemonRequest, RequestKind, display_line,
-};
+use crate::daemon::{DaemonEvent, DaemonRequest, Placement, RequestKind, display_line};
 use crate::editor::{EditorEvent, HistoryPage, InputEditor};
 use crate::keys::{GridGeometry, LiveInput, LiveInputEvent};
 use crate::terminal::{
@@ -79,8 +93,11 @@ use crate::terminal::{
 
 /// Stable identifiers of the pane's elements: GPUI element id, external accessibility id (UI
 /// Automation `AutomationId`, spec §8.5) and debug selector for headless tests.
+///
+/// They are the same in every pane: a window with several panes is searched pane by pane,
+/// starting from the pane's own node ([`pane_node_id`]).
 pub mod pane_id {
-    /// The pane.
+    /// The pane, before it is placed (once placed: [`super::pane_node_id`]).
     pub const PANE: &str = "console.pane";
     /// The pane header: surface, kernel, directory.
     pub const HEADER: &str = "console.pane.header";
@@ -97,6 +114,131 @@ pub mod pane_id {
 /// How long after the last change the pane's state (the input editor's text as its draft, the
 /// scroll position) is saved *(tunable)*.
 pub const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// How long a pane waits before it asks again for output lines whose fetch failed or came back
+/// empty *(tunable)*; see [`MAX_FETCH_RETRIES`](super::MAX_FETCH_RETRIES).
+pub const FETCH_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// The id of a placed pane's own node: its element id, accessibility id, and debug selector.
+#[must_use]
+pub fn pane_node_id(pane: PaneId) -> String {
+    format!("console.pane.{pane}")
+}
+
+/// The id of a pane header's button for `action`.
+#[must_use]
+pub fn pane_action_id(pane: PaneId, action: PaneAction) -> String {
+    format!("console.pane.{pane}.{}", action.slug())
+}
+
+/// The id an editor request of the pane tagged `tag` carries on the connection: the tag in the
+/// upper 32 bits, the editor's own id in the lower ones. The window finds the pane again by
+/// [`editor_request_tag`].
+#[must_use]
+pub fn editor_request_id(tag: u32, id: u64) -> u64 {
+    (u64::from(tag) << 32) | (id & u64::from(u32::MAX))
+}
+
+/// The tag of the pane an editor request id belongs to ([`editor_request_id`]).
+#[must_use]
+pub fn editor_request_tag(id: u64) -> u32 {
+    u32::try_from(id >> 32).unwrap_or(u32::MAX)
+}
+
+/// What the buttons of a pane header ask the window to do (spec §3.9, §3.10). The window
+/// carries them out, with the confirmations §3.10 asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneAction {
+    /// A new notebook to the right of this pane (spec §3.9 "split").
+    SplitRight,
+    /// A new notebook below this pane.
+    SplitDown,
+    /// Show this pane alone in the view, or all panes again.
+    ToggleMaximize,
+    /// Close the pane (spec §3.10 "Close pane"): the surface may become unplaced; nothing ends.
+    Close,
+    /// Restart the surface's kernel (spec §3.10 "Restart kernel").
+    RestartKernel,
+    /// End the surface's kernel (spec §3.10 "End kernel").
+    EndKernel,
+    /// Delete the notebook with its document and history (spec §3.10 "Delete surface").
+    Delete,
+    /// Show the notebook in another view of the workspace as well (spec §3.9 "move a surface
+    /// to another … view"; closing it here afterwards moves it).
+    ShowInView,
+    /// The notebook's other actions, in a menu.
+    Menu,
+}
+
+impl PaneAction {
+    /// The button's text and accessible name.
+    #[must_use]
+    pub fn label(self, maximized: bool) -> &'static str {
+        match self {
+            Self::SplitRight => "Split right",
+            Self::SplitDown => "Split down",
+            Self::ToggleMaximize if maximized => "Restore",
+            Self::ToggleMaximize => "Maximize",
+            Self::Close => "Close pane",
+            Self::RestartKernel => "Restart kernel",
+            Self::EndKernel => "End kernel",
+            Self::Delete => "Delete notebook",
+            Self::ShowInView => "Show in another view",
+            Self::Menu => "Notebook actions",
+        }
+    }
+
+    /// The button's short text; its accessible name is [`Self::label`].
+    #[must_use]
+    pub fn face(self, maximized: bool) -> &'static str {
+        match self {
+            Self::SplitRight => "Split →",
+            Self::SplitDown => "Split ↓",
+            Self::ToggleMaximize if maximized => "Restore",
+            Self::ToggleMaximize => "Maximize",
+            Self::Close => "Close",
+            Self::RestartKernel => "Restart",
+            Self::EndKernel => "End",
+            Self::Delete => "Delete",
+            Self::ShowInView => "Show in…",
+            Self::Menu => "⋯",
+        }
+    }
+
+    /// The last part of the button's id ([`pane_action_id`]).
+    #[must_use]
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::SplitRight => "split-right",
+            Self::SplitDown => "split-down",
+            Self::ToggleMaximize => "maximize",
+            Self::Close => "close",
+            Self::RestartKernel => "restart-kernel",
+            Self::EndKernel => "end-kernel",
+            Self::Delete => "delete",
+            Self::ShowInView => "show-in-view",
+            Self::Menu => "menu",
+        }
+    }
+}
+
+/// What the window tells a pane about its place in the view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PaneChrome {
+    /// The header's buttons, in order.
+    pub actions: Vec<PaneAction>,
+    /// The pane is the view's focused pane: its frame is marked.
+    pub focused: bool,
+    /// The pane fills the view alone (maximized).
+    pub maximized: bool,
+}
+
+/// What a pane tells the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneEvent {
+    /// A header button was pressed.
+    Action(PaneAction),
+}
 
 /// The id of the live screen of `run`.
 #[must_use]
@@ -134,9 +276,13 @@ const OVERDRAW_VIEWPORTS: u64 = 1;
 /// Colours of the pane that are not the cells' (the shell's palette, `root.rs`).
 mod color {
     pub const BORDER: u32 = 0x45475a;
+    /// The frame of the focused pane when the view has several, and of a focused button. (The
+    /// keyboard focus itself is the other cue: the caret is in that pane.)
+    pub const FOCUSED: u32 = 0x89b4fa;
     /// Behind a live screen that is narrower than its region: the letterbox.
     pub const LETTERBOX: u32 = 0x11111b;
     pub const MUTED: u32 = 0xa6adc8;
+    pub const BUTTON_TEXT: u32 = 0xcdd6f4;
 }
 
 /// What the last frame of the pane showed, for tests and diagnostics: the same strings a
@@ -182,6 +328,11 @@ struct Draft {
 
 /// The pane that shows one notebook surface (spec §3.2).
 pub struct NotebookPane {
+    /// Names this pane's editor requests on the connection ([`editor_request_id`]).
+    tag: u32,
+    /// The pane's own focus: the editor, the live cell, and the controls are inside it.
+    focus: FocusHandle,
+    chrome: PaneChrome,
     model: NotebookModel,
     /// Where requests for the open connection go; `None` while disconnected.
     requests: Option<async_channel::Sender<DaemonRequest>>,
@@ -212,34 +363,25 @@ pub struct NotebookPane {
     terminal_size: Option<TerminalSize>,
     shown: PaneText,
     renders: u64,
-    /// Receives what the connection says. Dropping it stops listening.
-    _messages: Option<Task<()>>,
+    /// The timer that lets held output streams be asked again.
+    fetch_retry: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
+impl EventEmitter<PaneEvent> for NotebookPane {}
+
+impl Focusable for NotebookPane {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl NotebookPane {
-    /// A pane in `window` that shows what `connection` says; without one, the pane stays
-    /// empty. The input editor has the keyboard focus.
+    /// An empty pane in `window`, tagged `tag` (unique in the window, see [`Self::tag`]). It
+    /// shows nothing until the window places it ([`Self::place`]) and hears from the daemon
+    /// only what the window hands it. It takes no keyboard focus by itself.
     #[must_use]
-    pub fn new(
-        connection: Option<Entity<DaemonConnection>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let messages =
-            connection.and_then(|connection| connection.update(cx, |c, _| c.take_messages()));
-        let listener = messages.map(|messages| {
-            cx.spawn_in(window, async move |this, cx| {
-                while let Ok(message) = messages.recv().await {
-                    let received =
-                        this.update_in(cx, |pane, window, cx| pane.receive(message, window, cx));
-                    if received.is_err() {
-                        // The pane is gone; so is the reason to listen.
-                        break;
-                    }
-                }
-            })
-        });
+    pub fn new(tag: u32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(InputEditor::new);
         let live = cx.new(|cx| LiveInput::new(window, cx));
         let live_focus = live.focus_handle(cx);
@@ -249,8 +391,10 @@ impl NotebookPane {
             // The live cell with the keyboard makes this window the size authority (spec §7.6).
             cx.on_focus_in(&live_focus, window, |pane, _, _| pane.report_size(true)),
         ];
-        window.focus(&editor.focus_handle(cx), cx);
         Self {
+            tag,
+            focus: cx.focus_handle(),
+            chrome: PaneChrome::default(),
             model: NotebookModel::new(),
             requests: None,
             editor,
@@ -271,9 +415,138 @@ impl NotebookPane {
             terminal_size: None,
             shown: PaneText::default(),
             renders: 0,
-            _messages: listener,
+            fetch_retry: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The tag the window gave this pane: the upper 32 bits of its editor requests' ids
+    /// ([`editor_request_id`]).
+    #[must_use]
+    pub fn tag(&self) -> u32 {
+        self.tag
+    }
+
+    /// The pane the window placed here, if any.
+    #[must_use]
+    pub fn pane_id(&self) -> Option<PaneId> {
+        self.model.placement().map(|placement| placement.pane)
+    }
+
+    /// Sets the header's buttons and whether the pane is the focused one.
+    pub fn set_chrome(&mut self, chrome: PaneChrome, cx: &mut Context<Self>) {
+        if self.chrome != chrome {
+            self.chrome = chrome;
+            cx.notify();
+        }
+    }
+
+    /// Whether the keyboard focus is in this pane (its editor, its live cell, or a control).
+    /// The editor and the live cell are asked directly: one that just got the focus may not be
+    /// in the last frame yet.
+    #[must_use]
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.editor.focus_handle(cx).is_focused(window)
+            || self.live.focus_handle(cx).is_focused(window)
+            || self.focus.contains_focused(window, cx)
+    }
+
+    /// Gives the keyboard focus to the pane's live cell while a run takes keys, else to its
+    /// input editor (spec §8.5: the focus goes where typing goes on).
+    pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
+        let live = self.attached.is_some() && self.live_setup.is_some();
+        if live {
+            window.focus(&self.live.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.editor.focus_handle(cx), cx);
+        }
+    }
+
+    /// Gives the keyboard focus to the pane's input editor.
+    pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.editor.focus_handle(cx), cx);
+    }
+
+    /// A connection to daemon process `instance` is open; the pane's requests go to `requests`.
+    pub fn connection_opened(
+        &mut self,
+        instance: [u8; 16],
+        requests: async_channel::Sender<DaemonRequest>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.connected(instance);
+        self.requests = Some(requests);
+        // A new connection hears this window's size again.
+        self.reported_size = None;
+        let asked = self.model.place(self.model.placement().cloned());
+        self.send(asked);
+        self.after_change(window, cx);
+        cx.notify();
+    }
+
+    /// The connection ended: what is shown stays until the next one says otherwise.
+    pub fn connection_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.disconnected();
+        self.requests = None;
+        self.after_change(window, cx);
+        cx.notify();
+    }
+
+    /// Places the pane (spec §2.2): the surface it shows, in which view and pane.
+    pub fn place(
+        &mut self,
+        placement: Option<Placement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.placement() == placement.as_ref() {
+            return;
+        }
+        let requests = self.model.place(placement);
+        self.send(requests);
+        self.after_change(window, cx);
+        cx.notify();
+    }
+
+    /// The pane's draft as the daemon keeps it (`get_pane_draft`, spec §3.3), for pane `pane`.
+    /// It is put into the editor once per pane, unless the user typed there meanwhile.
+    pub fn restore_draft(&mut self, pane: PaneId, draft: &str, cx: &mut Context<Self>) {
+        if self.pane_id() != Some(pane) || self.draft.restored == Some(pane) {
+            return;
+        }
+        self.draft.restored = Some(pane);
+        let empty = self.editor.read(cx).text().is_empty();
+        if !draft.is_empty() && empty && !self.draft.dirty {
+            self.editor.update(cx, |editor, cx| editor.set_text(draft, cx));
+        }
+    }
+
+    /// What the daemon said that concerns this pane (the window decides which do).
+    pub fn daemon_event(
+        &mut self,
+        event: DaemonEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply(event, window, cx);
+        self.after_change(window, cx);
+        self.schedule_fetch_retry(cx);
+        cx.notify();
+    }
+
+    /// The document this pane shows, if it is placed.
+    #[must_use]
+    pub fn document_id(&self) -> Option<DocumentId> {
+        self.model.document_id()
+    }
+
+    /// The requests that end what this pane watches, for when it is closed: its live screens.
+    /// (Whether its document's subscription ends is the window's to decide: another pane may
+    /// show the same document.)
+    #[must_use]
+    pub fn closing_requests(&self) -> Vec<DaemonRequest> {
+        self.model.watched_screens().into_iter().map(DaemonRequest::UnsubscribeScreen).collect()
     }
 
     /// The input editor.
@@ -319,49 +592,32 @@ impl NotebookPane {
         self.terminal_size
     }
 
-    fn receive(&mut self, message: ConnectionMessage, window: &mut Window, cx: &mut Context<Self>) {
-        match message {
-            ConnectionMessage::Connected { instance, requests } => {
-                self.model.connected(instance);
-                self.requests = Some(requests);
-                // A new connection hears this window's size again.
-                self.reported_size = None;
-            }
-            ConnectionMessage::Event(event) => self.apply(*event, window, cx),
-            ConnectionMessage::Disconnected => {
-                self.model.disconnected();
-                self.requests = None;
-            }
-        }
-        self.after_change(window, cx);
-        cx.notify();
-    }
-
-    /// One thing the daemon said: the editor's answers go to the editor, the rest to the
-    /// model.
+    /// One thing the daemon said: the editor's answers go to the editor (with the id it gave
+    /// them, [`editor_request_id`]), the rest to the model.
     fn apply(&mut self, event: DaemonEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let own = |id: u64| id & u64::from(u32::MAX);
         match event {
             DaemonEvent::Completions { id, completions } => {
                 self.editor.update(cx, |editor, cx| {
-                    editor.supply_completions(id, completions, window, cx);
+                    editor.supply_completions(own(id), completions, window, cx);
                 });
             }
             DaemonEvent::History { id, entries, more } => {
                 self.editor.update(cx, |editor, cx| {
-                    editor.supply_history(id, HistoryPage { entries, more }, window, cx);
+                    editor.supply_history(own(id), HistoryPage { entries, more }, window, cx);
                 });
             }
             DaemonEvent::Failed { request: RequestKind::Complete(id), .. } => {
                 self.editor.update(cx, |editor, cx| {
-                    editor.supply_completions(id, no_completions(), window, cx);
+                    editor.supply_completions(own(id), no_completions(), window, cx);
                 });
             }
             DaemonEvent::Failed { request: RequestKind::History(id), .. } => {
                 self.editor.update(cx, |editor, cx| {
-                    editor.supply_history(id, HistoryPage::default(), window, cx);
+                    editor.supply_history(own(id), HistoryPage::default(), window, cx);
                 });
             }
-            DaemonEvent::Failed { request: RequestKind::Submit, error } => {
+            DaemonEvent::Failed { request: RequestKind::Submit(_), error } => {
                 // The daemon's text is untrusted and carries no output; debug level only.
                 tracing::debug!(%error, "a submitted command was refused");
                 if let Some(text) = self.last_submission.take() {
@@ -375,36 +631,26 @@ impl NotebookPane {
         }
     }
 
-    /// Brings the editor's prompt, the restored draft, and the keyboard focus in line with what
-    /// the daemon said.
+    /// Brings the editor's prompt and the keyboard focus in line with what the daemon said.
     fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = editor_prompt(self.model.kernel());
         self.editor.update(cx, |editor, cx| editor.set_prompt(prompt, cx));
 
-        // The draft of a pane that is placed for the first time (spec §3.3); text typed
-        // meanwhile wins.
-        if let Some(placement) = self.model.placement()
-            && self.draft.restored != Some(placement.pane)
-        {
-            self.draft.restored = Some(placement.pane);
-            let draft = placement.draft.clone();
-            let empty = self.editor.read(cx).text().is_empty();
-            if !draft.is_empty() && empty && !self.draft.dirty {
-                self.editor.update(cx, |editor, cx| editor.set_text(&draft, cx));
-            }
-        }
         if (self.draft.dirty || self.draft.scroll_dirty) && !self.draft.pending {
             // Not saved for want of a connection or a placement: try again.
             self.schedule_draft_save(cx);
         }
         self.report_size(false);
 
-        // A run that starts takes the keyboard focus (spec §3.5).
+        // A run that starts takes the keyboard focus (spec §3.5), when the focus is in this
+        // pane: a run that starts in another pane of the view takes nothing.
         let started = self.model.take_started().into_iter().next_back();
         let live_focused = self.live.focus_handle(cx).is_focused(window);
         if let Some(run) = started {
             self.attached = Some(run);
-            window.focus(&self.live.focus_handle(cx), cx);
+            if self.contains_focus(window, cx) {
+                window.focus(&self.live.focus_handle(cx), cx);
+            }
         } else if self.attached.is_none_or(|run| !self.model.is_running(run)) {
             // The attached run ended: the running one, if any, takes keys from now on (a pane
             // that opens while a run is in progress attaches it without moving the focus).
@@ -436,7 +682,7 @@ impl NotebookPane {
                 let surface = self.model.placement().map(|placement| placement.surface.id);
                 match surface.filter(|_| self.requests.is_some()) {
                     Some(surface) => self.send(vec![DaemonRequest::Complete {
-                        id: *id,
+                        id: editor_request_id(self.tag, *id),
                         surface,
                         request: request.clone(),
                     }]),
@@ -454,7 +700,7 @@ impl NotebookPane {
                         text: request.text.clone(),
                     };
                     self.send(vec![DaemonRequest::QueryHistory {
-                        id: request.id,
+                        id: editor_request_id(self.tag, request.id),
                         query,
                         after: request.after,
                         limit: request.limit,
@@ -626,13 +872,37 @@ impl NotebookPane {
         });
     }
 
-    fn send(&self, requests: Vec<DaemonRequest>) {
-        let Some(sender) = &self.requests else { return };
+    /// Queues requests for the daemon. A fetch that cannot be queued is not left in flight:
+    /// a later frame asks for its lines again.
+    fn send(&mut self, requests: Vec<DaemonRequest>) {
+        let Some(sender) = self.requests.clone() else { return };
         for request in requests {
             if let Err(error) = sender.try_send(request) {
                 tracing::debug!(%error, "a request could not be queued for the daemon");
+                if let DaemonRequest::Fetch { source, first_line, .. } = error.into_inner() {
+                    self.model.fetch_failed(source, first_line);
+                }
             }
         }
+    }
+
+    /// Lets the model ask again for held streams after [`FETCH_RETRY_DELAY`], while it has
+    /// retries left ([`MAX_FETCH_RETRIES`](super::MAX_FETCH_RETRIES)). One timer at a time; none
+    /// while nothing is held, so an idle pane wakes nothing (spec §1.5 M-09).
+    fn schedule_fetch_retry(&mut self, cx: &mut Context<Self>) {
+        if self.fetch_retry.is_some() || !self.model.fetch_retry_pending() {
+            return;
+        }
+        self.fetch_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FETCH_RETRY_DELAY).await;
+            this.update(cx, |pane, cx| {
+                pane.fetch_retry = None;
+                if pane.model.retry_fetches() {
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn on_cell_action(&mut self, cell: CellId, action: CellAction, cx: &mut Context<Self>) {
@@ -742,6 +1012,7 @@ impl Render for NotebookPane {
         let frame =
             if full_screen.is_none() { self.model.frame(overdraw) } else { Default::default() };
         self.send(frame.requests);
+        self.schedule_fetch_retry(cx);
         let outputs: Vec<Vec<OutputRow>> = frame
             .cells
             .iter()
@@ -816,12 +1087,49 @@ impl Render for NotebookPane {
             .child(measure)
             .child(body);
 
-        identified(pane_id::PANE)
+        let pane = self.pane_id();
+        let node_id: SharedString = match pane {
+            Some(pane) => pane_node_id(pane).into(),
+            None => pane_id::PANE.into(),
+        };
+        let selector = node_id.to_string();
+        let buttons: Vec<AnyElement> = match pane {
+            Some(pane) => self
+                .chrome
+                .actions
+                .iter()
+                .map(|action| self.action_button(pane, *action, cx))
+                .collect(),
+            None => Vec::new(),
+        };
+        let frame = if self.chrome.focused { color::FOCUSED } else { color::BORDER };
+        div()
+            .id(node_id.clone())
+            .accessibility_id(node_id)
+            .debug_selector(move || selector)
+            .role(Role::Group)
+            .aria_label(header.clone())
+            .track_focus(&self.focus)
             .size_full()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(pane_header_element(&header))
+            .border_1()
+            .border_color(rgb(frame))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pr_1()
+                    .border_b_1()
+                    .border_color(rgb(color::BORDER))
+                    .overflow_hidden()
+                    .child(pane_header_element(&header))
+                    .children(buttons),
+            )
             .child(body)
             .child(
                 identified(pane_id::EDITOR)
@@ -830,6 +1138,39 @@ impl Render for NotebookPane {
                     .border_color(rgb(color::BORDER))
                     .child(self.editor.clone()),
             )
+    }
+}
+
+impl NotebookPane {
+    /// One button of the pane header: a tab stop that emits its [`PaneAction`] on click, Enter,
+    /// or Space (spec §8.5).
+    fn action_button(
+        &self,
+        pane: PaneId,
+        action: PaneAction,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = pane_action_id(pane, action);
+        let label = action.label(self.chrome.maximized);
+        let face = action.face(self.chrome.maximized);
+        div()
+            .id(SharedString::from(id.clone()))
+            .accessibility_id(id.clone())
+            .debug_selector(move || id)
+            .role(Role::Button)
+            .aria_label(label)
+            .tab_index(0)
+            .flex_none()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(color::BORDER))
+            .focus(|style| style.border_color(rgb(color::FOCUSED)))
+            .text_xs()
+            .text_color(rgb(color::BUTTON_TEXT))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Action(action))))
+            .child(face)
+            .into_any_element()
     }
 }
 
@@ -849,11 +1190,10 @@ fn pane_header_element(text: &str) -> Stateful<Div> {
         .role(Role::Heading)
         .aria_level(2)
         .aria_label(text.to_owned())
-        .flex_none()
+        .flex_1()
+        .min_w_0()
         .px_2()
         .py_1()
-        .border_b_1()
-        .border_color(rgb(color::BORDER))
         .font_weight(FontWeight::BOLD)
         .overflow_hidden()
         .whitespace_nowrap()

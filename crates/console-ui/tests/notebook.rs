@@ -23,7 +23,7 @@ use console_domain::document::{Delta, Document, OutputCell, SystemNotice};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::HistoryEntry;
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId,
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
 use console_domain::input::{InputEvent, Key, KeyAction};
 use console_domain::kernel::{
@@ -33,11 +33,11 @@ use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
 use console_domain::time::Timestamp;
-use console_domain::workspace::Surface;
+use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
 use console_ui::cell::{CellAction, action_id};
 use console_ui::daemon::{
     ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
-    LinkFuture, OutputLines, Placement, STABLE_CONNECTION,
+    LinkFuture, OutputLines, STABLE_CONNECTION, WorkbenchState,
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
@@ -75,6 +75,9 @@ struct State {
     draft: String,
     /// Commands submitted earlier, newest first.
     history: Vec<String>,
+    /// How many of the next fetches are answered with no lines (the daemon has not flushed
+    /// them yet).
+    empty_fetches: usize,
 }
 
 #[derive(Clone)]
@@ -123,6 +126,7 @@ impl Daemon {
             pane: PaneId::new(),
             draft: String::new(),
             history: Vec::new(),
+            empty_fetches: 0,
         })))
     }
 
@@ -168,8 +172,19 @@ impl Daemon {
                     DaemonRequest::SubscribeDocument { .. } => {
                         answers.push(DaemonEvent::Snapshot(state.document.snapshot()));
                     }
+                    DaemonRequest::GetPaneDraft { view, pane } => {
+                        answers.push(DaemonEvent::PaneDraft {
+                            view: *view,
+                            pane: *pane,
+                            draft: state.draft.clone(),
+                        });
+                    }
                     DaemonRequest::Fetch { source, first_line, max_lines } => {
-                        let lines = state.lines.get(source).cloned().unwrap_or_default();
+                        let mut lines = state.lines.get(source).cloned().unwrap_or_default();
+                        if state.empty_fetches > 0 {
+                            state.empty_fetches -= 1;
+                            lines.clear();
+                        }
                         let start = (*first_line as usize).min(lines.len());
                         let end = (start + *max_lines as usize).min(lines.len());
                         answers.push(DaemonEvent::Lines(OutputLines {
@@ -269,15 +284,26 @@ impl Connector for FakeConnector {
             let (requests, incoming) = async_channel::unbounded();
             let mut state = self.0.lock();
             state.connects += 1;
-            let placement = Placement {
-                view: state.view,
-                pane: state.pane,
-                surface: state.surface.clone(),
-                draft: state.draft.clone(),
-                scroll: None,
-                follow: true,
+            // One workspace whose view shows the surface in one pane (spec §2.2).
+            let pane =
+                Pane { id: state.pane, surface: state.surface.id, scroll: None, follow: true };
+            let mut workspace =
+                Workspace::new(WorkspaceId::new(), "Default".to_owned(), Vec::new()).unwrap();
+            let view = View::new(
+                state.view,
+                workspace.id,
+                "Main".to_owned(),
+                Some(LayoutNode::single(pane)),
+            )
+            .unwrap();
+            workspace.views.push(view.id);
+            let workbench = WorkbenchState {
+                workspaces: vec![workspace],
+                views: vec![view],
+                surfaces: vec![state.surface.clone()],
+                profiles: Vec::new(),
             };
-            events.try_send(Ok(DaemonEvent::Placement(Some(placement)))).expect("unbounded");
+            events.try_send(Ok(DaemonEvent::Workbench(Box::new(workbench)))).expect("unbounded");
             events.try_send(Ok(DaemonEvent::Kernel(state.kernel.clone()))).expect("unbounded");
             state.events = Some(events);
             state.requests = Some(incoming);
@@ -341,7 +367,9 @@ fn settle(cx: &mut VisualTestContext, daemon: &Daemon) {
 }
 
 fn shown(window: WindowHandle<RootView>, cx: &VisualTestContext) -> PaneText {
-    window.read_with(cx, |root, cx| root.pane().read(cx).shown().clone()).expect("open")
+    window
+        .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).shown().clone())
+        .expect("open")
 }
 
 fn bounds_of(cx: &mut VisualTestContext, id: String) -> Option<Bounds<Pixels>> {
@@ -392,8 +420,16 @@ fn the_pane_shows_the_surface_its_kernel_and_finished_output(cx: &mut TestAppCon
     let (resizes, others): (Vec<DaemonRequest>, Vec<DaemonRequest>) = daemon
         .received()
         .into_iter()
+        .filter(|request| !matches!(request, DaemonRequest::GetPaneDraft { .. }))
         .partition(|request| matches!(request, DaemonRequest::Resize { claim: false, .. }));
     assert_eq!(resizes.len(), 1, "{resizes:?}");
+    // The pane's draft is asked for once (spec §3.3).
+    let drafts = daemon
+        .received()
+        .into_iter()
+        .filter(|request| matches!(request, DaemonRequest::GetPaneDraft { .. }))
+        .count();
+    assert_eq!(drafts, 1);
     assert_eq!(
         others,
         [
@@ -564,7 +600,9 @@ fn the_terminal_size_follows_the_pane(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
     let (window, mut cx) = open(cx, &daemon);
     let size_now = |cx: &VisualTestContext| {
-        window.read_with(cx, |root, cx| root.pane().read(cx).terminal_size()).unwrap()
+        window
+            .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).terminal_size())
+            .unwrap()
     };
     let wide = size_now(&cx).expect("measured once the pane was painted");
 
@@ -629,7 +667,9 @@ fn an_idle_pane_renders_no_frame(cx: &mut TestAppContext) {
         .unwrap();
     let (window, mut cx) = open(cx, &daemon);
     let renders = |cx: &VisualTestContext| {
-        window.read_with(cx, |root, cx| root.pane().read(cx).render_count()).unwrap()
+        window
+            .read_with(cx, |root, cx| root.pane().expect("a pane").read(cx).render_count())
+            .unwrap()
     };
     let before = renders(&cx);
     for _ in 0..100 {
@@ -657,6 +697,7 @@ fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppCont
                     | DaemonRequest::SubscribeScreen(_)
                     | DaemonRequest::Fetch { .. }
                     | DaemonRequest::Resize { .. }
+                    | DaemonRequest::GetPaneDraft { .. }
             ),
             "{request:?}"
         );
@@ -668,7 +709,7 @@ fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppCont
 // --- the input editor and the keyboard focus (spec §3.3, §3.5, §8.3) ------------------------------
 
 fn pane_of(window: WindowHandle<RootView>, cx: &VisualTestContext) -> Entity<NotebookPane> {
-    window.read_with(cx, |root, _| root.pane().clone()).expect("open")
+    window.read_with(cx, |root, _| root.pane().cloned().expect("a pane")).expect("open")
 }
 
 /// Which of the editor and the live cell has the keyboard focus.
@@ -824,4 +865,39 @@ fn completion_and_history_come_from_the_daemon(cx: &mut TestAppContext) {
     settle(&mut cx, &daemon);
     assert!(daemon.received().iter().any(|r| matches!(r, DaemonRequest::QueryHistory { .. })));
     assert_eq!(editor_text(&pane, &mut cx), "cargo build");
+}
+
+/// Spec §8.5, Scenario A: the daemon announced the lines of a finished run a moment before it
+/// could serve them. The pane asks again after its retry delay, so the cell's output is not left
+/// with blank rows (on screen and for UI Automation).
+#[gpui::test]
+fn lines_that_were_not_there_yet_are_asked_for_again(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (cell, run) = daemon.command("git status", &["On branch master", "", "No commits yet"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    daemon.lock().empty_fetches = 1;
+    let (_window, mut cx) = open(cx, &daemon);
+    let fetches = |daemon: &Daemon| {
+        daemon.received().iter().filter(|r| matches!(r, DaemonRequest::Fetch { .. })).count()
+    };
+    assert_eq!(fetches(&daemon), 1, "the first answer came back empty");
+
+    cx.executor()
+        .advance_clock(console_ui::notebook::FETCH_RETRY_DELAY + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(fetches(&daemon), 2, "asked again once the retry is due");
+    assert!(daemon.received().contains(&DaemonRequest::Fetch {
+        source: OutputSource::Run(run),
+        first_line: 0,
+        max_lines: 3
+    }));
+    painted(&mut cx, output_id(cell, 0));
+    // Nothing more is asked: the lines are cached.
+    cx.executor().advance_clock(console_ui::notebook::FETCH_RETRY_DELAY * 4);
+    settle(&mut cx, &daemon);
+    assert_eq!(fetches(&daemon), 2);
 }

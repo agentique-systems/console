@@ -64,13 +64,54 @@ impl From<Cli> for AppOptions {
             placement,
             daemon,
             data_dir: cli.data_dir,
+            // Found by `main` (`gui_cache_dir`): it reads the environment.
+            cache_dir: None,
         }
     }
 }
 
+/// The environment variable that names a file the window writes its log to (diagnostics, spec
+/// §10.1): GPUI's messages (for example "Accessibility activated") and Console's own, at the
+/// info level. Unset: no log. For tests on the build farm's desktops; a person's install keeps
+/// no GUI log.
+const GUI_LOG_VARIABLE: &str = "CONSOLE_GUI_LOG";
+
 fn main() -> anyhow::Result<()> {
-    let options = AppOptions::from(Cli::parse());
+    init_log();
+    let mut options = AppOptions::from(Cli::parse());
+    options.cache_dir = gui_cache_dir(&options);
     console_ui::run(options).context("Console could not start its window")
+}
+
+/// Writes the log to the file [`GUI_LOG_VARIABLE`] names, if it names one. A file that cannot
+/// be opened means no log; the window starts all the same.
+fn init_log() {
+    let Some(path) = std::env::var_os(GUI_LOG_VARIABLE).filter(|path| !path.is_empty()) else {
+        return;
+    };
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    // `try_init` also takes over the `log` records GPUI writes.
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+        .with_writer(std::sync::Mutex::new(file))
+        .try_init();
+}
+
+/// Where the window keeps its own cache of the workbench (spec §10.4): `gui` in the data
+/// directory a daemon this window starts uses, else in the channel's per-user data directory
+/// (spec §10.1). Created private to the user (spec §10.5). `None` when it cannot be: the window
+/// then simply waits for the daemon.
+fn gui_cache_dir(options: &AppOptions) -> Option<PathBuf> {
+    let data = match &options.data_dir {
+        Some(dir) => dir.clone(),
+        None => console_platform::dirs::Dirs::for_channel(&options.channel).ok()?.data,
+    };
+    let dir = data.join("gui");
+    console_platform::fs::create_private_dir_all(&dir).ok()?;
+    Some(dir)
 }
 
 #[cfg(test)]
@@ -132,6 +173,7 @@ mod tests {
                 placement: WindowPlacement::Default,
                 daemon: DaemonLaunch::Autostart,
                 data_dir: None,
+                cache_dir: None,
             }
         );
         assert_eq!(AppOptions::default().daemon, DaemonLaunch::Offline);

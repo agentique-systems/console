@@ -62,6 +62,13 @@
 //! [`Client::subscribe_kernel_sessions`], …) decode their replies into the domain's types, and
 //! [`StreamMessage::decode`] does the same for what arrives on [`Client::events`] (spec §7.4).
 //! With feature `fake`, `fake::NotebookDaemon` serves one notebook in the test process.
+//!
+//! # The workbench
+//!
+//! Typed requests for workspaces, views, layout transactions, surfaces, and the kernel
+//! lifecycle ([`Client::list_workspaces`], [`Client::apply_layout`], [`Client::close_view`],
+//! [`Client::create_surface`], [`Client::restart_kernel`], …; spec §3.9, §3.10). Lists are read
+//! whole, at most [`MAX_PAGES`] pages each.
 
 mod client;
 mod error;
@@ -76,6 +83,7 @@ mod start;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod workbench;
 
 pub use client::{
     Answer, Client, ClientEvent, ClientStats, DaemonInfo, DisconnectReason, EVENT_QUEUE_CAPACITY,
@@ -88,3 +96,4 @@ pub use operation::{Operation, OperationStream};
 pub use options::{Autostart, ClientOptions, default_daemon_program};
 pub use start::{DAEMON_PROGRAM_NAME, DAEMON_STDIO_LOG};
 pub use stream::{StreamMessage, Subscription, Unsubscribed, UnsubscribedReason};
+pub use workbench::MAX_PAGES;
