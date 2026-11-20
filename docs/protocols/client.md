@@ -147,12 +147,12 @@ in output, including output no client has loaded (`console_domain::search`). Not
   `NOT_FOUND` for an unknown cell or surface; a scope of a later minor reads as none
   (`UNSUPPORTED`). Cross-surface search is P1.
 - *What matches:* a literal text of 1 to 4,096 bytes without control characters (`UNSUPPORTED`
-  otherwise; regular expressions are P1). With `ignore_case`, characters match when their
-  lowercase forms are equal, where a character whose lowercase form is several characters stands
-  for itself (`SearchQuery::find`). Matches are leftmost first and do not overlap. A logical line
-  is searched whole: its segments are joined, so a match can start in one segment and run on
-  into the next; a marker line ("cleared here") is no text and ends a logical line
-  (`SearchQuery::find_in_output`).
+  otherwise; regular expressions may come in a later minor). With `ignore_case`, characters
+  match when their lowercase forms are equal, where a character whose lowercase form is several
+  characters stands for itself (`SearchQuery::find`). Matches are leftmost first and do not
+  overlap. A logical line is searched whole: its segments are joined, so a match can start in
+  one segment and run on into the next; a marker line ("cleared here") is no text and ends a
+  logical line (`SearchQuery::find_in_output`).
 - *What is never searched:* lines removed by retention or a clear, deleted cells and surfaces,
   and anything of an ephemeral surface, whose search finds nothing (spec §10.5: "Search never
   returns deleted or ephemeral content"). The text of cells (commands, drafts, Markdown) is
@@ -288,6 +288,6 @@ queue: subscribe again).
 
 ## Not in this version
 
-Additive later (new minor): search across surfaces and by regular expression (§3.8, F-019,
-P1), activity and notifications (§3.11), rich output and assets (§9), agents (§11),
-`is_complete` and the user's own prompt (§3.3, P1).
+Additive later (new minor): search across surfaces (§3.8, P1) and by regular expression,
+activity and notifications (§3.11), rich output and assets (§9), agents (§11), `is_complete`
+and the user's own prompt (§3.3, P1).

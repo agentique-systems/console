@@ -56,7 +56,8 @@ pub enum SearchError {
     OutOfOrder,
 }
 
-/// What a search looks for: a literal text (regular expressions are P1, spec §16 F-019).
+/// What a search looks for: a literal text. Regular expressions are not part of contract C-2.2
+/// (the spec does not ask for them; a later minor may add them).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SearchQuery {
     /// The text: 1 to [`MAX_SEARCH_TEXT_BYTES`] bytes, without control characters (output text
