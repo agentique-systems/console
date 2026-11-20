@@ -490,7 +490,8 @@ fn input_from_two_clients() -> anyhow::Result<()> {
             console_integration_tests::notebook::stored_lines(harness, OutputSource::Run(run))?;
         let echoed: Vec<String> = lines
             .iter()
-            .filter_map(|line| line.trim_end().strip_prefix("echo: ").map(str::to_owned))
+            // The terminal echoes typed text too, which may share a row with the program's line.
+            .filter_map(|line| line.find("echo: ").map(|at| line[at + 6..].trim_end().to_owned()))
             .collect();
         ensure!(echoed == words, "the program got the input in its order: {echoed:?}");
         Ok(())
