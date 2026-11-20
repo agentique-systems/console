@@ -249,6 +249,14 @@ function StartConsole {
   $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
   $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pidCondition) } 60
   if ($null -eq $script:win) { return $false }
+  # The process may own small helper windows too: the main window is the largest one.
+  Start-Sleep -Milliseconds 500
+  $area = -1
+  foreach ($w in $AE::RootElement.FindAll($Scope::Children, $pidCondition)) {
+    $r = $w.Current.BoundingRectangle
+    Log "window of the process: '$($w.Current.Name)' $r"
+    if (($r.Width * $r.Height) -gt $area) { $area = $r.Width * $r.Height; $script:win = $w }
+  }
   # The accessibility tree appears a frame after the first query. When it does not, say what
   # UI Automation sees, and look for the window again by its handle.
   $bar = WaitFor { ById 'console.status-bar' } 20

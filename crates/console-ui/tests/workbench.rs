@@ -587,6 +587,39 @@ fn the_focused_pane_is_resized_by_keyboard(cx: &mut TestAppContext) {
     assert!((first_weight(&daemon, view) - 0.45).abs() < 1e-3);
 }
 
+/// Narrow panes side by side: every header button, the menu among them, stays inside its
+/// pane, so that each can be seen and clicked (Scenario L on the desktop clicked a menu
+/// button that was cut off).
+#[gpui::test]
+fn narrow_panes_keep_every_header_button_inside_the_pane(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let surfaces: Vec<SurfaceId> = (0..4).map(|i| daemon.surface(i % 2, true)).collect();
+    let view = daemon.view(workspace, "Four", &surfaces);
+    let (window, mut cx) = open(cx, &daemon);
+    click(&mut cx, console_ui::sidebar_item_id(console_ui::workbench::SidebarItem::View(view)));
+    settle(&mut cx, &daemon);
+    let panes = shown(window, &cx).panes;
+    assert_eq!(panes.len(), 4);
+    let actions = [
+        PaneAction::SplitRight,
+        PaneAction::SplitDown,
+        PaneAction::ToggleMaximize,
+        PaneAction::Close,
+        PaneAction::Menu,
+    ];
+    for pane in panes {
+        let frame = painted(&mut cx, pane_node_id(pane));
+        for action in actions {
+            let button = painted(&mut cx, pane_action_id(pane, action));
+            assert!(
+                button.left() >= frame.left() && button.right() <= frame.right() + px(0.5),
+                "{action:?} of {pane:?}: {button:?} is outside {frame:?}"
+            );
+        }
+    }
+}
+
 /// Resize by mouse: the divider follows the pointer; one transaction when it is let go.
 #[gpui::test]
 fn a_divider_is_dragged_with_the_mouse(cx: &mut TestAppContext) {
@@ -745,6 +778,9 @@ fn restart_kernel_on_a_surface_whose_shell_exited(cx: &mut TestAppContext) {
     let entity = pane_entity(window, &cx, pane);
     let cells = cx.update(|_, cx| entity.read(cx).shown().cells.clone());
     assert_eq!(cells, ["Kernel restarted"]);
+    // The click put the focus on the menu button; the action hands it to the editor, so
+    // that what is typed next is a command and Enter does not open the menu again.
+    assert!(editor_focused(window, &mut cx, pane));
 }
 
 /// Restarting while a run is in progress asks first (spec §3.10).
@@ -809,6 +845,16 @@ fn a_notebook_is_shown_in_another_view(cx: &mut TestAppContext) {
     assert!(shown(window, &cx).toast.is_some_and(|t| t.contains("Other")));
     assert_eq!(shown(window, &cx).panes, [pane], "the shown view is unchanged");
     assert!(!daemon.workbench_ops().iter().any(|op| matches!(op, WorkbenchOp::EndKernel { .. })));
+    assert!(editor_focused(window, &mut cx, pane), "the menu's action hands the keyboard back");
+
+    // The other view's pane is made when that view is shown: it knows the kernel session the
+    // daemon announced before, and takes commands.
+    click(&mut cx, console_ui::sidebar_item_id(console_ui::workbench::SidebarItem::View(other)));
+    settle(&mut cx, &daemon);
+    let there = shown(window, &cx).panes;
+    assert_eq!(there.len(), 1);
+    assert_ne!(there[0], pane);
+    assert_eq!(header_of(window, &cx, there[0]), "PowerShell 7 · pwsh");
 }
 
 /// Spec §10.4, F-015: the window shows the last layout from its own cache before the daemon
@@ -860,6 +906,38 @@ fn a_restarted_window_shows_its_cached_layout_before_the_daemon_answers(app: &mu
     assert_eq!(pane_entity(window, &cx, panes[0]), cached_first);
     painted(&mut cx, pane_node_id(panes[0]));
     painted(&mut cx, pane_node_id(panes[1]));
+}
+
+/// Spec §10.4: when the daemon answers as soon as the window opens, the cache is still shown
+/// first and the daemon's workbench reconciles it; the view and the focused pane come back
+/// (Scenario P on the desktop).
+#[gpui::test]
+fn a_restarted_window_keeps_its_focused_pane_when_the_daemon_answers_at_once(
+    app: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let (a, b) = (daemon.surface(0, true), daemon.surface(1, true));
+    let view = daemon.view(workspace, "Two", &[a, b]);
+    let (window, mut cx) = open_with(app, &daemon, Some(dir.path().to_owned()));
+    click(&mut cx, console_ui::sidebar_item_id(console_ui::workbench::SidebarItem::View(view)));
+    settle(&mut cx, &daemon);
+    let panes = shown(window, &cx).panes;
+    cx.simulate_keystrokes("alt-right");
+    settle(&mut cx, &daemon);
+    assert!(editor_focused(window, &mut cx, panes[1]));
+    cx.executor().advance_clock(CACHE_DELAY + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert!(cache_written(dir.path()));
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+
+    let (window, mut cx) = open_with(app, &daemon, Some(dir.path().to_owned()));
+    assert!(window.read_with(&cx, |root, _| !root.workbench().from_cache()).unwrap());
+    assert_eq!(active_view(window, &cx), view);
+    assert_eq!(shown(window, &cx).panes, panes);
+    assert!(editor_focused(window, &mut cx, panes[1]), "the focused pane comes back");
 }
 
 fn cache_written(dir: &Path) -> bool {
