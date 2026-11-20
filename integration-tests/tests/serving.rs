@@ -53,6 +53,7 @@ fn main() {
         ("an_open_paste_ends_when_its_client_leaves_or_sends_nothing_for_5_s", paste_rule),
         ("the_terminal_size_follows_the_size_authority", size_authority),
         ("completion_answers_within_its_deadline_from_history_and_paths", completion),
+        ("a_full_kernel_completes_when_idle_with_history_after_its_items", full_completion),
         ("history_is_filtered_by_directory_and_paged", history),
     ];
     runner::main(scenarios)
@@ -682,6 +683,153 @@ fn completion() -> anyhow::Result<()> {
         ];
         ensure!(found == expected, "{found:?}");
         end_kernel(&client, kernel)?;
+        drop(client);
+        harness.stop()
+    })
+}
+
+/// The shell with a Full-level kernel this scenario uses here: Windows PowerShell 5.1 on
+/// Windows, bash elsewhere; `None` when it is not installed.
+fn full_shell() -> Option<std::path::PathBuf> {
+    if std::env::consts::OS == "windows" {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        Some(std::path::Path::new(&root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+            .filter(|path| path.is_file())
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join("bash"))
+            .find(|candidate| candidate.is_file())
+    }
+}
+
+/// A hermetic Full-level launch of `program`: its home (and on Windows its profile and
+/// application data) a directory of the test, with an empty startup file; it starts in `work`.
+fn full_launch(
+    program: &std::path::Path,
+    home: &std::path::Path,
+    work: &std::path::Path,
+) -> LaunchSpec {
+    let text = home.display().to_string();
+    let mut overrides: Vec<(String, String)> = vec![
+        ("HOME".into(), text.clone()),
+        ("HISTFILE".into(), format!("{text}/.ck_history")),
+        ("XDG_CONFIG_HOME".into(), format!("{text}/.config")),
+        ("XDG_DATA_HOME".into(), format!("{text}/.local/share")),
+        ("XDG_CACHE_HOME".into(), format!("{text}/.cache")),
+        ("XDG_STATE_HOME".into(), format!("{text}/.local/state")),
+        ("POWERSHELL_TELEMETRY_OPTOUT".into(), "1".into()),
+    ];
+    if std::env::consts::OS == "windows" {
+        overrides.push(("USERPROFILE".into(), text.clone()));
+        overrides.push(("APPDATA".into(), format!("{text}\\AppData\\Roaming")));
+        overrides.push(("LOCALAPPDATA".into(), format!("{text}\\AppData\\Local")));
+    }
+    LaunchSpec {
+        env: console_domain::env::ExecEnv::Host,
+        program: program.display().to_string(),
+        args: Vec::new(),
+        cwd: Some(EnvPath::Host(work.to_path_buf())),
+        env_overrides: overrides,
+        level: console_domain::kernel::KernelLevel::Full,
+    }
+}
+
+/// Spec §4.8, §3.3: an idle Full-level kernel completes, and Console's earlier commands follow
+/// its items; a busy one is not asked (Console's own completions answer); a kernel answer later
+/// than the deadline is dropped, and the kernel completes again afterwards.
+fn full_completion() -> anyhow::Result<()> {
+    let Some(program) = full_shell() else {
+        println!("SKIP: no shell with a Full-level kernel is installed");
+        return Ok(());
+    };
+    let windows = std::env::consts::OS == "windows";
+    let (_temp, dir) = private_temp_dir()?;
+    let (home, work) = (dir.join("home"), dir.join("work"));
+    for sub in ["AppData\\Roaming", "AppData\\Local", "Documents\\WindowsPowerShell"] {
+        std::fs::create_dir_all(if windows { home.join(sub) } else { home.clone() })?;
+    }
+    std::fs::create_dir_all(&work)?;
+    std::fs::write(work.join("alpha.txt"), "")?;
+    let startup = if windows {
+        home.join("Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1")
+    } else {
+        home.join(".bashrc")
+    };
+    std::fs::write(startup, "")?;
+    let launch = full_launch(&program, &home, &work);
+    with_notebook("fullcomplete", launch, |harness, seeded| {
+        // A command the shell completes for certain, and an earlier one that continues it.
+        let (typed, earlier) = if windows {
+            ("Get-Chil", "Get-ChildItem from-history")
+        } else {
+            ("ech", "echo from-history")
+        };
+        seed_history(harness, seeded, &[(earlier, None)])?;
+        let client = harness.restart()?;
+        let info = start_kernel(&client, seeded.surface)?;
+        // A Full-level kernel says hello once its integration is loaded: give it time.
+        let deadline = Instant::now() + LONG;
+        let idle = loop {
+            let info = kernel_sessions(&client)?.into_iter().find(|i| i.id == info.id);
+            if let Some(info) = info.filter(|i| i.state == KernelState::Idle || i.state.is_final())
+            {
+                break info;
+            }
+            ensure!(Instant::now() < deadline, "the kernel was not idle within {LONG:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        if host_refused(harness, &idle, "fullcomplete")? {
+            return harness.stop();
+        }
+        ensure!(idle.state == KernelState::Idle, "{:?}", idle.state);
+        ensure!(idle.level == console_domain::kernel::KernelLevel::Full, "{:?}", idle.level);
+        let request =
+            |before: &str| CompletionRequest { before: before.into(), after: String::new() };
+        // Idle: the kernel answers (a first completion may warm the shell up; ask again until
+        // it answers in time), and the earlier command follows its items.
+        let mut answered = None;
+        let until = Instant::now() + LONG;
+        while answered.is_none() && Instant::now() < until {
+            let completions = client.complete(seeded.surface, &request(typed), 1_000)?;
+            if completions.kernel == KernelCompletion::Answered {
+                answered = Some(completions);
+            } else {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        let answered = answered.context("the idle kernel never answered in time")?;
+        let sources: Vec<CompletionSource> = answered.items.iter().map(|i| i.source).collect();
+        let first_history = sources.iter().position(|s| *s == CompletionSource::History);
+        ensure!(sources.first() == Some(&CompletionSource::Kernel), "{answered:?}");
+        ensure!(
+            first_history
+                .is_some_and(|at| sources[at..].iter().all(|s| *s != CompletionSource::Kernel)),
+            "history after the kernel's items: {answered:?}"
+        );
+        ensure!(answered.items.iter().any(|i| i.text == earlier), "{answered:?}");
+
+        // Late: a deadline the kernel cannot meet; the reply comes at once without its items,
+        // and the kernel completes again afterwards.
+        let started = Instant::now();
+        let late = client.complete(seeded.surface, &request(typed), 1)?;
+        ensure!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        ensure!(late.items.iter().all(|i| i.source != CompletionSource::Kernel), "{late:?}");
+        ensure!(
+            wait_until(LONG, || client
+                .complete(seeded.surface, &request(typed), 1_000)
+                .is_ok_and(|c| c.kernel == KernelCompletion::Answered)),
+            "the kernel did not complete again after a late answer"
+        );
+
+        // Busy: a run in progress; the kernel is not asked.
+        let sleep = if windows { "Start-Sleep -Seconds 4" } else { "sleep 4" };
+        client.submit_command(seeded.document, sleep)?;
+        wait_kernel(&client, info.id, "busy", |state| matches!(state, KernelState::Busy(_)))?;
+        let busy = client.complete(seeded.surface, &request("cat al"), 1_000)?;
+        ensure!(busy.kernel == KernelCompletion::Busy, "{busy:?}");
+        ensure!(busy.items.iter().any(|i| i.text == "alpha.txt"), "path items: {busy:?}");
+        wait_kernel(&client, info.id, "idle", |state| state == KernelState::Idle)?;
+        end_kernel(&client, info.id)?;
         drop(client);
         harness.stop()
     })
