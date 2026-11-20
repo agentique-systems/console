@@ -10,6 +10,18 @@ Exit criteria met (report: `docs/progress/m0-exit.md`): every spike has a result
 Server 2025 machine followed the README unmodified through clone, build, `cargo xtask ci`, and a
 dev instance (M0-24). Items carried into M1 are listed in the exit report.
 
+## M1 exit evidence complete (2026-11-20), merge pending AWS
+
+M1-11 (branch `worktree-agent-a0cc8a70a9f765e10`, report and `docs/progress/m1-exit.md` there):
+Scenarios A, C, D, E, F, G pass headless (real shells through daemon and hosts) and in the
+window on an EC2 Windows desktop with screenshots. M-05 submit-to-running p95: PowerShell 7
+5.71 ms, Windows PowerShell 5.24–5.79 ms, Git Bash 5.24 ms (target 15 ms). M-02/M-03 measured
+62.6/62.5 ms p95 on a software-rendering desktop, floor-limited by the basic display adapter
+(~47 ms per frame) — inconclusive; GPU question open (question 5). Open: screen readers see only
+the first line of a cell's output (UIA, Scenario A check); M-05 baselines need one bench run.
+Merging M1-11 and the exit report needs the EC2 gates; **AWS SSO expired at ~10:15 on
+2026-11-20** — the human must run `aws sso login --profile agentique-lab`.
+
 ## M2 started (2026-11-20)
 
 Plan: `docs/progress/m2-plan.md`. Phase 1 dispatched while M1-11 finishes M1's exit evidence:
@@ -18,13 +30,19 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 
 | M2 WP | State |
 |---|---|
-| M2-01 contract C-2.2 (search, KeyEvent, clipboard) | working |
-| M2-02 daemon workbench | review CHANGES_REQUIRED (one commit per action) → round 1 done, re-review |
-| M2-03 GUI workbench | working |
-| M2-06 budgets, flood | working |
-| M2-07 upgrade survival | working |
-| M2-08 untrusted output, SSH | review APPROVE_WITH_FOLLOWUPS → round 2 |
+| M2-01 contract C-2.2 (search, KeyEvent, clipboard) | reviews CHANGES_REQUIRED (clipboard authority) → APPROVE_WITH_FOLLOWUPS; round 2 done; in `lead-int2`, gates pending (AWS) |
+| M2-02 daemon workbench | reviews CHANGES_REQUIRED ×2 → APPROVE_WITH_FOLLOWUPS; in `lead-int2`, gates pending (AWS) |
+| M2-03 GUI workbench | PARTIAL: built, gates passed before AWS expiry; UIA round 1 (fetch retry, cache drawn after the window is up); desktop run pending; in `lead-int2` |
+| M2-06 budgets, flood | review APPROVE_WITH_FOLLOWUPS; round 2 done; schema v5; M-08 29 MB/s (50 → M2-11); in `lead-int2`, gates pending |
+| M2-07 upgrade survival | reviews CHANGES_REQUIRED (never kill on release) → APPROVE_WITH_FOLLOWUPS; round 2 (discovery per registration) lead-checked; in `lead-int2`, gates pending |
+| M2-08 untrusted output, SSH | review APPROVE_WITH_FOLLOWUPS; round 2 done; in `lead-int2`, gates pending |
 | M2-09 M1 carry-overs | **merged** (834f743): deterministic serving test, §12.4 elevated peers refused, Apple cross-check scope, DECBKM |
+| M2-04 palette, M2-05 search, M2-11 flood speed, M2-12 clipboard and keys end to end | briefed; dispatch after `lead-int2` reaches main |
+
+Integration branch `lead-int2` (worktree `.claude/worktrees/lead-int`) holds every finished package
+above merged together with the integration fixes; non-GUI clippy `-D warnings` and hygiene pass
+locally. **AWS SSO expired at ~10:15 on 2026-11-20**: the 4-run gate, the M2-03 desktop run and
+the M2-07 upgrade summaries wait for `aws sso login --profile agentique-lab`.
 
 ## Trial build (current): 2 (2026-11-20)
 
