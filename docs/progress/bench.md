@@ -65,15 +65,16 @@ would have to type while this runs), and "search finds a line near the end" (M2-
 
 ### Numbers (windows, c7i.2xlarge, exclusive)
 
-| Stage | Run 1 (8f2c, before fixes) | Run 2 (f629) |
-|---|---:|---:|
-| pty (pinned ConPTY 1.25) | 34.0 MB/s (Rust console stdout) | 165.3 MB/s (64 KiB writes) |
-| host (pty + session host) | 32.2 MB/s | 48.5 MB/s |
-| store (256 KB commits) | 20.3 MB/s | 22.0 MB/s |
-| end to end (ingest, p50 of quarters) | 13.2 MB/s (19.6, 11.7, 8.9, 18.1) | 30.1 MB/s (29.7, 30.5, 29.7, 30.3) |
-| live cell p95, idle / during the flood | 0.39 ms / 29.3 ms | 0.24 ms / 1.00 ms |
-| daemon working set before / peak | 13 / 20 MiB | 13 / 24 MiB |
-| after: lines / first kept / chunk bytes kept | 12,500,001 / 7,276,613 / 475 MB | 12,500,001 / 7,343,950 / 469 MB |
+| Stage | Run 1 (8f2c, before fixes) | Run 2 (f629) | Run 3 (c159, baselines) |
+|---|---:|---:|---:|
+| pty (pinned ConPTY 1.25) | 34.0 MB/s (Rust console stdout) | 165.3 MB/s (64 KiB writes) | 162.9 MB/s |
+| host (pty + session host) | 32.2 MB/s | 48.5 MB/s | 47.1 MB/s |
+| store (256 KB commits) | 20.3 MB/s | 22.0 MB/s | 21.8 MB/s |
+| store (1 MiB commits) | | | 48.5 MB/s |
+| end to end (ingest, p50 of quarters) | 13.2 MB/s (19.6, 11.7, 8.9, 18.1) | 30.1 MB/s (29.7, 30.5, 29.7, 30.3) | 29.0 MB/s (28.2, 29.7, 28.2, 30.0) |
+| live cell p95, idle / during the flood | 0.39 ms / 29.3 ms | 0.24 ms / 1.00 ms | 0.35 ms / 0.85 ms |
+| daemon working set before / peak | 13 / 20 MiB | 13 / 24 MiB | 13 / 24 MiB |
+| after: lines / first kept / chunk bytes kept | 12,500,001 / 7,276,613 / 475 MB | 12,500,001 / 7,343,950 / 469 MB | 12,500,001 / 7,327,530 / 471 MB |
 
 Run 1 findings: (1) input to the echo cell waited behind every job on the store thread, the
 flood's flushes included (`Plan::after_queued_work`); (2) one commit per 256 KB costs the store
@@ -88,6 +89,19 @@ way waits for it and goes with the next flush (group commit, `notebook/kernels.r
 kernel writes 64 KiB blocks with one write each, as `cat` does. The pinned ConPTY is not the
 limit (165 MB/s); the session host is just below the target and the store is the limit end to
 end.
+
+Run 3 breaks the store's commit down (per commit, Windows reference builder): 256 KB — 12.0 ms:
+lines 1.05 ms, chunk file 8.1 ms, rows 0.03 ms, commit 2.8 ms; 1 MiB — 20.2 ms: lines 4.1 ms,
+chunk file 12.2 ms, rows 0.05 ms, commit 3.9 ms. So a commit costs about 9.3 ms whatever it
+carries (a new chunk file flushed before and after its rename, §10.2, and the WAL flush) plus
+about 10.9 ms per MiB. The daemon's commits under the flood average about half the 1 MB credit
+window (§10.3: the unflushed tail of a session), which bounds the store at about 35 MB/s;
+end to end it is 29–30 MB/s. M-08's 50 MB/s needs the fixed cost of a commit to fall well below
+10 ms or commits to carry more than the 1 MB window allows (see the M2-06 report: proposals).
+The session host alone is at 47–48 MB/s (emulator, line conversion, framing).
+
+Baselines: `benchmarks/baselines/windows/M-08.*.json` are run 3's (state `quiet`); the six
+metrics are informational until three runs give their spread (`NOT_GATED`).
 
 ## Noise and gating
 
