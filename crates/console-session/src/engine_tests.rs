@@ -1176,34 +1176,47 @@ fn queries_are_answered_with_fixed_text_and_numbers_only() {
 /// The text a test's `OSC 52` writes, base64-encoded: "hello".
 const HELLO: &str = "aGVsbG8=";
 
-/// Spec §5.6, §12.2: an OSC 52 read is never answered; a write is passed on as a request,
-/// whole even when it spans many reads, to be asked about until the user decides; after
-/// *Allow* it says so, after *Deny* nothing is passed on. Nothing of it reaches the emulator,
-/// and nothing is written to the pseudoterminal.
+/// Spec §5.6, §12.2: an OSC 52 read is never answered. The first write is passed on as a
+/// request; until the decision arrives no other is, and the engine holds only the latest later
+/// write (whole even when it spans many reads), which *Allow* passes on, as every later write;
+/// after *Deny* nothing is passed on. Nothing of it reaches the emulator, and nothing is written
+/// to the pseudoterminal.
 #[test]
-fn clipboard_reads_are_denied_and_writes_go_to_the_user() {
+fn clipboard_reads_are_denied_and_writes_wait_for_the_decision() {
     let mut world = World::new(format!("\x1b]52;c;?\x07\x1b]52;c;{HELLO}\x07").into_bytes());
     world.connect(true, true);
     world.launch();
     world.settle();
     world.run_out();
-    let hello = osc::ClipboardWrite { clipboard: true, primary: false, text: "hello".into() };
     let run = Some(world.run);
-    let request = |allowed| ClipboardRequest { run, write: hello.clone(), allowed };
-    assert_eq!(world.clipboard, [request(false)]);
+    let request = |clipboard, primary, text: &str| ClipboardRequest {
+        run,
+        write: osc::ClipboardWrite { clipboard, primary, text: text.into() },
+    };
+    assert_eq!(world.clipboard, [request(true, false, "hello")]);
+    assert_eq!(world.engine.pending_clipboard(), None);
 
-    // A long write spans many reads of the pseudoterminal and arrives whole.
+    // While the decision is awaited: a long write spans many reads and is held whole; a later
+    // one replaces it; nothing more is passed on.
     let long = "QUFB".repeat(150_000);
     world.pty.extend_from_slice(format!("\x1b]52;p;{long}\x1b\\").as_bytes());
     world.run_out();
-    let last = world.clipboard.last().unwrap();
-    assert_eq!((last.write.clipboard, last.write.primary, last.allowed), (false, true, false));
-    assert_eq!(last.write.text, "A".repeat(450_000));
+    assert_eq!(world.engine.pending_clipboard(), Some(&request(false, true, &"A".repeat(450_000))));
+    world.pty.extend_from_slice(b"\x1b]52;c;c2Vjb25k\x07");
+    world.run_out();
+    assert_eq!(world.engine.pending_clipboard(), Some(&request(true, false, "second")));
+    assert_eq!(world.clipboard.len(), 1, "one request until the decision");
 
     world.engine.clipboard_decision(ClipboardDecision::Allow);
+    world.run_actions();
+    assert_eq!(world.engine.pending_clipboard(), None);
     world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07").as_bytes());
     world.run_out();
-    assert_eq!(world.clipboard.last(), Some(&request(true)));
+    assert_eq!(
+        world.clipboard[1..],
+        [request(true, false, "second"), request(true, false, "hello")],
+        "the held write, then every write"
+    );
 
     world.engine.clipboard_decision(ClipboardDecision::Deny);
     let count = world.clipboard.len();
@@ -1219,6 +1232,34 @@ fn clipboard_reads_are_denied_and_writes_go_to_the_user() {
         (0..24).map(|row| world.engine.emulator().unwrap().row(row).text).collect();
     assert!(screen.iter().any(|row| row == "after"), "{screen:?}");
     assert!(!screen.iter().any(|row| row.contains("QUFB")), "nothing of it is shown");
+}
+
+/// Spec §12.2: *Deny* drops the write held while the decision was awaited, and every later
+/// one; a decision that comes before any write (the workspace's setting) holds from the start.
+#[test]
+fn a_denial_drops_the_held_clipboard_write() {
+    let two = format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;c2Vjb25k\x07");
+    let mut world = World::new(two.clone().into_bytes());
+    world.connect(true, true);
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert_eq!(world.clipboard.len(), 1);
+    assert!(world.engine.pending_clipboard().is_some());
+    world.engine.clipboard_decision(ClipboardDecision::Deny);
+    world.run_actions();
+    world.pty.extend_from_slice(two.as_bytes());
+    world.run_out();
+    assert_eq!(world.clipboard.len(), 1, "nothing after the denial");
+    assert_eq!(world.engine.pending_clipboard(), None);
+
+    let mut world = World::new(two.into_bytes());
+    world.connect(true, true);
+    world.engine.clipboard_decision(ClipboardDecision::Allow);
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert_eq!(world.clipboard.len(), 2, "allowed from the start: every write is passed on");
 }
 
 /// Spec §9.4, §12.2, Scenario O: kitty graphics commands that name a file, a temporary file, or

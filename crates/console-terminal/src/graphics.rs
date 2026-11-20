@@ -1,10 +1,11 @@
 //! Kitty graphics commands while image rendering is off (spec §5.6, §9.4, §9.5, §12.1, §12.2).
 //!
-//! The marker scanner takes every 7-bit APC out of the stream ([`crate::Marker::Apc`], at most
-//! [`crate::ScanLimits::max_apc_payload`] bytes; a longer one is dropped whole), and the library
-//! stores no image, buffers no APC payload, and keeps its own file media off (ADR-103), so an
-//! APC that reaches it some other way (an 8-bit introducer inside a sequence) does nothing
-//! either. [`classify`] is Console's policy for the commands the scanner takes out:
+//! The marker scanner takes every complete 7-bit APC out of the stream ([`crate::Marker::Apc`],
+//! at most [`crate::ScanLimits::max_apc_payload`] bytes; a longer one is dropped whole). An APC
+//! cut short (by an `ESC` that does not start ST, by CAN or SUB, or by the end of the stream)
+//! and one with an 8-bit introducer inside a sequence reach the library, which stores no image,
+//! buffers no APC payload, and keeps its own file media off (ADR-103): it drops them.
+//! [`classify`] is Console's policy for the commands the scanner takes out:
 //!
 //! | Command | What Console does |
 //! |---|---|
@@ -147,6 +148,47 @@ mod tests {
             assert_eq!(emulator.row(0).text, "after", "{}", introducer.escape_ascii());
             assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3], "the file is untouched");
         }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// An APC cut short passes the marker scanner as terminal bytes; the library drops it: a
+    /// temporary file it names is untouched, nothing is answered, and the text after it shows.
+    #[test]
+    fn a_cut_short_apc_reaches_the_library_and_does_nothing() {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("tty-graphics-protocol-cut-{}-{n}.rgb", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, [4u8, 5, 6]).unwrap();
+        let command = format!(
+            "\x1b_Gi=41,a=T,t=t,f=24,s=1,v=1;{}",
+            base64(path.to_string_lossy().as_bytes())
+        );
+        for cut in [&b"\x18"[..], b"\x1a", b"\x1b[0m", b"\x1b_Gi=42,a=q;AAAA\x18"] {
+            let stream = [command.as_bytes(), cut, b"after"].concat();
+            let mut scanner = crate::MarkerScanner::default();
+            let mut emulator = DefaultEmulator::new(40, 4, ScreenOptions::default()).unwrap();
+            for chunk in scanner.feed(&stream) {
+                match chunk {
+                    crate::Chunk::Vt(bytes) => emulator.feed_all(bytes),
+                    crate::Chunk::Marker(marker) => panic!("not cut short: {marker:?}"),
+                }
+            }
+            assert_eq!(emulator.take_replies(), b"", "{}", cut.escape_ascii());
+            assert_eq!(emulator.row(0).text, "after", "{}", cut.escape_ascii());
+            assert_eq!(std::fs::read(&path).unwrap(), [4, 5, 6], "the file is untouched");
+        }
+        // Unterminated at the end of the stream: the scanner hands it on when the stream ends.
+        let mut scanner = crate::MarkerScanner::default();
+        let mut emulator = DefaultEmulator::new(40, 4, ScreenOptions::default()).unwrap();
+        for chunk in scanner.feed(command.as_bytes()) {
+            if let crate::Chunk::Vt(bytes) = chunk {
+                emulator.feed_all(bytes);
+            }
+        }
+        emulator.feed_all(&scanner.finish().vt);
+        assert_eq!(emulator.take_replies(), b"");
+        assert_eq!(std::fs::read(&path).unwrap(), [4, 5, 6], "the file is untouched");
         std::fs::remove_file(&path).unwrap();
     }
 

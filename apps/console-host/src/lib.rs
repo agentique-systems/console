@@ -522,7 +522,6 @@ fn act(
             // allow it: the write is not made (spec §12.2, §12.4 "Default").
             Action::Clipboard(request) => tracing::debug!(
                 bytes = request.write.text.len(),
-                allowed = request.allowed,
                 "a clipboard write was not made: the host protocol cannot pass it on yet"
             ),
         }

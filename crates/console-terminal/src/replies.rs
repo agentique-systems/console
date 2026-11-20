@@ -28,7 +28,7 @@
 //!
 //! | Query | Reply | Why |
 //! |---|---|---|
-//! | DA1 `CSI c`, `CSI 0 c` | `CSI ? 62 ; 22 c` | fixed: a VT220 with ANSI colour |
+//! | DA1 `CSI c`, `CSI 0 c`, DECID `ESC Z` | `CSI ? 62 ; 22 c` | fixed: a VT220 with ANSI colour |
 //! | DA2 `CSI > c` | `CSI > 1 ; 0 ; 0 c` | fixed |
 //! | DA3 `CSI = c` | `DCS ! \| 00000000 ST` | fixed unit ID |
 //! | DSR `CSI 5 n` | `CSI 0 n` | fixed |
@@ -41,8 +41,9 @@
 //! | XTWINOPS state and size reports `CSI 11/13/14/15/16/18/19 t` | none | the library answers only with a size callback, which Console does not set |
 //! | DECRQSS `DCS $ q … ST` | none | reports state the program set (the library answers; the filter drops it) |
 //! | XTGETTCAP `DCS + q … ST` | none | echoes the names the program sent |
-//! | Colours `OSC 4/10/11/12/17/19 ; ? ST` | none | colours a program can set (the library answers OSC 4; dropped) |
-//! | Clipboard read `OSC 52 ; Pc ; ? ST`, kitty `OSC 5522` | none | read denied; the session host takes OSC 52 out before the library (the library answers 5522 with an error; dropped) |
+//! | Colours `OSC 4/10/11/12/17/19 ; ? ST`, kitty colours `OSC 21 ; key=? ST` | none | colours a program can set (the library answers OSC 4; dropped) |
+//! | `OSC 72 ; ? ST` | none | every OSC reply is dropped |
+//! | Clipboard read `OSC 52 ; Pc ; ? ST`; kitty clipboard `OSC 5522` read and write | none | read denied; the session host takes OSC 52 out before the library; the library answers 5522 with an error (EPERM, or ENOSYS with the program's id; dropped) |
 //! | ENQ (0x05) | none | answerback |
 //! | Other DEC DSRs `CSI ? 15/25/26/53/55/56/62/63/75/85 n`, colour scheme `CSI ? 996 n` | none | not answered by the library |
 //! | DECREQTPARM `CSI x`, DECRQPSR `CSI Ps $ w`, DECRQTSR `CSI Ps $ u`, DECRQCRA `CSI … * y`, XTQMODKEYS `CSI ? 4 m`, XTSMGRAPHICS `CSI ? … S` | none | not answered by the library; the filter drops all of these shapes |
@@ -222,6 +223,7 @@ mod tests {
         let table: &[(&[u8], &[u8])] = &[
             (b"\x1b[c", b"\x1b[?62;22c"),
             (b"\x1b[0c", b"\x1b[?62;22c"),
+            (b"\x1bZ", b"\x1b[?62;22c"),
             (b"\x1b[>c", b"\x1b[>1;0;0c"),
             (b"\x1b[=c", b"\x1bP!|00000000\x1b\\"),
             (b"\x1b[5n", b"\x1b[0n"),
@@ -237,6 +239,7 @@ mod tests {
             (b"\x1b[11t", b""),
             (b"\x1b[13t", b""),
             (b"\x1b[14t", b""),
+            (b"\x1b[15t", b""),
             (b"\x1b[16t", b""),
             (b"\x1b[18t", b""),
             (b"\x1b[19t", b""),
@@ -248,8 +251,13 @@ mod tests {
             (b"\x1b]10;?\x07", b""),
             (b"\x1b]11;?\x07", b""),
             (b"\x1b]12;?\x07", b""),
+            (b"\x1b]17;?\x07", b""),
+            (b"\x1b]19;?\x07", b""),
+            (b"\x1b]21;foreground=?;background=?\x1b\\", b""),
+            (b"\x1b]72;?\x07", b""),
             (b"\x1b]52;c;?\x07", b""),
             (b"\x1b]5522;type=read\x07", b""),
+            (b"\x1b]5522;type=write:id=ck\x07", b""),
             (b"\x05", b""),
             (b"\x1b[?15n", b""),
             (b"\x1b[?996n", b""),
@@ -283,6 +291,25 @@ mod tests {
                 "{}",
                 query.escape_ascii()
             );
+        }
+    }
+
+    /// The library itself answers some of these queries with state a program set (DECRQSS, a
+    /// palette colour, the kitty clipboard): the filter is what keeps them from the program.
+    #[test]
+    fn the_filter_drops_what_the_library_answers() {
+        use crate::{DefaultScreen, ScreenOptions, VtScreen};
+        for query in [
+            &b"\x1bP$qm\x1b\\"[..],
+            b"\x1bP$qr\x1b\\",
+            b"\x1b]4;1;rgb:12/34/56\x07\x1b]4;1;?\x1b\\",
+            b"\x1b]5522;type=read\x07",
+        ] {
+            let mut library = DefaultScreen::new(80, 24, ScreenOptions::default()).unwrap();
+            library.feed_all(query);
+            let raw = library.take_replies();
+            assert!(!raw.is_empty(), "the library answers {}", query.escape_ascii());
+            assert_eq!(filtered(&raw), b"", "{}", raw.escape_ascii());
         }
     }
 

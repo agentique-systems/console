@@ -1547,6 +1547,67 @@ mod tests {
         assert_eq!(counter.live.get(), 0, "everything the library allocated was freed");
     }
 
+    /// Spec §12.2, §10.3: an OSC string the library would keep up to 8 MiB of (OSC 5522, and
+    /// OSC 52 brought past the marker scanner by an 8-bit introducer) grows the library through
+    /// the emulator adapter by little more than [`crate::MAX_OSC_BYTES`]. The library alone,
+    /// measured the same way, keeps megabytes of it. A 0x9D in the ground state is text to the
+    /// library, not an OSC, and costs it no more either.
+    #[test]
+    fn an_osc_longer_than_the_limit_does_not_grow_the_library_beyond_it() {
+        let data = vec![b'A'; 8 << 20];
+        let streams = [
+            ([&b"\x1b]5522;"[..], &data, b"\x07\r\nafter"].concat(), true),
+            ([&b"\x1b\x9d52;c;"[..], &data, b"\x07\r\nafter"].concat(), true),
+            ([&b"\x9d52;c;"[..], &data, b"\x07\r\nafter"].concat(), false),
+        ];
+        let counter = Counter::default();
+        let vtable = ffi::AllocatorVtable {
+            alloc: counting_alloc,
+            resize: None,
+            remap: None,
+            free: counting_free,
+            reserved: [ptr::null_mut(); 4],
+        };
+        let allocator = ffi::Allocator {
+            ctx: ptr::from_ref(&counter).cast_mut().cast(),
+            vtable: &raw const vtable,
+        };
+        let allocator: *const c_void = ptr::from_ref(&allocator).cast();
+        let grown = |feed: &mut dyn FnMut()| {
+            counter.peak.set(counter.live.get());
+            let before = counter.live.get();
+            feed();
+            counter.peak.get() - before
+        };
+        for (stream, osc) in &streams {
+            let what = stream[..8].escape_ascii().to_string();
+            let screen = GhosttyScreen::create(80, 24, allocator).unwrap();
+            let mut emulator = crate::emulator::Emulator::with_screen(screen);
+            emulator.feed_all(b"warm up\r\n");
+            let console = grown(&mut || {
+                let mut rest = &stream[..];
+                while !rest.is_empty() {
+                    let used = emulator.feed(rest);
+                    rest = &rest[used..];
+                    drop(emulator.take_output());
+                }
+            });
+            let (_, rows) = emulator.size();
+            let last = (0..rows).rev().map(|row| emulator.row(row).text).find(|t| !t.is_empty());
+            assert_eq!(last.as_deref(), Some("after"), "{what}");
+            drop(emulator);
+            assert!(console < 3 << 20, "{what}: the library allocated {console} bytes");
+            if *osc {
+                let mut alone = GhosttyScreen::create(80, 24, allocator).unwrap();
+                alone.feed_all(b"warm up\r\n");
+                let library = grown(&mut || alone.feed_all(stream));
+                drop(alone);
+                assert!(library > 6 << 20, "{what}: the library alone allocated {library} bytes");
+            }
+        }
+        assert_eq!(counter.live.get(), 0, "everything the library allocated was freed");
+    }
+
     /// The input of a property-test case that gave two results on Linux arm64: after DECCOLM on
     /// a tiny screen (the library goes to 132 columns and back between two render-state
     /// updates), every terminal shows the same rows, and they equal a cell-by-cell read. Without

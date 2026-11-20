@@ -57,7 +57,9 @@ mod screen;
 #[cfg(test)]
 mod conformance;
 
-pub use crate::emulator::{Emulator, MAX_LINE_BYTES, OutputEvent, OutputLine, ScreenUpdate};
+pub use crate::emulator::{
+    Emulator, MAX_LINE_BYTES, MAX_OSC_BYTES, OutputEvent, OutputLine, ScreenUpdate,
+};
 pub use crate::ghostty::{GhosttyScreen, LibraryMemory};
 pub use crate::parse::ParserDialect;
 pub use crate::scanner::{

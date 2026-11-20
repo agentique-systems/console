@@ -275,6 +275,7 @@ impl MarkerScanner {
         // Bytes lent to the previous feed are no longer referenced.
         self.flushed = OnceCell::new();
         Feed {
+            bound: self.max_buffered(),
             limits: self.limits,
             extra_osc: &self.extra_osc,
             osc_limits: &self.osc_limits,
@@ -327,6 +328,8 @@ impl Default for MarkerScanner {
 #[must_use = "the chunks of a feed must be drained, otherwise terminal bytes are lost"]
 #[derive(Debug)]
 pub struct Feed<'a> {
+    /// [`MarkerScanner::max_buffered`]: the held bytes never take more memory than this.
+    bound: usize,
     limits: ScanLimits,
     extra_osc: &'a [u32],
     osc_limits: &'a [(u32, usize)],
@@ -355,6 +358,18 @@ impl<'a> Feed<'a> {
             .iter()
             .find(|(known, _)| *known == number)
             .map_or(self.limits.max_osc_payload, |(_, limit)| *limit)
+    }
+
+    /// Appends `bytes` to the held bytes. The buffer grows as a vector does, but never beyond
+    /// the scanner's bound, which the held bytes never exceed: a sequence at its limit takes no
+    /// more memory than the limit.
+    fn hold_extend(&mut self, bytes: &[u8]) {
+        let needed = self.hold.len() + bytes.len();
+        if needed > self.hold.capacity() {
+            let target = (self.hold.capacity() * 2).max(needed).min(self.bound.max(needed));
+            self.hold.reserve_exact(target - self.hold.len());
+        }
+        self.hold.extend_from_slice(bytes);
     }
 
     /// Empties the held bytes; memory beyond [`HOLD_KEEP`] is given back.
@@ -432,7 +447,8 @@ impl<'a> Feed<'a> {
         let (before, marker) = if self.hold.is_empty() {
             (&self.input[self.vt_start..self.seq_start], build(&self.input[self.seq_start..end]))
         } else {
-            self.hold.extend_from_slice(&self.input[..end]);
+            let input = self.input;
+            self.hold_extend(&input[..end]);
             let marker = build(self.hold.as_slice());
             self.release_hold();
             (&self.input[..0], marker)
@@ -467,9 +483,9 @@ impl<'a> Feed<'a> {
             State::Ground => &self.input[self.vt_start..],
             State::Discard { .. } => &self.input[len..],
             State::Esc | State::OscNum { .. } | State::Osc { .. } | State::Apc { .. } => {
-                let before = &self.input[self.vt_start..self.seq_start];
-                self.hold.extend_from_slice(&self.input[self.seq_start..]);
-                before
+                let input = self.input;
+                self.hold_extend(&input[self.seq_start..]);
+                &input[self.vt_start..self.seq_start]
             }
         };
         self.vt_start = len;

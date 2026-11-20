@@ -227,14 +227,16 @@ pub enum Action {
     /// the session continues at Raw level (spec §4.2). A kernel that starts later finds the
     /// channel closed.
     CloseChannel,
-    /// Pass a program's clipboard write (OSC 52) to the daemon, which asks the user once per
-    /// kernel session unless the request says they allowed it (spec §12.2). The engine keeps
-    /// nothing of it. Host protocol 1.1 has no message for it: until one exists the driver drops
-    /// it, and the clipboard stays as it was, as when the user does not allow a write.
+    /// Pass a program's clipboard write (OSC 52) to the daemon, which decides by its own
+    /// workspace setting (spec §12.2: by default it asks the user once per kernel session). Until
+    /// the decision arrives ([`Engine::clipboard_decision`]) no further request is passed on: the
+    /// engine holds the latest later write ([`Engine::pending_clipboard`]). Host protocol 1.1 has
+    /// no message for it: until one exists the driver drops it, and the clipboard stays as it
+    /// was, as when the user does not allow a write.
     Clipboard(ClipboardRequest),
 }
 
-/// A program's clipboard write (OSC 52), for the user to allow (spec §5.6, §12.2).
+/// A program's clipboard write (OSC 52), for the daemon to decide on (spec §5.6, §12.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardRequest {
     /// The live run, if one was live when the program wrote it (otherwise it came from
@@ -242,19 +244,29 @@ pub struct ClipboardRequest {
     pub run: Option<RunId>,
     /// What to write, decoded and bounded ([`osc::ClipboardWrite`]).
     pub write: osc::ClipboardWrite,
-    /// The user already allowed clipboard writes for this kernel session: write it without
-    /// asking. Otherwise ask.
-    pub allowed: bool,
 }
 
-/// The user's decision about clipboard writes (OSC 52) for one kernel session (spec §12.2:
-/// asked once per kernel session, or decided by the workspace's setting).
+/// The decision about clipboard writes (OSC 52) for one kernel session that the daemon passes
+/// on (spec §12.2: the user's answer, asked once per kernel session, or the workspace's
+/// setting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardDecision {
-    /// Write without asking.
+    /// Writes are passed on as they come.
     Allow,
-    /// Never write: the engine drops further writes without passing them on.
+    /// Never write: the engine drops writes without passing them on.
     Deny,
+}
+
+/// Clipboard writes of one kernel session as far as the engine knows (spec §12.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClipboardState {
+    /// No decision yet. Once a request was passed on (`asked`), later writes are not: the latest
+    /// of them is held, replacing an earlier one, until the decision.
+    Undecided { asked: bool, held: Option<ClipboardRequest> },
+    /// Writes are passed on.
+    Allowed,
+    /// Writes are dropped.
+    Denied,
 }
 
 /// The daemon broke host protocol 1.0, or refused this host. The driver closes the connection;
@@ -811,8 +823,8 @@ pub struct Engine<S: VtScreen> {
     screen_dirty: bool,
     last_screen: Option<Duration>,
     sync_since: Option<Duration>,
-    /// The user's decision about clipboard writes, once there is one (spec §12.2).
-    clipboard: Option<ClipboardDecision>,
+    /// Clipboard writes: the decision, or what waits for it (spec §12.2).
+    clipboard: ClipboardState,
     actions: VecDeque<Action>,
 }
 
@@ -886,16 +898,38 @@ impl<S: VtScreen> Engine<S> {
             screen_dirty: false,
             last_screen: None,
             sync_since: None,
-            clipboard: None,
+            clipboard: ClipboardState::Undecided { asked: false, held: None },
             actions: VecDeque::new(),
         }
     }
 
-    /// The user's decision about clipboard writes (OSC 52) for this kernel session, which the
-    /// daemon passes on (spec §12.2): it holds for the rest of the session, until another one.
-    /// Until there is one, every write is passed on to be asked about.
+    /// The decision about clipboard writes (OSC 52) for this kernel session that the daemon
+    /// passes on (spec §12.2). It holds for the rest of the session, until another one. *Allow*
+    /// passes on the write held while the decision was awaited, if there is one, and every
+    /// later write; *Deny* drops it and every later write.
     pub fn clipboard_decision(&mut self, decision: ClipboardDecision) {
-        self.clipboard = Some(decision);
+        let before = std::mem::replace(
+            &mut self.clipboard,
+            match decision {
+                ClipboardDecision::Allow => ClipboardState::Allowed,
+                ClipboardDecision::Deny => ClipboardState::Denied,
+            },
+        );
+        if let (ClipboardState::Undecided { held: Some(request), .. }, ClipboardDecision::Allow) =
+            (before, decision)
+        {
+            self.actions.push_back(Action::Clipboard(request));
+        }
+    }
+
+    /// The clipboard write held while a decision is awaited (at most one, the latest; spec
+    /// §12.2).
+    #[must_use]
+    pub fn pending_clipboard(&self) -> Option<&ClipboardRequest> {
+        match &self.clipboard {
+            ClipboardState::Undecided { held, .. } => held.as_ref(),
+            ClipboardState::Allowed | ClipboardState::Denied => None,
+        }
     }
 
     /// How long a Full-level kernel has to say hello, and a Prompt-level shell to show its first
@@ -1730,19 +1764,30 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// An OSC 52 at its position (spec §5.6, §12.2): a read is denied and never answered; a
-    /// write goes to the user unless they denied writes for this session.
+    /// write is passed on, held while a decision is awaited, or dropped after *Deny*.
     fn clipboard(&mut self, payload: &str) {
-        match osc::clipboard(payload) {
-            None => tracing::debug!("a malformed or oversized clipboard request was removed"),
-            Some(osc::Clipboard::Read) => tracing::debug!("a clipboard read was denied"),
-            Some(osc::Clipboard::Write(_)) if self.clipboard == Some(ClipboardDecision::Deny) => {
+        let write = match osc::clipboard(payload) {
+            Some(osc::Clipboard::Write(write)) => write,
+            Some(osc::Clipboard::Read) => {
+                tracing::debug!("a clipboard read was denied");
+                return;
+            }
+            None => {
+                tracing::debug!("a malformed or oversized clipboard request was removed");
+                return;
+            }
+        };
+        let request = ClipboardRequest { run: self.live_run(), write };
+        match &mut self.clipboard {
+            ClipboardState::Denied => {
                 tracing::debug!("a clipboard write was denied for this kernel session");
             }
-            Some(osc::Clipboard::Write(write)) => {
-                let allowed = self.clipboard == Some(ClipboardDecision::Allow);
-                let run = self.live_run();
-                self.actions.push_back(Action::Clipboard(ClipboardRequest { run, write, allowed }));
+            ClipboardState::Undecided { asked: true, held } => *held = Some(request),
+            ClipboardState::Undecided { asked, .. } => {
+                *asked = true;
+                self.actions.push_back(Action::Clipboard(request));
             }
+            ClipboardState::Allowed => self.actions.push_back(Action::Clipboard(request)),
         }
     }
 

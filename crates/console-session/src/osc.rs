@@ -32,8 +32,8 @@ pub const CLIPBOARD_OSC: u32 = 52;
 pub const CLIPBOARD_OSC_LIMIT: usize = 1 << 20;
 
 /// Longest clipboard text a write request carries, in bytes of UTF-8. A write whose decoded
-/// text is longer (invalid UTF-8 grows when it is replaced) is dropped: a request then fits one
-/// host protocol frame with room to spare.
+/// text is longer is dropped without being decoded: a request then fits one host protocol frame
+/// with room to spare.
 pub const MAX_CLIPBOARD_TEXT: usize = 768 * 1024;
 
 /// What a program asked of the clipboard with OSC 52 (spec §5.6, §12.2).
@@ -52,15 +52,16 @@ pub struct ClipboardWrite {
     pub clipboard: bool,
     /// The program named the primary selection (`p`), which only X11 and Wayland have.
     pub primary: bool,
-    /// The text: the base64 data decoded, invalid UTF-8 replaced, control characters other than
-    /// tab, line feed, and carriage return removed (spec §12.2 "Paste"); at most
-    /// [`MAX_CLIPBOARD_TEXT`] bytes. Empty clears the selections named.
+    /// The text: the base64 data decoded (UTF-8), control characters other than tab, line feed,
+    /// and carriage return removed (spec §12.2 "Paste"); at most [`MAX_CLIPBOARD_TEXT`] bytes.
+    /// Empty clears the selections named.
     pub text: String,
 }
 
 /// The clipboard request of `OSC 52 ; payload`, or `None` when it is malformed, names no
-/// selection Console has (only the secondary selection or cut buffers), or is longer than
-/// [`MAX_CLIPBOARD_TEXT`] once decoded. `payload` is the text after `52;`.
+/// selection Console has (only the secondary selection or cut buffers), decodes to something
+/// other than UTF-8 text, or is longer than [`MAX_CLIPBOARD_TEXT`] once decoded. `payload` is
+/// the text after `52;`.
 #[must_use]
 pub fn clipboard(payload: &str) -> Option<Clipboard> {
     let (selections, data) = payload.split_once(';')?;
@@ -81,12 +82,17 @@ pub fn clipboard(payload: &str) -> Option<Clipboard> {
     if data == "?" {
         return Some(Clipboard::Read);
     }
-    let bytes = decode_base64(data)?;
-    write.text = String::from_utf8_lossy(&bytes)
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    (write.text.len() <= MAX_CLIPBOARD_TEXT).then_some(Clipboard::Write(write))
+    // The decoded length is known before decoding; nothing longer than the limit is decoded,
+    // and the text is the decoded bytes themselves, cleaned in place.
+    if data.trim_end_matches('=').len() / 4 * 3 > MAX_CLIPBOARD_TEXT {
+        return None;
+    }
+    let mut text = String::from_utf8(decode_base64(data)?).ok()?;
+    text.retain(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'));
+    (text.len() <= MAX_CLIPBOARD_TEXT).then(|| {
+        write.text = text;
+        Clipboard::Write(write)
+    })
 }
 
 /// Standard base64 (RFC 4648 §4), padding optional, nothing else allowed; `None` otherwise.
@@ -281,9 +287,10 @@ mod tests {
         ] {
             assert_eq!(clipboard(&format!("c;{encoded}")), write(true, false, plain), "{encoded}");
         }
-        // UTF-8, and `+` and `/`.
+        // UTF-8, and the digits `+` and `/`.
         assert_eq!(clipboard("c;w6nml6U="), write(true, false, "é日"));
-        assert_eq!(clipboard("c;+/+/"), write(true, false, "\u{fffd}\u{fffd}\u{fffd}"));
+        assert_eq!(clipboard("c;Pz8/fn5+"), write(true, false, "???~~~"));
+        assert_eq!(clipboard("c;+/8="), None, "0xFB 0xFF is not UTF-8");
     }
 
     #[test]
@@ -324,9 +331,8 @@ mod tests {
         assert_eq!(write.text.len(), MAX_CLIPBOARD_TEXT);
         let over = "QUFB".repeat(MAX_CLIPBOARD_TEXT / 3 + 1);
         assert_eq!(clipboard(&format!("c;{over}")), None);
-        // Invalid UTF-8 triples in size when it is replaced ("////" is three 0xFF bytes).
-        let invalid = "////".repeat(MAX_CLIPBOARD_TEXT / 9 + 1);
-        assert!(invalid.len() / 4 * 3 < MAX_CLIPBOARD_TEXT);
+        // Within the limit, but not text ("////" is three 0xFF bytes).
+        let invalid = "////".repeat(1000);
         assert_eq!(clipboard(&format!("c;{invalid}")), None);
     }
 }

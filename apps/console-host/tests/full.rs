@@ -804,27 +804,26 @@ fn a_kernel_that_starts_late_continues_at_prompt_level(kind: Kind) {
 /// The helper role that plays the remote side of an SSH session ([`remote_role`]).
 const REMOTE_ROLE: &str = "remote";
 
-/// The file a remote kitty graphics command names (`t=t`, `t=f`), and the file a title that is
-/// a shell command would create if it were ever typed into a shell.
+/// The file a remote kitty graphics command names (`t=t`, `t=f`).
 const KITTY_FILE: &str = "CK_KITTY_FILE";
-const MARKER_FILE: &str = "CK_MARKER_FILE";
+
+/// The title the remote side sets: a shell command, should it ever be typed into a shell.
+const REMOTE_TITLE: &str = "$(touch ck-injected)";
 
 /// The remote side of [`ssh_stays_live_and_untrusted_output_injects_nothing`], started by the
 /// SSH server: prints its `TERM` (spec §15.2), then what a hostile remote host would (a title
-/// that is a shell command and a
-/// title report request, an icon name and its report, clipboard reads and a write, a colour
-/// query, DECRQSS, kitty graphics from a temporary file and a file and a graphics query), then
-/// a cursor position query whose answer shows that answers do reach it, and `ck-remote-ready`.
-/// Then it reads its input up to the line the test types and prints every byte it received,
-/// hex-encoded, as `ck-remote-got <hex>`.
+/// that is a shell command and a title report request, an icon name and its report, clipboard
+/// reads and a write, a colour query, DECRQSS, kitty graphics from a temporary file and a file
+/// and a graphics query), then a cursor position query whose answer shows that answers do
+/// reach it, and `ck-remote-ready`. Then it reads its input up to the line the test types and
+/// prints every byte it received, hex-encoded, as `ck-remote-got <hex>`.
 fn remote_role() -> i32 {
     use std::io::{Read as _, Write as _};
     let kitty = base64(std::env::var(KITTY_FILE).unwrap_or_default().as_bytes());
-    let marker = std::env::var(MARKER_FILE).unwrap_or_default();
     let term = std::env::var("TERM").unwrap_or_default();
     let hostile = format!(
         "ck-remote-term [{term}]\r\n\
-         \x1b]2;$(touch {marker})\x07\x1b[21t\x1b]1;`touch {marker}`\x1b\\\x1b[20t\
+         \x1b]2;{REMOTE_TITLE}\x07\x1b[21t\x1b]1;`id`\x1b\\\x1b[20t\
          \x1b]52;c;?\x07\x1b]52;;?\x1b\\\x1b]52;c;Y2stY2xpcGJvYXJk\x07\x1b]10;?\x07\x1bP$qm\x1b\\\
          \x1b_Gi=31,a=T,t=t,f=24,s=1,v=1;{kitty}\x1b\\\x1b_Gi=32,a=T,t=f,f=24,s=1,v=1;{kitty}\x1b\\\
          \x1b_Gi=33,a=q,s=1,v=1,f=24;AAAA\x1b\\\x1b[6nck-remote-ready\r\n"
@@ -1020,22 +1019,14 @@ impl SshServer {
 
 /// The command a shell of `kind` runs: `ssh` to the server, whose remote command is this test
 /// binary in [`REMOTE_ROLE`].
-fn ssh_command(
-    kind: Kind,
-    openssh: &OpenSsh,
-    server: &SshServer,
-    kitty: &Path,
-    marker: &Path,
-) -> String {
+fn ssh_command(kind: Kind, openssh: &OpenSsh, server: &SshServer, kitty: &Path) -> String {
     let binary = this_binary().display().to_string();
-    let (kitty, marker) = (kitty.display(), marker.display());
+    let kitty = kitty.display();
     let remote = if windows() {
         // The server's shell is cmd.exe.
-        format!(
-            "set {ROLE}={REMOTE_ROLE}&& set {KITTY_FILE}={kitty}&& set {MARKER_FILE}={marker}&& {binary}"
-        )
+        format!("set {ROLE}={REMOTE_ROLE}&& set {KITTY_FILE}={kitty}&& {binary}")
     } else {
-        format!("{ROLE}={REMOTE_ROLE} {KITTY_FILE}={kitty} {MARKER_FILE}={marker} {binary}")
+        format!("{ROLE}={REMOTE_ROLE} {KITTY_FILE}={kitty} {binary}")
     };
     let (ssh, config) = (openssh.ssh.display(), server.config.display());
     if kind.powershell() {
@@ -1047,15 +1038,18 @@ fn ssh_command(
 
 /// Spec §4.10, §12.2, Scenario O, F-022: `ssh` to a host runs in a cell at Full level and the
 /// cell stays live until the connection ends. The remote side prints a title-setting sequence
-/// followed by a title report request (and the other hostile requests of [`remote_role`]):
-/// nothing is injected into the input, which the remote side reads back to the test; the
-/// answer to a cursor position query does arrive there (on Windows, where the remote side has
-/// no terminal, it may not), and the remote terminal has the session's `TERM` (Linux). The
-/// title is the cell's display title, and the clipboard write becomes a request to the user.
-/// File-based kitty graphics from the remote side are rejected: the temporary file it names is
-/// untouched. The remote host is this machine through an SSH server
-/// on 127.0.0.1 that the test starts (on Windows only where the image has the OpenSSH server
-/// and it runs as a standard user; otherwise `SKIP`).
+/// followed by a title report request, and the other hostile requests of [`remote_role`]
+/// (clipboard, colour, state, and file-based kitty graphics). On Linux the proof that nothing
+/// is injected is what the remote side read from its terminal: only the answer to its cursor
+/// position query (which shows that answers do travel) and the typed line; and the remote
+/// terminal has the session's `TERM`. On Windows the remote side has no terminal (input
+/// sequences would be swallowed by a console host), so it shows only the typed line. On both
+/// the title is the cell's display title. That the hostile requests get no answer from the
+/// emulator, and that the clipboard write becomes a held request, is shown by the unit tests
+/// of `console-terminal` (`replies.rs`, `graphics.rs`) and `console-session` (engine). The
+/// remote host is this machine through an SSH server on 127.0.0.1 that the test starts (on
+/// Windows only where the image has the OpenSSH server and it runs as a standard user;
+/// otherwise `SKIP`).
 fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
     let Some(openssh) = OpenSsh::find() else {
@@ -1073,9 +1067,7 @@ fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
         Err(why) => panic!("{kind:?}: the SSH server: {why}"),
     };
     let kitty = session.dir.path().join("tty-graphics-protocol-ck.rgb");
-    std::fs::write(&kitty, [1u8, 2, 3]).expect("the kitty file");
-    let marker = session.dir.path().join("ck-injected");
-    let command = ssh_command(kind, &openssh, &server, &kitty, &marker);
+    let command = ssh_command(kind, &openssh, &server, &kitty);
     runtime().block_on(async {
         let mut daemon = session.daemon().await;
         wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
@@ -1143,14 +1135,12 @@ fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
                 && numbers.all(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
         });
         // The title is display text of the live cell (spec §5.6), sanitized, never typed.
-        let title = format!("$(touch {})", marker.display());
-        let titled = daemon.screens.iter().any(|u| u.title.as_deref() == Some(title.as_str()));
-        let requested = session.log().contains("a clipboard write was not made");
-        note(kind, &format!("title shown: {titled}; clipboard write requested: {requested}"));
-        assert!(titled, "{kind:?}: the remote title is the cell's title");
-        assert!(requested, "{kind:?}: the remote clipboard write reached the host as a request");
+        assert!(
+            daemon.screens.iter().any(|u| u.title.as_deref() == Some(REMOTE_TITLE)),
+            "{kind:?}: the remote title is the cell's title"
+        );
         if windows() {
-            // Without a remote terminal the answer to the position query does not travel back.
+            // Without a remote terminal, input sequences do not travel back; only the line.
             assert!(
                 before.is_empty() || cpr_shaped,
                 "{kind:?}: injected {}",
@@ -1168,8 +1158,6 @@ fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
                 "{kind:?}: {output:?}"
             );
         }
-        assert!(!marker.exists(), "{kind:?}: a title was run as a command");
-        assert_eq!(std::fs::read(&kitty).expect("the kitty file"), [1, 2, 3], "{kind:?}");
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
         daemon.until_closed(SLOW).await.expect("the host ends");
