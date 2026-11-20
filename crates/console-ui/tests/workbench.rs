@@ -35,8 +35,7 @@ use console_ui::notebook::{NotebookPane, PaneAction, pane_action_id, pane_id, pa
 use console_ui::workbench::dialog::{action_button_id, view_button_id};
 use console_ui::workbench::{dialog_id, toast_id};
 use console_ui::{
-    AppOptions, CACHE_DELAY, RootView, ShellText, a11y_id, divider_id, open_main_window,
-    sidebar_button_id,
+    AppOptions, CACHE_DELAY, RootView, ShellText, divider_id, open_main_window, sidebar_button_id,
 };
 use gpui::{
     Bounds, Entity, Focusable, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext,
@@ -425,8 +424,10 @@ fn pane_entity(
 }
 
 fn header_of(window: WindowHandle<RootView>, cx: &VisualTestContext, pane: PaneId) -> String {
-    let entity = pane_entity(window, cx, pane);
-    cx.update(|_, cx| entity.read(cx).shown().header.clone())
+    window
+        .read_with(cx, |root, cx| root.pane_entity(pane).map(|e| e.read(cx).shown().header.clone()))
+        .unwrap()
+        .expect("a pane")
 }
 
 /// Whether the editor of `pane` has the keyboard focus.
