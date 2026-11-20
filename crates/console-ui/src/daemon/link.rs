@@ -15,8 +15,11 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, Snapshot};
-use console_domain::ids::{CellId, DocumentId, PaneId, RunId, ViewId};
+use console_domain::history::{HistoryEntry, HistoryQuery};
+use console_domain::ids::{CellId, DocumentId, PaneId, RunId, SurfaceId, ViewId};
+use console_domain::input::InputEvent;
 use console_domain::kernel::KernelSessionInfo;
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::screen::ScreenUpdate;
@@ -94,6 +97,9 @@ pub struct Placement {
     pub pane: PaneId,
     /// The surface the pane shows.
     pub surface: Surface,
+    /// The pane's input draft as the daemon keeps it (`get_pane_draft`, spec §3.3); empty when
+    /// it has none.
+    pub draft: String,
 }
 
 /// Lines of one output stream, as a fetch returned them (spec §7.4 kind 2).
@@ -125,6 +131,16 @@ pub enum RequestKind {
     },
     /// A document operation (run again, interrupt).
     Document,
+    /// A command submitted from the input editor.
+    Submit,
+    /// Input for this run.
+    Input(RunId),
+    /// Saving the pane's draft.
+    PaneState,
+    /// The completion request with this id.
+    Complete(u64),
+    /// The history query with this id.
+    History(u64),
 }
 
 /// What the daemon said, as domain values (spec §7.3, §7.4).
@@ -150,6 +166,22 @@ pub enum DaemonEvent {
     ScreenEnded(RunId),
     /// Lines that were fetched.
     Lines(OutputLines),
+    /// The answer to [`DaemonRequest::Complete`] (C-2.1 `completions`).
+    Completions {
+        /// The request's id.
+        id: u64,
+        /// The items.
+        completions: Completions,
+    },
+    /// The answer to [`DaemonRequest::QueryHistory`] (C-2.1 `history`).
+    History {
+        /// The request's id.
+        id: u64,
+        /// The entries, newest first.
+        entries: Vec<HistoryEntry>,
+        /// Older entries exist.
+        more: bool,
+    },
     /// A request failed; `error` is the daemon's text (untrusted, shown only bounded).
     Failed {
         /// What was asked for.
@@ -198,5 +230,49 @@ pub enum DaemonRequest {
         document: DocumentId,
         /// The run.
         run: RunId,
+    },
+    /// Append a command cell with this text and run it; the daemon queues it while another
+    /// run is in progress (`submit_command`, spec §3.3, §3.6).
+    Submit {
+        /// The document.
+        document: DocumentId,
+        /// Exactly the text the user submitted.
+        text: String,
+    },
+    /// An input event for a running run, in order (`input`, spec §4.6, §5.5).
+    Input {
+        /// The run.
+        run: RunId,
+        /// The event.
+        event: InputEvent,
+    },
+    /// Persist the pane's input draft (`set_pane_state` with only the draft, spec §3.3).
+    SetDraft {
+        /// The view.
+        view: ViewId,
+        /// The pane.
+        pane: PaneId,
+        /// The draft; empty clears it.
+        draft: String,
+    },
+    /// Complete the text around the editor's caret (`complete`, C-2.1, spec §4.8).
+    Complete {
+        /// Names the answer ([`DaemonEvent::Completions`]).
+        id: u64,
+        /// The surface whose kernel completes.
+        surface: SurfaceId,
+        /// The text before and after the caret.
+        request: CompletionRequest,
+    },
+    /// A page of Console's command history (`query_history`, C-2.1, spec §3.3).
+    QueryHistory {
+        /// Names the answer ([`DaemonEvent::History`]).
+        id: u64,
+        /// The filters.
+        query: HistoryQuery,
+        /// The page after the entry of this run; `None` for the first page.
+        after: Option<RunId>,
+        /// Most entries wanted.
+        limit: u32,
     },
 }

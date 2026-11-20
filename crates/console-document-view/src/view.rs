@@ -22,6 +22,18 @@
 //! at the pane's width with `console-text`, and the height is recorded as measured. A pane that
 //! lays a cell out differently reports its own height with [`DocumentView::set_measured`].
 //!
+//! Two per-cell settings change what a cell shows: [`DocumentView::set_output_hidden`] hides
+//! its output (it takes no rows and its lines are not fetched; kernel startup output starts
+//! hidden, spec §4.4 item 7), and [`DocumentView::set_extra_rows`] adds rows the pane draws
+//! below the output, such as a running run's live screen (spec §3.5).
+//!
+//! # Logical lines and markers
+//!
+//! Segments with `continues` are joined into one logical line (spec §7.4 kind 2). A "cleared
+//! here" marker ([`LineKind::Cleared`](console_domain::output::LineKind::Cleared), spec §5.3) is a row of its own
+//! ([`OutputRow::Cleared`]), and it ends a logical line in progress even when the segment
+//! before it has `continues`.
+//!
 //! # Collapse (spec §3.4)
 //!
 //! Output of more than [`ViewConfig::collapse_after_lines`] lines shows only its head and its
@@ -44,7 +56,7 @@ use crate::collapse::collapsed_lines;
 use crate::height_index::{CellEstimate, HeightIndex, LayoutKey};
 use crate::model::{Applied, DaemonInstance, DocumentModel, SyncError, SyncState};
 use crate::ranges::RangeSet;
-use crate::rows::RowMap;
+use crate::rows::{Joined, RowMap, join};
 use crate::viewport::{ScrollAnchor, Viewport, VisibleRange};
 
 /// Limits of a view; every value is tunable (spec §3.4, §10.3).
@@ -62,6 +74,8 @@ pub struct ViewConfig {
     pub fetch_margin_lines: u64,
     /// Most lines asked for in one request.
     pub max_fetch_lines: u32,
+    /// Kernel startup output starts hidden (spec §4.4 item 7: "collapsed").
+    pub hide_startup_output: bool,
 }
 
 impl Default for ViewConfig {
@@ -73,6 +87,7 @@ impl Default for ViewConfig {
             collapse_tail_lines: 50,
             fetch_margin_lines: 32,
             max_fetch_lines: 256,
+            hide_startup_output: true,
         }
     }
 }
@@ -135,6 +150,9 @@ pub enum OutputRow {
     },
     /// A line that is being fetched; it takes one row until it arrives.
     Pending,
+    /// "Cleared here": the program erased the display or the scrollback at this point of its
+    /// output (spec §5.3). A separator; copy and search skip it.
+    Cleared,
     /// A row of a wrapped logical line.
     Text {
         /// The whole logical line the row belongs to (shared by its rows).
@@ -205,6 +223,10 @@ pub struct DocumentView {
     kept_from: HashMap<OutputSource, u64>,
     inflight: HashMap<OutputSource, RangeSet>,
     expanded: HashSet<CellId>,
+    /// The caller's choice to hide a cell's output, or to show it; absent: the default.
+    hidden: HashMap<CellId, bool>,
+    /// Rows the caller draws below a cell's output.
+    extra_rows: HashMap<CellId, u64>,
     viewports: BTreeMap<ViewportId, Viewport>,
     next_viewport: u64,
 }
@@ -223,6 +245,8 @@ impl DocumentView {
             kept_from: HashMap::new(),
             inflight: HashMap::new(),
             expanded: HashSet::new(),
+            hidden: HashMap::new(),
+            extra_rows: HashMap::new(),
             viewports: BTreeMap::new(),
             next_viewport: 0,
         }
@@ -259,6 +283,7 @@ impl DocumentView {
         self.kept_from.clear();
         self.inflight.clear();
         self.expanded.clear();
+        self.extra_rows.clear();
         self.rebuild_index();
         true
     }
@@ -414,6 +439,49 @@ impl DocumentView {
         self.shape(cell.id, &display).collapsed.is_some()
     }
 
+    /// Hides a cell's output, or shows it (spec §3.4; kernel startup output starts hidden,
+    /// §4.4 item 7). A hidden output takes no rows, and its lines are not fetched.
+    pub fn set_output_hidden(&mut self, cell: CellId, hidden: bool) {
+        let before = self.is_output_hidden(cell);
+        self.hidden.insert(cell, hidden);
+        if before != hidden {
+            self.relayout(cell);
+        }
+    }
+
+    /// True when the cell's output is hidden: the caller's choice, else the default
+    /// ([`ViewConfig::hide_startup_output`]).
+    #[must_use]
+    pub fn is_output_hidden(&self, cell: CellId) -> bool {
+        if let Some(choice) = self.hidden.get(&cell) {
+            return *choice;
+        }
+        self.config.hide_startup_output
+            && self.model.document().and_then(|document| document.cell(cell)).is_some_and(|cell| {
+                matches!(cell.kind, CellKind::System(SystemNotice::StartupOutput(_)))
+            })
+    }
+
+    /// Sets the rows the caller draws below a cell's output, such as a running run's live
+    /// screen (spec §3.5); 0 for none. The cell's height includes them.
+    pub fn set_extra_rows(&mut self, cell: CellId, rows: u64) {
+        let before = self.extra_rows(cell);
+        if rows == 0 {
+            self.extra_rows.remove(&cell);
+        } else {
+            self.extra_rows.insert(cell, rows);
+        }
+        if before != rows {
+            self.relayout(cell);
+        }
+    }
+
+    /// The rows the caller draws below a cell's output.
+    #[must_use]
+    pub fn extra_rows(&self, cell: CellId) -> u64 {
+        self.extra_rows.get(&cell).copied().unwrap_or(0)
+    }
+
     // ---- the height index and viewports ----------------------------------------------
 
     /// The height index over the cells in document order.
@@ -558,22 +626,32 @@ impl DocumentView {
                 if let Some((run, RunStatus::Running)) = display.run {
                     live_runs.push(run);
                 }
-                let Some(source) = display.source else { continue };
-                let shape = self.shape(cell.id, &display);
                 let chrome = self.chrome(&display);
-                let ranges = self.wanted_lines(source, &shape, chrome, &visible.span);
-                let map = self.rows.entry(source).or_default();
-                for range in &ranges {
-                    map.count(
-                        &self.cache,
-                        source,
-                        shape.kept.start,
-                        range.clone(),
-                        self.layout.width_cols,
-                    );
-                    wanted.push((source, range.clone()));
-                }
-                if let Some(height) = measured_height(map, &shape, &self.layout, chrome) {
+                let extra = self.extra_rows(cell.id).saturating_mul(self.layout.row_height);
+                let height = if self.is_output_hidden(cell.id) {
+                    Some(chrome.saturating_add(extra))
+                } else {
+                    let Some(source) = display.source else { continue };
+                    let shape = self.shape(cell.id, &display);
+                    // The extra rows are below the output: they need no lines.
+                    let span = visible.span.start
+                        ..visible.span.end.min(visible.height.saturating_sub(extra));
+                    let ranges = self.wanted_lines(source, &shape, chrome, &span);
+                    let map = self.rows.entry(source).or_default();
+                    for range in &ranges {
+                        map.count(
+                            &self.cache,
+                            source,
+                            shape.kept.start,
+                            range.clone(),
+                            self.layout.width_cols,
+                        );
+                        wanted.push((source, range.clone()));
+                    }
+                    measured_height(map, &shape, &self.layout, chrome)
+                        .map(|height| height.saturating_add(extra))
+                };
+                if let Some(height) = height {
                     let before = self.index.height_of(cell.id);
                     self.index.set_measured(cell.id, visible.revision, self.layout.key(), height);
                     changed |= before != self.index.height_of(cell.id);
@@ -667,6 +745,9 @@ impl DocumentView {
     pub fn output_rows(&mut self, cell: CellId, rows: Range<u64>) -> Vec<OutputRow> {
         let Some(document) = self.model.document() else { return Vec::new() };
         let Some(cell) = document.cell(cell) else { return Vec::new() };
+        if self.is_output_hidden(cell.id) {
+            return Vec::new();
+        }
         let display = display_of(document, cell);
         let Some(source) = display.source else { return Vec::new() };
         let shape = self.shape(cell.id, &display);
@@ -716,35 +797,33 @@ impl DocumentView {
         let mut out = Vec::new();
         let mut at = lines.start;
         while at < lines.end && (out.len() as u64) < limit {
-            // The segments of one logical line.
-            let mut segments = Vec::new();
-            let mut end = at;
-            let complete = loop {
-                let Some(segment) = self.cache.get(source, end) else { break false };
-                let continues = segment.continues;
-                segments.push(segment);
-                if !continues {
-                    break true;
+            match join(at, |index| self.cache.get(source, index)) {
+                Joined::Incomplete => {
+                    out.push(OutputRow::Pending);
+                    at += 1;
                 }
-                end += 1;
-            };
-            if !complete {
-                out.push(OutputRow::Pending);
-                at += 1;
-                skip = 0;
-                continue;
-            }
-            let line = Arc::new(Line::from_segments(segments.iter().map(|s| &**s)));
-            for span in
-                line.wrap(cols).into_iter().skip(usize::try_from(skip).unwrap_or(usize::MAX))
-            {
-                if (out.len() as u64) >= limit {
-                    break;
+                Joined::Marker => {
+                    if skip == 0 {
+                        out.push(OutputRow::Cleared);
+                    }
+                    at += 1;
                 }
-                out.push(OutputRow::Text { line: Arc::clone(&line), span });
+                Joined::Text { segments, end } => {
+                    let line = Arc::new(Line::from_segments(segments.iter().map(|s| &**s)));
+                    for span in line
+                        .wrap(cols)
+                        .into_iter()
+                        .skip(usize::try_from(skip).unwrap_or(usize::MAX))
+                    {
+                        if (out.len() as u64) >= limit {
+                            break;
+                        }
+                        out.push(OutputRow::Text { line: Arc::clone(&line), span });
+                    }
+                    at = end;
+                }
             }
             skip = 0;
-            at = end + 1;
         }
         out
     }
@@ -781,8 +860,12 @@ impl DocumentView {
 
     fn estimate(&self, document: &Document, cell: &Cell) -> CellEstimate {
         let display = display_of(document, cell);
-        let shape = self.shape(cell.id, &display);
         let chrome = self.chrome(&display);
+        let extra = self.extra_rows(cell.id);
+        if self.is_output_hidden(cell.id) {
+            return CellEstimate { rows: extra, chrome };
+        }
+        let shape = self.shape(cell.id, &display);
         let rows = match &shape.collapsed {
             Some((head, tail)) => {
                 (head.end - head.start) + (tail.end - tail.start) + 1 + shape.notice
@@ -796,7 +879,37 @@ impl DocumentView {
             .rows
             .saturating_add(shape.notice),
         };
-        CellEstimate { rows, chrome }
+        CellEstimate { rows: rows.saturating_add(extra), chrome }
+    }
+
+    /// The height of a cell from its counted rows, when every line it shows is counted.
+    fn measure(&self, document: &Document, cell: &Cell) -> Option<u64> {
+        let display = display_of(document, cell);
+        let chrome = self.chrome(&display);
+        let extra = self.extra_rows(cell.id).saturating_mul(self.layout.row_height);
+        if self.is_output_hidden(cell.id) {
+            return Some(chrome.saturating_add(extra));
+        }
+        let source = display.source?;
+        let shape = self.shape(cell.id, &display);
+        let map = self.rows.get(&source)?;
+        Some(measured_height(map, &shape, &self.layout, chrome)?.saturating_add(extra))
+    }
+
+    /// Lays one cell out again after one of its settings changed, not its content: from its
+    /// counted rows when every line it shows is counted, else as an estimate.
+    fn relayout(&mut self, id: CellId) {
+        let Some(document) = self.model.document() else { return };
+        let Some(cell) = document.cell(id) else { return };
+        let Some(info) = self.index.info(id) else { return };
+        let estimate = self.estimate(document, cell);
+        let measured = self.measure(document, cell);
+        let revision = info.revision + 1;
+        self.index.update(id, revision, estimate);
+        if let Some(height) = measured {
+            self.index.set_measured(id, revision, self.layout.key(), height);
+        }
+        self.changed();
     }
 
     // ---- keeping the index in step with the document -----------------------------------
@@ -848,6 +961,8 @@ impl DocumentView {
                 }
             }
             self.expanded.retain(|id| document.cell(*id).is_some());
+            self.hidden.retain(|id, _| document.cell(*id).is_some());
+            self.extra_rows.retain(|id, _| document.cell(*id).is_some());
         }
         self.index = index;
         self.changed();
@@ -866,6 +981,8 @@ impl DocumentView {
                 DocumentChange::CellDeleted(id) => {
                     self.take_out(*id);
                     self.expanded.remove(id);
+                    self.hidden.remove(id);
+                    self.extra_rows.remove(id);
                     true
                 }
                 DocumentChange::RunUpdated(run) => self.refresh(run.cell),

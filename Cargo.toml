@@ -9,7 +9,6 @@ default-members = [
   "apps/consoled",
   "crates/console-client",
   "crates/console-domain",
-  "crates/console-input",
   "crates/console-kernel",
   "crates/console-protocol",
   "crates/console-platform",
@@ -40,7 +39,6 @@ console-client = { path = "crates/console-client" }
 # The daemon as a library: for tests only (the integration harness reads its constants and limits).
 consoled = { path = "apps/consoled" }
 console-domain = { path = "crates/console-domain" }
-console-input = { path = "crates/console-input" }
 console-kernel = { path = "crates/console-kernel" }
 console-protocol = { path = "crates/console-protocol" }
 console-platform = { path = "crates/console-platform" }
