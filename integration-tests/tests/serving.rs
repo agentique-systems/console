@@ -757,7 +757,7 @@ fn full_completion() -> anyhow::Result<()> {
     };
     std::fs::write(startup, "")?;
     let launch = full_launch(&program, &home, &work);
-    with_notebook("fullcomplete", launch, |harness, seeded| {
+    with_notebook("fullcmp", launch, |harness, seeded| {
         // A command the shell completes for certain, and an earlier one that continues it.
         let (typed, earlier) = if windows {
             ("Get-Chil", "Get-ChildItem from-history")
@@ -778,7 +778,7 @@ fn full_completion() -> anyhow::Result<()> {
             ensure!(Instant::now() < deadline, "the kernel was not idle within {LONG:?}");
             std::thread::sleep(Duration::from_millis(100));
         };
-        if host_refused(harness, &idle, "fullcomplete")? {
+        if host_refused(harness, &idle, "fullcmp")? {
             return harness.stop();
         }
         ensure!(idle.state == KernelState::Idle, "{:?}", idle.state);
