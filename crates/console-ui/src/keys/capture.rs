@@ -72,6 +72,8 @@ impl KeyCapture {
             modifiers,
             text: String::new(),
             physical: down.physical,
+            shifted: None,
+            windows_vk: None,
         };
         if !text.is_empty() && !command {
             self.pending = Some((down.id, event));
@@ -105,6 +107,8 @@ impl KeyCapture {
             modifiers,
             text: String::new(),
             physical,
+            shifted: None,
+            windows_vk: None,
         }));
         true
     }
@@ -145,6 +149,8 @@ impl KeyCapture {
                 modifiers: Modifiers::empty(),
                 text: String::new(),
                 physical,
+                shifted: None,
+                windows_vk: None,
             }));
         }
     }

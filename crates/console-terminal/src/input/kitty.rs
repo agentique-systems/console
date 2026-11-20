@@ -5,7 +5,7 @@
 //! (one subsection per flag), "Legacy key event encoding", and "Functional key definitions"
 //! (the key numbers below).
 
-use console_domain::input::KeyAction;
+use console_domain::input::{KeyAction, Modifiers, NamedKey};
 
 use super::key::{Key, KeypadKey, Mods, Resolved, keypad_char, push_char, push_num};
 use super::key::{single_char, upper1};
@@ -26,7 +26,9 @@ enum Class {
     Functional(Form),
     /// A key with only a `CSI number u` form.
     Named(u32),
-    /// A lock key (Caps Lock, Num Lock): reported only when all keys are reported.
+    /// A lock key (Caps Lock, Num Lock) or a modifier key: reported only when all keys are
+    /// reported ("Report all keys as escape codes": "events for pressing modifier keys are
+    /// reported").
     Lock(u32),
 }
 
@@ -95,6 +97,43 @@ fn classify(key: Key) -> Option<Class> {
         Key::PrintScreen => Class::Named(57361),
         Key::Pause => Class::Named(57362),
         Key::Menu => Class::Named(57363),
+        Key::Modifier(side) => Class::Lock(modifier_code(side)?),
+        Key::Media(media) => Class::Named(media_code(media)?),
+    })
+}
+
+/// "Functional key definitions": `LEFT_SHIFT` to `RIGHT_SUPER`.
+fn modifier_code(side: Modifiers) -> Option<u32> {
+    Some(match side {
+        Modifiers::SHIFT_LEFT => 57441,
+        Modifiers::CTRL_LEFT => 57442,
+        Modifiers::ALT_LEFT => 57443,
+        Modifiers::SUPER_LEFT => 57444,
+        Modifiers::SHIFT_RIGHT => 57447,
+        Modifiers::CTRL_RIGHT => 57448,
+        Modifiers::ALT_RIGHT => 57449,
+        Modifiers::SUPER_RIGHT => 57450,
+        _ => return None,
+    })
+}
+
+/// "Functional key definitions": `MEDIA_PLAY` to `MUTE_VOLUME`.
+fn media_code(key: NamedKey) -> Option<u32> {
+    Some(match key {
+        NamedKey::MediaPlay => 57428,
+        NamedKey::MediaPause => 57429,
+        NamedKey::MediaPlayPause => 57430,
+        NamedKey::MediaReverse => 57431,
+        NamedKey::MediaStop => 57432,
+        NamedKey::MediaFastForward => 57433,
+        NamedKey::MediaRewind => 57434,
+        NamedKey::MediaTrackNext => 57435,
+        NamedKey::MediaTrackPrevious => 57436,
+        NamedKey::MediaRecord => 57437,
+        NamedKey::VolumeDown => 57438,
+        NamedKey::VolumeUp => 57439,
+        NamedKey::VolumeMute => 57440,
+        _ => return None,
     })
 }
 

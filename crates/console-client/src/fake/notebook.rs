@@ -4,7 +4,10 @@
 //! The test owns the state: it changes the document ([`NotebookDaemon::change`]), appends
 //! output lines, updates live screens and kernel session status, and sets the answers of
 //! completion and history; subscribed clients receive the deltas, screen updates, and status
-//! as stream messages. Requests are checked as the daemon checks them
+//! as stream messages. `search` is answered from the document and the lines appended, with
+//! `console_domain::search`; OSC 52 writes ([`NotebookDaemon::clipboard_write`]) and
+//! `decide_clipboard` as the daemon handles them under the default setting, with
+//! `console_domain::clipboard::ClipboardSession`. Requests are checked as the daemon checks them
 //! (`console_protocol::client::check_request`) and recorded ([`NotebookDaemon::requests`]).
 //!
 //! It is a model of the protocol, not of the daemon: it never coalesces or holds back stream
@@ -14,8 +17,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use console_domain::clipboard::{
+    ClipboardAction, ClipboardPolicy, ClipboardRequest, ClipboardSession, ClipboardVerdict,
+    ClipboardWrite,
+};
 use console_domain::completion::{CompletionRequest, Completions, KernelCompletion};
-use console_domain::document::{Delta, Document, DocumentChange, DocumentError};
+use console_domain::document::{Cell, CellKind, Delta, Document, DocumentChange, DocumentError};
 use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
 use console_domain::input::InputEvent;
@@ -23,14 +30,19 @@ use console_domain::kernel::{KernelSessionInfo, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Screen, ScreenError, ScreenUpdate};
+use console_domain::search::{
+    SearchPage, SearchPosition, SearchRequest, SearchScope, comes_after, page_limit,
+};
 use console_platform::ipc::{Connection, FrameReader, Listener};
-use console_protocol::Channel;
-use console_protocol::client::{self, ACCEPTED_KINDS, CURRENT, DAEMON_SUPPORTED, pb};
+use console_protocol::client::{
+    self, ACCEPTED_KINDS, CURRENT, ClipboardSettled, DAEMON_SUPPORTED, pb,
+};
 use console_protocol::common::convert::{id, optional_id};
 use console_protocol::common::handshake::{ClientKind, DaemonInstanceId, accept_hello, hello_ack};
 use console_protocol::common::{
     ConvertError, ErrorCode, RemoteError, STREAM_TARGET_LEN, WireId, codec, pb as common_pb,
 };
+use console_protocol::{Channel, ProtocolVersion};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 
@@ -71,6 +83,16 @@ fn document_error(error: &DocumentError) -> RemoteError {
 struct Peer {
     frames: mpsc::UnboundedSender<pb::ServerMessage>,
     close: Arc<Notify>,
+    /// The client protocol version it negotiated, once its handshake is done.
+    version: Option<ProtocolVersion>,
+}
+
+/// A kernel session's OSC 52 writes: the daemon's state, and the clients its open question
+/// went to.
+#[derive(Default)]
+struct Clipboard {
+    session: ClipboardSession,
+    asked: BTreeSet<u64>,
 }
 
 /// Everything the stand-in holds.
@@ -95,6 +117,10 @@ struct State {
     document_subscribers: BTreeSet<u64>,
     screen_watchers: BTreeMap<RunId, BTreeSet<u64>>,
     kernel_subscribers: BTreeSet<u64>,
+    /// The OSC 52 writes of each kernel session (client.md "Clipboard").
+    clipboards: BTreeMap<KernelSessionId, Clipboard>,
+    /// The surface is ephemeral: searches of it are answered unsearchable.
+    ephemeral: bool,
 }
 
 impl State {
@@ -124,6 +150,52 @@ impl State {
         for watchers in self.screen_watchers.values_mut() {
             watchers.remove(&peer);
         }
+        // A question whose every asked client is gone closes (the host would be told).
+        for clipboard in self.clipboards.values_mut() {
+            if clipboard.asked.remove(&peer) && clipboard.asked.is_empty() {
+                clipboard.session.abandon();
+            }
+        }
+    }
+
+    /// The document's subscribers that speak client protocol 2.2 or later: the clients a
+    /// clipboard write may go to.
+    fn clipboard_clients(&self) -> BTreeSet<u64> {
+        let speaks = |peer: &u64| {
+            self.peers.get(peer).and_then(|p| p.version).is_some_and(|v| v >= client::V2_2)
+        };
+        self.document_subscribers.iter().copied().filter(speaks).collect()
+    }
+
+    /// Carries out what the daemon's clipboard state says for `kernel`: requests go to the 2.2
+    /// subscribers, a question's settlement only to the clients it asked. Nothing goes to a host
+    /// (the stand-in has none).
+    fn clipboard_actions(&mut self, kernel: KernelSessionId, actions: Vec<ClipboardAction>) {
+        let surface = self.document.surface();
+        let request = |write: ClipboardWrite, ask: bool| {
+            Answer::ClipboardRequest(
+                (&ClipboardRequest { kernel_session: kernel, surface, write, ask }).into(),
+            )
+        };
+        for action in actions {
+            match action {
+                ClipboardAction::Deliver(write) => {
+                    self.push(self.clipboard_clients(), &request(write, false));
+                }
+                ClipboardAction::Ask(write) => {
+                    let asked = self.clipboard_clients();
+                    self.push(asked.clone(), &request(write, true));
+                    self.clipboards.entry(kernel).or_default().asked = asked;
+                }
+                ClipboardAction::Settle(verdict) => {
+                    let asked =
+                        std::mem::take(&mut self.clipboards.entry(kernel).or_default().asked);
+                    let settled = ClipboardSettled { kernel_session: kernel, verdict };
+                    self.push(asked, &Answer::ClipboardSettled((&settled).into()));
+                }
+                ClipboardAction::TellHost(_) => {}
+            }
+        }
     }
 
     fn output_size(&self, source: OutputSource) -> Option<OutputSize> {
@@ -135,18 +207,71 @@ impl State {
         }
     }
 
+    /// One page of a search (client.md "Search"): every match in the lines still kept of the
+    /// output streams in scope, in the order of [`SearchPosition`], cut at the page's limit.
+    fn search(&self, request: &SearchRequest) -> Result<SearchPage, RemoteError> {
+        let cells: Vec<&Cell> = match request.scope {
+            SearchScope::Cell(cell) => {
+                vec![
+                    self.document
+                        .cell(cell)
+                        .ok_or_else(|| refuse(ErrorCode::NotFound, "no such cell"))?,
+                ]
+            }
+            SearchScope::Surface(surface) if surface == self.document.surface() => {
+                self.document.cells().iter().collect()
+            }
+            SearchScope::Surface(_) => return Err(refuse(ErrorCode::NotFound, "no such surface")),
+        };
+        if self.ephemeral {
+            return Ok(SearchPage::unsearchable());
+        }
+        let mut sources: Vec<(CellId, OutputSource)> = Vec::new();
+        for cell in cells {
+            match &cell.kind {
+                CellKind::Command(command) => {
+                    sources
+                        .extend(command.runs.iter().map(|run| (cell.id, OutputSource::Run(*run))));
+                }
+                _ if cell.output().is_some() => {
+                    sources.push((cell.id, OutputSource::Cell(cell.id)))
+                }
+                _ => {}
+            }
+        }
+        sources.sort_by_key(|(_, source)| SearchPosition { source: *source, line: 0, offset: 0 });
+        let mut matches = Vec::new();
+        for (cell, source) in sources {
+            let Some(size) = self.output_size(source) else { continue };
+            let held = self.lines.get(&source).map_or(&[][..], Vec::as_slice);
+            let first = usize::try_from(size.first_line).unwrap_or(usize::MAX).min(held.len());
+            let found = request.query.find_in_output(cell, source, size.first_line, &held[first..]);
+            matches
+                .extend(found.into_iter().filter(|m| comes_after(&m.at, request.after.as_ref())));
+        }
+        let limit = page_limit(request.limit);
+        let next = (matches.len() > limit).then(|| matches[limit - 1].at);
+        matches.truncate(limit);
+        Ok(SearchPage { matches, next, unsearchable: false })
+    }
+
     /// Handles one frame of `peer`: its answer, then the stream messages it starts.
     fn handle(&mut self, peer: u64, message: pb::ClientMessage) {
         let request_id = message.request_id;
         if let Some(Request::Hello(hello)) = &message.body {
             let answer = match accept_hello(hello, DAEMON_SUPPORTED, ACCEPTED_KINDS) {
-                Ok(accepted) => Answer::HelloAck(hello_ack(
-                    &accepted,
-                    "fake",
-                    &[],
-                    &self.channel,
-                    self.instance,
-                )),
+                Ok(accepted) => {
+                    if let Some(entry) = self.peers.get_mut(&peer) {
+                        entry.version = Some(accepted.negotiated);
+                    }
+                    Answer::HelloAck(hello_ack(
+                        &accepted,
+                        "fake",
+                        &[],
+                        &self.channel,
+                        self.instance,
+                    ))
+                }
                 Err(error) => Answer::Error(unsupported(&error.to_string()).into()),
             };
             self.send(peer, frame(request_id, answer));
@@ -324,6 +449,22 @@ impl State {
                     .map_err(malformed)?;
                 Answer::History(pb::History { entries, more: rest.next().is_some() })
             }
+            Request::DecideClipboard(decide) => {
+                let kernel: KernelSessionId =
+                    id("kernel_session", &decide.kernel_session).map_err(malformed)?;
+                if kernel != self.kernel && !self.kernel_sessions.contains_key(&kernel) {
+                    return Err(refuse(ErrorCode::NotFound, "no such kernel session"));
+                }
+                let (verdict, actions) =
+                    self.clipboards.entry(kernel).or_default().session.answer(decide.allow);
+                self.clipboard_actions(kernel, actions);
+                let settled = ClipboardSettled { kernel_session: kernel, verdict };
+                Answer::ClipboardDecided((&settled).into())
+            }
+            Request::Search(search) => {
+                let request = SearchRequest::try_from(&search).map_err(malformed)?;
+                Answer::SearchResults((&self.search(&request)?).into())
+            }
             Request::DaemonStatus(_) => Answer::DaemonStatus(pb::DaemonStatusReply {
                 daemon_version: "fake".into(),
                 channel: self.channel.as_str().to_owned(),
@@ -346,7 +487,7 @@ async fn serve_peer(connection: Connection, state: Arc<Mutex<State>>) {
         let mut state = lock(&state);
         let peer = state.next_peer;
         state.next_peer += 1;
-        state.peers.insert(peer, Peer { frames, close: Arc::clone(&close) });
+        state.peers.insert(peer, Peer { frames, close: Arc::clone(&close), version: None });
         peer
     };
     let writer = tokio::spawn(async move {
@@ -410,6 +551,8 @@ impl NotebookDaemon {
             document_subscribers: BTreeSet::new(),
             screen_watchers: BTreeMap::new(),
             kernel_subscribers: BTreeSet::new(),
+            clipboards: BTreeMap::new(),
+            ephemeral: false,
         }));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (ready, bound) = std::sync::mpsc::channel();
@@ -551,6 +694,36 @@ impl NotebookDaemon {
     /// accepted again.
     pub fn busy_inputs(&self, answers: &[bool]) {
         lock(&self.state).busy_inputs.extend(answers.iter().copied());
+    }
+
+    /// A program of `kernel_session` asked to write the clipboard: handled as the daemon does
+    /// under the default setting, Ask (client.md "Clipboard", `ClipboardSession`). The first
+    /// write asks the subscribers of client protocol 2.2; later ones wait or follow the verdict.
+    pub fn clipboard_write(&self, kernel_session: KernelSessionId, write: ClipboardWrite) {
+        let mut state = lock(&self.state);
+        let can_ask = !state.clipboard_clients().is_empty();
+        let actions = state.clipboards.entry(kernel_session).or_default().session.write(
+            ClipboardPolicy::Ask,
+            write,
+            can_ask,
+        );
+        state.clipboard_actions(kernel_session, actions);
+    }
+
+    /// The verdict on `kernel_session`'s OSC 52 writes.
+    #[must_use]
+    pub fn clipboard_verdict(&self, kernel_session: KernelSessionId) -> ClipboardVerdict {
+        let state = lock(&self.state);
+        state
+            .clipboards
+            .get(&kernel_session)
+            .map_or_else(ClipboardVerdict::default, |c| c.session.verdict())
+    }
+
+    /// Makes the surface ephemeral (spec §10.5) or not: a search of it is then answered
+    /// unsearchable.
+    pub fn set_ephemeral(&self, ephemeral: bool) {
+        lock(&self.state).ephemeral = ephemeral;
     }
 
     /// Adds an entry to the history that `query_history` answers from.

@@ -107,6 +107,8 @@ fn key_event() -> impl Strategy<Value = KeyEvent> {
             modifiers,
             text,
             physical,
+            shifted: None,
+            windows_vk: None,
         },
     )
 }
@@ -396,6 +398,8 @@ proptest! {
             modifiers,
             text: text.clone(),
             physical: None,
+            shifted: None,
+            windows_vk: None,
         };
         let out = String::from_utf8(encode(&event, &modes).unwrap()).unwrap();
         let single_unit = text.encode_utf16().count() == 1;

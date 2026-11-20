@@ -1076,6 +1076,34 @@ fn a_handed_over_run_that_never_started_ends_interrupted_with_its_kernel() {
     assert_eq!(notebook.live(kernel).session().state(), KernelState::Ended(KernelExit::Code(1)));
 }
 
+/// Contract C-2.2 (host.md "Keys (1.2)"): a host below 1.2 cannot decode a modifier or media
+/// key, so the daemon sends it none; every other event goes to any host.
+#[test]
+fn keys_of_1_2_go_only_to_a_host_of_1_2() {
+    use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey};
+    let key = |named| {
+        InputEvent::Key(KeyEvent {
+            key: Key::Named(named),
+            action: KeyAction::Press,
+            modifiers: Modifiers::empty(),
+            text: String::new(),
+            physical: None,
+            shifted: None,
+            windows_vk: None,
+        })
+    };
+    let (shift, escape) = (key(NamedKey::ShiftLeft), key(NamedKey::Escape));
+    let (mut notebook, surface, _) = notebook(KernelLevel::Full);
+    let (info, _) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
+    assert!(!notebook.live(info.id).host_takes(&escape), "no host connected yet");
+    notebook.host_connected(info.id, &fresh(info.id), console_protocol::host::V1_1, at(2));
+    assert!(notebook.live(info.id).host_takes(&escape));
+    assert!(!notebook.live(info.id).host_takes(&shift), "a 1.1 host cannot decode it");
+    notebook.host_disconnected(info.id, at(3));
+    notebook.host_connected(info.id, &fresh(info.id), console_protocol::host::V1_2, at(4));
+    assert!(notebook.live(info.id).host_takes(&shift));
+}
+
 /// Spec §4.2, host protocol 1.1: a Full kernel's launch names its fallback run, recorded with
 /// the session before. When its integration does not come up the host says `kernel_hello` RAW
 /// and starts that run itself: the runs queued meanwhile end Interrupted without starting, the

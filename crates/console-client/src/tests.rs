@@ -834,7 +834,7 @@ fn high_rate_requests_are_numbered_on_the_connections_stream() {
     let seen = Arc::default();
     let _daemon = recording_daemon(&channel, CURRENT, DaemonInstanceId::new(), &seen, false);
     let client = Client::connect(&options(&channel)).unwrap();
-    assert_eq!(client.negotiated(), V2_1);
+    assert_eq!(client.negotiated(), CURRENT);
     client.request(input()).unwrap();
     client.request(Request::Resize(pb::Resize::default())).unwrap();
     client.request(input()).unwrap();
@@ -882,6 +882,48 @@ fn a_daemon_of_2_0_gets_plain_ids_and_no_request_of_2_1() {
     assert_eq!(seen.len(), 2, "nothing of 2.1 was sent");
     assert_eq!(seen[0].0.len(), 16);
     assert_eq!(seen[1].0, operation.id().to_bytes(), "the plain ID derived from the sequence");
+}
+
+/// Spec §7.2: a 2.2 client keeps working with a 2.1 daemon, which knows neither `search`, nor
+/// `decide_clipboard`, nor the modifier and media keys: none of them is sent there.
+#[test]
+fn a_daemon_of_2_1_gets_no_request_and_no_key_of_2_2() {
+    use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey};
+    let channel = unique_channel("old21");
+    let seen = Arc::default();
+    let _daemon = recording_daemon(&channel, V2_1, DaemonInstanceId::new(), &seen, false);
+    let client = Client::connect(&options(&channel)).unwrap();
+    assert_eq!(client.negotiated(), V2_1);
+    let search = client.request(Request::Search(pb::Search::default()));
+    assert!(
+        matches!(&search, Err(ClientError::Remote(e)) if e.code == ErrorCode::Unsupported),
+        "{search:?}"
+    );
+    let decide = client.request(Request::DecideClipboard(pb::DecideClipboard::default()));
+    assert!(
+        matches!(&decide, Err(ClientError::Remote(e)) if e.code == ErrorCode::Unsupported),
+        "{decide:?}"
+    );
+    let key = |key: Key| {
+        let event = InputEvent::Key(KeyEvent {
+            key,
+            action: KeyAction::Press,
+            modifiers: Modifiers::empty(),
+            text: String::new(),
+            physical: None,
+            shifted: None,
+            windows_vk: None,
+        });
+        Request::Input(pb::Input { run: Vec::new(), event: Some((&event).into()) })
+    };
+    let shift = client.request(key(Key::Named(NamedKey::ShiftLeft)));
+    assert!(
+        matches!(&shift, Err(ClientError::Remote(e)) if e.code == ErrorCode::Unsupported),
+        "{shift:?}"
+    );
+    client.request(key(Key::Named(NamedKey::Escape))).unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "only the key of 2.0 was sent");
 }
 
 /// Spec §7.5 with a sequenced operation: after a lost connection the same stream and counter go

@@ -32,15 +32,16 @@
 // progress is a protocol error. Input sequence numbers continue from `last_input_seq` (spec
 // §4.6); the host ignores input whose sequence number is not greater than the last applied.
 //
-// Flow control (spec §6.5). Credit bounds data, never control. Only `output` and `screen`
-// count against the credit the daemon grants the host, and only `input` against the credit the
-// host grants the daemon; every other message is exempt. A message counts its encoded length
+// Flow control (spec §6.5). Credit bounds data, never control. Only `output`, `screen`, and
+// (1.2) `clipboard_write` count against the credit the daemon grants the host, and only `input`
+// against the credit the host grants the daemon; every other message is exempt. A message counts its encoded length
 // (frame header excluded). Credit is a window, per connection: the first `credit` on a
 // connection opens it (at least the frame limit, 1 MiB: the daemon grants 1 MB, its §10.3
 // budget of unflushed output per kernel session; the host grants 1 MiB of unwritten input), and
 // every later `credit` returns exactly the bytes the receiver has consumed since, promptly and
 // in any size. Consumed means: `output` flushed to the store, or discarded as a duplicate resent
-// after a reconnect; `screen` applied to the relay's screen state; `input` written to the
+// after a reconnect; `screen` applied to the relay's screen state; `clipboard_write` on
+// receipt; `input` written to the
 // pseudoterminal, or dropped (its run is not running, or its sequence number is not above the
 // last applied). Outstanding credit
 // therefore never exceeds the window, and a blocked sender always gets the whole window back,
@@ -75,6 +76,25 @@
 // `completions` use no credit (one answer per question, each within a frame) and carry
 // `seq` 0.
 //
+// Keys (since 1.2; spec §5.5). 1.2 adds the modifier and media keys (`NamedKey` 50 to 70) and
+// `KeyEvent.shifted` and `KeyEvent.windows_vk` to `input`. The daemon sends an `input` whose key
+// is a named key of 1.2 or later only on a connection that negotiated 1.2 or later
+// (console_protocol::host::supports_input): a host below 1.2 cannot decode it. The two fields
+// need no such care: a host below 1.2 ignores them and encodes the key as before. A host that
+// does not know a named key encodes nothing for it.
+//
+// Clipboard (since 1.2; spec §5.6, §12.2). The host answers no OSC 52 read. For an OSC 52 write
+// it sends `clipboard_write` (seq 0), only on a connection that negotiated 1.2 or later
+// (console_protocol::host::supports_clipboard). The daemon is the one authority: the write
+// carries no decision, and the host keeps none across connections. On every connection of 1.2
+// the daemon sends its verdict (`clipboard_decision`, UNDECIDED when it holds none); until the
+// host hears it, it holds at most one write, a newer one replacing it. On UNDECIDED it sends
+// one write (the question) and holds at most one more until the next verdict; on ALLOW it sends
+// the one held and every later write; on DENY none (console_protocol::host::ClipboardGate). A
+// write counts against the daemon's credit and is consumed on receipt; the daemon passes it to
+// clients or drops it and never stores it. A write waiting for credit is held the same way:
+// one, the newest.
+//
 // Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
 // previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
 syntax = "proto3";
@@ -96,6 +116,8 @@ message HostMessage {
     console.common.v1.ScreenUpdate screen = 22;
     // The answer to `complete` (since 1.1).
     Completions completions = 23;
+    // A program asked to write the clipboard (OSC 52; since 1.2; see "Clipboard" above).
+    console.common.v1.ClipboardWrite clipboard_write = 24;
 
     // Reliable.
     KernelHello kernel_hello = 30;
@@ -126,7 +148,18 @@ message DaemonMessage {
     WatchScreen watch_screen = 29;
     // Since 1.1.
     Complete complete = 30;
+    // Since 1.2.
+    ClipboardDecision clipboard_decision = 31;
   }
+}
+
+// The daemon's verdict on the kernel session's OSC 52 writes (since 1.2; spec §12.2), from its
+// clipboard setting or the user's answer: sent on every connection of 1.2 (UNDECIDED when it
+// holds none), when it changes, and after a write it dropped for want of a client to ask
+// (UNDECIDED). The host holds at most one write until it hears one (host.md "Clipboard (1.2)").
+message ClipboardDecision {
+  reserved 1;
+  console.common.v1.ClipboardVerdict verdict = 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -188,7 +221,8 @@ message SubmitRun {
 }
 // An input event for the running run, in the kernel session's input order (spec §4.6). The
 // host encodes it with the terminal's current modes (spec §5.5) and drops it when `run` is not
-// running any more, or when `seq` is not greater than the last one applied.
+// running any more, or when `seq` is not greater than the last one applied. A key event of a
+// named key of 1.2 or later goes only to a host of 1.2 or later (see "Keys" above).
 message Input {
   bytes run = 1;
   uint64 seq = 2;

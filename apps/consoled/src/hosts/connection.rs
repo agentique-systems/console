@@ -436,10 +436,13 @@ mod tests {
                 };
                 let status = HostBody::Status(pb::HostStatus::from(&status));
                 write.write_all(&encoded(&message(0, status))).await.unwrap();
-                // The daemon resumes (`ack` through 0, then `credit`); then the session ends.
+                // The daemon resumes (`ack` through 0, `credit`, and, host 1.2, its clipboard
+                // verdict); then the session ends.
                 let resumed = daemon_says(&mut reader).await;
                 assert!(matches!(resumed, DaemonBody::Ack(pb::Ack { through_seq: 0 })));
                 assert!(matches!(daemon_says(&mut reader).await, DaemonBody::Credit(_)));
+                let verdict = daemon_says(&mut reader).await;
+                assert!(matches!(verdict, DaemonBody::ClipboardDecision(_)), "{verdict:?}");
                 let exited =
                     HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(1) };
                 write.write_all(&encoded(&message(1, HostBody::from(&exited)))).await.unwrap();

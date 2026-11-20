@@ -1,6 +1,6 @@
 //! The client ↔ daemon protocol (spec §7): versions, the rules every request follows, and the
-//! wire forms of document synchronization (spec §7.4) and of the input editor's requests
-//! (spec §3.3, §4.8).
+//! wire forms of document synchronization (spec §7.4), of the input editor's requests
+//! (spec §3.3, §4.8), of search (spec §3.8), and of OSC 52 clipboard writes (spec §12.2).
 //!
 //! The schema is `proto/console/client/v1/client.proto` ([`pb`]); its comments name the reply
 //! of every request. Every request gets exactly one answer: that reply or an error (spec §7.5).
@@ -11,17 +11,22 @@
 
 use std::time::Duration;
 
+use console_domain::clipboard::{ClipboardRequest, ClipboardVerdict};
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, Snapshot};
 use console_domain::history::{HistoryQuery, TextFilter, TextMatch};
-use console_domain::ids::{SurfaceId, ViewId};
+use console_domain::ids::{KernelSessionId, SurfaceId, ViewId};
 use console_domain::limits::{COMPLETION_DEADLINE_MS, MAX_COMPLETION_DEADLINE_MS};
+use console_domain::search::{
+    SearchMatch, SearchPage, SearchPosition, SearchQuery, SearchRequest, SearchScope,
+};
 use console_domain::workspace::{LayoutError, LayoutNode};
 use prost::Message;
 
 use crate::common::convert::{
-    ConvertError, WireId, completion_items_to_wire, id, kernel_completion_from_wire,
-    kernel_completion_to_wire, optional_id, optional_id_bytes, optional_path,
+    ConvertError, WireId, clipboard_verdict_from_wire, clipboard_verdict_to_wire,
+    completion_items_to_wire, id, kernel_completion_from_wire, kernel_completion_to_wire,
+    optional_id, optional_id_bytes, optional_path, wire_needs_c2_2_keys,
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
@@ -40,12 +45,16 @@ pub const V2_0: ProtocolVersion = ProtocolVersion::new(2, 0);
 /// IDs, marker lines, and the discarded type-ahead of a run.
 pub const V2_1: ProtocolVersion = ProtocolVersion::new(2, 1);
 
+/// Client protocol 2.2 (contract C-2.2): search within output, the modifier and media keys, a
+/// key's shifted character and Windows virtual key, and OSC 52 clipboard writes.
+pub const V2_2: ProtocolVersion = ProtocolVersion::new(2, 2);
+
 /// The client protocol version this build implements. Major 2 follows the earlier `console.v1`
 /// protocol (major 1), so that either side of such a mismatch refuses the handshake. A peer of
-/// 2.0 negotiates 2.0 (spec §7.2: minors only add).
-pub const CURRENT: ProtocolVersion = V2_1;
+/// 2.0 or 2.1 negotiates its version (spec §7.2: minors only add).
+pub const CURRENT: ProtocolVersion = V2_2;
 
-/// Versions a daemon of this build serves: 2.0 and 2.1, by negotiation.
+/// Versions a daemon of this build serves: 2.0, 2.1, and 2.2, by negotiation.
 pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[CURRENT];
 
 /// Versions a client of this build speaks. The GUI supports the current and the previous major
@@ -243,6 +252,8 @@ pub enum Reply {
     PaneDraft,
     Completions,
     History,
+    SearchResults,
+    ClipboardDecided,
 }
 
 /// The reply a request gets when it succeeds; `None` for `hello`, which is answered by the
@@ -257,6 +268,7 @@ pub fn expected_reply(request: &Request) -> Option<Reply> {
         Request::ListKernelSessions(_) => Reply::KernelSessions,
         Request::ListProfiles(_) => Reply::Profiles,
         Request::GetPaneDraft(_) => Reply::PaneDraft,
+        Request::Search(_) => Reply::SearchResults,
         Request::CreateWorkspace(_) | Request::RenameWorkspace(_) => Reply::Workspace,
         Request::CreateView(_)
         | Request::RenameView(_)
@@ -275,6 +287,7 @@ pub fn expected_reply(request: &Request) -> Option<Reply> {
         Request::StopDaemon(_) => Reply::DaemonStopping,
         Request::Complete(_) => Reply::Completions,
         Request::QueryHistory(_) => Reply::History,
+        Request::DecideClipboard(_) => Reply::ClipboardDecided,
         Request::SetPaneState(_)
         | Request::SubscribeKernelSessions(_)
         | Request::DeleteWorkspace(_)
@@ -318,13 +331,17 @@ pub fn reply_kind(answer: &Answer) -> Option<Reply> {
         Answer::PaneDraft(_) => Reply::PaneDraft,
         Answer::Completions(_) => Reply::Completions,
         Answer::History(_) => Reply::History,
+        Answer::SearchResults(_) => Reply::SearchResults,
+        Answer::ClipboardDecided(_) => Reply::ClipboardDecided,
         Answer::Error(_)
         | Answer::HelloAck(_)
         | Answer::SnapshotPage(_)
         | Answer::Delta(_)
         | Answer::Screen(_)
         | Answer::KernelSessionChanged(_)
-        | Answer::Unsubscribed(_) => return None,
+        | Answer::Unsubscribed(_)
+        | Answer::ClipboardRequest(_)
+        | Answer::ClipboardSettled(_) => return None,
     })
 }
 
@@ -336,7 +353,9 @@ pub fn answers(request: &Request, answer: &Answer) -> bool {
 }
 
 /// True for requests that change daemon state and therefore carry an operation ID (spec
-/// §7.5): everything except the handshake, queries, subscriptions, and fetches.
+/// §7.5): everything except the handshake, queries, subscriptions, fetches, and
+/// `decide_clipboard`, which is idempotent by its own rule (the first decision for a kernel
+/// session counts; a repeat changes nothing).
 #[must_use]
 pub fn is_mutating(request: &Request) -> bool {
     !matches!(
@@ -348,6 +367,7 @@ pub fn is_mutating(request: &Request) -> bool {
             | Request::ListKernelSessions(_)
             | Request::ListProfiles(_)
             | Request::GetPaneDraft(_)
+            | Request::Search(_)
             | Request::SubscribeDocument(_)
             | Request::UnsubscribeDocument(_)
             | Request::SubscribeScreen(_)
@@ -358,6 +378,7 @@ pub fn is_mutating(request: &Request) -> bool {
             | Request::DaemonStatus(_)
             | Request::Complete(_)
             | Request::QueryHistory(_)
+            | Request::DecideClipboard(_)
     )
 }
 
@@ -368,12 +389,16 @@ pub fn uses_sequence(request: &Request) -> bool {
     matches!(request, Request::Input(_) | Request::Resize(_) | Request::SetPaneState(_))
 }
 
-/// The protocol version that introduced a request: a connection that negotiated an earlier one
-/// gets `UNSUPPORTED` for it ([`check_request`]), and a client does not send it there.
+/// The protocol version that introduced a request, or what it carries: a connection that
+/// negotiated an earlier one gets `UNSUPPORTED` for it ([`check_request`]), and a client does
+/// not send it there. An `input` of a named key that is not of C-2.0 (the modifier and media
+/// keys, and keys of later minors; [`crate::common::convert::is_c2_0_named_key`]) is of 2.2.
 #[must_use]
 pub fn introduced_in(request: &Request) -> ProtocolVersion {
     match request {
         Request::Complete(_) | Request::QueryHistory(_) => V2_1,
+        Request::Search(_) | Request::DecideClipboard(_) => V2_2,
+        Request::Input(pb::Input { event: Some(event), .. }) if wire_needs_c2_2_keys(event) => V2_2,
         _ => V2_0,
     }
 }
@@ -590,6 +615,187 @@ impl TryFrom<&pb::QueryHistory> for HistoryQuery {
             .validate()
             .map_err(|e| ConvertError::Invalid { field: "query_history", reason: e.to_string() })?;
         Ok(history)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search (spec §3.4, §3.8, §10.5, F-019; since 2.2)
+// ---------------------------------------------------------------------------------------------
+
+impl From<&SearchPosition> for pb::SearchPosition {
+    fn from(position: &SearchPosition) -> Self {
+        pb::SearchPosition {
+            source: Some(position.source.into()),
+            line: position.line,
+            offset: position.offset,
+        }
+    }
+}
+
+impl TryFrom<pb::SearchPosition> for SearchPosition {
+    type Error = ConvertError;
+
+    fn try_from(position: pb::SearchPosition) -> Result<Self, ConvertError> {
+        Ok(SearchPosition {
+            source: position.source.ok_or(ConvertError::Missing("source"))?.try_into()?,
+            line: position.line,
+            offset: position.offset,
+        })
+    }
+}
+
+/// A `search` request as a client sends it.
+impl From<&SearchRequest> for pb::Search {
+    fn from(request: &SearchRequest) -> Self {
+        use pb::search::Scope;
+        let scope = match request.scope {
+            SearchScope::Cell(cell) => Scope::Cell(cell.to_wire()),
+            SearchScope::Surface(surface) => Scope::Surface(surface.to_wire()),
+        };
+        pb::Search {
+            scope: Some(scope),
+            text: request.query.text.clone(),
+            ignore_case: request.query.ignore_case,
+            after: request.after.as_ref().map(Into::into),
+            limit: request.limit,
+        }
+    }
+}
+
+/// A `search` request from the wire, checked ([`SearchQuery::validate`]). It needs a scope: one
+/// of a later minor reads as none.
+impl TryFrom<&pb::Search> for SearchRequest {
+    type Error = ConvertError;
+
+    fn try_from(search: &pb::Search) -> Result<Self, ConvertError> {
+        use pb::search::Scope;
+        let scope = match search.scope.as_ref().ok_or(ConvertError::Missing("scope"))? {
+            Scope::Cell(cell) => SearchScope::Cell(id("scope.cell", cell)?),
+            Scope::Surface(surface) => SearchScope::Surface(id("scope.surface", surface)?),
+        };
+        let query = SearchQuery { text: search.text.clone(), ignore_case: search.ignore_case };
+        query
+            .validate()
+            .map_err(|e| ConvertError::Invalid { field: "search", reason: e.to_string() })?;
+        Ok(SearchRequest {
+            scope,
+            query,
+            after: search.after.clone().map(TryInto::try_into).transpose()?,
+            limit: search.limit,
+        })
+    }
+}
+
+impl From<&SearchMatch> for pb::SearchMatch {
+    fn from(found: &SearchMatch) -> Self {
+        pb::SearchMatch { cell: found.cell.to_wire(), at: Some((&found.at).into()), len: found.len }
+    }
+}
+
+impl TryFrom<pb::SearchMatch> for SearchMatch {
+    type Error = ConvertError;
+
+    fn try_from(found: pb::SearchMatch) -> Result<Self, ConvertError> {
+        Ok(SearchMatch {
+            cell: id("cell", &found.cell)?,
+            at: found.at.ok_or(ConvertError::Missing("at"))?.try_into()?,
+            len: found.len,
+        })
+    }
+}
+
+/// A page of results as the daemon sends it. A page of at most
+/// [`console_domain::limits::MAX_SEARCH_MATCHES`] matches always fits one frame.
+impl From<&SearchPage> for pb::SearchResults {
+    fn from(page: &SearchPage) -> Self {
+        pb::SearchResults {
+            matches: page.matches.iter().map(Into::into).collect(),
+            next: page.next.as_ref().map(Into::into),
+            unsearchable: page.unsearchable,
+        }
+    }
+}
+
+/// A page of results from the wire, checked as far as it can be without its request
+/// ([`SearchPage::validate`] without `after`); a client checks it against its `after` as well.
+impl TryFrom<pb::SearchResults> for SearchPage {
+    type Error = ConvertError;
+
+    fn try_from(page: pb::SearchResults) -> Result<Self, ConvertError> {
+        let page = SearchPage {
+            matches: page
+                .matches
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, ConvertError>>()?,
+            next: page.next.map(TryInto::try_into).transpose()?,
+            unsearchable: page.unsearchable,
+        };
+        page.validate(None).map_err(|e| ConvertError::Invalid {
+            field: "search_results",
+            reason: e.to_string(),
+        })?;
+        Ok(page)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// OSC 52 clipboard writes (spec §5.6, §12.2; since 2.2)
+// ---------------------------------------------------------------------------------------------
+
+/// A `clipboard_request` stream message as the daemon sends it.
+impl From<&ClipboardRequest> for pb::ClipboardRequest {
+    fn from(request: &ClipboardRequest) -> Self {
+        pb::ClipboardRequest {
+            kernel_session: request.kernel_session.to_wire(),
+            surface: request.surface.to_wire(),
+            write: Some((&request.write).into()),
+            ask: request.ask,
+        }
+    }
+}
+
+/// A `clipboard_request` from the wire, checked (`ClipboardWrite::validate`).
+impl TryFrom<pb::ClipboardRequest> for ClipboardRequest {
+    type Error = ConvertError;
+
+    fn try_from(request: pb::ClipboardRequest) -> Result<Self, ConvertError> {
+        Ok(ClipboardRequest {
+            kernel_session: id("kernel_session", &request.kernel_session)?,
+            surface: id("surface", &request.surface)?,
+            write: request.write.ok_or(ConvertError::Missing("write"))?.try_into()?,
+            ask: request.ask,
+        })
+    }
+}
+
+/// The verdict on a kernel session's OSC 52 writes, as the reply `clipboard_decided` and the
+/// stream message `clipboard_settled` carry it (since 2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClipboardSettled {
+    /// The kernel session.
+    pub kernel_session: KernelSessionId,
+    /// The verdict in effect; an unknown or unspecified one reads as undecided.
+    pub verdict: ClipboardVerdict,
+}
+
+impl From<&ClipboardSettled> for pb::ClipboardDecided {
+    fn from(settled: &ClipboardSettled) -> Self {
+        pb::ClipboardDecided {
+            kernel_session: settled.kernel_session.to_wire(),
+            verdict: clipboard_verdict_to_wire(settled.verdict),
+        }
+    }
+}
+
+impl TryFrom<pb::ClipboardDecided> for ClipboardSettled {
+    type Error = ConvertError;
+
+    fn try_from(decided: pb::ClipboardDecided) -> Result<Self, ConvertError> {
+        Ok(ClipboardSettled {
+            kernel_session: id("kernel_session", &decided.kernel_session)?,
+            verdict: clipboard_verdict_from_wire(decided.verdict),
+        })
     }
 }
 

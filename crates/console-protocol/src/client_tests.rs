@@ -3,6 +3,7 @@
 
 use console_domain::document::{Document, NewCell, Snapshot};
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId};
+use console_domain::output::OutputSource;
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
 use prost::Message;
@@ -57,6 +58,8 @@ fn every_request() -> Vec<Request> {
         Request::StopDaemon(Default::default()),
         Request::Complete(Default::default()),
         Request::QueryHistory(Default::default()),
+        Request::Search(Default::default()),
+        Request::DecideClipboard(Default::default()),
     ]
 }
 
@@ -85,6 +88,10 @@ fn every_answer() -> Vec<Answer> {
         Answer::PaneDraft(Default::default()),
         Answer::Completions(Default::default()),
         Answer::History(Default::default()),
+        Answer::SearchResults(Default::default()),
+        Answer::ClipboardDecided(Default::default()),
+        Answer::ClipboardRequest(Default::default()),
+        Answer::ClipboardSettled(Default::default()),
         Answer::SnapshotPage(Default::default()),
         Answer::Delta(Default::default()),
         Answer::Screen(Default::default()),
@@ -117,6 +124,8 @@ fn every_request_has_exactly_one_kind_of_reply_or_an_error() {
                 | Answer::Screen(_)
                 | Answer::KernelSessionChanged(_)
                 | Answer::Unsubscribed(_)
+                | Answer::ClipboardRequest(_)
+                | Answer::ClipboardSettled(_)
         );
         if stream || matches!(answer, Answer::HelloAck(_) | Answer::Error(_)) {
             assert_eq!(reply_kind(answer), None);
@@ -236,34 +245,278 @@ fn sequenced_ids_are_for_high_rate_requests_from_2_1() {
     }
 }
 
+fn checked_message(body: Request) -> pb::ClientMessage {
+    pb::ClientMessage {
+        request_id: 1,
+        operation_id: if is_mutating(&body) {
+            OperationId::new().to_bytes().to_vec()
+        } else {
+            Vec::new()
+        },
+        body: Some(body),
+    }
+}
+
 #[test]
-fn requests_of_2_1_are_unsupported_on_a_2_0_connection() {
-    // Spec §7.2: minors only add; a 2.0 client keeps working and never sees them.
+fn requests_of_a_later_minor_are_unsupported_on_an_earlier_connection() {
+    // Spec §7.2: minors only add; a 2.0 or 2.1 client keeps working and never sees them.
     for body in every_request().into_iter().filter(|r| !matches!(r, Request::Hello(_))) {
-        let message = pb::ClientMessage {
-            request_id: 1,
-            operation_id: if is_mutating(&body) {
-                OperationId::new().to_bytes().to_vec()
-            } else {
-                Vec::new()
-            },
-            body: Some(body.clone()),
+        let message = checked_message(body.clone());
+        let introduced = match body {
+            Request::Complete(_) | Request::QueryHistory(_) => V2_1,
+            Request::Search(_) | Request::DecideClipboard(_) => V2_2,
+            _ => V2_0,
         };
-        let new = matches!(body, Request::Complete(_) | Request::QueryHistory(_));
-        assert_eq!(introduced_in(&body), if new { V2_1 } else { V2_0 });
-        assert!(check_request(&message, V2_1).is_ok(), "{body:?}");
-        let on_2_0 = check_request(&message, V2_0);
-        assert_eq!(on_2_0.is_err(), new, "{body:?}");
-        if new {
-            assert!(!is_mutating(&body), "completion and history change nothing");
-            assert_eq!(on_2_0.unwrap_err().code, ErrorCode::Unsupported);
+        assert_eq!(introduced_in(&body), introduced, "{body:?}");
+        for version in [V2_0, V2_1, V2_2] {
+            let checked = check_request(&message, version);
+            assert_eq!(checked.is_err(), version < introduced, "{version} {body:?}");
+            if let Err(error) = checked {
+                assert!(!is_mutating(&body), "none of them carries an operation ID");
+                assert_eq!(error.code, ErrorCode::Unsupported);
+            }
         }
     }
     assert_eq!(expected_reply(&Request::Complete(Default::default())), Some(Reply::Completions));
     assert_eq!(expected_reply(&Request::QueryHistory(Default::default())), Some(Reply::History));
-    // A daemon of this build serves 2.0 clients.
-    let old = hello(ClientKind::Gui, "0.0.9", &[V2_0], &[]);
-    assert_eq!(accept_hello(&old, DAEMON_SUPPORTED, ACCEPTED_KINDS).unwrap().negotiated, V2_0);
+    assert_eq!(expected_reply(&Request::Search(Default::default())), Some(Reply::SearchResults));
+    assert_eq!(
+        expected_reply(&Request::DecideClipboard(Default::default())),
+        Some(Reply::ClipboardDecided)
+    );
+    // A daemon of this build serves 2.0 and 2.1 clients.
+    for version in [V2_0, V2_1] {
+        let old = hello(ClientKind::Gui, "0.0.9", &[version], &[]);
+        let accepted = accept_hello(&old, DAEMON_SUPPORTED, ACCEPTED_KINDS).unwrap();
+        assert_eq!(accepted.negotiated, version);
+    }
+}
+
+#[test]
+fn clipboard_requests_and_decisions_survive_the_wire_and_fit_a_frame() {
+    use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
+    use console_domain::limits::MAX_CLIPBOARD_BYTES;
+    // Spec §12.2: the largest write a client is told about, as a stream message.
+    let request = ClipboardRequest {
+        kernel_session: KernelSessionId::new(),
+        surface: SurfaceId::new(),
+        write: ClipboardWrite {
+            run: Some(RunId::new()),
+            clipboard: true,
+            primary: true,
+            text: "😀".repeat(MAX_CLIPBOARD_BYTES / 4),
+        },
+        ask: true,
+    };
+    let message = pb::ServerMessage {
+        request_id: 0,
+        body: Some(Answer::ClipboardRequest(pb::ClipboardRequest::from(&request))),
+    };
+    let bytes = message.encode_to_vec();
+    assert!(bytes.len() <= crate::common::MAX_FRAME_LEN, "{} bytes", bytes.len());
+    let decoded = pb::ServerMessage::decode(bytes.as_slice()).unwrap();
+    assert_eq!(decoded.request_id, 0, "a stream message");
+    let Some(Answer::ClipboardRequest(wire)) = decoded.body else { panic!("a clipboard request") };
+    assert_eq!(reply_kind(&Answer::ClipboardRequest(wire.clone())), None);
+    assert_eq!(ClipboardRequest::try_from(wire.clone()), Ok(request.clone()));
+    let allowed = ClipboardRequest {
+        ask: false,
+        write: ClipboardWrite { run: None, primary: false, text: String::new(), ..request.write },
+        ..request
+    };
+    assert_eq!(ClipboardRequest::try_from(pb::ClipboardRequest::from(&allowed)), Ok(allowed));
+    let no_write = pb::ClipboardRequest { write: None, ..wire.clone() };
+    assert_eq!(ClipboardRequest::try_from(no_write), Err(ConvertError::Missing("write")));
+    let mut nul = wire;
+    if let Some(write) = nul.write.as_mut() {
+        write.text = "a\0b".into();
+    }
+    assert!(matches!(ClipboardRequest::try_from(nul), Err(ConvertError::Invalid { .. })));
+
+    // The decision: not mutating, answered with the decision in effect.
+    let decide = Request::DecideClipboard(pb::DecideClipboard {
+        kernel_session: KernelSessionId::new().to_bytes().to_vec(),
+        allow: true,
+    });
+    assert!(!is_mutating(&decide));
+    assert_eq!(check_request(&checked_message(decide.clone()), V2_2), Ok(None));
+    use console_domain::clipboard::ClipboardVerdict;
+    let kernel_session = KernelSessionId::new();
+    for verdict in [ClipboardVerdict::Allow, ClipboardVerdict::Deny, ClipboardVerdict::Undecided] {
+        let settled = ClipboardSettled { kernel_session, verdict };
+        // The reply, and the stream message every asked client gets.
+        let decided = Answer::ClipboardDecided(pb::ClipboardDecided::from(&settled));
+        assert!(answers(&decide, &decided));
+        let reply = pb::ServerMessage { request_id: 4, body: Some(decided) };
+        let decoded = pb::ServerMessage::decode(reply.encode_to_vec().as_slice()).unwrap();
+        let Some(Answer::ClipboardDecided(wire)) = decoded.body else { panic!("a reply") };
+        assert_eq!(ClipboardSettled::try_from(wire), Ok(settled));
+        let stream = Answer::ClipboardSettled(pb::ClipboardDecided::from(&settled));
+        assert_eq!(reply_kind(&stream), None, "a stream message");
+        assert!(!answers(&decide, &stream));
+    }
+    // Unknown and unspecified verdicts read as undecided: never an allow.
+    for unknown in [0, 9] {
+        let wire = pb::ClipboardDecided {
+            kernel_session: kernel_session.to_bytes().to_vec(),
+            verdict: unknown,
+        };
+        let settled = ClipboardSettled::try_from(wire).unwrap();
+        assert_eq!(settled.verdict, ClipboardVerdict::Undecided);
+    }
+    let anonymous = pb::ClipboardDecided { kernel_session: Vec::new(), verdict: 1 };
+    assert_eq!(ClipboardSettled::try_from(anonymous), Err(ConvertError::Missing("kernel_session")));
+}
+
+fn key_input(key: console_domain::input::Key) -> Request {
+    use console_domain::input::{InputEvent, KeyAction, KeyEvent, Modifiers};
+    let event = InputEvent::Key(KeyEvent {
+        key,
+        action: KeyAction::Press,
+        modifiers: Modifiers::empty(),
+        text: String::new(),
+        physical: None,
+        shifted: None,
+        windows_vk: None,
+    });
+    Request::Input(pb::Input {
+        run: RunId::new().to_bytes().to_vec(),
+        event: Some(crate::common::pb::InputEvent::from(&event)),
+    })
+}
+
+#[test]
+fn modifier_and_media_keys_are_of_2_2() {
+    use console_domain::input::{Key, NamedKey};
+    // Contract C-2.2: a 2.1 daemon could not decode them, so a client sends them only on 2.2.
+    for named in [NamedKey::ShiftLeft, NamedKey::SuperRight, NamedKey::MediaPlay] {
+        let body = key_input(Key::Named(named));
+        assert_eq!(introduced_in(&body), V2_2, "{named:?}");
+        let message = checked_message(body);
+        assert_eq!(check_request(&message, V2_1).unwrap_err().code, ErrorCode::Unsupported);
+        assert!(check_request(&message, V2_2).is_ok());
+    }
+    // A key of a later minor counts as one of 2.2 at least.
+    assert_eq!(introduced_in(&key_input(Key::Named(NamedKey::Other(500)))), V2_2);
+    for old in [Key::Named(NamedKey::Escape), Key::Named(NamedKey::KeypadBegin), Key::Char('x')] {
+        assert_eq!(introduced_in(&key_input(old)), V2_0, "{old:?}");
+    }
+    assert_eq!(introduced_in(&Request::Input(pb::Input::default())), V2_0);
+}
+
+#[test]
+fn search_requests_and_pages_survive_the_wire() {
+    use console_domain::search::{
+        SearchMatch, SearchPage, SearchPosition, SearchQuery, SearchRequest, SearchScope,
+    };
+    let cell = CellId::new();
+    let source = OutputSource::Run(RunId::new());
+    let position = SearchPosition { source, line: 7, offset: 12 };
+    let request = SearchRequest {
+        scope: SearchScope::Cell(cell),
+        query: SearchQuery { text: "error".into(), ignore_case: true },
+        after: Some(position),
+        limit: 100,
+    };
+    let wire = pb::Search::from(&request);
+    let decoded = pb::Search::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(SearchRequest::try_from(&decoded), Ok(request.clone()));
+    let surface =
+        SearchRequest { scope: SearchScope::Surface(SurfaceId::new()), after: None, ..request };
+    assert_eq!(SearchRequest::try_from(&pb::Search::from(&surface)), Ok(surface.clone()));
+    // A scope is required (one of a later minor reads as none), and the text is checked.
+    let no_scope = pb::Search { scope: None, ..pb::Search::from(&surface) };
+    assert_eq!(SearchRequest::try_from(&no_scope), Err(ConvertError::Missing("scope")));
+    for text in ["", "a\nb"] {
+        let bad = pb::Search { text: text.into(), ..pb::Search::from(&surface) };
+        assert!(matches!(SearchRequest::try_from(&bad), Err(ConvertError::Invalid { .. })));
+    }
+    let bad_after = pb::Search {
+        after: Some(pb::SearchPosition { source: None, line: 1, offset: 0 }),
+        ..pb::Search::from(&surface)
+    };
+    assert_eq!(SearchRequest::try_from(&bad_after), Err(ConvertError::Missing("source")));
+
+    let found =
+        |line, offset| SearchMatch { cell, at: SearchPosition { source, line, offset }, len: 5 };
+    let page = SearchPage {
+        matches: vec![found(7, 20), found(9, 0)],
+        next: Some(SearchPosition { source, line: 40, offset: 0 }),
+        unsearchable: false,
+    };
+    let wire = pb::SearchResults::from(&page);
+    let decoded = pb::SearchResults::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(SearchPage::try_from(decoded), Ok(page.clone()));
+    let last = SearchPage { next: None, ..page.clone() };
+    assert_eq!(SearchPage::try_from(pb::SearchResults::from(&last)), Ok(last));
+    // An ephemeral scope: not searched, which the page says (spec §10.5).
+    let unsearchable = SearchPage::unsearchable();
+    let wire = pb::SearchResults::from(&unsearchable);
+    assert!(wire.unsearchable && wire.matches.is_empty());
+    let decoded = pb::SearchResults::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(SearchPage::try_from(decoded), Ok(unsearchable));
+    let contradictory = pb::SearchResults { unsearchable: true, ..pb::SearchResults::from(&page) };
+    assert!(matches!(SearchPage::try_from(contradictory), Err(ConvertError::Invalid { .. })));
+    // A page out of order is refused.
+    let swapped =
+        SearchPage { matches: vec![found(9, 0), found(7, 20)], next: None, unsearchable: false };
+    assert!(matches!(
+        SearchPage::try_from(pb::SearchResults::from(&swapped)),
+        Err(ConvertError::Invalid { .. })
+    ));
+    let no_cell = pb::SearchResults {
+        matches: vec![pb::SearchMatch { cell: Vec::new(), ..pb::SearchMatch::from(&found(1, 1)) }],
+        next: None,
+        unsearchable: false,
+    };
+    assert_eq!(SearchPage::try_from(no_cell), Err(ConvertError::Missing("cell")));
+}
+
+#[test]
+fn the_largest_search_request_and_page_fit_a_frame() {
+    // Spec §7.2: every answer fits one frame. The largest page: the most matches, each with
+    // the largest values.
+    use console_domain::limits::{MAX_SEARCH_MATCHES, MAX_SEARCH_TEXT_BYTES};
+    use console_domain::search::{
+        MAX_MATCH_BYTES, SearchMatch, SearchPage, SearchPosition, SearchQuery, SearchRequest,
+        SearchScope,
+    };
+    let cell = CellId::new();
+    let source = OutputSource::Cell(cell);
+    let matches: Vec<SearchMatch> = (0..MAX_SEARCH_MATCHES as u64)
+        .map(|i| SearchMatch {
+            cell,
+            at: SearchPosition { source, line: u64::MAX - 10_000 + i, offset: 16 * 1024 - 1 },
+            len: u32::try_from(MAX_MATCH_BYTES).unwrap(),
+        })
+        .collect();
+    let page = SearchPage {
+        matches,
+        next: Some(SearchPosition { source, line: u64::MAX, offset: u32::MAX }),
+        unsearchable: false,
+    };
+    assert_eq!(page.validate(None), Ok(()));
+    let reply = pb::ServerMessage {
+        request_id: u64::MAX,
+        body: Some(Answer::SearchResults(pb::SearchResults::from(&page))),
+    };
+    let len = reply.encoded_len();
+    assert!(len < MAX_SEARCH_MATCHES * 100, "{len} bytes: under 100 bytes a match (client.md)");
+    assert!(len < 400 * 1024, "{len} bytes, within a frame of 1 MiB");
+    // The largest request: the longest text, of 4-byte characters.
+    let request = SearchRequest {
+        scope: SearchScope::Surface(SurfaceId::new()),
+        query: SearchQuery { text: "😀".repeat(MAX_SEARCH_TEXT_BYTES / 4), ignore_case: true },
+        after: page.next,
+        limit: u32::MAX,
+    };
+    assert_eq!(request.query.validate(), Ok(()));
+    let message = pb::ClientMessage {
+        request_id: u64::MAX,
+        operation_id: Vec::new(),
+        body: Some(Request::Search(pb::Search::from(&request))),
+    };
+    assert!(message.encoded_len() < 8 * 1024, "{} bytes", message.encoded_len());
 }
 
 #[test]
@@ -355,7 +608,7 @@ fn history_queries_survive_the_wire() {
 #[test]
 fn client_and_daemon_of_this_build_agree_and_accept_their_kinds() {
     assert_eq!(negotiate(CLIENT_SUPPORTED, DAEMON_SUPPORTED), Ok(CURRENT));
-    assert_eq!(CURRENT, V2_1);
+    assert_eq!(CURRENT, V2_2);
     for kind in ACCEPTED_KINDS {
         assert!(
             accept_hello(

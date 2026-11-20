@@ -1,14 +1,15 @@
 //! The typed notebook requests and stream messages against [`NotebookDaemon`], over the real
 //! endpoint (spec §7.4, §4.6, §4.8, §7.6).
 
+use console_domain::clipboard::{ClipboardRequest, ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
 };
-use console_domain::document::{Delta, Document};
+use console_domain::document::{Delta, Document, NewCell};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::{HistoryEntry, HistoryQuery, TextFilter, TextMatch};
-use console_domain::ids::{KernelSessionId, RunId, SurfaceId, WorkspaceId};
+use console_domain::ids::{CellId, KernelSessionId, RunId, SurfaceId, WorkspaceId};
 use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::{
     KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
@@ -16,8 +17,9 @@ use console_domain::kernel::{
 use console_domain::output::{LogicalLine, OutputSource, StyledText};
 use console_domain::run::RunStatus;
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
+use console_domain::search::{SearchPage, SearchPosition, SearchQuery, SearchRequest, SearchScope};
 use console_domain::time::Timestamp;
-use console_protocol::client::SnapshotAssembler;
+use console_protocol::client::{ClipboardSettled, SnapshotAssembler};
 use console_protocol::common::ErrorCode;
 
 use crate::fake::{NotebookDaemon, STEP};
@@ -307,6 +309,174 @@ fn completions_and_history_come_back_typed() {
     let second = client.query_history(&git, after, 2).unwrap();
     assert!(!second.more);
     assert_eq!(second.entries, [entries[0].clone()]);
+}
+
+#[test]
+fn search_pages_through_output_no_client_has_loaded() {
+    // Spec §3.8, F-019: a cell or a whole surface, including output not loaded.
+    let daemon = NotebookDaemon::start("se");
+    let client = daemon.connect().unwrap();
+    let events = client.events();
+    let document = daemon.document();
+    client.subscribe_document(document.id(), None).unwrap();
+    let mut replica = receive_snapshot(&events);
+    let out = |texts: &[&str]| texts.iter().map(|t| line(t)).collect::<Vec<_>>();
+    let first = running_command(&daemon, &client, &events, &mut replica);
+    daemon
+        .append_output(OutputSource::Run(first), out(&["Error: one", "fine", "an ERROR"]))
+        .unwrap();
+    receive_delta(&events, &mut replica);
+    daemon
+        .change(|d| d.finish_run(first, RunStatus::Succeeded, Timestamp(2), None, false))
+        .unwrap();
+    receive_delta(&events, &mut replica);
+    let second = client.submit_command(document.id(), "python").unwrap().id;
+    receive_delta(&events, &mut replica);
+    daemon.change(|d| d.start_run(second, 2, Timestamp(3), Some(cwd()), true, 0)).unwrap();
+    receive_delta(&events, &mut replica);
+    daemon.append_output(OutputSource::Run(second), out(&["error again"])).unwrap();
+    // A logical line in two segments: the match runs on into the second one.
+    let split = vec![
+        LogicalLine::segment(StyledText::plain("an err").unwrap(), 6, true),
+        LogicalLine::segment(StyledText::plain("or").unwrap(), 2, false),
+    ];
+    daemon.append_output(OutputSource::Run(second), split).unwrap();
+    let query = SearchQuery { text: "error".into(), ignore_case: true };
+    let surface = SearchRequest {
+        scope: SearchScope::Surface(document.surface()),
+        query: query.clone(),
+        after: None,
+        limit: 2,
+    };
+    let at = |run, line, offset| SearchPosition { source: OutputSource::Run(run), line, offset };
+    let page = client.search(&surface).unwrap();
+    assert_eq!(
+        page.matches.iter().map(|m| m.at).collect::<Vec<_>>(),
+        [at(first, 0, 0), at(first, 2, 3)]
+    );
+    let cell = replica.run(first).unwrap().cell;
+    assert!(page.matches.iter().all(|m| m.cell == cell && m.len == 5));
+    assert_eq!(page.next, Some(at(first, 2, 3)));
+    let rest = client.search(&SearchRequest { after: page.next, ..surface.clone() }).unwrap();
+    assert_eq!(
+        rest.matches.iter().map(|m| m.at).collect::<Vec<_>>(),
+        [at(second, 0, 0), at(second, 1, 3)]
+    );
+    assert_eq!(rest.next, None);
+    // One cell; case matters when asked.
+    let exact = SearchRequest {
+        scope: SearchScope::Cell(cell),
+        query: SearchQuery { text: "ERROR".into(), ignore_case: false },
+        after: None,
+        limit: 0,
+    };
+    let page = client.search(&exact).unwrap();
+    assert_eq!(page.matches.iter().map(|m| m.at).collect::<Vec<_>>(), [at(first, 2, 3)]);
+    // Unknown scopes and bad texts.
+    let unknown = SearchRequest { scope: SearchScope::Cell(CellId::new()), ..exact.clone() };
+    assert_eq!(client.search(&unknown).map_err(|e| e.code()), Err(Some(ErrorCode::NotFound)));
+    let empty =
+        SearchRequest { query: SearchQuery { text: String::new(), ignore_case: false }, ..exact };
+    assert_eq!(client.search(&empty).map_err(|e| e.code()), Err(Some(ErrorCode::Unsupported)));
+}
+
+#[test]
+fn a_clipboard_write_is_asked_about_and_the_first_decision_counts() {
+    // Spec §12.2: OSC 52 write, by default asked once per kernel session.
+    let daemon = NotebookDaemon::start("cb");
+    let client = daemon.connect().unwrap();
+    let events = client.events();
+    let document = daemon.document();
+    client.subscribe_document(document.id(), None).unwrap();
+    receive_snapshot(&events);
+    let kernel = daemon.kernel_session();
+    let write = |text: &str| ClipboardWrite {
+        run: None,
+        clipboard: true,
+        primary: false,
+        text: text.into(),
+    };
+    let asking = ClipboardRequest {
+        kernel_session: kernel,
+        surface: document.surface(),
+        write: write("key"),
+        ask: true,
+    };
+    // A stale answer, with no question open, is ignored: it never makes a write happen.
+    assert_eq!(client.decide_clipboard(kernel, true).unwrap(), ClipboardVerdict::Undecided);
+    // A second client is asked too.
+    let other = daemon.connect().unwrap();
+    let other_events = other.events();
+    other.subscribe_document(document.id(), None).unwrap();
+    receive_snapshot(&other_events);
+    daemon.clipboard_write(kernel, write("key"));
+    assert_eq!(next(&events), StreamMessage::Clipboard(asking.clone()));
+    assert_eq!(next(&other_events), StreamMessage::Clipboard(asking));
+    // A client that subscribes after the question was asked is not asked, nor settled.
+    let late = daemon.connect().unwrap();
+    let late_events = late.events();
+    late.subscribe_document(document.id(), None).unwrap();
+    receive_snapshot(&late_events);
+    assert_eq!(client.decide_clipboard(kernel, false).unwrap(), ClipboardVerdict::Deny);
+    // Every asked client closes its prompt.
+    let settled = ClipboardSettled { kernel_session: kernel, verdict: ClipboardVerdict::Deny };
+    assert_eq!(next(&events), StreamMessage::ClipboardSettled(settled));
+    assert_eq!(next(&other_events), StreamMessage::ClipboardSettled(settled));
+    daemon.change(|d| d.insert_cell(CellId::new(), None, NewCell::Markdown("x".into()))).unwrap();
+    assert!(matches!(next(&late_events), StreamMessage::Delta(_)), "nothing of the question");
+    let again = other.decide_clipboard(kernel, true).unwrap();
+    assert_eq!(again, ClipboardVerdict::Deny, "the first answer counts");
+    assert_eq!(daemon.clipboard_verdict(kernel), ClipboardVerdict::Deny);
+    let unknown = client.decide_clipboard(KernelSessionId::new(), true);
+    assert_eq!(unknown.map_err(|e| e.code()), Err(Some(ErrorCode::NotFound)));
+}
+
+#[test]
+fn after_an_allow_the_newest_held_write_comes_before_the_settlement() {
+    // Client rule: a client writes only on `clipboard_settled` with Allow or on an allowed
+    // request, and never older text after newer.
+    let daemon = NotebookDaemon::start("cba");
+    let client = daemon.connect().unwrap();
+    let events = client.events();
+    let document = daemon.document();
+    client.subscribe_document(document.id(), None).unwrap();
+    receive_snapshot(&events);
+    let kernel = daemon.kernel_session();
+    let request = |text: &str, ask| ClipboardRequest {
+        kernel_session: kernel,
+        surface: document.surface(),
+        write: ClipboardWrite { run: None, clipboard: true, primary: false, text: text.into() },
+        ask,
+    };
+    daemon.clipboard_write(kernel, request("a", true).write);
+    assert_eq!(next(&events), StreamMessage::Clipboard(request("a", true)));
+    // Writes while the question is open: one held, the newest, never asked about.
+    daemon.clipboard_write(kernel, request("b", true).write);
+    daemon.clipboard_write(kernel, request("c", true).write);
+    assert_eq!(client.decide_clipboard(kernel, true).unwrap(), ClipboardVerdict::Allow);
+    assert_eq!(next(&events), StreamMessage::Clipboard(request("c", false)));
+    let settled = ClipboardSettled { kernel_session: kernel, verdict: ClipboardVerdict::Allow };
+    assert_eq!(next(&events), StreamMessage::ClipboardSettled(settled));
+    // Allowed from now on.
+    daemon.clipboard_write(kernel, request("d", false).write);
+    assert_eq!(next(&events), StreamMessage::Clipboard(request("d", false)));
+}
+
+#[test]
+fn a_search_of_an_ephemeral_surface_says_it_was_not_searched() {
+    // Spec §10.5: nothing of an ephemeral surface is searched, which is not "no match".
+    let daemon = NotebookDaemon::start("eph");
+    let client = daemon.connect().unwrap();
+    let request = SearchRequest {
+        scope: SearchScope::Surface(daemon.document().surface()),
+        query: SearchQuery { text: "x".into(), ignore_case: false },
+        after: None,
+        limit: 0,
+    };
+    let page = client.search(&request).unwrap();
+    assert!(!page.unsearchable && page.matches.is_empty(), "searched, nothing found");
+    daemon.set_ephemeral(true);
+    assert_eq!(client.search(&request).unwrap(), SearchPage::unsearchable());
 }
 
 #[test]
