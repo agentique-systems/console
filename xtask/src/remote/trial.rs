@@ -898,10 +898,8 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("keep.txt"), b"keep").unwrap();
         let link = fixture.partial().join("linked");
-        if !make_dir_link(&outside, &link) {
-            eprintln!("SKIP: no directory link could be made here");
-            return;
-        }
+        // Any user can make one (a junction on Windows), so the check is always exercised.
+        assert!(make_dir_link(&outside, &link), "no directory link could be made");
         assert_refused(&fixture, "is a link");
         assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
         // A file link (where this user may make one).
