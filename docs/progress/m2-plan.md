@@ -41,7 +41,7 @@ F-020 budgets/pruning/memory model, F-022 SSH and untrusted output; F-013 upgrad
 
 | WP | Title | Model | Depends | Review |
 |---|---|---|---|---|
-| M2-01 | Contract C-2.2: search, KeyEvent additions | opus | — | yes |
+| M2-01 | Contract C-2.2: search, KeyEvent additions, OSC 52 clipboard request and decision (lead addition) | opus | — | yes |
 | M2-02 | Daemon workbench: workspace/view/surface/layout serving, lifecycle rules (§3.10), several surfaces with kernels, layout persistence | opus | — | yes |
 | M2-03 | GUI workbench: sidebar, views, split tree with resize, several panes, focus navigation, undo, lifecycle dialogs, restart kernel | opus | M2-02 | lead + desktop |
 | M2-04 | Command palette, keymaps, full keyboard operation (F-018) | opus | M2-03 skeleton | lead + desktop |
@@ -50,11 +50,14 @@ F-020 budgets/pruning/memory model, F-022 SSH and untrusted output; F-013 upgrad
 | M2-07 | Upgrade survival: versioned binaries, previous host protocol, engine offer; Scenario R | opus | — | yes |
 | M2-08 | Untrusted output and SSH: §12.2 defenses, Scenario O | opus | — | yes |
 | M2-09 | M1 carry-overs: flaky serving test, §12.4 elevation check, macOS libsqlite3 cross-check, DECBKM | sonnet | — | lead |
+| M2-11 | Output flood to 50 MB/s (M-08) without weakening durability: credit apart from acknowledgement, append in place, host-side speed | opus | M2-06 | yes |
+| M2-12 | C-2.2 end to end: OSC 52 clipboard (host → daemon decision → GUI prompt and write), 2.2 keys never to older hosts, GUI fills `shifted`/`windows_vk` | opus | M2-01, M2-03 | yes |
 | M2-10 | Exit: Scenarios H, L, M, O, R; realistic workflow across GUI and daemon restarts; P0 checklist; exit report | sonnet | all | lead |
 
 ```
 Phase 1:  M2-01  M2-02  M2-06  M2-07  M2-08  M2-09
 Phase 2:  M2-03 (after M2-02)  M2-05 (after M2-01)  M2-04 (after M2-03 skeleton)
+          M2-11 (after M2-06)  M2-12 (after M2-01 and M2-03)
 Phase 3:  M2-10
 ```
 
