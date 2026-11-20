@@ -8,16 +8,15 @@
 //!    delta (`console_domain::document::Delta`, per document with sequence numbers `1, 2, 3, …`
 //!    without gaps) and every new kernel session record. At the end of every operation, under
 //!    the hub's lock, [`crate::hub::Hub`] takes them (`Notebook::take_changes`) and publishes
-//!    them in one place, `Hub::publish_changes`: today to the broadcasts
-//!    [`crate::hub::Core::deltas`] and [`crate::hub::Core::kernels`]. So whoever holds the lock
-//!    sees every document ([`crate::notebook::Notebook::document`]) exactly at the sequence
-//!    number of the last delta published, and a new subscription takes `&Document` (or its
-//!    `snapshot()`) there and continues with the next delta, with nothing lost or repeated. A
-//!    pull-based publisher (one that the daemon asks for the next frame of a client while that
-//!    client's queue has room) is fed at `publish_changes`, synchronously and in order, in place
-//!    of the broadcasts. Changes are published when applied, which may be before they are
-//!    durable; a daemon that dies before the commit is another daemon instance to its clients
-//!    (spec §7.2), so they start again from a snapshot.
+//!    them in one place, `Hub::publish_changes`, to the sync service
+//!    ([`crate::serving::Serving::sync`], `console_sync`), synchronously and in order; the hub
+//!    then pulls each subscriber's next stream messages while its queue has room
+//!    ([`crate::hub::Hub::pump`]). So whoever holds the lock sees every document
+//!    ([`crate::notebook::Notebook::document`]) exactly at the sequence number of the last
+//!    delta published, and a new subscription takes `&Document` there and continues with the
+//!    next delta, with nothing lost or repeated. Changes are published when applied, which may
+//!    be before they are durable; a daemon that dies before the commit is another daemon
+//!    instance to its clients (spec §7.2), so they start again from a snapshot.
 //! 2. **Output lines.** [`crate::storage::StoreHandle::read`] runs a read on the store thread
 //!    in order with every write queued before it: `store.read_lines(source, range)` for a
 //!    run's lines or a cell's (background and startup output, `OutputSource::Cell`). A delta
@@ -25,21 +24,23 @@
 //!    and a read queued after that delta sees them. The same handle serves history queries:
 //!    `store.history(&HistoryQuery { .. })` (newest first, by workspace, directory, and text;
 //!    `console_store::history`).
-//! 3. **Live screens.** [`crate::hub::Core::screens`] is a broadcast of every screen update the
-//!    hosts send (`crate::hub::ScreenItem`: kernel session and update). A host sends updates
-//!    only for the run it was asked to watch: [`crate::hub::Hub::host_request`] with
+//! 3. **Live screens.** Every screen update a host sends goes to
+//!    [`crate::hub::Hub::host_screen`] and from there to the sync service, which coalesces per
+//!    client. A host sends updates only for the run it was asked to watch:
 //!    `HostCommand::WatchScreen { run, watch }` (the first update after a watch is a reset
-//!    holding the whole screen, spec §7.4 kind 3). Coalescing per client is the serving
-//!    layer's. [`crate::notebook::Notebook::executing`] names the kernel session that executes
-//!    a run.
-//! 4. **Input.** [`crate::hub::Hub::host_request`] with
-//!    [`crate::notebook::HostRequest::Input`]: the event reaches the host with the next number of
-//!    the session's input order (spec §4.6), or comes back refused for want of credit or of a
-//!    host. `HostCommand::Resize` and `HostCommand::Interrupt` go the same way. A host task's
-//!    request channel is unbounded: the notebook puts at most a few requests into it per host
-//!    message or client request, but input from clients is not bounded there. The serving
-//!    layer bounds input before it enters (spec §6.5: every queue is bounded, in bytes): by
-//!    the host's input credit, and per client.
+//!    holding the whole screen, spec §7.4 kind 3), while at least one client watches.
+//!    [`crate::notebook::Notebook::executing`] names the kernel session that executes a run. A
+//!    host reconnect drops the requests of the broken connection, watches included;
+//!    [`crate::hub::Hub::host_connected`] sends the watches again.
+//! 4. **Input.** [`crate::notebook::HostRequest::Input`] carries the number the serving layer
+//!    assigned in the session's input order (spec §4.6); the host task sends it once the host's
+//!    input credit allows. Requests sent with [`crate::hub::Hub::host_request`] reach the host
+//!    task at once and can overtake work still queued on the store thread (a `submit_run`, a
+//!    `launch`): input, watches, and resizes therefore travel as effects of a plan behind that
+//!    work (`Plan::after_queued_work`), like interrupts. A host task's request channel is
+//!    unbounded: the notebook puts at most a few requests into it per host message or client
+//!    request, and the serving layer bounds input before it enters
+//!    (`crate::serving::InputGate`, spec §6.5).
 //!
 //! Requests that change documents and kernels are served by the hub already (`crate::notebook`):
 //! their answers are sent after their changes are durable.

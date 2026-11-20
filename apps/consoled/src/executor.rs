@@ -2,8 +2,9 @@
 //!
 //! It carries out the effects the store thread hands back once their preconditions are durable
 //! (`crate::storage::Done`), stops the daemon when the store fails, starts host tasks
-//! (`crate::hosts::supervisor`), and stops the daemon when a forced stop's kernels do not end
-//! in time (`crate::hub::FORCED_STOP_LIMIT`).
+//! (`crate::hosts::supervisor`), stops the daemon when a forced stop's kernels do not end in
+//! time (`crate::hub::FORCED_STOP_LIMIT`), and wakes the serving layer when something of it is
+//! due (`crate::hub::Hub::serving_tick`: a debounced resize, the end of a paste).
 
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -27,6 +28,7 @@ pub async fn run(
 ) {
     let (mut done_open, mut orders_open) = (true, true);
     let mut stop_at: Option<Instant> = None;
+    let mut wake_at: Option<Instant> = None;
     while done_open || orders_open {
         tokio::select! {
             report = done.recv(), if done_open => match report {
@@ -50,8 +52,23 @@ pub async fn run(
                     tokio::spawn(supervisor::run(hub.clone(), context, kernel, start, requests));
                 }
                 Some(Order::StopAt(at)) => stop_at = Some(stop_at.map_or(at, |s| s.min(at))),
+                Some(Order::Wake(at)) => wake_at = Some(wake_at.map_or(at, |w| w.min(at))),
                 None => orders_open = false,
             },
+            () = sleep_until(wake_at) => {
+                wake_at = None;
+                // A place in the store's queue first, outside the lock and outside this loop,
+                // which carries out the effects that free such places.
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    let store = lock(&hub).store();
+                    let permit = match store {
+                        Some(store) => store.reserve().await.ok(),
+                        None => None,
+                    };
+                    lock(&hub).serving_tick(permit);
+                });
+            }
             () = sleep_until(stop_at) => {
                 tracing::warn!("the kernels of a forced stop did not end in time; stopping");
                 stop_at = None;

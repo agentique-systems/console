@@ -25,6 +25,7 @@
 pub mod first_run;
 pub mod kernels;
 pub mod requests;
+pub mod serving;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -110,27 +111,30 @@ pub enum HostRequest {
         /// Output credit to return.
         credit: u64,
     },
-    /// An input event for `run`; the reply is its place in the session's input order (spec
-    /// §4.6), or why it was not sent. For the serving layer (`crate::seam`).
+    /// An input event for `run` with its place in the session's input order (spec §4.6), which
+    /// the serving layer assigned (`crate::serving::InputOrder`). The host task sends it once the
+    /// host's input credit allows, in order; it is lost with a broken connection (the host never
+    /// got it, and the number is not reused). The ticket holds its place in the session's
+    /// `crate::serving::InputGate` until then.
     Input {
         /// The run the event is meant for.
         run: console_domain::ids::RunId,
+        /// Its sequence number.
+        seq: u64,
         /// The event.
         event: InputEvent,
-        /// Where the outcome goes.
-        reply: oneshot::Sender<Result<u64, InputRefused>>,
+        /// Its place in the input gate; `None` for the hub's own events (the end of a paste).
+        ticket: Option<crate::serving::InputTicket>,
     },
-}
-
-/// Why an input event was not sent to the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum InputRefused {
-    /// The kernel session has no connected host.
-    #[error("the kernel session has no connected host")]
-    NoHost,
-    /// The host's input window is full; the serving layer waits for credit and tries again.
-    #[error("no input credit")]
-    NoCredit,
+    /// A question for the kernel's completion system (host protocol 1.1 `complete`, spec §4.8).
+    /// The answer goes to `reply`: the host's, or `unavailable` from a 1.0 host. Dropped with a
+    /// broken connection, which the asker sees as no answer.
+    Complete {
+        /// The input editor's text around the cursor.
+        text: console_domain::completion::CompletionRequest,
+        /// Where the answer goes.
+        reply: oneshot::Sender<console_protocol::host::CompletionReply>,
+    },
 }
 
 /// Something to do once everything planned before it is durable.

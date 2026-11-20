@@ -4,14 +4,13 @@
 //! (`crate::notebook`).
 
 use console_domain::ids::KernelSessionId;
-use console_domain::screen::ScreenUpdate;
 use console_platform::profiles::Detection;
 use console_protocol::host::{HostEvent, HostStatus};
 use console_store::KernelSessionRecord;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::{Hub, ScreenItem};
+use super::Hub;
 use crate::hosts::Start;
 use crate::notebook::{Effect, HostFailure, HostRequest, Now, Plan};
 use crate::storage::Permit;
@@ -35,9 +34,20 @@ impl Hub {
         self.core.as_ref().map_or(0, |core| core.notebook.stored_seq(kernel))
     }
 
-    /// The host task connected to the host of `kernel` and read its status.
+    /// The host task connected to the host of `kernel` and read its status. Input numbering
+    /// continues above what the host applied, and the screens clients watch are watched again
+    /// (a reconnect drops the requests of the broken connection, and a host sends no screen
+    /// before `watch_screen`, host.md "Resume after a daemon restart").
     pub fn host_connected(&mut self, kernel: KernelSessionId, status: &HostStatus, permit: Permit) {
-        self.plan_with(permit, |notebook, now| notebook.host_connected(kernel, status, now));
+        self.host_applied_input(kernel, status.last_input_seq);
+        let watches = self.watches_of(kernel);
+        self.plan_with(permit, |notebook, now| {
+            let mut plan = notebook.host_connected(kernel, status, now);
+            for watch in watches {
+                plan.effect(watch);
+            }
+            plan
+        });
     }
 
     /// One reliable message of the host of `kernel`.
@@ -52,13 +62,6 @@ impl Hub {
         self.plan_with(permit, |notebook, now| {
             notebook.host_event(kernel, seq, event, credit, now)
         });
-    }
-
-    /// A live-screen update of the host of `kernel`, for the serving layer.
-    pub fn host_screen(&mut self, kernel: KernelSessionId, update: ScreenUpdate) {
-        if let Some(core) = &self.core {
-            let _ = core.screens.send(ScreenItem { kernel, update: std::sync::Arc::new(update) });
-        }
     }
 
     /// When the host task of `kernel` has to call [`Hub::host_tick`] next.

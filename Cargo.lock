@@ -1301,6 +1301,7 @@ dependencies = [
  "console-platform",
  "console-protocol",
  "console-store",
+ "console-sync",
  "prost",
  "tempfile",
  "thiserror 2.0.21",

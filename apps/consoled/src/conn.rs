@@ -13,9 +13,11 @@
 //!   down to [`Limits::reply_resume_mark`]. The requests wait in the transport, which is what
 //!   slows the client down. A client is never disconnected for sending requests quickly, and
 //!   a client that sends requests without reading the answers only stalls itself.
-//! * *Stream frames.* A client whose queue is full when another stream frame is due does not
-//!   keep up with its stream; the outlet disconnects it and this task tears the connection
-//!   down.
+//! * *Stream frames.* The serving layer queues a client's stream messages only while its queue
+//!   has room, and again when the writer made room (`crate::hub::Hub::pump`), so a slow client
+//!   gets coalesced screens or `unsubscribed` instead of a full queue. A client whose queue is
+//!   full when another stream frame is due anyway does not keep up; the outlet disconnects it
+//!   and this task tears the connection down.
 //!
 //! Whatever a peer sends, only its own connection is affected (spec §12.2 "IPC: ... typed
 //! validation of every message"):
@@ -456,8 +458,10 @@ pub async fn serve_connection<S>(
             () = outlet.kicked() => break End::Abort,
             () = stopping(&mut stop) => break End::Flush,
             _ = &mut writer_task.0 => break End::WriterDone,
-            // Held back: the next thing to wait for is the writer making room.
-            () = outlet.drained(), if paused => {}
+            // The writer made room: the client's next stream messages follow (the serving
+            // layer pulls them only while its queue has room, `crate::hub::Hub::pump`), and a
+            // held-back connection may read requests again.
+            () = outlet.drained() => lock(&hub).pump(conn),
             next = inbound.next(limits.frame_stall_timeout), if !paused => match next {
                 Ok(Some(frame)) => {
                     // A place in the store's queue first, outside the lock: a change is
