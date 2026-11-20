@@ -587,6 +587,39 @@ fn the_focused_pane_is_resized_by_keyboard(cx: &mut TestAppContext) {
     assert!((first_weight(&daemon, view) - 0.45).abs() < 1e-3);
 }
 
+/// Narrow panes side by side: every header button, the menu among them, stays inside its
+/// pane, so that each can be seen and clicked (Scenario L on the desktop clicked a menu
+/// button that was cut off).
+#[gpui::test]
+fn narrow_panes_keep_every_header_button_inside_the_pane(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let surfaces: Vec<SurfaceId> = (0..4).map(|i| daemon.surface(i % 2, true)).collect();
+    let view = daemon.view(workspace, "Four", &surfaces);
+    let (window, mut cx) = open(cx, &daemon);
+    click(&mut cx, console_ui::sidebar_item_id(console_ui::workbench::SidebarItem::View(view)));
+    settle(&mut cx, &daemon);
+    let panes = shown(window, &cx).panes;
+    assert_eq!(panes.len(), 4);
+    let actions = [
+        PaneAction::SplitRight,
+        PaneAction::SplitDown,
+        PaneAction::ToggleMaximize,
+        PaneAction::Close,
+        PaneAction::Menu,
+    ];
+    for pane in panes {
+        let frame = painted(&mut cx, pane_node_id(pane));
+        for action in actions {
+            let button = painted(&mut cx, pane_action_id(pane, action));
+            assert!(
+                button.left() >= frame.left() && button.right() <= frame.right() + px(0.5),
+                "{action:?} of {pane:?}: {button:?} is outside {frame:?}"
+            );
+        }
+    }
+}
+
 /// Resize by mouse: the divider follows the pointer; one transaction when it is let go.
 #[gpui::test]
 fn a_divider_is_dragged_with_the_mouse(cx: &mut TestAppContext) {

@@ -282,6 +282,9 @@ const HEADER_GAP: f32 = 4.;
 const HEADER_FRAME: f32 = 14.;
 /// How far beyond the viewport cells are built, in viewport heights (spec §8.2).
 const OVERDRAW_VIEWPORTS: u64 = 1;
+/// The narrowest the pane header's title gets before the header's buttons wrap below it, in
+/// logical pixels.
+const HEADER_MIN_WIDTH: f32 = 96.;
 
 /// Colours of the pane that are not the cells' (the shell's palette, `root.rs`).
 mod color {
@@ -1450,9 +1453,12 @@ impl Render for NotebookPane {
             .border_1()
             .border_color(rgb(frame))
             .child(
+                // In a narrow pane the buttons wrap onto further lines rather than being cut
+                // off: every one of them, the menu last, stays visible and can be clicked.
                 div()
                     .flex_none()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1()
                     .pr_1()
@@ -1517,14 +1523,15 @@ fn identified(id: &'static str) -> Stateful<Div> {
     div().id(id).accessibility_id(id).debug_selector(|| id.to_owned())
 }
 
-/// The pane header: a heading named by its text (spec §3.1, §8.5).
+/// The pane header: a heading named by its text (spec §3.1, §8.5). It keeps room for a few
+/// words; the buttons wrap below it when the pane is narrower.
 fn pane_header_element(text: &str) -> Stateful<Div> {
     identified(pane_id::HEADER)
         .role(Role::Heading)
         .aria_level(2)
         .aria_label(text.to_owned())
         .flex_1()
-        .min_w_0()
+        .min_w(px(HEADER_MIN_WIDTH))
         .px_2()
         .py_1()
         .font_weight(FontWeight::BOLD)
