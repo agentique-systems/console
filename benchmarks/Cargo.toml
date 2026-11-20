@@ -27,12 +27,40 @@ test = false
 name = "suite"
 harness = false
 
+# M-08 and Scenario H (spec §1.5, §18): 1 GB of output through the real daemon, session hosts,
+# and kernels while keys are typed into another surface, and the pipeline's stages on their
+# own. It needs the `consoled` and `console-host` binaries of the same profile beside it and
+# session hosts started detached (outside cargo's job on Windows), so it runs only through
+# `cargo xtask bench --metric M-08` (`remote run --direct-nextest`, see docs/progress/bench.md).
+[[test]]
+name = "flood"
+harness = false
+required-features = ["flood"]
+
+[features]
+# The crates `tests/flood.rs` drives; nothing else of this package uses them.
+flood = [
+  "dep:console-client",
+  "dep:console-integration-tests",
+  "dep:console-pty",
+  "dep:console-store",
+  "dep:consoled",
+  "dep:memchr",
+]
+
 [dependencies]
 bytes.workspace = true
+# The optional dependencies are the flood test's (feature `flood`).
+console-client = { workspace = true, optional = true }
 console-domain.workspace = true
+console-integration-tests = { path = "../integration-tests", optional = true }
 # The transport under measurement in `endpoint`.
 console-platform.workspace = true
 console-protocol.workspace = true
+console-pty = { workspace = true, optional = true }
+console-store = { workspace = true, optional = true }
+consoled = { workspace = true, optional = true }
+memchr = { workspace = true, optional = true }
 prost.workspace = true
 serde.workspace = true
 # `float_roundtrip`: a baseline read back from disk must equal the value that was written.
@@ -42,6 +70,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+anyhow.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

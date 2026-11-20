@@ -64,6 +64,19 @@ pub const NOT_GATED: &[(&str, &str, &str)] = &[
     ("windows", "vt.throughput.plain", "spread 19.4 % over 3 runs"),
     ("windows", "vt.throughput.sgr", "spread 12.7 % over 3 runs"),
     ("windows", "vt.throughput.tui", "spread 12.9 % over 3 runs"),
+    // The flood (M-08, `tests/flood.rs`): one run per platform so far, spread not measured.
+    ("linux-arm64", "M-08.flood.ingest", "spread not measured yet"),
+    ("linux-arm64", "M-08.flood.live_cell", "spread not measured yet"),
+    ("linux-arm64", "M-08.idle.live_cell", "spread not measured yet"),
+    ("linux-arm64", "M-08.stage.pty", "spread not measured yet"),
+    ("linux-arm64", "M-08.stage.host", "spread not measured yet"),
+    ("linux-arm64", "M-08.stage.store", "spread not measured yet"),
+    ("windows", "M-08.flood.ingest", "spread not measured yet"),
+    ("windows", "M-08.flood.live_cell", "spread not measured yet"),
+    ("windows", "M-08.idle.live_cell", "spread not measured yet"),
+    ("windows", "M-08.stage.pty", "spread not measured yet"),
+    ("windows", "M-08.stage.host", "spread not measured yet"),
+    ("windows", "M-08.stage.store", "spread not measured yet"),
 ];
 
 /// How long one bench target may run before it ends itself with a failure.

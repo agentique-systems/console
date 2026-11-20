@@ -467,6 +467,20 @@ pub async fn serve_connection<S>(
             () = outlet.drained() => lock(&hub).pump(conn),
             next = inbound.next(limits.frame_stall_timeout), if !paused => match next {
                 Ok(Some(frame)) => {
+                    // A request that plans no store work (a keystroke, `Hub::needs_store_slot`)
+                    // is handled at once, in the same hold of the lock as the check, so it
+                    // never waits behind store jobs.
+                    let frame = {
+                        let mut held = lock(&hub);
+                        if held.needs_store_slot(&frame) {
+                            frame
+                        } else {
+                            match held.handle(conn, frame, None) {
+                                Next::Continue => continue,
+                                Next::Close => break End::Flush,
+                            }
+                        }
+                    };
                     // A place in the store's queue first, outside the lock: a change is
                     // planned only once it can be queued (`crate::storage`).
                     let store = lock(&hub).store();

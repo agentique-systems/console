@@ -10,6 +10,9 @@
 //! * [`OutputWriter`] — appends the lines of one output stream for [`Txn::publish`]; lines are
 //!   read back by range with [`Store::read_lines`] (§7.4 kind 2). [`StreamSize`] is the size
 //!   arithmetic it shares with the daemon.
+//! * [`Budgets`] / [`Txn::enforce_budgets`] — the disk budgets of output (§10.3): the oldest
+//!   output is removed first, kept output last, and a running run's oldest lines while it runs
+//!   ([`Pruned`]). Reads go through a byte-bounded cache of chunk files ([`CHUNK_CACHE_BYTES`]).
 //! * [`history`] — Console's own command history (§3.3), bounded, queried with
 //!   [`Store::history`].
 //! * [`migrate`] / [`MIGRATIONS`] / [`restore_backup`] — schema migrations that back the
@@ -63,6 +66,9 @@
 //!   no more unflushed output than that, so a writer holds at most twice that in the bytes its
 //!   lines take in a chunk file ([`output::WRITER_BUDGET`] is that bound, as a backstop). Each
 //!   writer also keeps its open chunk in memory, smaller than [`output::OPEN_CHUNK_BYTES`].
+//! * **Budgets.** Call [`Txn::enforce_budgets`] in the transactions that publish, after the
+//!   publishes, and tell clients what it removed (a `Document::remove_output` delta per
+//!   [`Pruned`]); a writer whose oldest chunks were removed goes on in a new chunk.
 //! * **Flush policy.** Publish when [`OutputWriter::pending_bytes`] reaches
 //!   [`output::FLUSH_BYTES`] or [`output::FLUSH_INTERVAL`] has passed with lines pending
 //!   (spec §10.2); return the output credit once the transaction has committed.
@@ -112,7 +118,7 @@ pub use error::{Corruption, StoreError};
 pub use history::{HistoryEntry, HistoryQuery, NewHistoryEntry, TextMatch};
 pub use migrate::{MIGRATIONS, Migration, MigrationReport, migrate, restore_backup};
 pub use operations::OperationRecord;
-pub use output::{LineRange, OutputWriter, StreamSize};
+pub use output::{Budgets, CHUNK_CACHE_BYTES, LineRange, OutputWriter, Pruned, StreamSize};
 pub use read::KernelSessionRecord;
 pub use store::{RecoveryReport, Store};
 pub use txn::{Committed, Txn};

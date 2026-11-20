@@ -8,8 +8,10 @@
 //! * [`Step::Append`] hands a stream's lines to its writer, which holds them until the next
 //!   commit that publishes the writers of its kernel session;
 //! * [`Step::Commit`] is one transaction: it publishes every writer of the kernel session named
-//!   in it (spec §10.2: the chunk files first), then applies the metadata writes, then records
-//!   the acknowledged host sequence number, all committed together;
+//!   in it (spec §10.2: the chunk files first), then applies the metadata writes, then keeps
+//!   the disk budgets when it published output (spec §10.3: the store removes the oldest output
+//!   and the thread reports it, [`Done::Pruned`]), then records the acknowledged host sequence
+//!   number, all committed together;
 //! * [`Step::Effects`] hands effects back to the daemon once everything before them is
 //!   durable: the reply to a mutating request, a `submit_run` for a queued run, the
 //!   acknowledgement of host messages;
@@ -35,7 +37,9 @@ use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
 use console_domain::workspace::{Pane, Surface, View, Workspace};
-use console_store::{KernelSessionRecord, NewHistoryEntry, OutputWriter, Store, StoreError, Txn};
+use console_store::{
+    KernelSessionRecord, NewHistoryEntry, OutputWriter, Pruned, Store, StoreError, Txn,
+};
 use tokio::sync::mpsc;
 
 use crate::notebook::Effect;
@@ -191,6 +195,11 @@ pub enum Write {
 pub enum Done {
     /// Everything before these effects is durable: carry them out.
     Effects(Vec<Effect>),
+    /// A commit removed this output to keep the disk budgets (spec §10.3); it is durable.
+    /// The documents say so once the hub has a place in the store's queue for the delta
+    /// (`crate::notebook::Notebook::output_pruned`); fetches meanwhile already report the
+    /// store's first kept line (`crate::hub` `read_lines`).
+    Pruned(Vec<Pruned>),
     /// The store failed; the thread took no further job. The text names the failure, never
     /// stored content (spec §12.2).
     Failed(String),
@@ -275,7 +284,13 @@ fn execute(
             };
             writer.append(first_line, &lines)?;
         }
-        Step::Commit(commit) => commit_one(store, writers, commit)?,
+        Step::Commit(commit) => {
+            let pruned = commit_one(store, writers, commit)?;
+            if !pruned.is_empty() {
+                // The daemon may be gone already at shutdown; the removal is durable anyway.
+                let _ = done.send(Done::Pruned(pruned));
+            }
+        }
         Step::Effects(effects) => {
             // The daemon may be gone already at shutdown; nothing waits then.
             let _ = done.send(Done::Effects(effects));
@@ -285,7 +300,12 @@ fn execute(
     Ok(())
 }
 
-fn commit_one(store: &mut Store, writers: &mut Writers, commit: Commit) -> Result<(), StoreError> {
+/// Runs one commit; returns the output it removed to keep the disk budgets.
+fn commit_one(
+    store: &mut Store,
+    writers: &mut Writers,
+    commit: Commit,
+) -> Result<Vec<Pruned>, StoreError> {
     let Commit { publish, expect, writes, acked, close } = commit;
     let mut txn = store.begin()?;
     if let Some(kernel) = publish {
@@ -312,6 +332,8 @@ fn commit_one(store: &mut Store, writers: &mut Writers, commit: Commit) -> Resul
     for write in writes {
         apply(&mut txn, write)?;
     }
+    // Only output that grew can take a budget past its limit.
+    let pruned = if publish.is_some() { txn.enforce_budgets()? } else { Vec::new() };
     if let Some((kernel, seq)) = acked {
         txn.set_acked_seq(kernel, seq)?;
     }
@@ -319,7 +341,7 @@ fn commit_one(store: &mut Store, writers: &mut Writers, commit: Commit) -> Resul
     for source in close {
         writers.remove(&source);
     }
-    Ok(())
+    Ok(pruned)
 }
 
 fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
@@ -387,8 +409,14 @@ mod tests {
 
     /// A store with a surface whose kernel session runs one run, behind its thread.
     fn fixture() -> Fixture {
+        fixture_with(console_store::Budgets::default())
+    }
+
+    /// [`fixture`] with these disk budgets.
+    fn fixture_with(budgets: console_store::Budgets) -> Fixture {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+        store.set_budgets(budgets);
         let launch = LaunchSpec {
             env: ExecEnv::Host,
             program: "kernel".into(),
@@ -512,6 +540,71 @@ mod tests {
         assert!(matches!(fx.reports.recv().await, Some(Done::Failed(_))));
         assert!(fx.reports.recv().await.is_none(), "the thread ended");
         assert!(fx.handle.reserve().await.is_err());
+        fx.thread.join().unwrap();
+    }
+
+    /// Spec §10.3: a commit that takes a surface past its budget removes the oldest output in
+    /// the same transaction, and the thread reports the removal once it is committed, before
+    /// the effects queued after that commit (the documents learn it later, through a plan of
+    /// their own).
+    #[tokio::test]
+    async fn a_commit_past_the_budget_removes_the_oldest_output_and_says_so() {
+        let budget = 16 * 1024;
+        let mut fx = fixture_with(console_store::Budgets { surface: budget, total: u64::MAX });
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let mut counted = StreamSize::default();
+        let mut pruned_to = 0;
+        for round in 0..8u64 {
+            let first_line = counted.next_line();
+            let lines: Vec<LogicalLine> = (0..100)
+                .map(|i| line(&format!("round {round} line {i} {}", "x".repeat(40))))
+                .collect();
+            counted.append(first_line, &lines).unwrap();
+            let (done, durable) = oneshot::channel();
+            let permit = fx.handle.reserve().await.unwrap();
+            permit.send(Job {
+                steps: vec![
+                    Step::Append { kernel, source, first_line, lines },
+                    Step::Commit(Commit {
+                        publish: Some(kernel),
+                        expect: vec![(source, counted.size())],
+                        ..Commit::default()
+                    }),
+                    Step::Effects(vec![Effect::Notify(done)]),
+                ],
+            });
+            loop {
+                match fx.reports.recv().await {
+                    Some(Done::Pruned(pruned)) => {
+                        assert_eq!(pruned.len(), 1);
+                        assert_eq!(pruned[0].source, source);
+                        assert!(pruned[0].first_line > pruned_to);
+                        pruned_to = pruned[0].first_line;
+                    }
+                    Some(Done::Effects(effects)) => {
+                        for effect in effects {
+                            if let Effect::Notify(done) = effect {
+                                done.send(()).unwrap();
+                            }
+                        }
+                        break;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            durable.await.unwrap();
+        }
+        assert!(pruned_to > 0, "the running run lost its oldest lines");
+        let (size, held) = fx
+            .handle
+            .read(move |store| {
+                (store.output_size(source).unwrap(), store.output_disk_bytes(None).unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!((size.first_line, size.lines), (pruned_to, counted.next_line()));
+        assert!(held <= budget, "{held} bytes held");
+        drop(fx.handle);
         fx.thread.join().unwrap();
     }
 }

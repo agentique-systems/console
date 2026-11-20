@@ -49,7 +49,7 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use crate::StoreError;
 use crate::codec::{cell_body, cell_kind, encode, run_body, run_status};
 use crate::history::{self, NewHistoryEntry};
-use crate::output::{self, OutputWriter, Staged};
+use crate::output::{self, Budgets, OutputWriter, Pruned, Staged};
 use crate::read::KernelSessionRecord;
 use crate::store::{Failpoint, Failpoints, Paths};
 
@@ -73,6 +73,7 @@ pub struct Txn<'s> {
     tx: Transaction<'s>,
     paths: &'s Paths,
     failpoints: Failpoints,
+    budgets: Budgets,
     staged: Vec<(&'s mut OutputWriter, Staged)>,
     removals: Vec<PathBuf>,
     /// An operation failed and could not be undone: nothing may be committed.
@@ -95,8 +96,21 @@ fn sql_int(what: &'static str, value: u64) -> Result<i64, StoreError> {
 }
 
 impl<'s> Txn<'s> {
-    pub(crate) fn new(tx: Transaction<'s>, paths: &'s Paths, failpoints: Failpoints) -> Self {
-        Txn { tx, paths, failpoints, staged: Vec::new(), removals: Vec::new(), failed: false }
+    pub(crate) fn new(
+        tx: Transaction<'s>,
+        paths: &'s Paths,
+        failpoints: Failpoints,
+        budgets: Budgets,
+    ) -> Self {
+        Txn {
+            tx,
+            paths,
+            failpoints,
+            budgets,
+            staged: Vec::new(),
+            removals: Vec::new(),
+            failed: false,
+        }
     }
 
     /// Runs one public operation inside a savepoint (module documentation): on success the
@@ -781,7 +795,12 @@ impl<'s> Txn<'s> {
                         cell_body(cell)
                     ])?;
                 if let Some(output) = cell.output() {
-                    output::create_stream(&self.tx, OutputSource::Cell(cell.id), output.sealed)?;
+                    output::create_stream(
+                        &self.tx,
+                        OutputSource::Cell(cell.id),
+                        document,
+                        output.sealed,
+                    )?;
                 }
             }
             DocumentChange::CellUpdated(cell) => {
@@ -893,7 +912,12 @@ impl<'s> Txn<'s> {
                         run_status(run),
                         body
                     ])?;
-                output::create_stream(&self.tx, OutputSource::Run(run.id), run.is_finished())?;
+                output::create_stream(
+                    &self.tx,
+                    OutputSource::Run(run.id),
+                    document,
+                    run.is_finished(),
+                )?;
             }
         }
         if run.is_finished() {
@@ -1028,6 +1052,34 @@ impl<'s> Txn<'s> {
         let (size, files) = output::remove(&self.tx, &self.paths.output, source, first_line)?;
         self.removals.extend(files);
         Ok(size)
+    }
+
+    /// Brings output within the store's [`Budgets`] (spec §10.3; see
+    /// [`Store::set_budgets`](crate::Store::set_budgets)): while a surface holds more than its
+    /// budget, or the store more than the total, the oldest output is removed, a chunk at a
+    /// time, down to 15/16 of the budget; output marked kept ([`Txn::set_output_kept`]) goes
+    /// last, and a running run loses its oldest lines while it runs. Rows go now, files after
+    /// the commit, as for [`Txn::remove_output`]; at most
+    /// [`MAX_PRUNED_CHUNKS`](crate::output::MAX_PRUNED_CHUNKS) chunks per call, so a larger
+    /// excess goes down over the next calls.
+    ///
+    /// Returns what was removed, one entry per stream: the daemon tells its clients through a
+    /// document delta (`Document::remove_output`), which the store needs no part of (output
+    /// sizes in deltas are ignored, [`Txn::apply_delta`]). Call it after the publishes and
+    /// writes of a transaction; it costs two indexed reads when every budget holds.
+    pub fn enforce_budgets(&mut self) -> Result<Vec<Pruned>, StoreError> {
+        let budgets = self.budgets;
+        self.atomically(|txn| {
+            let (pruned, files) = output::enforce(&txn.tx, &txn.paths.output, budgets)?;
+            txn.removals.extend(files);
+            Ok(pruned)
+        })
+    }
+
+    /// Marks the output of a run or an output cell as kept or not: the output of a pinned or
+    /// bookmarked run, which retention removes last (spec §10.3).
+    pub fn set_output_kept(&mut self, source: OutputSource, kept: bool) -> Result<(), StoreError> {
+        self.atomically(|txn| output::set_kept(&txn.tx, source, kept))
     }
 
     // -----------------------------------------------------------------------------------------

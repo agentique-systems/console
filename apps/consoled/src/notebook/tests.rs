@@ -437,13 +437,16 @@ fn unflushed_output_is_flushed_by_size_and_by_time() {
     let (mut notebook, surface, _document) = notebook(KernelLevel::Raw);
     let kernel = started(&mut notebook, surface);
     let run = notebook.live(kernel).raw_run().unwrap();
-    notebook.host_event(
+    let plan = notebook.host_event(
         kernel,
         1,
         HostEvent::RunStarted { run, at: Timestamp(3), cwd: None, type_ahead_discarded: 0 },
         0,
         at(3),
     );
+    // Its acknowledgement is carried out, as the hub does once its commit is durable.
+    assert_eq!(durable(&plan), vec![(1, 0)]);
+    notebook.durable_carried_out(kernel);
     let output = |first_line: u64| HostEvent::Output {
         stream: OutputStream::Run(run),
         first_line,
@@ -460,10 +463,20 @@ fn unflushed_output_is_flushed_by_size_and_by_time() {
     let plan = notebook.tick(kernel, later);
     assert_eq!(durable(&plan), vec![(2, 1_000)]);
     assert_eq!(notebook.deadline(kernel), None);
-    // By size: at the flush threshold the lines go at once.
+    // By size: at the flush threshold the lines go at once, unless the acknowledgement before
+    // them is still on its way (its commit is queued on the store thread); then they go as
+    // soon as it is carried out, with whatever arrived meanwhile.
     let big = notebook.tunables().flush_bytes;
     let plan = notebook.host_event(kernel, 3, output(1), big, at(5));
+    assert!(durable(&plan).is_empty(), "the flush before is still on its way");
+    notebook.durable_carried_out(kernel);
+    let due = notebook.deadline(kernel).expect("a flush is due");
+    assert!(due <= at(5).mono, "due at once");
+    let plan = notebook.tick(kernel, at(5));
     assert_eq!(durable(&plan), vec![(3, big)]);
+    notebook.durable_carried_out(kernel);
+    let plan = notebook.host_event(kernel, 4, output(2), big, at(6));
+    assert_eq!(durable(&plan), vec![(4, big)], "with nothing on its way, at once");
 }
 
 #[test]

@@ -31,8 +31,77 @@ Optimised (`cargo bench` profile, never `--release`).
 | `M-05.pwsh`, `M-05.bash` (Linux only) | submit to running (Spike K method), ns |
 | `vt.throughput.{plain,sgr,tui}` | emulator throughput through the adapter, MiB/s |
 
-Not registered yet: M-01, M-02, M-03, M-06, M-08 (flood), M-09, M-10 (they need the GUI, the
-daemon, or long runs).
+Not registered yet: M-01, M-02, M-03, M-06, M-09, M-10 (they need the GUI, the daemon, or long
+runs). M-08 runs on its own; see "M-08: the output flood" below.
+
+## M-08: the output flood
+
+`cargo xtask bench --os windows --metric M-08 [--save-baseline]` runs
+`benchmarks/tests/flood.rs` (feature `flood`) on the reference builder: `remote run --exclusive
+--instance-type <reference> --direct-nextest --prepare "build --profile bench -p consoled -p
+console-host" -- nextest run --cargo-profile bench --profile ci -p console-benchmarks --features
+console-benchmarks/flood --test flood`. It cannot be a `cargo bench` target: the daemon starts
+session hosts detached, which cargo's job forbids on Windows. It runs alone (`--metric M-08`
+only, no `--slow`), writes its results like the bench targets, always offers them as baseline
+candidates (collected with `--save-baseline`), and judges them when baselines of M-08 exist.
+
+| Id | What |
+|---|---|
+| `M-08.flood.ingest` | 1 GB of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel through the real daemon, session host, and pseudoterminal: kernel bytes per second from the run's first growth to its end in the client's document deltas, per quarter of the flood, MB/s; the daemon publishes a size delta when it plans the commit, at most one commit before it is durable, which over 1 GB leaves the rate unchanged |
+| `M-08.flood.live_cell` | meanwhile, key event sent by a client into another surface's live cell → the screen update with its echo at the client, ns (p95); no GUI |
+| `M-08.idle.live_cell` | the same with nothing else running: the reference of the "× 2" rule |
+| `M-08.stage.pty` | the kernel through the pseudoterminal alone (pinned ConPTY on Windows), read and thrown away, MB/s |
+| `M-08.stage.host` | the kernel through a `console-host` binary to a stand-in daemon that acknowledges at once (pseudoterminal, scanner, emulator, line conversion, framing), MB/s |
+| `M-08.stage.store` | the store's work for the same lines: writer, chunk files, a transaction with the size delta, budget check, and acknowledged sequence every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, MB/s |
+
+The test also fails on the functional parts of Scenario H and §10.3: the flood finishes within
+90 s with every line, its last lines are fetched back, its oldest lines were removed while it ran
+(surface budget 500 MB), its surface holds at most 500 MB of chunk files afterwards, and the
+daemon's working set grows by less than 128 MiB. It prints `TARGET met / NOT met` for ≥ 50 MB/s
+and for the live cell's p95 within twice its idle p95; those are reported, not gated.
+
+Not measured: the GUI's part of M-02/M-03 under the flood (the M-02/M-03 desktop driver of M1-11
+would have to type while this runs), and "search finds a line near the end" (M2-05).
+
+### Numbers (windows, c7i.2xlarge, exclusive)
+
+| Stage | Run 1 (8f2c, before fixes) | Run 2 (f629) | Run 3 (c159, baselines) |
+|---|---:|---:|---:|
+| pty (pinned ConPTY 1.25) | 34.0 MB/s (Rust console stdout) | 165.3 MB/s (64 KiB writes) | 162.9 MB/s |
+| host (pty + session host) | 32.2 MB/s | 48.5 MB/s | 47.1 MB/s |
+| store (256 KB commits) | 20.3 MB/s | 22.0 MB/s | 21.8 MB/s |
+| store (1 MiB commits) | | | 48.5 MB/s |
+| end to end (ingest, p50 of quarters) | 13.2 MB/s (19.6, 11.7, 8.9, 18.1) | 30.1 MB/s (29.7, 30.5, 29.7, 30.3) | 29.0 MB/s (28.2, 29.7, 28.2, 30.0) |
+| live cell p95, idle / during the flood | 0.39 ms / 29.3 ms | 0.24 ms / 1.00 ms | 0.35 ms / 0.85 ms |
+| daemon working set before / peak | 13 / 20 MiB | 13 / 24 MiB | 13 / 24 MiB |
+| after: lines / first kept / chunk bytes kept | 12,500,001 / 7,276,613 / 475 MB | 12,500,001 / 7,343,950 / 469 MB | 12,500,001 / 7,327,530 / 471 MB |
+
+Run 1 findings: (1) input to the echo cell waited behind every job on the store thread, the
+flood's flushes included (`Plan::after_queued_work`); (2) one commit per 256 KB costs the store
+a new chunk file and three flushes to disk (the chunk before and after its rename, the WAL),
+whatever it carries: about 12 ms per 256 KB on this builder; (3) the pinned ConPTY alone
+moves 34 MB/s with the kernel writing through Rust's console stdout (UTF-16 pieces of 8 KiB).
+
+Fixes before run 2 (all in `9e9f910`): input waits only behind commands and input of its own
+kernel session still queued on the store thread (`consoled` hub, `Core::host_order`); a
+session's output that reaches the flush size while its previous acknowledgement is still on its
+way waits for it and goes with the next flush (group commit, ADR-113); the flood
+kernel writes 64 KiB blocks with one write each, as `cat` does. The pinned ConPTY is not the
+limit (165 MB/s); the session host is just below the target and the store is the limit end to
+end.
+
+Run 3 breaks the store's commit down (per commit, Windows reference builder): 256 KB — 12.0 ms:
+lines 1.05 ms, chunk file 8.1 ms, rows 0.03 ms, commit 2.8 ms; 1 MiB — 20.2 ms: lines 4.1 ms,
+chunk file 12.2 ms, rows 0.05 ms, commit 3.9 ms. So a commit costs about 9.3 ms whatever it
+carries (a new chunk file flushed before and after its rename, §10.2, and the WAL flush) plus
+about 10.9 ms per MiB. The daemon's commits under the flood average about half the 1 MB credit
+window (§10.3: the unflushed tail of a session), which bounds the store at about 35 MB/s;
+end to end it is 29–30 MB/s. M-08's 50 MB/s needs the fixed cost of a commit to fall well below
+10 ms or commits to carry more than the 1 MB window allows (see the M2-06 report: proposals).
+The session host alone is at 47–48 MB/s (emulator, line conversion, framing).
+
+Baselines: `benchmarks/baselines/windows/M-08.*.json` are run 3's (state `quiet`); the six
+metrics are informational until three runs give their spread (`NOT_GATED`).
 
 ## Noise and gating
 

@@ -37,10 +37,14 @@
 //! 4. **Input.** [`crate::notebook::HostRequest::Input`] carries the number the serving layer
 //!    assigned in the session's input order (spec §4.6); the host task sends it once the host's
 //!    input credit allows. [`crate::hub::Hub::host_request`] goes straight to the host task and
-//!    can overtake the notebook's requests that wait for a commit (a run's `submit_run`):
-//!    input, watches, and resizes therefore travel as effects of a plan behind that work
-//!    (`Plan::after_queued_work`, as [`crate::hub::Hub::host_request_in_order`] does), like
-//!    interrupts. A host task's request channel is unbounded: the notebook puts at most a few
+//!    can overtake the notebook's requests that wait for a commit (a run's `submit_run`).
+//!    Input waits behind such requests of its own session only: while commands or input for
+//!    the session are still queued on the store thread (`crate::hub::Core`'s count of them), it
+//!    travels as an effect of a plan behind that work (`Plan::after_queued_work`); otherwise it
+//!    goes to the host task at once and needs no place in the store's queue
+//!    ([`crate::hub::Hub::needs_store_slot`]), so another session's output never holds a
+//!    keystroke back (spec §6.5). Watches and resizes travel behind the queued work
+//!    ([`crate::hub::Hub::host_request_in_order`]), like interrupts. A host task's request channel is unbounded: the notebook puts at most a few
 //!    requests into it per host message or client request, and the serving layer bounds input
 //!    before it enters (`crate::serving::InputGate`, spec §6.5).
 //!

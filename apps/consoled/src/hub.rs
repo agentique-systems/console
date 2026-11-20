@@ -127,6 +127,12 @@ pub struct Core {
     durable: durable::DurableOperations,
     /// Every host (re)connection, once its status is handled (`crate::seam`).
     connected: broadcast::Sender<KernelSessionId>,
+    /// Per kernel session, the ordered host requests (commands and input) in plans queued on
+    /// the store thread and not carried out yet ([`Hub::submit`]). Input to a session with
+    /// none goes to its host at once instead of behind the store's whole queue, so that
+    /// output another session floods the store with does not hold typing back (spec §6.5
+    /// "other sessions are unaffected", §1.5 M-08).
+    host_order: HashMap<KernelSessionId, usize>,
 }
 
 impl Core {
@@ -149,6 +155,7 @@ impl Core {
             stop_when_ended: false,
             durable: durable::DurableOperations::default(),
             connected: broadcast::channel(CONNECTED_CAPACITY).0,
+            host_order: HashMap::new(),
         }
     }
 
@@ -797,12 +804,49 @@ impl Hub {
         Outcome::Read(plan)
     }
 
+    /// Whether handling `frame` may plan work on the store thread, so that its connection must
+    /// take a place in the store's queue first. Answered under the same lock as the
+    /// [`Hub::handle`] that follows when it is `false`, so nothing changes in between.
+    ///
+    /// Only input is ever handled without a place (spec §1.5 M-08: a keystroke never waits for
+    /// a store job): input with a plain operation ID is recorded durably, a repeated one is
+    /// answered behind the queued work, and input to a session with commands or input still
+    /// queued on the store thread waits behind them (`Core::host_order`); other input plans
+    /// only effects for the host and the reply.
+    #[must_use]
+    pub fn needs_store_slot(&self, frame: &pb::ClientMessage) -> bool {
+        let Some(Request::Input(input)) = &frame.body else { return true };
+        let Some(core) = self.core.as_ref() else { return false };
+        let key = match OperationKey::from_wire(&frame.operation_id) {
+            Ok(Some(key @ OperationKey::Sequenced(_))) => key,
+            // A unique ID is recorded with the change; anything else is refused at once.
+            Ok(Some(OperationKey::Unique(_))) => return true,
+            Ok(None) | Err(_) => return false,
+        };
+        let request = Request::Input(input.clone());
+        if matches!(self.operations.peek(key, &request), Ok(Check::Repeat(_))) {
+            return true;
+        }
+        let Ok(run) = id::<console_domain::ids::RunId>("run", &input.run) else { return false };
+        core.notebook.executing(run).is_some_and(|kernel| core.host_order.contains_key(&kernel))
+    }
+
     /// Queues a plan on the store thread with `permit`, or carries out its effects at once when
-    /// it needs no store.
-    pub(crate) fn submit(&mut self, plan: Plan, permit: Option<Permit>) {
+    /// it needs no store. The ordered host requests of a queued plan are counted until they
+    /// are carried out (`Core::host_order`).
+    pub(crate) fn submit(&mut self, mut plan: Plan, permit: Option<Permit>) {
         if plan.needs_store() {
             match permit {
                 Some(permit) => {
+                    let ordered = plan.ordered_host_requests();
+                    if !ordered.is_empty()
+                        && let Some(core) = self.core.as_mut()
+                    {
+                        for kernel in &ordered {
+                            *core.host_order.entry(*kernel).or_default() += 1;
+                        }
+                        plan.effect(Effect::HostOrderDone(ordered));
+                    }
                     permit.send(plan.into_job());
                 }
                 None => {
@@ -823,6 +867,12 @@ impl Hub {
                     let _ = outlet.reply(frame);
                 }
                 Effect::Host { kernel, request } => {
+                    if matches!(request, HostRequest::Durable { .. })
+                        && let Some(core) = self.core.as_mut()
+                    {
+                        // The commit before it is durable: a flush that waited for it is due.
+                        core.notebook.durable_carried_out(kernel);
+                    }
                     let sent = self
                         .core
                         .as_ref()
@@ -835,6 +885,17 @@ impl Hub {
                 Effect::StartHost(kernel) => self.start_host(kernel, Start::Spawn),
                 Effect::Notify(done) => {
                     let _ = done.send(());
+                }
+                Effect::HostOrderDone(kernels) => {
+                    let Some(core) = self.core.as_mut() else { continue };
+                    for kernel in kernels {
+                        if let Some(queued) = core.host_order.get_mut(&kernel) {
+                            *queued = queued.saturating_sub(1);
+                            if *queued == 0 {
+                                core.host_order.remove(&kernel);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -974,5 +1035,7 @@ fn is_temporary(answer: &Answer) -> bool {
     matches!(answer, Answer::Error(error) if error.code == common_pb::ErrorCode::Busy as i32)
 }
 
+#[cfg(test)]
+mod order_tests;
 #[cfg(test)]
 mod tests;
