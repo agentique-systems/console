@@ -222,7 +222,7 @@ fn readable_dir(path: &Path) -> Option<PathBuf> {
 }
 
 /// The steps of `path` after its root, when every one is a plain name or `..`.
-fn steps<'a>(components: impl Iterator<Item = Component<'a>>) -> Option<VecDeque<Step>> {
+fn steps(components: impl Iterator<Item = Component<'_>>) -> Option<VecDeque<Step>> {
     let mut steps = VecDeque::new();
     for component in components {
         match component {
