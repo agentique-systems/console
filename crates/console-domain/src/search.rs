@@ -208,8 +208,9 @@ impl SearchQuery {
 ///
 /// Each logical line is searched as one text, its segments joined: a match may start in one
 /// segment and run on into the next. A marker line is no text and ends a logical line, so no
-/// match spans it. Feeding starts where a logical line starts; one that is cut off at the end is
-/// searched as far as it goes.
+/// match spans it. Feeding starts where a logical line starts, or where a page left off
+/// ([`OutputSearch::resume`]); a logical line that is cut off at the end is searched as far as
+/// it goes. [`OutputSearch::next_position`] says where a page that stops now may continue.
 #[derive(Debug, Clone)]
 pub struct OutputSearch<'q> {
     query: &'q SearchQuery,
@@ -224,6 +225,16 @@ pub struct OutputSearch<'q> {
     /// The segments of the logical line that reach into `window`: line index and where each
     /// starts in the logical line, in order, one per start.
     segments: VecDeque<(u64, u64)>,
+    /// A search that resumes after this position and has not been fed its line yet.
+    resume: Option<SearchPosition>,
+    /// The window starts at the position a search resumes after: the match there was answered,
+    /// or else the character there was passed ([`SearchQuery::resume_after`]).
+    skip_first: bool,
+    /// The last line fed: its index and the length of its text.
+    last_fed: Option<(u64, u32)>,
+    /// Where every match up to and including it has been returned, and from where a resumed
+    /// search finds exactly the rest ([`OutputSearch::next_position`]).
+    answered: Option<SearchPosition>,
 }
 
 impl<'q> OutputSearch<'q> {
@@ -238,12 +249,40 @@ impl<'q> OutputSearch<'q> {
             window_start: 0,
             line_len: 0,
             segments: VecDeque::new(),
+            resume: None,
+            skip_first: false,
+            last_fed: None,
+            answered: None,
         }
+    }
+
+    /// A search of `after.source` that resumes after `after`, a match answered or a page's
+    /// `next` (client.md "Search": where a search resumes), as a search of the whole logical
+    /// line would: when the text matches at `after`, after that match, reading on across the
+    /// following segments while the match runs into them; otherwise at the character after
+    /// `after`. Feed it line `after.line` first, then the lines after it: it finds exactly the
+    /// matches of the whole logical line, and of the lines after it, that start after `after`.
+    ///
+    /// Lines fed before `after.line` are passed over. When the first line fed comes after
+    /// `after.line` (that line was removed), the search starts there, at a fresh line.
+    #[must_use]
+    pub fn resume(query: &'q SearchQuery, cell: CellId, after: SearchPosition) -> Self {
+        Self { resume: Some(after), ..Self::new(query, cell, after.source) }
     }
 
     /// Feeds line `index` of the stream (lines in order, without gaps); returns the matches
     /// that are settled now, in order.
     pub fn push(&mut self, index: u64, line: &LogicalLine) -> Vec<SearchMatch> {
+        if let Some(after) = self.resume {
+            if index < after.line {
+                return Vec::new();
+            }
+            self.resume = None;
+            if index == after.line && !line.is_marker() {
+                return self.push_from(index, line, after.offset);
+            }
+        }
+        self.last_fed = Some((index, saturating_u32(line.text.text().len())));
         if line.is_marker() {
             return self.finish();
         }
@@ -259,14 +298,31 @@ impl<'q> OutputSearch<'q> {
         if line.continues { self.settle() } else { self.finish() }
     }
 
+    /// Feeds the line a resumed search starts in, from `offset` on.
+    fn push_from(&mut self, index: u64, line: &LogicalLine, offset: u32) -> Vec<SearchMatch> {
+        let text = line.text.text();
+        let from = floor_boundary(text, usize::try_from(offset).unwrap_or(usize::MAX));
+        self.last_fed = Some((index, saturating_u32(text.len())));
+        self.segments.push_back((index, 0));
+        self.window.push_str(&text[from..]);
+        self.window_start = from as u64;
+        self.line_len = text.len() as u64;
+        self.skip_first = true;
+        if line.continues { self.settle() } else { self.finish() }
+    }
+
     /// The end of the lines fed: the matches of the logical line in progress. The search is
     /// then ready for the next logical line.
     pub fn finish(&mut self) -> Vec<SearchMatch> {
+        self.skip_resumed(true);
         let found = self.query.find(&self.window).into_iter().map(|r| self.locate(r)).collect();
         self.window.clear();
         self.window_start = 0;
         self.line_len = 0;
         self.segments.clear();
+        if let Some((line, len)) = self.last_fed {
+            self.answered = Some(SearchPosition { source: self.source, line, offset: len });
+        }
         found
     }
 
@@ -276,20 +332,65 @@ impl<'q> OutputSearch<'q> {
         self.window.len()
     }
 
+    /// Where a page that stops now continues: every match up to and including this position has
+    /// been returned by [`push`](Self::push) and [`finish`](Self::finish), and a search resumed
+    /// there ([`OutputSearch::resume`]) finds exactly the matches after it. It is the position of
+    /// the last match returned when nothing after it is settled yet; otherwise a position no
+    /// match covers, after every match returned (client.md "Search": a page's `next`). After
+    /// [`finish`](Self::finish), it is the end of the last line fed, where only a line that
+    /// continues it later could hold a further match. `None` before anything is settled.
+    #[must_use]
+    pub fn next_position(&self) -> Option<SearchPosition> {
+        self.answered
+    }
+
+    /// Passes over what a resumed search must not answer again: the match at its start, or
+    /// else the character there. Decided once the window holds the longest match there could
+    /// be, or at the end of the logical line (`ended`).
+    fn skip_resumed(&mut self, ended: bool) {
+        if !self.skip_first || (!ended && self.window.len() < self.query.max_match_bytes().max(1)) {
+            return;
+        }
+        self.skip_first = false;
+        let skip = self.query.resume_after(&self.window, 0);
+        self.window.drain(..skip);
+        self.window_start += skip as u64;
+        while self.segments.get(1).is_some_and(|(_, start)| *start <= self.window_start) {
+            self.segments.pop_front();
+        }
+    }
+
     /// Settles the matches no later text can change: those that start more than the query's
     /// longest match before the end of the window (an earlier-starting match that runs past the
     /// end would start after them), and drops the text before where the search goes on.
     fn settle(&mut self) -> Vec<SearchMatch> {
+        self.skip_resumed(false);
+        if self.skip_first {
+            return Vec::new();
+        }
         let keep = self.query.max_match_bytes().max(1);
         let safe = floor_boundary(&self.window, self.window.len().saturating_sub(keep));
         let mut cut = safe;
-        let mut found = Vec::new();
+        let mut found: Vec<SearchMatch> = Vec::new();
+        let mut last_end = 0;
         for range in self.query.find(&self.window) {
             if range.start >= safe {
                 break;
             }
             cut = cut.max(range.end);
+            last_end = range.end;
             found.push(self.locate(range));
+        }
+        if cut > 0 {
+            // Where a page may stop: the last match when it reaches the cut (the text after it
+            // is not settled), else the character before the cut, which no match covers.
+            self.answered = match found.last() {
+                Some(last) if last_end == cut => Some(last.at),
+                _ => {
+                    let before = self.window[..cut].chars().next_back().map_or(0, char::len_utf8);
+                    Some(self.position(cut - before))
+                }
+            };
         }
         self.window.drain(..cut);
         self.window_start += cut as u64;
@@ -299,17 +400,22 @@ impl<'q> OutputSearch<'q> {
         found
     }
 
-    /// The match at `range` of the window: the segment it starts in, the last one that starts at
-    /// or before it.
-    fn locate(&self, range: Range<usize>) -> SearchMatch {
-        let start = self.window_start + range.start as u64;
-        let at = self.segments.partition_point(|(_, segment)| *segment <= start);
+    /// The position of byte `at` of the window: in the segment it falls in, the last one that
+    /// starts at or before it.
+    fn position(&self, at: usize) -> SearchPosition {
+        let start = self.window_start + at as u64;
+        let index = self.segments.partition_point(|(_, segment)| *segment <= start);
         let (line, segment_start) =
-            at.checked_sub(1).and_then(|i| self.segments.get(i)).copied().unwrap_or((0, 0));
+            index.checked_sub(1).and_then(|i| self.segments.get(i)).copied().unwrap_or((0, 0));
         let offset = saturating_u32(usize::try_from(start - segment_start).unwrap_or(usize::MAX));
+        SearchPosition { source: self.source, line, offset }
+    }
+
+    /// The match at `range` of the window.
+    fn locate(&self, range: Range<usize>) -> SearchMatch {
         SearchMatch {
             cell: self.cell,
-            at: SearchPosition { source: self.source, line, offset },
+            at: self.position(range.start),
             len: saturating_u32(range.len()),
         }
     }
@@ -697,6 +803,32 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_search_reads_on_to_pass_the_match_it_resumes_after() {
+        // "abababa" in segments "ab" | "ab" | "aba": the whole line's matches of "aba" are at
+        // 0 and 4. The first runs on into line 1, which a search resumed after it reads before
+        // deciding where to go on; resuming at the overlapping 2 would find a false match.
+        let q = query("aba", false);
+        let cell = CellId::new();
+        let source = OutputSource::Run(RunId::new());
+        let lines = vec![segment("ab", true), segment("ab", true), segment("aba", false)];
+        let all = q.find_in_output(cell, source, 0, &lines);
+        let at: Vec<(u64, u32)> = all.iter().map(|m| (m.at.line, m.at.offset)).collect();
+        assert_eq!(at, vec![(0, 0), (2, 0)]);
+        let mut resumed = OutputSearch::resume(&q, cell, all[0].at);
+        let mut found = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            found.extend(resumed.push(index as u64, line));
+        }
+        found.extend(resumed.finish());
+        assert_eq!(found, all[1..]);
+        assert_eq!(resumed.next_position(), Some(SearchPosition { source, line: 2, offset: 3 }));
+        // A resumed search passes over lines before its position.
+        let mut late = OutputSearch::resume(&q, cell, all[1].at);
+        assert!(lines.iter().enumerate().all(|(i, l)| late.push(i as u64, l).is_empty()));
+        assert!(late.finish().is_empty());
+    }
+
+    #[test]
     fn a_page_holds_what_its_limit_says() {
         assert_eq!(page_limit(0), MAX_SEARCH_MATCHES);
         assert_eq!(page_limit(10), 10);
@@ -784,6 +916,64 @@ mod tests {
             }
             end_line(&mut whole, &mut starts, &mut expected);
             prop_assert_eq!(query.find_in_output(cell, source, 0, &lines), expected);
+        }
+
+        /// A page may stop after any line: the matches returned so far end at its
+        /// `next_position`, and searches resumed there, page after page, find exactly the rest,
+        /// also when a page stops inside a logical line or inside a match that runs on into the
+        /// next segment.
+        #[test]
+        fn pages_that_stop_anywhere_and_resume_find_every_match_once(
+            parts in proptest::collection::vec(("[aAbkK\u{212A}é ]{0,9}", 0u8..4), 1..50),
+            needle in "[aAbkK\u{212A}é]{1,3}",
+            ignore_case in any::<bool>(),
+            page_lines in 1usize..6,
+        ) {
+            let query = SearchQuery { text: needle, ignore_case };
+            let cell = CellId::new();
+            let source = OutputSource::Run(RunId::new());
+            let lines: Vec<LogicalLine> = parts
+                .iter()
+                .map(|(text, kind)| match kind {
+                    3 => LogicalLine::cleared(),
+                    0 => segment(text, false),
+                    _ => segment(text, true),
+                })
+                .collect();
+            let expected = query.find_in_output(cell, source, 0, &lines);
+            let mut got: Vec<SearchMatch> = Vec::new();
+            let mut after: Option<SearchPosition> = None;
+            let mut pages = 0;
+            let text_bytes: usize = lines.iter().map(|line| line.text.text().len()).sum();
+            'pages: loop {
+                pages += 1;
+                prop_assert!(pages <= text_bytes + 2 * lines.len() + 2, "the pages move on");
+                let (mut search, mut index) = match after {
+                    Some(at) => (OutputSearch::resume(&query, cell, at), at.line as usize),
+                    None => (OutputSearch::new(&query, cell, source), 0),
+                };
+                let mut page = Vec::new();
+                let mut fed = 0;
+                loop {
+                    let Some(line) = lines.get(index) else {
+                        page.extend(search.finish());
+                        got.extend(page);
+                        break 'pages;
+                    };
+                    page.extend(search.push(index as u64, line));
+                    index += 1;
+                    fed += 1;
+                    // A page stops only where it has moved on past where it started.
+                    let next = search.next_position().filter(|n| after.is_none_or(|a| *n > a));
+                    if fed >= page_lines && let Some(next) = next {
+                        prop_assert!(page.iter().all(|m| m.at <= next), "{page:?} {next:?}");
+                        got.extend(page);
+                        after = Some(next);
+                        break;
+                    }
+                }
+            }
+            prop_assert_eq!(got, expected);
         }
 
         /// Cutting a logical line into segments never changes what a search finds in it.

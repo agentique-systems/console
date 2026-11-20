@@ -15,6 +15,7 @@ use console_domain::ids::{
 };
 use console_domain::kernel::Profile;
 use console_domain::output::{OutputSize, OutputSource};
+use console_domain::search::{SearchPage, SearchPosition, SearchQuery};
 use console_domain::workspace::{Surface, View, Workspace};
 use console_platform::fs::{
     RetryPolicy, create_private_dir_all, create_private_file, is_private, is_wsl_share,
@@ -28,6 +29,7 @@ use crate::output::{
     self, Budgets, CHUNK_CACHE_BYTES, ChunkCache, LineRange, OutputWriter, StreamSize,
 };
 use crate::read::{self, KernelSessionRecord};
+use crate::search::{self, SearchWork};
 use crate::txn::Txn;
 use crate::{BlobId, Corruption, StoreError, db};
 
@@ -211,6 +213,7 @@ impl Store {
         let supported = MIGRATIONS.last().map_or(0, |last| last.version);
         let mut conn = db::open_database(&db_path, supported)?;
         let migration = migrate(&mut conn, &paths.backups, MIGRATIONS)?;
+        search::check_unicode(&mut conn)?;
 
         let mut store = Store {
             conn,
@@ -419,6 +422,33 @@ impl Store {
     ) -> Result<LineRange, StoreError> {
         let mut cache = self.cache.borrow_mut();
         output::read_lines(&self.conn, &self.paths.output, &mut cache, source, range)
+    }
+
+    /// One page of a search of output (spec §3.8, F-019; client.md "Search"): the matches of
+    /// `query` in the lines the streams of `sources` still hold (each source with the cell its
+    /// matches are in), after `after`, in the order of [`SearchPosition`], at most
+    /// [`page_limit`](console_domain::search::page_limit)`(limit)`. It reads the chunk files
+    /// the search index points it to, outside the read cache, and finds exactly what a search
+    /// of each whole logical line finds. Removed output is never read (spec §10.5); a source
+    /// without a stream is passed over. The page ends early, with `next`, once it has cost
+    /// `work`. An invalid query is [`StoreError::Invalid`].
+    pub fn search(
+        &self,
+        query: &SearchQuery,
+        sources: &[(CellId, OutputSource)],
+        after: Option<SearchPosition>,
+        limit: u32,
+        work: SearchWork,
+    ) -> Result<SearchPage, StoreError> {
+        search::search(&self.conn, &self.paths.output, query, sources, after, limit, work)
+    }
+
+    /// Indexes output for search that is not indexed yet: the oldest first, about `budget`
+    /// bytes of text (at least one chunk's lines), in one transaction. Returns whether more
+    /// waits. The daemon calls it while no other work waits for the store; searches are exact
+    /// whether or not the output they read is indexed yet, only slower without the index.
+    pub fn index_output(&mut self, budget: usize) -> Result<bool, StoreError> {
+        search::index_step(&mut self.conn, &self.paths.output, budget)
     }
 
     /// Publishes `bytes` as a content-addressed file, then records it in the same call:
@@ -793,6 +823,11 @@ impl Store {
     /// Arms a failpoint for the operations that follow (tests only).
     pub(crate) fn arm(&mut self, at: Option<Failpoint>) {
         self.failpoints.armed = at;
+    }
+
+    /// The store's connection, for tests that look at its tables (tests only).
+    pub(crate) fn conn_for_tests(&self) -> &Connection {
+        &self.conn
     }
 }
 

@@ -47,12 +47,16 @@ pub struct Migration {
 /// * v5 — output budgets (`schema_v5.sql`, spec §10.3): the chunk-file bytes each stream,
 ///   document, and the whole store hold, kept by triggers, and the kept mark of pinned and
 ///   bookmarked output.
+/// * v6 — the search index of output (`schema_v6.sql`, spec §3.8, §10.5, F-019): one row per
+///   published batch of lines, removed with its chunk, and a full-text index of their folded
+///   text; output stored before it is indexed afterwards, a few chunks at a time.
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") },
     Migration { version: 2, name: "history_and_operations", sql: include_str!("schema_v2.sql") },
     Migration { version: 3, name: "output_bursts", sql: include_str!("schema_v3.sql") },
     Migration { version: 4, name: "surface_deletions", sql: include_str!("schema_v4.sql") },
     Migration { version: 5, name: "output_budgets", sql: include_str!("schema_v5.sql") },
+    Migration { version: 6, name: "output_search", sql: include_str!("schema_v6.sql") },
 ];
 
 /// What [`migrate`] did.

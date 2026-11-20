@@ -15,6 +15,9 @@
 //!   ([`Pruned`]). Reads go through a byte-bounded cache of chunk files ([`CHUNK_CACHE_BYTES`]).
 //! * [`history`] — Console's own command history (§3.3), bounded, queried with
 //!   [`Store::history`].
+//! * [`Store::search`] — search within output, including output no client has loaded (§3.8,
+//!   F-019), through a full-text index of the output lines that leaves with the output it
+//!   indexes (§10.5); [`Store::index_output`] fills it in bounded steps.
 //! * [`migrate`] / [`MIGRATIONS`] / [`restore_backup`] — schema migrations that back the
 //!   database up first, run in one transaction, and are undone by restoring the backup (§10.2).
 //!
@@ -108,6 +111,7 @@ mod migrate;
 pub mod operations;
 pub mod output;
 mod read;
+mod search;
 mod store;
 #[cfg(test)]
 mod testing;
@@ -120,6 +124,7 @@ pub use migrate::{MIGRATIONS, Migration, MigrationReport, migrate, restore_backu
 pub use operations::OperationRecord;
 pub use output::{Budgets, CHUNK_CACHE_BYTES, LineRange, OutputWriter, Pruned, StreamSize};
 pub use read::KernelSessionRecord;
+pub use search::{INDEX_STEP_BYTES, SearchWork};
 pub use store::{RecoveryReport, Store};
 pub use txn::{Committed, Txn};
 

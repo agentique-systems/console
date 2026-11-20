@@ -648,6 +648,14 @@ pub(crate) fn publish(
          file_len = excluded.file_len",
     )?
     .execute(params![writer.stream, seq, first_line, lines_in_chunk as u64, file_len])?;
+    // The batch goes into the search index with its lines (`crate::search`).
+    crate::search::record(
+        tx,
+        writer.stream,
+        seq,
+        writer.durable.size().lines..writer.projected.size().lines,
+        writer.projected.open_cells().is_some(),
+    )?;
 
     // Retention may have removed lines since the writer was created.
     let stream_size = writer.projected.with_first_line(row.size.first_line);
@@ -745,6 +753,8 @@ pub(crate) fn remove(
         .collect::<Result<_, _>>()?;
     tx.prepare_cached("DELETE FROM output_chunks WHERE stream = ?1 AND first_line + lines <= ?2")?
         .execute(params![row.id, first_line])?;
+    // Spec §10.5: removed lines leave the search index in the same transaction.
+    crate::search::removed(tx, row.id, first_line)?;
     tx.prepare_cached("UPDATE output_streams SET first_line = ?2 WHERE id = ?1")?
         .execute(params![row.id, first_line])?;
     let files = doomed.into_iter().map(|seq| chunk_path(output, source, seq)).collect();
@@ -845,7 +855,7 @@ pub(crate) fn read_lines(
 /// Reads and verifies a whole chunk file against its row: at most [`MAX_FILE_LEN`] bytes, a
 /// valid structure and checksum, the row's first line, and at least the row's line count (a
 /// file may hold more: a rewrite published before a crash, see the module documentation).
-fn read_chunk(
+pub(crate) fn read_chunk(
     output: &Path,
     source: OutputSource,
     seq: u64,
