@@ -66,7 +66,7 @@ use console_protocol::Channel;
 use console_protocol::client::pb;
 use console_protocol::common::WireId;
 use console_protocol::host::{HostCommand, HostEvent};
-use console_store::{Budgets, KernelSessionRecord, Store};
+use console_store::{Budgets, IndexLimits, KernelSessionRecord, Store};
 use consoled::hosts::{DaemonIdentity, FromHost};
 
 /// Selects the role of this binary when a session host starts it as a kernel.
@@ -612,7 +612,7 @@ fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
     ensure!(kept.lines == total, "the store holds {} lines, not {total}", kept.lines);
     ensure!(kept.first_line > 0, "the store stage removed no output");
     let per = |slot: usize| spent[slot].as_secs_f64() * 1e3 / seq.max(1) as f64;
-    let breakdown = format!(
+    let mut breakdown = format!(
         "{:.2} ms over {seq} commits: lines {:.2} ms, writes {:.2} ms, chunk files durable \
          {:.2} ms, rows {:.2} ms, commit {:.2} ms",
         elapsed.as_secs_f64() * 1e3 / seq.max(1) as f64,
@@ -622,7 +622,44 @@ fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
         per(3),
         per(4)
     );
+    breakdown.push_str("; ");
+    breakdown.push_str(&search_index(&mut store)?);
     Ok((bytes as f64 / MB / elapsed.as_secs_f64(), breakdown))
+}
+
+/// Builds the search index of the output the store keeps, after the timing, step by step as
+/// the daemon's idle store thread does (M2-05, spec §3.8), and reports its size beside the
+/// chunk files and how long its steps take.
+fn search_index(store: &mut Store) -> anyhow::Result<String> {
+    let mut steps: Vec<Duration> = Vec::new();
+    let started = Instant::now();
+    loop {
+        let step = Instant::now();
+        let more = store.index_output(IndexLimits::DEFAULT)?;
+        steps.push(step.elapsed());
+        if !more {
+            break;
+        }
+    }
+    let built = started.elapsed();
+    steps.sort();
+    let chunks = store.output_disk_bytes(None)?;
+    let disk = store.search_index_disk_bytes()?;
+    let counted = store.search_index_bytes()?;
+    let median = steps.get(steps.len() / 2).copied().unwrap_or_default();
+    let slowest = steps.last().copied().unwrap_or_default();
+    Ok(format!(
+        "search index {:.1} MB on disk ({:.1} % of {:.1} MB of chunk files), counted at {:.1} \
+         MB, built at {:.1} MB/s in {} steps (median {:.2} ms, slowest {:.2} ms)",
+        disk as f64 / MB,
+        disk as f64 * 100. / chunks.max(1) as f64,
+        chunks as f64 / MB,
+        counted as f64 / MB,
+        chunks as f64 / MB / built.as_secs_f64().max(1e-9),
+        steps.len(),
+        median.as_secs_f64() * 1e3,
+        slowest.as_secs_f64() * 1e3,
+    ))
 }
 
 /// A stored surface whose kernel session runs one run, as the daemon stores them.

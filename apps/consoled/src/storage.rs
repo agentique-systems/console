@@ -21,8 +21,10 @@
 //! * [`Step::Read`] runs a read against the store, in order with the writes before it.
 //!
 //! While no job waits, the thread indexes output for search a bounded step at a time
-//! (`console_store::Store::index_output`, [`INDEX_STEP_BYTES`]): a job that arrives meanwhile
-//! waits for one step at most, and a flood of output is never slowed by indexing it.
+//! (`console_store::Store::index_output`, `IndexLimits::DEFAULT`): a job that arrives meanwhile
+//! waits for one step at most. Indexing pauses for [`INDEX_PAUSE`] after output is written or
+//! published, so that output is never slowed by indexing it (spec §1.5 M-08), and stops for good
+//! after a step fails (searches stay exact, reading what is not indexed).
 //!
 //! Because the queue is in order, a reply never overtakes the commit of its change, and a run
 //! is committed before its `submit_run` goes out (C-2.0 host protocol). Callers reserve a place
@@ -35,6 +37,7 @@
 
 use std::collections::HashMap;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use console_domain::document::Delta;
 use console_domain::env::EnvPath;
@@ -45,7 +48,7 @@ use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
 use console_domain::workspace::{Pane, Surface, View, Workspace};
 use console_store::{
-    INDEX_STEP_BYTES, KernelSessionRecord, NewHistoryEntry, OutputWriter, Pruned, Store,
+    IndexError, IndexLimits, KernelSessionRecord, NewHistoryEntry, OutputWriter, Pruned, Store,
     StoreError, Txn,
 };
 use tokio::sync::mpsc;
@@ -273,36 +276,126 @@ pub fn start(
 /// The writers of open streams, with the kernel session each belongs to.
 type Writers = HashMap<OutputSource, (KernelSessionId, OutputWriter)>;
 
+/// How long indexing for search waits after output was last written or published *(tunable)*:
+/// while a session prints, the store thread is its output's (spec §1.5 M-08).
+pub const INDEX_PAUSE: Duration = Duration::from_millis(250);
+
+/// When the store thread indexes output for search (`console_store::Store::index_output`).
+#[derive(Debug)]
+struct Indexing {
+    /// Output may wait to be indexed: at the start (an older store) and after every job.
+    waiting: bool,
+    /// A step failed: indexing stops for the rest of the process. Searches stay exact, reading
+    /// what is not indexed (lead decision: an index error never stops the daemon).
+    stopped: bool,
+    /// When output was last written or published.
+    last_output: Option<Instant>,
+}
+
+/// What the thread does while no job waits.
+enum Idle {
+    /// Take a step of indexing.
+    Index,
+    /// Wait for a job, at most this long.
+    Wait(Duration),
+    /// Wait for a job.
+    Sleep,
+}
+
+impl Indexing {
+    fn idle(&self, now: Instant) -> Idle {
+        if !self.waiting || self.stopped {
+            return Idle::Sleep;
+        }
+        match self.last_output.map(|at| now.saturating_duration_since(at)) {
+            Some(since) if since < INDEX_PAUSE => Idle::Wait(INDEX_PAUSE - since),
+            _ => Idle::Index,
+        }
+    }
+}
+
+/// What waiting for a job came to.
+enum Waited {
+    Job(Job),
+    TimedOut,
+    Closed,
+}
+
+/// Waits for the next job, at most `limit` when one is given and the thread has a timer.
+fn wait(
+    queue: &mut mpsc::Receiver<Job>,
+    timer: Option<&tokio::runtime::Runtime>,
+    limit: Option<Duration>,
+) -> Waited {
+    let received = match (timer, limit) {
+        (Some(timer), Some(limit)) => {
+            match timer.block_on(tokio::time::timeout(limit, queue.recv())) {
+                Ok(job) => job,
+                Err(_) => return Waited::TimedOut,
+            }
+        }
+        (Some(timer), None) => timer.block_on(queue.recv()),
+        (None, _) => queue.blocking_recv(),
+    };
+    received.map_or(Waited::Closed, Waited::Job)
+}
+
 fn run(mut store: Store, mut queue: mpsc::Receiver<Job>, done: &mpsc::UnboundedSender<Done>) {
     let failed = |error: StoreError| {
         tracing::error!(%error, "the store failed; the daemon stops");
         let _ = done.send(Done::Failed(error.to_string()));
     };
+    // The timer for the pause of indexing after output. Without one (it cannot be built), the
+    // thread indexes only right after the jobs that come once the pause is over.
+    let timer = tokio::runtime::Builder::new_current_thread().enable_time().build();
+    if let Err(error) = &timer {
+        tracing::warn!(%error, "the store thread has no timer; it indexes output only between jobs");
+    }
+    let timer = timer.ok();
     let mut writers = Writers::new();
-    // Output may wait to be indexed for search: at the start (an older store) and after jobs.
-    let mut indexing = true;
+    let mut indexing = Indexing { waiting: true, stopped: false, last_output: None };
     loop {
         let job = match queue.try_recv() {
             Ok(job) => job,
             Err(TryRecvError::Disconnected) => return,
-            Err(TryRecvError::Empty) if indexing => {
-                match store.index_output(INDEX_STEP_BYTES) {
-                    Ok(more) => indexing = more,
-                    Err(error) => return failed(error),
+            Err(TryRecvError::Empty) => {
+                let limit = match indexing.idle(Instant::now()) {
+                    Idle::Index => {
+                        match store.index_output(IndexLimits::DEFAULT) {
+                            Ok(more) => indexing.waiting = more,
+                            Err(IndexError::Step(error)) => {
+                                tracing::warn!(
+                                    %error,
+                                    "indexing output for search failed; it stops until the daemon starts again, and searches read the output that is not indexed"
+                                );
+                                indexing.stopped = true;
+                            }
+                            Err(IndexError::Durability(error)) => return failed(error),
+                        }
+                        continue;
+                    }
+                    Idle::Wait(limit) if timer.is_some() => Some(limit),
+                    Idle::Wait(_) | Idle::Sleep => None,
+                };
+                match wait(&mut queue, timer.as_ref(), limit) {
+                    Waited::Job(job) => job,
+                    Waited::TimedOut => continue,
+                    Waited::Closed => return,
                 }
-                continue;
             }
-            Err(TryRecvError::Empty) => match queue.blocking_recv() {
-                Some(job) => job,
-                None => return,
-            },
         };
+        let output = job.steps.iter().any(|step| {
+            matches!(step, Step::Write { .. } | Step::Commit(Commit { publish: Some(_), .. }))
+        });
         for step in job.steps {
             if let Err(error) = execute(&mut store, &mut writers, step, done) {
                 return failed(error);
             }
         }
-        indexing = true;
+        if output {
+            indexing.last_output = Some(Instant::now());
+        }
+        indexing.waiting = true;
     }
 }
 

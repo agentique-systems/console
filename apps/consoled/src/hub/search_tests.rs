@@ -3,8 +3,10 @@
 //! the store indexes in the background; output that was cleared or deleted is never returned;
 //! scopes, limits, and refusals.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use console_domain::document::Document;
 use console_domain::env::ExecEnv;
@@ -30,7 +32,7 @@ use super::{ClientLink, ConnId, Core, Hub, Identity, Limits, Next, Order};
 use crate::hosts::{DaemonIdentity, HostContext};
 use crate::notebook::{Notebook, Tunables};
 use crate::ops::{Answer, Request};
-use crate::storage::{self, Done, StoreHandle};
+use crate::storage::{self, Done, Job, Step, StoreHandle};
 
 /// The flood benchmark's lines (`benchmarks/tests/flood.rs`): 80 bytes with the line feed.
 const FILLER: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
@@ -276,6 +278,40 @@ impl Fixture {
         self.call_as(self.conn, None, body).await
     }
 
+    /// Hands a request of client `conn` to the hub and returns its ID, without waiting for the
+    /// store.
+    async fn send(&mut self, conn: ConnId, body: Request) -> u64 {
+        let request_id = self.next_request;
+        self.next_request += 1;
+        let frame = pb::ClientMessage { request_id, operation_id: Vec::new(), body: Some(body) };
+        let permit = self.store.reserve().await.unwrap();
+        assert_eq!(self.hub.handle(conn, frame, Some(permit)), Next::Continue);
+        request_id
+    }
+
+    /// Holds the store thread until the returned sender is dropped or sent to: the jobs queued
+    /// meanwhile wait behind it.
+    async fn hold_store(&mut self) -> std::sync::mpsc::Sender<()> {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let permit = self.store.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![Step::Read(Box::new(move |_| {
+                let _ = gate.recv();
+            }))],
+        });
+        release
+    }
+
+    /// The answers queued for the first client, by request ID.
+    fn answers(&mut self) -> HashMap<u64, Answer> {
+        std::iter::from_fn(|| self.link.frames.try_recv().ok())
+            .map(|queued| {
+                let frame = queued.frame;
+                (frame.request_id, frame.body.expect("an answer has a body"))
+            })
+            .collect()
+    }
+
     /// One page, checked against the request (client.md "Search": order, bounds, `next`).
     async fn page(&mut self, request: &SearchRequest) -> Result<SearchPage, common_pb::Error> {
         match self.call(Request::Search(request.into())).await {
@@ -412,5 +448,69 @@ async fn unknown_scopes_and_invalid_texts_are_refused_and_older_clients_are_not_
         panic!("a 2.1 client is not served a search");
     };
     assert_eq!(code(&error), common_pb::ErrorCode::Unsupported);
+    fx.close();
+}
+
+/// Lead decision 5: a newer search of the same scope replaces the page still queued for the
+/// older one, which is answered `BUSY` at once without reading; a search of another scope is not
+/// replaced; the page of a client that has left reads nothing and answers nothing.
+#[tokio::test]
+async fn a_newer_search_replaces_the_queued_page_of_its_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let seeded = seed(&dir.path().join("store"));
+    let mut fx = Fixture::open(dir.path());
+    let surface = SearchScope::Surface(seeded.surface);
+    let cell = SearchScope::Cell(seeded.flood.0);
+    let search = |scope, text: &str| Request::Search((&request(scope, text, false, 0)).into());
+    let release = fx.hold_store().await;
+    let conn = fx.conn;
+    let older = fx.send(conn, search(surface, "FLOOD")).await;
+    let other = fx.send(conn, search(cell, NEEDLE)).await;
+    let newer = fx.send(conn, search(surface, NEEDLE)).await;
+    // A second client searches, and leaves before its page is read.
+    let gone = fx.hub.connection_opened().unwrap();
+    let mut gone_link = fx.hub.client_joined(gone, client::CURRENT);
+    fx.send(gone, search(surface, NEEDLE)).await;
+    fx.hub.connection_closed(gone);
+    release.send(()).unwrap();
+    fx.store.read(|_| ()).await.unwrap();
+    let answers = fx.answers();
+    assert_eq!(answers.len(), 3);
+    match &answers[&older] {
+        Answer::Error(error) => assert_eq!(code(error), common_pb::ErrorCode::Busy),
+        other => panic!("the replaced page: {other:?}"),
+    }
+    for id in [other, newer] {
+        let Answer::SearchResults(page) = &answers[&id] else { panic!("{:?}", answers[&id]) };
+        assert_eq!(page.matches.len(), 1);
+    }
+    assert!(gone_link.frames.try_recv().is_err(), "nothing for a client that left");
+    fx.close();
+}
+
+/// Lead decision 1: an indexing step that fails never stops the daemon. Indexing stops, and a
+/// search still finds what is not indexed.
+#[tokio::test]
+async fn a_failing_index_step_stops_indexing_not_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let seeded = seed(&dir.path().join("store"));
+    {
+        // Every row the store would mark indexed is refused.
+        let db = dir.path().join("store").join("db").join("console.db");
+        let conn = console_store::rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER test_refuses_indexing BEFORE UPDATE OF indexed ON output_search \
+             WHEN NEW.indexed = 1 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        )
+        .unwrap();
+    }
+    let mut fx = Fixture::open(dir.path());
+    // The store thread is idle at once and tries a step.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let surface = SearchScope::Surface(seeded.surface);
+    let (found, _) = fx.all(request(surface, NEEDLE, false, 0)).await;
+    assert_eq!(found.len(), 1);
+    let indexed = fx.store.read(|store| store.search_index_bytes().unwrap()).await.unwrap();
+    assert_eq!(indexed, 0, "nothing was indexed");
     fx.close();
 }

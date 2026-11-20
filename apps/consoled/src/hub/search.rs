@@ -16,7 +16,16 @@
 //! * An ephemeral surface would be answered `unsearchable`; surfaces cannot be made ephemeral
 //!   yet (F-036, P1), and nothing of one would be in the store (spec §10.5 "nothing written to
 //!   disk, nothing indexed").
+//! * **Load.** A connection has at most one page doing work per scope: a newer search of the
+//!   same scope (a user typing on) replaces the pages still queued for the older one, which are
+//!   answered `BUSY` at once without reading anything ([`Searches`]). Two scopes, two panes of a
+//!   window, search side by side. A page whose client has left reads nothing. The pages a
+//!   connection has queued are bounded by the bytes reserved for their replies
+//!   ([`SEARCH_REPLY_BYTES`], `Limits::reply_reserve_bytes`).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use console_domain::document::{CellKind, Document};
@@ -47,6 +56,32 @@ fn refuse(code: ErrorCode, why: impl Into<String>) -> Outcome {
     Outcome::Now(Answer::Error(RemoteError::new(code, why).into()), Next::Continue)
 }
 
+/// The searches with pages on the store thread, per connection and scope (module
+/// documentation, "Load"): each counts its pages, and a queued page that is not the latest of
+/// its scope reads nothing.
+#[derive(Debug, Default)]
+pub struct Searches {
+    by_conn: HashMap<ConnId, HashMap<SearchScope, Arc<AtomicU64>>>,
+}
+
+impl Searches {
+    /// A new page of `scope` for `conn`: its number, and the count it is compared with when it
+    /// runs. Scopes without a page in flight are forgotten, so this holds no more than the
+    /// pages queued.
+    fn start(&mut self, conn: ConnId, scope: SearchScope) -> (u64, Arc<AtomicU64>) {
+        let scopes = self.by_conn.entry(conn).or_default();
+        scopes.retain(|_, latest| Arc::strong_count(latest) > 1);
+        let latest = Arc::clone(scopes.entry(scope).or_default());
+        let number = latest.fetch_add(1, Ordering::SeqCst) + 1;
+        (number, latest)
+    }
+
+    /// The client left: its searches are forgotten (its queued pages read nothing).
+    pub fn client_left(&mut self, conn: ConnId) {
+        self.by_conn.remove(&conn);
+    }
+}
+
 impl Hub {
     /// `search` (module documentation): one page, read on the store thread.
     pub(super) fn search(&mut self, conn: ConnId, request_id: u64, search: &pb::Search) -> Outcome {
@@ -61,11 +96,22 @@ impl Hub {
             Ok(sources) => sources,
             Err(error) => return Outcome::Now(Answer::Error(error.into()), Next::Continue),
         };
-        let Some(reply) = self.reply_slot(conn, SEARCH_REPLY_BYTES) else {
+        let (Some(outlet), Some(reply)) =
+            (self.clients.get(&conn).cloned(), self.reply_slot(conn, SEARCH_REPLY_BYTES))
+        else {
             return Outcome::Read(Plan::default());
         };
+        let (number, latest) = self.searches.start(conn, request.scope);
         let mut plan = Plan::default();
         plan.step(Step::Read(Box::new(move |store| {
+            if outlet.is_closed() {
+                return;
+            }
+            if latest.load(Ordering::SeqCst) != number {
+                let error = RemoteError::new(ErrorCode::Busy, "a newer search replaced this page");
+                let _ = reply.reply(message(request_id, Answer::Error(error.into())));
+                return;
+            }
             let answer = match store.search(
                 &request.query,
                 &sources,
