@@ -656,6 +656,40 @@ fn invocation(ctx: &Ctx, command_id: &str, instance: &str) -> anyhow::Result<Val
     }
 }
 
+/// Runs a short script (at most a few minutes, its output well under SSM's 24,000 characters)
+/// and returns its standard output as SSM reports it (`get-command-invocation` of that command
+/// on that instance), not as CloudWatch has it: every builder may write to the log group, but
+/// only the instance's own agent reports a command's output. Fails unless the command succeeds
+/// with exit code 0.
+pub fn run_short(
+    ctx: &Ctx,
+    builder: &Builder,
+    os: Os,
+    script: &str,
+    comment: &str,
+) -> anyhow::Result<String> {
+    let command = send(ctx, builder, os, script, 300, comment)?;
+    let deadline = Instant::now() + Duration::from_secs(8 * 60);
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let current = tolerate(invocation(ctx, &command, &builder.id), "reading the command")?;
+        if let Some(current) = current {
+            let status = str_at(&current, "/Status").unwrap_or("Pending");
+            if terminal(status) {
+                let code = current.get("ResponseCode").and_then(Value::as_i64).unwrap_or(-1);
+                let output = str_at(&current, "/StandardOutputContent").unwrap_or("").to_string();
+                if status != "Success" || code != 0 {
+                    bail!("{comment}: {status}, exit code {code}: {}", output.trim());
+                }
+                return Ok(output);
+            }
+        }
+        if Instant::now() > deadline {
+            bail!("{comment}: no result after 8 minutes");
+        }
+    }
+}
+
 /// Follows a command: prints its output as it arrives (and writes it to `log`), and returns
 /// when it ends, when the builder goes away, or when AWS has been unreachable for
 /// [`FOLLOW_GIVE_UP`] (then it cancels the command first).

@@ -126,7 +126,8 @@ impl Step {
     /// pinned downloads filled in. Fails when a placeholder is left or `text` is missing.
     pub fn script(&self, text: Option<&str>) -> Result<String, String> {
         let pins = pins::for_os(Os::Windows);
-        let [git, _, vs] = pins.windows.ok_or("no Windows pins")?;
+        let windows = pins.windows.ok_or("no Windows pins")?;
+        let (git, vs) = (windows.git, windows.vs);
         let values = [
             ("GIT_VERSION", git.version.to_string()),
             ("GIT_URL", git.url.to_string()),
@@ -151,15 +152,6 @@ impl Step {
             None => Ok(script),
         }
     }
-}
-
-/// The first `@NAME@` left in `script`, if any.
-fn left_placeholder(script: &str) -> Option<String> {
-    script.match_indices('@').find_map(|(i, _)| {
-        let name: String =
-            script[i + 1..].chars().take_while(|c| c.is_ascii_uppercase() || *c == '_').collect();
-        (!name.is_empty() && script[i + 1 + name.len()..].starts_with('@')).then_some(name)
-    })
 }
 
 /// One job: consecutive steps of one kind, with their scripts.
@@ -226,6 +218,7 @@ pub fn job(job: &FreshJob<'_>) -> String {
     let mut values = common.to_vec();
     values.extend([
         ("AS_SYSTEM", ps_bool(system)),
+        ("KEEP", ps_quote("")),
         ("TIMEOUT_MIN", job.timeout_minutes().to_string()),
         ("MIN_FREE_GIB", MIN_FREE_GIB.to_string()),
         ("BUILDER_FULL", BUILDER_FULL.to_string()),
@@ -412,7 +405,7 @@ mod tests {
         let aws = pins::for_os(Os::Windows).aws_cli;
         assert!(farm.contains(aws.url) && farm.contains(aws.sha256));
         let git = STEPS[1].script(Some("get '@GIT_URL@' '@GIT_SHA@'")).unwrap();
-        let [pin, _, _] = pins::for_os(Os::Windows).windows.unwrap();
+        let pin = pins::for_os(Os::Windows).windows.unwrap().git;
         assert_eq!(git, format!("get '{}' '{}'", pin.url, pin.sha256));
         assert!(STEPS[1].script(None).unwrap_err().contains("is missing"));
         assert!(STEPS[1].script(Some("x @NOT_A_PIN@")).unwrap_err().contains("@NOT_A_PIN@"));

@@ -102,13 +102,6 @@ fn base_image(ctx: &Ctx) -> anyhow::Result<ami::Image> {
         .context("base image not found")
 }
 
-/// A new ID for the check: UTC time plus 16 random bits.
-fn new_run_id() -> String {
-    use std::hash::{BuildHasher as _, Hasher as _};
-    let random = std::collections::hash_map::RandomState::new().build_hasher().finish() & 0xffff;
-    format!("{}-{random:04x}", clock::compact(clock::now()))
-}
-
 /// Runs `cargo xtask remote fresh`; returns the exit code of the first failing step (or 0).
 pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let purpose = format!("fresh-{}", args.wp.as_deref().unwrap_or("check"));
@@ -143,7 +136,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
 
     let head = remote_run::head(ctx)?;
-    let run_id = new_run_id();
+    let run_id = clock::new_id();
     let dir = ctx.root.join("target").join("remote").join(&run_id);
     fs::create_dir_all(&dir)?;
     println!(
@@ -432,12 +425,5 @@ mod tests {
             instance_type: None,
         };
         assert_eq!(builder::reuse_tag(&launch), "no");
-    }
-
-    #[test]
-    fn run_ids_are_utc_time_then_four_hex_digits() {
-        let id = new_run_id();
-        assert_eq!(id.len(), "20261118-101500-ab12".len(), "{id}");
-        assert!(id[16..].bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
     }
 }

@@ -47,6 +47,7 @@ mod scripts;
 mod setup;
 mod status;
 mod tags;
+mod trial;
 
 use aws::Aws;
 
@@ -74,6 +75,9 @@ enum Command {
     Run(run::Args),
     /// The fresh-machine check of milestone M0: the README's steps on a new Windows Server.
     Fresh(fresh::Args),
+    /// A trial build for this PC: Windows release build of HEAD, downloaded to
+    /// `%LOCALAPPDATA%\console-dev\try\<run>\` and verified (never started).
+    Try(trial::Args),
     /// Launch an idle builder (to pre-warm a Windows builder, or to test the self-destruct).
     Launch(builder::LaunchArgs),
     /// List every live resource tagged Project=console, with age and estimated cost.
@@ -102,6 +106,13 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         }
         Command::Fresh(fresh_args) => {
             let code = fresh::run(&ctx, fresh_args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::Try(try_args) => {
+            let code = trial::run(&ctx, try_args)?;
             if code != 0 {
                 std::process::exit(code);
             }
