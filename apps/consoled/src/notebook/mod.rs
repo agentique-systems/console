@@ -159,6 +159,10 @@ pub enum Effect {
     StartHost(KernelSessionId),
     /// Wake whoever waits for everything queued before this to be durable.
     Notify(oneshot::Sender<()>),
+    /// The ordered requests (commands and input) that a plan queued on the store thread had
+    /// for the hosts of these kernel sessions, one entry per request, were carried out
+    /// (`crate::hub::Hub::submit`): input to them need not wait for the store's queue any more.
+    HostOrderDone(Vec<KernelSessionId>),
 }
 
 /// What an operation of the [`Notebook`] needs done: store steps in order, effects after them
@@ -265,6 +269,26 @@ impl Plan {
     #[must_use]
     pub fn into_job(self) -> Job {
         Job { steps: self.steps.into_iter().filter(|s| !is_empty_commit(s)).collect() }
+    }
+
+    /// The kernel sessions whose hosts this plan sends ordered requests (commands or input),
+    /// one entry per request: what input to those sessions must not overtake (spec §4.6).
+    #[must_use]
+    pub fn ordered_host_requests(&self) -> Vec<KernelSessionId> {
+        self.steps
+            .iter()
+            .flat_map(|step| match step {
+                Step::Effects(effects) => effects.as_slice(),
+                _ => &[],
+            })
+            .filter_map(|effect| match effect {
+                Effect::Host {
+                    kernel,
+                    request: HostRequest::Command(_) | HostRequest::Input { .. },
+                } => Some(*kernel),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The steps, for tests.

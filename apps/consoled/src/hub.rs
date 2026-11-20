@@ -126,6 +126,12 @@ pub struct Core {
     durable: durable::DurableOperations,
     /// Every host (re)connection, once its status is handled (`crate::seam`).
     connected: broadcast::Sender<KernelSessionId>,
+    /// Per kernel session, the ordered host requests (commands and input) in plans queued on
+    /// the store thread and not carried out yet ([`Hub::submit`]). Input to a session with
+    /// none goes to its host at once instead of behind the store's whole queue, so that
+    /// output another session floods the store with does not hold typing back (spec §6.5
+    /// "other sessions are unaffected", §1.5 M-08).
+    host_order: HashMap<KernelSessionId, usize>,
 }
 
 impl Core {
@@ -148,6 +154,7 @@ impl Core {
             stop_when_ended: false,
             durable: durable::DurableOperations::default(),
             connected: broadcast::channel(CONNECTED_CAPACITY).0,
+            host_order: HashMap::new(),
         }
     }
 
@@ -787,11 +794,21 @@ impl Hub {
     }
 
     /// Queues a plan on the store thread with `permit`, or carries out its effects at once when
-    /// it needs no store.
-    pub(crate) fn submit(&mut self, plan: Plan, permit: Option<Permit>) {
+    /// it needs no store. The ordered host requests of a queued plan are counted until they
+    /// are carried out (`Core::host_order`).
+    pub(crate) fn submit(&mut self, mut plan: Plan, permit: Option<Permit>) {
         if plan.needs_store() {
             match permit {
                 Some(permit) => {
+                    let ordered = plan.ordered_host_requests();
+                    if !ordered.is_empty()
+                        && let Some(core) = self.core.as_mut()
+                    {
+                        for kernel in &ordered {
+                            *core.host_order.entry(*kernel).or_default() += 1;
+                        }
+                        plan.effect(Effect::HostOrderDone(ordered));
+                    }
                     permit.send(plan.into_job());
                 }
                 None => {
@@ -824,6 +841,17 @@ impl Hub {
                 Effect::StartHost(kernel) => self.start_host(kernel, Start::Spawn),
                 Effect::Notify(done) => {
                     let _ = done.send(());
+                }
+                Effect::HostOrderDone(kernels) => {
+                    let Some(core) = self.core.as_mut() else { continue };
+                    for kernel in kernels {
+                        if let Some(queued) = core.host_order.get_mut(&kernel) {
+                            *queued = queued.saturating_sub(1);
+                            if *queued == 0 {
+                                core.host_order.remove(&kernel);
+                            }
+                        }
+                    }
                 }
             }
         }

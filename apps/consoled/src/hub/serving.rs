@@ -15,8 +15,11 @@
 //!   queue when its request is handled (`crate::outlet::Outlet::reserve`), so the connection
 //!   stops reading requests before their replies could overfill it.
 //! * **Input** is numbered here, in one order per kernel session across clients (spec §4.6),
-//!   answered at once with its number, and queued behind the work already queued on the store
-//!   thread, so it never overtakes a `submit_run` or `launch` planned before it. Input is taken
+//!   answered at once with its number, and sent to the host at once, unless commands or input
+//!   for the same kernel session still wait in plans queued on the store thread
+//!   (`crate::hub::Core::host_order`): then it is queued behind the store's queue, so it never
+//!   overtakes a `submit_run` or `launch` planned before it. Output of other sessions queued
+//!   on the store thread never holds it back (spec §6.5, §1.5 M-08). Input is taken
 //!   only while the kernel's session host is connected to this daemon: the numbering continues
 //!   above what the host applied, which the daemon learns when it connects. One paste is open
 //!   per kernel session (`PasteOrder`); its end is sent by the daemon when the pasting client
@@ -503,9 +506,15 @@ impl Hub {
         let applied = core.notebook.kernel_size(kernel);
         let now = Now::current();
         let serving = &mut core.serving;
+        // Behind the commands and input still queued for this session, if any; otherwise at
+        // once, whatever the store's queue holds for other sessions.
+        let mut plan = if core.host_order.contains_key(&kernel) {
+            Plan::after_queued_work()
+        } else {
+            Plan::default()
+        };
         // An open paste that saw no part for 5 s ends first, in order before this event, also
         // when this event is refused.
-        let mut plan = Plan::after_queued_work();
         let mut planned = false;
         let expired = serving.pastes.entry(kernel).or_default().expire(now.wall);
         if let Some((ended, ending)) = expired {
