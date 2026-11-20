@@ -39,7 +39,7 @@ possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs
 | M1-06 | Farm: trial builds, image tools, follow-ups | opus | **merged** (6a0ca37) after review CHANGES_REQUIRED (trial manifest forgeable through S3) → rounds 1–2 → approved; shared xtask rebuilt |
 | M1-09 | Text input layer: input editor, live-cell key capture | opus | **merged** (8c58171): desktop 19/19 (dead keys de/pl/sv, ja/zh/ko IMEs, UIA Edit, history, search, completion) |
 | M1-07 | Daemon serving and sync | opus | **merged** (66d46e1) after three rounds (review CHANGES_REQUIRED → APPROVE_WITH_FOLLOWUPS ×2 → APPROVE): sync publishers, client API, subscriptions, fetch, screens, input and paste order, size authority, completion (kernel, history, local paths only — never UNC/network/automount; OneDrive placeholders allowed), history queries |
-| M1-10 | Prompt level: cmd and Git Bash | opus | review CHANGES_REQUIRED (typing safety at Prompt level); fix round |
+| M1-10 | Prompt level: cmd and Git Bash | opus | **merged** (7ee5d3c, round 5 gating) after five rounds (reviews CHANGES_REQUIRED ×2 → APPROVE_WITH_FOLLOWUPS ×3): per-session prompt nonce learned only from a settled prompt; cmd settle rule; echo-anchored attribution; Ctrl-C → Interrupted when it ended the program; late Ctrl-C race narrowed (100 ms after stopped runs); §13.6 wording for the human (open question 4) |
 | M1-11 | M1 exit: scenarios and metrics | sonnet | dispatched early (headless scenarios, M-05) |
 | M1-08 | GUI notebook surface | opus | **merged** (all steps): the window on the real daemon; desktop Scenarios A, C, D, E, F pass on EC2 with screenshots (run 20261120-045953-5e76); v1 GUI code gone (S10–S12) |
 
@@ -101,7 +101,7 @@ nothing running.
 
 Open items and follow-ups: `docs/progress/m0-exit.md`, "Carried into M1".
 
-Known flaky test (a product race, owner M1-10 round 4): `console-kernel::contract powershell::interrupt_at_the_end_of_a_run` — a Ctrl-C landing just after a run ends can cancel the next run in Windows PowerShell.
+Known flaky tests: `console-kernel::contract powershell::interrupt_at_the_end_of_a_run` — fixed by M1-10 round 4 (10/10 on a fresh builder; race narrowed, not closed, K.md); `consoled serving::a_full_kernel_completes_when_idle_with_history_after_its_items` — failed once under a slow Windows run (deadline-sensitive), passed on rerun; to fix in the next cleanup package.
 
 Facts for every brief:
 - Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
