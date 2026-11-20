@@ -214,6 +214,7 @@ impl<S: VtScreen> Engine<S> {
             Some(Marker::Prompt { exit, discarded }) => {
                 prompt.discarded = discarded;
                 let phase = prompt.phase;
+                tracing::debug!(?phase, ?exit, discarded, "the shell's prompt starts");
                 let last_line = prompt.run.as_ref().is_some_and(|run| run.lines.is_empty());
                 if phase == Phase::Typed
                     && last_line
@@ -240,8 +241,10 @@ impl<S: VtScreen> Engine<S> {
             }
             Some(Marker::Input) => {
                 if prompt.phase != Phase::Drawing {
+                    tracing::debug!(phase = ?prompt.phase, "an input marker outside a prompt");
                     return;
                 }
+                tracing::debug!("the shell waits at its prompt");
                 drop(self.finish_screen());
                 self.discard = false;
                 self.prompt_drawn();
@@ -322,6 +325,7 @@ impl<S: VtScreen> Engine<S> {
         run.started = true;
         prompt.phase = Phase::Typed;
         let (id, held) = (run.id, std::mem::take(&mut run.held));
+        tracing::debug!(%id, first, lines_left = run.lines.len(), "a line of the run is typed");
         if first {
             // The background burst before it ends; the run's screen starts.
             self.boundary(Sink::Run(id));

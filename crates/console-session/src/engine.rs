@@ -1541,6 +1541,9 @@ impl<S: VtScreen> Engine<S> {
             OutputEvent::Line(line) => line,
         };
         let echo = expected.front().is_some_and(|typed| line.text.trim_end().ends_with(typed));
+        if !echo {
+            tracing::debug!("a line after the typing is not the echo of the typed text: output");
+        }
         if echo {
             expected.pop_front();
             *seen = true;

@@ -47,14 +47,15 @@ __ck_first() {
 # Last in PROMPT_COMMAND: drops terminal input nobody read, writes the prompt marker and the
 # directory, and makes PS1 end with the input marker.
 __ck_last() {
-  \builtin local - LC_ALL=C junk status discarded=0
+  \builtin local - LC_ALL=C junk discarded=0
   \builtin set +u
+  # Under MSYS2 a read with a timeout returns what came before the timeout (often one byte, as
+  # the console is read a byte at a time), so this reads on while a read gets anything.
   while :; do
     junk=
-    IFS= \builtin read -r -s -N 4096 -t 0.001 junk 2>/dev/null
-    status=$?
+    IFS= \builtin read -r -s -N 4096 -t 0.01 junk 2>/dev/null
     discarded=$(( discarded + ${#junk} ))
-    (( status == 0 )) || \builtin break
+    [[ -n $junk ]] || \builtin break
   done
   if [[ $PWD != "$__ck_dir_of" ]]; then
     __ck_dir_of=$PWD

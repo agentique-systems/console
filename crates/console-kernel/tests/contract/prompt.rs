@@ -360,10 +360,12 @@ fn git_bash_marks_its_prompt() {
     std::thread::sleep(Duration::from_millis(1000));
     let later = session.bytes();
     evidence("bash after type-ahead", &later[after.input..]);
+    let shown = visible(&later[after.input..]);
     assert!(
-        !visible(&later[after.input..]).contains("ck-typed-ahead"),
-        "the typed-ahead line never runs"
+        !shown.contains("ck-typed-ahead") && !shown.contains("not found"),
+        "the typed-ahead line never runs, not even in part"
     );
+    assert!(after.discarded >= 19, "all of it is counted: {}", after.discarded);
 
     let (code_page, between) =
         session.run(&after, &paste("chcp.com; echo 'é 日本' | od -c | head -1"));

@@ -450,19 +450,32 @@ fn background_output_and_type_ahead(kind: Kind) {
             }
             _ => None,
         });
-        let typed_ran = daemon.background().iter().any(|line| line == "ck-typed-ahead");
+        let typed_ran = daemon.background().iter().any(|line| line.contains("ck-typed-ahead"));
         measure(
             &format!("type_ahead_{kind:?}"),
             format!("discarded {discarded:?}, ran {typed_ran}"),
         );
+        // What each stream got, in order: evidence for K.md.
+        for event in &daemon.events {
+            match event {
+                HostEvent::Output { stream, lines, .. } => {
+                    let texts: Vec<&str> = lines.iter().map(|line| line.text.text()).collect();
+                    println!("EVIDENCE {stream:?}: {texts:?}");
+                }
+                other => println!("EVIDENCE {other:?}"),
+            }
+        }
         assert_eq!(
             lines(&daemon, next),
             ["ck-next"],
-            "{kind:?}: the typed line is not in the next run"
+            "{kind:?}: the typed line is not in the next run\n{}",
+            session.log()
         );
         if kind == Kind::GitBash {
-            assert!(!typed_ran, "the prompt drops it");
-            assert!(discarded.is_some_and(|n| n > 0), "and counts it: {discarded:?}");
+            let ran_in_part = daemon.background().iter().any(|line| line.contains("not found"));
+            assert!(!typed_ran && !ran_in_part, "the prompt drops it, all of it");
+            // `echo 'ck-typed-ahead'` and Enter.
+            assert!(discarded.is_some_and(|n| n >= 21), "and counts it: {discarded:?}");
         }
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;

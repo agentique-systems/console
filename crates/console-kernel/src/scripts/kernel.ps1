@@ -41,11 +41,12 @@
 # language mode that forbids it; a channel that cannot be opened or that ended), the user's
 # prompt is wrapped in Console's prompt markers instead, and PowerShell reads the terminal
 # itself; Console types each run into it. Before the prompt: the prompt marker A with the
-# status of the line before (as for an end marker) and the bytes of terminal input nobody read,
-# which it drops (spec 4.4 item 4), then the directory as OSC 9;9; after the prompt text: the
-# input marker B. These markers carry no token: any program can print one, and Console shows
-# their boundaries as unverified (spec 4.9). A run that replaces the prompt function ends the
-# marking. The state is the global variable __ConsolePrompt.
+# status of the line before (as for an end marker), then the directory as OSC 9;9; after the
+# prompt text: the input marker B. Terminal input nobody read is not dropped here: the session
+# may run at Raw level with this prompt (the host gave up on it), where what the user typed
+# ahead is meant for the shell. These markers carry no token: any program can print one, and
+# Console shows their boundaries as unverified (spec 4.9). A run that replaces the prompt
+# function ends the marking. The state is the global variable __ConsolePrompt.
 #
 # Rules for this file (checked by tests): ASCII only, no double-quote character, comments only
 # on lines of their own (they are removed before the text goes on the command line), and none
@@ -85,13 +86,6 @@
                     }
                 }
                 $st.ExitBefore = $lastExit
-                $discarded = 0
-                try {
-                    while ([Console]::KeyAvailable) {
-                        $key = [Console]::ReadKey($true)
-                        if ($key.KeyChar -ne [char]0 -and $key.KeyChar -ne [char]3) { $discarded += [System.Text.Encoding]::UTF8.GetByteCount([string]$key.KeyChar) }
-                    }
-                } catch { }
                 $utf8 = [System.Text.UTF8Encoding]::new($false)
                 try {
                     [Console]::InputEncoding = $utf8
@@ -99,7 +93,7 @@
                 } catch { }
                 $dir = ''
                 try { $dir = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath } catch { }
-                [Console]::Write($esc + ']7711;A;' + $code + ';' + $discarded + $esc + '\' + $esc + ']9;9;' + $dir + $esc + '\')
+                [Console]::Write($esc + ']7711;A;' + $code + ';0' + $esc + '\' + $esc + ']9;9;' + $dir + $esc + '\')
                 $text = ''
                 try { if ($st.UserPrompt) { $text = (@(& $st.UserPrompt) | ForEach-Object { [string]$_ }) -join '' } } catch { }
                 if (-not $text) { $text = 'PS ' + $dir + '> ' }
