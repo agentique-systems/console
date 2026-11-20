@@ -775,7 +775,11 @@ fn the_draft_is_restored_and_saved_after_a_pause(cx: &mut TestAppContext) {
     assert_eq!(saved(&daemon), 0, "not before the pause");
     cx.executor().advance_clock(DRAFT_SAVE_DELAY + Duration::from_millis(50));
     settle(&mut cx, &daemon);
-    let (view, pane_id) = (daemon.lock().view, daemon.lock().pane);
+    // One lock: a second one in the same statement would wait for the first.
+    let (view, pane_id) = {
+        let state = daemon.lock();
+        (state.view, state.pane)
+    };
     assert!(daemon.received().contains(&DaemonRequest::SetDraft {
         view,
         pane: pane_id,
