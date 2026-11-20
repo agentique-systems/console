@@ -65,7 +65,7 @@ const SHELLS: [Shell; 3] = [
 ];
 
 /// The launch the first run gives the detected profile `id`, when this machine has it.
-fn launch_of(id: &str) -> Option<console_domain::LaunchSpec> {
+fn launch_of(id: &str) -> Option<console_domain::kernel::LaunchSpec> {
     let detection = console_platform::profiles::detect();
     let detected = detection.profiles.iter().find(|p| p.id == id)?;
     let profile = consoled::notebook::first_run::profile_of(detected)?;
@@ -151,7 +151,7 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             repeats.push(Summary::from_values(&ns));
         }
         let end = console_protocol::client::pb::EndKernel {
-            kernel_session: console_protocol::common::WireId::to_wire(&info.id),
+            kernel_session: console_protocol::common::WireId::to_wire(info.id),
         };
         let _ = client.request(console_integration_tests::notebook::Request::EndKernel(end));
         Ok(repeats)

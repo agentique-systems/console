@@ -1015,10 +1015,13 @@ dependencies = [
 name = "console-benchmarks"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bytes",
  "console-domain",
+ "console-integration-tests",
  "console-platform",
  "console-protocol",
+ "consoled",
  "proptest",
  "prost",
  "serde",

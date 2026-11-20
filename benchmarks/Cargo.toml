@@ -51,6 +51,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thr
 # `m05_e2e`: a real daemon and session host, driven through the integration-test harness.
 console-integration-tests = { path = "../integration-tests" }
 consoled.workspace = true
+anyhow.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 
