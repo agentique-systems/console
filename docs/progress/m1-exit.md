@@ -20,7 +20,7 @@ Windows; M-02, M-03, M-05 measured.*
 ## Metrics against targets
 
 Windows, c7i.2xlarge reference builder (Windows Server 2025, Xeon Platinum 8375C, 8 logical
-cores), `bench` profile, 3 × 40 samples, one baseline run (`docs/progress/bench.md`):
+cores), `bench` profile, 3 × 40 samples, one run each (`docs/progress/bench.md`):
 
 | Metric | Target | Measured p50 / p95 |
 |---|---|---|
@@ -67,8 +67,10 @@ output cells; closing and reopening the window loses nothing (Trial 1 on the hum
    end-to-end M-05 is a nextest target that `cargo xtask bench` runs as a second remote command.
 4. **M-02/M-03 on a GPU** need the human's approval (M1 plan, decision 5); this report puts the
    question with the numbers in hand.
-5. The new M-05 baselines are one run each and informational (`NOT_GATED`) until three runs give
-   their spread.
+5. **The three M-05 end-to-end baselines are not stored.** All committed baselines must come from one
+   commit (`compare_cli`), so they need one full `cargo xtask bench --os windows --save-baseline`;
+   my run ended on an expired AWS SSO session. Until then `xtask bench` reports them as without
+   baseline. They are `NOT_GATED` (spread unknown).
 6. Known flaky under load (not ours): `serving::a_full_kernel_completes_when_idle_with_history_after_its_items`.
 
 ## Carried into M2

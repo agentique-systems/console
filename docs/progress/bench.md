@@ -131,7 +131,7 @@ M-04.host.*, M-05.pwsh, M-07.ipc.connect, the three vt.throughput.*.
 
 ## M-05 end to end (Windows, c7i.2xlarge, optimised build)
 
-First baseline run (one run; the metrics are not gated until three runs give their spread):
+Measured on the reference builder in three runs at different commits (pwsh and winps at d43d05e, Git Bash at 24fcee2). **No baseline is stored yet**: `compare_cli::committed_baselines_for_this_platform_are_usable_by_the_gate` requires every committed baseline to come from one commit, so the e2e baselines must be saved together with the others by one `cargo xtask bench --os windows --save-baseline` (my attempt stopped on an expired AWS SSO session). Until then `xtask bench` reports these three as having no baseline. They are listed in `NOT_GATED` (spread unknown).
 
 | Metric | p50 | p95 | Target | n |
 |---|---:|---:|---:|---:|
