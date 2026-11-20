@@ -39,7 +39,7 @@ struct Session {
 }
 
 /// Where a prompt is: its `A` marker and the end of its `B` marker.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Prompt {
     at: usize,
     input: usize,
