@@ -46,7 +46,7 @@ impl Shell {
     fn ready(&self) -> World {
         let mut world = prompt_world(self.markers);
         world.launch(KernelLevel::Prompt);
-        world.pty(&self.prompt(Some(0).filter(|_| self.nonce.is_some()), 0, &home(), "$ "));
+        world.pty(&self.prompt(self.nonce.is_some().then_some(0), 0, &home(), "$ "));
         world.quiet();
         assert_eq!(world.engine.level(), Some(KernelLevel::Prompt));
         world
@@ -379,7 +379,7 @@ fn continued_lines_are_typed_at_the_continuation_prompt() {
         world.quiet();
         assert_eq!(world.typed.last().map(String::as_str), Some(")\r"));
         world.pty(b")\r\ny\r\n\r\n");
-        world.pty(&shell.prompt(Some(0).filter(|_| markers.nonce), 0, &home(), "C:\\>"));
+        world.pty(&shell.prompt(markers.nonce.then_some(0), 0, &home(), "C:\\>"));
         world.quiet();
         let status = if markers.nonce { RunStatus::Succeeded } else { RunStatus::Unknown };
         assert_eq!(world.finished(run).map(|f| f.0), Some(status));
