@@ -29,6 +29,7 @@
 
 pub(crate) mod durable;
 mod kernels;
+mod search;
 mod serving;
 mod workbench;
 
@@ -746,6 +747,7 @@ impl Hub {
                 };
             }
             Request::GetPaneDraft(get) => return self.pane_draft(conn, request_id, get),
+            Request::Search(search) => return self.search(conn, request_id, search),
             _ => {}
         }
         if let Some(outcome) = self.serve_clients(conn, request_id, request) {
@@ -1037,5 +1039,7 @@ fn is_temporary(answer: &Answer) -> bool {
 
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests;

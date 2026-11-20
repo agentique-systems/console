@@ -17,6 +17,10 @@
 //!   acknowledgement of host messages;
 //! * [`Step::Read`] runs a read against the store, in order with the writes before it.
 //!
+//! While no job waits, the thread indexes output for search a bounded step at a time
+//! (`console_store::Store::index_output`, [`INDEX_STEP_BYTES`]): a job that arrives meanwhile
+//! waits for one step at most, and a flood of output is never slowed by indexing it.
+//!
 //! Because the queue is in order, a reply never overtakes the commit of its change, and a run
 //! is committed before its `submit_run` goes out (C-2.0 host protocol). Callers reserve a place
 //! in the queue ([`StoreHandle::reserve`]) before they change the daemon's state, so a full
@@ -38,9 +42,11 @@ use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
 use console_domain::workspace::{Pane, Surface, View, Workspace};
 use console_store::{
-    KernelSessionRecord, NewHistoryEntry, OutputWriter, Pruned, Store, StoreError, Txn,
+    INDEX_STEP_BYTES, KernelSessionRecord, NewHistoryEntry, OutputWriter, Pruned, Store,
+    StoreError, Txn,
 };
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::notebook::Effect;
 
@@ -256,15 +262,35 @@ pub fn start(
 type Writers = HashMap<OutputSource, (KernelSessionId, OutputWriter)>;
 
 fn run(mut store: Store, mut queue: mpsc::Receiver<Job>, done: &mpsc::UnboundedSender<Done>) {
+    let failed = |error: StoreError| {
+        tracing::error!(%error, "the store failed; the daemon stops");
+        let _ = done.send(Done::Failed(error.to_string()));
+    };
     let mut writers = Writers::new();
-    while let Some(job) = queue.blocking_recv() {
+    // Output may wait to be indexed for search: at the start (an older store) and after jobs.
+    let mut indexing = true;
+    loop {
+        let job = match queue.try_recv() {
+            Ok(job) => job,
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) if indexing => {
+                match store.index_output(INDEX_STEP_BYTES) {
+                    Ok(more) => indexing = more,
+                    Err(error) => return failed(error),
+                }
+                continue;
+            }
+            Err(TryRecvError::Empty) => match queue.blocking_recv() {
+                Some(job) => job,
+                None => return,
+            },
+        };
         for step in job.steps {
             if let Err(error) = execute(&mut store, &mut writers, step, done) {
-                tracing::error!(%error, "the store failed; the daemon stops");
-                let _ = done.send(Done::Failed(error.to_string()));
-                return;
+                return failed(error);
             }
         }
+        indexing = true;
     }
 }
 

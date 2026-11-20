@@ -215,23 +215,30 @@ pub(crate) fn index_step(
     output: &Path,
     budget: usize,
 ) -> Result<bool, StoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut indexed = 0usize;
-    let waiting = loop {
-        let next: Option<(i64, u64)> = tx
+    // The chunk of the oldest row that waits.
+    let oldest = |conn: &Connection| -> Result<Option<(i64, u64)>, StoreError> {
+        Ok(conn
             .prepare_cached(
                 "SELECT stream, seq FROM output_search WHERE indexed = 0 ORDER BY id LIMIT 1",
             )?
             .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        let Some((stream, seq)) = next else { break false };
+            .optional()?)
+    };
+    // Nothing to do costs one indexed read and no transaction.
+    if oldest(conn)?.is_none() {
+        return Ok(false);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut indexed = 0usize;
+    let more = loop {
+        let Some((stream, seq)) = oldest(&tx)? else { break false };
         if indexed >= budget {
             break true;
         }
         indexed += index_chunk(&tx, output, stream, seq)?.max(1);
     };
     tx.commit()?;
-    Ok(waiting)
+    Ok(more)
 }
 
 /// Indexes the rows of chunk `seq` of stream `stream` as one row: the first of them, covering
