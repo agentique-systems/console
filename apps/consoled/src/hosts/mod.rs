@@ -14,12 +14,15 @@
 //! * [`logs`] — the bounds of the hosts' logs.
 //! * [`supervisor`] — the task that serves one kernel session's host for the kernel manager
 //!   (`crate::notebook::kernels`): start, connect, resume, relay, reconnect.
+//! * [`release`] — letting the host of a session the store records as ended exit (a daemon
+//!   that died between storing the end and acknowledging it).
 //!
 //! The session host's own tests use [`link`] and [`connection`] as their test daemon.
 
 pub mod connection;
 pub mod link;
 pub mod logs;
+pub mod release;
 pub mod supervisor;
 
 pub use connection::{

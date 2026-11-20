@@ -27,16 +27,18 @@ use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec};
 use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
+use console_domain::time::Timestamp;
 use console_integration_tests::harness::{
     DaemonHarness, NEVER_IDLE_SECS, STEP, consoled_program, eventually, hex,
 };
 use console_integration_tests::notebook::{
-    Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, seed, start_kernel,
-    stored_document, stored_lines, wait_kernel,
+    Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, registry_dir, seed,
+    start_kernel, store_root, stored_document, stored_lines, wait_kernel,
 };
 use console_integration_tests::os;
 use console_integration_tests::runner::{self, Scenario};
 use console_platform::builds::{self, Build};
+use console_platform::registry::registration_path;
 use console_protocol::client::pb;
 use console_protocol::common::handshake::ClientKind;
 use console_protocol::common::{ErrorCode, WireId};
@@ -45,6 +47,7 @@ fn main() {
     let scenarios: &[Scenario] = &[
         ("scenario_r_kernels_survive_a_daemon_crash_and_an_upgrade", scenario_r),
         ("a_newer_daemon_adopts_the_hosts_of_the_previous_host_protocol", previous_protocol),
+        ("a_newer_daemon_releases_the_host_of_a_session_its_store_ended", ended_host),
     ];
     runner::main(scenarios)
 }
@@ -521,6 +524,82 @@ fn previous_protocol() -> anyhow::Result<()> {
             ensure!(lines == [format!("ran: {text}")], "{lines:?}");
         }
         none_lost(&document)
+    })
+}
+
+/// Spec §6.8, host.md "End of a session": a host whose session the store records as ended
+/// waits for an acknowledgement that a daemon which died after storing the end never sent;
+/// the next daemon releases it, so that it exits and its build becomes unused.
+///
+/// The previous build's daemon starts a Full-level kernel on the 1.0 test host and is killed.
+/// The store is then given what such a daemon would have stored: the session's end. The
+/// current daemon, started by the next client, does not reconnect to the session (it is not
+/// live); it releases the registered host: the host's kernel still runs here, so it is killed,
+/// the host exits and unregisters, and the session stays as the store recorded it. (A host
+/// whose kernel had ended is let go without `kill`: `consoled::hosts::release` tests.)
+fn ended_host() -> anyhow::Result<()> {
+    const SCENARIO: &str = "a_newer_daemon_releases_the_host_of_a_session_its_store_ended";
+    let install_root = tempfile::tempdir()?;
+    let root = install_root.path().join("builds");
+    let previous = install(&root, "e-previous", 1, &program("it-upgrade")?)?;
+    let current = install(&root, "e-current", 2, &program("console-host")?)?;
+    let launch = LaunchSpec { level: KernelLevel::Full, args: Vec::new(), ..tick_kernel()? };
+    with_harness("ended", |harness| {
+        let seeded = seed(harness, launch)?;
+        let (mut daemon, client) = ChildDaemon::start(harness, &previous)?;
+        let info = start_kernel(&client, seeded.surface)?;
+        let ready =
+            wait_kernel(&client, info.id, "ready", |s| s == KernelState::Idle || s.is_final())?;
+        if host_refused(harness, &ready, SCENARIO)? {
+            drop(client);
+            daemon.kill()?;
+            return Ok(());
+        }
+        ensure!(ready.state == KernelState::Idle, "{ready:?}");
+        drop(client);
+        daemon.kill()?;
+
+        let ended = KernelState::Ended(KernelExit::Code(0));
+        {
+            let mut store = console_store::Store::open(&store_root(harness))?;
+            let mut record = store
+                .kernel_sessions()?
+                .into_iter()
+                .find(|record| record.info.id == info.id)
+                .context("the kernel session is stored")?;
+            record.info.state = ended;
+            record.ended_at = Some(Timestamp(record.started_at.0 + 1));
+            let mut txn = store.begin()?;
+            txn.update_kernel_session(&record)?;
+            txn.commit()?;
+        }
+
+        let client = autostarting(harness, &current)?;
+        let (listening, _) = serving(harness, &client)?;
+        let kernel = info.id.to_string();
+        let mut released = None;
+        eventually("the current daemon releases the host", || {
+            released = harness
+                .log()
+                .lines()
+                .skip(listening + 1)
+                .filter(|line| line.contains(consoled::hosts::release::RELEASED))
+                .find(|line| field(line, "kernel_session") == Some(kernel.as_str()))
+                .map(str::to_owned);
+            released.is_some()
+        })?;
+        let released = released.unwrap_or_default();
+        ensure!(field(&released, "how") == Some("killed"), "{released}");
+        ensure!(connections_at(harness, listening, info.id, "1.0") == 0, "it was not adopted");
+        let registration = registration_path(&registry_dir(harness), info.id);
+        eventually("the released host unregisters", || !registration.exists())?;
+        collected_once_unused(&previous, &current)?;
+        drop(client);
+        harness.stop()?;
+        let store = console_store::Store::open(&store_root(harness))?;
+        let kept = store.kernel_sessions()?.into_iter().find(|record| record.info.id == info.id);
+        ensure!(kept.as_ref().map(|record| record.info.state) == Some(ended), "{kept:?}");
+        Ok(())
     })
 }
 
