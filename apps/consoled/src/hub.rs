@@ -40,7 +40,7 @@ use console_domain::ids::{KernelSessionId, PaneId, ViewId};
 use console_protocol::client::{self, OperationKey, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::handshake::DaemonInstanceId;
-use console_protocol::common::{ErrorCode, RemoteError, WireId};
+use console_protocol::common::{ErrorCode, RemoteError, WireId, pb as common_pb};
 use console_protocol::{Channel, ProtocolVersion};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -968,7 +968,7 @@ fn unsupported(why: &str) -> RemoteError {
 /// (`BUSY`): it is not remembered under its operation ID, so that a repeat with the same ID is
 /// carried out once the state allows it (spec §7.5).
 fn is_temporary(answer: &Answer) -> bool {
-    matches!(answer, Answer::Error(error) if error.code == ErrorCode::Busy as i32)
+    matches!(answer, Answer::Error(error) if error.code == common_pb::ErrorCode::Busy as i32)
 }
 
 #[cfg(test)]

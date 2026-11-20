@@ -88,6 +88,7 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
             "profiles",
             "runs",
             "schema_meta",
+            "surface_deletions",
             "surfaces",
             "view_panes",
             "views",
