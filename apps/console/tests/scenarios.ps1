@@ -171,15 +171,22 @@ function Shot([string] $name) {
   } catch { Log "shot $name failed: $_" }
 }
 
+# console.exe is started through the desktop's shell, as a person starts it: this script runs
+# inside a job object that forbids breakaway, and a daemon started from inside it would be
+# refused (spec §6.8). The shell opens a launcher file; the window is found by its process.
 $script:launches = 0
 function StartConsole {
-  $arguments = @('--channel', $Channel, '--data-dir', ('"' + $DataDir + '"'))
   $script:launches += 1
-  $logs = Join-Path $Out 'logs'
-  New-Item -ItemType Directory -Force -Path $logs | Out-Null
-  $script:proc = Start-Process -FilePath $Exe -ArgumentList $arguments -PassThru `
-    -RedirectStandardOutput (Join-Path $logs "console-$($script:launches).out.txt") `
-    -RedirectStandardError (Join-Path $logs "console-$($script:launches).err.txt")
+  $launcher = Join-Path $Out "launch-$($script:launches).cmd"
+  $line = 'start "" "' + $Exe + '" --channel ' + $Channel + ' --data-dir "' + $DataDir + '"'
+  [IO.File]::WriteAllText($launcher, "@echo off`r`n$line`r`n")
+  $before = @(Get-Process -Name console -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+  Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
+  $script:proc = WaitFor {
+    Get-Process -Name console -ErrorAction SilentlyContinue |
+      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Exe } | Select-Object -First 1
+  } 60
+  if ($null -eq $script:proc) { Log 'console.exe did not start'; return $false }
   $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
   $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pidCondition) } 60
   return $null -ne $script:win

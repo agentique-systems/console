@@ -17,14 +17,16 @@
 //! ```
 //!
 //! (`-p consoled -p console-host` builds the daemon and the session host next to `console.exe`,
-//! where the window starts them from; the config file lets the run take minutes;
-//! `--direct-nextest` keeps the run out of cargo's job object, which forbids the breakaway a
-//! detached daemon and session host need, spec §6.3, §6.8.) Scenario G needs a bash kernel
-//! (M1-10) and is not run.
+//! where the window starts them from; the config file lets the run take minutes.) Scenario G
+//! needs a bash kernel (M1-10) and is not run.
 //!
-//! The run uses a channel and a data directory of its own: a fresh install for Scenario A, where
-//! the window starts the daemon as it would for a person. At the end that daemon is stopped
-//! through the channel (`stop_daemon`), on every way out of the test.
+//! The run uses a channel and a data directory of its own: a fresh install for Scenario A. The
+//! script starts `console.exe` through the desktop's shell, as a person does: a test process is
+//! inside a job object that forbids breakaway (the scheduled task's of a desktop run, and
+//! cargo's), so a daemon or session host started from inside it would be refused
+//! (`SpawnError::BreakawayRefused`, spec §6.3, §6.8). The window then starts the daemon as it
+//! would for a person. At the end that daemon is stopped through the channel (`stop_daemon`), on
+//! every way out of the test; the desktop builder logs its user off after the run.
 
 /// Ignored unless asked for; see the top of this file.
 #[test]
@@ -46,7 +48,7 @@ mod real {
     use std::process::Command;
     use std::time::Duration;
 
-    use console_client::{Autostart, Client, ClientOptions};
+    use console_client::{Client, ClientOptions};
     use console_protocol::Channel;
     use console_protocol::common::handshake::ClientKind;
 
@@ -87,20 +89,6 @@ mod real {
         std::fs::create_dir_all(out.join("logs")).expect("the results directory");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("scenarios.ps1");
         let daemon = StopDaemon(channel.clone());
-        // The daemon is started the way the window starts it (`console-client`'s autostart,
-        // detached, spec §6.8), here so that a refusal is reported in full; the window then
-        // finds it running.
-        let mut options = ClientOptions::new(channel.clone(), ClientKind::Gui);
-        options.autostart = Autostart::IfAbsent {
-            daemon_program: console.with_file_name("consoled.exe"),
-            data_dir: Some(data_dir.clone()),
-            daemon_args: Vec::new(),
-        };
-        options.connect_timeout = Duration::from_secs(60);
-        match Client::connect(&options) {
-            Ok(client) => println!("the daemon is running: {}", client.daemon().version),
-            Err(error) => panic!("the daemon could not be started: {error}"),
-        }
 
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-File"])
