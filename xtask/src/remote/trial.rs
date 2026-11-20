@@ -1135,10 +1135,10 @@ mod tests {
             text.contains("removes the folders\n  of older trial builds that nothing runs from")
         );
         assert!(text.contains("  console-build      marks this folder as one build of Console"));
-        assert!(text.contains("a double-click on\n  console.exe"));
+        assert!(text.contains("(a\n  double-click on console.exe"));
         assert!(
             text.contains(
-                "runs on the stable channel with Console's\n  default per-user data folder"
+                "runs on the stable channel\n  with Console's default per-user data folder"
             )
         );
         assert!(text.contains(&format!("$_.Path.StartsWith('{dir_text}\\', 'OrdinalIgnoreCase')")));
