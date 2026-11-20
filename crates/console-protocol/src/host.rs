@@ -5,6 +5,7 @@
 //! The schema is `proto/console/host/v1/host.proto` ([`pb`]); its header describes the
 //! connection, reliability, and flow-control rules that the helpers here implement.
 
+use console_domain::clipboard::ClipboardWrite;
 use console_domain::completion::{
     CompletionRequest, CompletionSource, Completions, KernelCompletion,
 };
@@ -433,6 +434,94 @@ impl ScreenWatch {
     #[must_use]
     pub fn may_send(&self, run: RunId) -> bool {
         self.run == Some(run)
+    }
+}
+
+/// The session host's OSC 52 writes of its kernel session (host 1.2; host.md "Clipboard
+/// (1.2)"; spec §12.2). While no decision is known the host reports one write, the question,
+/// and holds at most one more until the daemon's `clipboard_decision` arrives: a newer write
+/// replaces the one held. After an allow it reports every write (first the one held), after a
+/// deny none, for the rest of the kernel session. While no daemon of 1.2 is connected it holds
+/// the newest write too, and asks with it on the next such connection. The host reports a
+/// write only where this returns it; the decision is the daemon's (its clipboard setting and
+/// the user's answer), never the host's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardGate {
+    decision: Option<bool>,
+    connected: bool,
+    asking: bool,
+    held: Option<ClipboardWrite>,
+}
+
+impl ClipboardGate {
+    /// No decision, no daemon connected, nothing held.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The decision the daemon sent for the kernel session, if any.
+    #[must_use]
+    pub fn decision(&self) -> Option<bool> {
+        self.decision
+    }
+
+    /// The write held, if any.
+    #[must_use]
+    pub fn held(&self) -> Option<&ClipboardWrite> {
+        self.held.as_ref()
+    }
+
+    /// A program asked to write: the write to report now, if any; otherwise it is held (until
+    /// the decision or a connection) or dropped (after a deny).
+    pub fn write(&mut self, write: ClipboardWrite) -> Option<ClipboardWrite> {
+        match self.decision {
+            Some(false) => None,
+            Some(true) if self.connected => Some(write),
+            None if self.connected && !self.asking => {
+                self.asking = true;
+                Some(write)
+            }
+            _ => {
+                self.held = Some(write);
+                None
+            }
+        }
+    }
+
+    /// The daemon's `clipboard_decision`: the write held, to report now after an allow.
+    pub fn decided(&mut self, allow: bool) -> Option<ClipboardWrite> {
+        self.decision = Some(allow);
+        self.asking = false;
+        if !allow {
+            self.held = None;
+            return None;
+        }
+        if self.connected { self.held.take() } else { None }
+    }
+
+    /// A daemon of 1.2 or later accepted the connection: the write held, to report now (as a
+    /// new question when no decision is known, since a daemon that restarted knows of none),
+    /// unless the decision is a deny.
+    pub fn connected(&mut self) -> Option<ClipboardWrite> {
+        self.connected = true;
+        self.asking = false;
+        if self.decision == Some(false) {
+            self.held = None;
+            return None;
+        }
+        let held = self.held.take();
+        if held.is_some() && self.decision.is_none() {
+            self.asking = true;
+        }
+        held
+    }
+
+    /// The daemon connection ended, or a daemon below 1.2 holds it: writes are held from now
+    /// on.
+    pub fn disconnected(&mut self) {
+        self.connected = false;
+        self.asking = false;
     }
 }
 

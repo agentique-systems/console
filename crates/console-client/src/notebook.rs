@@ -322,9 +322,9 @@ impl Client {
     /// Answers a [`crate::StreamMessage::Clipboard`] that asked: the user's decision on the OSC
     /// 52 writes of `kernel_session` (client.md "Clipboard"). The first decision made for the
     /// kernel session counts; returns the decision in effect, which a client follows (it writes
-    /// the latest text it holds only when that is `true`). `NOT_FOUND` for a kernel session the
-    /// daemon does not hold or that has ended; `UNSUPPORTED` without sending on a 2.0 or 2.1
-    /// connection.
+    /// the text of the request it asked about only when that is `true`). `NOT_FOUND` for a
+    /// kernel session the daemon does not hold or that has ended; `UNSUPPORTED` without sending
+    /// on a 2.0 or 2.1 connection.
     pub fn decide_clipboard(
         &self,
         kernel_session: KernelSessionId,

@@ -181,23 +181,26 @@ in output, including output no client has loaded (`console_domain::search`). Not
 
 **Clipboard** (spec §5.6, §12.2; 2.2; `console_domain::clipboard`). A program may ask to write
 the clipboard (OSC 52 with data); a read is denied in the session host and never reaches the
-daemon. The daemon decides each write from the clipboard policy of the workspaces that show the
+daemon. The daemon decides from its own clipboard setting of the workspaces that show the
 kernel session's surface (the strictest of Deny, Ask, Allow; default Ask: "ask once per kernel
-session") and the kernel session's decision (`clipboard_fate`): Deny drops it, Allow passes it
-on as allowed, Ask passes it on with `ask` until the user has decided, then follows the
-decision. The policy is kept by the daemon per workspace; 2.2 has no request to change it (every
-workspace has Ask until a later minor adds workspace settings).
+session"), never from anything the session host says, and from the kernel session's decision
+(`clipboard_fate`). The decision is made at the session's first write: by the setting when it
+is Allow or Deny, by the user when it is Ask, and deny when no client of 2.2 is subscribed to
+ask (a 2.0 or 2.1 client never sees a write). Later writes follow `clipboard_fate`. The setting
+is kept by the daemon per workspace; 2.2 has no request to change it (every workspace has Ask
+until a later minor adds workspace settings). The session host sends nothing further while the
+question is open (host.md "Clipboard (1.2)"): it holds the newest write and sends it once
+allowed.
 
 - *`clipboard_request`* (stream message): the kernel session, its surface, the write (the run
   in progress or none, the clipboard and/or primary selection, the text: at most 768 KiB,
   without NUL, empty clears), and `ask`. It goes to every client of 2.2 subscribed to the
-  surface's document; with none the write is dropped and the session stays undecided (a 2.0
-  or 2.1 client never sees one). Without `ask` the client writes the text to the named
-  selections. With `ask` it asks the user once for the kernel session and answers with
-  `decide_clipboard`; later writes come with `ask` until a decision is made, and an allowed
-  client writes the latest text it holds. The text passes through and is never stored. It is
-  an event, not one of the three kinds of synchronized data (spec §7.4): it goes to the clients
-  subscribed when it happens and is never replayed.
+  surface's document; with none, an allowed write is dropped. Without `ask` the client writes
+  the text to the named selections. With `ask` it asks the user once for the kernel session
+  and answers with `decide_clipboard`; if the answer in effect is allow, it writes the text of
+  that request (writes held meanwhile follow as allowed requests). The text passes through and
+  is never stored. It is an event, not one of the three kinds of synchronized data (spec
+  §7.4): it goes to the clients subscribed when it happens and is never replayed.
 - *`decide_clipboard(kernel_session, allow)`* answers `clipboard_decided(allow)`: the decision
   in effect. The first decision made for a kernel session counts and a repeat changes nothing,
   so the request is not mutating and carries no operation ID. A decision lasts for the kernel

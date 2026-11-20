@@ -271,16 +271,27 @@ the run in progress or none, the clipboard and/or primary selection, the text de
 base64 and made valid UTF-8, at most 768 KiB, without NUL, empty to clear).
 
 - **Only on 1.2 connections** (`host::supports_clipboard`): a daemon below 1.2 would end the
-  connection for it, so a host connected to one reports no write. A daemon of this build must
-  accept `clipboard_write` before any host of 1.2 sends one.
+  connection for it, so a host connected to one reports no write (it holds the newest, as
+  below). A daemon of this build must accept `clipboard_write` before any host of 1.2 sends one.
+- **The daemon decides, from its own setting.** A `clipboard_write` carries no decision and no
+  policy: the daemon decides from its own clipboard setting of the workspaces that show the
+  surface (Ask, Allow, Deny; the strictest; default Ask) and the kernel session's decision
+  (`console_domain::clipboard::clipboard_fate`, client.md "Clipboard"). The kernel session's
+  decision is made at its first write: by the setting when it is Allow or Deny, by the user
+  when it is Ask, and deny when no client of 2.2 is there to ask. The daemon sends it as
+  `clipboard_decision { allow }` once it is made, and again after a (re)connection while it
+  holds one; a write it drops later (the setting became Deny) makes it decide and send deny.
+- **One question, at most one write held** (`host::ClipboardGate`). While the host knows no
+  decision it reports one write, the question, and then holds at most one write per kernel
+  session until `clipboard_decision` arrives: a newer write replaces the one held. After an
+  allow it reports the one held and then every write; after a deny it drops the one held and
+  reports no further write for the rest of the kernel session, whatever the daemon's setting
+  becomes. The host keeps the decision across daemon connections. While no daemon of 1.2 is
+  connected the host holds the newest write the same way; on the next connection it reports
+  it, as a new question when it knows no decision (a restarted daemon knows none).
 - **Data, not control:** seq 0 (never resent after a reconnect), counted against the daemon's
   credit, consumed on receipt (`Consumption::Now`): the daemon passes it to clients or drops it
-  and never stores it. A write waiting for credit is held alone: a later write replaces it.
-- **The decision.** `clipboard_decision { allow }` is the kernel session's decision, sent by the
-  daemon when the user makes it and again after a (re)connection while the daemon holds it. It
-  lasts for the kernel session. After `allow` false the host reports no further write of the
-  session, whatever the daemon's policy becomes; after `allow` true it goes on reporting them
-  (the daemon applies the policy to each).
+  and never stores it. A write waiting for credit is held the same way: one, the newest.
 
 ## Interrupt and input
 

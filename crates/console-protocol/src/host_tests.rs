@@ -748,6 +748,58 @@ fn clipboard_writes_and_decisions_survive_the_wire_and_fit_a_frame() {
     assert!(HostCommand::try_from(body).is_err(), "handled apart, like `complete`");
 }
 
+#[test]
+fn the_host_asks_once_and_holds_one_write_until_the_decision() {
+    use console_domain::clipboard::ClipboardWrite;
+    let write = |text: &str| ClipboardWrite {
+        run: None,
+        clipboard: true,
+        primary: false,
+        text: text.into(),
+    };
+    let mut gate = ClipboardGate::new();
+    // No daemon yet: the newest write waits, and asks on the connection.
+    assert_eq!(gate.write(write("a")), None);
+    assert_eq!(gate.write(write("b")), None);
+    assert_eq!(gate.held(), Some(&write("b")), "a newer write replaces the one held");
+    assert_eq!(gate.connected(), Some(write("b")), "the question");
+    // While the question is open, one write is held, the newest.
+    assert_eq!(gate.write(write("c")), None);
+    assert_eq!(gate.write(write("d")), None);
+    assert_eq!(gate.held(), Some(&write("d")));
+    // Allowed: the one held goes, then every write.
+    assert_eq!(gate.decided(true), Some(write("d")));
+    assert_eq!(gate.decision(), Some(true));
+    assert_eq!(gate.write(write("e")), Some(write("e")));
+    // A daemon that restarted asks nothing; the host keeps the decision.
+    gate.disconnected();
+    assert_eq!(gate.write(write("f")), None, "held while no daemon is connected");
+    assert_eq!(gate.connected(), Some(write("f")));
+    assert_eq!(gate.write(write("g")), Some(write("g")));
+
+    // Denied: nothing is held or reported for the rest of the kernel session.
+    let mut gate = ClipboardGate::new();
+    gate.connected();
+    assert_eq!(gate.write(write("a")), Some(write("a")));
+    assert_eq!(gate.write(write("b")), None);
+    assert_eq!(gate.decided(false), None);
+    assert_eq!(gate.held(), None);
+    assert_eq!(gate.write(write("c")), None);
+    assert_eq!(gate.held(), None, "dropped, not held");
+    gate.disconnected();
+    assert_eq!(gate.connected(), None);
+
+    // A daemon restart while the question is open: the next connection asks again with the
+    // newest write.
+    let mut gate = ClipboardGate::new();
+    gate.connected();
+    assert_eq!(gate.write(write("a")), Some(write("a")));
+    assert_eq!(gate.write(write("b")), None);
+    gate.disconnected();
+    assert_eq!(gate.connected(), Some(write("b")));
+    assert_eq!(gate.decision(), None);
+}
+
 /// `KeyEvent` of contract C-2.1, as a host of 1.1 decodes it.
 #[derive(Clone, PartialEq, prost::Message)]
 struct OldKeyEvent {

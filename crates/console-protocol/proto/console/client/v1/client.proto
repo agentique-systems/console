@@ -724,15 +724,16 @@ message KernelSessionChanged {
 // OSC 52 clipboard writes (spec §5.6, §12.2; since 2.2)
 // ---------------------------------------------------------------------------
 
-// A program asked to write the clipboard (stream message). The daemon decides from the clipboard
-// policy of the workspaces that show the surface (the strictest; default: ask once per kernel
-// session; console_domain::clipboard) and the kernel session's decision, and sends the write to
-// every client of 2.2 subscribed to the surface's document, or drops it. Without `ask` the write
-// is allowed: a client writes `text` to the named selections. With `ask` a client asks the user,
-// once per kernel session, and answers with `decide_clipboard`; while no decision is made later
-// writes come with `ask` too, and an allowed client writes the latest text it holds. With no
-// such client subscribed the write is dropped and the session stays undecided (a 2.1 client
-// never sees one). The text is never stored.
+// A program asked to write the clipboard (stream message). The daemon decides from its own
+// clipboard setting of the workspaces that show the surface (the strictest; default: ask once
+// per kernel session; console_domain::clipboard) and the kernel session's decision, never from
+// the session host, and sends the write to every client of 2.2 subscribed to the surface's
+// document, or drops it. Without `ask` the write is allowed: a client writes `text` to the named
+// selections. With `ask` (the session's first write under the default) a client asks the user
+// and answers with `decide_clipboard`; if the answer in effect is allow, it writes this text,
+// and the writes the session host held meanwhile follow as allowed requests. With no client of
+// 2.2 subscribed to ask, the daemon decides deny (a 2.1 client never sees a write). The text is
+// never stored.
 message ClipboardRequest {
   bytes kernel_session = 1;
   bytes surface = 2;

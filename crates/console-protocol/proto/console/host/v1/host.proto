@@ -85,11 +85,14 @@
 //
 // Clipboard (since 1.2; spec §5.6, §12.2). The host answers no OSC 52 read. For an OSC 52 write
 // it sends `clipboard_write` (seq 0), only on a connection that negotiated 1.2 or later
-// (console_protocol::host::supports_clipboard), and only while the kernel session's decision
-// is not a deny. It counts against the daemon's credit and is consumed on receipt; the daemon
-// passes it to a client or drops it and never stores it. A write waiting for credit is held
-// alone: a later one replaces it. `clipboard_decision` tells the host the kernel session's
-// decision.
+// (console_protocol::host::supports_clipboard). The write carries no decision: the daemon
+// decides from its own clipboard setting and the kernel session's decision, and sends that
+// decision as `clipboard_decision`. While the host knows no decision it sends one write (the
+// question) and holds at most one more until the decision arrives, a newer write replacing it;
+// after an allow it sends the one held and every later write, after a deny none
+// (console_protocol::host::ClipboardGate). It counts against the daemon's credit and is
+// consumed on receipt; the daemon passes it to a client or drops it and never stores it. A
+// write waiting for credit is held the same way: one, the newest.
 //
 // Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
 // previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
@@ -149,9 +152,10 @@ message DaemonMessage {
   }
 }
 
-// The kernel session's decision on OSC 52 writes (since 1.2; spec §12.2): the user's answer,
-// sent when it is made and again after a (re)connection while the daemon holds it. It lasts
-// for the kernel session. After `allow` false the host reports no further write of the session.
+// The kernel session's decision on OSC 52 writes (since 1.2; spec §12.2): the daemon's, from its
+// clipboard setting or the user's answer, sent when it is made and again after a (re)connection
+// while the daemon holds it. It lasts for the kernel session. After `allow` false the host
+// reports no further write of the session.
 message ClipboardDecision {
   bool allow = 1;
 }
