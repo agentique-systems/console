@@ -928,3 +928,66 @@ for the kernels themselves.
   history only. On POSIX a .NET named mutex is local to
   the Unix session (PSReadLine's lock does not exclude another terminal either); the kernel
   takes the same lock as PSReadLine there.
+
+## Prompt level (M1-10)
+
+cmd.exe and Git Bash (any MSYS2 or Cygwin bash on a Windows host) run at **Prompt** level
+(ADR-102), and a Full-level PowerShell whose kernel does not start continues at Prompt level
+before Raw (spec §4.2). Code: the prompt markers in `src/marker.rs`, the plans in
+`src/bootstrap.rs`, `src/scripts/prompt.bash`, the Prompt prompt of `kernel.ps1` (`$toPrompt`),
+the host side in `crates/console-session/src/engine_prompt.rs`. Tests: `tests/contract/prompt.rs`
+(the shells from their plans in the pinned ConPTY, bytes printed as evidence),
+`apps/console-host/tests/prompt.rs` and `full.rs` (through the host binary),
+`engine_prompt_tests.rs` (the engine).
+
+**Markers** (OSC 7711, no token, so unverified, spec §4.9): `A;STATUS;DISCARDED` first in every
+prompt (the status of the line before, empty for cmd; type-ahead the prompt dropped), the
+directory as OSC 9;9, `B` last in the prompt, and (Git Bash) `C` first in `PS0`.
+
+| Shell | How the prompt is marked | Status | Echo of the typed line | Type-ahead |
+|---|---|---|---|---|
+| cmd.exe | `PROMPT` in the launch environment wraps the user's (default `$P$G`); `/k <dir>\console-init.cmd` sets code page 65001 | none (`Unknown`, §3.4) | the host compares: the first non-blank line after the typing that ends with the typed line | not dropped: a typed-ahead line runs as a command of its own (its output is background output) |
+| Git Bash | `--rcfile prompt.bash`: loads the user's files (login files when asked), `PROMPT_COMMAND` first keeps `$?`, last drops type-ahead and writes `A` and the directory (`cygpath -w`, only after a `cd`); `PS1` ends with `B`; `PS0` starts with `C`; bracketed paste on; `chcp.com 65001` once | `$?` | everything up to `C` | dropped and counted at the next prompt |
+| PowerShell (kernel did not start) | the kernel wraps the user's `prompt` (no channel, a closed one, or a language mode that forbids the kernel) | `$?` and a native program's `$LASTEXITCODE`, as for an end marker | as cmd (PSReadLine draws the line) | not dropped: the same prompt also serves a session at Raw level |
+
+**Submission.** At the shell's `B` only: one bracketed paste and Enter when the shell has
+bracketed paste on (Git Bash), otherwise one line and Enter at a time, each at the next prompt
+(cmd, PowerShell). `run_started` when the text is typed. A run that waits for the prompt is
+withdrawn by an interrupt (never typed).
+
+**Evidence** (EC2 Windows Server 2025, pinned ConPTY, runs `20261120-024009-5dc0`,
+`20261120-025357-9fe9`):
+
+* The pinned ConPTY asks the terminal for the cursor position (`CSI 6 n`) whenever a console
+  program starts to read, and draws the echo at the answered position. cmd's prompt arrives in
+  one piece with the markers in order (`A`, OSC 9;9, prompt text, `B`). PSReadLine redraws the
+  typed line once per character it takes (21 redraws for `Write-Output 'ck-one'`), on one row.
+* Git Bash: readline turns bracketed paste on before every prompt; a pasted two-line text runs
+  as one line with one prompt after it and one `C` per command; the job notice (`[1]+ Done`)
+  comes before the next prompt, inside the next run. Under MSYS2 a Ctrl-C gives `$?` 130 (the
+  status bug of finding 7 was the loop's, fixed in the Linux round): interrupt to prompt 129 ms
+  (probe), interrupt to `run_finished` 206 ms through the host; cmd 9-10 ms.
+* **MSYS2 type-ahead (finding 7's "1 of 15 bytes"):** a timed `read -N 4096 -t 0.001` returns
+  after the first byte (MSYS2 reads the console a byte at a time and the timeout ends the
+  read), so the first version dropped one byte and bash ran the rest (`cho ck-typed-ahead`:
+  command not found). The prompt now reads on while a read gets anything (10 ms timeout).
+* First prompt: cmd 47-137 ms, Git Bash (login shell) 0.8-1.3 s, PowerShell from its Prompt plan
+  0.6-2.6 s.
+
+**Known differences at Prompt level** (beyond Full level's):
+
+* Boundaries and status are unverified: a program that prints a prompt marker ends its run
+  there (tested with a file printed by `type`/`cat`), and the next queued run is typed at the
+  forged `B`, into whatever reads the terminal then.
+* cmd: a line cmd continues (`(` … `)`, a trailing `^`) shows `More?` and no prompt: the run waits
+  until it is interrupted; `echo off` in a run hides the prompt and with it the markers; a cmd
+  started inside a run inherits `PROMPT` and its prompts end the run; a run that changes the
+  code page leaves it changed; Tab in the typed text completes file names, as typed.
+* Git Bash: a prompt framework that rewrites `PROMPT_COMMAND` order (bash-preexec's install)
+  can move the kernel's first entry, so `$?` may be the framework's; a run that replaces
+  `PROMPT_COMMAND` ends the marking. Type-ahead is dropped also in a session that fell back to
+  Raw level (a rare path: the first prompt did not come in time).
+* PowerShell at Prompt level: a run that replaces `prompt` ends the marking; multi-line
+  constructs (`if {` on one line, `}` on the next) wait at `>>` like cmd's blocks.
+* The echo rule (cmd, PowerShell): a typed line the shell shows differently (cmd's Tab
+  completion) is output, and so is everything after it.

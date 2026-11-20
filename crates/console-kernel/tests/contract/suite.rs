@@ -162,6 +162,15 @@ pub fn type_ahead_is_discarded_and_counted(shell: &Shell, backend: &PtyBackend) 
     );
     let after = kernel.run(&dialect.echo("ck-after"));
     assert_eq!(after.started.discarded, 0, "reported once");
+    if matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
+        // Host 1.1 "Completion": the Ctrl-C of a withdrawn run reaches the idle kernel, which
+        // takes Ctrl-C as a key between runs. It is no typed text: discarded, not counted.
+        kernel.type_keys(b"\x03");
+        std::thread::sleep(Duration::from_millis(300));
+        let next = kernel.run(&dialect.echo("ck-after-ctrl-c"));
+        assert_contains(&next, "ck-after-ctrl-c");
+        assert_eq!(next.started.discarded, 0, "a Ctrl-C is not counted");
+    }
 }
 
 /// Spec §4.4 item 5: Ctrl-C ends the run's foreground program and the kernel goes back to its
