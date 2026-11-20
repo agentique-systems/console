@@ -83,6 +83,7 @@ fn demo_models() -> Vec<CommandHeaderModel> {
                 cwd_after: None,
                 output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 30, first_line: 0 },
                 interactive: false,
+                type_ahead_discarded: 0,
             }),
             earlier_runs: 0,
             exec_env: ExecEnv::Host,

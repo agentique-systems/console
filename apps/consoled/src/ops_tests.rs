@@ -65,11 +65,14 @@ fn an_id_reused_for_another_kind_of_request_is_unsupported() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ids_are_remembered_for_the_whole_window_and_then_forgotten() {
+async fn ids_are_remembered_for_the_whole_window_and_its_margin_and_then_forgotten() {
     let mut log = OperationLog::default();
     assert_eq!(IDEMPOTENCY_WINDOW, Duration::from_secs(300), "spec §7.5: 5 minutes");
+    // A client repeats within the window minus the margin; a late repeat is still recognised.
+    let kept = IDEMPOTENCY_WINDOW + IDEMPOTENCY_MARGIN;
+    assert_eq!(log.window, kept);
     log.remember(1, id(1), &stop(false), &stopping());
-    tokio::time::advance(IDEMPOTENCY_WINDOW - Duration::from_millis(1)).await;
+    tokio::time::advance(kept - Duration::from_millis(1)).await;
     assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::Repeat(Box::new(stopping())));
     tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::New);
@@ -89,8 +92,8 @@ async fn a_full_log_refuses_new_ids_and_never_forgets_a_young_one() {
     assert_eq!(full.code, ErrorCode::QuotaExceeded);
     // What is remembered is still answered.
     assert_eq!(log.check(99, id(0), &stop(false)).unwrap(), Check::Repeat(Box::new(stopping())));
-    // Once the window has passed, the old IDs make room.
-    tokio::time::advance(IDEMPOTENCY_WINDOW).await;
+    // Once the window and its margin have passed, the old IDs make room.
+    tokio::time::advance(IDEMPOTENCY_WINDOW + IDEMPOTENCY_MARGIN).await;
     assert_eq!(log.check(99, id(999_999), &stop(false)).unwrap(), Check::New);
     assert!(log.is_empty());
 }
@@ -237,17 +240,20 @@ impl Rng {
 }
 
 /// One client stream: the counter it started at, the next one it sends, and the request it has
-/// no answer for.
+/// no answer for, with the time it was first sent.
 struct ClientStream {
     id: StreamId,
     first: u64,
     next: u64,
-    unanswered: Option<(u64, usize)>,
+    unanswered: Option<(u64, usize, Instant)>,
+    /// The request the client gave up on: too old to repeat. It may or may not have been
+    /// carried out; the stream takes no further request.
+    abandoned: Option<u64>,
 }
 
 impl ClientStream {
     fn new(first: u64) -> Self {
-        Self { id: StreamId::new(), first, next: first, unanswered: None }
+        Self { id: StreamId::new(), first, next: first, unanswered: None, abandoned: None }
     }
 }
 
@@ -287,58 +293,88 @@ impl Daemon {
         }
     }
 
-    /// The highest counter carried out on a stream the log holds.
+    /// The highest counter carried out on a stream the log holds: one it has not forgotten, or
+    /// would not forget at the next check (a stream unused for the window is new again).
     fn highest(&self, stream: StreamId) -> Option<u64> {
-        self.log.streams.get(&stream).map(|stream| stream.counter)
-    }
-
-    /// The client repeats the request it has no answer for: it gets the first answer.
-    fn repeat(&mut self, conn: ConnId, stream: &mut ClientStream, seed: u64) {
-        if let Some((counter, kind)) = stream.unanswered.take() {
-            let answer = self.handle(conn, seq(stream.id, counter), &request(kind));
-            assert_eq!(answer, first_answer(counter), "seed {seed}");
-        }
+        let held = |stream: &&Stream| {
+            Instant::now().saturating_duration_since(stream.used) < self.log.window
+        };
+        self.log.streams.get(&stream).filter(held).map(|stream| stream.counter)
     }
 }
 
-/// Plan decision 1 and spec §7.5 under random interleavings: clients send on several streams,
-/// lose requests and answers, repeat what was not answered (on the same connection or after a
-/// reconnect), and also send what the rules forbid (an older counter, a skipped counter,
-/// another kind under the last counter). No request is ever carried out twice; every request of
-/// a client that keeps the rules is carried out exactly once and a repeat gets the first answer;
-/// the log holds one entry per stream, however many requests there were.
-#[test]
-fn sequenced_ids_never_carry_a_request_out_twice_and_memory_follows_streams() {
+/// How long a request travels: mostly at once, sometimes almost the whole margin.
+async fn travel(rng: &mut Rng) {
+    if rng.below(10) == 0 {
+        let margin = IDEMPOTENCY_MARGIN.as_millis() as u64;
+        tokio::time::advance(Duration::from_millis(rng.below(margin))).await;
+    }
+}
+
+/// The client repeats the request it has no answer for, as `console-client` does: only while
+/// it is younger than the window minus the margin (`Operation::claim`). A repeat that arrives
+/// gets the first answer. An older request is given up, and so is its stream.
+async fn repeat(
+    daemon: &mut Daemon,
+    rng: &mut Rng,
+    conn: ConnId,
+    stream: &mut ClientStream,
+    seed: u64,
+) {
+    let Some((counter, kind, sent)) = stream.unanswered.take() else { return };
+    if Instant::now().saturating_duration_since(sent) >= IDEMPOTENCY_WINDOW - IDEMPOTENCY_MARGIN {
+        stream.abandoned = Some(counter);
+        return;
+    }
+    travel(rng).await;
+    let answer = daemon.handle(conn, seq(stream.id, counter), &request(kind));
+    assert_eq!(answer, first_answer(counter), "seed {seed}");
+}
+
+/// Plan decision 1, spec §7.5, and review finding 2, under random interleavings: clients send
+/// on several streams, lose requests and answers, repeat what was not answered (on the same
+/// connection or after a reconnect, while it is young enough), requests travel for up to the
+/// margin, time passes, the log forgets idle streams, and clients also send what the rules
+/// forbid (an older counter, a skipped counter, another kind under the last counter). No
+/// request is ever carried out twice; every request of a client that keeps the rules and does
+/// not give it up is carried out exactly once, and a repeat gets the first answer; the log holds
+/// at most one entry per stream, however many requests there were.
+#[tokio::test(start_paused = true)]
+async fn sequenced_ids_never_carry_a_request_out_twice_and_memory_follows_streams() {
     for seed in 1..=300u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut daemon = Daemon { log: OperationLog::default(), carried_out: HashSet::new() };
         let mut conn: ConnId = 1;
         let mut streams: Vec<ClientStream> =
             (0..1 + rng.below(4)).map(|_| ClientStream::new(1 + rng.below(3))).collect();
+        let mut retired: Vec<ClientStream> = Vec::new();
         for _ in 0..300 {
             let s = rng.below(streams.len() as u64) as usize;
-            match rng.below(10) {
+            match rng.below(12) {
                 // The next request of a stream, or a repeat of its unanswered one.
                 0..=5 => {
                     let stream = &mut streams[s];
                     if stream.unanswered.is_some() {
-                        daemon.repeat(conn, stream, seed);
-                        continue;
-                    }
-                    let (counter, kind) = (stream.next, rng.below(KINDS) as usize);
-                    stream.next += 1;
-                    match rng.below(10) {
-                        // Lost on the way.
-                        0 => stream.unanswered = Some((counter, kind)),
-                        // Carried out; the answer was lost.
-                        1 => {
-                            daemon.handle(conn, seq(stream.id, counter), &request(kind));
-                            stream.unanswered = Some((counter, kind));
-                        }
-                        _ => {
-                            let answer =
+                        repeat(&mut daemon, &mut rng, conn, stream, seed).await;
+                    } else {
+                        let (counter, kind) = (stream.next, rng.below(KINDS) as usize);
+                        stream.next += 1;
+                        let sent = Instant::now();
+                        match rng.below(10) {
+                            // Lost on the way.
+                            0 => stream.unanswered = Some((counter, kind, sent)),
+                            // Carried out; the answer was lost.
+                            1 => {
+                                travel(&mut rng).await;
                                 daemon.handle(conn, seq(stream.id, counter), &request(kind));
-                            assert_eq!(answer, first_answer(counter), "seed {seed}");
+                                stream.unanswered = Some((counter, kind, sent));
+                            }
+                            _ => {
+                                travel(&mut rng).await;
+                                let key = seq(stream.id, counter);
+                                let answer = daemon.handle(conn, key, &request(kind));
+                                assert_eq!(answer, first_answer(counter), "seed {seed}");
+                            }
                         }
                     }
                 }
@@ -346,7 +382,7 @@ fn sequenced_ids_never_carry_a_request_out_twice_and_memory_follows_streams() {
                 6 => {
                     conn += 1;
                     for stream in &mut streams {
-                        daemon.repeat(conn, stream, seed);
+                        repeat(&mut daemon, &mut rng, conn, stream, seed).await;
                     }
                 }
                 // What the rules forbid, on a stream the log holds: refused, nothing carried out.
@@ -374,30 +410,47 @@ fn sequenced_ids_never_carry_a_request_out_twice_and_memory_follows_streams() {
                         assert_eq!(answer, again, "seed {seed}");
                     }
                 }
+                // Time passes, up to two minutes; idle streams are forgotten after the window.
+                9 | 10 => {
+                    let ms = rng.below(120_000);
+                    tokio::time::advance(Duration::from_millis(ms)).await;
+                }
                 // A client opens another stream.
                 _ => streams.push(ClientStream::new(1 + rng.below(3))),
             }
-            assert!(daemon.log.stream_count() <= streams.len(), "seed {seed}");
+            // A stream whose request was given up takes no further request: a new one does.
+            for stream in &mut streams {
+                if stream.abandoned.is_some() {
+                    let fresh = ClientStream::new(1 + rng.below(3));
+                    retired.push(std::mem::replace(stream, fresh));
+                }
+            }
+            let count = streams.len() + retired.len();
+            assert!(daemon.log.stream_count() <= count, "seed {seed}");
             assert_eq!(daemon.log.len(), 0, "seed {seed}: no operation ID was used");
             assert!(daemon.log.bytes() <= daemon.log.stream_count() * 128, "seed {seed}");
         }
-        // What is still unanswered is repeated once more; then every request each stream sent
-        // was carried out exactly once.
+        // What is still unanswered is repeated once more; then every request a stream sent was
+        // carried out exactly once, apart from one it gave up, which was carried out at most once.
         conn += 1;
         for stream in &mut streams {
-            daemon.repeat(conn, stream, seed);
+            repeat(&mut daemon, &mut rng, conn, stream, seed).await;
         }
-        for stream in &streams {
+        for stream in streams.iter().chain(&retired) {
             let carried: HashSet<u64> = daemon
                 .carried_out
                 .iter()
                 .filter(|(id, _)| *id == stream.id)
                 .map(|(_, counter)| *counter)
                 .collect();
-            let sent: HashSet<u64> = (stream.first..stream.next).collect();
-            assert_eq!(carried, sent, "seed {seed}");
+            let mut sent: HashSet<u64> = (stream.first..stream.next).collect();
+            if let Some(given_up) = stream.abandoned {
+                assert!(carried.is_subset(&sent), "seed {seed}");
+                sent.remove(&given_up);
+                assert!(carried.is_superset(&sent), "seed {seed}");
+            } else {
+                assert_eq!(carried, sent, "seed {seed}");
+            }
         }
-        let total: u64 = streams.iter().map(|s| s.next - s.first).sum();
-        assert_eq!(daemon.carried_out.len() as u64, total, "seed {seed}");
     }
 }

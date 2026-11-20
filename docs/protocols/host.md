@@ -3,9 +3,10 @@
 Spec §6.3. Authoritative schema: `crates/console-protocol/proto/console/host/v1/host.proto`,
 with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
 `console_protocol::host`. Contract version C-2.1, protocol version **1.1**: 1.0 plus
-`complete` / `completions` and the discarded type-ahead in `run_started`. A daemon of this build
-serves 1.0 and 1.1 hosts (negotiation takes the lower minor) and asks only 1.1 hosts to complete
-(`host::supports_completion`).
+`complete` / `completions`, the discarded type-ahead in `run_started`, and the fallback to Raw
+level (a fallback run in `launch`, `kernel_hello` RAW). A daemon of this build serves 1.0 and 1.1
+hosts (negotiation takes the lower minor), asks only 1.1 hosts to complete
+(`host::supports_completion`), and names a fallback run only to 1.1 hosts.
 
 It is a subset of the client protocol's messages (the shared `console.common.v1` package:
 launch specs, input events, output lines, screen updates, kernel exits) plus credit-based
@@ -38,7 +39,7 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 
 | Daemon → host | Purpose |
 |---|---|
-| `launch` | Start the kernel from a launch spec and size; names the one run of a Raw-level kernel, which counts as handed over |
+| `launch` | Start the kernel from a launch spec and size; `raw_run` names the one run of a Raw launch, which counts as handed over, or (1.1) the fallback run of a Full or Prompt launch (see "Fallback to Raw level") |
 | `submit_run` | Hand the next run's exact text to an idle kernel |
 | `input` | An input event for the running run, with its per-session input sequence number; the host encodes it with the current modes (spec §5.5) and drops it if that run is no longer running or the number is not above the last applied |
 | `resize` | The terminal size in effect |
@@ -49,7 +50,7 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 
 | Host → daemon | Purpose |
 |---|---|
-| `kernel_hello` * | Kernel ready, at the level achieved (Full or Prompt; spec §4.2 fallback) |
+| `kernel_hello` * | Kernel ready, at the level achieved (Full or Prompt; spec §4.2 fallback; 1.1: Raw, then `run_started` for the fallback run) |
 | `run_started` * / `run_finished` * | Run boundaries from verified markers; (1.1) the bytes of type-ahead discarded before the run as its start marker counts them (spec §4.4 item 4); final status, cwd, alternate-screen use |
 | `output` * | Lines (segments, and "cleared here" marker lines, spec §5.3) appended to a stream (a run, startup output, or a numbered burst of background output), with the first line's index |
 | `kernel_exited` * / `spawn_failed` * | Spec §6.6 final states |
@@ -104,21 +105,49 @@ from (`host::CompletionQuery`, `host::CompletionReply`):
 | Otherwise | K-0 `complete` to the kernel; `answered` with its items when it answers |
 
 Items are the kernel's (source `kernel`), in the shell's order, each replacing the K-0
-`replaced` text at the end of `before` (its byte length; the host drops an answer whose
-`replaced` is not a suffix of `before`), at most 4,096 and cut to fit a frame (`truncated`).
-The host makes descriptions one line (`completion::sanitize_description`) and drops items with
-control characters or beyond the length bounds.
+`replaced` text at the end of `before` (its byte length), at most 4,096 and cut to fit a frame
+(`truncated`). When the kernel's `replaced` is not the end of `before`, its items cannot be
+placed: the host answers `answered` with no items. The host makes descriptions one line
+(`completion::sanitize_description`) and drops items with control characters or beyond the
+length bounds.
 
-**Who abandons what, and when.** Nobody abandons a question the kernel is working on: a kernel
-cannot be stopped in its completion code. The daemon stops *waiting* at its deadline and
-answers its client without the kernel; when the kernel's answer arrives later the daemon drops
-it by `req`. The host holds a `submit_run` that arrives while the kernel completes and hands
-the run to the kernel as soon as it has answered: the run is never dropped, reordered, or run
-twice, and it waits only as long as the kernel is busy. Meanwhile further `complete`s are
-answered `busy`. An answer to a question asked on an earlier connection is dropped by the host.
+**Who abandons what, and when.** Nobody abandons a question the kernel is working on by
+waiting: a kernel cannot be stopped in its completion code by a deadline. The daemon stops
+*waiting* at its deadline and answers its client without the kernel (Console's own completions
+are bound by the same deadline); when the kernel's answer arrives later the daemon drops it by
+`req`. The host holds a `submit_run` that arrives while the kernel completes and hands the run
+to the kernel as soon as it has answered: the run is never dropped, reordered, or run twice,
+and it waits only as long as the kernel is busy. Meanwhile further `complete`s are answered
+`busy`. An answer to a question asked on an earlier connection is dropped by the host.
 `complete` and `completions` carry `seq` 0 and use no credit (one answer per question, each
 within a frame).
 
+**The way out of a completion that never ends** is `interrupt` of the held run: the host
+interrupts the kernel's completion (Ctrl-C to the kernel) and withdraws the run, which is never
+given to the kernel and ends `INTERRUPTED` with `run_finished` and no `run_started`. The next
+`submit_run` goes to the kernel once it is idle again; ending the kernel remains for a kernel
+that ignores the interrupt.
+
+## Fallback to Raw level (1.1)
+
+Spec §4.2: when a Full or Prompt kernel's integration does not come up (an execution policy, a
+broken profile), the session continues at Raw level: the whole session is one live run.
+
+- **The daemon names the run in advance.** Every `launch` of a Full or Prompt kernel on a 1.1
+  connection carries `raw_run`: the kernel's fallback run, which the daemon allocates with the
+  launch and keeps with the kernel session's record (`KernelSession::with_fallback_run`,
+  restored by `KernelSession::restore`). A Raw `launch` names its one run as before. A `launch`
+  without `raw_run` (and every launch to a 1.0 host, whose launch rule refuses `raw_run` for
+  Full and Prompt) never falls back this way.
+- **The host falls back by itself.** It sends `kernel_hello` with level RAW, then `run_started`
+  for the fallback run, with no daemon message in between, so it works while no daemon is
+  connected. The output after the fallback point belongs to that run; the startup output
+  before it stays startup output. The run gets no `run_finished`: it ends with the kernel
+  (`kernel_exited`). `status.run` names it from then on, like any handed-over run.
+- **The daemon** applies `Hello(Raw)` to the kernel session, which is then `Busy` with the
+  fallback run without a dispatch; the commands queued meanwhile cannot run there and are
+  withdrawn (`KernelSession::apply` returns them). It creates the run's record when it handles
+  the fallback; `submit_run` never names the fallback run.
 ## Interrupt and input
 
 `interrupt` is **not ordered with input**. Input is written to the pseudoterminal in order, as
