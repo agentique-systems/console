@@ -64,6 +64,9 @@ pub const NOT_GATED: &[(&str, &str, &str)] = &[
     ("windows", "vt.throughput.plain", "spread 19.4 % over 3 runs"),
     ("windows", "vt.throughput.sgr", "spread 12.7 % over 3 runs"),
     ("windows", "vt.throughput.tui", "spread 12.9 % over 3 runs"),
+    ("windows", "M-05.e2e.pwsh", "one baseline run: spread not measured yet"),
+    ("windows", "M-05.e2e.winps", "one baseline run: spread not measured yet"),
+    ("windows", "M-05.e2e.gitbash", "one baseline run: spread not measured yet"),
 ];
 
 /// How long one bench target may run before it ends itself with a failure.

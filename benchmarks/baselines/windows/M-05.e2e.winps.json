@@ -1,0 +1,80 @@
+{
+  "schema_version": 2,
+  "metric": "M-05.e2e.winps",
+  "unit": "ns",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 40,
+    "min": 3706100.0,
+    "p50": 4897700.0,
+    "p95": 5786100.0,
+    "p99": 10412100.0,
+    "max": 10412100.0,
+    "mean": 5025345.0
+  },
+  "repeats": [
+    {
+      "count": 40,
+      "min": 3856000.0,
+      "p50": 4891600.0,
+      "p95": 6236400.0,
+      "p99": 17016900.0,
+      "max": 17016900.0,
+      "mean": 5199620.0
+    },
+    {
+      "count": 40,
+      "min": 3887500.0,
+      "p50": 4880600.0,
+      "p95": 5708500.0,
+      "p99": 17346700.0,
+      "max": 17346700.0,
+      "mean": 5115692.5
+    },
+    {
+      "count": 40,
+      "min": 3706100.0,
+      "p50": 4897700.0,
+      "p95": 5786100.0,
+      "p99": 10412100.0,
+      "max": 10412100.0,
+      "mean": 5025345.0
+    }
+  ],
+  "conditions": {
+    "dataset": "`Write-Output 'm05'` submitted to an idle kernel",
+    "excludes": "program time, rendering",
+    "includes": "client request, daemon store thread and kernel manager, host hop, delta to the client",
+    "kernel_level": "Full",
+    "repeats": "3",
+    "samples": "40 per repeat after 10 untimed runs",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "session": "one daemon, one session host, runs back to back",
+    "shell": "Windows PowerShell 5.1",
+    "timer": "std::time::Instant in the client: before submit_command to the delta that starts the run"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795158380",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "d43d05ee9df59eb0e921919da01c5afe82a70785",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}
