@@ -13,16 +13,24 @@
 //! link's target is checked like a typed path and walked in turn; a directory is opened only
 //! once it is known to be local, without following a link, and checked again on its handle.
 //! The entries are read from the last handle ([`LocalDirectory`]), so nothing can be swapped in
-//! between the check and the listing.
+//! between the check and the listing. A walk is bounded: at most [`MAX_COMPONENTS`] names in
+//! the path and in what links add to it, at most [`MAX_WALK_STEPS`] steps, a few handles at a
+//! time, and the caller's `stopped` is asked before every step (its deadline).
 //!
 //! | | Windows | Linux | macOS |
 //! |---|---|---|---|
 //! | Root | a drive letter (`C:\`, `\\?\C:\`) whose `GetDriveTypeW` is fixed or a RAM disk | `/` | `/` |
 //! | Names | no device names (`CON`, `NUL`, `COM1`, `CONIN$`, … with any extension), no `<>:"\|?*` | any | any |
-//! | A name is looked at | open with `FILE_FLAG_OPEN_REPARSE_POINT`: a directory that is no reparse point, or a link (`read_link`) | `statx` with `AT_SYMLINK_NOFOLLOW`, `AT_NO_AUTOMOUNT`, `AT_STATX_DONT_SYNC` (cached attributes, so a hung server does not block) | `fstatat` with `AT_SYMLINK_NOFOLLOW` |
+//! | A name is looked at | opened as itself (`FILE_FLAG_OPEN_REPARSE_POINT`), its attributes and reparse tag: a directory, a link (a name surrogate: `read_link`), or a cloud files placeholder (`IO_REPARSE_TAG_CLOUD*`, see below); any other reparse point is refused | `statx` with `AT_SYMLINK_NOFOLLOW`, `AT_NO_AUTOMOUNT`, `AT_STATX_DONT_SYNC` (cached attributes, so a hung server does not block) | `fstatat` with `AT_SYMLINK_NOFOLLOW` |
 //! | File system | the drive's type | a directory on another device must be a mount (by its `statx` mount ID in `/proc/self/mountinfo`) of a type that is not NFS, SMB/CIFS, autofs, FUSE, 9P, AFS, Ceph, …; an automount point is refused | `fstatfs` type name of each opened directory not `nfs`, `smbfs`, `afpfs`, `webdav`, `autofs`, FUSE, … |
-//! | Opened | `FILE_FLAG_BACKUP_SEMANTICS \| FILE_FLAG_OPEN_REPARSE_POINT`, without `FILE_SHARE_DELETE`, so the directories on the way cannot be renamed or replaced while the walk holds them | `openat` with `O_DIRECTORY \| O_NOFOLLOW`, relative to the directory before, and the same device and inode as looked at | as on Linux |
-//! | Listed | `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` | `getdents64` on the handle | `readdir` on the handle |
+//! | Walked | each directory on the way opened with traverse rights only (`FILE_TRAVERSE`), and held without `FILE_SHARE_DELETE` until the walk ends (the share check counts traverse as read), so none can be renamed or replaced by a link meanwhile | `openat(O_PATH \| O_DIRECTORY \| O_NOFOLLOW)` relative to the directory before (traverse rights only), the same device and inode as looked at; only that handle is kept, with the device and inode of the directories before (`..` is opened from the handle and checked against them) | as on Linux, with `O_RDONLY` (no `O_PATH`) |
+//! | Listed | the last directory opened again for listing, with `FILE_SHARE_DELETE` (the user may rename or delete it meanwhile), and `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` | `.` opened from the last handle with `O_RDONLY`, then `getdents64` | the same, `readdir` |
+//!
+//! **Cloud files** (a lead decision): a OneDrive (or other cloud files provider) placeholder
+//! directory is walked and listed like any directory. Listing it may make the provider fetch
+//! its entries, but only from the user's own provider account: never from a server that a
+//! program or a typed path chose. Every other reparse point that is not a link (a volume mount
+//! point is a link to a volume path, and refused as such) is refused.
 //!
 //! A FUSE file system is refused whatever it is (sshfs cannot be told from a local one). On
 //! macOS the type of a mount is known only once its root is open. Other Unix systems: no file
@@ -34,6 +42,29 @@ use std::path::{Component, Path, PathBuf};
 
 /// Symbolic links and junctions followed for one path at most.
 pub const MAX_LINK_HOPS: usize = 16;
+
+/// Names in a path, and still to walk once links added theirs, at most.
+pub const MAX_COMPONENTS: usize = 256;
+
+/// Steps of one walk at most: names looked at and directories opened.
+pub const MAX_WALK_STEPS: usize = 1024;
+
+/// What a walk may still do: its steps left, and whether its caller stopped it.
+struct Budget<'a> {
+    left: usize,
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl Budget<'_> {
+    /// One more step, unless the budget is spent or the caller stopped the walk.
+    fn step(&mut self) -> Option<()> {
+        if self.left == 0 || (self.stopped)() {
+            return None;
+        }
+        self.left -= 1;
+        Some(())
+    }
+}
 
 /// One step of a path still to walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,10 +96,12 @@ impl Iterator for LocalDirectory {
 }
 
 /// Opens `path` for listing when it is a local directory all the way (see the module
-/// documentation); `None` otherwise, and when it does not exist or is not absolute.
+/// documentation); `None` otherwise, when it does not exist or is not absolute, and when the
+/// walk is too long or `stopped` says so (asked before every step).
 #[must_use]
-pub fn open_local_directory(path: &Path) -> Option<LocalDirectory> {
-    sys::open(path).map(LocalDirectory)
+pub fn open_local_directory(path: &Path, stopped: &dyn Fn() -> bool) -> Option<LocalDirectory> {
+    let mut budget = Budget { left: MAX_WALK_STEPS, stopped };
+    sys::open(path, &mut budget).map(LocalDirectory)
 }
 
 /// The steps of a path after its root, when every one is a plain name or `..`.
@@ -82,7 +115,7 @@ fn steps<'path>(components: impl Iterator<Item = Component<'path>>) -> Option<Ve
             _ => return None,
         }
     }
-    Some(steps)
+    (steps.len() <= MAX_COMPONENTS).then_some(steps)
 }
 
 /// The root of an absolute path on a local fixed drive (`C:\`, also written `\\?\C:\`), and the
@@ -156,44 +189,53 @@ fn plain_name(_name: &OsStr) -> bool {
 #[cfg(windows)]
 mod sys {
     //! The walk on Windows: each directory on the way is opened as itself
-    //! (`FILE_FLAG_OPEN_REPARSE_POINT`) and held without `FILE_SHARE_DELETE` while the next one
-    //! is opened, so that none can be renamed or replaced by a link meanwhile.
+    //! (`FILE_FLAG_OPEN_REPARSE_POINT`) with traverse rights, and held without
+    //! `FILE_SHARE_DELETE` until the walk ends, so that none can be renamed or replaced by a link
+    //! meanwhile; the last one is opened again for listing.
 
     use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::fs::File;
     use std::os::windows::ffi::OsStringExt as _;
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;
     use std::path::{Path, PathBuf};
 
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-        GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_ID_BOTH_DIR_INFO, FileAttributeTagInfo,
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx,
     };
 
-    use super::{LocalEntry, MAX_LINK_HOPS, Step, local_root};
+    use super::{Budget, LocalEntry, MAX_COMPONENTS, MAX_LINK_HOPS, Step, local_root};
 
+    /// `FILE_TRAVERSE | FILE_READ_ATTRIBUTES`: what walking through a directory needs.
+    const TRAVERSE: u32 = 0x0020 | 0x0080;
     /// `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES`.
-    const ACCESS: u32 = 0x0001 | 0x0080;
+    const LIST: u32 = 0x0001 | 0x0080;
     /// `FILE_SHARE_READ | FILE_SHARE_WRITE`: not `FILE_SHARE_DELETE`.
-    const SHARE: u32 = 0x0001 | 0x0002;
+    const SHARE_PINNED: u32 = 0x0001 | 0x0002;
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+    const SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
     /// `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`.
     const FLAGS: u32 = 0x0200_0000 | 0x0020_0000;
     /// `FILE_ATTRIBUTE_DIRECTORY`, `FILE_ATTRIBUTE_REPARSE_POINT`.
     const DIRECTORY: u32 = 0x10;
     const REPARSE_POINT: u32 = 0x400;
+    /// The name-surrogate bit of a reparse tag: a symbolic link, a junction, a mount point.
+    const NAME_SURROGATE: u32 = 0x2000_0000;
     /// Bytes of directory entries read at a time (8-byte aligned, as the entries are).
     const BUFFER_WORDS: usize = 8 * 1024;
 
-    fn open_as_itself(path: &Path) -> Option<File> {
-        std::fs::OpenOptions::new()
-            .access_mode(ACCESS)
-            .share_mode(SHARE)
-            .custom_flags(FLAGS)
-            .open(path)
-            .ok()
+    /// `IO_REPARSE_TAG_CLOUD` and its sixteen variants `IO_REPARSE_TAG_CLOUD_1` … `_F`
+    /// (`0x9000x01A`): cloud files placeholders (see the module documentation).
+    fn cloud(tag: u32) -> bool {
+        tag & 0xFFFF_0FFF == 0x9000_001A
+    }
+
+    /// Whether a directory with these attributes (and reparse tag) is walked and listed.
+    fn plain_directory(attributes: u32, tag: u32) -> bool {
+        attributes & DIRECTORY != 0 && (attributes & REPARSE_POINT == 0 || cloud(tag))
     }
 
     /// What an opened name is.
@@ -202,31 +244,47 @@ mod sys {
         Link,
     }
 
-    fn look(path: &Path) -> Option<Opened> {
-        let file = open_as_itself(path)?;
-        let metadata = file.metadata().ok()?;
-        // A symbolic link or a junction (a name surrogate): followed by its target.
-        if metadata.file_type().is_symlink() {
+    fn look(path: &Path, access: u32, share: u32) -> Option<Opened> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(access)
+            .share_mode(share)
+            .custom_flags(FLAGS)
+            .open(path)
+            .ok()?;
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: `file` is open for the duration of the call, and `info` is writable storage
+        // of exactly the size passed, of the type this information class fills in.
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileAttributeTagInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        }
+        .ok()?;
+        let reparse = info.FileAttributes & REPARSE_POINT != 0;
+        if reparse && info.ReparseTag & NAME_SURROGATE != 0 {
             return Some(Opened::Link);
         }
-        // Any other reparse point (a cloud file placeholder, say) is not listed.
-        let attributes = metadata.file_attributes();
-        (attributes & DIRECTORY != 0 && attributes & REPARSE_POINT == 0)
-            .then_some(Opened::Directory(file))
+        plain_directory(info.FileAttributes, info.ReparseTag).then_some(Opened::Directory(file))
     }
 
-    fn open_root(root: &Path) -> Option<Vec<(PathBuf, File)>> {
-        match look(root)? {
+    fn open_root(root: &Path, budget: &mut Budget<'_>) -> Option<Vec<(PathBuf, File)>> {
+        budget.step()?;
+        match look(root, TRAVERSE, SHARE_PINNED)? {
             Opened::Directory(file) => Some(vec![(root.to_path_buf(), file)]),
             Opened::Link => None,
         }
     }
 
-    pub(super) fn open(path: &Path) -> Option<Listing> {
+    pub(super) fn open(path: &Path, budget: &mut Budget<'_>) -> Option<Listing> {
         let (root, mut rest): (PathBuf, VecDeque<Step>) = local_root(path)?;
-        let mut held = open_root(&root)?;
+        // Every directory of the path walked so far, held (at most `MAX_COMPONENTS` + 1).
+        let mut held = open_root(&root, budget)?;
         let mut hops = 0;
         while let Some(step) = rest.pop_front() {
+            budget.step()?;
             match step {
                 Step::Parent => {
                     if held.len() > 1 {
@@ -235,8 +293,13 @@ mod sys {
                 }
                 Step::Name(name) => {
                     let next = held.last()?.0.join(&name);
-                    match look(&next)? {
-                        Opened::Directory(file) => held.push((next, file)),
+                    match look(&next, TRAVERSE, SHARE_PINNED)? {
+                        Opened::Directory(file) => {
+                            if held.len() > MAX_COMPONENTS {
+                                return None;
+                            }
+                            held.push((next, file));
+                        }
                         Opened::Link => {
                             hops += 1;
                             if hops > MAX_LINK_HOPS {
@@ -246,16 +309,24 @@ mod sys {
                             // link's directory, and one with a root but no drive is on its drive.
                             let target = std::fs::read_link(&next).ok()?;
                             let (root, steps) = local_root(&held.last()?.0.join(target))?;
-                            held = open_root(&root)?;
+                            held = open_root(&root, budget)?;
                             for step in steps.into_iter().rev() {
                                 rest.push_front(step);
+                            }
+                            if rest.len() > MAX_COMPONENTS {
+                                return None;
                             }
                         }
                     }
                 }
             }
         }
-        let (_, file) = held.pop()?;
+        // The last directory again, for listing, while every directory on the way is still
+        // held; then they are let go.
+        budget.step()?;
+        let (last, _) = held.last()?;
+        let Opened::Directory(file) = look(last, LIST, SHARE_ALL)? else { return None };
+        drop(held);
         Some(Listing { file, buffer: vec![0; BUFFER_WORDS], at: None, restart: true, done: false })
     }
 
@@ -332,7 +403,6 @@ mod sys {
                     .chunks_exact(2)
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                     .collect();
-                let attributes = info.FileAttributes;
                 self.at = match info.NextEntryOffset {
                     0 => None,
                     next => Some(at + next as usize),
@@ -341,17 +411,31 @@ mod sys {
                 if name == "." || name == ".." {
                     continue;
                 }
-                let directory = attributes & DIRECTORY != 0 && attributes & REPARSE_POINT == 0;
+                // For a reparse point the entry's EA size field holds its reparse tag.
+                let directory = plain_directory(info.FileAttributes, info.EaSize);
                 return Some(LocalEntry { name, directory });
             }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cloud_placeholders_are_directories_and_other_reparse_points_are_not() {
+        for tag in [0x9000_001A, 0x9000_101A, 0x9000_F01A] {
+            assert!(plain_directory(DIRECTORY | REPARSE_POINT, tag), "{tag:#x}");
+        }
+        for tag in [0xA000_0003, 0xA000_000C, 0x8000_0013, 0x9000_001B] {
+            assert!(!plain_directory(DIRECTORY | REPARSE_POINT, tag), "{tag:#x}");
+        }
+        assert!(plain_directory(DIRECTORY, 0) && !plain_directory(0, 0));
     }
 }
 
 #[cfg(unix)]
 mod sys {
     //! The walk on Unix: from `/`, each name is looked at in the directory already open and
-    //! opened relative to it, never through a link.
+    //! opened relative to it, never through a link. Only the current directory's handle is
+    //! kept, with the device and inode of every directory before it.
 
     use std::collections::VecDeque;
     use std::ffi::{OsStr, OsString};
@@ -361,7 +445,8 @@ mod sys {
 
     use rustix::fs::{CWD, Dir, FileType, Mode, OFlags};
 
-    use super::{LocalEntry, MAX_LINK_HOPS, Step, local_root, steps};
+    use super::fs::Checks;
+    use super::{Budget, LocalEntry, MAX_COMPONENTS, MAX_LINK_HOPS, Step, local_root, steps};
 
     /// What a name in a directory is, as looked at without following or mounting anything.
     #[derive(Debug, Clone, Copy)]
@@ -375,36 +460,61 @@ mod sys {
         pub(super) automount: bool,
     }
 
-    const OPEN: OFlags =
+    /// How a directory on the way is opened: traverse rights only (`O_PATH`), where there is
+    /// such a thing.
+    #[cfg(target_os = "linux")]
+    const WALK: OFlags =
+        OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+    #[cfg(not(target_os = "linux"))]
+    const WALK: OFlags =
         OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
-    pub(super) fn open(path: &Path) -> Option<Listing> {
+    /// How the last directory is opened for listing (as `.` of its walked handle).
+    const LIST: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+    fn same(a: &Probe, b: &Probe) -> bool {
+        (a.dev, a.ino) == (b.dev, b.ino)
+    }
+
+    pub(super) fn open(path: &Path, budget: &mut Budget<'_>) -> Option<Listing> {
         let (_, mut rest): (PathBuf, VecDeque<Step>) = local_root(path)?;
-        let mut fs = super::fs::Checks::default();
-        let mut held = vec![open_root(&mut fs)?];
+        let mut fs = Checks::default();
+        let (mut current, root) = open_root(&mut fs, budget)?;
+        // The directories from the root to the current one (at most `MAX_COMPONENTS` + 1).
+        let mut chain = vec![root];
         let mut hops = 0;
         while let Some(step) = rest.pop_front() {
+            budget.step()?;
             match step {
                 Step::Parent => {
-                    if held.len() > 1 {
-                        held.pop();
+                    if chain.len() > 1 {
+                        // The directory before, from the current handle, checked against it.
+                        budget.step()?;
+                        let parent =
+                            rustix::fs::openat(&current, "..", WALK, Mode::empty()).ok()?;
+                        let opened = fs.probe_open(parent.as_fd())?;
+                        if !same(&opened, &chain[chain.len() - 2]) {
+                            return None;
+                        }
+                        chain.pop();
+                        current = parent;
                     }
                 }
                 Step::Name(name) => {
-                    let (parent, parent_probe) = held.last()?;
-                    let probe = fs.probe_name(parent.as_fd(), &name)?;
+                    let probe = fs.probe_name(current.as_fd(), &name)?;
                     if probe.kind == FileType::Symlink {
                         hops += 1;
                         if hops > MAX_LINK_HOPS {
                             return None;
                         }
-                        let target = rustix::fs::readlinkat(parent, name.as_os_str(), Vec::new())
+                        let target = rustix::fs::readlinkat(&current, name.as_os_str(), Vec::new())
                             .ok()?
                             .into_bytes();
                         let target = PathBuf::from(OsString::from_vec(target));
                         let steps = if target.has_root() {
                             let (_, steps) = local_root(&target)?;
-                            held.truncate(1);
+                            let (fd, root) = open_root(&mut fs, budget)?;
+                            (current, chain) = (fd, vec![root]);
                             steps
                         } else {
                             steps(target.components())?
@@ -412,31 +522,44 @@ mod sys {
                         for step in steps.into_iter().rev() {
                             rest.push_front(step);
                         }
+                        if rest.len() > MAX_COMPONENTS {
+                            return None;
+                        }
                         continue;
                     }
-                    if probe.kind != FileType::Directory || !fs.may_enter(parent_probe, &probe) {
-                        return None;
-                    }
-                    let fd =
-                        rustix::fs::openat(parent, name.as_os_str(), OPEN, Mode::empty()).ok()?;
-                    let opened = fs.probe_open(fd.as_fd())?;
-                    // The directory looked at is the one opened, and it is local.
-                    if (opened.dev, opened.ino) != (probe.dev, probe.ino)
-                        || !fs.opened_is_local(fd.as_fd())
+                    let parent = chain.last()?;
+                    if probe.kind != FileType::Directory
+                        || !fs.may_enter(parent, &probe)
+                        || chain.len() > MAX_COMPONENTS
                     {
                         return None;
                     }
-                    held.push((fd, opened));
+                    budget.step()?;
+                    let fd =
+                        rustix::fs::openat(&current, name.as_os_str(), WALK, Mode::empty()).ok()?;
+                    let opened = fs.probe_open(fd.as_fd())?;
+                    // The directory looked at is the one opened, and it is local.
+                    if !same(&opened, &probe) || !fs.opened_is_local(fd.as_fd()) {
+                        return None;
+                    }
+                    chain.push(opened);
+                    current = fd;
                 }
             }
         }
-        let (fd, _) = held.pop()?;
-        let dir = Dir::read_from(&fd).ok()?;
-        Some(Listing { dir, fd })
+        budget.step()?;
+        let listed = rustix::fs::openat(&current, ".", LIST, Mode::empty()).ok()?;
+        let opened = fs.probe_open(listed.as_fd())?;
+        if !same(&opened, chain.last()?) {
+            return None;
+        }
+        let dir = Dir::read_from(&listed).ok()?;
+        Some(Listing { dir, fd: listed })
     }
 
-    fn open_root(fs: &mut super::fs::Checks) -> Option<(OwnedFd, Probe)> {
-        let fd = rustix::fs::openat(CWD, "/", OPEN, Mode::empty()).ok()?;
+    fn open_root(fs: &mut Checks, budget: &mut Budget<'_>) -> Option<(OwnedFd, Probe)> {
+        budget.step()?;
+        let fd = rustix::fs::openat(CWD, "/", WALK, Mode::empty()).ok()?;
         let probe = fs.probe_open(fd.as_fd())?;
         fs.root_is_local(fd.as_fd(), &probe).then_some((fd, probe))
     }
@@ -466,12 +589,11 @@ mod sys {
                 }
                 let name = OsStr::from_bytes(bytes).to_owned();
                 let directory = match entry.file_type() {
-                    FileType::Unknown => rustix::fs::statat(
-                        &self.fd,
-                        name.as_os_str(),
-                        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-                    )
-                    .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory),
+                    // Looked at as the walk looks at a name (on Linux without mounting anything
+                    // or asking a server).
+                    FileType::Unknown => Checks::default()
+                        .probe_name(self.fd.as_fd(), &name)
+                        .is_some_and(|probe| probe.kind == FileType::Directory),
                     kind => kind == FileType::Directory,
                 };
                 return Some(LocalEntry { name, directory });
@@ -755,8 +877,12 @@ mod fs {
 mod tests {
     use super::*;
 
+    fn open(path: &Path) -> Option<LocalDirectory> {
+        open_local_directory(path, &|| false)
+    }
+
     fn names(path: &Path) -> Option<Vec<(String, bool)>> {
-        let mut found: Vec<(String, bool)> = open_local_directory(path)?
+        let mut found: Vec<(String, bool)> = open(path)?
             .map(|entry| (entry.name.to_string_lossy().into_owned(), entry.directory))
             .collect();
         found.sort();
@@ -774,8 +900,32 @@ mod tests {
         assert_eq!(names(&up).unwrap().len(), 2);
         assert!(names(&dir.path().join("file.txt")).is_none(), "not a directory");
         assert!(names(&dir.path().join("no such directory")).is_none());
-        assert!(open_local_directory(Path::new("relative")).is_none());
-        assert!(open_local_directory(Path::new("")).is_none());
+        assert!(open(Path::new("relative")).is_none());
+        assert!(open(Path::new("")).is_none());
+    }
+
+    #[test]
+    fn a_walk_is_bounded_and_stops_when_told() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(open_local_directory(dir.path(), &|| true).is_none(), "stopped before it began");
+        let asked = std::cell::Cell::new(0);
+        let listed = open_local_directory(dir.path(), &|| {
+            asked.set(asked.get() + 1);
+            false
+        });
+        assert!(listed.is_some());
+        assert!(asked.get() > dir.path().components().count(), "asked before every step");
+        // Too many names, even when `..` would bring the walk back.
+        let mut long = dir.path().to_path_buf();
+        for _ in 0..MAX_COMPONENTS {
+            long.push("..");
+        }
+        assert!(open(&long).is_none());
+        let mut fine = dir.path().to_path_buf();
+        for _ in 0..8 {
+            fine.push("..");
+        }
+        assert!(open(&fine).is_some(), "`..` stops at the root");
     }
 
     #[test]
@@ -811,9 +961,9 @@ mod tests {
         }
         let system = std::env::var("SystemDrive").expect("set on Windows");
         let root = format!("{system}\\");
-        assert!(open_local_directory(Path::new(&root)).is_some(), "the system drive is local");
+        assert!(open(Path::new(&root)).is_some(), "the system drive is local");
         let verbatim = format!(r"\\?\{root}");
-        assert!(open_local_directory(Path::new(&verbatim)).is_some());
+        assert!(open(Path::new(&verbatim)).is_some());
         assert!(!plain_name(OsStr::new("NUL.txt")) && !plain_name(OsStr::new("lpt1")));
         assert!(plain_name(OsStr::new("null")) && plain_name(OsStr::new("com10")));
     }

@@ -83,6 +83,11 @@ const MAX_HISTORY_ITEMS: usize = 32;
 /// `truncated`.
 const HISTORY_GRACE: Duration = Duration::from_millis(20);
 
+/// The share of a completion's deadline the kernel has before Console starts gathering path
+/// names too *(tunable)*: two thirds, so a kernel that answers late still leaves path items
+/// in the reply.
+const KERNEL_SHARE: f64 = 2.0 / 3.0;
+
 fn now_answer(answer: Answer) -> Outcome {
     Outcome::Now(answer, Next::Continue)
 }
@@ -734,9 +739,9 @@ struct Asked {
 
 /// Answers one `complete` within its deadline (spec §4.8). The kernel is asked, and Console's
 /// earlier commands are read meanwhile. When the kernel answers in time, its items are followed
-/// by the earlier commands read by then (or within [`HISTORY_GRACE`]). Otherwise path names are
-/// gathered too, in what is left of the deadline, and follow the earlier commands; the path
-/// scan never runs while the kernel will answer. What Console's own completions found when
+/// by the earlier commands read by then (or within [`HISTORY_GRACE`]). Path names are gathered
+/// only when the kernel will not answer, or has not by [`KERNEL_SHARE`] of the deadline, in the
+/// time left: a late kernel's reply still has them. What Console's own completions found when
 /// their time was up is what the reply holds, `truncated` when they were cut short.
 async fn answer_completion(
     reply: ReplySlot,
@@ -745,26 +750,38 @@ async fn answer_completion(
     deadline: Duration,
     asked: Asked,
 ) {
-    let end = Instant::now() + deadline;
+    let start = Instant::now();
+    let end = start + deadline;
     let mut history_read = {
         let (store, text) = (asked.store.clone(), text.clone());
         tokio::spawn(async move { store.read(move |store| history_items(store, &text)).await })
     };
+    let scan = Arc::new(Scan::default());
+    let mut scanning = None;
     let kernel = match asked.host {
         Some(host) => {
-            let (reply, answer) = oneshot::channel();
+            let (reply, mut answer) = oneshot::channel();
             if host.send(HostRequest::Complete { text: text.clone(), reply }).is_err() {
                 Err(KernelCompletion::Unavailable)
             } else {
-                match tokio::time::timeout_at(end, answer).await {
-                    Ok(Ok(reply)) if reply.completions.kernel == KernelCompletion::Answered => {
+                let paths_from = start + deadline.mul_f64(KERNEL_SHARE);
+                let answered = match tokio::time::timeout_at(paths_from, &mut answer).await {
+                    Ok(answered) => Some(answered),
+                    Err(_) => {
+                        // Late so far: path names from now on, while the kernel may still answer.
+                        scanning = start_scan(&asked, &text, &scan);
+                        tokio::time::timeout_at(end, &mut answer).await.ok()
+                    }
+                };
+                match answered {
+                    Some(Ok(reply)) if reply.completions.kernel == KernelCompletion::Answered => {
                         Ok(reply.completions)
                     }
-                    Ok(Ok(reply)) => Err(reply.completions.kernel),
+                    Some(Ok(reply)) => Err(reply.completions.kernel),
                     // The host connection broke meanwhile.
-                    Ok(Err(_)) => Err(KernelCompletion::Unavailable),
+                    Some(Err(_)) => Err(KernelCompletion::Unavailable),
                     // Late: the answer is dropped when it comes (by its `req`).
-                    Err(_) => Err(KernelCompletion::TimedOut),
+                    None => Err(KernelCompletion::TimedOut),
                 }
             }
         }
@@ -772,29 +789,23 @@ async fn answer_completion(
     };
     let completions = match kernel {
         Ok(completions) => {
+            scan.stop();
             let grace = (Instant::now() + HISTORY_GRACE).min(end);
             let (history, history_cut) = history_by(&mut history_read, grace).await;
             with_history(completions, history, history_cut, &text)
         }
         Err(kernel) => {
             // The kernel will not answer: path names, in what is left of the deadline, unless
-            // the surface's last scan still runs.
-            let scan = Arc::new(Scan::default());
-            let slot = (Instant::now() < end).then(|| asked.scans.take(asked.surface)).flatten();
-            let scanning = slot.map(|slot| {
-                let (scan, text, cwd) = (Arc::clone(&scan), text.clone(), asked.cwd.clone());
-                tokio::task::spawn_blocking(move || {
-                    // The surface may scan again once this one has ended, stopped or not.
-                    let _slot = slot;
-                    paths::scan(&text, cwd.as_ref(), &scan)
-                })
-            });
+            // they are being gathered already or the surface's last scan still runs.
+            if scanning.is_none() && Instant::now() < end {
+                scanning = start_scan(&asked, &text, &scan);
+            }
             let (history, history_cut) = history_by(&mut history_read, end).await;
             let finished = match scanning {
                 Some(scanning) => match tokio::time::timeout_at(end, scanning).await {
                     Ok(Ok(finished)) => finished,
                     Ok(Err(_)) => true,
-                    // It stops at its next name; what it found so far is used.
+                    // It stops at its next step; what it found so far is used.
                     Err(_) => false,
                 },
                 // The surface's last scan still runs, or no time was left.
@@ -812,6 +823,20 @@ async fn answer_completion(
     let _ = reply.reply(message(request_id, answer));
 }
 
+/// Starts the surface's path scan on a blocking thread, unless its last one still runs.
+fn start_scan(
+    asked: &Asked,
+    text: &CompletionRequest,
+    scan: &Arc<Scan>,
+) -> Option<tokio::task::JoinHandle<bool>> {
+    let slot = asked.scans.take(asked.surface)?;
+    let (scan, text, cwd) = (Arc::clone(scan), text.clone(), asked.cwd.clone());
+    Some(tokio::task::spawn_blocking(move || {
+        // The surface may scan again once this one has ended, stopped or not.
+        let _slot = slot;
+        paths::scan(&text, cwd.as_ref(), &scan)
+    }))
+}
 /// The earlier commands the read found by `until`, and whether it was cut off then. A read cut
 /// off is abandoned: not queued yet, or answering into the void, it holds no place in the
 /// store's queue for longer than its read.
