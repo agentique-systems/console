@@ -65,8 +65,9 @@ use crate::hub::{SharedHub, lock};
 ///
 /// A registered host whose session the store records as ended waits for an acknowledgement
 /// that a daemon which died after storing the end never sent: it is released
-/// (`hosts::release`), so that it exits. A registered host whose session the store does not
-/// know is left alone.
+/// (`hosts::release`), so that it exits, when that ends no kernel. A host whose kernel still
+/// runs (a session the daemon recorded as lost), and one whose session the store does not
+/// know, are left alone and logged.
 pub async fn resume_at_start(hub: &SharedHub, registry: &Path, live: Vec<KernelSessionRecord>) {
     match hosts::discover(registry).await {
         Ok(found) => resume(hub, &found, live).await,
@@ -162,8 +163,8 @@ async fn resume(
 }
 
 /// Releases the hosts in `registered` whose sessions the store records as ended, each in a
-/// task of its own (`hosts::release`); a host whose session the store does not know is left
-/// alone.
+/// task of its own (`hosts::release`, which ends no kernel); a host whose session the store
+/// does not know is left alone.
 async fn release_ended(hub: &SharedHub, registered: Vec<KernelSessionId>) {
     if registered.is_empty() {
         return;
@@ -195,7 +196,7 @@ async fn release_ended(hub: &SharedHub, registered: Vec<KernelSessionId>) {
         }
         Err(_) => return,
     };
-    for id in registered.iter().filter(|id| !known.iter().any(|(known, ..)| known == *id)) {
+    for id in registered.iter().filter(|id| !known.iter().any(|(other, ..)| other == *id)) {
         tracing::warn!(
             kernel_session = %id,
             "a session host is registered for a kernel session the store does not know; it is \
@@ -206,11 +207,17 @@ async fn release_ended(hub: &SharedHub, registered: Vec<KernelSessionId>) {
         let identity = context.identity.clone();
         tokio::spawn(async move {
             match hosts::release::release(kernel, &identity, stored).await {
-                Ok(how) => tracing::info!(
+                Ok(how) if how.let_go() => tracing::info!(
                     kernel_session = %kernel,
                     how = %how.as_str(),
                     "{}",
                     hosts::release::RELEASED
+                ),
+                Ok(how) => tracing::warn!(
+                    kernel_session = %kernel,
+                    how = %how.as_str(),
+                    "{}",
+                    hosts::release::LEFT_ALONE
                 ),
                 Err(error) => tracing::warn!(
                     kernel_session = %kernel,

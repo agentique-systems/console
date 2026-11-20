@@ -10,7 +10,9 @@
 //!   that build's daemon starts, and like any session host it holds that build in use while it
 //!   runs (`console_platform::builds`). It serves Full-level launches and plays the kernel itself:
 //!   `kernel_hello`, and for every `submit_run` the run's start, one line `ran: <text>`, and its
-//!   end with status 0. It keeps every reliable message until a daemon has acknowledged it and
+//!   end with status 0; except the run `read`, which stays running and prints `got: <text>` for
+//!   every text `input` above the last input sequence number applied, until the text is `end`.
+//!   It keeps every reliable message until a daemon has acknowledged it and
 //!   resends the rest to the next daemon (`docs/protocols/host.md` "Reliability"), sends output
 //!   only within the daemon's credit, and exits once the end of its session is acknowledged. A
 //!   message that host protocol 1.0 does not have (`complete`) ends it with an error: a daemon
@@ -26,6 +28,7 @@ use std::str::FromStr as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use console_domain::ids::{KernelSessionId, RunId};
+use console_domain::input::InputEvent;
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, TerminalSize};
 use console_domain::output::{LogicalLine, StyledText};
 use console_domain::run::RunStatus;
@@ -194,9 +197,10 @@ struct OldHost {
     channel: Channel,
     kernel_session: KernelSessionId,
     launched: bool,
-    /// The run handed to the kernel last. Runs end as they start: none is ever in progress
-    /// between two messages of a daemon.
+    /// The run handed to the kernel last.
     last_run: Option<RunId>,
+    /// The `read` run in progress, and the lines it printed.
+    reading: Option<(RunId, u64)>,
     /// The sequence number of the session's last reliable message, once queued.
     exit_seq: Option<u64>,
     /// The session ended before it was launched: nothing to acknowledge.
@@ -214,6 +218,7 @@ impl OldHost {
             kernel_session,
             launched: false,
             last_run: None,
+            reading: None,
             exit_seq: None,
             abandoned: false,
             next_seq: 1,
@@ -233,7 +238,7 @@ impl OldHost {
             launched: self.launched,
             next_seq: self.next_seq,
             size: TerminalSize::clamped(80, 24),
-            run: None,
+            run: self.reading.map(|(run, _)| run),
             last_input_seq: self.last_input_seq,
         }
     }
@@ -348,14 +353,15 @@ impl OldHost {
                     }
                 }
                 HostCommand::SubmitRun { run, text } => self.submit(run, &text)?,
-                HostCommand::Input { seq, .. } => {
-                    self.last_input_seq = self.last_input_seq.max(seq);
+                HostCommand::Input { run, seq, event } => {
                     daemon.input_consumed += len;
+                    self.input(run, seq, &event)?;
                 }
                 HostCommand::Terminate | HostCommand::Kill => {
                     if !self.launched {
                         self.abandoned = true;
                     } else if self.exit_seq.is_none() {
+                        self.reading = None;
                         self.push(&HostEvent::KernelExited {
                             exit: KernelExit::Code(0),
                             at: now(),
@@ -370,26 +376,70 @@ impl OldHost {
         Ok(())
     }
 
-    /// Runs a command at once: its start, one line, its end.
+    /// Runs a command: its start, then one line and its end at once, or (`read`) nothing more
+    /// until its input ends it.
     fn submit(&mut self, run: RunId, text: &str) -> Result<(), String> {
         if self.last_run == Some(run) {
             // Repeated by a daemon after a reconnect: never run twice.
             return Ok(());
         }
+        if self.reading.is_some() {
+            return Err("submit_run while a run is in progress".into());
+        }
         if self.exit_seq.is_some() {
             return Ok(());
         }
-        let at = now();
         self.last_run = Some(run);
-        self.push(&HostEvent::RunStarted { run, at, cwd: None, type_ahead_discarded: 0 });
-        let text = format!("ran: {text}");
+        self.push(&HostEvent::RunStarted { run, at: now(), cwd: None, type_ahead_discarded: 0 });
+        if text == "read" {
+            self.reading = Some((run, 0));
+            return Ok(());
+        }
+        self.print(run, 0, format!("ran: {text}"))?;
+        self.finish(run);
+        Ok(())
+    }
+
+    /// An input event: applied when it is for the `read` run and above the last number
+    /// applied (host.md "Resume after a daemon restart"), dropped otherwise.
+    fn input(&mut self, run: RunId, seq: u64, event: &InputEvent) -> Result<(), String> {
+        let Some((reading, lines)) = self.reading else { return Ok(()) };
+        if reading != run || seq <= self.last_input_seq {
+            return Ok(());
+        }
+        self.last_input_seq = seq;
+        if let InputEvent::Text(text) = event {
+            if text == "end" {
+                self.reading = None;
+                self.finish(run);
+            } else {
+                self.print(run, lines, format!("got: {text}"))?;
+                self.reading = Some((run, lines + 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// One line of output of `run`, at `first_line`.
+    fn print(&mut self, run: RunId, first_line: u64, text: String) -> Result<(), String> {
         let cells = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
         let line = StyledText::plain(text).map_err(|error| error.to_string())?;
         let lines = vec![LogicalLine::segment(line, cells, false)];
-        self.push(&HostEvent::Output { stream: OutputStream::Run(run), first_line: 0, lines, at });
-        let status = RunStatus::Succeeded;
-        self.push(&HostEvent::RunFinished { run, at, status, cwd: None, interactive: false });
+        let at = now();
+        self.push(&HostEvent::Output { stream: OutputStream::Run(run), first_line, lines, at });
         Ok(())
+    }
+
+    /// The end of `run`, with status 0.
+    fn finish(&mut self, run: RunId) {
+        let status = RunStatus::Succeeded;
+        self.push(&HostEvent::RunFinished {
+            run,
+            at: now(),
+            status,
+            cwd: None,
+            interactive: false,
+        });
     }
 
     /// Sends what the daemon may have now: returned input credit, then the reliable messages it

@@ -15,7 +15,7 @@
 //! * [`supervisor`] — the task that serves one kernel session's host for the kernel manager
 //!   (`crate::notebook::kernels`): start, connect, resume, relay, reconnect.
 //! * [`release`] — letting the host of a session the store records as ended exit (a daemon
-//!   that died between storing the end and acknowledging it).
+//!   that died between storing the end and acknowledging it), never by ending a kernel.
 //!
 //! The session host's own tests use [`link`] and [`connection`] as their test daemon.
 

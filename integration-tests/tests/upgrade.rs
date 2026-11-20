@@ -24,7 +24,10 @@ use console_domain::completion::CompletionRequest;
 use console_domain::document::{CellKind, Document, SystemNotice};
 use console_domain::env::ExecEnv;
 use console_domain::ids::{KernelSessionId, RunId};
-use console_domain::kernel::{KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec};
+use console_domain::input::InputEvent;
+use console_domain::kernel::{
+    KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, LostReason,
+};
 use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
@@ -39,6 +42,7 @@ use console_integration_tests::os;
 use console_integration_tests::runner::{self, Scenario};
 use console_platform::builds::{self, Build};
 use console_platform::registry::registration_path;
+use console_protocol::Channel;
 use console_protocol::client::pb;
 use console_protocol::common::handshake::ClientKind;
 use console_protocol::common::{ErrorCode, WireId};
@@ -47,7 +51,7 @@ fn main() {
     let scenarios: &[Scenario] = &[
         ("scenario_r_kernels_survive_a_daemon_crash_and_an_upgrade", scenario_r),
         ("a_newer_daemon_adopts_the_hosts_of_the_previous_host_protocol", previous_protocol),
-        ("a_newer_daemon_releases_the_host_of_a_session_its_store_ended", ended_host),
+        ("a_newer_daemon_leaves_the_running_host_of_a_session_its_store_ended", ended_host),
     ];
     runner::main(scenarios)
 }
@@ -82,13 +86,20 @@ fn program(name: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// Installs a build named `name` of this checkout's daemon, with `host` as its `console-host`.
-fn install(root: &Path, name: &str, installed: u64, host: &Path) -> anyhow::Result<Build> {
+/// Installs a build named `name` of this checkout's daemon for `channel`, with `host` as its
+/// `console-host`.
+fn install(
+    root: &Path,
+    channel: &Channel,
+    name: &str,
+    installed: u64,
+    host: &Path,
+) -> anyhow::Result<Build> {
     let files = [
         (consoled_program()?, PathBuf::from(exe("consoled"))),
         (host.to_path_buf(), PathBuf::from(exe("console-host"))),
     ];
-    Ok(builds::install(root, name, installed, &files)?)
+    Ok(builds::install(root, name, channel, installed, &files)?)
 }
 
 /// A Raw-level kernel that prints `tick 0`, `tick 1`, … until it is ended.
@@ -321,7 +332,7 @@ fn collected_once_unused(build: &Build, current: &Build) -> anyhow::Result<()> {
     })?;
     let mut last = None;
     let removed = eventually("the older build is removed", || {
-        last = Some(builds::collect_older(current));
+        last = Some(builds::collect_older(current, current.channel()));
         !build.dir().exists()
     });
     removed.with_context(|| format!("the last collection: {last:?}"))?;
@@ -363,10 +374,11 @@ fn scenario_r() -> anyhow::Result<()> {
     let install_root = tempfile::tempdir()?;
     let root = install_root.path().join("builds");
     let host = program("console-host")?;
-    let old = install(&root, "r-old", 1, &host)?;
-    let new = install(&root, "r-new", 2, &host)?;
     let launch = tick_kernel()?;
     with_harness("r", |harness| {
+        let channel = harness.channel().clone();
+        let old = install(&root, &channel, "r-old", 1, &host)?;
+        let new = install(&root, &channel, "r-new", 2, &host)?;
         let seeded: Vec<Seeded> =
             (0..KERNELS).map(|_| seed(harness, launch.clone())).collect::<Result<_, _>>()?;
 
@@ -459,23 +471,26 @@ fn scenario_r() -> anyhow::Result<()> {
 }
 
 /// Spec §6.8 "Daemon upgrade: the new daemon reconnects to existing hosts (it supports the
-/// previous host protocol version)", host.md "Connection".
+/// previous host protocol version)", host.md "Connection", "Resume after a daemon restart".
 ///
 /// The previous build's session host speaks host protocol 1.0 only (`it-upgrade`, installed as
-/// that build's `console-host`). That build's daemon starts a Full-level kernel on it and runs
-/// a command; it is killed, and the next client, of the current build, starts the current
-/// daemon. It adopts the 1.0 host: the kernel is the same session, a command runs on it and
-/// is numbered after the first, a completion request is answered without asking the kernel
-/// (a 1.0 host has no `complete`; the old host would end with an error), and the kernel ends
-/// when the user ends it.
+/// that build's `console-host`). That build's daemon starts a Full-level kernel on it, runs a
+/// command, and starts a run that reads input, which gets one line of input. The daemon is
+/// killed, and the next client, of the current build, starts the current daemon. It adopts the
+/// 1.0 host: the kernel is the same session, the reading run is still running and gets the
+/// next line of input with a higher input number (one the host applies), a command runs and is
+/// numbered after the others, a completion request is answered without asking the kernel (a
+/// 1.0 host has no `complete`; the old host would end with an error), and the kernel ends when
+/// the user ends it.
 fn previous_protocol() -> anyhow::Result<()> {
     const SCENARIO: &str = "a_newer_daemon_adopts_the_hosts_of_the_previous_host_protocol";
     let install_root = tempfile::tempdir()?;
     let root = install_root.path().join("builds");
-    let previous = install(&root, "p-previous", 1, &program("it-upgrade")?)?;
-    let current = install(&root, "p-current", 2, &program("console-host")?)?;
     let launch = LaunchSpec { level: KernelLevel::Full, args: Vec::new(), ..tick_kernel()? };
     with_harness("prev", |harness| {
+        let channel = harness.channel().clone();
+        let previous = install(&root, &channel, "p-previous", 1, &program("it-upgrade")?)?;
+        let current = install(&root, &channel, "p-current", 2, &program("console-host")?)?;
         let seeded = seed(harness, launch)?;
         let (mut daemon, client) = ChildDaemon::start(harness, &previous)?;
         let (listening, _) = serving(harness, &client)?;
@@ -492,6 +507,9 @@ fn previous_protocol() -> anyhow::Result<()> {
             connections_at(harness, listening, info.id, "1.0") >= 1
         })?;
         let first = run_command(&client, &seeded, info.id, "first")?;
+        let reading = client.submit_command(seeded.document, "read")?.id;
+        wait_kernel(&client, info.id, "reading", |s| s == KernelState::Busy(reading))?;
+        let before = typed(&client, reading, "before", 1)?;
         drop(client);
 
         daemon.kill()?;
@@ -501,8 +519,13 @@ fn previous_protocol() -> anyhow::Result<()> {
         eventually("the current daemon adopts the 1.0 host", || {
             connections_at(harness, listening, info.id, "1.0") >= 1
         })?;
-        let adopted = wait_kernel(&client, info.id, "idle", |s| s == KernelState::Idle)?;
+        let adopted =
+            wait_kernel(&client, info.id, "reading", |s| s == KernelState::Busy(reading))?;
         ensure!(adopted.level == KernelLevel::Full, "{adopted:?}");
+        let after = typed(&client, reading, "after", 2)?;
+        ensure!(after > before, "input numbers go on across the adoption: {before}, {after}");
+        client.input(reading, &InputEvent::Text("end".into()))?;
+        wait_kernel(&client, info.id, "idle", |s| s == KernelState::Idle)?;
         let second = run_command(&client, &seeded, info.id, "second")?;
         let asked = CompletionRequest { before: "ran".into(), after: String::new() };
         client.complete(seeded.surface, &asked, 0).context("completion")?;
@@ -515,36 +538,60 @@ fn previous_protocol() -> anyhow::Result<()> {
         harness.stop()?;
 
         let document = stored_document(harness, seeded.document)?;
-        for (run, number, text) in [(first, 1, "first"), (second, 2, "second"), (third, 3, "third")]
-        {
+        let expected = [
+            (first, 1, vec!["ran: first".to_owned()]),
+            (reading, 2, vec!["got: before".to_owned(), "got: after".to_owned()]),
+            (second, 3, vec!["ran: second".to_owned()]),
+            (third, 4, vec!["ran: third".to_owned()]),
+        ];
+        for (run, number, text) in expected {
             let record = document.run(run).context("the run is stored")?;
             ensure!(record.execution_number == Some(number), "{record:?}");
             ensure!(record.status == RunStatus::Succeeded, "{record:?}");
             let lines = stored_lines(harness, OutputSource::Run(run))?;
-            ensure!(lines == [format!("ran: {text}")], "{lines:?}");
+            ensure!(lines == text, "{lines:?}");
         }
-        none_lost(&document)
+        none_lost(&document)?;
+        println!(
+            "previous protocol: adopted at host protocol 1.0; input numbers {before} before \
+             and {after} after the adoption; runs numbered 1 to 4"
+        );
+        Ok(())
     })
 }
 
-/// Spec §6.8, host.md "End of a session": a host whose session the store records as ended
-/// waits for an acknowledgement that a daemon which died after storing the end never sent;
-/// the next daemon releases it, so that it exits and its build becomes unused.
+/// Types `text` into the reading run of the old host and waits until it printed it as line
+/// `count` of the run; returns the input's sequence number.
+fn typed(client: &Client, run: RunId, text: &str, count: usize) -> anyhow::Result<u64> {
+    let seq = client.input(run, &InputEvent::Text(text.to_owned()))?;
+    eventually("the program got the input", || {
+        served_lines(client, OutputSource::Run(run)).is_ok_and(|lines| {
+            lines.len() == count && lines.last() == Some(&format!("got: {text}"))
+        })
+    })?;
+    Ok(seq)
+}
+
+/// Spec §6.8, §10.4, host.md "End of a session": the next daemon looks at the registered host
+/// of a session its store records as ended, and never ends a kernel to let it go.
 ///
 /// The previous build's daemon starts a Full-level kernel on the 1.0 test host and is killed.
-/// The store is then given what such a daemon would have stored: the session's end. The
-/// current daemon, started by the next client, does not reconnect to the session (it is not
-/// live); it releases the registered host: the host's kernel still runs here, so it is killed,
-/// the host exits and unregisters, and the session stays as the store recorded it. (A host
-/// whose kernel had ended is let go without `kill`: `consoled::hosts::release` tests.)
+/// The store is then given the session's end, as a daemon that recorded the session as ended
+/// on its own judgement (lost) would have stored it, while its kernel still runs. The current
+/// daemon, started by the next client, does not reconnect to the session (it is not live) and
+/// does not end its kernel: it leaves the host alone and says so. The host keeps running and
+/// stays registered, its build stays in use, and the session stays as the store recorded it.
+/// The test then ends the host itself. (A host whose session had ended is let go:
+/// `consoled::hosts::release` tests.)
 fn ended_host() -> anyhow::Result<()> {
-    const SCENARIO: &str = "a_newer_daemon_releases_the_host_of_a_session_its_store_ended";
+    const SCENARIO: &str = "a_newer_daemon_leaves_the_running_host_of_a_session_its_store_ended";
     let install_root = tempfile::tempdir()?;
     let root = install_root.path().join("builds");
-    let previous = install(&root, "e-previous", 1, &program("it-upgrade")?)?;
-    let current = install(&root, "e-current", 2, &program("console-host")?)?;
     let launch = LaunchSpec { level: KernelLevel::Full, args: Vec::new(), ..tick_kernel()? };
     with_harness("ended", |harness| {
+        let channel = harness.channel().clone();
+        let previous = install(&root, &channel, "e-previous", 1, &program("it-upgrade")?)?;
+        let current = install(&root, &channel, "e-current", 2, &program("console-host")?)?;
         let seeded = seed(harness, launch)?;
         let (mut daemon, client) = ChildDaemon::start(harness, &previous)?;
         let info = start_kernel(&client, seeded.surface)?;
@@ -559,7 +606,7 @@ fn ended_host() -> anyhow::Result<()> {
         drop(client);
         daemon.kill()?;
 
-        let ended = KernelState::Ended(KernelExit::Code(0));
+        let lost = KernelState::Lost(LostReason::HostLost);
         {
             let mut store = console_store::Store::open(&store_root(harness))?;
             let mut record = store
@@ -567,7 +614,7 @@ fn ended_host() -> anyhow::Result<()> {
                 .into_iter()
                 .find(|record| record.info.id == info.id)
                 .context("the kernel session is stored")?;
-            record.info.state = ended;
+            record.info.state = lost;
             record.ended_at = Some(Timestamp(record.started_at.0 + 1));
             let mut txn = store.begin()?;
             txn.update_kernel_session(&record)?;
@@ -577,28 +624,34 @@ fn ended_host() -> anyhow::Result<()> {
         let client = autostarting(harness, &current)?;
         let (listening, _) = serving(harness, &client)?;
         let kernel = info.id.to_string();
-        let mut released = None;
-        eventually("the current daemon releases the host", || {
-            released = harness
+        let mut left = None;
+        eventually("the current daemon looked at the host", || {
+            left = harness
                 .log()
                 .lines()
                 .skip(listening + 1)
-                .filter(|line| line.contains(consoled::hosts::release::RELEASED))
+                .filter(|line| line.contains(consoled::hosts::release::LEFT_ALONE))
                 .find(|line| field(line, "kernel_session") == Some(kernel.as_str()))
                 .map(str::to_owned);
-            released.is_some()
+            left.is_some()
         })?;
-        let released = released.unwrap_or_default();
-        ensure!(field(&released, "how") == Some("killed"), "{released}");
+        let left = left.unwrap_or_default();
+        ensure!(field(&left, "how") == Some("still-running"), "{left}");
         ensure!(connections_at(harness, listening, info.id, "1.0") == 0, "it was not adopted");
+        // Well after the grace: the kernel still runs.
+        std::thread::sleep(consoled::hosts::release::RELEASE_GRACE);
         let registration = registration_path(&registry_dir(harness), info.id);
-        eventually("the released host unregisters", || !registration.exists())?;
+        ensure!(registration.exists(), "the host is still registered");
+        ensure!(builds::in_use(&previous)?, "the host still runs from its build");
+        let ended = HostsGuard::new(harness).end_all();
+        ensure!(ended == 1, "the host the test ended: {ended}");
         collected_once_unused(&previous, &current)?;
         drop(client);
         harness.stop()?;
         let store = console_store::Store::open(&store_root(harness))?;
         let kept = store.kernel_sessions()?.into_iter().find(|record| record.info.id == info.id);
-        ensure!(kept.as_ref().map(|record| record.info.state) == Some(ended), "{kept:?}");
+        ensure!(kept.as_ref().map(|record| record.info.state) == Some(lost), "{kept:?}");
+        println!("ended host: left alone while its kernel ran ({left})");
         Ok(())
     })
 }

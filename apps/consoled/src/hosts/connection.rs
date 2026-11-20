@@ -253,7 +253,10 @@ pub fn spawn_host(command: &HostCommandLine) -> Result<Spawned, SpawnError> {
 /// Every session host registered in `dir` whose endpoint is served, in no particular order
 /// (spec §6.3, §10.4: how a restarted daemon finds its hosts). A missing directory holds none.
 /// Files that are not registrations, or whose name does not match the kernel session they
-/// name, are skipped with a warning.
+/// name, are skipped with a warning. A registration that cannot be read is read again with a
+/// growing pause (a scanner may hold a file that was just written); one that still cannot be
+/// read fails the discovery ([`RegistryError::Io`]), so that it is never taken for a host that
+/// is gone: the caller tries again later.
 ///
 /// A registration whose endpoint answers [`IpcError::NotRunning`] is stale and is deleted: its
 /// host crashed, or the registry outlived a reboot (on Windows it lives in the data directory,
@@ -278,12 +281,19 @@ pub async fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
     for entry in entries {
         let path = entry.map_err(io_error)?.path();
         let Some(named) = kernel_session_of(&path) else { continue };
-        match Registration::read(&path) {
-            Ok(registration) if registration.kernel_session == named => {
+        match read_registration(&path).await {
+            Ok(Some(registration)) if registration.kernel_session == named => {
                 registered.push(registration);
             }
-            Ok(_) => tracing::warn!(path = %path.display(), "a registration names another session"),
-            Err(error) => tracing::warn!(path = %path.display(), %error, "skipped a registration"),
+            Ok(Some(_)) => {
+                tracing::warn!(path = %path.display(), "a registration names another session");
+            }
+            // Removed meanwhile: its host unregistered.
+            Ok(None) => {}
+            Err(error @ RegistryError::Malformed(_)) => {
+                tracing::warn!(path = %path.display(), %error, "skipped a registration");
+            }
+            Err(error) => return Err(error),
         }
     }
     let mut found = Vec::with_capacity(registered.len());
@@ -311,6 +321,34 @@ pub async fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
         }
     }
     Ok(found)
+}
+
+/// How often a registration that cannot be read is read again, and the first pause before it
+/// is *(tunable)*: pauses of 10, 20, 40, … ms, about 0.6 s in all.
+const READ_TRIES: u32 = 6;
+const READ_PAUSE: Duration = Duration::from_millis(10);
+
+/// Reads the registration at `path`, again with a growing pause while it cannot be read.
+/// `Ok(None)` when it is gone.
+async fn read_registration(path: &Path) -> Result<Option<Registration>, RegistryError> {
+    let mut pause = READ_PAUSE;
+    let mut tries = 0;
+    loop {
+        match Registration::read(path) {
+            Ok(registration) => return Ok(Some(registration)),
+            Err(RegistryError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(RegistryError::Io { .. }) if tries < READ_TRIES => {
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+                tries += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +404,19 @@ mod tests {
         assert!(!registration_path(&dir, stale.kernel_session).exists(), "deleted");
         assert!(registration_path(&dir, running.kernel_session).exists(), "kept");
         assert_eq!(discover(&dir).await.unwrap(), vec![running]);
+    }
+
+    /// A registration that cannot be read (here: a directory under its name) is not taken for
+    /// a host that is gone: the discovery fails, and the caller tries again later.
+    #[tokio::test]
+    async fn a_registration_that_cannot_be_read_fails_the_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("hosts").join("t");
+        std::fs::create_dir_all(dir.join(format!("{}.host", KernelSessionId::new()))).unwrap();
+        match discover(&dir).await {
+            Err(RegistryError::Io { .. }) => {}
+            other => panic!("expected the discovery to fail, got {other:?}"),
+        }
     }
 
     #[test]

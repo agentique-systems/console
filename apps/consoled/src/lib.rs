@@ -30,8 +30,9 @@
 //! and starts its session hosts from that same directory, so the hosts of an older build keep
 //! their own binaries after a newer daemon has adopted them (it serves the hosts of the
 //! previous host protocol version, `console_protocol::host::DAEMON_SUPPORTED`). For as long as
-//! it runs it holds its build in use; once it serves, it removes the builds installed before
-//! its own that no program uses any more ([`log_message::BUILDS_COLLECTED`]). Run from a
+//! it runs it holds its build in use; once it serves, it removes the builds of its channel
+//! installed before its own that no program uses any more ([`log_message::BUILDS_COLLECTED`]).
+//! Run from a
 //! directory that is no build (a cargo target directory) it does neither. Its `LISTENING`
 //! line names its build (`build=`, `none` outside a build directory).
 //!
@@ -384,10 +385,10 @@ fn host_program() -> anyhow::Result<PathBuf> {
     Ok(dir.join(format!("console-host{}", std::env::consts::EXE_SUFFIX)))
 }
 
-/// Removes the builds installed before `current` that no program uses (spec §6.8: "old
-/// versions are garbage-collected when unused"), and logs what it did.
-fn collect_older_builds(current: &builds::Build) {
-    match builds::collect_older(current) {
+/// Removes the builds of `channel` installed before `current` that no program uses (spec
+/// §6.8: "old versions are garbage-collected when unused"), and logs what it did.
+fn collect_older_builds(current: &builds::Build, channel: &Channel) {
+    match builds::collect_older(current, channel) {
         Ok(collected) => {
             for (name, why) in &collected.failed {
                 tracing::warn!(build = %name, %why, "an older build could not be removed");
@@ -483,9 +484,9 @@ fn serve_channel(
             log_message::LISTENING
         );
         if let Some(held) = &build {
-            let current = held.build().clone();
+            let (current, channel) = (held.build().clone(), channel.clone());
             // Off the I/O thread: removing a directory can take a while.
-            tokio::task::spawn_blocking(move || collect_older_builds(&current));
+            tokio::task::spawn_blocking(move || collect_older_builds(&current, &channel));
         }
         seam::resume_at_start(&hub, &registry, live).await;
         Ok(Some(server::serve(listener, hub, signals, control).await))

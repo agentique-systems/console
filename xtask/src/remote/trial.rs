@@ -28,15 +28,15 @@
 //! An interrupted download leaves only the `.partial` folder. The command runs nothing of the
 //! package on the local PC.
 //!
-//! **Layout (spec §6.8 "Binaries are installed at versioned paths").** `try\` is the install
-//! root of the trial builds: each package is a build directory `try\<run>\`, named by its run
-//! and carrying the build marker (`console_platform::builds`, [`BUILD_MARKER`]). Started with
-//! the line `README.txt` gives, every trial build uses the same release channel, [`CHANNEL`],
-//! and the same data folder, `try\data`: a newer trial build's daemon adopts the shell sessions
-//! of an older one, whose session hosts keep running their own binaries, and it removes the
-//! folders of older trial builds that nothing runs from any more. Nothing touches another
-//! Console, a development instance on the `dev` channel included (spec §6.8: each channel has
-//! its own endpoint, lock, and data directory).
+//! The package uses a release channel of its own, `try-<run>`, and keeps its data in its own
+//! folder when started with the line `README.txt` gives, so it never touches another Console, a
+//! development instance on the `dev` channel included (spec §6.8: each channel has its own
+//! endpoint, lock, and data directory).
+//!
+//! **A build directory (spec §6.8).** Each package carries the build marker
+//! (`console_platform::builds`, [`BUILD_MARKER`]) naming the trial's own channel: its daemon
+//! and session hosts hold the folder in use while they run, and the daemon collects only older
+//! builds of its own channel, so no trial build ever removes another one's folder.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -78,22 +78,20 @@ pub const MAX_FILES: usize = 64;
 /// The most bytes a package may hold.
 pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-/// The release channel of every trial build: its own endpoint, lock, and data (spec §6.8),
-/// shared by the trial builds so that a newer one adopts an older one's sessions.
-pub const CHANNEL: &str = "try";
+/// The release channel of a trial build: `try-<run>`, its own endpoint, lock, and data
+/// (spec §6.8).
+pub fn channel(run_id: &str) -> String {
+    format!("try-{run_id}")
+}
 
-/// The data folder of the trial builds, below their install root.
-pub const DATA_DIR: &str = "data";
-
-/// The marker of a build directory (`console_platform::builds::MARKER`): written into every
-/// package, it makes the package a versioned build directory, which its programs hold in use
-/// while they run and a newer build's daemon removes once nothing runs from it (spec §6.8).
+/// The marker of a build directory (`console_platform::builds::MARKER`), written into every
+/// package.
 pub const BUILD_MARKER: &str = "console-build";
 
-/// The text of the build marker (`console_platform::builds::marker_text`): its format, and
-/// when the build was installed here, which orders the builds.
-pub fn build_marker(installed: u64) -> String {
-    format!("console-build 1\ninstalled {installed}\n")
+/// The text of the build marker (`console_platform::builds::marker_text`, format 2): the
+/// release channel the build is installed for, and when it was installed here.
+pub fn build_marker(channel: &str, installed: u64) -> String {
+    format!("console-build 2\nchannel {channel}\ninstalled {installed}\n")
 }
 
 /// Runs `cargo xtask remote try`; returns the exit code of the build (0 when the package is
@@ -211,20 +209,21 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         subject: &subject,
         built_at: clock::now(),
         dir: &target,
-        data_dir: &root.join(DATA_DIR),
         entries: &list.entries,
     };
-    let taken = Taken { readme: &readme(&notes), installed: notes.built_at };
+    let marker = build_marker(&channel(&run_id), notes.built_at);
+    let taken = Taken { readme: &readme(&notes), marker: &marker };
     take_package(&partial, &target, &list.entries, &Allowed::pinned(), &taken)
         .with_context(|| format!("the package of {run_id} is not taken"))?;
     let summary = format!(
         "try {run_id}: {} files verified against the list SSM reported, in {}\n\
-         start: & {} --channel {CHANNEL} --data-dir {}\n\
+         start: & {} --channel {} --data-dir {}\n\
          (see README.txt there for how to stop it; nothing was started)\n",
         list.entries.len(),
         target.display(),
         ps_quote(&target.join("console.exe").display().to_string()),
-        ps_quote(&root.join(DATA_DIR).display().to_string()),
+        channel(&run_id),
+        ps_quote(&target.join("data").display().to_string()),
     );
     print!("{summary}");
     fs::write(dir.join("summary.txt"), &summary)?;
@@ -654,14 +653,14 @@ fn remove_retrying(path: &Path) -> anyhow::Result<()> {
 pub struct Taken<'a> {
     /// The text of `README.txt`.
     pub readme: &'a str,
-    /// When the build was installed here (seconds since the epoch), for its build marker.
-    pub installed: u64,
+    /// The text of the build marker ([`build_marker`]).
+    pub marker: &'a str,
 }
 
 /// Takes a downloaded package: [`verify`] the files in `partial`, write `SHA256SUMS` (from
-/// `entries`), the notes, and the build marker, and rename `partial` to `target`: only then
-/// is it a build directory under its name, complete. If anything fails, `partial` is deleted
-/// (see [`remove_retrying`]) and nothing is at `target`.
+/// `entries`), the notes, and the build marker, and rename `partial` to `target`: only then is
+/// it a build directory under its name, complete. If anything fails, `partial` is deleted (see
+/// [`remove_retrying`]) and nothing is at `target`.
 pub fn take_package(
     partial: &Path,
     target: &Path,
@@ -674,7 +673,7 @@ pub fn take_package(
         let list: String = entries.iter().map(|e| format!("{}  {}\n", e.sha256, e.path)).collect();
         fs::write(partial.join(package::MANIFEST), list)?;
         fs::write(partial.join(README), taken.readme)?;
-        fs::write(partial.join(BUILD_MARKER), build_marker(taken.installed))?;
+        fs::write(partial.join(BUILD_MARKER), taken.marker)?;
         if target.exists() {
             bail!("{} exists already", target.display());
         }
@@ -692,7 +691,7 @@ pub fn take_package(
 
 /// What the notes of a package say.
 pub struct Notes<'a> {
-    /// The run ID (names the build's folder).
+    /// The run ID (names the folder and the channel).
     pub run_id: &'a str,
     /// The full commit ID that was built (from the list SSM reported).
     pub commit: &'a str,
@@ -702,8 +701,6 @@ pub struct Notes<'a> {
     pub built_at: u64,
     /// The package's folder.
     pub dir: &'a Path,
-    /// The data folder of the trial builds (`DATA_DIR` beside the packages).
-    pub data_dir: &'a Path,
     /// The list of its files (all checked).
     pub entries: &'a [Entry],
 }
@@ -711,7 +708,7 @@ pub struct Notes<'a> {
 /// The text of `README.txt`: what the build is, how to start, stop, and remove it.
 pub fn readme(notes: &Notes<'_>) -> String {
     let dir = notes.dir.display().to_string();
-    let data = notes.data_dir.display().to_string();
+    let channel = channel(notes.run_id);
     let mut files = String::from(
         "  console.exe        the application (its window)\n\
          \x20 consoled.exe       the daemon; the application starts it when none is running\n\
@@ -735,8 +732,8 @@ pub fn readme(notes: &Notes<'_>) -> String {
         package::MANIFEST
     ));
     files.push_str(&format!(
-        "  {BUILD_MARKER:<18} marks this folder as one build of Console; its programs hold it\n\
-         \x20                    in use while they run\n"
+        "  {BUILD_MARKER:<18} marks this folder as one build of Console for its channel; its\n\
+         \x20                    programs hold it in use while they run\n"
     ));
     format!(
         "Console trial build {run}\n\
@@ -750,18 +747,13 @@ pub fn readme(notes: &Notes<'_>) -> String {
          {files}\
          \n\
          Start (in PowerShell)\n\
-         \x20 & {console} --channel {CHANNEL} --data-dir {data_quoted}\n\
+         \x20 & {console} --channel {channel} --data-dir {data}\n\
          \n\
-         \x20 Only this line uses the release channel of the trial builds, {CHANNEL}, and keeps\n\
-         \x20 what they store in {data}, apart from any other Console (a development\n\
-         \x20 instance on the dev channel included). Every trial build started this way shares\n\
-         \x20 that channel and that folder. While the engine (consoled) of an older trial build\n\
-         \x20 runs, a newer trial build's window works with it; when no engine runs, the newer\n\
-         \x20 build's engine starts and takes over the shell sessions that are still running, which\n\
-         \x20 keep running from the older build's folder. An engine that starts removes the folders\n\
-         \x20 of older trial builds that nothing runs from any more. Started any other way (a\n\
-         \x20 double-click on console.exe, or without these options), it runs on the stable channel\n\
-         \x20 with Console's default per-user data folder, as an installed Console would.\n\
+         \x20 Only this line uses the trial's own release channel, {channel}, and keeps what it\n\
+         \x20 stores in the folder \"data\" here, apart from any other Console (a development\n\
+         \x20 instance on the dev channel included). Started any other way (a double-click on\n\
+         \x20 console.exe, or without these options), it runs on the stable channel with Console's\n\
+         \x20 default per-user data folder, as an installed Console would.\n\
          \n\
          Stop\n\
          \x20 Close the window. By default the daemon ends by itself 10 minutes after its last\n\
@@ -770,13 +762,13 @@ pub fn readme(notes: &Notes<'_>) -> String {
          \x20 Get-Process console, consoled, console-host -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith({prefix}, 'OrdinalIgnoreCase') }} | Stop-Process\n\
          \n\
          Remove\n\
-         \x20 Stop it, then delete this folder. What the trial builds stored is in {data}.\n",
+         \x20 Stop it, then delete this folder.\n",
         run = notes.run_id,
         commit = notes.commit,
         subject = notes.subject,
         date = clock::format_utc(notes.built_at),
         console = ps_quote(&format!("{dir}\\console.exe")),
-        data_quoted = ps_quote(&data),
+        data = ps_quote(&format!("{dir}\\data")),
         prefix = ps_quote(&format!("{dir}\\")),
     )
 }
@@ -799,20 +791,24 @@ mod tests {
 
     #[test]
     fn the_channel_is_the_trials_own_and_a_valid_channel_name() {
+        let name = channel("20261119-101500-ab12");
+        assert_eq!(name, "try-20261119-101500-ab12");
         // console_protocol::Channel: at most 32 bytes of a-z, 0-9, '-', not starting with '-'.
-        assert!(CHANNEL.len() <= 32);
-        assert!(CHANNEL.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
-        for installed in ["stable", "preview", "dev"] {
-            assert_ne!(CHANNEL, installed);
-        }
+        assert!(name.len() <= 32);
+        assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        assert_ne!(name, "dev");
     }
 
-    /// `console_platform::builds`: the marker's name and text, and a run ID is a build name
-    /// (ASCII letters, digits, `.`, `_`, `-`, not starting with `.`).
+    /// `console_platform::builds`: the marker's name and text (format 2, with the trial's own
+    /// channel), and a run ID is a build name (ASCII letters, digits, `.`, `_`, `-`, not
+    /// starting with `.`).
     #[test]
-    fn a_package_is_a_build_directory_named_by_its_run() {
+    fn a_package_is_a_build_directory_of_its_own_channel() {
         assert_eq!(BUILD_MARKER, "console-build");
-        assert_eq!(build_marker(1_794_769_445), "console-build 1\ninstalled 1794769445\n");
+        assert_eq!(
+            build_marker(&channel("r"), 1_794_769_445),
+            "console-build 2\nchannel try-r\ninstalled 1794769445\n"
+        );
         let run = clock::new_id();
         assert!(!run.starts_with('.') && run.len() <= 64, "{run}");
         assert!(run.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')));
@@ -967,7 +963,7 @@ mod tests {
             self.root.path().join("r")
         }
         fn take(&self) -> anyhow::Result<()> {
-            let taken = Taken { readme: "notes\n", installed: 7 };
+            let taken = Taken { readme: "notes\n", marker: "marker\n" };
             take_package(&self.partial(), &self.target(), &self.entries, &self.allowed, &taken)
         }
     }
@@ -1016,7 +1012,7 @@ mod tests {
         let list = fs::read_to_string(target.join(package::MANIFEST)).unwrap();
         assert_eq!(parse_manifest(&list).unwrap(), fixture.entries);
         assert_eq!(fs::read_to_string(target.join(README)).unwrap(), "notes\n");
-        assert_eq!(fs::read_to_string(target.join(BUILD_MARKER)).unwrap(), build_marker(7));
+        assert_eq!(fs::read_to_string(target.join(BUILD_MARKER)).unwrap(), "marker\n");
         // The real pins are the ConPTY pins and the pinned runtime.
         let pinned = Allowed::pinned();
         assert_eq!(pinned.conpty[0].1, console_pty::pin::X64.dll_sha256);
@@ -1116,34 +1112,27 @@ mod tests {
             subject: "a change",
             built_at: 1_794_769_445,
             dir: Path::new(r"C:\Users\x\AppData\Local\console-dev\try\20261119-101500-ab12"),
-            data_dir: Path::new(r"C:\Users\x\AppData\Local\console-dev\try\data"),
             entries: &entries,
         };
         let text = readme(&notes);
         let dir_text = r"C:\Users\x\AppData\Local\console-dev\try\20261119-101500-ab12";
-        let data_text = r"C:\Users\x\AppData\Local\console-dev\try\data";
         assert!(text.starts_with("Console trial build 20261119-101500-ab12\n"));
         assert!(text.contains(&format!("commit {COMMIT} (\"a change\")")));
         assert!(text.contains("2026-11-15T19:04:05Z"));
         assert!(text.contains(&format!(
-            "  & '{dir_text}\\console.exe' --channel try --data-dir '{data_text}'\n"
+            "  & '{dir_text}\\console.exe' --channel try-20261119-101500-ab12 --data-dir '{dir_text}\\data'\n"
         )));
-        assert!(text.contains("Only this line uses the release channel of the trial builds, try"));
-        assert!(text.contains("Every trial build started this way shares"));
-        assert!(text.contains("takes over the shell sessions that are still running"));
-        assert!(
-            text.contains("removes the folders\n  of older trial builds that nothing runs from")
-        );
-        assert!(text.contains("  console-build      marks this folder as one build of Console"));
-        assert!(text.contains("(a\n  double-click on console.exe"));
+        assert!(text.contains("Only this line uses the trial's own release channel"));
+        assert!(text.contains("a double-click on\n  console.exe"));
         assert!(
             text.contains(
-                "runs on the stable channel\n  with Console's default per-user data folder"
+                "runs on the stable channel with Console's\n  default per-user data folder"
             )
         );
         assert!(text.contains(&format!("$_.Path.StartsWith('{dir_text}\\', 'OrdinalIgnoreCase')")));
         assert!(text.contains("| Stop-Process\n"));
         assert!(text.contains("  vcruntime140.dll   Microsoft Visual C++ runtime library"));
+        assert!(text.contains("  console-build      marks this folder as one build of Console"));
         assert!(text.contains("delete this folder"));
         // A quote in the folder's name cannot end the PowerShell string it is in.
         let quoted = Notes { dir: Path::new(r"C:\Users\o'neil\try\r"), ..notes };
