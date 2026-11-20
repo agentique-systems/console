@@ -208,6 +208,9 @@ function RunCommand([string] $command, [int] $seconds = 60) {
 # The tail of every log this run produced: the window's, and the daemon's and its hosts' under
 # the data directory (spec §10.1 "Logs").
 function DumpLogs {
+  try {
+    if ($script:win) { [Console]::Out.WriteLine("daemon status: " + (ById 'console.status-bar.daemon').Current.Name) }
+  } catch { }
   $files = @()
   $files += Get-ChildItem -Path (Join-Path $Out 'logs') -File -ErrorAction SilentlyContinue
   $files += Get-ChildItem -Path $DataDir -Recurse -File -Include '*.log', '*.txt' -ErrorAction SilentlyContinue
