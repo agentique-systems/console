@@ -565,7 +565,7 @@ fn git_bash_takes_a_paste_after_a_resize_once_woken() {
         let (mut failed, mut redrawn) = (0u32, 0u32);
         for _ in 0..runs {
             n += 1;
-            let cols = if n % 2 == 0 { 100 } else { 60 };
+            let cols = if n.is_multiple_of(2) { 100 } else { 60 };
             session.pty.resize(PtySize::new(cols, 30)).expect("resize");
             quiet(&session, Duration::from_millis(150));
             if woken {
