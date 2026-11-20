@@ -281,6 +281,11 @@ pub(crate) struct Resolved<'a> {
     pub base_layout_key: Option<char>,
     /// The physical key as a USB HID usage on the Keyboard/Keypad page.
     pub physical: Option<u16>,
+    /// The character the key produces with Shift on the client's layout (C-2.2), where the
+    /// client sent it: never a control character.
+    pub shifted: Option<char>,
+    /// The key's Windows virtual-key code (C-2.2), where the client sent it: 1 to 254.
+    pub windows_vk: Option<u16>,
 }
 
 impl<'a> Resolved<'a> {
@@ -317,6 +322,10 @@ impl<'a> Resolved<'a> {
             raw_text,
             base_layout_key: event.physical.and_then(physical::base_char),
             physical: event.physical,
+            // `InputEvent::validate` holds them to this already; an event that was not
+            // validated cannot widen what the encoder writes.
+            shifted: event.shifted.filter(|c| !c.is_control()),
+            windows_vk: event.windows_vk.filter(|vk| (1..=domain::MAX_WINDOWS_VK).contains(vk)),
         })
     }
 

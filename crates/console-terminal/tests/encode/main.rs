@@ -11,10 +11,9 @@
 //! - *win32-input-mode*: microsoft/terminal,
 //!   `doc/specs/#4999 - Improved keyboard handling in Conpty.md`.
 //!
-//! Events are the contract's (`console_domain::input`, C-2.0). It carries no shifted character
-//! for a key: a Control or Alt combination with Shift on a key that is not a letter has no
-//! character to report but the key's own, and the cases that need one are not here (see the
-//! work-package report, "Contract change requests").
+//! Events are the contract's (`console_domain::input`). Since C-2.2 a key event may carry the
+//! character its key produces with Shift and its Windows virtual key; the tests that use them
+//! say so, and every other event leaves them out, as a client without them does.
 
 #![allow(missing_docs)]
 

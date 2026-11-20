@@ -161,11 +161,12 @@ fn codes(r: &Resolved<'_>) -> Option<(u16, u16, bool)> {
                 .physical
                 .and_then(physical::pc_key)
                 .or_else(|| physical::us_usage(c).and_then(physical::pc_key));
-            let vk = if c.is_ascii_alphanumeric() {
+            let vk = match r.windows_vk {
+                // The client's layout's own code (C-2.2).
+                Some(vk) => vk,
                 // Letters and digits keep their own code on every layout.
-                u16::from(c.to_ascii_uppercase() as u8)
-            } else {
-                pc.map_or(0, |pc| pc.vk)
+                None if c.is_ascii_alphanumeric() => u16::from(c.to_ascii_uppercase() as u8),
+                None => pc.map_or(0, |pc| pc.vk),
             };
             Some((vk, pc.map_or(0, |pc| pc.scan), false))
         }

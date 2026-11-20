@@ -254,14 +254,19 @@ pub(crate) fn encode(
 }
 
 /// The shifted alternate of a character key: present "only if shift is also present in the
-/// modifiers", and only when it differs from the key itself. It is the upper case of a letter,
-/// or the single character the layout produced with Shift.
+/// modifiers", and only when it differs from the key itself. It is the character the client's
+/// layout gives the key with Shift (the event's own, C-2.2), so a key that is no letter has one
+/// also with Control held; without it, the upper case of a letter, or the single character the
+/// layout produced with Shift.
 fn shifted_key(r: &Resolved<'_>, c: char) -> Option<char> {
     if !r.mods.shift {
         return None;
     }
-    let upper = upper1(c);
-    (upper != c).then_some(upper).or(r.raw_text.and_then(single_char)).filter(|s| *s != c)
+    let guessed = || {
+        let upper = upper1(c);
+        (upper != c).then_some(upper).or(r.raw_text.and_then(single_char))
+    };
+    r.shifted.or_else(guessed).filter(|s| *s != c)
 }
 
 /// The associated text of a key event.

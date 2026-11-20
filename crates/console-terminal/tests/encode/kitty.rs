@@ -4,7 +4,7 @@
 //! Modifier keys and media keys are not keys of the contract (C-2.0), so their key numbers are
 //! not tested here (see the work-package report, "Contract change requests").
 
-use console_domain::input::{Key, Modifiers, NamedKey};
+use console_domain::input::{Key, KeyEvent, Modifiers, NamedKey};
 use console_terminal::Modes;
 use console_terminal::input::encode_text;
 use console_terminal::input::kitty_flags::{
@@ -400,6 +400,31 @@ fn alternate_keys() {
     // Functional keys have no alternates.
     check_str(&press(ESCAPE, S), &modes, "\x1b[27;2u");
     check_str(&press(UP, S), &modes, "\x1b[1;2A");
+}
+
+/// C-2.2: the shifted alternate is the layout's own character with Shift where the client sent
+/// it: also for a key that is no letter with Control held (which produces no text), and on a
+/// layout where it is not the upper case (Turkish `i` gives `İ`).
+#[test]
+fn the_events_shifted_character_is_the_shifted_alternate() {
+    let modes = flags(DISAMBIGUATE | REPORT_ALTERNATE_KEYS);
+    let with_shifted =
+        |event: KeyEvent, shifted: char| KeyEvent { shifted: Some(shifted), ..event };
+    check_str(&with_shifted(ch('=', C | S), '+'), &modes, "\x1b[61:43;6u");
+    check_str(&with_shifted(ch('2', C | S), '@'), &modes, "\x1b[50:64;6u");
+    check_str(&with_shifted(ch('i', C | S), 'İ'), &modes, "\x1b[105:304;6u");
+    // Only with Shift held, and only when it differs from the key.
+    check_str(&with_shifted(ch('=', C), '+'), &modes, "\x1b[61;5u");
+    check_str(&with_shifted(ch('=', C | S), '='), &modes, "\x1b[61;6u");
+    // With the base-layout key: `CSI code:shifted:base`.
+    let cyrillic = with_shifted(ch('с', C | S).with_physical(0x06), 'С');
+    check_str(&cyrillic, &modes, "\x1b[1089:1057:99;6u");
+    // Report-all-keys: a shifted text key gets the same alternate as from its text.
+    let all = flags(REPORT_ALL_KEYS | REPORT_ALTERNATE_KEYS);
+    check_str(&with_shifted(layout_key('2', '@', S), '@'), &all, "\x1b[50:64;2u");
+    // The legacy encoding does not use it.
+    let legacy = key(&ch('2', C | S), &flags(0));
+    check(&with_shifted(ch('2', C | S), '@'), &flags(0), legacy.as_deref());
 }
 
 #[test]

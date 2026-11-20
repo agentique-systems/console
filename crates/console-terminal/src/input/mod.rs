@@ -75,10 +75,10 @@
 //!     keys are reported. Caps Lock and Num Lock count as modifier keys (reported only when all
 //!     keys are); Scroll Lock is an ordinary functional key.
 //! 11. Associated text is reported for presses and repeats only, never with Control, Alt, or
-//!     Super held. The shifted alternate is the event's single-character text when Shift is
-//!     held (or the upper case of a letter; the event's own shifted character, C-2.2, is not
-//!     used yet); the base-layout alternate comes from the physical key, only when it differs
-//!     from the key.
+//!     Super held. The shifted alternate, when Shift is held, is the event's own shifted
+//!     character (C-2.2: the layout's character with Shift, so also with Control held);
+//!     without one, the upper case of a letter or the event's single-character text. The
+//!     base-layout alternate comes from the physical key, only when it differs from the key.
 //!
 //! **AltGr**
 //! 12. A key event with [`Modifiers::ALT_GRAPH`](console_domain::input::Modifiers::ALT_GRAPH)
@@ -94,10 +94,11 @@
 //!
 //! **win32-input-mode records**
 //! 13. The record is derived from the event (Microsoft Learn, "Virtual-Key Codes", and the
-//!     keyboard scan code set 1); the event's own Windows virtual key and shifted character
-//!     (C-2.2) are not used yet. The virtual key of a letter or digit is that character's
-//!     code; of another character key, the code the US layout gives the physical key; of a
-//!     named key, its fixed code. The scan code comes from the physical key (USB HID usage),
+//!     keyboard scan code set 1). The virtual key of a character key is the event's own
+//!     Windows virtual key (C-2.2) where the client sent it; otherwise that of a letter or
+//!     digit is that character's code, and of another character key the code the US layout
+//!     gives the physical key. A named key has its fixed code. The scan code comes from the
+//!     physical key (USB HID usage),
 //!     or for a character key without one from the US layout. `Uc` is the key's text, or with
 //!     Control the control character Windows produces (letters and `[ \ ]`; Space stays a
 //!     space). `Cs` carries the modifier sides, AltGr as left Control plus right Alt, the lock
