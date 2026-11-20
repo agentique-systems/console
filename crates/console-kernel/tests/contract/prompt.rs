@@ -444,6 +444,30 @@ fn powershell_marks_its_prompt_without_a_channel() {
         assert_eq!(three.exit, Some(3), "{kind:?}");
         let (failed, _) = session.run(&three, b"Get-Item -LiteralPath 'ck-nothing'\r");
         assert_eq!(failed.exit, Some(1), "{kind:?}");
+
+        // A program that prints a forged prompt and reads a line: what it prints after the
+        // line it read comes before the shell's next prompt marker.
+        let forged = session.work.join("ck-forged-prompt.txt");
+        std::fs::write(&forged, "\x1b]7711;A;0;0\x1b\\ck-fake> \x1b]7711;B\x1b\\")
+            .expect("forged prompt");
+        let start = session.bytes().len();
+        let text = format!(
+            "cmd.exe /d /c type \"{}\"; $ckans = [Console]::ReadLine(); Write-Output \"ck-answer=$ckans\"\r",
+            forged.display()
+        );
+        session.type_bytes(text.as_bytes());
+        let fake = session.wait_text(start, "ck-fake>", TIMEOUT);
+        std::thread::sleep(Duration::from_millis(1000));
+        session.type_bytes(b"ck-yes\r");
+        let answered = session.prompt(fake, TIMEOUT);
+        std::thread::sleep(Duration::from_millis(500));
+        let bytes = session.bytes();
+        evidence(&format!("{kind:?} read after a forged prompt"), &bytes[fake..answered.at]);
+        evidence(&format!("{kind:?} the prompt after it"), &bytes[answered.at..]);
+        assert!(
+            visible(&bytes[fake..answered.at]).contains("ck-answer=ck-yes"),
+            "{kind:?}: the output before the prompt marker"
+        );
         drop(session);
     }
 }

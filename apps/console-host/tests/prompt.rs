@@ -475,6 +475,19 @@ fn an_interrupt_ends_the_program_and_the_shell_keeps_its_state(kind: Kind) {
     note(kind, "done");
 }
 
+/// What each stream got, in order: evidence for K.md.
+fn evidence(daemon: &Daemon) {
+    for event in &daemon.events {
+        match event {
+            HostEvent::Output { stream, lines, .. } => {
+                let texts: Vec<&str> = lines.iter().map(|line| line.text.text()).collect();
+                println!("EVIDENCE {stream:?}: {texts:?}");
+            }
+            other => println!("EVIDENCE {other:?}"),
+        }
+    }
+}
+
 /// Lets `duration` pass while the test daemon goes on taking what the host sends, as a daemon
 /// does: one that stops reading stops the host's terminal output (spec §6.5), and then the
 /// console host's cursor-position query goes unanswered (K.md "Prompt level").
@@ -498,9 +511,10 @@ async fn type_line(daemon: &mut Daemon, run: RunId, text: &str) {
 /// Spec §4.5 rule 2, Scenario G (Git Bash): `(sleep 2; echo done) &` finishes at once and its
 /// output arrives as background output. Spec §4.4 item 4 (measured, K.md): a line typed into a
 /// program that reads none reaches the shell's prompt; Git Bash's and PowerShell's prompts drop
-/// it (and count it in the next run's start); cmd reads it at once, so its prompt never settles
-/// and the line runs as part of the run it was typed into. The next run, submitted the moment
-/// the first finished, has exactly its own output either way.
+/// it (and count it in the next run's start); cmd reads it after its prompt and runs it, as
+/// part of the run it was typed into when the read shows within the quiet period, otherwise as
+/// background output. The next run, submitted the moment the first finished, has exactly its
+/// own output either way.
 fn background_output_and_type_ahead(kind: Kind) {
     let Some(session) = Session::new(kind) else { return };
     runtime().block_on(async {
@@ -543,22 +557,14 @@ fn background_output_and_type_ahead(kind: Kind) {
             &format!("type_ahead_{kind:?}"),
             format!("discarded {discarded:?}, ran {typed_ran}"),
         );
-        // What each stream got, in order: evidence for K.md.
-        for event in &daemon.events {
-            match event {
-                HostEvent::Output { stream, lines, .. } => {
-                    let texts: Vec<&str> = lines.iter().map(|line| line.text.text()).collect();
-                    println!("EVIDENCE {stream:?}: {texts:?}");
-                }
-                other => println!("EVIDENCE {other:?}"),
-            }
-        }
+        evidence(&daemon);
         assert_eq!(
             lines(&daemon, next),
             ["ck-next"],
             "{kind:?}: the typed line is not in the next run\n{}",
             session.log()
         );
+        assert!(!lines(&daemon, next).iter().any(output), "{kind:?}: not in the next run");
         match kind {
             Kind::GitBash => {
                 let ran_in_part = everywhere(&daemon).iter().any(|line| line.contains("not found"));
@@ -571,10 +577,13 @@ fn background_output_and_type_ahead(kind: Kind) {
                 assert!(discarded.is_some_and(|n| n >= 1), "and counts it: {discarded:?}");
             }
             Kind::Cmd => {
-                assert!(
-                    lines(&daemon, sleeper).iter().any(output),
-                    "part of the run it was typed into"
-                );
+                // cmd reads it after its prompt: in the run it was typed into when that read
+                // shows within the quiet period, otherwise as background output. Either way it
+                // runs before the next run, and only once.
+                let mut seen = lines(&daemon, sleeper);
+                seen.extend(daemon.background());
+                let ran = seen.iter().filter(|line| output(line)).count();
+                assert_eq!(ran, 1, "{kind:?}: the typed-ahead line ran once, before the next run");
             }
         }
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
@@ -630,7 +639,10 @@ fn a_program_that_reads_after_a_forged_prompt_gets_nothing_typed(kind: Kind) {
             })
             .await;
             let output = lines(&daemon, run);
-            assert!(output.iter().any(|l| l.contains("ck-answer=ck-yes")), "{kind:?}: {output:?}");
+            if !output.iter().any(|l| l.contains("ck-answer=ck-yes")) {
+                evidence(&daemon);
+                panic!("{kind:?}: {output:?}\nhost log:\n{}", session.log());
+            }
             let cwd = directory(&daemon, run).expect("a directory");
             assert!(cwd.ends_with("work"), "{kind:?}: not the forged one: {}", cwd.display());
             let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;

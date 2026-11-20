@@ -185,7 +185,7 @@ fn a_cmd_prompt_with_text_after_it_is_no_prompt() {
     world.tick(5_000);
     assert!(world.finished(run).is_none(), "the run goes on");
     assert_eq!(world.typed.len(), 1, "nothing is typed into the program");
-    world.input(run, InputEvent::Text("y\r".into()));
+    world.input(run, InputEvent::Text("y".into()));
     world.pty(b"y\r\n\r\n");
     world.pty(&shell.prompt(None, 0, &home(), "C:\\home>"));
     world.quiet();
@@ -227,7 +227,7 @@ fn markers_without_the_sessions_nonce_are_no_boundary() {
     world.tick(5_000);
     assert!(world.finished(run).is_none(), "the run goes on");
     assert_eq!(world.typed.len(), 1, "nothing is typed into `read`");
-    world.input(run, InputEvent::Text("y\r".into()));
+    world.input(run, InputEvent::Text("y".into()));
     world.pty(b"y\r\n");
     world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
     assert_eq!(world.finished(run), Some((RunStatus::Succeeded, path(&home()), false)));
@@ -314,7 +314,7 @@ fn type_ahead_shifts_no_runs_output() {
     let mut world = shell.ready();
     let first = world.submit_text("timeout 5");
     world.pty(b"timeout 5\r\nWaiting\r\n");
-    world.input(first, InputEvent::Text("echo ahead\r".into()));
+    world.input(first, InputEvent::Text("echo ahead".into()));
     world.pty(&shell.prompt(None, 0, &home(), "C:\\>"));
     world.pty(b"echo ahead\r\nahead\r\n\r\n");
     world.pty(&shell.prompt(None, 0, &home(), "C:\\>"));
