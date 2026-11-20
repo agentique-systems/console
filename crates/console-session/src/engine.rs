@@ -526,6 +526,7 @@ impl Shown {
         shown >= text.len() && self.tail.iter().take(shown).skip(shown - text.len()).eq(text)
     }
 }
+
 /// What the live run's programs reported for display (spec §5.6): kept per run, sent with the
 /// screen updates when it changed.
 #[derive(Debug, Default)]
@@ -1686,6 +1687,7 @@ impl<S: VtScreen> Engine<S> {
         }
         fate
     }
+
     fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: Vec<common_pb::Line>) {
         use pb::output_stream::Stream;
         let stream = match stream {

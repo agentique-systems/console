@@ -940,21 +940,36 @@ the host side in `crates/console-session/src/engine_prompt.rs`. Tests: `tests/co
 `apps/console-host/tests/prompt.rs` and `full.rs` (through the host binary),
 `engine_prompt_tests.rs` (the engine).
 
-**Markers** (OSC 7711, no token, so unverified, spec §4.9): `A;STATUS;DISCARDED` first in every
-prompt (the status of the line before, empty for cmd; type-ahead the prompt dropped), the
-directory as OSC 9;9, `B` last in the prompt, and (Git Bash) `C` first in `PS0`.
+**Markers** (OSC 7711, no per-run token, so unverified, spec §4.9): `A;STATUS;DISCARDED;NONCE`
+first in every prompt (the status of the line before, empty for cmd; type-ahead the prompt
+dropped), the directory as OSC 9;9, `B;NONCE` last in the prompt, and (Git Bash) `C;NONCE`
+first in `PS0`. NONCE (32 hex digits) is made by the integration for the session and kept where
+no program the shell starts can read it (bash: variables never exported, which `PS1`/`PS0` only
+name, and `A` is made with allexport off; PowerShell: the global state); the host learns it
+from the first prompt and takes no marker without it as a boundary. cmd has none: its `PROMPT`
+is in every program's environment.
 
 | Shell | How the prompt is marked | Status | Echo of the typed line | Type-ahead |
 |---|---|---|---|---|
-| cmd.exe | `PROMPT` in the launch environment wraps the user's (default `$P$G`); `/k <dir>\console-init.cmd` sets code page 65001 | none (`Unknown`, §3.4) | the host compares: the first non-blank line after the typing that ends with the typed line | not dropped: a typed-ahead line runs as a command of its own (its output is background output) |
-| Git Bash | `--rcfile prompt.bash`: loads the user's files (login files when asked), `PROMPT_COMMAND` first keeps `$?`, last drops type-ahead and writes `A` and the directory (`cygpath -w`, only after a `cd`); `PS1` ends with `B`; `PS0` starts with `C`; bracketed paste on; `chcp.com 65001` once | `$?` | everything up to `C` | dropped and counted at the next prompt |
-| PowerShell (kernel did not start) | the kernel wraps the user's `prompt` (no channel, a closed one, or a language mode that forbids the kernel) | `$?` and a native program's `$LASTEXITCODE`, as for an end marker | as cmd (PSReadLine draws the line) | not dropped: the same prompt also serves a session at Raw level |
+| cmd.exe | `PROMPT` in the launch environment wraps the user's (default `$P$G`); `/k <System32>\chcp.com 65001` (Console's own text, no file) | none (`Unknown`, §3.4) | the run's output starts at the first line that ends with the typed line | read by cmd right after its prompt, which therefore never settles: the line runs as part of the run it was typed into |
+| Git Bash | `--rcfile prompt.bash`: loads the user's files (login files when asked), `PROMPT_COMMAND` first keeps `$?`, last drops type-ahead and makes `A` and the directory (`cygpath -w`, only after a `cd`); `PS1` starts with `A` and ends with `B`; `PS0` starts with `C`; bracketed paste on; `chcp.com 65001` once | `$?` | everything up to `C`; without `C` (a line bash did not run) only lines that end with the typed text | dropped and counted at the next prompt |
+| PowerShell (kernel did not start) | the kernel wraps the user's `prompt` (no channel, a closed one, or a language mode that forbids the kernel); the prompt text is made before `A` | `$?` and a native program's `$LASTEXITCODE`, as for an end marker | as cmd (PSReadLine draws the line) | dropped and counted, except after a kernel let go of a channel that ended (the session may be at Raw level) |
 
-**Submission.** At the shell's `B` only: one bracketed paste and Enter when the shell has
-bracketed paste on (Git Bash), otherwise one line and Enter at a time, each at the next prompt
-(cmd, PowerShell). `run_started` when the text is typed. A run that waits for the prompt is
-withdrawn by an interrupt (never typed).
-
+**Whose prompt, and when to type** (review round 1). A bash or PowerShell prompt counts at its
+`B` with the nonce. A cmd prompt counts once it has *settled*: `B` is the last shown text and
+the terminal shows nothing for 150 ms *(tunable)*; escape sequences (the console host's
+`CSI 6 n`, cursor moves) are not shown text. A run is typed only at a prompt that counts, after
+150 ms without shown text (after a bash or PowerShell prompt shown text restarts the wait; after
+a cmd prompt only the next prompt does): one bracketed paste and Enter when the shell has
+bracketed paste on (Git Bash), otherwise one line and Enter at a time, the next at the next
+prompt or at the continuation prompt (`More? `, `>> `) once that is the last shown text and the
+terminal is quiet. What the terminal shows from `A` is held: dropped with the prompt, output if
+`B` does not follow within 2 s *(tunable)* or a cmd prompt does not settle. A run whose `C`
+(bash) or echo (cmd, PowerShell) never came ends `Unknown`. `run_started` when the text is
+typed. A run that waits for the prompt is withdrawn by an interrupt (never typed). A prompt
+marked while a Full-level kernel starts no longer ends that start (a profile can print one); it
+is replayed once the host gives up on the kernel, and a shell with Prompt level to continue at
+gets the hello timeout also without a fallback run.
 **Evidence** (EC2 Windows Server 2025, pinned ConPTY, runs `20261120-024009-5dc0`,
 `20261120-025357-9fe9`):
 
@@ -989,21 +1004,28 @@ withdrawn by an interrupt (never typed).
 
 **Known differences at Prompt level** (beyond Full level's):
 
-* Boundaries and status are unverified: a program that prints a prompt marker ends its run
-  there (tested with a file printed by `type`/`cat`), and the next queued run is typed at the
-  forged `B`, into whatever reads the terminal then.
-* cmd: a line cmd continues (`(` … `)`, a trailing `^`) shows `More?` and no prompt: the run waits
-  until it is interrupted; `echo off` in a run hides the prompt and with it the markers; a cmd
-  started inside a run inherits `PROMPT` and its prompts end the run; a run that changes the
-  code page leaves it changed; Tab in the typed text completes file names, as typed.
+* Boundaries and status are unverified. bash and PowerShell: a program cannot forge a boundary
+  (the nonce), but anything that reads the shell's variables can. cmd: a prompt printed by a
+  program counts if it is the last thing shown before the program reads the terminal without
+  showing anything (`set /p x=` without a question): the next run is typed into that program.
+  A cmd started inside a run inherits `PROMPT`, and its settled prompt ends the run.
+* cmd: shown text at an idle prompt (a `start /b` program's output) holds the next run until
+  the next prompt, which only typing brings (an interrupt withdraws the waiting run); a partial
+  line typed ahead (no Enter) shows after the prompt, so the run it was typed into stays live
+  until the user ends the line or interrupts; `echo off` in a run hides the prompt and with it
+  the markers; a run that changes the code page leaves it changed; Tab in the typed text
+  completes file names, as typed.
+* Continued lines are typed at `More? `/`>> ` when that is the last shown text: a program the
+  first line started that asks with text ending in `More? `/`>> ` would get the next line.
 * Git Bash: a prompt framework that rewrites `PROMPT_COMMAND` order (bash-preexec's install)
   can move the kernel's first entry, so `$?` may be the framework's; a run that replaces
   `PROMPT_COMMAND` ends the marking. Type-ahead is dropped also in a session that fell back to
   Raw level (a rare path: the first prompt did not come in time).
-* PowerShell at Prompt level: a run that replaces `prompt` ends the marking; multi-line
-  constructs (`if {` on one line, `}` on the next) wait at `>>` like cmd's blocks.
+* PowerShell at Prompt level: a run that replaces `prompt` ends the marking. After a fallback,
+  the replayed prompt's directory is not taken (the launch's stays until the next prompt).
 * The echo rule (cmd, PowerShell): a typed line the shell shows differently (cmd's Tab
-  completion) is output, and so is everything after it. The live screen of such a run shows
-  the echoed line on its first row while the run is live (only its finished output drops it).
+  completion) never starts the run's output: the run ends `Unknown` with its output as
+  background output. The live screen of a run shows the echoed line on its first row while the
+  run is live (only its finished output drops it).
 * A Raw-level session that fell back from Prompt level keeps the shell's prompt markers; they
   are removed from its output and make no boundary.

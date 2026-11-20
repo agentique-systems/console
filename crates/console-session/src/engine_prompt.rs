@@ -232,14 +232,14 @@ impl Prompt {
         if !self.markers.nonce {
             return true;
         }
-        match (&self.nonce, nonce) {
-            (Some(known), Some(given)) => known.matches(given),
-            (None, Some(given)) if learn => {
-                self.nonce = Some(given.clone());
-                true
-            }
-            _ => false,
+        let Some(given) = nonce else { return false };
+        if let Some(known) = &self.nonce {
+            return known.matches(given);
         }
+        if learn {
+            self.nonce = Some(given.clone());
+        }
+        learn
     }
 
     /// An interrupt for `run` (spec §4.4 item 5, §6.7).
@@ -320,30 +320,22 @@ impl<S: VtScreen> Engine<S> {
     pub(super) fn prompt_marker(&mut self, marker: Option<Marker>) {
         let Mode::Prompt(prompt) = &mut self.mode else { return };
         let learn = prompt.phase == Phase::Starting;
+        let accepted = match &marker {
+            Some(Marker::Prompt { nonce, .. }) => prompt.accepts(nonce.as_ref(), learn),
+            Some(Marker::Input { nonce } | Marker::Execute { nonce }) => {
+                prompt.accepts(nonce.as_ref(), false)
+            }
+            _ => false,
+        };
         match marker {
-            Some(Marker::Prompt { exit, discarded, nonce }) => {
-                if prompt.accepts(nonce.as_ref(), learn) {
-                    self.prompt_starts(exit, discarded);
-                    return;
-                }
+            Some(Marker::Prompt { exit, discarded, .. }) if accepted => {
+                self.prompt_starts(exit, discarded);
             }
-            Some(Marker::Input { nonce }) => {
-                if prompt.accepts(nonce.as_ref(), false) {
-                    self.prompt_drawn();
-                    return;
-                }
-            }
-            Some(Marker::Execute { nonce }) => {
-                if prompt.accepts(nonce.as_ref(), false) {
-                    self.execute_marker();
-                    return;
-                }
-            }
-            _ => {}
+            Some(Marker::Input { .. }) if accepted => self.prompt_drawn(),
+            Some(Marker::Execute { .. }) if accepted => self.execute_marker(),
+            _ => tracing::debug!("a kernel marker that is no boundary was removed"),
         }
-        tracing::debug!("a kernel marker that is no boundary was removed");
     }
-
     /// A prompt marker: the shell starts drawing its prompt.
     fn prompt_starts(&mut self, exit: Option<i32>, discarded: u64) {
         // A prompt drawn before that did not end with its input marker, or a cmd prompt that
