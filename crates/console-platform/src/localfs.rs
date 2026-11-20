@@ -914,7 +914,8 @@ mod tests {
             false
         });
         assert!(listed.is_some());
-        assert!(asked.get() > dir.path().components().count(), "asked before every step");
+        let names = dir.path().components().filter(|c| matches!(c, Component::Normal(_))).count();
+        assert!(asked.get() >= names + 2, "asked before every step: the root, each name, the end");
         // Too many names, even when `..` would bring the walk back.
         let mut long = dir.path().to_path_buf();
         for _ in 0..MAX_COMPONENTS {
