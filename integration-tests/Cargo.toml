@@ -56,5 +56,11 @@ harness = false
 name = "kernels"
 harness = false
 
+# Full-level kernels (the default shell with its integration); they print SKIP while hosts
+# serve Raw-level kernels only.
+[[test]]
+name = "full_kernels"
+harness = false
+
 [lints]
 workspace = true

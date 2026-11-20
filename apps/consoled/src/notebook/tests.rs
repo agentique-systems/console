@@ -1117,7 +1117,7 @@ fn a_session_restored_from_the_store_resumes_where_the_store_is() {
     notebook.host_event(
         kernel,
         2,
-        HostEvent::RunStarted { run: one, at: Timestamp(5), cwd: None },
+        HostEvent::RunStarted { run: one, at: Timestamp(5), cwd: None, type_ahead_discarded: 0 },
         0,
         at(5),
     );
@@ -1195,7 +1195,7 @@ fn a_raw_session_restored_from_the_store_hands_nothing_over() {
     notebook.host_event(
         info.id,
         1,
-        HostEvent::RunStarted { run, at: Timestamp(3), cwd: None },
+        HostEvent::RunStarted { run, at: Timestamp(3), cwd: None, type_ahead_discarded: 0 },
         0,
         at(3),
     );

@@ -122,12 +122,14 @@ impl DurableOperations {
     }
 
     /// How many are remembered.
+    #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.loaded.len()
     }
 
     /// Whether none is.
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.loaded.is_empty()
