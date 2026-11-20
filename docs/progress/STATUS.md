@@ -37,10 +37,13 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 | M2-07 upgrade survival | reviews CHANGES_REQUIRED (never kill on release) → APPROVE_WITH_FOLLOWUPS; round 2 (discovery per registration) lead-checked; in `lead-int2`, gates pending |
 | M2-08 untrusted output, SSH | review APPROVE_WITH_FOLLOWUPS; round 2 done; in `lead-int2`, gates pending |
 | M2-09 M1 carry-overs | **merged** (834f743): deterministic serving test, §12.4 elevated peers refused, Apple cross-check scope, DECBKM |
-| M2-04 palette, M2-05 search, M2-11 flood speed, M2-12 clipboard and keys end to end | briefed; dispatch after `lead-int2` reaches main |
+| M2-05 search | reviews CHANGES_REQUIRED ×2 (indexing budget, robustness, page bound, index share) → accepted round 2; built on M2-11; in `lead-int3` |
+| M2-11 flood speed (credit on write, chunk v2 append in place) | review APPROVE_WITH_FOLLOWUPS → round 1 accepted; M-08 not measured yet; in `lead-int3` |
+| M2-12 clipboard and keys end to end | reviews CHANGES_REQUIRED ×3 (type-ahead allow, click hijack, activation click) → accepted round 3; in `lead-int3` |
+| M2-04 palette | briefed; dispatch when AWS is back (all GUI) |
 
-Integration branch `lead-int2` (worktree `.claude/worktrees/lead-int`) holds every finished package
-above merged together with the integration fixes; non-GUI clippy `-D warnings` and hygiene pass
+Integration branch `lead-int3` (worktree `.claude/worktrees/lead-int`; `lead-int2` plus M2-05, M2-11, M2-12)
+holds every finished package above merged together with the integration fixes; non-GUI clippy `-D warnings` and hygiene pass
 locally. **AWS SSO expired at ~10:15 on 2026-11-20**: the 4-run gate, the M2-03 desktop run and
 the M2-07 upgrade summaries wait for `aws sso login --profile agentique-lab`.
 
