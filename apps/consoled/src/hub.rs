@@ -829,6 +829,12 @@ impl Hub {
                     let _ = outlet.reply(frame);
                 }
                 Effect::Host { kernel, request } => {
+                    if matches!(request, HostRequest::Durable { .. })
+                        && let Some(core) = self.core.as_mut()
+                    {
+                        // The commit before it is durable: a flush that waited for it is due.
+                        core.notebook.durable_carried_out(kernel);
+                    }
                     let sent = self
                         .core
                         .as_ref()

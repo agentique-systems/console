@@ -106,6 +106,10 @@ const STORE_STAGE_BUDGET: u64 = 64_000_000;
 const MB: f64 = 1_000_000.0;
 /// Spec §1.5 M-08 target.
 const TARGET_MB_PER_S: f64 = 50.0;
+/// Spec §1.5 M-08: other surfaces stay within M-03 × 2, keystroke to photon (2 × 20 ms at
+/// 60 Hz). What this test measures ends where the GUI's part begins, so it must leave one
+/// frame (16.7 ms) of that bound to the GUI.
+const LIVE_CELL_BOUND_MS: f64 = 40.0 - 16.7;
 
 fn main() {
     if let Ok(role) = std::env::var(ROLE) {
@@ -127,10 +131,15 @@ fn flood_line(n: u64) -> String {
 }
 
 /// Writes `$CONSOLE_FLOOD_BYTES` bytes of numbered lines, then the end marker.
+///
+/// The lines go out in blocks of 64 KiB with one write each, as `cat` writes a file: through
+/// standard output as a plain file, because Rust's own standard output turns every write into
+/// UTF-16 pieces of 8 KiB on a Windows console. The text is ASCII, the same in every code
+/// page.
 fn flood_role() -> i32 {
     let bytes: u64 = std::env::var(BYTES).ok().and_then(|b| b.parse().ok()).unwrap_or(FLOOD_BYTES);
-    let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+    let Ok(file) = raw_stdout() else { return 1 };
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
     for n in 0..bytes / LINE_BYTES {
         if writeln!(out, "{n:010} {FILLER}").is_err() {
             return 1;
@@ -140,6 +149,21 @@ fn flood_role() -> i32 {
         return 1;
     }
     0
+}
+
+/// Standard output as a file of its own (a duplicate of the handle).
+fn raw_stdout() -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    let owned = {
+        use std::os::windows::io::AsHandle as _;
+        std::io::stdout().as_handle().try_clone_to_owned()?
+    };
+    #[cfg(unix)]
+    let owned = {
+        use std::os::fd::AsFd as _;
+        std::io::stdout().as_fd().try_clone_to_owned()?
+    };
+    Ok(std::fs::File::from(owned))
 }
 
 /// Prints `ready`, then `echo: <line>` for every line it reads, for at most ten minutes.
@@ -248,8 +272,12 @@ fn flood() -> anyhow::Result<()> {
             overall >= TARGET_MB_PER_S,
         ),
         (
-            format!("live cell p95 during the flood {:.2} ms <= 2 x idle", busy.p95 / 1e6),
-            busy.p95 <= 2.0 * idle.p95,
+            format!(
+                "live cell p95 during the flood {:.2} ms <= {LIVE_CELL_BOUND_MS:.1} ms (M-03 x 2 \
+                 = 40 ms, less one 60 Hz frame for the GUI's part)",
+                busy.p95 / 1e6
+            ),
+            busy.p95 / 1e6 <= LIVE_CELL_BOUND_MS,
         ),
     ] {
         println!("TARGET {}: {what}", if met { "met" } else { "NOT met" });

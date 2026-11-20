@@ -15,6 +15,14 @@
 //! `console_store::StreamSize`, so document deltas can carry the size a flush makes durable),
 //! the host messages handled and stored, and the escalation of an end request (§6.7: graceful,
 //! then forced after 5 s *(tunable)*).
+//!
+//! **Flushes** (spec §10.2): output is published every [`super::Tunables::flush_interval`] or
+//! once [`super::Tunables::flush_bytes`] of host messages wait, but at most one acknowledgement
+//! of a session is on its way at a time: output that reaches the flush size while the commit
+//! before it is still queued on the store thread waits for it and goes with the next flush,
+//! which then carries more (group commit). Each commit costs the store a few flushes of files
+//! to disk whatever it carries, so a flood is written in fewer, larger commits instead of
+//! queueing one commit per 256 KB; the credit window (1 MB, spec §10.3) bounds what waits.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -116,6 +124,17 @@ struct OutputBook {
     credit: u64,
     /// When the oldest unflushed output arrived.
     since: Option<Instant>,
+    /// Acknowledgements planned for the session's host and not carried out yet: the commits
+    /// they follow are still queued on the store thread (`Notebook::durable_carried_out`).
+    acks_queued: u32,
+}
+
+impl OutputBook {
+    /// Whether the output waiting has reached `flush_bytes` and no acknowledgement is on its
+    /// way: it is flushed now.
+    fn full(&self, flush_bytes: u64) -> bool {
+        self.since.is_some() && self.credit >= flush_bytes && self.acks_queued == 0
+    }
 }
 
 /// A kernel session started or reconnected by this daemon.
@@ -763,7 +782,12 @@ impl Notebook {
     #[must_use]
     pub fn deadline(&self, id: KernelSessionId) -> Option<Instant> {
         let kernel = self.kernel(id)?;
-        let flush = kernel.output.since.map(|since| since + self.tunables.flush_interval);
+        let flush = if kernel.output.full(self.tunables.flush_bytes) {
+            // Due now: the oldest output's arrival is in the past.
+            kernel.output.since
+        } else {
+            kernel.output.since.map(|since| since + self.tunables.flush_interval)
+        };
         let end = kernel.ending.map(|(_, at)| at);
         match (flush, end) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -777,8 +801,10 @@ impl Notebook {
         let mut plan = Plan::default();
         let interval = self.tunables.flush_interval;
         let step = self.tunables.end_step;
+        let flush_bytes = self.tunables.flush_bytes;
         let Some(kernel) = self.kernel_mut(id) else { return plan };
-        let flush_due = kernel.output.since.is_some_and(|since| now.mono >= since + interval);
+        let flush_due = kernel.output.since.is_some_and(|since| now.mono >= since + interval)
+            || kernel.output.full(flush_bytes);
         let end_due = kernel.ending.filter(|(_, at)| now.mono >= *at).map(|(next, _)| next);
         if flush_due {
             self.flush(id, &mut plan, now);
@@ -830,7 +856,7 @@ impl Notebook {
             let Some(kernel) = self.kernel_mut(id) else { return plan };
             kernel.output.credit += credit;
             kernel.output.since.get_or_insert(now.mono);
-            if kernel.output.credit >= flush_bytes {
+            if kernel.output.full(flush_bytes) {
                 self.flush(id, &mut plan, now);
             }
         } else {
@@ -883,8 +909,19 @@ impl Notebook {
         let Some(kernel) = self.kernel_mut(id) else { return };
         let seq = kernel.routed;
         let credit = std::mem::take(&mut kernel.output.credit);
+        kernel.output.acks_queued += 1;
         plan.commit().acked = Some((id, seq));
         plan.effect(Effect::Host { kernel: id, request: HostRequest::Durable { seq, credit } });
+    }
+
+    /// An acknowledgement planned for the host of `id` is carried out: the commit before it is
+    /// durable. When it was the last one on its way and the output that waited meanwhile has
+    /// reached the flush size, [`Notebook::deadline`] says the flush is due now; the host task
+    /// that receives the acknowledgement asks for its next deadline right after.
+    pub fn durable_carried_out(&mut self, id: KernelSessionId) {
+        if let Some(kernel) = self.kernel_mut(id) {
+            kernel.output.acks_queued = kernel.output.acks_queued.saturating_sub(1);
+        }
     }
 
     /// Publishes the unflushed lines of `id` and acknowledges what they came with.
@@ -1022,6 +1059,7 @@ impl Notebook {
         self.flush_writes(id, plan);
         let Some(kernel) = self.kernel_mut(id) else { return };
         let credit = std::mem::take(&mut kernel.output.credit);
+        kernel.output.acks_queued += 1;
         plan.commit().acked = Some((id, previous));
         plan.effect(Effect::Host {
             kernel: id,
