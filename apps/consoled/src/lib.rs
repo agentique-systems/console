@@ -40,7 +40,7 @@
 //!
 //! ```text
 //! consoled [--channel <name>] [--foreground] [--data-dir <path>]
-//!          [--idle-exit-secs <n>] [--log-level <level>]
+//!          [--idle-exit-secs <n>] [--log-level <level>] [--clipboard <setting>]
 //! ```
 //!
 //! * `--channel` — the release channel to serve; default `stable` (spec §6.8: one daemon per
@@ -58,6 +58,11 @@
 //!   piece of client text logged at `info` is the client's version string from its hello,
 //!   escaped and bounded by [`logging::sanitized`] (at most [`logging::MAX_LOGGED_CHARS`]
 //!   characters).
+//! * `--clipboard` — what becomes of a program's OSC 52 clipboard write (spec §12.2), for every
+//!   workspace until workspace settings exist: `ask` (default) asks the user once per kernel
+//!   session in a GUI that shows the surface, `allow` passes every write to the GUIs that show
+//!   it, `deny` drops every write. The daemon itself never touches the clipboard; a GUI writes
+//!   it. Clipboard reads are always denied ([`hub::clipboard`]).
 //!
 //! The daemon never detaches itself. Whoever starts it on demand detaches it
 //! (`console_client` does, with `console_platform::spawn::spawn_detached`, spec §6.8); started
@@ -103,6 +108,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use console_domain::clipboard::ClipboardPolicy;
 use console_platform::builds;
 use console_platform::dirs::Dirs;
 use console_platform::instance::InstanceLock;
@@ -221,10 +227,23 @@ pub struct Cli {
     /// Log verbosity: error, warn, info, debug, trace, or off.
     #[arg(long, value_name = "LEVEL", default_value = "info", value_parser = parse_level)]
     pub log_level: LevelFilter,
+
+    /// A program's clipboard write (OSC 52): ask once per kernel session, allow, or deny.
+    #[arg(long, value_name = "SETTING", default_value = "ask", value_parser = parse_clipboard)]
+    pub clipboard: ClipboardPolicy,
 }
 
 fn parse_level(text: &str) -> Result<LevelFilter, String> {
     text.parse().map_err(|_| "expected error, warn, info, debug, trace, or off".to_owned())
+}
+
+fn parse_clipboard(text: &str) -> Result<ClipboardPolicy, String> {
+    match text {
+        "ask" => Ok(ClipboardPolicy::Ask),
+        "allow" => Ok(ClipboardPolicy::Allow),
+        "deny" => Ok(ClipboardPolicy::Deny),
+        _ => Err("expected ask, allow, or deny".to_owned()),
+    }
 }
 
 /// The directories of this run (spec §10.1): the per-user locations of the channel, or
@@ -468,7 +487,7 @@ fn serve_channel(
         let instance = hex(&identity.instance.to_bytes());
         let (orders, ordered) = tokio::sync::mpsc::unbounded_channel();
         let registry = context.registry_dir.clone();
-        let core = Core::new(notebook, store, context, orders);
+        let core = Core::new(notebook, store, context, orders).with_clipboard_policy(cli.clipboard);
         let (mut hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
         hub.load_operations(operations);
         let hub = Arc::new(Mutex::new(hub));
@@ -483,6 +502,7 @@ fn serve_channel(
             instance_lock = lock.name(),
             idle_exit_secs = cli.idle_exit_secs,
             foreground = cli.foreground,
+            clipboard = ?cli.clipboard,
             "{}",
             log_message::LISTENING
         );

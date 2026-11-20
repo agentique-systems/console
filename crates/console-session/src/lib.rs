@@ -12,11 +12,12 @@
 //!   typed at its prompt, unverified boundaries from its prompt markers); live screens of the
 //!   running run only while watched, with its title and directory; input events into bytes (a
 //!   Full run's once its start marker arrived); resize, interrupt, terminate, kill;
-//!   and the host half of host protocol 1.0 (handshake, `status`, reliability, credit). Sans
-//!   I/O: the driver feeds it and carries out its [`Action`]s.
+//!   and the host half of host protocol 1.2 (handshake, `status`, reliability, credit, OSC 52
+//!   writes as the daemon's verdict lets them). Sans I/O: the driver feeds it and carries out
+//!   its [`Action`]s.
 //! * [`convert`] — the emulator's lines and screens in the domain's types.
 //! * [`osc`] — titles and working directories that programs report (OSC 0/2/7/9;9), and what
-//!   they ask of the clipboard (OSC 52: reads denied, writes to the user as requests).
+//!   they ask of the clipboard (OSC 52: reads denied, writes decoded for the daemon).
 //! * [`input`] — input events into bytes with the terminal's modes of the moment, through the
 //!   key encoder of `console-terminal` (ADR-105).
 //!
@@ -30,6 +31,5 @@ pub mod input;
 pub mod osc;
 
 pub use engine::{
-    Action, ClipboardDecision, ClipboardRequest, Engine, Frame, Integration, KernelChannel,
-    KernelPhase, ProtocolError, WriteCredit,
+    Action, Engine, Frame, Integration, KernelChannel, KernelPhase, ProtocolError, WriteCredit,
 };

@@ -27,6 +27,7 @@
 //! runs. A stop requested by a client with `force` ends the live kernel sessions first (spec
 //! §6.7) and stops once their hosts have exited.
 
+pub mod clipboard;
 pub(crate) mod durable;
 mod kernels;
 mod serving;
@@ -133,6 +134,9 @@ pub struct Core {
     /// output another session floods the store with does not hold typing back (spec §6.5
     /// "other sessions are unaffected", §1.5 M-08).
     host_order: HashMap<KernelSessionId, usize>,
+    /// OSC 52 writes: the daemon's setting, each kernel session's verdict and question, and
+    /// each client's clipboard messages (module `clipboard`).
+    clipboards: clipboard::Clipboards,
 }
 
 impl Core {
@@ -156,7 +160,21 @@ impl Core {
             durable: durable::DurableOperations::default(),
             connected: broadcast::channel(CONNECTED_CAPACITY).0,
             host_order: HashMap::new(),
+            clipboards: clipboard::Clipboards::default(),
         }
+    }
+
+    /// The core with `policy` as the clipboard setting of every workspace (spec §12.2; the
+    /// daemon's `--clipboard`); [`ClipboardPolicy::Ask`] unless set.
+    ///
+    /// [`ClipboardPolicy::Ask`]: console_domain::clipboard::ClipboardPolicy::Ask
+    #[must_use]
+    pub fn with_clipboard_policy(
+        mut self,
+        policy: console_domain::clipboard::ClipboardPolicy,
+    ) -> Self {
+        self.clipboards = clipboard::Clipboards::new(policy);
+        self
     }
 
     /// The notebook.
@@ -1035,6 +1053,8 @@ fn is_temporary(answer: &Answer) -> bool {
     matches!(answer, Answer::Error(error) if error.code == common_pb::ErrorCode::Busy as i32)
 }
 
+#[cfg(test)]
+mod clipboard_tests;
 #[cfg(test)]
 mod order_tests;
 #[cfg(test)]

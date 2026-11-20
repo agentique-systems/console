@@ -9,8 +9,8 @@
 //! this machine ([`EnvPath::validate`]) is dropped and stays unknown. Both are for display only
 //! (spec §4.10): neither ever changes the kernel's own working directory, which the kernel
 //! reports over its channel, and neither can trigger anything (spec §4.9, §12.2). A clipboard
-//! read is never answered; a clipboard write is decoded and bounded here and goes to the user
-//! as a request (spec §12.2, `engine.rs`).
+//! read is never answered; a clipboard write is decoded and bounded here and goes to the daemon,
+//! which decides (spec §12.2, `engine.rs`).
 
 use std::path::PathBuf;
 
@@ -31,10 +31,11 @@ pub const CLIPBOARD_OSC: u32 = 52;
 /// scanner, and its bytes never reach the emulator.
 pub const CLIPBOARD_OSC_LIMIT: usize = 1 << 20;
 
-/// Longest clipboard text a write request carries, in bytes of UTF-8. A write whose decoded
-/// text is longer is dropped without being decoded: a request then fits one host protocol frame
-/// with room to spare.
-pub const MAX_CLIPBOARD_TEXT: usize = 768 * 1024;
+/// Longest clipboard text a write request carries, in bytes of UTF-8: the protocol's bound
+/// ([`console_domain::limits::MAX_CLIPBOARD_BYTES`]). A write whose decoded text is longer is
+/// dropped without being decoded: a request then fits one host protocol frame with room to
+/// spare.
+pub const MAX_CLIPBOARD_TEXT: usize = console_domain::limits::MAX_CLIPBOARD_BYTES;
 
 /// What a program asked of the clipboard with OSC 52 (spec §5.6, §12.2).
 #[derive(Debug, Clone, PartialEq, Eq)]

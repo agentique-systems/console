@@ -518,12 +518,6 @@ fn act(
                     kernel.kill();
                 }
             }
-            // Host protocol 1.1 cannot carry a clipboard request to the daemon, so nobody can
-            // allow it: the write is not made (spec §12.2, §12.4 "Default").
-            Action::Clipboard(request) => tracing::debug!(
-                bytes = request.write.text.len(),
-                "a clipboard write was not made: the host protocol cannot pass it on yet"
-            ),
         }
     }
 }

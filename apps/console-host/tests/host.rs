@@ -1,12 +1,12 @@
-//! The session host against the real binary (spec §6.3, §6.6, §6.7, §6.8, §7.1, §19.2 Spike
-//! H): a Raw kernel's life, resuming with a new daemon, input and kill, an interrupt that cannot
-//! be written yet, an exited kernel whose terminal stays open, start failures, version skew, a
-//! daemon of another channel, the last frames at exit, and detachment from the launcher's job
-//! or process group.
+//! The session host against the real binary (spec §6.3, §6.6, §6.7, §6.8, §7.1, §12.2, §19.2
+//! Spike H): a Raw kernel's life, resuming with a new daemon, input and kill, OSC 52 writes and
+//! the daemon's verdict, an interrupt that cannot be written yet, an exited kernel whose
+//! terminal stays open, start failures, version skew, a daemon of another channel, the last
+//! frames at exit, and detachment from the launcher's job or process group.
 //!
 //! The binary has its own `main` (`harness = false`, see `common`), which also plays the
-//! helper processes: the kernels (`print`, `flood`, `echo`, `deaf`) and a launcher that starts a
-//! host detached.
+//! helper processes: the kernels (`print`, `flood`, `echo`, `deaf`, `clipboard`) and a launcher
+//! that starts a host detached.
 
 mod common;
 
@@ -16,7 +16,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
-use console_domain::ids::KernelSessionId;
+use console_domain::clipboard::ClipboardVerdict;
+use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::{FailureReason, KernelExit};
 use console_host::HostOptions;
@@ -40,6 +41,14 @@ const TESTS: &[Test] = &[
         only_an_accepted_daemon_takes_the_host_from_the_connected_one,
     ),
     ("input_reaches_the_kernel_and_kill_ends_it", input_reaches_the_kernel_and_kill_ends_it),
+    (
+        "clipboard_writes_reach_the_daemon_only_as_its_verdict_lets_them",
+        clipboard_writes_reach_the_daemon_only_as_its_verdict_lets_them,
+    ),
+    (
+        "a_daemon_below_host_protocol_1_2_gets_no_clipboard_write",
+        a_daemon_below_host_protocol_1_2_gets_no_clipboard_write,
+    ),
     (
         "an_interrupt_while_the_terminal_takes_no_input_does_not_stop_the_host",
         an_interrupt_while_the_terminal_takes_no_input_does_not_stop_the_host,
@@ -300,6 +309,120 @@ fn input_reaches_the_kernel_and_kill_ends_it() {
         daemon.conn.send(&HostCommand::Kill).await.unwrap();
         daemon.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
         assert_eq!(daemon.exit, Some(KernelExit::Signal(9)), "ended by the kill");
+        daemon.until_closed(STEP).await.unwrap();
+    });
+    assert_eq!(host.wait(STEP), Some(0));
+}
+
+/// Whether `text` is on the screen of the run or among its lines.
+fn shown(daemon: &Daemon, text: &str) -> bool {
+    daemon.screens.iter().flat_map(|update| &update.rows).any(|(_, row)| row.text.text() == text)
+        || daemon.lines.iter().any(|line| line == text)
+}
+
+/// Pastes `line` and a line end into the `clipboard` kernel and waits until its report shows.
+async fn command(daemon: &mut Daemon, run: RunId, line: &str, report: &str) {
+    let paste = PastePart { text: format!("{line}\n"), first: true, last: true };
+    daemon.conn.input(run, InputEvent::Paste(paste)).await.unwrap();
+    daemon.until(STEP, |daemon| shown(daemon, report)).await.unwrap();
+    // A write the host reported before the report reaches the daemon first; one it did not
+    // would have arrived by now.
+    let _ = daemon.until(Duration::from_millis(500), |_| false).await;
+}
+
+/// The texts of the clipboard writes the daemon received.
+fn written(daemon: &Daemon) -> Vec<&str> {
+    daemon.clipboard.iter().map(|write| write.text.as_str()).collect()
+}
+
+/// Host 1.2 (host.md "Clipboard (1.2)", spec §12.2) through the real binary: a program's OSC 52
+/// writes reach the daemon only as its verdict lets them. With no verdict heard nothing goes;
+/// undecided lets one through (the question) and holds the newest later one; allow sends it,
+/// then every write, never an older after a newer; deny sends none. A new daemon connection
+/// forgets the verdict, as after a daemon restart, which asks again.
+fn clipboard_writes_reach_the_daemon_only_as_its_verdict_lets_them() {
+    let dir = private_dir();
+    let registry = dir.path().join("hosts");
+    let channel = unique_channel("clip");
+    let kernel_session = KernelSessionId::new();
+    let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
+    let identity = common::identity(&channel);
+    runtime().block_on(async {
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
+        let run = daemon.launch(kernel_launch("clipboard", &[])).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.started).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.unwrap();
+        daemon.conn.send(&HostCommand::WatchScreen { run, watch: true }).await.unwrap();
+
+        command(&mut daemon, run, "w one", "wrote one").await;
+        assert!(daemon.clipboard.is_empty(), "no verdict heard: {:?}", written(&daemon));
+        daemon.conn.clipboard_verdict(ClipboardVerdict::Undecided).await.unwrap();
+        daemon.until(STEP, |daemon| !daemon.clipboard.is_empty()).await.unwrap();
+        assert_eq!(written(&daemon), ["one"], "the question");
+        assert_eq!(daemon.clipboard[0].run, Some(run));
+        assert!(daemon.clipboard[0].clipboard && !daemon.clipboard[0].primary);
+        command(&mut daemon, run, "w two", "wrote two").await;
+        command(&mut daemon, run, "w three", "wrote three").await;
+        assert_eq!(written(&daemon), ["one"], "one question until the verdict");
+
+        daemon.conn.clipboard_verdict(ClipboardVerdict::Allow).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.clipboard.len() == 2).await.unwrap();
+        assert_eq!(written(&daemon), ["one", "three"], "the newest held write");
+        command(&mut daemon, run, "loop 200", "looped 200").await;
+        daemon.until(STEP, |d| written(d).last() == Some(&"n199")).await.unwrap();
+        // Every write, or the newest of those waiting for credit: never an older after a newer.
+        let numbers: Vec<u32> =
+            written(&daemon)[2..].iter().map(|text| text[1..].parse().unwrap()).collect();
+        assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]), "{numbers:?}");
+
+        daemon.conn.clipboard_verdict(ClipboardVerdict::Deny).await.unwrap();
+        let before = daemon.clipboard.len();
+        command(&mut daemon, run, "w four", "wrote four").await;
+        assert_eq!(daemon.clipboard.len(), before, "denied: {:?}", written(&daemon));
+
+        // A new daemon: the deny is forgotten; nothing goes until it tells its verdict.
+        let (acked, lines) = (daemon.acked, daemon.lines.clone());
+        drop(daemon);
+        let mut next = Daemon::connect(kernel_session, &identity, acked, lines).await.unwrap();
+        next.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.unwrap();
+        next.conn.send(&HostCommand::WatchScreen { run, watch: true }).await.unwrap();
+        command(&mut next, run, "w five", "wrote five").await;
+        assert!(next.clipboard.is_empty(), "no verdict heard: {:?}", written(&next));
+        next.conn.clipboard_verdict(ClipboardVerdict::Undecided).await.unwrap();
+        next.until(STEP, |daemon| !daemon.clipboard.is_empty()).await.unwrap();
+        assert_eq!(written(&next), ["five"], "asks again");
+        next.conn.send(&HostCommand::Kill).await.unwrap();
+        next.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
+        next.until_closed(STEP).await.unwrap();
+    });
+    assert_eq!(host.wait(STEP), Some(0));
+}
+
+/// Host.md "Clipboard (1.2)": a daemon of host protocol 1.1 is told no verdict and gets no
+/// `clipboard_write` (it would end the connection for one); the session goes on.
+fn a_daemon_below_host_protocol_1_2_gets_no_clipboard_write() {
+    let dir = private_dir();
+    let registry = dir.path().join("hosts");
+    let channel = unique_channel("clip11");
+    let kernel_session = KernelSessionId::new();
+    let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
+    let mut identity = common::identity(&channel);
+    identity.supported = vec![host::V1_1];
+    runtime().block_on(async {
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
+        assert_eq!(daemon.conn.link().negotiated(), Some(host::V1_1));
+        assert!(!daemon.conn.link().takes_clipboard());
+        let run = daemon.launch(kernel_launch("clipboard", &[])).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.started).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.unwrap();
+        daemon.conn.send(&HostCommand::WatchScreen { run, watch: true }).await.unwrap();
+        // Told nothing: the link sends no verdict to a host below 1.2.
+        daemon.conn.clipboard_verdict(ClipboardVerdict::Allow).await.unwrap();
+        command(&mut daemon, run, "w one", "wrote one").await;
+        command(&mut daemon, run, "w two", "wrote two").await;
+        assert!(daemon.clipboard.is_empty(), "{:?}", written(&daemon));
+        daemon.conn.send(&HostCommand::Kill).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
         daemon.until_closed(STEP).await.unwrap();
     });
     assert_eq!(host.wait(STEP), Some(0));

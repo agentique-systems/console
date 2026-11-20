@@ -83,8 +83,8 @@ struct World {
     /// Bytes written to the pseudoterminal for input.
     written: Vec<u8>,
     writes: VecDeque<WriteCredit>,
-    /// Clipboard requests the engine passed on.
-    clipboard: Vec<ClipboardRequest>,
+    /// Clipboard writes the daemon received.
+    clipboard: Vec<ClipboardWrite>,
     pty: Vec<u8>,
     fed: usize,
     /// The pseudoterminal's output ended.
@@ -197,9 +197,14 @@ impl World {
     /// A new daemon process connects and is accepted: the old connection's messages in flight
     /// are gone.
     fn reconnect_without_resuming(&mut self) {
+        self.reconnect_as(identity());
+    }
+
+    /// [`World::reconnect_without_resuming`] with a daemon of `identity`.
+    fn reconnect_as(&mut self, identity: DaemonIdentity) {
         self.to_daemon.clear();
         self.to_host.clear();
-        let (link, verdict) = self.answer_hello(identity());
+        let (link, verdict) = self.answer_hello(identity);
         verdict.expect("a daemon of the host's channel is accepted");
         self.link = link;
         self.daemon_gone = false;
@@ -325,6 +330,7 @@ impl World {
                 Some(FromHost::Screen(_)) => self.screens += 1,
                 Some(FromHost::InputCredit(_)) => {}
                 Some(FromHost::Completions(_)) => panic!("completions this daemon did not ask for"),
+                Some(FromHost::Clipboard(write)) => self.clipboard.push(write),
                 Some(FromHost::Event { seq, event, credit }) => {
                     self.store_event(seq, event);
                     self.store.stored_through = seq;
@@ -394,7 +400,6 @@ impl World {
                         self.writes.push_back(credit);
                     }
                 }
-                Action::Clipboard(request) => self.clipboard.push(request),
                 Action::Resize(_)
                 | Action::Interrupt
                 | Action::Terminate
@@ -406,6 +411,13 @@ impl World {
                 | Action::Type(_) => {}
             }
         }
+    }
+
+    /// The daemon tells the host its clipboard verdict, and everything settles.
+    fn clipboard_verdict(&mut self, verdict: ClipboardVerdict) {
+        self.link.clipboard_verdict(verdict).unwrap();
+        self.pump_daemon();
+        self.settle();
     }
 
     fn complete_writes(&mut self) {
@@ -1176,49 +1188,57 @@ fn queries_are_answered_with_fixed_text_and_numbers_only() {
 /// The text a test's `OSC 52` writes, base64-encoded: "hello".
 const HELLO: &str = "aGVsbG8=";
 
-/// Spec §5.6, §12.2: an OSC 52 read is never answered. The first write is passed on as a
-/// request; until the decision arrives no other is, and the engine holds only the latest later
-/// write (whole even when it spans many reads), which *Allow* passes on, as every later write;
-/// after *Deny* nothing is passed on. Nothing of it reaches the emulator, and nothing is written
-/// to the pseudoterminal.
+/// A write of the test's kernel's run, as the daemon receives it.
+fn clipboard_write(world: &World, clipboard: bool, primary: bool, text: &str) -> ClipboardWrite {
+    ClipboardWrite { run: Some(world.run), clipboard, primary, text: text.into() }
+}
+
+/// Spec §5.6, §12.2, host.md "Clipboard (1.2)": an OSC 52 read is never answered. A write waits
+/// for the daemon's verdict on the connection: held until one arrives; on undecided it is the
+/// question, and only the latest later write is held (whole even when it spans many reads);
+/// on allow the held write goes, then every later one; after deny none. Nothing of it reaches
+/// the emulator, and nothing is written to the pseudoterminal.
 #[test]
-fn clipboard_reads_are_denied_and_writes_wait_for_the_decision() {
+fn clipboard_reads_are_denied_and_writes_wait_for_the_daemons_verdict() {
     let mut world = World::new(format!("\x1b]52;c;?\x07\x1b]52;c;{HELLO}\x07").into_bytes());
     world.connect(true, true);
     world.launch();
     world.settle();
     world.run_out();
-    let run = Some(world.run);
-    let request = |clipboard, primary, text: &str| ClipboardRequest {
-        run,
-        write: osc::ClipboardWrite { clipboard, primary, text: text.into() },
-    };
-    assert_eq!(world.clipboard, [request(true, false, "hello")]);
-    assert_eq!(world.engine.pending_clipboard(), None);
+    assert!(world.clipboard.is_empty(), "no verdict heard on this connection yet");
+    assert_eq!(world.engine.clipboard.held(), Some(&clipboard_write(&world, true, false, "hello")));
 
-    // While the decision is awaited: a long write spans many reads and is held whole; a later
-    // one replaces it; nothing more is passed on.
+    world.clipboard_verdict(ClipboardVerdict::Undecided);
+    assert_eq!(world.clipboard, [clipboard_write(&world, true, false, "hello")], "the question");
+    // While the question is open: a long write spans many reads and is held whole; a later one
+    // replaces it; nothing more is reported.
     let long = "QUFB".repeat(150_000);
     world.pty.extend_from_slice(format!("\x1b]52;p;{long}\x1b\\").as_bytes());
     world.run_out();
-    assert_eq!(world.engine.pending_clipboard(), Some(&request(false, true, &"A".repeat(450_000))));
+    let held = clipboard_write(&world, false, true, &"A".repeat(450_000));
+    assert_eq!(world.engine.clipboard.held(), Some(&held));
     world.pty.extend_from_slice(b"\x1b]52;c;c2Vjb25k\x07");
     world.run_out();
-    assert_eq!(world.engine.pending_clipboard(), Some(&request(true, false, "second")));
-    assert_eq!(world.clipboard.len(), 1, "one request until the decision");
+    assert_eq!(
+        world.engine.clipboard.held(),
+        Some(&clipboard_write(&world, true, false, "second"))
+    );
+    assert_eq!(world.clipboard.len(), 1, "one question until the verdict");
 
-    world.engine.clipboard_decision(ClipboardDecision::Allow);
-    world.run_actions();
-    assert_eq!(world.engine.pending_clipboard(), None);
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    assert_eq!(world.engine.clipboard.held(), None);
     world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07").as_bytes());
     world.run_out();
     assert_eq!(
         world.clipboard[1..],
-        [request(true, false, "second"), request(true, false, "hello")],
+        [
+            clipboard_write(&world, true, false, "second"),
+            clipboard_write(&world, true, false, "hello")
+        ],
         "the held write, then every write"
     );
 
-    world.engine.clipboard_decision(ClipboardDecision::Deny);
+    world.clipboard_verdict(ClipboardVerdict::Deny);
     let count = world.clipboard.len();
     world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;?\x07").as_bytes());
     // Longer than the limit: dropped whole by the scanner, never shown.
@@ -1234,32 +1254,82 @@ fn clipboard_reads_are_denied_and_writes_wait_for_the_decision() {
     assert!(!screen.iter().any(|row| row.contains("QUFB")), "nothing of it is shown");
 }
 
-/// Spec §12.2: *Deny* drops the write held while the decision was awaited, and every later
-/// one; a decision that comes before any write (the workspace's setting) holds from the start.
+/// Host.md "Clipboard (1.2)": a deny drops the held write and every later one; a verdict that
+/// comes before any write (the daemon's setting) holds from the start. The host keeps no
+/// verdict across connections: after a new daemon connects (a restart, which asks again)
+/// writes are held until it tells its verdict, and a write let through but not sent when the
+/// connection ended waits for that verdict too.
 #[test]
-fn a_denial_drops_the_held_clipboard_write() {
+fn a_deny_drops_the_held_write_and_a_new_connection_forgets_the_verdict() {
     let two = format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;c2Vjb25k\x07");
     let mut world = World::new(two.clone().into_bytes());
     world.connect(true, true);
+    world.clipboard_verdict(ClipboardVerdict::Undecided);
     world.launch();
     world.settle();
     world.run_out();
-    assert_eq!(world.clipboard.len(), 1);
-    assert!(world.engine.pending_clipboard().is_some());
-    world.engine.clipboard_decision(ClipboardDecision::Deny);
-    world.run_actions();
+    assert_eq!(world.clipboard, [clipboard_write(&world, true, false, "hello")]);
+    assert!(world.engine.clipboard.held().is_some());
+    world.clipboard_verdict(ClipboardVerdict::Deny);
+    assert_eq!(world.engine.clipboard.held(), None);
     world.pty.extend_from_slice(two.as_bytes());
     world.run_out();
-    assert_eq!(world.clipboard.len(), 1, "nothing after the denial");
-    assert_eq!(world.engine.pending_clipboard(), None);
+    assert_eq!(world.clipboard.len(), 1, "nothing after the deny");
+
+    // A new daemon: the deny is forgotten; the write waits for its verdict, which allows.
+    world.connect(true, false);
+    world.pty.extend_from_slice(format!("\x1b]52;c;{HELLO}\x07").as_bytes());
+    world.run_out();
+    assert_eq!(world.clipboard.len(), 1, "no verdict heard on the new connection");
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    assert_eq!(world.clipboard[1..], [clipboard_write(&world, true, false, "hello")]);
+
+    // Let through, then the connection ends before it is sent: it waits for the next verdict.
+    world.pty.extend_from_slice(b"\x1b]52;c;c2Vjb25k\x07");
+    world.feed(64 * 1024);
+    assert!(world.engine.clipboard_out.is_some(), "let through, not sent");
+    world.connect(true, false);
+    assert_eq!(
+        world.engine.clipboard.held(),
+        Some(&clipboard_write(&world, true, false, "second"))
+    );
+    assert_eq!(world.clipboard.len(), 2);
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    assert_eq!(world.clipboard[2..], [clipboard_write(&world, true, false, "second")]);
 
     let mut world = World::new(two.into_bytes());
     world.connect(true, true);
-    world.engine.clipboard_decision(ClipboardDecision::Allow);
+    world.clipboard_verdict(ClipboardVerdict::Allow);
     world.launch();
     world.settle();
     world.run_out();
-    assert_eq!(world.clipboard.len(), 2, "allowed from the start: every write is passed on");
+    assert_eq!(world.clipboard.len(), 2, "allowed from the start: every write is reported");
+}
+
+/// Host.md "Clipboard (1.2)": a daemon below 1.2 gets no write (the host holds the newest one,
+/// nothing more), and a `clipboard_decision` on such a connection breaks the protocol.
+#[test]
+fn a_daemon_below_1_2_gets_no_clipboard_write() {
+    let two = format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;c2Vjb25k\x07");
+    let mut world = World::new(two.into_bytes());
+    world.reconnect_as(DaemonIdentity {
+        supported: vec![console_protocol::host::V1_1],
+        ..identity()
+    });
+    world.link.resume(0).unwrap();
+    world.pump_daemon();
+    world.launch();
+    world.settle();
+    world.run_out();
+    assert!(world.store.started.is_some(), "the kernel runs");
+    assert!(world.clipboard.is_empty());
+    assert_eq!(
+        world.engine.clipboard.held(),
+        Some(&clipboard_write(&world, true, false, "second"))
+    );
+    let decision = console_protocol::host::clipboard_decision(ClipboardVerdict::Allow);
+    let decision = message(pb::daemon_message::Body::ClipboardDecision(decision));
+    assert!(world.engine.receive(decision, 2, world.at()).is_err());
 }
 
 /// Spec §9.4, §12.2, Scenario O: kitty graphics commands that name a file, a temporary file, or

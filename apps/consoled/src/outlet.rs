@@ -147,6 +147,12 @@ impl Outlet {
         self.reserved_bytes.load(Ordering::SeqCst)
     }
 
+    /// Stream frames queued and not yet taken by the writer.
+    #[must_use]
+    pub fn stream_frames(&self) -> usize {
+        self.stream_frames.load(Ordering::SeqCst)
+    }
+
     /// Whether the stream may have another frame: fewer than `bytes` bytes and `frames` frames
     /// of the stream are queued, and the outlet is open. Replies are not counted (see the
     /// module documentation).

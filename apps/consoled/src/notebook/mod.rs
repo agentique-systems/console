@@ -141,6 +141,11 @@ pub enum HostRequest {
         /// Where the answer goes.
         reply: oneshot::Sender<console_protocol::host::CompletionReply>,
     },
+    /// The daemon's verdict on the kernel session's OSC 52 writes changed, or a write was
+    /// dropped with nobody to ask (host 1.2 `clipboard_decision`; `crate::hub` module
+    /// `clipboard`). Not ordered with commands or input; dropped with a broken connection (the
+    /// next one hears the verdict when it resumes).
+    Clipboard(console_domain::clipboard::ClipboardVerdict),
 }
 
 /// Something to do once everything planned before it is durable.

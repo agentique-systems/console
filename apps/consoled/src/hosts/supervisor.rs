@@ -7,10 +7,12 @@
 //!    runs already (a daemon restart, spec §10.4), and connects to its endpoint;
 //! 2. resumes from what the store holds (`Link::resume`) and tells the notebook, which answers
 //!    with `launch`, the end of the session, or nothing;
-//! 3. then hands every reliable host message to the notebook (with a place in the store's
-//!    queue reserved first), relays live screens to the serving layer, carries out the
-//!    notebook's requests in order (commands, acknowledgements with credit, input), and calls
-//!    the notebook's timer (flushes, escalation);
+//! 3. tells the host the daemon's verdict on its OSC 52 writes (host 1.2), then hands every
+//!    reliable host message to the notebook (with a place in the store's queue reserved
+//!    first), relays live screens and clipboard writes to the serving layer, carries out the
+//!    notebook's and the serving layer's requests in order (commands, acknowledgements with
+//!    credit, input, clipboard verdicts), and calls the notebook's timer (flushes,
+//!    escalation);
 //! 4. ends when the host closes the connection after the end of its session, which is the
 //!    normal end once that end is acknowledged (`docs/protocols/host.md` "End of a session").
 //!
@@ -311,6 +313,12 @@ async fn serve(
     if let Err(error) = conn.resume(stored).await {
         return Ended::Broken(error.to_string());
     }
+    // Every connection of 1.2 hears the verdict before the host reports a write (host.md
+    // "Clipboard (1.2)"); a change after this read reaches this task as a request.
+    let verdict = lock(hub).clipboard_host_verdict(kernel);
+    if let Err(error) = conn.clipboard_verdict(verdict).await {
+        return Ended::Broken(error.to_string());
+    }
     let status = *conn.status();
     // `negotiated` is known once the handshake is done, which `connect` waits for. A host of
     // the build before speaks an earlier version (spec §6.8).
@@ -346,6 +354,7 @@ async fn serve(
                         let _ = asker.send(reply);
                     }
                 }
+                Ok(Some(FromHost::Clipboard(write))) => lock(hub).host_clipboard(kernel, write),
                 Ok(Some(FromHost::Status(_))) => {
                     return Ended::Broken("a second status on one connection".into());
                 }
@@ -403,5 +412,6 @@ async fn carry_out(
             pending.completions.insert(req, reply);
             Ok(())
         }
+        HostRequest::Clipboard(verdict) => conn.clipboard_verdict(verdict).await,
     }
 }

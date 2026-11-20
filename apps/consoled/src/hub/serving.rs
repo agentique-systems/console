@@ -175,6 +175,7 @@ impl Hub {
             Request::Resize(resize) => self.resize(conn, resize),
             Request::Complete(complete) => self.complete(conn, request_id, complete),
             Request::QueryHistory(query) => self.query_history(conn, request_id, query),
+            Request::DecideClipboard(decide) => self.decide_clipboard(decide),
             _ => return None,
         })
     }
@@ -182,18 +183,26 @@ impl Hub {
     // --- stream messages ----------------------------------------------------------------------
 
     /// Queues the next stream messages of `conn` while its queue holds less than
-    /// [`PUMP_BYTES`] and [`PUMP_FRAMES`] of them (`crate::serving`). Called after an answer,
-    /// after published changes, and when the client's writer made room (`crate::conn`). Only
-    /// this, under the hub's lock, queues stream frames, so the room it saw is still there when
-    /// it queues one, whatever replies arrive meanwhile (`crate::outlet`).
+    /// [`PUMP_BYTES`] and [`PUMP_FRAMES`] of them (`crate::serving`): clipboard messages whose
+    /// turn has come first (module `clipboard`), then the sync service's. Called after an
+    /// answer, after published changes, and when the client's writer made room (`crate::conn`).
+    /// Only this, under the hub's lock, queues stream frames, so the room it saw is still there
+    /// when it queues one, whatever replies arrive meanwhile (`crate::outlet`).
     pub fn pump(&mut self, conn: ConnId) {
         let Some(outlet) = self.clients.get(&conn).cloned() else { return };
-        let Some(core) = self.core.as_mut() else { return };
         while outlet.stream_room(PUMP_BYTES, PUMP_FRAMES) {
-            let Some(body) = core.serving.sync.next(conn) else { break };
+            let (body, request) = match self.next_clipboard(conn, outlet.stream_frames()) {
+                Some(next) => next,
+                None => {
+                    let Some(core) = self.core.as_mut() else { break };
+                    let Some(body) = core.serving.sync.next(conn) else { break };
+                    (body, None)
+                }
+            };
             if !outlet.stream(message(0, body)) {
                 break;
             }
+            self.clipboard_queued(conn, request);
         }
     }
 
@@ -236,6 +245,7 @@ impl Hub {
             }
             if info.state.is_final() {
                 serving.kernel_ended(info.id);
+                core.clipboards.kernel_ended(info.id);
             }
         }
         for document in &changes.deleted_documents {
@@ -296,6 +306,8 @@ impl Hub {
         if core.serving.client_left(conn) {
             self.wake_at(Instant::now());
         }
+        // A question it was the last asked client of closes (client.md "Clipboard").
+        self.clipboard_client_left(conn);
     }
 
     /// Asks the executor for a [`Hub::serving_tick`] at `at`.

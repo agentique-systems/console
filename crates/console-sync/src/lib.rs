@@ -302,6 +302,15 @@ impl<C: Copy + Ord> SyncService<C> {
         self.documents.get(&document).map(DocumentPublisher::seq)
     }
 
+    /// The clients subscribed to `document` now, in client order.
+    #[must_use]
+    pub fn document_subscribers(&self, document: DocumentId) -> Vec<C> {
+        self.documents
+            .get(&document)
+            .map(|publisher| publisher.subscribers().collect())
+            .unwrap_or_default()
+    }
+
     /// Remembers that `document` has no subscriber, and forgets the documents without one
     /// beyond [`SyncLimits::idle_documents`].
     fn note_idle(&mut self, document: DocumentId) {

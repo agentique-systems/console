@@ -19,8 +19,9 @@
 //!        │          ├─▶ replies ──▶ Action::Write
 //!        │          └─▶ screen changes ──tick──▶ `screen` (the live run, only while watched)
 //!        └─▶ markers at their byte position: run boundaries (OSC 7711), title and directory
-//!            (OSC 0/2/7/9;9), clipboard writes (OSC 52) ──▶ Action::Clipboard, kitty
-//!            graphics (APC) rejected or discarded (spec §9.4, §12.2)
+//!            (OSC 0/2/7/9;9), clipboard writes (OSC 52) ──▶ `clipboard_write` as the daemon's
+//!            verdict lets them (host 1.2), kitty graphics (APC) rejected or discarded (spec
+//!            §9.4, §12.2)
 //! channel lines ──channel_line──▶ hello, ready, finished ──▶ run events
 //! daemon `submit_run` ──▶ Action::Channel(`run …`); `input` ──▶ Action::Write
 //! ```
@@ -68,11 +69,19 @@
 //!   `watch_screen`; the first one after it is a reset carrying the whole screen. Screens are
 //!   of the live run only: a Raw run, a Full run between its start and end markers, or a
 //!   Prompt run from its typing to the next prompt.
+//! * **Clipboard writes only as the daemon decides** (host 1.2, `docs/protocols/host.md`
+//!   "Clipboard (1.2)"). An OSC 52 read is never answered. A write is reported only where the
+//!   verdict the daemon sent on the current connection lets it through
+//!   ([`host::ClipboardGate`]): the host keeps no verdict across connections and holds at most
+//!   one write until it hears one. A write let through waits for the daemon's credit, at most
+//!   one, the newest; one not sent when the connection ends waits for the next connection's
+//!   verdict like any other. Nothing goes to a daemon below 1.2.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
 use console_domain::env::EnvPath;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
@@ -227,46 +236,6 @@ pub enum Action {
     /// the session continues at Raw level (spec §4.2). A kernel that starts later finds the
     /// channel closed.
     CloseChannel,
-    /// Pass a program's clipboard write (OSC 52) to the daemon, which decides by its own
-    /// workspace setting (spec §12.2: by default it asks the user once per kernel session). Until
-    /// the decision arrives ([`Engine::clipboard_decision`]) no further request is passed on: the
-    /// engine holds the latest later write ([`Engine::pending_clipboard`]). Host protocol 1.1 has
-    /// no message for it: until one exists the driver drops it, and the clipboard stays as it
-    /// was, as when the user does not allow a write.
-    Clipboard(ClipboardRequest),
-}
-
-/// A program's clipboard write (OSC 52), for the daemon to decide on (spec §5.6, §12.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClipboardRequest {
-    /// The live run, if one was live when the program wrote it (otherwise it came from
-    /// background output, spec §4.7).
-    pub run: Option<RunId>,
-    /// What to write, decoded and bounded ([`osc::ClipboardWrite`]).
-    pub write: osc::ClipboardWrite,
-}
-
-/// The decision about clipboard writes (OSC 52) for one kernel session that the daemon passes
-/// on (spec §12.2: the user's answer, asked once per kernel session, or the workspace's
-/// setting).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClipboardDecision {
-    /// Writes are passed on as they come.
-    Allow,
-    /// Never write: the engine drops writes without passing them on.
-    Deny,
-}
-
-/// Clipboard writes of one kernel session as far as the engine knows (spec §12.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ClipboardState {
-    /// No decision yet. Once a request was passed on (`asked`), later writes are not: the latest
-    /// of them is held, replacing an earlier one, until the decision.
-    Undecided { asked: bool, held: Option<ClipboardRequest> },
-    /// Writes are passed on.
-    Allowed,
-    /// Writes are dropped.
-    Denied,
 }
 
 /// The daemon broke host protocol 1.0, or refused this host. The driver closes the connection;
@@ -338,7 +307,9 @@ enum Phase {
 struct Conn {
     epoch: u64,
     phase: Phase,
-    /// The daemon's window for `output` and `screen`.
+    /// The connection carries OSC 52 writes (host 1.2, [`host::supports_clipboard`]).
+    clipboard: bool,
+    /// The daemon's window for `output`, `screen`, and `clipboard_write`.
     credit: host::Credit,
     /// The window opened for the daemon's `input`; `None` until opened.
     input: Option<Window>,
@@ -363,10 +334,11 @@ fn unsequenced(body: HostBody) -> Frame {
 }
 
 impl Conn {
-    fn new(epoch: u64) -> Self {
+    fn new(epoch: u64, clipboard: bool) -> Self {
         Self {
             epoch,
             phase: Phase::Ack,
+            clipboard,
             credit: host::Credit::new(),
             input: None,
             watch: ScreenWatch::new(),
@@ -823,8 +795,12 @@ pub struct Engine<S: VtScreen> {
     screen_dirty: bool,
     last_screen: Option<Duration>,
     sync_since: Option<Duration>,
-    /// Clipboard writes: the decision, or what waits for it (spec §12.2).
-    clipboard: ClipboardState,
+    // --- OSC 52 writes (host 1.2, spec §12.2) ----------------------------------------------
+    /// Which writes the daemon's verdict on the current connection lets through.
+    clipboard: host::ClipboardGate,
+    /// A write let through, as it goes on the wire, with its payload length: it waits for a
+    /// ready connection of 1.2 and the daemon's credit. At most one, the newest.
+    clipboard_out: Option<(common_pb::ClipboardWrite, u64)>,
     actions: VecDeque<Action>,
 }
 
@@ -898,37 +874,9 @@ impl<S: VtScreen> Engine<S> {
             screen_dirty: false,
             last_screen: None,
             sync_since: None,
-            clipboard: ClipboardState::Undecided { asked: false, held: None },
+            clipboard: host::ClipboardGate::new(),
+            clipboard_out: None,
             actions: VecDeque::new(),
-        }
-    }
-
-    /// The decision about clipboard writes (OSC 52) for this kernel session that the daemon
-    /// passes on (spec §12.2). It holds for the rest of the session, until another one. *Allow*
-    /// passes on the write held while the decision was awaited, if there is one, and every
-    /// later write; *Deny* drops it and every later write.
-    pub fn clipboard_decision(&mut self, decision: ClipboardDecision) {
-        let before = std::mem::replace(
-            &mut self.clipboard,
-            match decision {
-                ClipboardDecision::Allow => ClipboardState::Allowed,
-                ClipboardDecision::Deny => ClipboardState::Denied,
-            },
-        );
-        if let (ClipboardState::Undecided { held: Some(request), .. }, ClipboardDecision::Allow) =
-            (before, decision)
-        {
-            self.actions.push_back(Action::Clipboard(request));
-        }
-    }
-
-    /// The clipboard write held while a decision is awaited (at most one, the latest; spec
-    /// §12.2).
-    #[must_use]
-    pub fn pending_clipboard(&self) -> Option<&ClipboardRequest> {
-        match &self.clipboard {
-            ClipboardState::Undecided { held, .. } => held.as_ref(),
-            ClipboardState::Allowed | ClipboardState::Denied => None,
         }
     }
 
@@ -1098,7 +1046,7 @@ impl<S: VtScreen> Engine<S> {
         self.disconnected();
         self.epoch += 1;
         let status = pb::HostStatus::from(&self.status());
-        let mut conn = Conn::new(self.epoch);
+        let mut conn = Conn::new(self.epoch, host::supports_clipboard(accepted.negotiated));
         conn.control.push_back(unsequenced(HostBody::Status(status)));
         if self.old_input_held == 0 {
             conn.open_input_window();
@@ -1108,12 +1056,22 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// The daemon connection ended. Reliable messages stay for the next one; input of this
-    /// connection that still waits to be written keeps the next input window closed.
+    /// connection that still waits to be written keeps the next input window closed. The
+    /// daemon's clipboard verdict is forgotten: a write not sent yet waits for the next
+    /// connection's verdict (host.md "Clipboard (1.2)").
     pub fn disconnected(&mut self) {
         if let Some(conn) = self.conn.take()
             && let Some(window) = conn.input
         {
             self.old_input_held += window.held();
+        }
+        self.clipboard.connection_changed();
+        if let Some((wire, _)) = self.clipboard_out.take()
+            && self.clipboard.held().is_none()
+            && let Ok(write) = ClipboardWrite::try_from(wire)
+        {
+            // With no verdict heard the gate holds it; a newer write it holds already wins.
+            let _ = self.clipboard.write(write);
         }
     }
 
@@ -1148,9 +1106,14 @@ impl<S: VtScreen> Engine<S> {
                 self.complete(host::CompletionQuery::try_from(complete)?);
                 Ok(())
             }
-            // This host reports no OSC 52 write, so the daemon's verdict on them changes nothing
-            // here (host.md "Clipboard (1.2)").
-            (Phase::Ack | Phase::Ready, DaemonBody::ClipboardDecision(_)) => Ok(()),
+            (Phase::Ack | Phase::Ready, DaemonBody::ClipboardDecision(decision)) => {
+                if self.conn.as_ref().is_some_and(|conn| conn.clipboard) {
+                    self.clipboard_verdict(host::clipboard_verdict(&decision));
+                    Ok(())
+                } else {
+                    Err(ProtocolError::Unexpected("clipboard_decision below host protocol 1.2"))
+                }
+            }
             (
                 Phase::Ready,
                 body @ (DaemonBody::Launch(_)
@@ -1469,6 +1432,9 @@ impl<S: VtScreen> Engine<S> {
             return false;
         }
         let fits = |len: u64| conn.credit.available() >= len;
+        if conn.clipboard && self.clipboard_out.as_ref().is_some_and(|(_, len)| fits(*len)) {
+            return true;
+        }
         if conn.screen_parts.front().is_some_and(|(_, len)| fits(*len)) {
             return true;
         }
@@ -1482,9 +1448,9 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// The next frame for the daemon, if one may be sent now: control first, then returned
-    /// input credit, then live-screen parts and reliable messages within the daemon's credit.
-    /// The driver writes it as it is; a reliable message is the same frame every time it is
-    /// sent.
+    /// input credit, then a clipboard write, live-screen parts, and reliable messages within
+    /// the daemon's credit. The driver writes it as it is; a reliable message is the same frame
+    /// every time it is sent.
     pub fn poll_message(&mut self) -> Option<Frame> {
         let index = self.unsent_index();
         let conn = self.conn.as_mut()?;
@@ -1497,6 +1463,14 @@ impl<S: VtScreen> Engine<S> {
         }
         if conn.phase != Phase::Ready {
             return None;
+        }
+        if conn.clipboard
+            && let Some((_, len)) = &self.clipboard_out
+            && conn.credit.try_spend(*len)
+            && let Some((wire, _)) = self.clipboard_out.take()
+        {
+            // Data, never resent: seq 0 (host.md "Clipboard (1.2)").
+            return Some(unsequenced(HostBody::ClipboardWrite(wire)));
         }
         if let Some((_, len)) = conn.screen_parts.front()
             && conn.credit.try_spend(*len)
@@ -1767,7 +1741,8 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// An OSC 52 at its position (spec §5.6, §12.2): a read is denied and never answered; a
-    /// write is passed on, held while a decision is awaited, or dropped after *Deny*.
+    /// write is reported, held for the daemon's verdict, or dropped after a deny
+    /// ([`host::ClipboardGate`]).
     fn clipboard(&mut self, payload: &str) {
         let write = match osc::clipboard(payload) {
             Some(osc::Clipboard::Write(write)) => write,
@@ -1780,18 +1755,38 @@ impl<S: VtScreen> Engine<S> {
                 return;
             }
         };
-        let request = ClipboardRequest { run: self.live_run(), write };
-        match &mut self.clipboard {
-            ClipboardState::Denied => {
+        let write = ClipboardWrite {
+            run: self.live_run(),
+            clipboard: write.clipboard,
+            primary: write.primary,
+            text: write.text,
+        };
+        match self.clipboard.write(write) {
+            Some(write) => self.report_clipboard(&write),
+            None if self.clipboard.verdict() == Some(ClipboardVerdict::Deny) => {
                 tracing::debug!("a clipboard write was denied for this kernel session");
             }
-            ClipboardState::Undecided { asked: true, held } => *held = Some(request),
-            ClipboardState::Undecided { asked, .. } => {
-                *asked = true;
-                self.actions.push_back(Action::Clipboard(request));
-            }
-            ClipboardState::Allowed => self.actions.push_back(Action::Clipboard(request)),
+            None => tracing::debug!("a clipboard write is held for the daemon's verdict"),
         }
+    }
+
+    /// The daemon's verdict on this kernel session's OSC 52 writes (`clipboard_decision`): the
+    /// write held for it is reported after an allow, or as the next question after an
+    /// undecided; after a deny none is, and a write not sent yet is dropped.
+    fn clipboard_verdict(&mut self, verdict: ClipboardVerdict) {
+        if verdict == ClipboardVerdict::Deny {
+            self.clipboard_out = None;
+        }
+        if let Some(write) = self.clipboard.heard(verdict) {
+            self.report_clipboard(&write);
+        }
+    }
+
+    /// Queues `write` for the daemon: it replaces a write that still waits for credit.
+    fn report_clipboard(&mut self, write: &ClipboardWrite) {
+        let wire = common_pb::ClipboardWrite::from(write);
+        let len = host_message(HostBody::ClipboardWrite(wire.clone())).encoded_len() as u64;
+        self.clipboard_out = Some((wire, len));
     }
 
     /// A title or directory a program reported: it belongs to the live run's display (spec
