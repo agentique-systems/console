@@ -89,6 +89,13 @@ pub const MAX_COMPLETION_TEXT_BYTES: usize = 4 * 1024;
 /// one ([`crate::completion::sanitize_description`]).
 pub const MAX_COMPLETION_DESCRIPTION_BYTES: usize = 1024;
 
+/// Longest text a search looks for, in bytes *(tunable)* (spec §3.8).
+pub const MAX_SEARCH_TEXT_BYTES: usize = 4 * 1024;
+
+/// Most matches in one page of search results *(tunable)*. A match is under 100 bytes on the
+/// wire, so a full page stays far within one frame (spec §7.2).
+pub const MAX_SEARCH_MATCHES: usize = 4_096;
+
 /// Smallest terminal width a kernel session is given, in columns (spec §3.9 "minimum of
 /// 20 columns × 4 rows", §7.6 "clamped to the minimum pane size").
 pub const MIN_TERMINAL_COLS: u16 = 20;

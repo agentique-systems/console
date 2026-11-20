@@ -3,8 +3,8 @@
 //! The record format is the one of the specification in the microsoft/terminal repository,
 //! `doc/specs/#4999 - Improved keyboard handling in Conpty.md`, section "`win32-input-mode`
 //! sequences": `CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`, the fields of a Win32 `KEY_EVENT_RECORD`
-//! (Microsoft Learn, "KEY_EVENT_RECORD structure"). The contract's key events carry no Windows
-//! key codes, so the record is derived from the event (rule 13 of [`crate::input`]).
+//! (Microsoft Learn, "KEY_EVENT_RECORD structure"). The record is derived from the event (rule
+//! 13 of [`crate::input`]).
 
 use console_domain::input::{KeyAction, Modifiers};
 
@@ -194,6 +194,9 @@ fn codes(r: &Resolved<'_>) -> Option<(u16, u16, bool)> {
         Key::Up => from_usage(0x52),
         Key::NumLock => from_usage(0x53),
         Key::Menu => from_usage(0x65),
+        // Rule 17 of `crate::input`: no record. The console host takes the modifiers from each
+        // key's state, and a key with AltGr brings AltGr's own records (`encode`).
+        Key::Modifier(_) | Key::Media(_) => None,
         Key::Keypad(k) => match k {
             Kp::Divide => from_usage(0x54),
             Kp::Multiply => from_usage(0x55),

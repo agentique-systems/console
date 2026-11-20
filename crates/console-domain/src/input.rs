@@ -13,7 +13,17 @@ use crate::time::Timestamp;
 /// characters at most (a dead key and a base character, a ligature key).
 pub const MAX_KEY_TEXT_BYTES: usize = 32;
 
+/// The wire values of the named keys this build knows: 1 to this number
+/// (`console.common.v1.NamedKey`). [`NamedKey::Other`] never holds one of them, nor 0.
+pub const KNOWN_NAMED_KEY_VALUES: i32 = 70;
+
 /// A key that produces no character of its own (spec §5.5 "key").
+///
+/// Since contract C-2.2 the modifier keys are keys of their own too ([`NamedKey::ShiftLeft`] to
+/// [`NamedKey::SuperRight`]): a client may report pressing and releasing them. Their event's
+/// [`KeyEvent::modifiers`] holds the other modifiers held and may or may not hold the key's own;
+/// an encoder applies the event's effect itself (spec §5.5). The media keys follow
+/// ([`NamedKey::MediaPlay`] to [`NamedKey::VolumeMute`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)] // The names are the keys.
 pub enum NamedKey {
@@ -66,6 +76,32 @@ pub enum NamedKey {
     KeypadInsert,
     KeypadDelete,
     KeypadBegin,
+    ShiftLeft,
+    ShiftRight,
+    ControlLeft,
+    ControlRight,
+    AltLeft,
+    AltRight,
+    SuperLeft,
+    SuperRight,
+    MediaPlay,
+    MediaPause,
+    MediaPlayPause,
+    MediaReverse,
+    MediaStop,
+    MediaFastForward,
+    MediaRewind,
+    MediaTrackNext,
+    MediaTrackPrevious,
+    MediaRecord,
+    VolumeDown,
+    VolumeUp,
+    VolumeMute,
+    /// A key of a later protocol minor, kept by its wire value so that whoever passes the event
+    /// on passes the same key on: never 0 and never the value of a key this build knows
+    /// ([`KNOWN_NAMED_KEY_VALUES`]). An unknown key never makes an event invalid; encoders that
+    /// do not know it produce nothing for it.
+    Other(i32),
 }
 
 /// The key of a key event (spec §5.5).
@@ -165,6 +201,12 @@ impl Modifiers {
     pub const fn alt(self) -> bool {
         self.0 & (Self::ALT_LEFT.0 | Self::ALT_RIGHT.0) != 0
     }
+
+    /// These modifiers without those of `other`.
+    #[must_use]
+    pub const fn without(self, other: Modifiers) -> Modifiers {
+        Modifiers(self.0 & !other.0)
+    }
 }
 
 impl std::ops::BitOr for Modifiers {
@@ -190,7 +232,18 @@ pub struct KeyEvent {
     /// The physical key, as a USB HID usage ID on the Keyboard/Keypad page (0x07), where the
     /// platform provides it.
     pub physical: Option<u16>,
+    /// For a character key, the character it produces with Shift and no other modifier on the
+    /// current layout, locks off (for example `A` for the A key, `@` for the 2 key of a US
+    /// layout), where the platform provides it (since C-2.2). Never a control character; only
+    /// a [`Key::Char`] has one.
+    pub shifted: Option<char>,
+    /// The Windows virtual-key code of the key (`VK_*`, 1 to 254), where the platform provides
+    /// it (since C-2.2).
+    pub windows_vk: Option<u16>,
 }
+
+/// The largest Windows virtual-key code (Microsoft Learn, "Virtual-Key Codes": `VK_OEM_CLEAR`).
+pub const MAX_WINDOWS_VK: u16 = 0xFE;
 
 /// A mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -270,7 +323,9 @@ pub struct PastePart {
 /// Why an input event was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InputError {
-    /// A character key is a control character, or a function key is outside F1–F35.
+    /// A character key is a control character, a function key is outside F1–F35, an unknown
+    /// named key holds 0 or a known key's value, a shifted character is a control character or
+    /// belongs to a key that is no character key, or a Windows virtual key is outside 1–254.
     #[error("invalid key")]
     BadKey,
     /// Key or input-method text is too long or contains control characters.
@@ -285,18 +340,33 @@ pub enum InputError {
 }
 
 impl InputEvent {
-    /// Checks the event: character keys are not controls, function keys are F1–F35, key text
-    /// is at most [`MAX_KEY_TEXT_BYTES`] and input-method text is non-empty, both without
-    /// control characters; a paste part is non-empty unless it only ends a paste (its controls
-    /// are the session host's to sanitize, spec §12.2); mouse presses and releases name a button
-    /// and positions fit the largest terminal.
+    /// Checks the event: character keys are not controls, function keys are F1–F35, an unknown
+    /// named key holds neither 0 nor a known key's value, a shifted character belongs to a
+    /// character key and is no control, a Windows virtual key is 1–254, key text is at most
+    /// [`MAX_KEY_TEXT_BYTES`] and input-method text is non-empty, both without control
+    /// characters; a paste part is non-empty unless it only ends a paste (its controls are the
+    /// session host's to sanitize, spec §12.2); mouse presses and releases name a button and
+    /// positions fit the largest terminal.
     pub fn validate(&self) -> Result<(), InputError> {
         match self {
             InputEvent::Key(key) => {
                 match key.key {
                     Key::Char(c) if c.is_control() => return Err(InputError::BadKey),
                     Key::Function(n) if !(1..=35).contains(&n) => return Err(InputError::BadKey),
+                    Key::Named(NamedKey::Other(value))
+                        if (0..=KNOWN_NAMED_KEY_VALUES).contains(&value) =>
+                    {
+                        return Err(InputError::BadKey);
+                    }
                     _ => {}
+                }
+                let shifted_ok = match key.shifted {
+                    None => true,
+                    Some(shifted) => matches!(key.key, Key::Char(_)) && !shifted.is_control(),
+                };
+                let vk_ok = key.windows_vk.is_none_or(|vk| (1..=MAX_WINDOWS_VK).contains(&vk));
+                if !shifted_ok || !vk_ok {
+                    return Err(InputError::BadKey);
                 }
                 if key.text.len() > MAX_KEY_TEXT_BYTES || has_control_chars(&key.text) {
                     return Err(InputError::BadText);
@@ -453,14 +523,20 @@ impl<C: Copy + Eq> PasteOrder<C> {
 mod tests {
     use super::*;
 
-    fn key(key: Key, text: &str) -> InputEvent {
-        InputEvent::Key(KeyEvent {
+    fn key_event(key: Key, text: &str) -> KeyEvent {
+        KeyEvent {
             key,
             action: KeyAction::Press,
             modifiers: Modifiers::empty(),
             text: text.into(),
             physical: Some(0x04),
-        })
+            shifted: None,
+            windows_vk: None,
+        }
+    }
+
+    fn key(key: Key, text: &str) -> InputEvent {
+        InputEvent::Key(key_event(key, text))
     }
 
     #[test]
@@ -472,6 +548,8 @@ mod tests {
             modifiers: Modifiers::ALT_GRAPH,
             text: "@".into(),
             physical: Some(0x14),
+            shifted: Some('Q'),
+            windows_vk: Some(0x51),
         });
         assert_eq!(altgr.validate(), Ok(()));
         assert_eq!(key(Key::Named(NamedKey::KeypadEnter), "").validate(), Ok(()));
@@ -488,12 +566,55 @@ mod tests {
     }
 
     #[test]
+    fn shifted_characters_virtual_keys_and_later_keys_are_checked() {
+        // C-2.2: the layout's shifted character of a character key, and the Windows virtual key.
+        let two = KeyEvent {
+            shifted: Some('@'),
+            windows_vk: Some(0x32),
+            ..key_event(Key::Char('2'), "")
+        };
+        assert_eq!(InputEvent::Key(two.clone()).validate(), Ok(()));
+        let space = KeyEvent { shifted: Some(' '), ..key_event(Key::Char(' '), " ") };
+        assert_eq!(InputEvent::Key(space).validate(), Ok(()));
+        for bad in [
+            KeyEvent { shifted: Some('\u{1b}'), ..two.clone() },
+            KeyEvent { shifted: Some('A'), ..key_event(Key::Named(NamedKey::Enter), "") },
+            KeyEvent { shifted: Some('A'), ..key_event(Key::Function(1), "") },
+            KeyEvent { windows_vk: Some(0), ..two.clone() },
+            KeyEvent { windows_vk: Some(MAX_WINDOWS_VK + 1), ..two.clone() },
+        ] {
+            assert_eq!(InputEvent::Key(bad.clone()).validate(), Err(InputError::BadKey), "{bad:?}");
+        }
+        let vk = KeyEvent { windows_vk: Some(MAX_WINDOWS_VK), ..two };
+        assert_eq!(InputEvent::Key(vk).validate(), Ok(()));
+        // Modifier and media keys are keys of their own.
+        for named in [NamedKey::ShiftRight, NamedKey::SuperLeft, NamedKey::VolumeMute] {
+            assert_eq!(key(Key::Named(named), "").validate(), Ok(()));
+        }
+        // A key of a later minor is valid; it never aliases a known key or "unspecified".
+        assert_eq!(
+            key(Key::Named(NamedKey::Other(KNOWN_NAMED_KEY_VALUES + 1)), "").validate(),
+            Ok(())
+        );
+        assert_eq!(key(Key::Named(NamedKey::Other(-3)), "").validate(), Ok(()));
+        for known in [0, 1, KNOWN_NAMED_KEY_VALUES] {
+            assert_eq!(
+                key(Key::Named(NamedKey::Other(known)), "").validate(),
+                Err(InputError::BadKey),
+                "{known}"
+            );
+        }
+    }
+
+    #[test]
     fn modifiers_keep_their_side() {
         let m = Modifiers::CTRL_RIGHT | Modifiers::SHIFT_LEFT;
         assert!(m.ctrl() && m.shift() && !m.alt());
         assert!(m.contains(Modifiers::CTRL_RIGHT) && !m.contains(Modifiers::CTRL_LEFT));
         assert_eq!(Modifiers::from_bits(m.bits()), Some(m));
         assert_eq!(Modifiers::from_bits(1 << 11), None);
+        assert_eq!(m.without(Modifiers::CTRL_RIGHT), Modifiers::SHIFT_LEFT);
+        assert_eq!(m.without(Modifiers::CTRL_LEFT), m, "the other side stays");
     }
 
     #[test]

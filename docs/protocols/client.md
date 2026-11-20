@@ -2,8 +2,8 @@
 
 Spec §7. Authoritative schema: `crates/console-protocol/proto/console/client/v1/client.proto`,
 with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
-`console_protocol::client` and `console_protocol::common`. Contract version C-2.1, protocol
-version **2.1** (a daemon of this build also serves 2.0 clients; see "Versions").
+`console_protocol::client` and `console_protocol::common`. Contract version C-2.2, protocol
+version **2.2** (a daemon of this build also serves 2.0 and 2.1 clients; see "Versions").
 
 ## Transport and framing
 
@@ -19,7 +19,8 @@ version **2.1** (a daemon of this build also serves 2.0 clients; see "Versions")
   splits deep (a view is then about 25 KiB), pane drafts 256 KiB each in their own record, 16
   roots and 256 views per workspace, paths 32 KiB, launch specs 128 KiB, line segments 16 KiB,
   completion items 4 KiB of text and of display text and 1 KiB of description (a reply is cut
-  to three quarters of a frame), history entries one command and one path.
+  to three quarters of a frame), history entries one command and one path, search texts 4 KiB,
+  search pages 4,096 matches of under 100 bytes each.
 
 ## Handshake
 
@@ -42,11 +43,11 @@ are applied at most once within 5 minutes, across reconnects; the others carry n
 
 | Family (spec §7.3) | Requests |
 |---|---|
-| Queries | `list_workspaces`, `list_views`, `list_surfaces`, `list_kernel_sessions`, `list_profiles` (paged), `get_pane_draft` |
+| Queries | `list_workspaces`, `list_views`, `list_surfaces`, `list_kernel_sessions`, `list_profiles` (paged), `get_pane_draft`, `search` (paged; 2.2) |
 | Workspace and layout | `create/rename/delete_workspace`, `create/rename/close/reopen_view`, `apply_layout`, `set_pane_state`, `create/rename/delete_surface` |
 | Document | `insert_cell`, `edit_cell`, `move_cell`, `delete_cell`, `submit_command`, `run_cell`, `interrupt_run`, `cancel_run`, `clear_output` |
 | Kernel | `start_kernel`, `restart_kernel`, `end_kernel`, `resize` (with `claim_authority`) |
-| Input | `input`: key, text, paste part, mouse, focus events for one running run |
+| Input | `input`: key, text, paste part, mouse, focus events for one running run (2.2: modifier and media keys) |
 | Input editor (spec §3.3, §4.8; 2.1) | `complete`, `query_history` (paged) |
 | Subscriptions | `subscribe/unsubscribe_document`, `_screen`, `_kernel_sessions` |
 | Fetches | `fetch_output` |
@@ -137,6 +138,55 @@ ignoring the case of ASCII letters (`console_domain::history::HistoryQuery::matc
 mutating. The kernel adds each run's text to the shell's own history itself; the host protocol
 has no `add_history`.
 
+**Search** (spec §3.4 "search within output", §3.8, §10.5, F-019; 2.2).
+`search(scope, text, ignore_case, after, limit)` answers `search_results`: a page of matches
+in output, including output no client has loaded (`console_domain::search`). Not mutating.
+
+- *Scope:* one cell (the output of each of its runs, its run history included, or the output an
+  `Output` or startup-output `System` cell holds) or one surface (every cell of its document).
+  `NOT_FOUND` for an unknown cell or surface; a scope of a later minor reads as none
+  (`UNSUPPORTED`). Cross-surface search is P1.
+- *What matches:* a literal text of 1 to 4,096 bytes without control characters (`UNSUPPORTED`
+  otherwise; regular expressions are P1). With `ignore_case`, characters match when their
+  lowercase forms are equal, where a character whose lowercase form is several characters stands
+  for itself (`SearchQuery::find`). Matches are leftmost first and do not overlap. A logical line
+  is searched whole: its segments are joined, so a match can start in one segment and run on
+  into the next; a marker line ("cleared here") is no text and ends a logical line
+  (`SearchQuery::find_in_output`).
+- *What is never searched:* lines removed by retention or a clear, deleted cells and surfaces,
+  and anything of an ephemeral surface, whose search finds nothing (spec §10.5: "Search never
+  returns deleted or ephemeral content"). The text of cells (commands, drafts, Markdown) is
+  document metadata that every subscribed client holds and searches itself with the same rule;
+  the rows of a live screen become output lines when they scroll off or the run finishes, and a
+  client searches the screen it shows itself. A run still running may gain lines after the
+  search has passed it; a new search finds them.
+- *A match* is `(cell, at, len)`: the run's cell or the cell holding the output; the position
+  `at` = (output source, line, byte offset in that line segment) where it starts; and its length
+  in bytes of the logical line's text, which runs on into the following segments when it is
+  longer than the rest of its segment (at most 16 KiB: four bytes per character of the text).
+- *Order and pages.* Matches come in the order of `SearchPosition`: output sources by ID
+  (UUIDv7, the order they were created, so a cell's runs come in the order they ran), then line,
+  then offset. It does not depend on where cells are in the document, so a search continues
+  correctly while the document changes; a client that shows matches in document order sorts
+  them itself. With `after` a page holds only matches after it, by comparison
+  (`search::comes_after`), whether or not the source it names still exists. `limit` caps the
+  count (0: the daemon's choice; at most 4,096, a larger limit is taken as 4,096). The daemon
+  may end a page early, also with no match, to bound the work of one request; `next` is then
+  present: every match up to and including `next` has been answered, `next` is after the
+  request's `after` and not before the page's last match, and the client continues with
+  `after = next` until a page comes without `next`. Pages, not a stream: the daemon keeps no
+  search state between requests, and every page fits a frame (4,096 matches are under
+  400 KiB).
+
+**Keys** (spec §5.5; 2.2). A key event may carry the character the key produces with Shift on
+the current layout (`shifted`, character keys only) and its Windows virtual-key code
+(`windows_vk`, 1 to 254), where the platform provides them. The modifier keys (left and right
+Shift, Control, Alt, Super) are keys of their own, and so are the media keys (`NamedKey` 50 to
+70); a modifier key's event holds the other modifiers held and may hold its own, which the
+session host's encoder applies itself. A named key the receiver does not know is a key of a
+later minor: it reads as `NamedKey::Other`, a key that produces nothing, and is passed on with
+its value; it never makes an `input` invalid (common.proto, evolution rules).
+
 **Paging.** A list request carries `after` (the ID of the last item already received; empty
 from the start) and `limit` (0: the daemon's choice). Items come in ID order; the daemon ends
 a page early so that it fits a frame, never with no item while items remain, and sets `more`
@@ -186,7 +236,10 @@ around the whole paste (spec §4.6, §12.2).
 `complete`, `query_history`, and sequenced IDs are answered `UNSUPPORTED`, and a 2.1 client does
 not send them there (a 2.0 daemon would close the connection for an unknown request). Fields
 added in 2.1 (`Line.kind`, `Run.type_ahead_discarded`) are ignored by a 2.0 receiver: a marker
-line reads as an empty line.
+line reads as an empty line. On a 2.0 or 2.1 connection `search`, and an `input` whose key is a
+named key of 2.2 or later (`client::introduced_in`), are answered `UNSUPPORTED`, and a 2.2
+client does not send them there (`console-client` refuses them without sending). The fields
+added to a key event in 2.2 (`shifted`, `windows_vk`) are ignored by an earlier receiver.
 ## Errors
 
 Exactly the codes of spec §7.3: `STALE_REVISION`, `NOT_FOUND`, `PERMISSION_DENIED`,
@@ -235,5 +288,6 @@ queue: subscribe again).
 
 ## Not in this version
 
-Additive later (new minor): search (§3.8), activity and notifications (§3.11), rich output and
-assets (§9), agents (§11), `is_complete` and the user's own prompt (§3.3, P1).
+Additive later (new minor): search across surfaces and by regular expression (§3.8, F-019,
+P1), activity and notifications (§3.11), rich output and assets (§9), agents (§11),
+`is_complete` and the user's own prompt (§3.3, P1).

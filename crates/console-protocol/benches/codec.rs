@@ -42,6 +42,8 @@ fn key_event() -> InputEvent {
         modifiers: Modifiers::empty(),
         text: "a".into(),
         physical: Some(0x04),
+        shifted: None,
+        windows_vk: None,
     })
 }
 

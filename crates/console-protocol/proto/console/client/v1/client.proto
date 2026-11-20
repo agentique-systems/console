@@ -36,7 +36,10 @@
 //
 // Versions. 2.1 adds `complete`, `query_history`, sequenced operation IDs, marker lines
 // (`Line.kind`), and `Run.type_ahead_discarded`. On a connection that negotiated 2.0 the daemon
-// answers 2.1 requests and sequenced IDs with UNSUPPORTED.
+// answers 2.1 requests and sequenced IDs with UNSUPPORTED. 2.2 adds `search`, the modifier and
+// media keys (`NamedKey` 50 to 70), and `KeyEvent.shifted` and `KeyEvent.windows_vk`. On a
+// connection that negotiated 2.0 or 2.1 the daemon answers `search`, and `input` with a key of
+// 2.2 or later, with UNSUPPORTED; a client does not send them there.
 //
 // Evolution rules: see console/common/v1/common.proto.
 syntax = "proto3";
@@ -62,6 +65,7 @@ message ClientMessage {
     ListKernelSessions list_kernel_sessions = 23;    // -> kernel_sessions
     ListProfiles list_profiles = 24;                 // -> profiles
     GetPaneDraft get_pane_draft = 25;                // -> pane_draft
+    Search search = 26;                              // -> search_results (since 2.2)
 
     // Workspace, view, and surface operations (spec §3.9, §3.10, §7.3).
     CreateWorkspace create_workspace = 30;           // [op] -> workspace
@@ -148,6 +152,7 @@ message ServerMessage {
     PaneDraft pane_draft = 38;
     Completions completions = 39;
     History history = 40;
+    SearchResults search_results = 41;
 
     // Streams (request_id 0).
     DocumentSnapshotPage snapshot_page = 100;
@@ -220,6 +225,66 @@ message ListProfiles {
 message Profiles {
   repeated console.common.v1.Profile profiles = 1;
   bool more = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Search (spec §3.4 "search within output", §3.8, §10.5, F-019; since 2.2)
+// ---------------------------------------------------------------------------
+
+// Searches output for a literal text: the output of one cell (each of its runs, its run history
+// included, or the output it holds), or of every cell of a surface, including output no client
+// has loaded (console_domain::search). Never removed lines (retention, clear), deleted cells or
+// surfaces, or anything of an ephemeral surface, which finds nothing (spec §10.5). Not cell
+// texts (commands, drafts, Markdown), which subscribed clients hold and search themselves, and
+// not the rows of live screens. Not mutating. NOT_FOUND for an unknown cell or surface;
+// UNSUPPORTED without a scope (also one of a later minor), for an empty text, a text over
+// 4 KiB, or one with a control character.
+//
+// Matches come in the order of console_domain::search::SearchPosition: output sources by ID
+// (UUIDv7, the order they were created), then line, then byte offset. With `after` (the
+// position of the last match received, or the `next` of the last page) a page holds only matches
+// after it, whether or not the source it names still exists. `limit` caps the count (0: the
+// daemon's choice; at most 4,096, a larger limit is taken as 4,096). The daemon may end a page
+// early, even with no match, to bound the work of one request; it then sets `next`.
+message Search {
+  oneof scope {
+    bytes cell = 1;
+    bytes surface = 2;
+  }
+  // 1 to 4,096 bytes, without control characters.
+  string text = 3;
+  // Characters match when their lowercase forms are equal (console_domain::search::SearchQuery).
+  bool ignore_case = 4;
+  // Absent: from the start.
+  SearchPosition after = 5;
+  uint32 limit = 6;
+}
+
+// A place in the order of search results (since 2.2).
+message SearchPosition {
+  console.common.v1.OutputSource source = 1;
+  // The line (segment) index in the output stream.
+  uint64 line = 2;
+  // The byte offset in that line segment's text.
+  uint32 offset = 3;
+}
+
+// One match: it starts at `at` and covers `len` bytes of its logical line's text, running on into
+// the following segments of the line (those after one with `continues`) when it is longer than
+// the rest of its segment. `cell` is the run's cell, or the cell that holds the output.
+message SearchMatch {
+  bytes cell = 1;
+  SearchPosition at = 2;
+  uint32 len = 3;
+}
+
+// One page: matches in order, at most 4,096 and one frame. `next` is present while output
+// remains to be searched: pass it as `after` to continue. Every match up to and including `next`
+// has been answered, on this page or an earlier one; `next` is after the request's `after` and
+// not before the page's last match.
+message SearchResults {
+  repeated SearchMatch matches = 1;
+  SearchPosition next = 2;
 }
 
 // ---------------------------------------------------------------------------

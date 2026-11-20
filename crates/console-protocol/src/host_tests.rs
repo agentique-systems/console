@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use console_domain::completion::CompletionItem;
 use console_domain::env::{EnvPath, ExecEnv};
-use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers};
+use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey};
 use console_domain::output::StyledText;
 use prost::Message;
 
@@ -584,6 +584,8 @@ fn host_commands_round_trip() {
         modifiers: Modifiers::CTRL_LEFT,
         text: String::new(),
         physical: Some(0x06),
+        shifted: Some('C'),
+        windows_vk: Some(0x43),
     });
     for command in [
         HostCommand::Launch { launch: launch.clone(), size, raw_run: None },
@@ -614,7 +616,7 @@ fn host_commands_round_trip() {
 #[test]
 fn hosts_and_daemons_of_this_build_agree() {
     assert_eq!(negotiate(HOST_SUPPORTED, DAEMON_SUPPORTED), Ok(CURRENT));
-    assert_eq!(CURRENT, V1_1);
+    assert_eq!(CURRENT, V1_2);
     let offer = hello(ClientKind::Host, "0.1.0", HOST_SUPPORTED, &[]);
     assert!(accept_hello(&offer, DAEMON_SUPPORTED, ACCEPTED_KINDS).is_ok());
     let gui = hello(ClientKind::Gui, "0.1.0", HOST_SUPPORTED, &[]);
@@ -633,6 +635,97 @@ fn the_daemon_serves_hosts_of_1_0_and_1_1_and_asks_only_1_1_hosts_to_complete() 
     assert!(supports_completion(accepted.negotiated));
     // A host of this build also serves a 1.0 daemon.
     assert_eq!(negotiate(HOST_SUPPORTED, &[V1_0]), Ok(V1_0));
+    let host_1_1 = hello(ClientKind::Host, "0.1.9", &[V1_1], &[]);
+    let accepted = accept_hello(&host_1_1, DAEMON_SUPPORTED, ACCEPTED_KINDS).unwrap();
+    assert_eq!(accepted.negotiated, V1_1);
+    assert!(supports_completion(accepted.negotiated));
+}
+
+#[test]
+fn keys_of_1_2_go_only_to_hosts_of_1_2() {
+    // Contract C-2.2: a host below 1.2 cannot decode a modifier or media key, or a key of a
+    // later minor; it ignores the new fields of a key event.
+    let key = |key: Key| {
+        InputEvent::Key(KeyEvent {
+            key,
+            action: KeyAction::Press,
+            modifiers: Modifiers::empty(),
+            text: String::new(),
+            physical: None,
+            shifted: None,
+            windows_vk: None,
+        })
+    };
+    let old_keys = [
+        key(Key::Named(NamedKey::Escape)),
+        key(Key::Named(NamedKey::KeypadBegin)),
+        key(Key::Char('a')),
+        key(Key::Function(35)),
+        InputEvent::Focus(true),
+        InputEvent::Text("é".into()),
+    ];
+    let new_keys = [
+        key(Key::Named(NamedKey::ShiftLeft)),
+        key(Key::Named(NamedKey::VolumeMute)),
+        key(Key::Named(NamedKey::Other(4_000))),
+    ];
+    for version in [V1_0, V1_1, V1_2] {
+        for event in &old_keys {
+            assert!(supports_input(version, event), "{version} {event:?}");
+        }
+        for event in &new_keys {
+            assert_eq!(supports_input(version, event), version == V1_2, "{version} {event:?}");
+        }
+    }
+    // What a 1.1 host reads of a 1.2 key event with the new fields: the key it knows.
+    let two = KeyEvent {
+        key: Key::Char('2'),
+        action: KeyAction::Press,
+        modifiers: Modifiers::SHIFT_LEFT,
+        text: "@".into(),
+        physical: Some(0x1F),
+        shifted: Some('@'),
+        windows_vk: Some(0x32),
+    };
+    let wire = crate::common::pb::InputEvent::from(&InputEvent::Key(two));
+    let Some(crate::common::pb::input_event::Event::Key(wire)) = wire.event else {
+        panic!("a key event")
+    };
+    let old = OldKeyEvent::decode(wire.encode_to_vec().as_slice()).unwrap();
+    let expected = OldKeyEvent {
+        key: Some(OldKey::Char(u32::from('2'))),
+        action: crate::common::pb::KeyAction::Press as i32,
+        modifiers: 1,
+        text: "@".into(),
+        physical: Some(0x1F),
+    };
+    assert_eq!(old, expected);
+}
+
+/// `KeyEvent` of contract C-2.1, as a host of 1.1 decodes it.
+#[derive(Clone, PartialEq, prost::Message)]
+struct OldKeyEvent {
+    #[prost(oneof = "OldKey", tags = "1, 2, 3")]
+    key: Option<OldKey>,
+    #[prost(int32, tag = "4")]
+    action: i32,
+    #[prost(uint32, tag = "5")]
+    modifiers: u32,
+    #[prost(string, tag = "6")]
+    text: String,
+    #[prost(uint32, optional, tag = "7")]
+    physical: Option<u32>,
+}
+
+/// The key of [`OldKeyEvent`].
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum OldKey {
+    #[prost(uint32, tag = "1")]
+    Char(u32),
+    #[prost(int32, tag = "2")]
+    Named(i32),
+    #[prost(uint32, tag = "3")]
+    Function(u32),
 }
 
 fn kernel_item(text: &str) -> CompletionItem {

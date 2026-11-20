@@ -20,8 +20,8 @@ use crate::common::MAX_FRAME_LEN;
 use crate::common::convert::{
     ConvertError, WireId, completion_items_to_wire, failure_from_wire, failure_to_wire, id,
     kernel_completion_from_wire, kernel_completion_to_wire, kernel_level_from_wire,
-    kernel_level_to_wire, optional_id, optional_id_bytes, optional_path, reported_path,
-    run_status_from_wire, run_status_to_wire,
+    kernel_level_to_wire, needs_c2_2_keys, optional_id, optional_id_bytes, optional_path,
+    reported_path, run_status_from_wire, run_status_to_wire,
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
@@ -41,12 +41,16 @@ pub const V1_0: ProtocolVersion = ProtocolVersion::new(1, 0);
 /// `kernel_hello` RAW).
 pub const V1_1: ProtocolVersion = ProtocolVersion::new(1, 1);
 
-/// The host protocol version this build implements.
-pub const CURRENT: ProtocolVersion = V1_1;
+/// Host protocol 1.2 (contract C-2.2): the modifier and media keys, and a key's shifted
+/// character and Windows virtual key, in `input`.
+pub const V1_2: ProtocolVersion = ProtocolVersion::new(1, 2);
 
-/// Versions a daemon of this build serves: 1.0 and 1.1 hosts, by negotiation. A daemon supports
-/// the current and the previous host protocol major, so that it reconnects to the hosts of the
-/// release before (spec §6.8); 1 is the first major, so there is no previous one yet.
+/// The host protocol version this build implements.
+pub const CURRENT: ProtocolVersion = V1_2;
+
+/// Versions a daemon of this build serves: 1.0, 1.1, and 1.2 hosts, by negotiation. A daemon
+/// supports the current and the previous host protocol major, so that it reconnects to the hosts
+/// of the release before (spec §6.8); 1 is the first major, so there is no previous one yet.
 pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[CURRENT];
 
 /// Versions a session host of this build speaks.
@@ -87,6 +91,17 @@ pub fn supports_completion(negotiated: ProtocolVersion) -> bool {
 #[must_use]
 pub fn supports_fallback(negotiated: ProtocolVersion) -> bool {
     negotiated >= V1_1
+}
+
+/// Whether a connection that negotiated `negotiated` carries `event` in an `input`: every event
+/// from 1.2, and before it every event but a key event of a named key that is not of C-2.0
+/// (the modifier and media keys of 1.2, and keys of later minors), which a host below 1.2
+/// cannot decode ([`crate::common::convert::needs_c2_2_keys`]). The daemon sends nothing for
+/// such an event to such a host and answers its client `UNSUPPORTED`. The fields 1.2 added to
+/// a key event need no check: a host below 1.2 ignores them.
+#[must_use]
+pub fn supports_input(negotiated: ProtocolVersion, event: &InputEvent) -> bool {
+    negotiated >= V1_2 || !needs_c2_2_keys(event)
 }
 
 /// The `launch` a daemon sends on a connection that negotiated `negotiated`. `raw_run` is the

@@ -75,6 +75,13 @@
 // `completions` use no credit (one answer per question, each within a frame) and carry
 // `seq` 0.
 //
+// Keys (since 1.2; spec §5.5). 1.2 adds the modifier and media keys (`NamedKey` 50 to 70) and
+// `KeyEvent.shifted` and `KeyEvent.windows_vk` to `input`. The daemon sends an `input` whose key
+// is a named key of 1.2 or later only on a connection that negotiated 1.2 or later
+// (console_protocol::host::supports_input): a host below 1.2 cannot decode it. The two fields
+// need no such care: a host below 1.2 ignores them and encodes the key as before. A host that
+// does not know a named key encodes nothing for it.
+//
 // Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
 // previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
 syntax = "proto3";
@@ -188,7 +195,8 @@ message SubmitRun {
 }
 // An input event for the running run, in the kernel session's input order (spec §4.6). The
 // host encodes it with the terminal's current modes (spec §5.5) and drops it when `run` is not
-// running any more, or when `seq` is not greater than the last one applied.
+// running any more, or when `seq` is not greater than the last one applied. A key event of a
+// named key of 1.2 or later goes only to a host of 1.2 or later (see "Keys" above).
 message Input {
   bytes run = 1;
   uint64 seq = 2;

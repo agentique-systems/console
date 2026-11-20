@@ -8,7 +8,7 @@ use console_domain::completion::{
 use console_domain::document::{Delta, Document};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::{HistoryEntry, HistoryQuery, TextFilter, TextMatch};
-use console_domain::ids::{KernelSessionId, RunId, SurfaceId, WorkspaceId};
+use console_domain::ids::{CellId, KernelSessionId, RunId, SurfaceId, WorkspaceId};
 use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::{
     KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
@@ -16,6 +16,7 @@ use console_domain::kernel::{
 use console_domain::output::{LogicalLine, OutputSource, StyledText};
 use console_domain::run::RunStatus;
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
+use console_domain::search::{SearchPosition, SearchQuery, SearchRequest, SearchScope};
 use console_domain::time::Timestamp;
 use console_protocol::client::SnapshotAssembler;
 use console_protocol::common::ErrorCode;
@@ -307,6 +308,67 @@ fn completions_and_history_come_back_typed() {
     let second = client.query_history(&git, after, 2).unwrap();
     assert!(!second.more);
     assert_eq!(second.entries, [entries[0].clone()]);
+}
+
+#[test]
+fn search_pages_through_output_no_client_has_loaded() {
+    // Spec §3.8, F-019: a cell or a whole surface, including output not loaded.
+    let daemon = NotebookDaemon::start("se");
+    let client = daemon.connect().unwrap();
+    let events = client.events();
+    let document = daemon.document();
+    client.subscribe_document(document.id(), None).unwrap();
+    let mut replica = receive_snapshot(&events);
+    let first = running_command(&daemon, &client, &events, &mut replica);
+    let second = running_command(&daemon, &client, &events, &mut replica);
+    let out = |texts: &[&str]| texts.iter().map(|t| line(t)).collect::<Vec<_>>();
+    daemon
+        .append_output(OutputSource::Run(first), out(&["Error: one", "fine", "an ERROR"]))
+        .unwrap();
+    daemon.append_output(OutputSource::Run(second), out(&["error again"])).unwrap();
+    // A logical line in two segments: the match runs on into the second one.
+    let split = vec![
+        LogicalLine::segment(StyledText::plain("an err").unwrap(), 6, true),
+        LogicalLine::segment(StyledText::plain("or").unwrap(), 2, false),
+    ];
+    daemon.append_output(OutputSource::Run(second), split).unwrap();
+    let query = SearchQuery { text: "error".into(), ignore_case: true };
+    let surface = SearchRequest {
+        scope: SearchScope::Surface(document.surface()),
+        query: query.clone(),
+        after: None,
+        limit: 2,
+    };
+    let at = |run, line, offset| SearchPosition { source: OutputSource::Run(run), line, offset };
+    let page = client.search(&surface).unwrap();
+    assert_eq!(
+        page.matches.iter().map(|m| m.at).collect::<Vec<_>>(),
+        [at(first, 0, 0), at(first, 2, 3)]
+    );
+    let cell = replica.run(first).unwrap().cell;
+    assert!(page.matches.iter().all(|m| m.cell == cell && m.len == 5));
+    assert_eq!(page.next, Some(at(first, 2, 3)));
+    let rest = client.search(&SearchRequest { after: page.next, ..surface.clone() }).unwrap();
+    assert_eq!(
+        rest.matches.iter().map(|m| m.at).collect::<Vec<_>>(),
+        [at(second, 0, 0), at(second, 1, 3)]
+    );
+    assert_eq!(rest.next, None);
+    // One cell; case matters when asked.
+    let exact = SearchRequest {
+        scope: SearchScope::Cell(cell),
+        query: SearchQuery { text: "ERROR".into(), ignore_case: false },
+        after: None,
+        limit: 0,
+    };
+    let page = client.search(&exact).unwrap();
+    assert_eq!(page.matches.iter().map(|m| m.at).collect::<Vec<_>>(), [at(first, 2, 3)]);
+    // Unknown scopes and bad texts.
+    let unknown = SearchRequest { scope: SearchScope::Cell(CellId::new()), ..exact.clone() };
+    assert_eq!(client.search(&unknown).map_err(|e| e.code()), Err(Some(ErrorCode::NotFound)));
+    let empty =
+        SearchRequest { query: SearchQuery { text: String::new(), ignore_case: false }, ..exact };
+    assert_eq!(client.search(&empty).map_err(|e| e.code()), Err(Some(ErrorCode::Unsupported)));
 }
 
 #[test]

@@ -507,6 +507,8 @@ fn an_interrupt_ends_the_program_and_the_shell_keeps_its_state(kind: Kind) {
             modifiers: Modifiers::CTRL_LEFT,
             text: String::new(),
             physical: None,
+            shifted: None,
+            windows_vk: None,
         };
         daemon.conn.input(keyed, InputEvent::Key(ctrl_c)).await.expect("Ctrl+C");
         wait(&session, &mut daemon, "the run ends after Ctrl+C", |daemon| {
@@ -559,6 +561,8 @@ async fn type_line(daemon: &mut Daemon, run: RunId, text: &str) {
         modifiers: Modifiers::empty(),
         text: String::new(),
         physical: None,
+        shifted: None,
+        windows_vk: None,
     };
     daemon.conn.input(run, InputEvent::Key(enter)).await.expect("Enter");
 }

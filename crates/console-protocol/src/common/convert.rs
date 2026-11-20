@@ -256,58 +256,136 @@ enum_map!(/// [`MouseButton`] on the wire.
     MouseButton::Forward => pb::MouseButton::Forward,
 });
 
-enum_map!(/// [`NamedKey`] on the wire.
-    named_key_to_wire, named_key_from_wire, NamedKey, pb::NamedKey, "named", {
-    NamedKey::Escape => pb::NamedKey::Escape,
-    NamedKey::Enter => pb::NamedKey::Enter,
-    NamedKey::Tab => pb::NamedKey::Tab,
-    NamedKey::Backspace => pb::NamedKey::Backspace,
-    NamedKey::Insert => pb::NamedKey::Insert,
-    NamedKey::Delete => pb::NamedKey::Delete,
-    NamedKey::Left => pb::NamedKey::Left,
-    NamedKey::Right => pb::NamedKey::Right,
-    NamedKey::Up => pb::NamedKey::Up,
-    NamedKey::Down => pb::NamedKey::Down,
-    NamedKey::PageUp => pb::NamedKey::PageUp,
-    NamedKey::PageDown => pb::NamedKey::PageDown,
-    NamedKey::Home => pb::NamedKey::Home,
-    NamedKey::End => pb::NamedKey::End,
-    NamedKey::CapsLock => pb::NamedKey::CapsLock,
-    NamedKey::ScrollLock => pb::NamedKey::ScrollLock,
-    NamedKey::NumLock => pb::NamedKey::NumLock,
-    NamedKey::PrintScreen => pb::NamedKey::PrintScreen,
-    NamedKey::Pause => pb::NamedKey::Pause,
-    NamedKey::Menu => pb::NamedKey::Menu,
-    NamedKey::Keypad0 => pb::NamedKey::Keypad0,
-    NamedKey::Keypad1 => pb::NamedKey::Keypad1,
-    NamedKey::Keypad2 => pb::NamedKey::Keypad2,
-    NamedKey::Keypad3 => pb::NamedKey::Keypad3,
-    NamedKey::Keypad4 => pb::NamedKey::Keypad4,
-    NamedKey::Keypad5 => pb::NamedKey::Keypad5,
-    NamedKey::Keypad6 => pb::NamedKey::Keypad6,
-    NamedKey::Keypad7 => pb::NamedKey::Keypad7,
-    NamedKey::Keypad8 => pb::NamedKey::Keypad8,
-    NamedKey::Keypad9 => pb::NamedKey::Keypad9,
-    NamedKey::KeypadDecimal => pb::NamedKey::KeypadDecimal,
-    NamedKey::KeypadDivide => pb::NamedKey::KeypadDivide,
-    NamedKey::KeypadMultiply => pb::NamedKey::KeypadMultiply,
-    NamedKey::KeypadSubtract => pb::NamedKey::KeypadSubtract,
-    NamedKey::KeypadAdd => pb::NamedKey::KeypadAdd,
-    NamedKey::KeypadEnter => pb::NamedKey::KeypadEnter,
-    NamedKey::KeypadEqual => pb::NamedKey::KeypadEqual,
-    NamedKey::KeypadSeparator => pb::NamedKey::KeypadSeparator,
-    NamedKey::KeypadLeft => pb::NamedKey::KeypadLeft,
-    NamedKey::KeypadRight => pb::NamedKey::KeypadRight,
-    NamedKey::KeypadUp => pb::NamedKey::KeypadUp,
-    NamedKey::KeypadDown => pb::NamedKey::KeypadDown,
-    NamedKey::KeypadPageUp => pb::NamedKey::KeypadPageUp,
-    NamedKey::KeypadPageDown => pb::NamedKey::KeypadPageDown,
-    NamedKey::KeypadHome => pb::NamedKey::KeypadHome,
-    NamedKey::KeypadEnd => pb::NamedKey::KeypadEnd,
-    NamedKey::KeypadInsert => pb::NamedKey::KeypadInsert,
-    NamedKey::KeypadDelete => pb::NamedKey::KeypadDelete,
-    NamedKey::KeypadBegin => pb::NamedKey::KeypadBegin,
-});
+macro_rules! named_key_map {
+    ($($key:ident),* $(,)?) => {
+        /// [`NamedKey`] on the wire; [`NamedKey::Other`] keeps its value.
+        #[must_use]
+        pub fn named_key_to_wire(key: NamedKey) -> i32 {
+            match key {
+                $(NamedKey::$key => pb::NamedKey::$key as i32,)*
+                NamedKey::Other(value) => value,
+            }
+        }
+
+        /// [`NamedKey`] from the wire. `UNSPECIFIED` is an error; a value this build does not
+        /// know is a key of a later minor ([`NamedKey::Other`]), never an error, so that one
+        /// new key cannot make an input event unreadable (common.proto, evolution rules).
+        pub fn named_key_from_wire(value: i32) -> Result<NamedKey> {
+            match pb::NamedKey::try_from(value) {
+                $(Ok(pb::NamedKey::$key) => Ok(NamedKey::$key),)*
+                Ok(pb::NamedKey::Unspecified) => Err(ConvertError::UnknownEnum("named")),
+                Err(_) => Ok(NamedKey::Other(value)),
+            }
+        }
+    };
+}
+
+named_key_map!(
+    Escape,
+    Enter,
+    Tab,
+    Backspace,
+    Insert,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    CapsLock,
+    ScrollLock,
+    NumLock,
+    PrintScreen,
+    Pause,
+    Menu,
+    Keypad0,
+    Keypad1,
+    Keypad2,
+    Keypad3,
+    Keypad4,
+    Keypad5,
+    Keypad6,
+    Keypad7,
+    Keypad8,
+    Keypad9,
+    KeypadDecimal,
+    KeypadDivide,
+    KeypadMultiply,
+    KeypadSubtract,
+    KeypadAdd,
+    KeypadEnter,
+    KeypadEqual,
+    KeypadSeparator,
+    KeypadLeft,
+    KeypadRight,
+    KeypadUp,
+    KeypadDown,
+    KeypadPageUp,
+    KeypadPageDown,
+    KeypadHome,
+    KeypadEnd,
+    KeypadInsert,
+    KeypadDelete,
+    KeypadBegin,
+    ShiftLeft,
+    ShiftRight,
+    ControlLeft,
+    ControlRight,
+    AltLeft,
+    AltRight,
+    SuperLeft,
+    SuperRight,
+    MediaPlay,
+    MediaPause,
+    MediaPlayPause,
+    MediaReverse,
+    MediaStop,
+    MediaFastForward,
+    MediaRewind,
+    MediaTrackNext,
+    MediaTrackPrevious,
+    MediaRecord,
+    VolumeDown,
+    VolumeUp,
+    VolumeMute,
+);
+
+/// Whether a named key's wire value is a key of contract C-2.0 (client 2.0 and 2.1, host 1.0
+/// and 1.1): `ESCAPE` to `KEYPAD_BEGIN`. Every other key, the modifier and media keys of C-2.2
+/// and the keys of later minors, travels only on a connection that negotiated client 2.2 or
+/// host 1.2 or later: an earlier peer cannot decode it.
+#[must_use]
+pub fn is_c2_0_named_key(value: i32) -> bool {
+    (pb::NamedKey::Escape as i32..=pb::NamedKey::KeypadBegin as i32).contains(&value)
+}
+
+/// Whether `event` is a key event of a named key that is not of contract C-2.0
+/// ([`is_c2_0_named_key`]).
+#[must_use]
+pub fn needs_c2_2_keys(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Key(KeyEvent { key: Key::Named(named), .. }) => {
+            !is_c2_0_named_key(named_key_to_wire(*named))
+        }
+        _ => false,
+    }
+}
+
+/// [`needs_c2_2_keys`] of an event on the wire, before it is converted.
+#[must_use]
+pub fn wire_needs_c2_2_keys(event: &pb::InputEvent) -> bool {
+    use pb::input_event::Event;
+    use pb::key_event::Key as K;
+    match &event.event {
+        Some(Event::Key(pb::KeyEvent { key: Some(K::Named(value)), .. })) => {
+            !is_c2_0_named_key(*value)
+        }
+        _ => false,
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Environments, kernels, profiles
@@ -1286,6 +1364,8 @@ impl From<&InputEvent> for pb::InputEvent {
                     modifiers: u32::from(key.modifiers.bits()),
                     text: key.text.clone(),
                     physical: key.physical.map(u32::from),
+                    shifted: key.shifted.map(u32::from),
+                    windows_vk: key.windows_vk.map(u32::from),
                 })
             }
             InputEvent::Text(text) => Event::Text(text.clone()),
@@ -1339,6 +1419,11 @@ impl TryFrom<pb::InputEvent> for InputEvent {
                     modifiers: modifiers_from_wire(key.modifiers)?,
                     text: key.text,
                     physical: key.physical.map(|p| u16_field("physical", p)).transpose()?,
+                    shifted: key
+                        .shifted
+                        .map(|c| char::from_u32(c).ok_or(ConvertError::OutOfRange("shifted")))
+                        .transpose()?,
+                    windows_vk: key.windows_vk.map(|vk| u16_field("windows_vk", vk)).transpose()?,
                 })
             }
             Event::Text(text) => InputEvent::Text(text),

@@ -2,11 +2,13 @@
 
 Spec §6.3. Authoritative schema: `crates/console-protocol/proto/console/host/v1/host.proto`,
 with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
-`console_protocol::host`. Contract version C-2.1, protocol version **1.1**: 1.0 plus
+`console_protocol::host`. Contract version C-2.2, protocol version **1.2**: 1.0 plus, in 1.1,
 `complete` / `completions`, the discarded type-ahead in `run_started`, and the fallback to Raw
-level (a fallback run in `launch`, `kernel_hello` RAW). A daemon of this build serves 1.0 and 1.1
-hosts (negotiation takes the lower minor), asks only 1.1 hosts to complete
-(`host::supports_completion`), and names a fallback run only to 1.1 hosts.
+level (a fallback run in `launch`, `kernel_hello` RAW), and in 1.2 the modifier and media keys
+and a key event's shifted character and Windows virtual key in `input` (see "Keys (1.2)"). A
+daemon of this build serves 1.0, 1.1, and 1.2 hosts (negotiation takes the lower minor), asks
+only hosts of 1.1 or later to complete (`host::supports_completion`), names a fallback run only
+to them, and sends the keys of 1.2 only to hosts of 1.2 (`host::supports_input`).
 
 It is a subset of the client protocol's messages (the shared `console.common.v1` package:
 launch specs, input events, output lines, screen updates, kernel exits) plus credit-based
@@ -41,7 +43,7 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 |---|---|
 | `launch` | Start the kernel from a launch spec and size; `raw_run` names the one run of a Raw launch, which counts as handed over, or (1.1) the fallback run of a Full or Prompt launch (see "Fallback to Raw level") |
 | `submit_run` | Hand the next run's exact text to an idle kernel |
-| `input` | An input event for the running run, with its per-session input sequence number; the host encodes it with the current modes (spec §5.5) and drops it if that run is no longer running or the number is not above the last applied |
+| `input` | An input event for the running run, with its per-session input sequence number; the host encodes it with the current modes (spec §5.5) and drops it if that run is no longer running or the number is not above the last applied; (1.2) also modifier and media keys |
 | `resize` | The terminal size in effect |
 | `interrupt` (run) / `terminate` / `kill` | Spec §6.7 |
 | `watch_screen` | Start or stop sending a run's live screen |
@@ -237,6 +239,26 @@ changes; what the host does:
   that then reads the terminal without showing anything (`set /p x=` with no question), or
   shows its question only after the quiet period, does settle, and the next run is typed into
   that program: the gap cmd leaves.
+
+## Keys (1.2)
+
+Spec §5.5; the client side is in `client.md` "Keys". Host protocol 1.2 carries in `input` the
+modifier keys (left and right Shift, Control, Alt, Super) as keys of their own, the media keys
+(`NamedKey` 50 to 70), and two fields of a key event: the character the key produces with Shift
+on the current layout (`shifted`) and its Windows virtual-key code (`windows_vk`).
+
+- **The daemon sends a named key of 1.2 or later only to a host of 1.2 or later**
+  (`host::supports_input`): a host below 1.2 cannot decode it and would end the connection. For
+  such a key and such a host the daemon sends nothing, assigns no input sequence number, and
+  answers its client `UNSUPPORTED`. The two fields need no such care: a host below 1.2 ignores
+  them and encodes the key as before.
+- **What the host makes of them** (`console_terminal::input`, rules 17 and 18): modifier keys
+  only under the kitty keyboard protocol with report-all-keys, with the key's own modifier set
+  on a press or repeat and cleared on a release; media keys as `CSI number u` once the program
+  set disambiguate or report-all-keys; nothing in legacy, modifyOtherKeys, or win32-input-mode
+  encoding. A named key the host does not know (`NamedKey::Other`, of a later minor) decodes
+  and produces nothing. `shifted` and `windows_vk` are carried but not used by the encoder yet.
+
 ## Interrupt and input
 
 `interrupt` is **not ordered with input**. Input is written to the pseudoterminal in order, as

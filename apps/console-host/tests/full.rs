@@ -446,6 +446,8 @@ fn ctrl_c() -> InputEvent {
         modifiers: Modifiers::CTRL_LEFT,
         text: String::new(),
         physical: None,
+        shifted: None,
+        windows_vk: None,
     })
 }
 
@@ -459,6 +461,8 @@ async fn type_line(daemon: &mut Daemon, run: RunId, text: &str) {
         modifiers: Modifiers::empty(),
         text: String::new(),
         physical: None,
+        shifted: None,
+        windows_vk: None,
     };
     daemon.conn.input(run, InputEvent::Key(enter)).await.expect("Enter");
 }

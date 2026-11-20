@@ -4,7 +4,8 @@
 //! The test owns the state: it changes the document ([`NotebookDaemon::change`]), appends
 //! output lines, updates live screens and kernel session status, and sets the answers of
 //! completion and history; subscribed clients receive the deltas, screen updates, and status
-//! as stream messages. Requests are checked as the daemon checks them
+//! as stream messages. `search` is answered from the document and the lines appended, with
+//! `console_domain::search`. Requests are checked as the daemon checks them
 //! (`console_protocol::client::check_request`) and recorded ([`NotebookDaemon::requests`]).
 //!
 //! It is a model of the protocol, not of the daemon: it never coalesces or holds back stream
@@ -15,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use console_domain::completion::{CompletionRequest, Completions, KernelCompletion};
-use console_domain::document::{Delta, Document, DocumentChange, DocumentError};
+use console_domain::document::{Cell, CellKind, Delta, Document, DocumentChange, DocumentError};
 use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
 use console_domain::input::InputEvent;
@@ -23,6 +24,9 @@ use console_domain::kernel::{KernelSessionInfo, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Screen, ScreenError, ScreenUpdate};
+use console_domain::search::{
+    SearchPage, SearchPosition, SearchRequest, SearchScope, comes_after, page_limit,
+};
 use console_platform::ipc::{Connection, FrameReader, Listener};
 use console_protocol::Channel;
 use console_protocol::client::{self, ACCEPTED_KINDS, CURRENT, DAEMON_SUPPORTED, pb};
@@ -133,6 +137,51 @@ impl State {
                 self.document.cell(cell).and_then(|c| c.output()).map(|o| o.output)
             }
         }
+    }
+
+    /// One page of a search (client.md "Search"): every match in the lines still kept of the
+    /// output streams in scope, in the order of [`SearchPosition`], cut at the page's limit.
+    fn search(&self, request: &SearchRequest) -> Result<SearchPage, RemoteError> {
+        let cells: Vec<&Cell> = match request.scope {
+            SearchScope::Cell(cell) => {
+                vec![
+                    self.document
+                        .cell(cell)
+                        .ok_or_else(|| refuse(ErrorCode::NotFound, "no such cell"))?,
+                ]
+            }
+            SearchScope::Surface(surface) if surface == self.document.surface() => {
+                self.document.cells().iter().collect()
+            }
+            SearchScope::Surface(_) => return Err(refuse(ErrorCode::NotFound, "no such surface")),
+        };
+        let mut sources: Vec<(CellId, OutputSource)> = Vec::new();
+        for cell in cells {
+            match &cell.kind {
+                CellKind::Command(command) => {
+                    sources
+                        .extend(command.runs.iter().map(|run| (cell.id, OutputSource::Run(*run))));
+                }
+                _ if cell.output().is_some() => {
+                    sources.push((cell.id, OutputSource::Cell(cell.id)))
+                }
+                _ => {}
+            }
+        }
+        sources.sort_by_key(|(_, source)| SearchPosition { source: *source, line: 0, offset: 0 });
+        let mut matches = Vec::new();
+        for (cell, source) in sources {
+            let Some(size) = self.output_size(source) else { continue };
+            let held = self.lines.get(&source).map_or(&[][..], Vec::as_slice);
+            let first = usize::try_from(size.first_line).unwrap_or(usize::MAX).min(held.len());
+            let found = request.query.find_in_output(cell, source, size.first_line, &held[first..]);
+            matches
+                .extend(found.into_iter().filter(|m| comes_after(&m.at, request.after.as_ref())));
+        }
+        let limit = page_limit(request.limit);
+        let next = (matches.len() > limit).then(|| matches[limit - 1].at);
+        matches.truncate(limit);
+        Ok(SearchPage { matches, next })
     }
 
     /// Handles one frame of `peer`: its answer, then the stream messages it starts.
@@ -323,6 +372,10 @@ impl State {
                     .collect::<Result<_, _>>()
                     .map_err(malformed)?;
                 Answer::History(pb::History { entries, more: rest.next().is_some() })
+            }
+            Request::Search(search) => {
+                let request = SearchRequest::try_from(&search).map_err(malformed)?;
+                Answer::SearchResults((&self.search(&request)?).into())
             }
             Request::DaemonStatus(_) => Answer::DaemonStatus(pb::DaemonStatusReply {
                 daemon_version: "fake".into(),

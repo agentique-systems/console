@@ -15,6 +15,7 @@
 //! * [`input`] — input events for live runs (§4.6, §5.5).
 //! * [`completion`] — completion requests, items, and replies for the input editor (§3.3, §4.8).
 //! * [`history`] — Console's command history and its queries (§3.3, §4.8).
+//! * [`search`] — search within output: queries, matches, their order and pages (§3.8, §10.5).
 //! * [`workspace`] — workspaces, views, layouts, surfaces, lifecycle rules (§2.2, §3.9, §3.10).
 //! * [`limits`] — size limits (§12.2, §10.3).
 //! * [`time`] — timestamps.
@@ -35,6 +36,7 @@ pub mod limits;
 pub mod output;
 pub mod run;
 pub mod screen;
+pub mod search;
 pub mod time;
 pub mod workspace;
 

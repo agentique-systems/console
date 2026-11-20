@@ -606,6 +606,8 @@ fn ctrl_c() -> InputEvent {
         modifiers: Modifiers::CTRL_LEFT,
         text: String::new(),
         physical: None,
+        shifted: None,
+        windows_vk: None,
     })
 }
 

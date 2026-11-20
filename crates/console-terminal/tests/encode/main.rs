@@ -150,7 +150,15 @@ pub fn ch(c: char, mods: Modifiers) -> KeyEvent {
 
 /// A press of `key` with `mods`, no text, no physical key.
 pub fn press(key: Key, mods: Modifiers) -> KeyEvent {
-    KeyEvent { key, action: KeyAction::Press, modifiers: mods, text: String::new(), physical: None }
+    KeyEvent {
+        key,
+        action: KeyAction::Press,
+        modifiers: mods,
+        text: String::new(),
+        physical: None,
+        shifted: None,
+        windows_vk: None,
+    }
 }
 
 /// A character key as a layout reports it: `base` without Shift, and the produced text (`base`,
