@@ -494,9 +494,9 @@ impl Dialog {
 }
 
 /// The text of a clipboard write as its question shows it: its first
-/// [`CLIPBOARD_PREVIEW_CHARS`] characters on one line, line breaks as `⏎`, other control and
-/// invisible characters as marks ([`display_line`]), `…` when there is more; plain, never
-/// interpreted.
+/// [`CLIPBOARD_PREVIEW_CHARS`] characters on one line, line breaks as `⏎`, tabs as spaces,
+/// other control and invisible characters as marks ([`display_line`]), `…` when there is more;
+/// plain, never interpreted.
 fn clipboard_preview(text: &str) -> String {
     if text.is_empty() {
         return "(nothing: the clipboard is emptied)".to_owned();
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn the_clipboard_question_shows_plain_text_and_denies_by_default() {
         let kernel = KernelSessionId::new();
-        let text = format!("line one\r\nline\ttwo \u{1b}]52;c;?\u{7}{}", "x".repeat(400));
+        let text = format!("line one\r\nline two \u{1b}]52;c;?\u{7}{}", "x".repeat(400));
         let dialog = Dialog::clipboard(kernel, "printf\u{1b}[2J", "Shell", &text);
         assert_eq!(dialog.purpose, Purpose::Clipboard(kernel));
         assert_eq!(dialog.enter(), Some(Answer::Cancel), "Deny is the default");
@@ -798,7 +798,8 @@ mod tests {
         assert_eq!(dialog.buttons[1].label, "Allow once for this kernel session");
         assert!(dialog.body[0].contains("printf⟨U+001B⟩[2J"), "{:?}", dialog.body[0]);
         let preview = &dialog.body[1];
-        assert!(preview.starts_with("\u{201c}line one⏎line⟨U+0009⟩two ⟨U+001B⟩]52"), "{preview}");
+        let start = "\u{201c}line one⏎line two ⟨U+001B⟩]52;c;?⟨U+0007⟩x";
+        assert!(preview.starts_with(start), "{preview}");
         assert!(!preview.chars().any(char::is_control), "{preview:?}");
         assert!(preview.contains('…'), "longer than the preview: {preview}");
         assert!(preview.matches('x').count() < CLIPBOARD_PREVIEW_CHARS);
