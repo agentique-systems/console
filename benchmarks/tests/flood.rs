@@ -833,7 +833,7 @@ fn type_keys(
     let mut key = 0usize;
     while go(watch, latencies.len()) {
         key += 1;
-        if key % 40 == 0 {
+        if key.is_multiple_of(40) {
             // End the line: the kernel prints it back, and the next line starts empty.
             let enter = PastePart { text: "\r".into(), first: true, last: true };
             client.input(run, &InputEvent::Paste(enter))?;
