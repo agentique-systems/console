@@ -120,10 +120,10 @@ pub(super) fn attach(client: Client, find: FindPlacement) -> Result<Connected, S
         "console-ui-input",
         Box::new(move || {
             while let Ok(request) = input_queue.recv() {
-                if let Some(event) = perform(&input_client, request) {
-                    if input_sink.send_blocking(Ok(event)).is_err() {
-                        break;
-                    }
+                if let Some(event) = perform(&input_client, request)
+                    && input_sink.send_blocking(Ok(event)).is_err()
+                {
+                    break;
                 }
             }
         }),
@@ -139,10 +139,10 @@ pub(super) fn attach(client: Client, find: FindPlacement) -> Result<Connected, S
                     }
                     continue;
                 }
-                if let Some(event) = perform(&request_client, request) {
-                    if sink.send_blocking(Ok(event)).is_err() {
-                        break;
-                    }
+                if let Some(event) = perform(&request_client, request)
+                    && sink.send_blocking(Ok(event)).is_err()
+                {
+                    break;
                 }
             }
         }),
@@ -283,7 +283,7 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
             Err(_) => break "the event stream fell behind and was closed".to_owned(),
         };
         let event = match translate(*answer, &mut snapshot) {
-            Translated::Event(event) => event,
+            Translated::Event(event) => *event,
             Translated::Nothing => continue,
             Translated::End(reason) => break reason,
         };
@@ -299,7 +299,7 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
 /// What one stream message means for the window.
 #[derive(Debug, PartialEq)]
 enum Translated {
-    Event(DaemonEvent),
+    Event(Box<DaemonEvent>),
     Nothing,
     /// The connection must end (and the window connect again).
     End(String),
@@ -324,27 +324,29 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
                 *snapshot = SnapshotAssembler::new();
             }
             match snapshot.push(page) {
-                Ok(Some(whole)) => Translated::Event(DaemonEvent::Snapshot(whole)),
+                Ok(Some(whole)) => Translated::Event(Box::new(DaemonEvent::Snapshot(whole))),
                 Ok(None) => Translated::Nothing,
                 Err(error) => {
                     tracing::debug!(%error, "a snapshot page does not fit; subscribing again");
                     *snapshot = SnapshotAssembler::new();
                     document.map_or(Translated::Nothing, |document| {
-                        Translated::Event(DaemonEvent::DocumentEnded(document))
+                        Translated::Event(Box::new(DaemonEvent::DocumentEnded(document)))
                     })
                 }
             }
         }
-        StreamMessage::Delta(delta) => Translated::Event(DaemonEvent::Delta(delta)),
-        StreamMessage::Screen(update) => Translated::Event(DaemonEvent::Screen(update)),
-        StreamMessage::KernelSession(info) => Translated::Event(DaemonEvent::Kernel(*info)),
+        StreamMessage::Delta(delta) => Translated::Event(Box::new(DaemonEvent::Delta(delta))),
+        StreamMessage::Screen(update) => Translated::Event(Box::new(DaemonEvent::Screen(update))),
+        StreamMessage::KernelSession(info) => {
+            Translated::Event(Box::new(DaemonEvent::Kernel(*info)))
+        }
         StreamMessage::Unsubscribed(ended) => match ended.subscription {
             // Fell behind or deleted: the window subscribes again, resuming (M1-07).
             Subscription::Document(document) => {
-                Translated::Event(DaemonEvent::DocumentEnded(document))
+                Translated::Event(Box::new(DaemonEvent::DocumentEnded(document)))
             }
             // Finished, or fell behind: the window watches again while the run runs.
-            Subscription::Screen(run) => Translated::Event(DaemonEvent::ScreenEnded(run)),
+            Subscription::Screen(run) => Translated::Event(Box::new(DaemonEvent::ScreenEnded(run))),
             Subscription::KernelSessions => {
                 Translated::End("the daemon ended the kernel status subscription".to_owned())
             }

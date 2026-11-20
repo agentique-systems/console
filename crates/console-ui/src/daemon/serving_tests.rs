@@ -112,6 +112,7 @@ fn kernel(daemon: &NotebookDaemon) -> KernelSessionInfo {
         state: KernelState::Idle,
         size: TerminalSize::new(80, 24).expect("a valid size"),
         cwd: None,
+        fallback_run: None,
     }
 }
 
@@ -282,7 +283,7 @@ fn snapshot_pages_are_assembled_and_a_broken_one_resubscribes() {
     let mut whole = Vec::new();
     for answer in answers.clone() {
         match translate(answer, &mut assembler) {
-            Translated::Event(event) => whole.push(event),
+            Translated::Event(event) => whole.push(*event),
             Translated::Nothing => {}
             Translated::End(reason) => panic!("{reason}"),
         }
@@ -297,7 +298,7 @@ fn snapshot_pages_are_assembled_and_a_broken_one_resubscribes() {
     assert_eq!(translate(answers[0].clone(), &mut assembler), Translated::Nothing);
     assert_eq!(
         translate(answers[2].clone(), &mut assembler),
-        Translated::Event(DaemonEvent::DocumentEnded(document.id()))
+        Translated::Event(Box::new(DaemonEvent::DocumentEnded(document.id())))
     );
 }
 
@@ -314,12 +315,12 @@ fn ended_subscriptions_say_what_to_do() {
     let document = DocumentId::new();
     assert_eq!(
         translate(notice(Target::Document(document.to_wire())), &mut assembler),
-        Translated::Event(DaemonEvent::DocumentEnded(document))
+        Translated::Event(Box::new(DaemonEvent::DocumentEnded(document)))
     );
     let run = console_domain::ids::RunId::new();
     assert_eq!(
         translate(notice(Target::ScreenRun(run.to_wire())), &mut assembler),
-        Translated::Event(DaemonEvent::ScreenEnded(run))
+        Translated::Event(Box::new(DaemonEvent::ScreenEnded(run)))
     );
     assert!(matches!(
         translate(notice(Target::KernelSessions(true)), &mut assembler),
