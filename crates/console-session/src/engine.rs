@@ -70,6 +70,7 @@ use bytes::{Bytes, BytesMut};
 use console_domain::env::EnvPath;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
+use console_domain::output::LogicalLine;
 use console_domain::time::Timestamp;
 use console_protocol::Channel;
 use console_protocol::common::error::RemoteError;
@@ -442,6 +443,9 @@ pub struct Engine<S: VtScreen> {
     sink: Sink,
     /// The index of the next line of the current stream.
     next_line: u64,
+    /// A clear here marks nothing new (spec §5.3): the last line of the current stream is a
+    /// "cleared here" marker, or a background burst has no line yet.
+    after_marker: bool,
     /// Background bursts numbered so far.
     bursts: u64,
     /// The number of the current burst, once it has a line.
@@ -517,6 +521,7 @@ impl<S: VtScreen> Engine<S> {
             pending_taken: 0,
             sink: Sink::Startup,
             next_line: 0,
+            after_marker: false,
             bursts: 0,
             burst: None,
             burst_open: false,
@@ -745,6 +750,10 @@ impl<S: VtScreen> Engine<S> {
             (Phase::Ack, DaemonBody::Ack(ack)) => self.first_ack(ack.through_seq),
             (Phase::Ready, DaemonBody::Ack(ack)) => self.later_ack(ack.through_seq),
             (Phase::Ready, DaemonBody::Input(input)) => self.input(input, len),
+            (Phase::Ready, DaemonBody::Complete(complete)) => {
+                self.complete(host::CompletionQuery::try_from(complete)?);
+                Ok(())
+            }
             (
                 Phase::Ready,
                 body @ (DaemonBody::Launch(_)
@@ -862,11 +871,15 @@ impl<S: VtScreen> Engine<S> {
                         Mode::Raw(Some(raw)) if *raw == run => {
                             self.actions.push_back(Action::Interrupt);
                         }
-                        Mode::Full(full) => {
-                            if full.interrupt(run) {
+                        Mode::Full(full) => match full.interrupt(run) {
+                            // Also the completion the run waits behind in the kernel.
+                            full::InterruptFate::Write
+                            | full::InterruptFate::Held { completion: true } => {
                                 self.actions.push_back(Action::Interrupt);
                             }
-                        }
+                            full::InterruptFate::Held { completion: false }
+                            | full::InterruptFate::Ignored => {}
+                        },
                         _ => {}
                     }
                 }
@@ -911,10 +924,15 @@ impl<S: VtScreen> Engine<S> {
         }
         match &self.mode {
             Mode::Raw(None) if self.kernel == KernelPhase::Running => {
-                if !text.is_empty() {
+                if text.is_empty() {
+                    self.start_raw_run(run);
+                } else {
+                    // A command for a kernel that fell back: nothing can run it, and it must not
+                    // vanish as if it had run: it never starts.
                     tracing::debug!(%run, "a Raw-level session takes no command text");
+                    let _ = self.handed.submit(run);
+                    self.never_started(run);
                 }
-                self.start_raw_run(run);
                 Ok(())
             }
             Mode::Raw(_) => Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel")),
@@ -934,7 +952,9 @@ impl<S: VtScreen> Engine<S> {
         self.screen_starts();
         self.screen_dirty = true;
         let cwd = self.cwd.clone();
-        self.push_event(&HostEvent::RunStarted { run, at: self.now, cwd });
+        // Nothing was typed ahead of it that a kernel discarded.
+        let at = self.now;
+        self.push_event(&HostEvent::RunStarted { run, at, cwd, type_ahead_discarded: 0 });
     }
 
     fn launch(
@@ -1118,7 +1138,13 @@ impl<S: VtScreen> Engine<S> {
         match self.mode {
             Mode::Raw(Some(run)) => {
                 let cwd = self.cwd.clone();
-                self.push_event(&HostEvent::RunStarted { run, at: now, cwd });
+                // A Raw-level kernel's one run follows no other: nothing was typed ahead of it.
+                self.push_event(&HostEvent::RunStarted {
+                    run,
+                    at: now,
+                    cwd,
+                    type_ahead_discarded: 0,
+                });
             }
             _ => match (self.requested, channel) {
                 (KernelLevel::Full, Some(channel)) => self.start_full(channel),
@@ -1344,6 +1370,7 @@ impl<S: VtScreen> Engine<S> {
     fn set_sink(&mut self, sink: Sink) {
         self.sink = sink;
         self.next_line = 0;
+        self.after_marker = matches!(sink, Sink::Background);
         self.burst = None;
         self.burst_open = false;
         self.background_fed = false;
@@ -1352,8 +1379,28 @@ impl<S: VtScreen> Engine<S> {
     /// Puts lines into `output` messages of about [`STREAM_TARGET_LEN`] bytes, with consecutive
     /// line indexes, in the current stream (spec §4.5, §7.2, §7.4 kind 2). A background burst
     /// gets its number with its first line.
+    ///
+    /// A clear of the display or the scrollback (spec §5.3) becomes a "cleared here" marker
+    /// line at its position; consecutive clears with no line between them are one marker. At
+    /// the start of a run or of the start-up output it says that rows were erased before they
+    /// became output; before the first line of a background burst it marks nothing (a burst of
+    /// a clear alone would be noise).
     fn push_lines(&mut self, events: Vec<OutputEvent>) {
-        if !events.iter().any(|event| matches!(event, OutputEvent::Line(_))) {
+        let mut lines = Vec::new();
+        for event in events {
+            match event {
+                OutputEvent::Line(line) => {
+                    lines.extend(convert::segments(&line));
+                    self.after_marker = false;
+                }
+                OutputEvent::Cleared if !self.after_marker => {
+                    lines.push(LogicalLine::cleared());
+                    self.after_marker = true;
+                }
+                OutputEvent::Cleared => {}
+            }
+        }
+        if lines.is_empty() {
             return;
         }
         let stream = match self.sink {
@@ -1374,25 +1421,18 @@ impl<S: VtScreen> Engine<S> {
         let mut batch: Vec<common_pb::Line> = Vec::new();
         let mut batch_len = 0usize;
         let mut first = self.next_line;
-        for event in events {
-            let OutputEvent::Line(line) = event else {
-                // Host protocol 1.0 has no "cleared here" marker yet (spec §5.3).
-                tracing::trace!("a clear of the screen is not carried by host protocol 1.0");
-                continue;
-            };
-            for segment in convert::segments(&line) {
-                let wire = common_pb::Line::from(&segment);
-                // The line, its field tag, and its length prefix.
-                let len = wire.encoded_len() + 4;
-                if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
-                    self.push_output(stream, first, std::mem::take(&mut batch));
-                    first = self.next_line;
-                    batch_len = 0;
-                }
-                batch.push(wire);
-                batch_len += len;
-                self.next_line += 1;
+        for line in &lines {
+            let wire = common_pb::Line::from(line);
+            // The line, its field tag, and its length prefix.
+            let len = wire.encoded_len() + 4;
+            if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
+                self.push_output(stream, first, std::mem::take(&mut batch));
+                first = self.next_line;
+                batch_len = 0;
             }
+            batch.push(wire);
+            batch_len += len;
+            self.next_line += 1;
         }
         if !batch.is_empty() {
             self.push_output(stream, first, batch);

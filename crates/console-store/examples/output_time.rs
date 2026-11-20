@@ -37,11 +37,7 @@ fn line(i: u64) -> LogicalLine {
     } else {
         Vec::new()
     };
-    LogicalLine {
-        text: StyledText::new(text, styles, Vec::new()).unwrap(),
-        cells,
-        continues: false,
-    }
+    LogicalLine::segment(StyledText::new(text, styles, Vec::new()).unwrap(), cells, false)
 }
 
 fn record(kernel: &KernelSession) -> KernelSessionRecord {
@@ -84,7 +80,7 @@ fn main() -> anyhow::Result<()> {
     kernel.submit(run)?;
     kernel.dispatch();
     let number = kernel.run_started(run)?;
-    let started = document.start_run(run, number, Timestamp(1), None, true)?;
+    let started = document.start_run(run, number, Timestamp(1), None, true, 0)?;
     let mut txn = store.begin()?;
     txn.put_profile(&profile)?;
     txn.insert_surface(&surface)?;

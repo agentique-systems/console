@@ -76,7 +76,7 @@ pub(crate) fn start_run(store: &mut Store, notebook: &mut Notebook, text: &str) 
     notebook.kernel.submit(run).unwrap();
     assert_eq!(notebook.kernel.dispatch(), Some(run));
     let number = notebook.kernel.run_started(run).unwrap();
-    let started = notebook.document.start_run(run, number, Timestamp(10), None, true).unwrap();
+    let started = notebook.document.start_run(run, number, Timestamp(10), None, true, 0).unwrap();
     let mut txn = store.begin().unwrap();
     txn.apply_delta(&queued).unwrap();
     txn.apply_delta(&started).unwrap();
@@ -107,7 +107,7 @@ pub(crate) fn line(stream: usize, index: u64) -> LogicalLine {
     } else {
         StyledText::plain(text).unwrap()
     };
-    LogicalLine { text: styled, cells, continues: index % 7 == 3 }
+    LogicalLine::segment(styled, cells, index % 7 == 3)
 }
 
 /// The database file of a store root.

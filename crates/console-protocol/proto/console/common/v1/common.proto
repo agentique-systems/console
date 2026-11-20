@@ -333,9 +333,10 @@ message Link {
   string uri = 3;
 }
 
-// One segment of a logical output line. Line indexes and `OutputSize.lines` count segments: a
-// logical line longer than 16 KiB is several segments, each but the last with `continues`; a
-// client joins them for wrapping, copy, and search.
+// One segment of a logical output line, or a marker line (since 2.1). Line indexes and
+// `OutputSize.lines` count segments and markers: a logical line longer than 16 KiB is several
+// segments, each but the last with `continues`; a client joins them for wrapping, copy, and
+// search.
 message Line {
   string text = 1;
   repeated StyleRun styles = 2;
@@ -344,6 +345,18 @@ message Line {
   uint32 cells = 4;
   // The next line continues this one without a line break.
   bool continues = 5;
+  // Text, or a marker that is not text (since 2.1; a 2.0 receiver sees an empty line).
+  LineKind kind = 6;
+}
+
+enum LineKind {
+  // Text the program wrote.
+  LINE_KIND_TEXT = 0;
+  // "Cleared here" (spec §5.3): the program erased the display (ED 2) or the scrollback (ED 3)
+  // at this point of the run's output. No text, no styles or links, 0 cells, no `continues`;
+  // it ends a logical line in progress even when the segment before it has `continues`. Copy
+  // and search skip it.
+  LINE_KIND_CLEARED = 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +439,9 @@ message Run {
   EnvPath cwd_after = 13;
   OutputSize output = 14;
   bool interactive = 15;
+  // Bytes of type-ahead discarded right before the run started (spec §4.4 item 4; since 2.1):
+  // set when the run starts, 0 before.
+  uint64 type_ahead_discarded = 16;
 }
 
 message CellInserted {
@@ -640,4 +656,88 @@ message InputEvent {
     MouseEvent mouse = 4;
     bool focus = 5;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Completion and history for the input editor (spec §3.3, §4.8; since client 2.1 / host 1.1);
+// see console_domain::completion and console_domain::history
+// ---------------------------------------------------------------------------
+
+// What a completion is, for its icon. UNSPECIFIED: the source did not say (k0 kernels).
+enum CompletionKind {
+  COMPLETION_KIND_UNSPECIFIED = 0;
+  // A command, function, alias, cmdlet, or executable.
+  COMPLETION_KIND_COMMAND = 1;
+  // The name of a parameter or option.
+  COMPLETION_KIND_PARAMETER = 2;
+  // A value of an argument.
+  COMPLETION_KIND_VALUE = 3;
+  COMPLETION_KIND_FILE = 4;
+  COMPLETION_KIND_DIRECTORY = 5;
+  COMPLETION_KIND_VARIABLE = 6;
+  // A property or method.
+  COMPLETION_KIND_MEMBER = 7;
+  COMPLETION_KIND_TYPE = 8;
+  COMPLETION_KIND_KEYWORD = 9;
+  // A whole earlier command line.
+  COMPLETION_KIND_COMMAND_LINE = 10;
+}
+
+// Who suggested a completion.
+enum CompletionSource {
+  COMPLETION_SOURCE_UNSPECIFIED = 0;
+  // The kernel's own completion system.
+  COMPLETION_SOURCE_KERNEL = 1;
+  // Console's history.
+  COMPLETION_SOURCE_HISTORY = 2;
+  // Console's path completion.
+  COMPLETION_SOURCE_PATH = 3;
+}
+
+// Whether the kernel's completion system contributed to a reply (spec §4.8).
+enum KernelCompletion {
+  KERNEL_COMPLETION_UNSPECIFIED = 0;
+  // It answered within the deadline.
+  KERNEL_COMPLETION_ANSWERED = 1;
+  // It was busy (a run in progress, or an earlier completion not answered yet); nothing was
+  // asked of it.
+  KERNEL_COMPLETION_BUSY = 2;
+  // It did not answer within the deadline; its late answer is discarded (daemon only).
+  KERNEL_COMPLETION_TIMED_OUT = 3;
+  // It cannot complete: Prompt or Raw level, no completion in the kernel, a host of protocol
+  // 1.0, or no live kernel.
+  KERNEL_COMPLETION_UNAVAILABLE = 4;
+}
+
+// One completion. Accepting it replaces the last `replace_before` bytes of the text before the
+// cursor and the first `replace_after` bytes of the text after it with `text`, and puts the
+// cursor after `text`; a client applies it only to the text it asked about. No text carries a
+// control character; text and display at most 4 KiB, description at most 1 KiB.
+message CompletionItem {
+  string text = 1;
+  uint32 replace_before = 2;
+  uint32 replace_after = 3;
+  // What the list shows (absent: `text`); never empty.
+  optional string display = 4;
+  // One line about the item (a synopsis, a type).
+  optional string description = 5;
+  CompletionKind kind = 6;
+  CompletionSource source = 7;
+}
+
+// One submitted command of Console's history (spec §3.3).
+message HistoryEntry {
+  bytes run = 1;
+  // Exactly the submitted text.
+  string text = 2;
+  bytes surface = 3;
+  // The workspace the surface was shown in when the command was submitted; empty: none.
+  bytes workspace = 4;
+  // The kernel's working directory when the run started.
+  EnvPath cwd = 5;
+  // Absent while queued, or for a run that never started.
+  optional uint64 started_at_ms = 6;
+  RunStatus status = 7;
+  // Only with RUN_STATUS_FAILED.
+  int32 exit_code = 8;
 }

@@ -8,10 +8,14 @@
 
 use std::path::PathBuf;
 
+use console_domain::completion::{
+    CompletionItem, CompletionKind, CompletionSource, KernelCompletion,
+};
 use console_domain::document::{
     Cell, CellKind, CommandCell, DocumentChange, OutputCell, SystemNotice,
 };
 use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::history::HistoryEntry;
 use console_domain::ids::{
     AssetId, CellId, DocumentId, IdError, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId,
     ViewId, WorkspaceId,
@@ -26,8 +30,8 @@ use console_domain::kernel::{
 };
 use console_domain::limits::sanitize_title;
 use console_domain::output::{
-    Color, Link, LogicalLine, OutputSize, OutputSource, Style, StyleFlags, StyleRun, StyledText,
-    Underline,
+    Color, LineKind, Link, LogicalLine, OutputSize, OutputSource, Style, StyleFlags, StyleRun,
+    StyledText, Underline,
 };
 use console_domain::run::{Run, RunOrigin, RunStatus};
 use console_domain::screen::{
@@ -887,6 +891,12 @@ fn styled_text(
     StyledText::new(text, styles, links).map_err(|e| invalid(field, e))
 }
 
+enum_map!(/// [`LineKind`] on the wire.
+    line_kind_to_wire, line_kind_from_wire, LineKind, pb::LineKind, "kind", {
+    LineKind::Text => pb::LineKind::Text,
+    LineKind::Cleared => pb::LineKind::Cleared,
+});
+
 impl From<&LogicalLine> for pb::Line {
     fn from(line: &LogicalLine) -> Self {
         let (styles, links) = styles_to_wire(&line.text);
@@ -896,19 +906,24 @@ impl From<&LogicalLine> for pb::Line {
             links,
             cells: line.cells,
             continues: line.continues,
+            kind: line_kind_to_wire(line.kind),
         }
     }
 }
 
+/// A marker line ([`LineKind::Cleared`]) must carry nothing but its kind.
 impl TryFrom<pb::Line> for LogicalLine {
     type Error = ConvertError;
 
     fn try_from(line: pb::Line) -> Result<Self> {
-        Ok(LogicalLine {
+        let line = LogicalLine {
             text: styled_text("line", line.text, line.styles, line.links)?,
             cells: line.cells,
             continues: line.continues,
-        })
+            kind: line_kind_from_wire(line.kind)?,
+        };
+        line.validate().map_err(|e| invalid("line", e))?;
+        Ok(line)
     }
 }
 
@@ -1051,6 +1066,7 @@ impl TryFrom<&Run> for pb::Run {
             cwd_after: path_to_wire(run.cwd_after.as_ref())?,
             output: Some(run.output.into()),
             interactive: run.interactive,
+            type_ahead_discarded: run.type_ahead_discarded,
         })
     }
 }
@@ -1074,6 +1090,7 @@ impl TryFrom<pb::Run> for Run {
             cwd_after: optional_path(run.cwd_after)?,
             output: output_size("output", run.output)?,
             interactive: run.interactive,
+            type_ahead_discarded: run.type_ahead_discarded,
         };
         run.validate().map_err(|e| invalid("run", e))?;
         Ok(run)
@@ -1322,5 +1339,140 @@ impl TryFrom<pb::InputEvent> for InputEvent {
         };
         event.validate().map_err(|e| invalid("event", e))?;
         Ok(event)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Completion and history (spec §3.3, §4.8)
+// ---------------------------------------------------------------------------------------------
+
+enum_map!(/// A [`CompletionKind`] on the wire (`UNSPECIFIED` is no kind, see
+    /// [`completion_kind_to_wire`]).
+    known_completion_kind_to_wire, known_completion_kind_from_wire, CompletionKind,
+    pb::CompletionKind, "kind", {
+    CompletionKind::Command => pb::CompletionKind::Command,
+    CompletionKind::Parameter => pb::CompletionKind::Parameter,
+    CompletionKind::Value => pb::CompletionKind::Value,
+    CompletionKind::File => pb::CompletionKind::File,
+    CompletionKind::Directory => pb::CompletionKind::Directory,
+    CompletionKind::Variable => pb::CompletionKind::Variable,
+    CompletionKind::Member => pb::CompletionKind::Member,
+    CompletionKind::Type => pb::CompletionKind::Type,
+    CompletionKind::Keyword => pb::CompletionKind::Keyword,
+    CompletionKind::CommandLine => pb::CompletionKind::CommandLine,
+});
+
+/// An item's kind on the wire: `UNSPECIFIED` when the source did not say.
+#[must_use]
+pub fn completion_kind_to_wire(kind: Option<CompletionKind>) -> i32 {
+    kind.map_or(pb::CompletionKind::Unspecified as i32, known_completion_kind_to_wire)
+}
+
+/// An item's kind from the wire: `UNSPECIFIED` is `None`, an unknown value an error.
+pub fn completion_kind_from_wire(kind: i32) -> Result<Option<CompletionKind>> {
+    if kind == pb::CompletionKind::Unspecified as i32 {
+        Ok(None)
+    } else {
+        known_completion_kind_from_wire(kind).map(Some)
+    }
+}
+
+enum_map!(/// [`CompletionSource`] on the wire.
+    completion_source_to_wire, completion_source_from_wire, CompletionSource,
+    pb::CompletionSource, "source", {
+    CompletionSource::Kernel => pb::CompletionSource::Kernel,
+    CompletionSource::History => pb::CompletionSource::History,
+    CompletionSource::Path => pb::CompletionSource::Path,
+});
+
+enum_map!(/// [`KernelCompletion`] on the wire.
+    kernel_completion_to_wire, kernel_completion_from_wire, KernelCompletion,
+    pb::KernelCompletion, "kernel", {
+    KernelCompletion::Answered => pb::KernelCompletion::Answered,
+    KernelCompletion::Busy => pb::KernelCompletion::Busy,
+    KernelCompletion::TimedOut => pb::KernelCompletion::TimedOut,
+    KernelCompletion::Unavailable => pb::KernelCompletion::Unavailable,
+});
+
+impl From<&CompletionItem> for pb::CompletionItem {
+    fn from(item: &CompletionItem) -> Self {
+        pb::CompletionItem {
+            text: item.text.clone(),
+            replace_before: item.replace_before,
+            replace_after: item.replace_after,
+            display: item.display.clone(),
+            description: item.description.clone(),
+            kind: completion_kind_to_wire(item.kind),
+            source: completion_source_to_wire(item.source),
+        }
+    }
+}
+
+/// Items from the wire are untrusted text for display (spec §12.2): checked with
+/// [`CompletionItem::validate`].
+impl TryFrom<pb::CompletionItem> for CompletionItem {
+    type Error = ConvertError;
+
+    fn try_from(item: pb::CompletionItem) -> Result<Self> {
+        let item = CompletionItem {
+            text: item.text,
+            replace_before: item.replace_before,
+            replace_after: item.replace_after,
+            display: item.display,
+            description: item.description,
+            kind: completion_kind_from_wire(item.kind)?,
+            source: completion_source_from_wire(item.source)?,
+        };
+        item.validate().map_err(|e| invalid("completion", e))?;
+        Ok(item)
+    }
+}
+
+/// Items as a producer sends them in a reply: at most
+/// [`MAX_COMPLETION_ITEMS`](console_domain::limits::MAX_COMPLETION_ITEMS), and no more than fit
+/// [`super::COMPLETION_ITEMS_BUDGET`] bytes, so the reply fits one frame (spec §7.2). Returns
+/// the items and whether some were left out.
+#[must_use]
+pub fn completion_items_to_wire(items: &[CompletionItem]) -> (Vec<pb::CompletionItem>, bool) {
+    crate::client::take_page(
+        items.iter().map(pb::CompletionItem::from),
+        console_domain::limits::MAX_COMPLETION_ITEMS,
+        super::COMPLETION_ITEMS_BUDGET,
+    )
+}
+
+impl TryFrom<&HistoryEntry> for pb::HistoryEntry {
+    type Error = ConvertError;
+
+    fn try_from(entry: &HistoryEntry) -> Result<Self> {
+        let (status, exit_code) = run_status_to_wire(entry.status);
+        Ok(pb::HistoryEntry {
+            run: entry.run.to_wire(),
+            text: entry.text.clone(),
+            surface: entry.surface.to_wire(),
+            workspace: optional_id_bytes(entry.workspace),
+            cwd: path_to_wire(entry.cwd.as_ref())?,
+            started_at_ms: entry.started_at.map(|t| t.0),
+            status,
+            exit_code,
+        })
+    }
+}
+
+impl TryFrom<pb::HistoryEntry> for HistoryEntry {
+    type Error = ConvertError;
+
+    fn try_from(entry: pb::HistoryEntry) -> Result<Self> {
+        let entry = HistoryEntry {
+            run: id("run", &entry.run)?,
+            text: entry.text,
+            surface: id("surface", &entry.surface)?,
+            workspace: optional_id("workspace", &entry.workspace)?,
+            cwd: optional_path(entry.cwd)?,
+            started_at: entry.started_at_ms.map(Timestamp),
+            status: run_status_from_wire(entry.status, entry.exit_code)?,
+        };
+        entry.validate().map_err(|e| invalid("history entry", e))?;
+        Ok(entry)
     }
 }

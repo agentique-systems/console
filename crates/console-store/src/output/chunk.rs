@@ -228,11 +228,11 @@ mod tests {
     use super::*;
 
     fn line(text: &str, continues: bool) -> LogicalLine {
-        LogicalLine {
-            text: StyledText::plain(text).unwrap(),
-            cells: text.chars().count() as u32,
+        LogicalLine::segment(
+            StyledText::plain(text).unwrap(),
+            text.chars().count() as u32,
             continues,
-        }
+        )
     }
 
     fn styled() -> LogicalLine {
@@ -248,7 +248,7 @@ mod tests {
             vec![Link { start: 0, len: 6, uri: "https://example.com/".into() }],
         )
         .unwrap();
-        LogicalLine { text, cells: 11, continues: false }
+        LogicalLine::segment(text, 11, false)
     }
 
     fn records(lines: &[LogicalLine]) -> Records {

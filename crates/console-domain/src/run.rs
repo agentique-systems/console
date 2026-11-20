@@ -114,6 +114,10 @@ pub struct Run {
     pub output: OutputSize,
     /// The run used the alternate screen (spec §3.5, §5.4).
     pub interactive: bool,
+    /// Bytes of type-ahead the kernel discarded right before this run started: terminal input
+    /// the previous program never read, which never becomes input to this run (spec §4.4 item
+    /// 4). Set when the run starts, so that clients can report it with this run; 0 before.
+    pub type_ahead_discarded: u64,
 }
 
 impl Run {
@@ -140,6 +144,7 @@ impl Run {
             cwd_after: None,
             output: OutputSize::default(),
             interactive: false,
+            type_ahead_discarded: 0,
         };
         run.validate()?;
         Ok(run)
@@ -159,7 +164,8 @@ impl Run {
 
     /// Checks that the fields agree with the status:
     ///
-    /// * queued: no execution number, times, working directories, output, or interactive flag;
+    /// * queued: no execution number, times, working directories, output, interactive flag, or
+    ///   discarded type-ahead;
     /// * running: execution number and start time, no end;
     /// * finished after a start: execution number, start time, and end time no earlier;
     /// * finished without a start: only `Interrupted`, with an end time and nothing else.
@@ -186,7 +192,8 @@ impl Run {
             && self.cwd_after.is_none()
             && self.output == OutputSize::default()
             && !self.interactive
-            && !self.verified;
+            && !self.verified
+            && self.type_ahead_discarded == 0;
         match self.status {
             RunStatus::Queued => {
                 if !untouched || self.ended_at.is_some() {
@@ -270,6 +277,7 @@ mod tests {
             Run { ended_at: Some(Timestamp(1)), ..queued() },
             Run { verified: true, ..queued() },
             Run { output: OutputSize { lines: 1, ..OutputSize::default() }, ..queued() },
+            Run { type_ahead_discarded: 3, ..queued() },
         ] {
             assert_eq!(broken.validate(), Err(RunError::FieldsDoNotMatchStatus(RunStatus::Queued)));
         }
@@ -278,6 +286,7 @@ mod tests {
     #[test]
     fn running_and_finished_runs_carry_their_number_and_times() {
         assert_eq!(running().validate(), Ok(()));
+        assert_eq!(Run { type_ahead_discarded: 12, ..running() }.validate(), Ok(()));
         assert!(Run { execution_number: None, ..running() }.validate().is_err());
         assert_eq!(
             Run { execution_number: Some(0), ..running() }.validate(),

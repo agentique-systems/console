@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use console_domain::completion::{CompletionRequest, CompletionSource, KernelCompletion};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::InputEvent;
@@ -19,7 +20,10 @@ use console_domain::time::Timestamp;
 use console_kernel::{HostMessage, Marker, ShellMessage, Token};
 use console_protocol::Channel;
 use console_protocol::common::convert::optional_path;
-use console_protocol::host::{DAEMON_UNFLUSHED_BUDGET, HostCommand, HostEvent, OutputStream, pb};
+use console_protocol::host::{
+    CompletionQuery, CompletionReply, DAEMON_UNFLUSHED_BUDGET, HostCommand, HostEvent,
+    OutputStream, pb,
+};
 use consoled::hosts::{DaemonIdentity, Link};
 use proptest::prelude::*;
 
@@ -29,6 +33,9 @@ type Screen = console_terminal::DefaultScreen;
 
 /// The release channel of the tests' host and daemon.
 const CHANNEL: &str = "t-full";
+
+/// How the tests' daemon stores a "cleared here" marker line.
+const CLEARED: &str = "<cleared>";
 
 fn message(body: pb::daemon_message::Body) -> pb::DaemonMessage {
     pb::DaemonMessage { body: Some(body) }
@@ -67,6 +74,8 @@ struct World {
     lines: HashMap<OutputStream, Vec<String>>,
     screens: Vec<ScreenUpdate>,
     received: u64,
+    /// Answers to `complete`, in order.
+    answers: Vec<CompletionReply>,
     /// Lines the host wrote to the kernel channel.
     channel: Vec<String>,
     written: Vec<u8>,
@@ -91,6 +100,7 @@ impl World {
             lines: HashMap::new(),
             screens: Vec::new(),
             received: 0,
+            answers: Vec::new(),
             channel: Vec::new(),
             written: Vec::new(),
             interrupts: 0,
@@ -227,7 +237,9 @@ impl World {
             if let HostEvent::Output { stream, first_line, lines, .. } = &event {
                 let stored = self.lines.entry(*stream).or_default();
                 assert_eq!(*first_line as usize, stored.len(), "consecutive indexes in {stream:?}");
-                stored.extend(lines.iter().map(|line| line.text.text().to_owned()));
+                stored.extend(lines.iter().map(|line| {
+                    if line.is_marker() { CLEARED.to_owned() } else { line.text.text().to_owned() }
+                }));
                 let at = self.at();
                 credit(&mut self.engine, at);
             }
@@ -239,7 +251,26 @@ impl World {
             let at = self.at();
             credit(&mut self.engine, at);
             self.screens.push(ScreenUpdate::try_from(screen).expect("a valid screen"));
+        } else if let HostBody::Completions(answer) = body {
+            assert_eq!(received.seq, 0, "an answer is not reliable");
+            self.answers.push(CompletionReply::try_from(answer).expect("a valid answer"));
         }
+    }
+
+    /// The daemon asks to complete `before` (cursor at its end).
+    fn ask(&mut self, req: u64, before: &str) {
+        let text = CompletionRequest { before: before.into(), after: String::new() };
+        let complete = pb::daemon_message::Body::Complete((&CompletionQuery { req, text }).into());
+        self.engine.receive(message(complete), 0, self.at()).unwrap();
+        self.pump();
+    }
+
+    /// The last K-0 `complete` the host sent: its request number and text before the cursor.
+    fn asked(&self) -> Option<(u64, String)> {
+        self.channel.iter().rev().find_map(|line| match HostMessage::decode(line) {
+            Ok(HostMessage::Complete { req, before, .. }) => Some((req, before)),
+            _ => None,
+        })
     }
 
     /// Terminal output; the engine must take it.
@@ -540,28 +571,38 @@ fn background_output_comes_in_bursts_after_two_seconds_of_silence() {
     assert_eq!(world.lines[&OutputStream::Background(4)], ["bg five"]);
 }
 
-/// Spec §4.4 items 4 and 5, K-0: live input and an interrupt for a run that has not reached its
+/// Spec §4.4 items 4 and 5, K-0: live input and interrupts for a run that has not reached its
 /// start marker wait for it (until then the kernel discards type-ahead and takes Ctrl-C as a
-/// key); a run the host interrupted ends `Interrupted` whatever its exit status.
+/// key), and then reach the terminal in the order they came; a run the host interrupted ends
+/// `Interrupted` whatever its exit status. The start marker's count of discarded type-ahead
+/// reaches `run_started`.
 #[test]
-fn input_and_an_interrupt_before_the_start_marker_wait_for_it() {
+fn input_and_interrupts_before_the_start_marker_wait_for_it_in_order() {
     let mut world = full_world();
     world.start();
     let (run, token) = world.submit("Read-Host");
     world.input(run, InputEvent::Text("typed".into()));
     world.send(&HostCommand::Interrupt(run));
+    world.input(run, InputEvent::Text("y".into()));
     assert!(world.written.is_empty() && world.interrupts == 0, "nothing before the start marker");
-    world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode());
-    assert_eq!(world.written, b"typed");
-    assert_eq!(world.interrupts, 1);
+    world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 5 }.encode());
+    assert_eq!(world.written, b"typed\x03y", "Ctrl-C between the input around it");
+    assert_eq!(world.interrupts, 0);
+    let discarded = world.events.iter().find_map(|event| match event {
+        HostEvent::RunStarted { type_ahead_discarded, .. } => Some(*type_ahead_discarded),
+        _ => None,
+    });
+    assert_eq!(discarded, Some(5));
     world.input(run, InputEvent::Text(" more".into()));
-    assert_eq!(world.written, b"typed more");
+    assert_eq!(world.written, b"typed\x03y more");
+    world.send(&HostCommand::Interrupt(run));
+    assert_eq!(world.interrupts, 1, "after the start marker: at once");
     world.pty(&Marker::End { run_id: run, token, exit: Some(0) }.encode());
     world.line(&ShellMessage::Finished { run_id: run, exit: Some(0), cwd: absolute("x") });
     assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Interrupted));
     // Input for a run that has ended is dropped.
     world.input(run, InputEvent::Text("late".into()));
-    assert_eq!(world.written, b"typed more");
+    assert_eq!(world.written, b"typed\x03y more");
     // An interrupt for a run that is not in progress does nothing.
     world.send(&HostCommand::Interrupt(RunId::new()));
     assert_eq!(world.interrupts, 1);
@@ -627,12 +668,8 @@ fn submit_run_is_for_a_ready_kernel_one_run_at_a_time_and_never_twice() {
     assert!(!world.started(nul));
 }
 
-/// Spec §4.8, K.md "Cold start": a kernel that answers `complete` gets one throw-away request
-/// once it is ready; a run submitted while the kernel works on it is handed over (`status`
-/// names it) but waits in the host until the answer comes; a kernel without `complete` gets
-/// none.
-#[test]
-fn a_kernel_that_completes_is_warmed_once_and_a_run_waits_for_its_answer() {
+/// A ready kernel that answers `complete`.
+fn completing_world() -> World {
     let mut world = full_world();
     world.launch(KernelLevel::Full);
     let token = world.init();
@@ -643,36 +680,269 @@ fn a_kernel_that_completes_is_warmed_once_and_a_run_waits_for_its_answer() {
     }
     world.line(&completing);
     world.line(&ShellMessage::Ready { cwd: absolute("home") });
-    let Ok(HostMessage::Complete { req, before, after }) =
-        HostMessage::decode(world.channel.last().unwrap())
-    else {
-        panic!("a warm-up completion: {:?}", world.channel)
-    };
-    assert_eq!((before.as_str(), after.as_str()), (full::WARM_UP, ""));
-    let sent = world.channel.len();
-    let run = RunId::new();
-    world.send(&HostCommand::SubmitRun { run, text: "echo x".into() });
-    assert_eq!(world.channel.len(), sent, "the run waits for the kernel's answer");
+    assert_eq!(world.engine.level(), Some(KernelLevel::Full));
+    world
+}
+
+const WARM_UP_IDLE_MS: u64 = full::WARM_UP_IDLE.as_millis() as u64;
+const COMPLETION_WAIT_MS: u64 = full::COMPLETION_WAIT.as_millis() as u64;
+
+/// Host 1.1, spec §4.8: a question goes to an idle kernel as K-0 `complete` with a request
+/// number of the host's, and the answer goes back with the daemon's `req`: the kernel's items,
+/// each replacing the text it said, without empty items or items with control characters; an
+/// answer whose replaced text does not end the question has no items. While the kernel works,
+/// a second question is answered `busy` at once.
+#[test]
+fn a_question_goes_to_an_idle_kernel_and_its_answer_back_under_the_daemons_req() {
+    let mut world = completing_world();
+    world.ask(7, "ls; Get-Chi");
+    let (req, before) = world.asked().expect("a K-0 complete");
+    assert_eq!(before, "ls; Get-Chi");
+    world.ask(8, "x");
+    assert_eq!(world.answers, [CompletionReply::busy(8)]);
+    world.line(&ShellMessage::Completions {
+        req,
+        replaced: "Get-Chi".into(),
+        items: vec!["Get-ChildItem".into(), String::new(), "Get-\u{7}Bell".into(), "Get-Ch".into()],
+    });
+    let answer = &world.answers[1];
+    assert_eq!(answer.req, 7);
+    assert_eq!(answer.completions.kernel, KernelCompletion::Answered);
+    let texts: Vec<&str> = answer.completions.items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texts, ["Get-ChildItem", "Get-Ch"]);
+    let item = &answer.completions.items[0];
+    assert_eq!(
+        (item.replace_before, item.replace_after, item.source),
+        (7, 0, CompletionSource::Kernel)
+    );
+    assert_eq!(
+        item.apply(&CompletionRequest { before: "ls; Get-Chi".into(), after: String::new() }),
+        Some(("ls; Get-ChildItem".to_owned(), 17))
+    );
+    // A `replaced` that does not end the question: answered, without items.
+    world.ask(9, "abc");
+    let (req, _) = world.asked().unwrap();
+    world.line(&ShellMessage::Completions { req, replaced: "zz".into(), items: vec!["x".into()] });
+    let answer = world.answers.last().unwrap();
+    assert_eq!((answer.req, answer.completions.kernel), (9, KernelCompletion::Answered));
+    assert!(answer.completions.items.is_empty());
+}
+
+/// Host 1.1, spec §4.2, §4.8: questions are answered at once `unavailable` by a session without
+/// a kernel that completes (none launched, a kernel without `complete`, Raw level after a
+/// fallback), and `busy` while the kernel starts, while a run is handed over (started or not),
+/// and after a run until the kernel's `ready`.
+#[test]
+fn busy_and_unavailable_are_answered_at_once() {
+    let mut world = full_world();
+    world.ask(1, "a");
+    assert_eq!(world.answers, [CompletionReply::unavailable(1)], "nothing launched");
+    world.launch(KernelLevel::Full);
+    world.ask(2, "a");
+    assert_eq!(world.answers.last(), Some(&CompletionReply::busy(2)), "starting");
+
+    let mut world = full_world();
+    world.start();
+    world.ask(3, "a");
+    assert_eq!(world.answers, [CompletionReply::unavailable(3)], "no complete capability");
+
+    let mut world = completing_world();
+    let (run, token) = world.submit("sleep 1");
+    world.ask(4, "a");
+    world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode());
+    world.ask(5, "a");
+    world.pty(&Marker::End { run_id: run, token, exit: Some(0) }.encode());
+    world.line(&ShellMessage::Finished { run_id: run, exit: Some(0), cwd: absolute("x") });
+    world.ask(6, "a");
+    let busy: Vec<_> = (4..=6).map(CompletionReply::busy).collect();
+    assert_eq!(world.answers, busy, "handed, started, ended without ready");
+    assert!(world.asked().is_none());
+    world.line(&ShellMessage::Ready { cwd: absolute("x") });
+    world.ask(7, "a");
+    assert_eq!(world.asked().map(|(_, before)| before).as_deref(), Some("a"));
+
+    let mut world = full_world();
+    world.engine.set_hello_timeout(Duration::from_secs(1));
+    world.launch(KernelLevel::Full);
+    world.tick(0);
+    world.tick(1_100);
+    assert_eq!(world.engine.level(), Some(KernelLevel::Raw));
+    world.ask(8, "a");
+    assert_eq!(world.answers, [CompletionReply::unavailable(8)], "Raw level");
+}
+
+/// Spec §4.8, K.md "Cold start": a kernel that answers `complete` gets one throw-away request
+/// once it has been idle for a while with no run handed over (a run submitted at once does not
+/// wait behind it); its answer goes nowhere. A run submitted while the kernel works on it goes
+/// out at once (the kernel reads its channel in order). A kernel without `complete` gets none.
+#[test]
+fn an_idle_kernel_that_completes_is_warmed_once() {
+    let mut world = completing_world();
+    world.tick(0);
+    world.tick(WARM_UP_IDLE_MS - 100);
+    let run = world.run("echo first", b"first\r\n", Some(0), &absolute("x"));
+    assert!(world.finished(run).is_some());
+    world.tick(500);
+    assert!(world.asked().is_none(), "no warm-up before the kernel's ready");
+    world.line(&ShellMessage::Ready { cwd: absolute("x") });
+    world.tick(WARM_UP_IDLE_MS - 1);
+    assert!(world.asked().is_none(), "not idle long enough");
+    world.tick(1);
+    let (req, before) = world.asked().expect("the warm-up");
+    assert_eq!(before, full::WARM_UP);
+    // A run goes to the kernel at once, behind the warm-up.
+    let (run, token) = world.submit("echo second");
     assert_eq!(world.engine.status().run, Some(run));
-    world.send(&HostCommand::Interrupt(run));
     world.line(&ShellMessage::Completions {
         req,
         replaced: full::WARM_UP.into(),
         items: vec!["Get-ChildItem".into()],
     });
-    let Ok(HostMessage::Run { run_id, token, .. }) =
-        HostMessage::decode(world.channel.last().unwrap())
-    else {
-        panic!("the run goes out: {:?}", world.channel)
-    };
-    assert_eq!(run_id, run);
-    assert_eq!(world.interrupts, 0, "held until the start marker");
-    world.pty(&Marker::Start { run_id: run, token, discarded: 0 }.encode());
-    assert_eq!(world.interrupts, 1);
+    assert!(world.answers.is_empty(), "the warm-up's answer goes nowhere");
+    world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode());
+    world.pty(&Marker::End { run_id: run, token, exit: Some(0) }.encode());
+    world.line(&ShellMessage::Finished { run_id: run, exit: Some(0), cwd: absolute("x") });
+    world.line(&ShellMessage::Ready { cwd: absolute("x") });
+    world.tick(10 * WARM_UP_IDLE_MS);
+    let warm_ups = world.channel.iter().filter(|line| line.starts_with("complete ")).count();
+    assert_eq!(warm_ups, 1, "once");
     // A kernel without `complete` is not asked.
     let mut world = full_world();
     world.start();
-    assert!(!world.channel.iter().any(|line| line.starts_with("complete ")));
+    world.tick(10 * WARM_UP_IDLE_MS);
+    assert!(world.asked().is_none());
+}
+
+/// Host 1.1, spec §4.8: a question waits for the kernel at most as long as a daemon's longest
+/// deadline; then it is answered `busy`, the kernel's late answer is dropped, and the kernel
+/// counts as busy until it has answered. An answer to a question of an earlier connection is
+/// dropped too.
+#[test]
+fn a_late_answer_is_dropped_and_the_kernel_is_busy_until_it_answers() {
+    let mut world = completing_world();
+    world.tick(0);
+    world.ask(1, "slow");
+    let (req, _) = world.asked().unwrap();
+    world.tick(COMPLETION_WAIT_MS - 1);
+    assert!(world.answers.is_empty());
+    world.tick(1);
+    assert_eq!(world.answers, [CompletionReply::busy(1)]);
+    world.ask(2, "next");
+    assert_eq!(world.answers.last(), Some(&CompletionReply::busy(2)), "the kernel still works");
+    world.line(&ShellMessage::Completions {
+        req,
+        replaced: "slow".into(),
+        items: vec!["x".into()],
+    });
+    assert_eq!(world.answers.len(), 2, "the late answer is dropped");
+    world.ask(3, "next");
+    let (req, before) = world.asked().unwrap();
+    assert_eq!(before, "next");
+    // The daemon reconnects before the kernel answers.
+    world.engine.disconnected();
+    world.connect();
+    world.line(&ShellMessage::Completions {
+        req,
+        replaced: "next".into(),
+        items: vec!["y".into()],
+    });
+    assert_eq!(world.answers.len(), 2, "no answer on the new connection");
+    world.ask(4, "again");
+    assert_eq!(world.asked().map(|(_, before)| before).as_deref(), Some("again"));
+}
+
+/// Host 1.1 (contract round 2), spec §4.8: a run submitted while the kernel completes goes to
+/// the kernel at once and starts after the completion. An interrupt for it before its start
+/// writes Ctrl-C at once, for the completion it waits behind, and holds one for the run: a
+/// kernel that abandons its completion says `ready` (the question is answered `busy`); either
+/// way the run then starts and is interrupted, `Interrupted`.
+#[test]
+fn an_interrupt_for_a_run_behind_a_completion_stops_the_completion() {
+    for abandoned in [true, false] {
+        let mut world = completing_world();
+        world.ask(1, "stuck");
+        let (req, _) = world.asked().unwrap();
+        let (run, token) = world.submit("echo after");
+        world.send(&HostCommand::Interrupt(run));
+        assert_eq!(world.interrupts, 1, "Ctrl-C for the completion");
+        if abandoned {
+            world.line(&ShellMessage::Ready { cwd: absolute("home") });
+            assert_eq!(world.answers, [CompletionReply::busy(1)]);
+        } else {
+            world.line(&ShellMessage::Completions {
+                req,
+                replaced: String::new(),
+                items: Vec::new(),
+            });
+            assert_eq!(world.answers.len(), 1);
+            assert_eq!(world.answers[0].completions.kernel, KernelCompletion::Answered);
+        }
+        assert!(world.written.is_empty());
+        world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 1 }.encode());
+        assert_eq!(world.written, b"\x03", "the held Ctrl-C");
+        world.pty(&Marker::End { run_id: run, token, exit: Some(0) }.encode());
+        world.line(&ShellMessage::Finished { run_id: run, exit: Some(0), cwd: absolute("x") });
+        assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Interrupted));
+        world.line(&ShellMessage::Ready { cwd: absolute("x") });
+        world.ask(2, "free");
+        assert_eq!(world.asked().map(|(_, before)| before).as_deref(), Some("free"), "{abandoned}");
+    }
+}
+
+/// The kernel channel ends (K-0) or the kernel exits while a question is outstanding: it is
+/// answered `unavailable`; a run handed over and not started never starts and ends
+/// `Interrupted`.
+#[test]
+fn a_question_outstanding_when_the_channel_ends_or_the_kernel_exits_is_unavailable() {
+    let mut world = completing_world();
+    world.ask(1, "a");
+    let (run, _) = world.submit("echo never");
+    world.engine.channel_closed();
+    world.pump();
+    assert_eq!(world.answers, [CompletionReply::unavailable(1)]);
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Interrupted));
+    assert!(!world.started(run));
+    world.ask(2, "a");
+    assert_eq!(world.answers.last(), Some(&CompletionReply::unavailable(2)));
+
+    let mut world = completing_world();
+    world.ask(1, "a");
+    world.engine.kernel_exited(KernelExit::Code(0), world.at());
+    world.engine.pty_closed(world.at());
+    world.pump();
+    assert_eq!(world.answers, [CompletionReply::unavailable(1)]);
+    world.ask(2, "a");
+    assert_eq!(world.answers.last(), Some(&CompletionReply::unavailable(2)));
+}
+
+/// Spec §5.3 "cleared here": a clear of the display or the scrollback is a marker line at its
+/// position, once for consecutive clears; at a run's start it says rows were erased before they
+/// became output; before the first line of a background burst it marks nothing.
+#[test]
+fn clears_are_marker_lines_in_the_stream() {
+    let mut world = full_world();
+    world.start();
+    let lines: Vec<u8> = (0..30).flat_map(|n| format!("l{n}\r\n").into_bytes()).collect();
+    let mut output = b"gone\r\n\x1b[2J\x1b[H".to_vec();
+    output.extend(&lines);
+    output.extend(b"\x1b[2J\x1b[3J\x1b[Hkept");
+    let run = world.run("ls; clear", &output, Some(0), &absolute("x"));
+    let got = world.run_lines(run);
+    assert_eq!(got.first().map(String::as_str), Some(CLEARED), "{got:?}");
+    assert_eq!(got.iter().filter(|line| *line == CLEARED).count(), 2, "{got:?}");
+    assert_eq!(got.last().map(String::as_str), Some("kept"));
+    let scrolled = got.iter().position(|line| line == "l0").expect("rows that scrolled off");
+    assert_eq!(scrolled, 1, "{got:?}");
+    assert!(!got.contains(&"gone".to_owned()), "erased before it became output");
+    // Background: a clear before the burst's first line marks nothing.
+    let mut background = b"\x1b[2J\x1b[H".to_vec();
+    background.extend((0..30).flat_map(|n| format!("b{n}\r\n").into_bytes()));
+    background.extend(b"\x1b[2J");
+    world.pty(&background);
+    world.tick(BACKGROUND_GAP.as_millis() as u64 + 1);
+    let burst = world.lines.get(&OutputStream::Background(1)).cloned().unwrap_or_default();
+    assert_eq!(burst.first().map(String::as_str), Some("b0"), "{burst:?}");
+    assert_eq!(burst.last().map(String::as_str), Some(CLEARED), "{burst:?}");
 }
 
 /// Spec §4.2: a kernel that is not ready within the hello timeout falls back to Raw level: the
@@ -692,6 +962,11 @@ fn no_hello_in_time_falls_back_to_raw_level_with_the_screen_kept() {
     assert!(world.closed, "the channel is closed");
     assert_eq!(world.hellos(), [(KernelLevel::Raw, path(&absolute("start")))]);
     assert_eq!(world.engine.level(), Some(KernelLevel::Raw));
+    // A command cannot run at Raw level: it never starts (it is not dropped as if it had run).
+    let command = RunId::new();
+    world.send(&HostCommand::SubmitRun { run: command, text: "dir".into() });
+    assert_eq!(world.finished(command).map(|f| f.0), Some(RunStatus::Interrupted));
+    assert!(!world.started(command));
     let run = RunId::new();
     world.send(&HostCommand::SubmitRun { run, text: String::new() });
     assert!(world.started(run));
@@ -870,40 +1145,86 @@ enum Event {
         /// Markers with a wrong token between the lines.
         forged: bool,
         exit: Option<i32>,
-        /// `finished` reaches the host before the end marker.
-        finished_first: bool,
+        /// After how many reads of the terminal `finished` reaches the host (at the latest when
+        /// the engine waits for it): before the start marker is read, between the markers, or
+        /// after the end marker.
+        finished_after: usize,
+        /// Background bytes written since the last run stay unread until the run is submitted,
+        /// so one read can hold them and the run's start marker; otherwise the host reads them
+        /// (and the last run's end marker with them) first.
+        joined: bool,
     },
 }
 
 fn event() -> impl Strategy<Value = Event> {
+    let run = (
+        0usize..40,
+        any::<bool>(),
+        any::<bool>(),
+        proptest::option::of(0i32..3),
+        0usize..8,
+        any::<bool>(),
+    );
     prop_oneof![
         3 => (1usize..6).prop_map(Event::Background),
         1 => Just(Event::Gap),
-        4 => (0usize..40, any::<bool>(), any::<bool>(), proptest::option::of(0i32..3), any::<bool>())
-            .prop_map(|(lines, display, forged, exit, finished_first)| Event::Run {
-                lines, display, forged, exit, finished_first
-            }),
+        4 => run.prop_map(|(lines, display, forged, exit, finished_after, joined)| Event::Run {
+            lines, display, forged, exit, finished_after, joined
+        }),
     ]
 }
 
-/// Feeds `bytes` in pieces whose sizes come from `cuts`.
-fn feed(world: &mut World, bytes: &[u8], cuts: &mut impl Iterator<Item = usize>) {
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let size = cuts.next().unwrap_or(rest.len()).clamp(1, rest.len());
-        world.pty(&rest[..size]);
-        rest = &rest[size..];
+/// The fake kernel's writes that the host has not read yet: all its terminal bytes since the
+/// last read, one stream however they were written, and its last `finished`.
+#[derive(Default)]
+struct Unread {
+    tty: Vec<u8>,
+    /// Where the bytes of the last run end (after its end marker).
+    run_end: usize,
+    /// The last run's `finished`, and after how many reads it arrives.
+    finished: Option<(ShellMessage, usize)>,
+}
+
+impl Unread {
+    /// The host reads the first `len` bytes, in pieces whose sizes come from `cuts`; `finished`
+    /// arrives after its number of reads, when the engine stops taking output to wait for it,
+    /// or at the end.
+    fn read(&mut self, world: &mut World, len: usize, cuts: &mut impl Iterator<Item = usize>) {
+        let bytes: Vec<u8> = self.tty.drain(..len).collect();
+        self.run_end = self.run_end.saturating_sub(len);
+        let mut rest = &bytes[..];
+        let mut reads = 0;
+        loop {
+            let waits = !rest.is_empty() && !world.engine.wants_pty_output();
+            let due = |after: usize| reads >= after || waits || rest.is_empty();
+            if let Some((finished, _)) = self.finished.take_if(|(_, after)| due(*after)) {
+                world.line(&finished);
+            }
+            if rest.is_empty() {
+                return;
+            }
+            let size = cuts.next().unwrap_or(rest.len()).clamp(1, rest.len());
+            world.pty(&rest[..size]);
+            rest = &rest[size..];
+            reads += 1;
+        }
+    }
+
+    fn read_all(&mut self, world: &mut World, cuts: &mut impl Iterator<Item = usize>) {
+        let len = self.tty.len();
+        self.read(world, len, cuts);
     }
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 160, ..ProptestConfig::default() })]
 
     /// Spec §4.5 rule 1, §5.2: whatever the interleaving of start-up output, background bursts,
-    /// silences, runs (with a shell's display of the command, forged markers, either order of
-    /// end marker and `finished`), and wherever the reads split the stream (markers included),
-    /// every line lands in exactly one stream, in order: start-up output, the run it was
-    /// written in, or the background burst it belongs to.
+    /// silences, runs (with a shell's display of the command, forged markers, `finished` at any
+    /// point of the run's bytes), and wherever the reads split the terminal's bytes (markers
+    /// included; background bytes and a start marker, or an end marker and the bytes after it,
+    /// in one read), every line lands in exactly one stream, in order: start-up output, the run
+    /// it was written in, or the background burst it belongs to.
     #[test]
     fn every_line_is_attributed_to_exactly_one_stream_in_order(
         startup in 0usize..30,
@@ -914,10 +1235,10 @@ proptest! {
         let mut world = full_world();
         world.launch(KernelLevel::Full);
         let token = world.init();
-        let mut bytes: Vec<u8> =
-            (0..startup).flat_map(|n| format!("s-{n}\r\n").into_bytes()).collect();
-        bytes.extend(Marker::Hello { token }.encode());
-        feed(&mut world, &bytes, &mut cuts);
+        let mut unread = Unread::default();
+        unread.tty = (0..startup).flat_map(|n| format!("s-{n}\r\n").into_bytes()).collect();
+        unread.tty.extend(Marker::Hello { token }.encode());
+        unread.read_all(&mut world, &mut cuts);
         world.line(&hello(Some(1)));
         world.line(&ShellMessage::Ready { cwd: absolute("home") });
 
@@ -930,8 +1251,7 @@ proptest! {
                 Event::Background(count) => {
                     let lines: Vec<String> =
                         (0..count).map(|n| { background += 1; format!("b-{index}-{n}") }).collect();
-                    let text: Vec<u8> = lines.iter().flat_map(|l| format!("{l}\r\n").into_bytes()).collect();
-                    feed(&mut world, &text, &mut cuts);
+                    unread.tty.extend(lines.iter().flat_map(|l| format!("{l}\r\n").into_bytes()));
                     if !open {
                         bursts.push(Vec::new());
                         open = true;
@@ -939,12 +1259,17 @@ proptest! {
                     bursts.last_mut().unwrap().extend(lines);
                 }
                 Event::Gap => {
+                    unread.read_all(&mut world, &mut cuts);
                     world.tick(BACKGROUND_GAP.as_millis() as u64 + 1);
                     open = false;
                 }
-                Event::Run { lines, display, forged, exit, finished_first } => {
-                    open = false;
+                Event::Run { lines, display, forged, exit, finished_after, joined } => {
+                    // The daemon submits once the last run has finished.
+                    let len = if joined { unread.run_end } else { unread.tty.len() };
+                    unread.read(&mut world, len, &mut cuts);
                     let (run, token) = world.submit(&format!("run {index}"));
+                    // The run's start ends the burst before it, read or not.
+                    open = false;
                     let output: Vec<String> = (0..lines).map(|n| format!("r-{index}-{n}")).collect();
                     let mut bytes = Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode();
                     if display {
@@ -960,19 +1285,16 @@ proptest! {
                             bytes.extend(Marker::Start { run_id: run, token: wrong, discarded: 0 }.encode());
                         }
                     }
-                    feed(&mut world, &bytes, &mut cuts);
+                    bytes.extend(Marker::End { run_id: run, token, exit }.encode());
+                    unread.tty.extend(bytes);
+                    unread.run_end = unread.tty.len();
                     let finished = ShellMessage::Finished { run_id: run, exit, cwd: absolute("x") };
-                    if finished_first {
-                        world.line(&finished);
-                    }
-                    feed(&mut world, &Marker::End { run_id: run, token, exit }.encode(), &mut cuts);
-                    if !finished_first {
-                        world.line(&finished);
-                    }
+                    unread.finished = Some((finished, finished_after));
                     runs.push((run, output, exit));
                 }
             }
         }
+        unread.read_all(&mut world, &mut cuts);
         world.tick(BACKGROUND_GAP.as_millis() as u64 + 1);
 
         let expected_startup: Vec<String> = (0..startup).map(|n| format!("s-{n}")).collect();

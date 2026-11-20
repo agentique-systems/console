@@ -551,6 +551,32 @@ fn a_raw_kernel_runs_its_output_arrives_in_order_and_the_session_ends_acknowledg
     assert_eq!(world.engine.kernel(), KernelPhase::Ended);
 }
 
+/// Host protocol 1.1 (spec §4.8): a Raw-level kernel completes nothing, so every `complete` is
+/// answered at once, with the same `req`, unreliably.
+#[test]
+fn a_completion_question_is_answered_at_once_as_unavailable() {
+    let (mut world, _) = started(1);
+    let query = console_protocol::host::CompletionQuery {
+        req: 9,
+        text: console_domain::completion::CompletionRequest {
+            before: "Get-Chi".into(),
+            after: String::new(),
+        },
+    };
+    let complete = message(pb::daemon_message::Body::Complete((&query).into()));
+    world.engine.receive(complete, 0, world.at()).unwrap();
+    let answer = std::iter::from_fn(|| world.engine.poll_message())
+        .map(|frame| decoded(&frame).0)
+        .find_map(|message| match message.body {
+            Some(pb::host_message::Body::Completions(answer)) => Some((message.seq, answer)),
+            _ => None,
+        })
+        .expect("an answer");
+    assert_eq!(answer.0, 0, "not reliable");
+    let unavailable = console_protocol::host::CompletionReply::unavailable(9);
+    assert_eq!(console_protocol::host::CompletionReply::try_from(answer.1), Ok(unavailable));
+}
+
 #[test]
 fn after_a_reconnect_nothing_reliable_is_sent_before_the_ack_and_everything_after_it_is_resent() {
     let (mut world, lines) = started(2_000);

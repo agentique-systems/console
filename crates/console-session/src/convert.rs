@@ -232,10 +232,8 @@ pub fn segments(line: &vt::OutputLine) -> Vec<LogicalLine> {
     let last = done.len() - 1;
     done.into_iter()
         .enumerate()
-        .map(|(index, (text, cells))| LogicalLine {
-            text,
-            cells,
-            continues: index < last || line.continues,
+        .map(|(index, (text, cells))| {
+            LogicalLine::segment(text, cells, index < last || line.continues)
         })
         .collect()
 }

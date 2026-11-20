@@ -40,11 +40,23 @@
 //! * **The kernel exits** during a run: the run ends `Interrupted`, exit unknown (spec §4.5
 //!   rule 3), unless its end marker had arrived.
 //!
-//! **Completion (spec §4.8).** Once ready, a kernel that answers `complete` gets one throw-away
-//! request ([`WARM_UP`]), so that its shell loads its completion system before the user's first
-//! Tab. The kernel answers one request at a time: a run submitted while a completion is
-//! outstanding is handed over (`status` names it) but its `run` line waits in the host until
-//! the answer comes.
+//! **Completion (spec §4.8, host 1.1 `complete`).** The kernel answers one request at a time,
+//! and never runs completion code during a run. So a question goes to the kernel as K-0
+//! `complete` only while the kernel is idle (it said `ready` after its last run, and no run is
+//! handed over) and no other completion is outstanding; otherwise it is answered `busy` at once,
+//! and `unavailable` at once by a kernel that cannot complete. The kernel's answer goes back,
+//! with its `req`, on the connection the question came on; on a later connection it is dropped.
+//! Once ready, a kernel that answers `complete` gets one throw-away request ([`WARM_UP`]), so
+//! that its shell loads its completion system before the user's first Tab.
+//!
+//! A run submitted while a completion is outstanding is handed over (`status` names it), but
+//! its `run` line waits in the host until the kernel has answered. An interrupt for such a run
+//! ends it at once, `Interrupted` without starting (its line never goes out), and writes Ctrl-C
+//! to stop the completion: a kernel whose completion code runs with the user's SIGINT
+//! disposition (bash) abandons it and says `ready` again, which ends the completion as well
+//! (its question is answered `busy`). PowerShell takes Ctrl-C as a key while idle, and its
+//! console host stops no pipeline inside `PSConsoleHostReadLine`, so `TabExpansion2` runs to its
+//! end; the key is type-ahead, discarded at the next run (spec §4.4 item 4).
 //!
 //! The channel's end is not the shell's exit (K-0): a kernel whose channel ended takes no
 //! further runs, and the run in progress goes on until its end marker or the kernel's exit.
@@ -52,17 +64,22 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use console_domain::completion::{CompletionItem, CompletionSource, Completions, KernelCompletion};
 use console_domain::env::EnvPath;
 use console_domain::ids::RunId;
 use console_domain::input::InputEvent;
 use console_domain::kernel::KernelLevel;
+use console_domain::limits::{MAX_COMPLETION_DEADLINE_MS, MAX_COMPLETION_ITEMS};
 use console_domain::run::RunStatus;
 use console_kernel::message::PROTOCOL;
 use console_kernel::{HostMessage, Marker, MessageError, ShellMessage, Token};
-use console_protocol::host::{HostEvent, Submission};
+use console_protocol::host::{CompletionQuery, CompletionReply, HostEvent, Submission};
 use console_terminal::VtScreen;
 
-use super::{Action, Countdown, Engine, Mode, ProtocolError, Sink, WriteCredit};
+use super::{
+    Action, Countdown, Engine, HostBody, KernelPhase, Mode, ProtocolError, Sink, WriteCredit,
+    unsequenced,
+};
 
 /// How long a Full-level kernel has to become ready before the session falls back to Raw
 /// level (spec §4.2) *(tunable)*. It counts only while the engine takes output. Generous,
@@ -97,6 +114,14 @@ enum Phase {
     Ready,
 }
 
+/// What arrived for a run before its start marker, kept in order until then.
+enum Held {
+    /// Live input, with its credit.
+    Input(InputEvent, WriteCredit),
+    /// An interrupt: Ctrl-C.
+    Interrupt,
+}
+
 /// The run handed to a Full-level kernel and not finished yet.
 struct Run {
     id: RunId,
@@ -104,29 +129,41 @@ struct Run {
     started: bool,
     /// The first output marker arrived.
     output_marker: bool,
-    /// The host sent an interrupt for the run, or holds one until its start (spec §4.4 item 5).
+    /// The host sent an interrupt for the run (spec §4.4 item 5).
     interrupted: bool,
-    interrupt_held: bool,
-    /// Live input that arrived before the start marker, with its credit.
-    input: Vec<(InputEvent, WriteCredit)>,
+    /// Live input and interrupts that arrived before the start marker, in order.
+    held: Vec<Held>,
     /// The end marker arrived, with the exit status it carries.
     end: Option<Option<i32>>,
     /// The kernel's `finished` arrived, with the directory after the run.
     finished: Option<String>,
     /// The wait for `finished` after the end marker.
     wait: Countdown,
-    /// Its `run` line, while a completion keeps it in the host.
-    unsent: Option<Vec<u8>>,
 }
 
 /// A completion request the kernel is working on (spec §4.8, K-0 `complete`). The kernel is
-/// single-threaded: until it answers, a run waits in the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// single-threaded: until it answers, it reads no further request (a run line sent meanwhile
+/// waits in the channel).
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Asked {
     /// The K-0 request number.
     req: u64,
     /// When it was sent, on the driver's monotonic clock (as of the last tick).
     since: Duration,
+    /// The daemon's question it answers, until it is answered or [`COMPLETION_WAIT`] has
+    /// passed; `None` for the warm-up.
+    question: Option<Question>,
+}
+
+/// A daemon's `complete` that went to the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Question {
+    /// The daemon's `req`.
+    req: u64,
+    /// The connection it came on: the answer goes back on that one only.
+    epoch: u64,
+    /// The text before the cursor, which the kernel's `replaced` must end.
+    before: String,
 }
 
 /// The state of a Full-level kernel (see the module documentation).
@@ -144,6 +181,11 @@ pub(super) struct Full {
     /// The wait for the kernel to become ready.
     start: Countdown,
     run: Option<Run>,
+    /// Since when the kernel waits for requests: its `ready` after the last run line arrived
+    /// (on the driver's monotonic clock, as of the last tick). `None` while a run is handed.
+    idle: Option<Duration>,
+    /// The warm-up completion was sent.
+    warmed: bool,
     asked: Option<Asked>,
     /// The next K-0 request number.
     next_req: u64,
@@ -156,8 +198,33 @@ pub(super) struct Full {
 /// 0.6 s to tens of seconds on a cold disk, later ones tens of milliseconds). Its answer is
 /// dropped. A command prefix with few matches: it loads the command completion and the module
 /// analysis behind it without building thousands of results (`Get-` kept Windows PowerShell 5.1
-/// busy 28 s on an EC2 builder, holding the first run; this prefix 2.7 s, then 0.1 to 0.2 s).
+/// busy 28 s on an EC2 builder; this prefix 2.7 s, then 0.1 to 0.2 s).
 pub(super) const WARM_UP: &str = "Get-ChildIt";
+
+/// How long the kernel must have been idle, with no run handed, before the warm-up goes out
+/// *(tunable)*: a run submitted right after the start does not wait behind it.
+pub const WARM_UP_IDLE: Duration = Duration::from_secs(1);
+
+/// How long a daemon's question waits for the kernel's answer: the longest deadline a daemon
+/// gives (spec §4.8, `MAX_COMPLETION_DEADLINE_MS`). Then it is answered `busy`, and the
+/// kernel's late answer is dropped by its request number; the kernel counts as busy until it
+/// answers (it reads nothing else meanwhile).
+pub const COMPLETION_WAIT: Duration = Duration::from_millis(MAX_COMPLETION_DEADLINE_MS as u64);
+
+/// The byte an interrupt writes to the terminal (`console_pty::Pty::interrupt`).
+const CTRL_C: u8 = 0x03;
+
+/// What an interrupt for a handed run does (spec §4.4 item 5, §6.7).
+pub(super) enum InterruptFate {
+    /// The run has started: write Ctrl-C now.
+    Write,
+    /// The run has not started: Ctrl-C is held for its start marker, in order with its input.
+    /// With `completion` a completion is outstanding, which the run waits behind in the kernel:
+    /// Ctrl-C goes to it now as well.
+    Held { completion: bool },
+    /// Not the handed run, or it has ended.
+    Ignored,
+}
 
 /// What becomes of live input for the run in progress.
 pub(super) enum InputFate {
@@ -192,6 +259,48 @@ fn kernel_path(text: &str) -> Option<EnvPath> {
     path.validate().ok().map(|()| path)
 }
 
+/// The kernel's K-0 answer to `question` as the daemon gets it (host.md "Completion"): every
+/// item replaces `replaced`, which must end the text before the cursor (otherwise the answer
+/// carries no items). Items that are empty, too long, or have control characters are dropped;
+/// beyond [`MAX_COMPLETION_ITEMS`] the list is cut and marked truncated.
+fn kernel_reply(question: &Question, replaced: &str, items: Vec<String>) -> CompletionReply {
+    let mut reply = CompletionReply {
+        req: question.req,
+        completions: Completions {
+            items: Vec::new(),
+            truncated: false,
+            kernel: KernelCompletion::Answered,
+        },
+    };
+    // At most the request's bound (256 KiB) when it ends the text before the cursor.
+    let replace_before = u32::try_from(replaced.len()).ok();
+    let Some(replace_before) = replace_before.filter(|_| question.before.ends_with(replaced))
+    else {
+        tracing::debug!("a completion answer that does not fit its question carries no items");
+        return reply;
+    };
+    for text in items.into_iter().filter(|text| !text.is_empty()) {
+        let item = CompletionItem {
+            text,
+            replace_before,
+            replace_after: 0,
+            display: None,
+            description: None,
+            kind: None,
+            source: CompletionSource::Kernel,
+        };
+        if item.validate().is_err() {
+            continue;
+        }
+        if reply.completions.items.len() == MAX_COMPLETION_ITEMS {
+            reply.completions.truncated = true;
+            break;
+        }
+        reply.completions.items.push(item);
+    }
+    reply
+}
+
 impl Full {
     fn new(init: Token, rebind: bool, hello_timeout: Duration) -> Self {
         Self {
@@ -204,10 +313,25 @@ impl Full {
             ready: None,
             start: Countdown::new(hello_timeout),
             run: None,
+            idle: None,
+            warmed: false,
             asked: None,
             next_req: 1,
             closed: false,
         }
+    }
+
+    /// When the warm-up is due: once, to a kernel that completes, idle with nothing asked.
+    fn warm_up_due(&self) -> Option<Duration> {
+        let free = self.is_ready() && !self.closed && self.run.is_none() && self.asked.is_none();
+        let since = self.idle.filter(|_| free && !self.warmed && self.completes())?;
+        Some(since + WARM_UP_IDLE)
+    }
+
+    /// When the daemon's question stops waiting for the kernel.
+    fn question_due(&self) -> Option<Duration> {
+        let asked = self.asked.as_ref().filter(|asked| asked.question.is_some())?;
+        Some(asked.since + COMPLETION_WAIT)
     }
 
     /// The kernel takes runs.
@@ -229,25 +353,60 @@ impl Full {
     pub(super) fn deadlines(&self) -> Vec<Option<Duration>> {
         let start = (self.phase != Phase::Ready).then(|| self.start.deadline()).flatten();
         let finished = self.run.as_ref().filter(|_| self.awaiting_finished());
-        vec![start, finished.and_then(|run| run.wait.deadline())]
+        let finished = finished.and_then(|run| run.wait.deadline());
+        vec![start, finished, self.warm_up_due(), self.question_due()]
     }
 
-    /// An interrupt for `run`: whether to write Ctrl-C now. Before the run's start marker it is
-    /// held (the kernel takes Ctrl-C as a key between runs, and type-ahead is discarded).
-    pub(super) fn interrupt(&mut self, run: RunId) -> bool {
+    /// An interrupt for `run`. Before the run's start marker Ctrl-C is held (the kernel takes
+    /// it as a key between runs, and type-ahead is discarded at the start).
+    pub(super) fn interrupt(&mut self, run: RunId) -> InterruptFate {
+        let completion = self.asked.is_some();
         let Some(handed) = self.run.as_mut().filter(|handed| handed.id == run) else {
-            return false;
+            return InterruptFate::Ignored;
         };
         if handed.end.is_some() {
-            return false;
+            return InterruptFate::Ignored;
         }
         handed.interrupted = true;
         if handed.started {
-            true
+            InterruptFate::Write
         } else {
-            handed.interrupt_held = true;
-            false
+            handed.held.push(Held::Interrupt);
+            InterruptFate::Held { completion }
         }
+    }
+
+    /// Whether the kernel answers `complete` (its `hello` capabilities).
+    fn completes(&self) -> bool {
+        self.capabilities.iter().any(|capability| capability == "complete")
+    }
+
+    /// A daemon's question that came on connection `epoch`: the K-0 `complete` line to send
+    /// (sent at `since`), or the answer to give at once.
+    fn ask(
+        &mut self,
+        query: CompletionQuery,
+        epoch: u64,
+        since: Duration,
+    ) -> Result<Vec<u8>, CompletionReply> {
+        let req = query.req;
+        if self.closed || (self.is_ready() && !self.completes()) {
+            return Err(CompletionReply::unavailable(req));
+        }
+        // Still starting, a run handed over (started or not, or its `ready` not back yet), or
+        // another completion outstanding.
+        let idle = self.idle.is_some() && self.run.is_none();
+        if !self.is_ready() || !idle || self.asked.is_some() {
+            return Err(CompletionReply::busy(req));
+        }
+        let CompletionQuery { text, .. } = query;
+        let before = text.before.clone();
+        let request = HostMessage::Complete { req: self.next_req, before, after: text.after };
+        let line = request.encode().map_err(|_| CompletionReply::unavailable(req))?;
+        let question = Question { req, epoch, before: text.before };
+        self.asked = Some(Asked { req: self.next_req, since, question: Some(question) });
+        self.next_req += 1;
+        Ok(line.into_bytes())
     }
 
     /// Live input for `run` (the run in progress, checked by the caller).
@@ -260,7 +419,7 @@ impl Full {
         match self.run.as_mut().filter(|handed| handed.id == run) {
             Some(handed) if handed.end.is_none() && handed.started => InputFate::Write(event),
             Some(handed) if handed.end.is_none() => {
-                handed.input.push((event, credit));
+                handed.held.push(Held::Input(event, credit));
                 InputFate::Held
             }
             _ => InputFate::Dropped,
@@ -326,15 +485,9 @@ impl Full {
         }
     }
 
-    /// Input and an interrupt held until the run's start marker.
-    fn take_held(&mut self) -> (Vec<(InputEvent, WriteCredit)>, bool) {
-        match self.run.as_mut() {
-            Some(run) => {
-                let interrupt = std::mem::take(&mut run.interrupt_held);
-                (std::mem::take(&mut run.input), interrupt)
-            }
-            None => (Vec::new(), false),
-        }
+    /// Input and interrupts held until the run's start marker, in order.
+    fn take_held(&mut self) -> Vec<Held> {
+        self.run.as_mut().map(|run| std::mem::take(&mut run.held)).unwrap_or_default()
     }
 }
 
@@ -372,29 +525,109 @@ impl<S: VtScreen> Engine<S> {
         self.push_event(&HostEvent::KernelHello { level: KernelLevel::Raw, cwd });
     }
 
-    /// The kernel is ready at Full level in `cwd`; its completion system is warmed.
+    /// The kernel is ready at Full level in `cwd`, idle.
     fn kernel_ready(&mut self, cwd: &str) {
+        let since = self.mono;
+        if let Mode::Full(full) = &mut self.mode {
+            full.idle = Some(since);
+        }
         self.cwd = kernel_path(cwd);
         let cwd = self.cwd.clone();
         tracing::info!("the kernel is ready at Full level");
         self.push_event(&HostEvent::KernelHello { level: KernelLevel::Full, cwd });
-        self.warm_up();
     }
 
-    /// Sends the throw-away completion of [`WARM_UP`] to a kernel that answers `complete`.
-    fn warm_up(&mut self) {
-        let since = self.mono;
+    /// Sends the throw-away completion of [`WARM_UP`] once it is due ([`WARM_UP_IDLE`]).
+    fn warm_up(&mut self, now: Duration) {
         let Mode::Full(full) = &mut self.mode else { return };
-        if full.closed || !full.capabilities.iter().any(|capability| capability == "complete") {
+        if full.warm_up_due().is_none_or(|due| now < due) {
             return;
         }
+        full.warmed = true;
         let req = full.next_req;
         full.next_req += 1;
         let request = HostMessage::Complete { req, before: WARM_UP.into(), after: String::new() };
         if let Ok(line) = request.encode() {
-            full.asked = Some(Asked { req, since });
+            full.asked = Some(Asked { req, since: now, question: None });
             self.actions.push_back(Action::Channel(line.into_bytes()));
         }
+    }
+
+    /// A daemon's `complete` (host 1.1, spec §4.8): to the kernel if it is idle and free,
+    /// otherwise answered at once (see the module documentation).
+    pub(super) fn complete(&mut self, query: CompletionQuery) {
+        let Some(epoch) = self.conn.as_ref().map(|conn| conn.epoch) else { return };
+        let since = self.mono;
+        let running = self.kernel == KernelPhase::Running;
+        let asked = match &mut self.mode {
+            Mode::Full(full) if running => full.ask(query, epoch, since),
+            _ => Err(CompletionReply::unavailable(query.req)),
+        };
+        match asked {
+            Ok(line) => self.actions.push_back(Action::Channel(line)),
+            Err(reply) => self.answer(epoch, &reply),
+        }
+    }
+
+    /// Sends `reply` on connection `epoch`, if it is still the current one (host.md
+    /// "Completion": an answer to a question of an earlier connection is dropped).
+    fn answer(&mut self, epoch: u64, reply: &CompletionReply) {
+        match self.conn.as_mut() {
+            Some(conn) if conn.epoch == epoch => {
+                conn.control.push_back(unsequenced(HostBody::Completions(reply.into())));
+            }
+            _ => tracing::debug!("an answer to a question of an earlier connection was dropped"),
+        }
+    }
+
+    /// The outstanding completion ends without the kernel's answer (the kernel started over,
+    /// its channel ended, or it exited): its question, if still waiting, gets `reply`.
+    fn completion_abandoned(&mut self, reply: fn(u64) -> CompletionReply) {
+        let Mode::Full(full) = &mut self.mode else { return };
+        let Some(asked) = full.asked.take() else { return };
+        if let Some(question) = asked.question {
+            self.answer(question.epoch, &reply(question.req));
+        }
+    }
+
+    /// A daemon's question has waited [`COMPLETION_WAIT`]: it is answered `busy`. The kernel
+    /// still works on it; its answer will be dropped by its request number.
+    fn question_expired(&mut self, now: Duration) {
+        let Mode::Full(full) = &mut self.mode else { return };
+        if full.question_due().is_none_or(|due| now < due) {
+            return;
+        }
+        let Some(question) = full.asked.as_mut().and_then(|asked| asked.question.take()) else {
+            return;
+        };
+        tracing::debug!("the kernel did not answer a completion in time");
+        self.answer(question.epoch, &CompletionReply::busy(question.req));
+    }
+
+    /// The handed run has not started and never will (its channel ended): it ends
+    /// `Interrupted` without starting, and the credit of input held for it is returned.
+    fn end_unstarted(&mut self) {
+        let Mode::Full(full) = &mut self.mode else { return };
+        let Some(run) = full.run.take() else { return };
+        for held in run.held {
+            if let Held::Input(_, credit) = held {
+                self.written(credit);
+            }
+        }
+        self.never_started(run.id);
+    }
+
+    /// `run_finished` for a run that never started: `Interrupted`, in the directory last known.
+    pub(super) fn never_started(&mut self, run: RunId) {
+        self.handed.finished(run);
+        let cwd = self.cwd.clone();
+        self.push_event(&HostEvent::RunFinished {
+            run,
+            at: self.now,
+            status: RunStatus::Interrupted,
+            cwd,
+            interactive: false,
+        });
     }
 
     fn check_ready(&mut self) {
@@ -450,8 +683,14 @@ impl<S: VtScreen> Engine<S> {
             return;
         }
         tracing::info!("the kernel channel ended; the kernel takes no further runs");
+        let unstarted = full.run.as_ref().is_some_and(|run| !run.started);
         if full.awaiting_finished() {
             self.complete_run();
+        }
+        // No answer can travel any more, and a kernel without its channel starts no run.
+        self.completion_abandoned(CompletionReply::unavailable);
+        if unstarted {
+            self.end_unstarted();
         }
     }
 
@@ -488,8 +727,20 @@ impl<S: VtScreen> Engine<S> {
                 if full.phase == Phase::Starting && full.ready.is_none() {
                     full.ready = Some(cwd);
                     self.check_ready();
+                    return;
+                }
+                self.cwd = kernel_path(&cwd);
+                if !full.is_ready() {
+                    return;
+                }
+                // A completion goes only to an idle kernel, which deals with it before any run
+                // line sent after it: a `ready` while one is outstanding means that the kernel
+                // started its loop over without answering (Ctrl-C stopped its completion code).
+                if full.asked.is_some() {
+                    tracing::debug!("the kernel abandoned its completion");
+                    self.completion_abandoned(CompletionReply::busy);
                 } else {
-                    self.cwd = kernel_path(&cwd);
+                    full.idle = Some(self.mono);
                 }
             }
             ShellMessage::Rebound => {
@@ -513,17 +764,23 @@ impl<S: VtScreen> Engine<S> {
                     }
                 }
             }
-            ShellMessage::Completions { req, .. } => {
-                let Some(asked) = full.asked.filter(|asked| asked.req == req) else {
+            ShellMessage::Completions { req, replaced, items } => {
+                let Some(asked) = full.asked.take_if(|asked| asked.req == req) else {
                     tracing::debug!("completions for a request that is not outstanding");
                     return;
                 };
-                full.asked = None;
-                let took = self.mono.saturating_sub(asked.since);
-                tracing::info!(ms = took.as_millis(), "the kernel's completion system is warm");
-                // The run that waited for the kernel goes out now.
-                if let Some(line) = full.run.as_mut().and_then(|run| run.unsent.take()) {
-                    self.actions.push_back(Action::Channel(line));
+                let ms = self.mono.saturating_sub(asked.since).as_millis();
+                match asked.question {
+                    None => tracing::info!(ms, "the kernel's completion system is warm"),
+                    Some(question) => {
+                        tracing::debug!(
+                            ms,
+                            items = items.len(),
+                            "the kernel answered a completion"
+                        );
+                        let reply = kernel_reply(&question, &replaced, items);
+                        self.answer(question.epoch, &reply);
+                    }
                 }
             }
             ShellMessage::Completeness { .. } | ShellMessage::Prompt { .. } => {
@@ -553,42 +810,27 @@ impl<S: VtScreen> Engine<S> {
         });
         match (token, line) {
             (Ok(token), Some(Ok(line))) => {
-                // The kernel answers one request at a time: while it works on a completion, the
-                // run waits here (it is handed over all the same: `status` names it).
-                let line = line.into_bytes();
-                let unsent = if full.asked.is_some() {
-                    Some(line)
-                } else {
-                    self.actions.push_back(Action::Channel(line));
-                    None
-                };
+                // The kernel reads its channel in order: while it works on a completion, the
+                // run line waits there.
+                full.idle = None;
+                self.actions.push_back(Action::Channel(line.into_bytes()));
                 full.run = Some(Run {
                     id: run,
                     token,
                     started: false,
                     output_marker: false,
                     interrupted: false,
-                    interrupt_held: false,
-                    input: Vec::new(),
+                    held: Vec::new(),
                     end: None,
                     finished: None,
                     wait: Countdown::new(FINISHED_WAIT),
-                    unsent,
                 });
             }
             _ => {
                 // No token, a text the channel cannot carry (NUL), or a channel that ended:
                 // the run never starts.
                 tracing::warn!(%run, "the run could not be handed to the kernel");
-                self.handed.finished(run);
-                let cwd = self.cwd.clone();
-                self.push_event(&HostEvent::RunFinished {
-                    run,
-                    at: self.now,
-                    status: RunStatus::Interrupted,
-                    cwd,
-                    interactive: false,
-                });
+                self.never_started(run);
             }
         }
         Ok(())
@@ -623,18 +865,22 @@ impl<S: VtScreen> Engine<S> {
     fn run_started(&mut self, run: RunId, discarded: u64) {
         self.boundary(Sink::Run(run));
         self.screen_starts();
-        tracing::debug!(%run, discarded, "a run started");
         let cwd = self.cwd.clone();
-        self.push_event(&HostEvent::RunStarted { run, at: self.now, cwd });
-        let (input, interrupt) = match &mut self.mode {
+        let at = self.now;
+        self.push_event(&HostEvent::RunStarted { run, at, cwd, type_ahead_discarded: discarded });
+        let held = match &mut self.mode {
             Mode::Full(full) => full.take_held(),
-            _ => (Vec::new(), false),
+            _ => Vec::new(),
         };
-        for (event, credit) in input {
-            self.write_input(&event, credit);
-        }
-        if interrupt {
-            self.actions.push_back(Action::Interrupt);
+        // In the order they came: Ctrl-C goes through the same writer as the input around it
+        // (the byte `Pty::interrupt` writes), so "Ctrl-C, then y and Enter" stays in order.
+        for held in held {
+            match held {
+                Held::Input(event, credit) => self.write_input(&event, credit),
+                Held::Interrupt => {
+                    self.actions.push_back(Action::Write { bytes: vec![CTRL_C], credit: None });
+                }
+            }
         }
     }
 
@@ -681,9 +927,17 @@ impl<S: VtScreen> Engine<S> {
     /// The kernel exited: a run without its end marker ends `Interrupted`, exit unknown (spec
     /// §4.5 rule 3); input held for it is dropped.
     pub(super) fn end_full_run_at_exit(&mut self) {
+        self.completion_abandoned(CompletionReply::unavailable);
         let Mode::Full(full) = &mut self.mode else { return };
         let Some(run) = full.run.as_mut() else { return };
-        let held: Vec<WriteCredit> = run.input.drain(..).map(|(_, credit)| credit).collect();
+        let held: Vec<WriteCredit> = run
+            .held
+            .drain(..)
+            .filter_map(|held| match held {
+                Held::Input(_, credit) => Some(credit),
+                Held::Interrupt => None,
+            })
+            .collect();
         if run.end.is_none() {
             run.interrupted = true;
             run.end = Some(None);
@@ -699,8 +953,11 @@ impl<S: VtScreen> Engine<S> {
         matches!(&self.mode, Mode::Full(full) if full.awaiting_finished())
     }
 
-    /// The waits of a Full-level kernel: for its start, and for a run's `finished`.
+    /// The waits of a Full-level kernel: for its start, for a run's `finished`, for an answer
+    /// to a daemon's question, and for the warm-up.
     pub(super) fn full_timers(&mut self, now: Duration, taking: bool) {
+        self.question_expired(now);
+        self.warm_up(now);
         let Mode::Full(full) = &mut self.mode else { return };
         let give_up = match full.phase {
             Phase::Starting => {
