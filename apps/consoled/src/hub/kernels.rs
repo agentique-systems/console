@@ -4,14 +4,13 @@
 //! (`crate::notebook`).
 
 use console_domain::ids::KernelSessionId;
-use console_domain::screen::ScreenUpdate;
 use console_platform::profiles::Detection;
 use console_protocol::host::{HostEvent, HostStatus};
 use console_store::KernelSessionRecord;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::{Hub, ScreenItem};
+use super::Hub;
 use crate::hosts::Start;
 use crate::notebook::{Effect, HostFailure, HostRequest, Now, Plan};
 use crate::storage::Permit;
@@ -35,9 +34,31 @@ impl Hub {
         self.core.as_ref().map_or(0, |core| core.notebook.stored_seq(kernel))
     }
 
-    /// The host task connected to the host of `kernel` and read its status.
-    pub fn host_connected(&mut self, kernel: KernelSessionId, status: &HostStatus, permit: Permit) {
-        self.plan_with(permit, |notebook, now| notebook.host_connected(kernel, status, now));
+    /// The host task connected to the host of `kernel` (which negotiated `negotiated`) and read
+    /// its status. Input numbering continues above what the host applied, and the screens
+    /// clients watch are watched again in the same plan, after the notebook's own requests (a
+    /// reconnect drops the requests of the broken connection, and a host sends no screen
+    /// before `watch_screen`, host.md "Resume after a daemon restart"). The connection is
+    /// announced on [`super::Core::connected`].
+    pub fn host_connected(
+        &mut self,
+        kernel: KernelSessionId,
+        status: &HostStatus,
+        negotiated: console_protocol::ProtocolVersion,
+        permit: Permit,
+    ) {
+        self.host_applied_input(kernel, status.last_input_seq);
+        let watches = self.watches_of(kernel);
+        self.plan_with(permit, |notebook, now| {
+            let mut plan = notebook.host_connected(kernel, status, negotiated, now);
+            for watch in watches {
+                plan.effect(watch);
+            }
+            plan
+        });
+        if let Some(core) = &self.core {
+            let _ = core.connected.send(kernel);
+        }
     }
 
     /// One reliable message of the host of `kernel`.
@@ -52,13 +73,6 @@ impl Hub {
         self.plan_with(permit, |notebook, now| {
             notebook.host_event(kernel, seq, event, credit, now)
         });
-    }
-
-    /// A live-screen update of the host of `kernel`, for the serving layer.
-    pub fn host_screen(&mut self, kernel: KernelSessionId, update: ScreenUpdate) {
-        if let Some(core) = &self.core {
-            let _ = core.screens.send(ScreenItem { kernel, update: std::sync::Arc::new(update) });
-        }
     }
 
     /// When the host task of `kernel` has to call [`Hub::host_tick`] next.
@@ -133,8 +147,19 @@ impl Hub {
     /// Starts the host task that reconnects to the running host of a kernel session restored
     /// from the store (spec §10.4).
     pub fn reconnect_host(&mut self, kernel: KernelSessionId) {
+        if let Some(core) = self.core.as_mut() {
+            core.notebook.reconnecting(kernel);
+        }
         self.start_host(kernel, Start::Reconnect);
         self.after_kernel_change();
+    }
+
+    /// A live kernel session restored at the daemon's start waits until the registry of
+    /// session hosts can be read (`crate::seam::resume_at_start`).
+    pub fn await_host(&mut self, kernel: KernelSessionId) {
+        if let Some(core) = self.core.as_mut() {
+            core.notebook.await_host(kernel);
+        }
     }
 
     /// Keeps a live kernel session from the store whose host runs but is not reconnected
@@ -144,6 +169,26 @@ impl Hub {
             core.notebook.keep_stored(record);
         }
         self.after_kernel_change();
+    }
+
+    /// Like [`Hub::host_request`], but after everything queued on the store thread before it:
+    /// it never overtakes the notebook's requests for that host that wait for a commit (a
+    /// run's `submit_run`).
+    pub fn host_request_in_order(
+        &mut self,
+        kernel: KernelSessionId,
+        request: HostRequest,
+        permit: Permit,
+    ) {
+        let mut plan = Plan::after_queued_work();
+        plan.effect(Effect::Host { kernel, request });
+        self.submit(plan, Some(permit));
+    }
+
+    /// The kernel sessions whose host task runs.
+    #[must_use]
+    pub fn host_tasks(&self) -> Vec<KernelSessionId> {
+        self.core.as_ref().map(|core| core.hosts.keys().copied().collect()).unwrap_or_default()
     }
 
     /// Sends a request to the host task of `kernel` (the serving layer's input, screen watches,

@@ -18,12 +18,12 @@ use std::pin::Pin;
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, Snapshot};
 use console_domain::history::{HistoryEntry, HistoryQuery};
-use console_domain::ids::{CellId, DocumentId, PaneId, RunId, SurfaceId, ViewId};
+use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId, SurfaceId, ViewId};
 use console_domain::input::InputEvent;
-use console_domain::kernel::KernelSessionInfo;
+use console_domain::kernel::{KernelSessionInfo, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::screen::ScreenUpdate;
-use console_domain::workspace::Surface;
+use console_domain::workspace::{ScrollAnchor, Surface};
 
 /// A boxed future, as an object-safe trait method returns it.
 pub type LinkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -100,6 +100,10 @@ pub struct Placement {
     /// The pane's input draft as the daemon keeps it (`get_pane_draft`, spec §3.3); empty when
     /// it has none.
     pub draft: String,
+    /// The pane's recorded scroll anchor (spec §2.1 "Pane", §8.2).
+    pub scroll: Option<ScrollAnchor>,
+    /// The pane's recorded follow mode (spec §8.2).
+    pub follow: bool,
 }
 
 /// Lines of one output stream, as a fetch returned them (spec §7.4 kind 2).
@@ -246,14 +250,28 @@ pub enum DaemonRequest {
         /// The event.
         event: InputEvent,
     },
-    /// Persist the pane's input draft (`set_pane_state` with only the draft, spec §3.3).
-    SetDraft {
+    /// Persist the pane's state (`set_pane_state`, spec §2.1 "Pane", §3.3, §8.2).
+    SetPaneState {
         /// The view.
         view: ViewId,
         /// The pane.
         pane: PaneId,
-        /// The draft; empty clears it.
-        draft: String,
+        /// The scroll anchor; `None` at the end of the document.
+        scroll: Option<ScrollAnchor>,
+        /// Follow mode.
+        follow: bool,
+        /// The input draft when it changed (empty clears it); `None` keeps the stored one.
+        draft: Option<String>,
+    },
+    /// This window's terminal size for a kernel session (`resize`, spec §7.6); with `claim`,
+    /// this window becomes the size authority (its live cell got the keyboard focus).
+    Resize {
+        /// The kernel session.
+        kernel: KernelSessionId,
+        /// The size that fits this window's pane.
+        size: TerminalSize,
+        /// Claim the size authority.
+        claim: bool,
     },
     /// Complete the text around the editor's caret (`complete`, C-2.1, spec §4.8).
     Complete {

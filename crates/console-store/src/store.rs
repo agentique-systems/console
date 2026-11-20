@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use console_domain::document::Document;
-use console_domain::ids::{DocumentId, KernelSessionId, PaneId, RunId, WorkspaceId};
+use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId, WorkspaceId};
 use console_domain::kernel::Profile;
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::workspace::{Surface, View, Workspace};
@@ -285,6 +285,12 @@ impl Store {
         read::kernel_sessions(&self.conn)
     }
 
+    /// The burst number of an output cell's stream; `None` when it has none (startup output,
+    /// or a cell stored before schema version 3).
+    pub fn output_burst(&self, cell: CellId) -> Result<Option<u64>, StoreError> {
+        crate::output::burst(&self.conn, cell)
+    }
+
     /// The host protocol's acknowledged `through_seq` of a kernel session: everything up to
     /// it is in this store (C-2.0 host protocol, spec §10.4).
     pub fn acked_seq(&self, kernel: KernelSessionId) -> Result<u64, StoreError> {
@@ -316,6 +322,15 @@ impl Store {
     /// Console's command history, newest first, filtered by `query` (spec §3.3).
     pub fn history(&self, query: &HistoryQuery) -> Result<Vec<HistoryEntry>, StoreError> {
         history::query(&self.conn, query)
+    }
+
+    /// One page of the history for a client's query, every filter applied by SQLite
+    /// ([`history::HistoryPageQuery`]), newest first.
+    pub fn history_page(
+        &self,
+        query: &history::HistoryPageQuery,
+    ) -> Result<Vec<HistoryEntry>, StoreError> {
+        history::page(&self.conn, query)
     }
 
     /// The operations answered at `since` or later, oldest first: what a daemon that starts

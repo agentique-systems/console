@@ -13,13 +13,23 @@
 //!   slots that stream frames may not use, and the connection stops reading requests while its
 //!   queue is long (`conn`). A reply that finds no room at all (only possible if that rule was
 //!   broken) disconnects the client too.
+//! * A reply that is built later, off the hub (a read on the store thread, a completion), has
+//!   its bytes **reserved** when its request is handled ([`Outlet::reserve`], the reply's own
+//!   bound): the connection stops reading requests while the reservations reach a threshold
+//!   of their own ([`Outlet::reserved_bytes`], `crate::hub::Limits::reply_reserve_bytes`), so
+//!   a client that sends many such requests at once is held back, not disconnected when they
+//!   all arrive, while a few of them never hold back the keystrokes that follow.
+//!
+//! Stream frames are counted on their own as well ([`Outlet::stream_room`]): only the hub, under
+//! its lock, queues them, and the writer only takes frames away, so a check of the stream's
+//! room still holds when the hub queues the frame, whatever replies arrive meanwhile.
 //!
 //! Kicking never touches the hub: the outlet is closed and the connection task is woken; that
 //! task tears the connection down (with the transport's abort handle) and removes the client's
 //! bookkeeping.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use console_protocol::client::pb;
 use prost::Message;
@@ -42,6 +52,8 @@ pub struct Queued {
     pub frame: pb::ServerMessage,
     /// Its encoded length (the frame header not included).
     pub bytes: usize,
+    /// Whether it is a stream frame.
+    pub stream: bool,
 }
 
 /// The sizes at which a frame disconnects a client (spec §6.5).
@@ -66,6 +78,11 @@ pub struct Outlet {
     sender: Mutex<Option<mpsc::Sender<Queued>>>,
     /// Encoded bytes queued and not yet taken by the writer.
     queued_bytes: AtomicUsize,
+    /// Of those, the bytes and the number of stream frames.
+    stream_bytes: AtomicUsize,
+    stream_frames: AtomicUsize,
+    /// Bytes reserved for replies still being built ([`Outlet::reserve`]).
+    reserved_bytes: AtomicUsize,
     /// The most bytes that were ever queued at once (for tests and diagnostics).
     peak_bytes: AtomicUsize,
     /// Set when the client is disconnected for not keeping up.
@@ -92,6 +109,9 @@ impl Outlet {
             limits,
             sender: Mutex::new(Some(sender)),
             queued_bytes: AtomicUsize::new(0),
+            stream_bytes: AtomicUsize::new(0),
+            stream_frames: AtomicUsize::new(0),
+            reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
             kicked_flag: AtomicBool::new(false),
             kicked: Notify::new(),
@@ -118,6 +138,32 @@ impl Outlet {
     #[must_use]
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes.load(Ordering::SeqCst)
+    }
+
+    /// Bytes reserved for replies still being built ([`Outlet::reserve`]): with the queue,
+    /// what decides whether the connection reads further requests (`conn`).
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes.load(Ordering::SeqCst)
+    }
+
+    /// Whether the stream may have another frame: fewer than `bytes` bytes and `frames` frames
+    /// of the stream are queued, and the outlet is open. Replies are not counted (see the
+    /// module documentation).
+    #[must_use]
+    pub fn stream_room(&self, bytes: usize, frames: usize) -> bool {
+        !self.is_closed()
+            && self.stream_bytes.load(Ordering::SeqCst) < bytes
+            && self.stream_frames.load(Ordering::SeqCst) < frames
+    }
+
+    /// Reserves `bytes` for a reply that is built later: they count in
+    /// [`reserved_bytes`](Self::reserved_bytes) until the reply is queued with the returned
+    /// [`ReplySlot`], or the slot is dropped.
+    #[must_use]
+    pub fn reserve(self: &Arc<Self>, bytes: usize) -> ReplySlot {
+        self.reserved_bytes.fetch_add(bytes, Ordering::SeqCst);
+        ReplySlot { outlet: Arc::clone(self), bytes }
     }
 
     /// The most bytes that were queued at any one time.
@@ -158,8 +204,9 @@ impl Outlet {
         let Some(sender) = guard.as_ref() else { return false };
         let queued = self.queued_bytes();
         let over_stream = stream
-            && (sender.max_capacity() - sender.capacity() >= self.limits.stream_frames
-                || queued.saturating_add(bytes) > self.limits.stream_bytes);
+            && (self.stream_frames.load(Ordering::SeqCst) >= self.limits.stream_frames
+                || self.stream_bytes.load(Ordering::SeqCst).saturating_add(bytes)
+                    > self.limits.stream_bytes);
         if over_stream || queued.saturating_add(bytes) > self.limits.total_bytes {
             // `kick` takes the lock itself.
             drop(guard);
@@ -169,13 +216,17 @@ impl Outlet {
         // Counted before the writer can take the frame, so the count never goes below zero.
         let now = self.queued_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
         self.peak_bytes.fetch_max(now, Ordering::SeqCst);
-        let sent = sender.try_send(Queued { frame, bytes });
+        if stream {
+            self.stream_bytes.fetch_add(bytes, Ordering::SeqCst);
+            self.stream_frames.fetch_add(1, Ordering::SeqCst);
+        }
+        let sent = sender.try_send(Queued { frame, bytes, stream });
         // `close` and `kick` take the lock themselves.
         drop(guard);
         match sent {
             Ok(()) => true,
             Err(error) => {
-                self.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+                self.uncount(bytes, stream);
                 match error {
                     // The writer has ended: the connection is going away.
                     mpsc::error::TrySendError::Closed(_) => self.close(),
@@ -200,9 +251,17 @@ impl Outlet {
         self.queue(frame, true)
     }
 
-    /// The writer took a frame of `bytes` bytes from the queue.
-    pub fn taken(&self, bytes: usize) {
+    /// The writer took a frame from the queue.
+    pub fn taken(&self, queued: &Queued) {
+        self.uncount(queued.bytes, queued.stream);
+    }
+
+    fn uncount(&self, bytes: usize, stream: bool) {
         self.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+        if stream {
+            self.stream_bytes.fetch_sub(bytes, Ordering::SeqCst);
+            self.stream_frames.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// The writer wrote what it took: wakes the connection task, which may be waiting for the
@@ -227,6 +286,29 @@ impl Outlet {
     }
 }
 
+/// Bytes reserved on an [`Outlet`] for one reply that is built later ([`Outlet::reserve`]).
+/// Released when dropped, after the reply was queued or when it never will be.
+#[derive(Debug)]
+pub struct ReplySlot {
+    outlet: Arc<Outlet>,
+    bytes: usize,
+}
+
+impl ReplySlot {
+    /// Queues the reply ([`Outlet::reply`]) and releases the reservation.
+    pub fn reply(self, frame: pb::ServerMessage) -> bool {
+        self.outlet.reply(frame)
+    }
+}
+
+impl Drop for ReplySlot {
+    fn drop(&mut self) {
+        self.outlet.reserved_bytes.fetch_sub(self.bytes, Ordering::SeqCst);
+        // A connection that stopped reading requests looks again.
+        self.outlet.drained.notify_one();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use console_protocol::common::{ErrorCode, RemoteError};
@@ -247,7 +329,7 @@ mod tests {
     fn drain(outlet: &Outlet, receiver: &mut mpsc::Receiver<Queued>) -> Vec<u64> {
         let mut ids = Vec::new();
         while let Ok(queued) = receiver.try_recv() {
-            outlet.taken(queued.bytes);
+            outlet.taken(&queued);
             ids.push(queued.frame.request_id);
         }
         ids
@@ -336,5 +418,47 @@ mod tests {
         assert!(!outlet.reply(sized(5, 1)), "past the budget");
         assert!(outlet.was_kicked());
         assert_eq!(outlet.peak_bytes(), 3 * one);
+    }
+
+    #[test]
+    fn reserved_reply_bytes_count_until_the_reply_is_queued() {
+        let one = sized(5, 1000).encoded_len();
+        let (outlet, mut receiver) = Outlet::new(
+            1,
+            OutletLimits { stream_frames: 10, stream_bytes: 10 * one, total_bytes: 3 * one },
+        );
+        let outlet = Arc::new(outlet);
+        let first = outlet.reserve(one);
+        let second = outlet.reserve(one);
+        assert_eq!(outlet.reserved_bytes(), 2 * one);
+        assert_eq!(outlet.queued_bytes(), 0);
+        assert!(first.reply(sized(5, 1000)));
+        assert_eq!((outlet.reserved_bytes(), outlet.queued_bytes()), (one, one), "queued now");
+        drop(second);
+        assert_eq!(outlet.reserved_bytes(), 0, "a reply that never comes frees its bytes");
+        drain(&outlet, &mut receiver);
+        assert_eq!(outlet.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn the_streams_room_is_counted_apart_from_replies() {
+        let one = sized(0, 1000).encoded_len();
+        let (outlet, mut receiver) = Outlet::new(
+            1,
+            OutletLimits { stream_frames: 2, stream_bytes: 2 * one, total_bytes: 100 * one },
+        );
+        assert!(outlet.stream_room(2 * one, 2));
+        assert!(outlet.stream(sized(0, 1000)));
+        // Replies arriving meanwhile take nothing from the stream's room.
+        for id in 1..=5 {
+            assert!(outlet.reply(sized(id, 1000)));
+        }
+        assert!(outlet.stream_room(2 * one, 2));
+        assert!(outlet.stream(sized(0, 1000)), "the check still holds");
+        assert!(!outlet.stream_room(2 * one, 2));
+        assert!(!outlet.was_kicked());
+        drain(&outlet, &mut receiver);
+        assert!(outlet.stream_room(1, 1), "the writer took the stream frames");
+        assert_eq!(outlet.queued_bytes(), 0);
     }
 }

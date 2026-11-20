@@ -1,12 +1,21 @@
-//! A scripted stand-in for the daemon, for this crate's tests (spec §7.2, §7.5).
+//! Stand-ins for the daemon, for tests of this crate and of its users (the GUI): feature
+//! `fake` (spec §7.2, §7.4, §7.5).
 //!
-//! It serves a real endpoint (a named pipe or a Unix socket, under a channel name that is
-//! unique per test) inside the test process, on a thread of its own, and answers every frame
-//! the client sends as its script says. Nothing here starts a process.
+//! Each serves a real endpoint (a named pipe or a Unix socket, under a channel name that is
+//! unique per test) inside the test process, on a thread of its own, so a [`Client`] connects to
+//! it as to `consoled`. Nothing here starts a process.
+//!
+//! * [`FakeDaemon`] answers every frame the client sends as its [`Script`] says: for tests of
+//!   the protocol's corner cases.
+//! * [`NotebookDaemon`] serves one notebook surface the way `consoled` does: document snapshot
+//!   and deltas, output lines, live screens, input, resize, completion, history, kernel
+//!   session status; the test changes its state and sees what the client sent.
+
+mod notebook;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use console_platform::ipc::{Connection, FrameReader, Listener, blocking};
 use console_protocol::Channel;
@@ -15,24 +24,31 @@ use console_protocol::common::handshake::{ClientKind, DaemonInstanceId, accept_h
 use console_protocol::common::{RemoteError, codec};
 use tokio::io::AsyncWriteExt;
 
-use crate::client::{Answer, Client, Request, Tunables};
+use crate::client::{Answer, Request};
 use crate::options::ClientOptions;
 
-/// Generous: the machine may be busy building.
-pub(crate) const STEP: Duration = Duration::from_secs(20);
+pub use notebook::NotebookDaemon;
 
-pub(crate) fn unique_channel(tag: &str) -> Channel {
+/// How long a test waits for a step of a stand-in: generous, because the machine may be busy
+/// building.
+pub const STEP: Duration = Duration::from_secs(20);
+
+/// A channel name that no other test of this process or another uses.
+#[must_use]
+pub fn unique_channel(tag: &str) -> Channel {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     Channel::new(format!("t-cl-{tag}-{}-{n}", std::process::id())).expect("valid channel")
 }
 
-pub(crate) fn options(channel: &Channel) -> ClientOptions {
+/// Options for a CLI client of `channel` that never starts a daemon.
+#[must_use]
+pub fn options(channel: &Channel) -> ClientOptions {
     ClientOptions::new(channel.clone(), ClientKind::Cli)
 }
 
 /// What the scripted daemon does with one request.
-pub(crate) enum Act {
+pub enum Act {
     /// Write these frames, in order, and go on reading. An empty list answers nothing.
     Send(Vec<pb::ServerMessage>),
     /// Write these bytes as they are.
@@ -43,23 +59,27 @@ pub(crate) enum Act {
     Silence,
 }
 
-pub(crate) type Script = Arc<dyn Fn(&pb::ClientMessage) -> Act + Send + Sync>;
+/// What the scripted daemon does with each request.
+pub type Script = Arc<dyn Fn(&pb::ClientMessage) -> Act + Send + Sync>;
 
 /// An in-process stand-in for the daemon that follows a script. It lives on its own thread,
-/// because the client under test blocks the test's thread.
-pub(crate) struct FakeDaemon {
+/// because the client under test blocks the test's thread. Dropping it stops it.
+pub struct FakeDaemon {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FakeDaemon {
-    pub(crate) fn start(channel: &Channel, script: Script) -> FakeDaemon {
+    /// Serves `channel` with `script`.
+    #[must_use]
+    pub fn start(channel: &Channel, script: Script) -> FakeDaemon {
         Self::serve(channel, None, script)
     }
 
     /// A daemon that refuses every connection the way `consoled` does at its connection
     /// limit: it writes `refusal` at once, reads nothing, and closes the connection.
-    pub(crate) fn refusing(channel: &Channel, refusal: &pb::ServerMessage) -> FakeDaemon {
+    #[must_use]
+    pub fn refusing(channel: &Channel, refusal: &pb::ServerMessage) -> FakeDaemon {
         Self::serve(channel, Some(encode(refusal)), Arc::new(|_| Act::Close))
     }
 
@@ -106,7 +126,8 @@ impl Drop for FakeDaemon {
 }
 
 /// The wire form of one frame.
-pub(crate) fn encode(frame: &pb::ServerMessage) -> Vec<u8> {
+#[must_use]
+pub fn encode(frame: &pb::ServerMessage) -> Vec<u8> {
     let mut writer = blocking::FrameWriter::new(Vec::new(), codec());
     writer.write(frame).expect("encode");
     writer.get_ref().clone()
@@ -129,16 +150,21 @@ pub(crate) async fn follow(connection: Connection, script: Script) {
     }
 }
 
-pub(crate) fn frame(request_id: u64, body: Answer) -> pb::ServerMessage {
+/// A frame answering request `request_id` (0: a stream message).
+#[must_use]
+pub fn frame(request_id: u64, body: Answer) -> pb::ServerMessage {
     pb::ServerMessage { request_id, body: Some(body) }
 }
 
-pub(crate) fn error(request_id: u64, error: RemoteError) -> Act {
+/// Answers request `request_id` with `error`.
+#[must_use]
+pub fn error(request_id: u64, error: RemoteError) -> Act {
     Act::Send(vec![frame(request_id, Answer::Error(error.into()))])
 }
 
 /// The acknowledgement a real daemon of instance `instance` for `channel` would send.
-pub(crate) fn ack(
+#[must_use]
+pub fn ack(
     request: &pb::ClientMessage,
     channel: &Channel,
     instance: DaemonInstanceId,
@@ -152,7 +178,7 @@ pub(crate) fn ack(
 
 /// A script that shakes hands like daemon `instance` for `channel` and leaves the rest to
 /// `rest`.
-pub(crate) fn after_handshake_of(
+pub fn after_handshake_of(
     channel: &Channel,
     instance: DaemonInstanceId,
     rest: impl Fn(&pb::ClientMessage) -> Act + Send + Sync + 'static,
@@ -165,7 +191,7 @@ pub(crate) fn after_handshake_of(
 }
 
 /// [`after_handshake_of`] for a daemon with a fresh instance ID.
-pub(crate) fn after_handshake(
+pub fn after_handshake(
     channel: &Channel,
     rest: impl Fn(&pb::ClientMessage) -> Act + Send + Sync + 'static,
 ) -> Script {
@@ -173,7 +199,8 @@ pub(crate) fn after_handshake(
 }
 
 /// The status a daemon of instance `instance` would answer `request` with.
-pub(crate) fn status(request: &pb::ClientMessage, instance: DaemonInstanceId) -> Act {
+#[must_use]
+pub fn status(request: &pb::ClientMessage, instance: DaemonInstanceId) -> Act {
     let status = pb::DaemonStatusReply {
         daemon_version: "7.7.7".into(),
         channel: String::new(),
@@ -186,8 +213,15 @@ pub(crate) fn status(request: &pb::ClientMessage, instance: DaemonInstanceId) ->
 }
 
 /// Connects with short time limits, so the tests of the limits do not take minutes.
-pub(crate) fn connect_with(channel: &Channel, tunables: Tunables) -> Client {
+#[cfg(test)]
+pub(crate) fn connect_with(channel: &Channel, tunables: crate::client::Tunables) -> crate::Client {
     let stream = blocking::connect(channel).expect("connect");
-    Client::establish_with(stream, &options(channel), Instant::now() + STEP, None, tunables)
-        .expect("handshake")
+    crate::Client::establish_with(
+        stream,
+        &options(channel),
+        std::time::Instant::now() + STEP,
+        None,
+        tunables,
+    )
+    .expect("handshake")
 }

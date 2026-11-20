@@ -37,13 +37,22 @@ the first-run setup happens.
    idempotency window, 5 minutes *(tunable)*, and pruned by time. A new daemon loads the
    unexpired ones, so a client that repeats an operation after a daemon crash gets the
    original answer instead of a second execution. High-rate streams (input, resize, pane
-   state) are not recorded: they are not repeated by operation ID. Store side:
-   `console_store::operations` (table `operations`, schema v2). Hub wiring follows M1-01
-   (owner of `consoled::ops`).
+   state) are not recorded: they are not repeated by operation ID. The window is the
+   in-memory one, 5 minutes plus `client::IDEMPOTENCY_MARGIN` (5:30). An ID reused after the
+   daemon forgot it replaces its record (never a failure). Store: `console_store::operations`
+   (table `operations`, schema v2); daemon: `consoled::hub::durable`.
 5. **First run on a GUI handshake.** The default workspace, view, and surface are created,
    and the default profile's kernel is started, when the first GUI client completes its
    handshake on an empty store (Scenario A). A CLI client creates nothing. The profile
    detection runs off the hub's lock.
+6. **Why a session was lost at start, from the boot time.** A live session whose host is gone
+   when the daemon starts ended with a "system restart" when the system booted after the
+   session started, else with "engine stopped" (spec §10.4; `console_platform::boot`).
+   Two cases are reported as "engine stopped" although the machine or the logon ended: a
+   Windows shutdown with Fast Startup (the kernel hibernates, so the boot time does not move),
+   and a logoff without a reboot (the hosts end with the logon session). Telling those apart
+   needs the logon time (no platform adapter yet). Only the notice text is affected: the
+   session is lost either way.
 
 ## Consequences
 
@@ -51,5 +60,7 @@ the first-run setup happens.
   new instance ID, never through a wrong sequence number.
 - A reply can never report a change that is not durable. A store failure stops the daemon
   (`store_failed`), and the effects queued behind the failed commit are dropped.
-- Until item 4 is wired in the hub, a repeated operation after a daemon crash is executed
-  again. `console-client` already does not repeat an operation on a new instance.
+- A repeated operation sent to the next daemon after a crash gets the original answer when
+  its change was committed, and is carried out when it was not (nothing of it is durable).
+  `console-client` does not repeat an operation on a new instance today; the record is for
+  clients that do.

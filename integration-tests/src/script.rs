@@ -779,11 +779,36 @@ pub const KERNEL_LIFETIME: Duration = Duration::from_secs(300);
 /// * `print <count> <exit code>` — prints `line 0` … `line <count - 1>`, then exits with the
 ///   code;
 /// * `wait` — prints `ready`, then waits until it is ended (by its terminal's end, a
-///   signal, or Ctrl-C), at most [`KERNEL_LIFETIME`].
+///   signal, or Ctrl-C), at most [`KERNEL_LIFETIME`];
+/// * `echo` — prints `ready`, then `echo: <line>` for every line it reads, until it reads
+///   `quit` (at most [`KERNEL_LIFETIME`]);
+/// * `print-gated <count> <file> <exit code>` — prints the first half of `line 0` …
+///   `line <count - 1>`, waits until `<file>` exists (at most [`KERNEL_LIFETIME`]), prints the
+///   rest, then exits with the code.
 fn kernel(args: &[String]) -> i32 {
-    use std::io::Write as _;
+    use std::io::{BufRead as _, Write as _};
     let mut out = std::io::stdout().lock();
     match args.first().map(String::as_str) {
+        Some("echo") => {
+            std::thread::spawn(|| {
+                std::thread::sleep(KERNEL_LIFETIME);
+                std::process::exit(0);
+            });
+            if writeln!(out, "ready").and_then(|()| out.flush()).is_err() {
+                return 1;
+            }
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { return 1 };
+                let line = line.trim();
+                if line == "quit" {
+                    return 0;
+                }
+                if writeln!(out, "echo: {line}").and_then(|()| out.flush()).is_err() {
+                    return 1;
+                }
+            }
+            0
+        }
         Some("print") => {
             let count: u64 = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10);
             let code: i32 = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -802,6 +827,25 @@ fn kernel(args: &[String]) -> i32 {
             drop(out);
             std::thread::sleep(KERNEL_LIFETIME);
             0
+        }
+        Some("print-gated") => {
+            let count: u64 = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10);
+            let Some(gate) = args.get(2).map(std::path::PathBuf::from) else { return EXIT_USAGE };
+            let code: i32 = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(0);
+            let print = |out: &mut std::io::StdoutLock<'_>, lines: std::ops::Range<u64>| {
+                lines.into_iter().all(|n| writeln!(out, "line {n}").is_ok()) && out.flush().is_ok()
+            };
+            if !print(&mut out, 0..count / 2) {
+                return 1;
+            }
+            let deadline = std::time::Instant::now() + KERNEL_LIFETIME;
+            while !gate.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !print(&mut out, count / 2..count) {
+                return 1;
+            }
+            code
         }
         _ => EXIT_USAGE,
     }

@@ -20,13 +20,16 @@ possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs
 | WP | Title | Model | State |
 |---|---|---|---|
 | M1-01 | Contract C-2.1, host protocol 1.1 | opus | **merged** (01e4391) after review APPROVE_WITH_FOLLOWUPS; round 2 for follow-ups |
-| M1-02 | Session engine at Full level | opus | review CHANGES_REQUIRED (fallback message, warm-up bound, bash/zsh after fallback, history lock); fix round with completion |
+| M1-02 | Session engine at Full level | opus | **merged** (ca5e9ad) after review CHANGES_REQUIRED → rounds 2–3 → APPROVE_WITH_FOLLOWUPS (follow-ups in M1-10 item 0) |
 | M1-03 | Key encoder in `console-terminal` | opus | **merged** (33b0b25) |
-| M1-04 | Daemon core | opus | round 1 **merged** (d51772e) after review CHANGES_REQUIRED → fix round → APPROVE_WITH_FOLLOWUPS; round 2 (restore, operation-ID wiring, Full-level tests, fallback) after C-2.1 round 2 |
+| M1-04 | Daemon core | opus | **merged** (29897ad) after four rounds (reviews CHANGES_REQUIRED ×2 → APPROVE_WITH_FOLLOWUPS ×2, follow-ups done): store thread, kernel manager, document service, first run, history, reconnect after a daemon restart, durable operation IDs, burst numbers (schema v3), fallback; Full-level kernel tests run on Windows and Linux |
 | M1-05 | `console-text`, `console-document-view` | sonnet | **merged** (b57b089) |
-| M1-06 | Farm: trial builds, image tools, follow-ups | opus | DONE (`remote try`, Neovim/Python on the image, boot hydration: first pwsh start 11 s → 2 s); in review |
+| M1-06 | Farm: trial builds, image tools, follow-ups | opus | **merged** (6a0ca37) after review CHANGES_REQUIRED (trial manifest forgeable through S3) → rounds 1–2 → approved; shared xtask rebuilt |
 | M1-09 | Text input layer: input editor, live-cell key capture | opus | **merged** (8c58171): desktop 19/19 (dead keys de/pl/sv, ja/zh/ko IMEs, UIA Edit, history, search, completion) |
-| M1-08 | GUI notebook surface | opus | steps 1–2 **merged** (0fe68a6; `console-render` deleted; `chrono` replaced by `jiff` by the lead); steps 3–6 wait for M1-09 and M1-07 |
+| M1-07 | Daemon serving and sync | opus | **merged** (66d46e1) after three rounds (review CHANGES_REQUIRED → APPROVE_WITH_FOLLOWUPS ×2 → APPROVE): sync publishers, client API, subscriptions, fetch, screens, input and paste order, size authority, completion (kernel, history, local paths only — never UNC/network/automount; OneDrive placeholders allowed), history queries |
+| M1-10 | Prompt level: cmd and Git Bash | opus | review CHANGES_REQUIRED (typing safety at Prompt level); fix round |
+| M1-11 | M1 exit: scenarios and metrics | sonnet | dispatched early (headless scenarios, M-05) |
+| M1-08 | GUI notebook surface | opus | **merged** (all steps): the window on the real daemon; desktop Scenarios A, C, D, E, F pass on EC2 with screenshots (run 20261120-045953-5e76); v1 GUI code gone (S10–S12) |
 
 ## Milestone
 
@@ -86,6 +89,8 @@ nothing running.
 
 Open items and follow-ups: `docs/progress/m0-exit.md`, "Carried into M1".
 
+Known flaky test (a product race, owner M1-10 round 4): `console-kernel::contract powershell::interrupt_at_the_end_of_a_run` — a Ctrl-C landing just after a run ends can cancel the next run in Windows PowerShell.
+
 Facts for every brief:
 - Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
   Evidence about jobs, DACLs, peer checks, and detachment counts only when run as a standard
@@ -101,6 +106,21 @@ Facts for every brief:
   first fast-forwards its branch to local `main`.
 
 ## Open questions for the human (default taken meanwhile)
+
+**Open since 2026-11-20 (M1):**
+
+4. Spec §13.6 (accepted platform differences) rows from M1-10 (Prompt level). Default meanwhile:
+   behave as described, label such runs unverified. cmd: "Console types a command only when
+   cmd's prompt is the last thing shown and the terminal has been quiet for 150 ms; a program
+   that prints cmd's prompt itself and then reads input without showing anything (for example
+   `set /p x=` with an empty question) can receive the next queued command; a nested `cmd`'s
+   prompt ends the outer run; `More?` continuation lines are typed when cmd asks for them".
+   Git Bash: "boundaries are unverified (prompt markers carry a per-session code that programs
+   cannot read, but no token per run)". New row: "PowerShell whose integration does not start |
+   Prompt level, then Raw". From M1-02: "PowerShell cannot stop a running `TabExpansion2`; a
+   stuck completion needs the kernel ended". These relax §4.9 for cmd, so they need your
+   approval.
+5. M-02/M-03 on a GPU instance (plan decision 5): asked at M1 exit with the EC2-desktop numbers.
 
 **Resolved 2026-11-18:** the human approved questions 1–3 below as proposed (spec
 clarifications adopted → spec v2.1 by M0-15; Git Bash at Prompt level and fish pending go into

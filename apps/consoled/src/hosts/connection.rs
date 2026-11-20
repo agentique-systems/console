@@ -22,7 +22,7 @@ use console_platform::registry::{Registration, RegistryError, kernel_session_of,
 use console_platform::spawn::{DetachedCommand, SpawnError, Spawned, spawn_detached};
 use console_protocol::Channel;
 use console_protocol::common::codec;
-use console_protocol::host::{HostCommand, HostStatus, pb};
+use console_protocol::host::{CompletionQuery, HostCommand, HostStatus, pb};
 use tokio::io::{ReadHalf, WriteHalf};
 
 use super::link::{DaemonIdentity, FromHost, Link, LinkError};
@@ -139,6 +139,25 @@ impl HostConnection {
         let seq = self.link.input(run, event)?;
         self.flush().await?;
         Ok(seq)
+    }
+
+    /// Sends an input event with the sequence number the serving layer assigned
+    /// ([`Link::input_with_seq`]); [`LinkError::NoCredit`] when it does not fit the host's
+    /// window yet.
+    pub async fn input_with_seq(
+        &mut self,
+        run: RunId,
+        seq: u64,
+        event: InputEvent,
+    ) -> Result<(), ConnectionError> {
+        self.link.input_with_seq(run, seq, event)?;
+        self.flush().await
+    }
+
+    /// Asks the kernel's completion system ([`Link::complete`]).
+    pub async fn complete(&mut self, query: &CompletionQuery) -> Result<(), ConnectionError> {
+        self.link.complete(query)?;
+        self.flush().await
     }
 
     /// Acknowledges everything through `through_seq` as durable.

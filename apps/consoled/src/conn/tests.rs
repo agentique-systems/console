@@ -429,6 +429,39 @@ async fn more_pipelined_requests_than_the_queue_holds_are_all_answered_in_order(
     }
 }
 
+/// A few replies still being built off the hub (two completions and two fetches) never hold
+/// back the requests that follow them, keystrokes say; only reservations beyond their threshold
+/// do, until the replies are queued or dropped.
+#[tokio::test(start_paused = true)]
+async fn replies_still_being_built_hold_back_requests_only_beyond_their_threshold() {
+    use crate::serving::{COMPLETION_REPLY_BYTES, FETCH_REPLY_BYTES};
+    let rig = Rig::new(Limits::default());
+    let (mut wire, _task) = rig.client().await;
+    let outlet = lock(&rig.hub).outlet_of(1).expect("the first client");
+    let outstanding: Vec<_> =
+        [COMPLETION_REPLY_BYTES, COMPLETION_REPLY_BYTES, FETCH_REPLY_BYTES, FETCH_REPLY_BYTES]
+            .into_iter()
+            .map(|bytes| outlet.reserve(bytes))
+            .collect();
+    let start = Instant::now();
+    wire.status().await;
+    assert_eq!(elapsed(start), Duration::ZERO, "answered at once");
+
+    // Reserved while the connection reads its next request, as handling a request does; the
+    // connection looks at its queue again before it reads more.
+    let more: Vec<_> = (0..4).map(|_| outlet.reserve(FETCH_REPLY_BYTES)).collect();
+    outlet.written();
+    settle().await;
+    let request_id = wire.send(status_request()).await;
+    let held = tokio::time::timeout(Duration::from_secs(5), wire.recv()).await;
+    assert!(held.is_err(), "held back while the reservations are past their threshold");
+    drop(more);
+    let frame = wire.recv().await.expect("answered once replies are released");
+    assert_eq!(frame.request_id, request_id);
+    drop(outstanding);
+    assert_eq!(outlet.reserved_bytes(), 0);
+}
+
 /// A client that sends requests and does not read the replies stalls itself and nobody else.
 /// It is not disconnected, however long it takes, and the time the daemon spent not reading
 /// its requests is not held against it.

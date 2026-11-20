@@ -41,6 +41,7 @@ use console_domain::kernel::{KernelLevel, KernelSessionInfo};
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::run::{Run, RunStatus};
 use console_domain::screen::{Screen, ScreenUpdate};
+use console_domain::workspace::ScrollAnchor as PaneAnchor;
 
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
 use crate::terminal::used_rows;
@@ -334,7 +335,15 @@ impl NotebookModel {
             // Another surface: start from nothing (a view holds one document).
             let height = self.view.viewport(self.viewport).map_or(0, |viewport| viewport.height);
             let mut view = DocumentView::new(ViewConfig::default(), layout_of(self.geometry));
-            self.viewport = view.add_viewport(height, ScrollAnchor::default(), true);
+            // Where the pane was left (spec §2.1 "Pane"): following output, or at a cell.
+            let (anchor, follow) = match placement.as_ref() {
+                Some(p) if !p.follow => match p.scroll {
+                    Some(at) => (ScrollAnchor { cell: Some(at.cell), row: 0 }, false),
+                    None => (ScrollAnchor::default(), false),
+                },
+                _ => (ScrollAnchor::default(), true),
+            };
+            self.viewport = view.add_viewport(height, anchor, follow);
             self.view = view;
             self.kernels.clear();
             self.screens.clear();
@@ -656,6 +665,18 @@ impl NotebookModel {
     #[must_use]
     pub fn scroll_anchor(&self) -> Option<ScrollAnchor> {
         self.view.viewport(self.viewport).map(|viewport| viewport.anchor)
+    }
+
+    /// The scroll state to persist with the pane (`set_pane_state`, spec §2.1 "Pane", §8.2):
+    /// the cell at the top of the viewport, `None` at the end of the document, and follow
+    /// mode. The position inside the cell is not kept: a restored pane starts at the cell.
+    #[must_use]
+    pub fn pane_scroll(&self) -> (Option<PaneAnchor>, bool) {
+        let anchor = self
+            .scroll_anchor()
+            .and_then(|anchor| anchor.cell)
+            .map(|cell| PaneAnchor { cell, line: 0 });
+        (anchor, self.follows_output())
     }
 
     /// The visible cells for this frame, with `overdraw` layout units above and below the
