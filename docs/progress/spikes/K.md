@@ -911,11 +911,13 @@ for the kernels themselves.
   repeat under `HistoryNoDuplicates`. Test `psreadline_history_gets_every_run` (a test-local
   `HistorySavePath`). Only while the session has the PSReadLine module loaded (`Get-Module`; a
   user who removed it is never given it back) and its options come from
-  `PSConsoleReadLine::GetOptions()`. The append is only for PSReadLine 2.0, 2.3, and 2.4: their
-  lock name (`GetHistorySaveFileMutexName`, the same code in 2.0.0, 2.3.4, and today's source)
-  is compared with the kernel's by test `psreadline_history_lock_is_psreadlines_own`, which
-  reads PSReadLine's own name by reflection, holds the lock from another process of the session,
-  and checks that the kernel skips the line meanwhile and the file stays whole. With any other
+  `PSConsoleReadLine::GetOptions()`. The append is only for PSReadLine 2.0, 2.3, and 2.4. Test
+  `psreadline_history_lock_is_psreadlines_own` reads PSReadLine's own lock name by reflection
+  (`GetHistorySaveFileMutexName`), compares it with the kernel's, holds the lock from another
+  process of the session, and checks that the kernel skips the line meanwhile and that the file
+  stays whole: passed on EC2 with 2.0.0 (Windows PowerShell 5.1) and 2.4.5 (PowerShell 7.6,
+  Windows and Linux). 2.3 is included because its method and hash are the same code as in
+  2.0.0 and 2.4 (read in 2.0.0, 2.3.4, and today's source); no builder has it. With any other
   version the line stays in the session history only. On POSIX a .NET named mutex is local to
   the Unix session (PSReadLine's lock does not exclude another terminal either); the kernel
   takes the same lock as PSReadLine there.

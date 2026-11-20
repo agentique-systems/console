@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
-use console_domain::input::{InputEvent, PastePart};
+use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey, PastePart};
 use console_domain::kernel::{KernelExit, KernelLevel, LaunchSpec};
 use console_domain::run::RunStatus;
 use console_protocol::host::{HostCommand, OutputStream};
@@ -494,6 +494,20 @@ fn line(text: &str) -> InputEvent {
     InputEvent::Paste(PastePart { text: format!("{text}\n"), first: true, last: true })
 }
 
+/// `text` typed into a live run, then Enter, as keys: a line editor with bracketed paste on
+/// (readline, ZLE) would only insert a pasted line break.
+async fn type_line(daemon: &mut Daemon, run: RunId, text: &str) {
+    daemon.conn.input(run, InputEvent::Text(text.to_owned())).await.expect("type");
+    let enter = KeyEvent {
+        key: Key::Named(NamedKey::Enter),
+        action: KeyAction::Press,
+        modifiers: Modifiers::empty(),
+        text: String::new(),
+        physical: None,
+    };
+    daemon.conn.input(run, InputEvent::Key(enter)).await.expect("Enter");
+}
+
 /// Waits until `done` holds, or fails the test with what the host logged.
 async fn wait(session: &Session, daemon: &mut Daemon, what: &str, done: impl Fn(&Daemon) -> bool) {
     note(session.shell.kind, &format!("waiting: {what}"));
@@ -679,14 +693,14 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
         daemon.conn.input(live, line("")).await.expect("answer");
         // The shell reads the terminal itself now.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        daemon.conn.input(live, line(&kind.echo("ck-raw-works"))).await.expect("type");
+        type_line(&mut daemon, live, &kind.echo("ck-raw-works")).await;
         wait(&session, &mut daemon, "the typed command's output", |daemon| {
             let output = |text: &str| text.trim() == "ck-raw-works";
             daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| output(r.text.text()))
                 || daemon.stream(OutputStream::Run(live)).iter().any(|l| output(l))
         })
         .await;
-        daemon.conn.input(live, line("exit 5")).await.expect("type");
+        type_line(&mut daemon, live, "exit 5").await;
         wait(&session, &mut daemon, "the shell exits", |daemon| daemon.exit.is_some()).await;
         assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
         assert!(daemon.runs[&live].finished.is_none(), "a Raw run ends with the kernel");
