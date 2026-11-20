@@ -480,8 +480,10 @@ fn deleting_a_surface_is_durable_at_once_and_waits_for_its_kernel() {
         layout: Some((&row(vec![pane(b), pane(a)])).into()),
     });
     assert_eq!(serve(&mut notebook, add, at(43)).unwrap_err(), ErrorCode::Busy);
+    // Answered after the work queued before it, the first deletion's commit; it writes nothing.
     let (answer, plan) = serve(&mut notebook, delete(revision, Some(ka)), at(43)).unwrap();
-    assert!(answer == Answer::Done(pb::Done {}) && plan.is_empty());
+    assert_eq!(answer, Answer::Done(pb::Done {}));
+    assert!(writes(&plan).is_empty() && plan.needs_store());
 
     // The kernel ends; its host task is not over yet: nothing can go.
     let exit = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(44) };

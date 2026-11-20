@@ -60,7 +60,11 @@ younger than 4 minutes and 30 seconds, so a repeat sent just inside the window a
 late is never carried out again.
 
 The daemon also stores a plain operation ID with its answer, in the transaction of the change
-(ADR-112), so a daemon started after a crash answers a repeat as the one before did. One such
+(ADR-112), so a daemon started after a crash answers a repeat as the one before did. A `BUSY`
+answer under a plain operation ID is not remembered: it says only that the target's state did
+not allow the request, nothing was carried out, and a repeat with the same ID is carried out
+once the state allows it. Sequenced streams (below) are unchanged: every answer, `BUSY` too, is
+remembered and moves the stream's counter on. One such
 answer can name something that was never stored: `restart_kernel` answers at once with the new
 kernel session, which is stored only once the old one has ended, and a crash before that drops
 the restart. A client that does not see that kernel session appear (`list_kernel_sessions`, the

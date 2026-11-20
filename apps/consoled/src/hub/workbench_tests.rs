@@ -11,7 +11,7 @@ use console_domain::ids::{KernelSessionId, ProfileId, SurfaceId, WorkspaceId};
 use console_domain::kernel::{KernelExit, KernelLevel, LaunchSpec, Profile, TerminalSize};
 use console_domain::time::Timestamp;
 use console_domain::workspace::LayoutNode;
-use console_protocol::client::{self, OperationId, pb};
+use console_protocol::client::{self, OperationId, OperationKey, SequencedId, StreamId, pb};
 use console_protocol::common::handshake::DaemonInstanceId;
 use console_protocol::common::{ErrorCode, RemoteError, WireId, pb as common_pb};
 use console_protocol::host::{self, HostCommand, HostEvent, HostStatus};
@@ -128,6 +128,18 @@ impl Fixture {
 
     async fn call_with(&mut self, body: Request, operation: OperationId) -> Answer {
         let request_id = self.send(body, Some(operation)).await;
+        self.answer(request_id)
+    }
+
+    /// Sends a request under a sequenced ID (client 2.1) and returns its answer.
+    async fn call_sequenced(&mut self, body: Request, id: SequencedId) -> Answer {
+        let request_id = self.next_request;
+        self.next_request += 1;
+        let operation_id = OperationKey::Sequenced(id).to_wire();
+        let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
+        let permit = self.store.reserve().await.unwrap();
+        assert_eq!(self.hub.handle(self.conn, frame, Some(permit)), Next::Continue);
+        self.settle().await;
         self.answer(request_id)
     }
 
@@ -332,5 +344,45 @@ async fn a_busy_answer_is_not_remembered_under_its_operation_id() {
     assert_eq!(RemoteError::from(error).code, ErrorCode::Busy);
     let named = delete(&running, Some(running.kernel));
     assert_eq!(fx.call_with(named, operation).await, Answer::Done(pb::Done {}));
+    fx.close();
+}
+
+/// Spec §7.5 (client 2.1): a sequenced ID is remembered whatever its answer, `BUSY` too, so the
+/// next counter of its stream is carried out instead of being refused as a skip (input after
+/// input refused because its run had ended is never lost).
+#[tokio::test]
+async fn a_busy_answer_under_a_sequenced_id_moves_its_stream_on() {
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let running = shown_and_running(&mut fx, profile).await;
+    let stream = StreamId::new();
+    let input = Request::Input(pb::Input {
+        run: console_domain::ids::RunId::new().to_wire(),
+        event: Some(common_pb::InputEvent {
+            event: Some(common_pb::input_event::Event::Text("x".into())),
+        }),
+    });
+    let Answer::Error(error) = fx.call_sequenced(input, SequencedId { stream, counter: 1 }).await
+    else {
+        panic!("input for a run that is not running is refused")
+    };
+    assert_eq!(RemoteError::from(error).code, ErrorCode::Busy);
+    let views = fx.call(Request::ListViews(pb::ListViews {
+        workspace: running.workspace.id.clone(),
+        after: Vec::new(),
+        limit: 0,
+    }));
+    let Answer::Views(views) = views.await else { panic!("views") };
+    let layout = views.views[0].layout.clone().expect("a pane");
+    let Some(common_pb::layout_node::Node::Pane(pane)) = layout.node else { panic!("one pane") };
+    let state = Request::SetPaneState(pb::SetPaneState {
+        view: running.view.id.clone(),
+        pane: pane.id,
+        scroll: None,
+        follow: true,
+        draft: None,
+    });
+    let next = fx.call_sequenced(state, SequencedId { stream, counter: 2 }).await;
+    assert_eq!(next, Answer::Done(pb::Done {}), "the next counter is carried out");
     fx.close();
 }

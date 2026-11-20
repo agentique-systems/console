@@ -376,18 +376,20 @@ impl Notebook {
             ));
         }
         if self.deleting.contains(&id) {
-            return Ok((done, Plan::default()));
+            // Answered after the work queued before it: the first deletion's commit.
+            return Ok((done, Plan::after_queued_work()));
         }
         let live = self.live_kernel_of_surface(id);
         // A kernel of this surface that has ended already needs no end.
         let ending = end.filter(|end| Some(*end) == live);
         check_surface_deletion(surface, live, ending).map_err(lifecycle_error)?;
         let ends = self.prepare_ends(ending.as_slice())?;
-        // Checked: nothing below is refused.
+        let views = self.without_panes_of(id).map_err(internal)?;
+        // Checked and computed: nothing below is refused.
         let mut plan = Plan::default();
         let mut effects = Vec::new();
         self.carry_out_ends(ends, &mut plan, &mut effects, now);
-        self.remove_panes(id, &mut plan);
+        self.store_views(views, &mut plan);
         self.deleting.insert(id);
         if self.deletable(id) {
             self.finish_deletion(id, &mut plan);
@@ -397,20 +399,29 @@ impl Notebook {
         Ok((done, with_effects(plan, effects)))
     }
 
-    /// Every pane that shows `surface` leaves its view, open or closed: one layout transaction
-    /// per view, at a new revision (a pane always shows a surface that exists, spec §2.2).
-    fn remove_panes(&mut self, surface: SurfaceId, plan: &mut Plan) {
-        for view in self.views.values_mut() {
+    /// Every view that shows `surface`, open or closed, as it is without the panes that show it:
+    /// one layout transaction per view, at a new revision (a pane always shows a surface that
+    /// exists, spec §2.2), each with the revision it is based on. Computed on copies: nothing
+    /// changes here.
+    fn without_panes_of(&self, surface: SurfaceId) -> Result<Vec<(View, u64)>, EditError> {
+        let mut changed = Vec::new();
+        for view in self.views.values() {
             if !view.layout.as_ref().is_some_and(|layout| layout.contains_surface(surface)) {
                 continue;
             }
+            let mut view = view.clone();
             let expected = view.revision;
-            match view.edit_layout(expected, |layout| remove_surface(layout, surface)) {
-                Ok(()) => plan.write(Write::UpdateView(view.clone(), expected)),
-                // Removing panes from a canonical tree leaves a canonical tree; should it not,
-                // the store refuses the deletion and says why.
-                Err(error) => tracing::error!(%error, "the panes of a deleted surface stay"),
-            }
+            view.edit_layout(expected, |layout| remove_surface(layout, surface))?;
+            changed.push((view, expected));
+        }
+        Ok(changed)
+    }
+
+    /// Plans and keeps views computed by [`Notebook::without_panes_of`].
+    fn store_views(&mut self, views: Vec<(View, u64)>, plan: &mut Plan) {
+        for (view, expected) in views {
+            plan.write(Write::UpdateView(view.clone(), expected));
+            self.views.insert(view.id, view);
         }
     }
 
@@ -432,13 +443,23 @@ impl Notebook {
         self.deleting.iter().copied().filter(|surface| self.deletable(*surface)).collect()
     }
 
-    /// Deletes a surface whose kernels have ended and that no pane shows any more (spec §3.10
-    /// "Delete surface"): with its document, runs, output, kernel session records, history, and
-    /// its mark as being deleted. Its document's subscribers are told (`unsubscribed`,
-    /// `DELETED`).
+    /// Deletes a surface whose kernels have ended (spec §3.10 "Delete surface"): with its
+    /// document, runs, output, kernel session records, history, and its mark as being deleted.
+    /// Its panes left their views when the deletion was asked for; any that shows it still goes
+    /// first. Its document's subscribers are told (`unsubscribed`, `DELETED`).
     pub fn finish_deletion(&mut self, id: SurfaceId, plan: &mut Plan) {
         self.deleting.remove(&id);
+        let views = match self.without_panes_of(id) {
+            Ok(views) => views,
+            Err(error) => {
+                // Removing panes from a canonical tree cannot fail. Should it, the store would
+                // refuse the deletion: it is left to the next start, which tries again.
+                tracing::error!(%error, "a surface still shown in a view is not deleted");
+                return;
+            }
+        };
         let Some(surface) = self.surfaces.remove(&id) else { return };
+        self.store_views(views, plan);
         plan.write(Write::DeleteSurface(id, surface.revision));
         self.documents.remove(&surface.document);
         self.kernels.retain(|_, entry| match entry {

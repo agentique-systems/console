@@ -703,10 +703,13 @@ impl Hub {
             Ok(Check::Repeat(answer)) => Outcome::Now(*answer, Next::Continue),
             Ok(Check::New) => {
                 let mut outcome = self.answer(conn, request_id, request);
+                // A `BUSY` answer under a plain operation ID is not remembered, so a repeat is
+                // carried out once the state allows it. A sequenced ID is remembered whatever
+                // its answer: its stream's counter moves on only so (`crate::ops`).
                 if let Outcome::Now(answer, _)
                 | Outcome::Planned(answer, _)
                 | Outcome::Stopping(answer, _) = &outcome
-                    && !is_temporary(answer)
+                    && !(is_temporary(answer) && matches!(key, OperationKey::Unique(_)))
                 {
                     self.operations.remember(conn, key, request, answer);
                 }
@@ -965,8 +968,8 @@ fn unsupported(why: &str) -> RemoteError {
 }
 
 /// Whether an answer says only that the target's state does not allow the request now
-/// (`BUSY`): it is not remembered under its operation ID, so that a repeat with the same ID is
-/// carried out once the state allows it (spec §7.5).
+/// (`BUSY`): under a plain operation ID it is not remembered, so that a repeat with the same ID
+/// is carried out once the state allows it (spec §7.5).
 fn is_temporary(answer: &Answer) -> bool {
     matches!(answer, Answer::Error(error) if error.code == common_pb::ErrorCode::Busy as i32)
 }
