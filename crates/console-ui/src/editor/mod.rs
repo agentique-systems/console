@@ -676,9 +676,9 @@ impl InputEditor {
         let theme = &self.theme;
         let (prompt, text, marked, highlight, prompt_color) = match &self.search {
             Some(search) => {
-                let label = if search.failed() { "failing search: " } else { "search: " };
+                let label = if search.failed() { "failing search" } else { "search" };
                 let marked = self.search_marked.as_deref().unwrap_or("");
-                let prompt = format!("{label}{}{marked}", search.query());
+                let prompt = format!("{label} '{}{marked}': ", search.query());
                 let text = search.current().unwrap_or(self.model.text()).to_owned();
                 let highlight =
                     search.current().and_then(|found| find_ignore_case(found, search.query()));
