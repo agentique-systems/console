@@ -107,12 +107,17 @@ Facts for every brief:
 
 **Open since 2026-11-20 (M1):**
 
-4. Spec §13.6 (accepted platform differences) rows from M1-10 (Prompt level), default meanwhile:
-   behave as described and say so in the product. cmd: "type-ahead runs as a command; `More?`
-   blocks wait until interrupted"; Git Bash: "boundaries are unverified (prompt markers carry no
-   token)"; new row: "PowerShell whose integration does not start | runs at Prompt level, then
-   Raw". Also from M1-02: PowerShell cannot stop a running `TabExpansion2`, so a stuck
-   completion needs the kernel ended.
+4. Spec §13.6 (accepted platform differences) rows from M1-10 (Prompt level). Default meanwhile:
+   behave as described, label such runs unverified. cmd: "Console types a command only when
+   cmd's prompt is the last thing shown and the terminal has been quiet for 150 ms; a program
+   that prints cmd's prompt itself and then reads input without showing anything (for example
+   `set /p x=` with an empty question) can receive the next queued command; a nested `cmd`'s
+   prompt ends the outer run; `More?` continuation lines are typed when cmd asks for them".
+   Git Bash: "boundaries are unverified (prompt markers carry a per-session code that programs
+   cannot read, but no token per run)". New row: "PowerShell whose integration does not start |
+   Prompt level, then Raw". From M1-02: "PowerShell cannot stop a running `TabExpansion2`; a
+   stuck completion needs the kernel ended". These relax §4.9 for cmd, so they need your
+   approval.
 5. M-02/M-03 on a GPU instance (plan decision 5): asked at M1 exit with the EC2-desktop numbers.
 
 **Resolved 2026-11-18:** the human approved questions 1–3 below as proposed (spec
