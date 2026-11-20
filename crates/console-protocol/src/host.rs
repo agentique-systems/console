@@ -36,8 +36,9 @@ use pb::host_message::Body as HostBody;
 /// Host protocol 1.0 (contract C-2.0).
 pub const V1_0: ProtocolVersion = ProtocolVersion::new(1, 0);
 
-/// Host protocol 1.1 (contract C-2.1): `complete` and `completions`, and the discarded
-/// type-ahead in `run_started`.
+/// Host protocol 1.1 (contract C-2.1): `complete` and `completions`, the discarded type-ahead
+/// in `run_started`, and the fallback to Raw level (a fallback run in `launch`,
+/// `kernel_hello` RAW).
 pub const V1_1: ProtocolVersion = ProtocolVersion::new(1, 1);
 
 /// The host protocol version this build implements.
@@ -552,7 +553,11 @@ pub enum OutputStream {
 /// session (spec §6.2 "run events, output lines"; §6.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
-    /// The kernel is ready at `level` (never Raw).
+    /// The kernel is ready at `level`: Full or Prompt, or (host 1.1) Raw when integration did
+    /// not come up (spec §4.2 fallback): the kernel is then its fallback run, the `raw_run` of
+    /// its [`HostCommand::Launch`], which the host started itself and reports next with
+    /// [`HostEvent::RunStarted`]. A Raw launch sends none, and neither does a launch without
+    /// `raw_run`.
     KernelHello {
         /// The level achieved (spec §4.2).
         level: KernelLevel,
@@ -609,13 +614,15 @@ pub enum HostEvent {
 /// A command from the daemon to its session host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCommand {
-    /// Start the kernel; `raw_run` names the one run of a Raw-level kernel.
+    /// Start the kernel; `raw_run` names the run of the kernel at Raw level.
     Launch {
         /// What to start.
         launch: LaunchSpec,
         /// Its terminal size.
         size: TerminalSize,
-        /// The run of a Raw-level kernel; `None` otherwise.
+        /// For a Raw launch its one run (required). For a Full or Prompt launch (host 1.1,
+        /// optional) its fallback run: the run the kernel becomes if its integration does not
+        /// come up; without one, it never falls back to Raw.
         raw_run: Option<RunId>,
     },
     /// Hand the next run to the kernel.
@@ -710,16 +717,10 @@ impl TryFrom<HostBody> for HostEvent {
 
     fn try_from(body: HostBody) -> Result<Self, ConvertError> {
         let event = match body {
-            HostBody::KernelHello(hello) => {
-                let level = kernel_level_from_wire(hello.level)?;
-                if level == KernelLevel::Raw {
-                    return Err(ConvertError::Invalid {
-                        field: "level",
-                        reason: "a Raw-level kernel has no Hello".into(),
-                    });
-                }
-                HostEvent::KernelHello { level, cwd: optional_path(hello.cwd)? }
-            }
+            HostBody::KernelHello(hello) => HostEvent::KernelHello {
+                level: kernel_level_from_wire(hello.level)?,
+                cwd: optional_path(hello.cwd)?,
+            },
             HostBody::RunStarted(s) => HostEvent::RunStarted {
                 run: id("run", &s.run)?,
                 at: Timestamp(s.at_ms),
@@ -827,12 +828,10 @@ impl TryFrom<DaemonBody> for HostCommand {
             DaemonBody::Launch(l) => {
                 let launch: LaunchSpec =
                     l.launch.ok_or(ConvertError::Missing("launch"))?.try_into()?;
+                // Required for a Raw launch; a Full or Prompt launch may name its fallback run.
                 let raw_run = optional_id("raw_run", &l.raw_run)?;
-                if raw_run.is_some() != (launch.level == KernelLevel::Raw) {
-                    return Err(ConvertError::Invalid {
-                        field: "raw_run",
-                        reason: "required exactly for a Raw-level kernel".into(),
-                    });
+                if raw_run.is_none() && launch.level == KernelLevel::Raw {
+                    return Err(ConvertError::Missing("raw_run"));
                 }
                 HostCommand::Launch { launch, size: size(l.size)?, raw_run }
             }

@@ -5,17 +5,20 @@
 //! (`console_protocol::client::check_request`). The daemon carries such a request out at most
 //! once, and a request it does not carry out again is answered all the same. That is what makes
 //! "repeat it with the same operation ID" safe for a client that lost its connection before the
-//! answer arrived (spec §7.5). There are two kinds of keys:
+//! answer arrived (spec §7.5). The log remembers for [`IDEMPOTENCY_WINDOW`] plus
+//! [`IDEMPOTENCY_MARGIN`] (the window below), and a client repeats only while an operation is
+//! younger than the window minus the margin, so a repeat delivered late is still recognised.
+//! There are two kinds of keys:
 //!
 //! * **Operation IDs** (16 bytes). The first answer given under an ID (a reply or a typed
-//!   error) is remembered for [`IDEMPOTENCY_WINDOW`], and a request that repeats the ID within
+//!   error) is remembered for the window, and a request that repeats the ID within
 //!   that time is not carried out again but gets the same answer. An ID is bound to the kind of
 //!   request it was first used with; the same ID on another kind of request is malformed
 //!   (`UNSUPPORTED`).
 //! * **Sequenced IDs** (client protocol 2.1, on `input`, `resize`, and `set_pane_state`): a
 //!   stream and a counter that grows by one per request of the stream. Per stream the log keeps
 //!   only the highest counter carried out, that request's answer and kind, and when it was
-//!   carried out, for [`IDEMPOTENCY_WINDOW`] after that. A request with the next counter, or
+//!   carried out, for the window after that. A request with the next counter, or
 //!   with any counter on a stream the log does not know, is new. One with the
 //!   remembered counter gets the remembered answer and is not carried out (`UNSUPPORTED` if it
 //!   is another kind of request). One with a lower counter is not carried out either and is
@@ -36,9 +39,11 @@
 //! connection's: a client that reconnects finds its IDs and streams (spec §7.5 "across
 //! reconnects").
 //!
-//! The log lives as long as the daemon process. A client that reconnects to another daemon
-//! process (another daemon instance ID, spec §7.2) cannot rely on it; `console-client` does not
-//! repeat an operation there.
+//! The log lives as long as the daemon process and is never persisted. A client that reconnects
+//! to another daemon process (another daemon instance ID, spec §7.2) cannot rely on it;
+//! `console-client` does not repeat an operation there. For streams this is part of the
+//! contract (client protocol 2.1): a stream belongs to one daemon process, whatever becomes of
+//! operation IDs.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -46,7 +51,7 @@ use std::mem::Discriminant;
 use std::time::Duration;
 
 use console_protocol::client::{
-    IDEMPOTENCY_WINDOW, OperationId, OperationKey, SequencedId, StreamId, pb,
+    IDEMPOTENCY_MARGIN, IDEMPOTENCY_WINDOW, OperationId, OperationKey, SequencedId, StreamId, pb,
 };
 use console_protocol::common::{ErrorCode, RemoteError};
 use prost::Message as _;
@@ -137,7 +142,7 @@ pub struct OperationLog {
 
 impl Default for OperationLog {
     fn default() -> Self {
-        Self::with_window(IDEMPOTENCY_WINDOW)
+        Self::with_window(IDEMPOTENCY_WINDOW + IDEMPOTENCY_MARGIN)
     }
 }
 

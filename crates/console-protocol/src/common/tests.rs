@@ -386,8 +386,13 @@ fn cleared_markers_are_lines_of_their_own() {
     assert!(matches!(LogicalLine::try_from(with_text), Err(ConvertError::Invalid { .. })));
     let continued = pb::Line { continues: true, ..wire.clone() };
     assert!(matches!(LogicalLine::try_from(continued), Err(ConvertError::Invalid { .. })));
-    let unknown = pb::Line { kind: 9, ..wire.clone() };
-    assert_eq!(LogicalLine::try_from(unknown), Err(ConvertError::UnknownEnum("kind")));
+    // A kind of a later minor reads as a marker without text, whatever it carries, and passes
+    // on unchanged.
+    let unknown = pb::Line { kind: 9, text: "x".into(), cells: 1, continues: true, ..wire.clone() };
+    let read = LogicalLine::try_from(unknown).unwrap();
+    assert_eq!(read, LogicalLine { kind: LineKind::Other(9), ..LogicalLine::default() });
+    assert!(read.is_marker());
+    assert_eq!(pb::Line::from(&read).kind, 9);
     // A 2.0 receiver ignores the kind and sees an empty line; a 2.0 sender's lines are text.
     let text = pb::Line { text: "x".into(), cells: 1, ..pb::Line::default() };
     assert_eq!(LogicalLine::try_from(text).unwrap().kind, LineKind::Text);
@@ -875,8 +880,9 @@ fn completion_items_and_history_entries_round_trip() {
     assert!(matches!(CompletionItem::try_from(control), Err(ConvertError::Invalid { .. })));
     let no_source = pb::CompletionItem { source: 0, ..wire.clone() };
     assert_eq!(CompletionItem::try_from(no_source), Err(ConvertError::UnknownEnum("source")));
+    // A kind of a later minor reads as no kind: the item stays usable.
     let odd_kind = pb::CompletionItem { kind: 99, ..wire };
-    assert_eq!(CompletionItem::try_from(odd_kind), Err(ConvertError::UnknownEnum("kind")));
+    assert_eq!(CompletionItem::try_from(odd_kind), Ok(CompletionItem { kind: None, ..item_of() }));
 
     let entry = HistoryEntry {
         run: RunId::new(),
