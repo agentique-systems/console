@@ -520,6 +520,24 @@ fn a_failed_operation_becomes_a_bounded_notice() {
 }
 
 #[test]
+fn a_kernel_is_restarted_once_at_a_time() {
+    let daemon = Daemon::new();
+    let surface = daemon.state.surfaces[0].id;
+    let mut workbench = connected(&daemon);
+    let first = workbench.restart_kernel(surface);
+    let [DaemonRequest::Workbench { id, op: WorkbenchOp::RestartKernel { surface: s, .. } }] =
+        first.as_slice()
+    else {
+        panic!("{first:?}")
+    };
+    assert_eq!(*s, surface);
+    assert!(workbench.restart_kernel(surface).is_empty(), "not again while the first is in flight");
+    workbench.answered(*id, Err(RequestError { code: None, message: "busy".into() }));
+    assert_eq!(workbench.take_notices().len(), 1);
+    assert_eq!(workbench.restart_kernel(surface).len(), 1, "once answered, it can be asked again");
+}
+
+#[test]
 fn a_notebook_shown_in_another_view_is_shared_and_its_kernel_untouched() {
     let mut daemon = Daemon::new();
     let workspace = daemon.state.workspaces[0].id;

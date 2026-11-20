@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
 use console_domain::ids::{KernelSessionId, PaneId, SurfaceId, ViewId};
+use console_domain::kernel::KernelSessionInfo;
 use console_domain::workspace::{Axis, Edge, LayoutNode};
 use console_protocol::Channel;
 use gpui::{
@@ -280,8 +281,7 @@ pub struct RootView {
     cache_task: Option<Task<()>>,
     shown: ShellText,
     renders: u64,
-    /// Shows the cached workbench once the window is up.
-    _restore: Option<Task<()>>,
+    /// Shows the cached workbench once the window is up, then hands on what the daemon says.
     _messages: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -310,8 +310,30 @@ impl RootView {
         let messages = connection
             .as_ref()
             .and_then(|connection| connection.update(cx, |c, _| c.take_messages()));
-        let listener = messages.map(|messages| {
+        // The cache is read and shown right after the window is up, not while it opens: a
+        // window is visible but answers no message while it is being built, and UI Automation
+        // gives up on a window that does not answer (spec §8.5). What the daemon says waits
+        // until then, so that its workbench reconciles the cached one (spec §10.4) and the
+        // cached view, focused panes, and maximized panes stay where they still fit.
+        let restore_from = cache_dir.clone();
+        let listener = (messages.is_some() || restore_from.is_some()).then(|| {
             cx.spawn_in(window, async move |this, cx| {
+                if let Some(dir) = restore_from {
+                    let cached =
+                        cx.background_executor().spawn(async move { cache::load(&dir) }).await;
+                    if let Some((state, selection)) = cached {
+                        let shown = this.update_in(cx, |root, window, cx| {
+                            root.workbench.restore_cached(state, selection);
+                            root.cached = root.workbench.revision();
+                            root.after_change(window, cx);
+                            cx.notify();
+                        });
+                        if shown.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let Some(messages) = messages else { return };
                 while let Ok(message) = messages.recv().await {
                     let received =
                         this.update_in(cx, |root, window, cx| root.receive(message, window, cx));
@@ -320,23 +342,6 @@ impl RootView {
                         break;
                     }
                 }
-            })
-        });
-        // The cache is read and shown right after the window is up, not while it opens: a
-        // window is visible but answers no message while it is being built, and UI Automation
-        // gives up on a window that does not answer (spec §8.5). The connection may be faster;
-        // then the daemon's workbench wins and the cache is not shown at all.
-        let restore = cache_dir.clone().map(|dir| {
-            cx.spawn_in(window, async move |this, cx| {
-                let cached = cx.background_executor().spawn(async move { cache::load(&dir) }).await;
-                let Some((state, selection)) = cached else { return };
-                this.update_in(cx, |root, window, cx| {
-                    root.workbench.restore_cached(state, selection);
-                    root.cached = root.workbench.revision();
-                    root.after_change(window, cx);
-                    cx.notify();
-                })
-                .ok();
             })
         });
         let workbench = Workbench::new();
@@ -369,7 +374,6 @@ impl RootView {
             cache_task: None,
             shown: ShellText::default(),
             renders: 0,
-            _restore: restore,
             _messages: listener,
             _subscriptions: subscriptions,
         };
@@ -667,10 +671,12 @@ impl RootView {
         };
 
         let mut drafts = Vec::new();
+        let mut made = Vec::new();
         for pane in &wanted {
             if self.panes.contains_key(pane) {
                 continue;
             }
+            made.push(*pane);
             let tag = self.next_tag;
             self.next_tag += 1;
             let entity = cx.new(|cx| NotebookPane::new(tag, window, cx));
@@ -705,10 +711,21 @@ impl RootView {
         let maximized = self.workbench.maximized_pane(view);
         for (pane, slot) in &self.panes {
             let placement = self.workbench.placement(view, *pane);
+            // A pane made now learns the kernel sessions the daemon announced before it
+            // existed (a reopened view, another view shown, a notebook shown elsewhere too).
+            let kernels: Vec<KernelSessionInfo> = match &placement {
+                Some(placement) if made.contains(pane) => {
+                    self.workbench.kernels_of(placement.surface.id).cloned().collect()
+                }
+                _ => Vec::new(),
+            };
             let chrome = chrome(*pane, several, focused, maximized);
             slot.entity.update(cx, |notebook, cx| {
                 notebook.place(placement, window, cx);
                 notebook.set_chrome(chrome, cx);
+                for info in kernels {
+                    notebook.daemon_event(DaemonEvent::Kernel(info), window, cx);
+                }
             });
         }
         self.send(requests);
@@ -1122,7 +1139,17 @@ impl RootView {
             name.or_else(|| open.editor.as_ref().map(|editor| editor.read(cx).text().to_owned()));
         let name = name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
         let dialog = open.dialog;
-        self.return_focus(open.returns_to, window, cx);
+        // A notebook's dialog that did something hands the keyboard to that notebook, not
+        // back to the menu button that opened it: what is typed next is a command. Cancel
+        // returns the focus to where it was.
+        let notebook = match answer {
+            Answer::Cancel => None,
+            _ => self.dialog_pane(&dialog.purpose),
+        };
+        match notebook {
+            Some(pane) => self.focus_notebook(pane, window, cx),
+            None => self.return_focus(open.returns_to, window, cx),
+        }
         let requests = match (answer, dialog.purpose) {
             (Answer::Cancel, _) => Vec::new(),
             (Answer::Profile(profile), Purpose::NewNotebook { view, edge }) => {
@@ -1181,6 +1208,31 @@ impl RootView {
         self.send(requests);
         self.after_change(window, cx);
         cx.notify();
+    }
+
+    /// The pane of the shown view a dialog is about: the pane of its menu, or the one that
+    /// shows its notebook. `None` for a dialog about a view or a workspace.
+    fn dialog_pane(&self, purpose: &Purpose) -> Option<PaneId> {
+        let surface = match purpose {
+            Purpose::PaneMenu(pane) | Purpose::ShowInView { pane, .. } => {
+                return self.panes.contains_key(pane).then_some(*pane);
+            }
+            Purpose::RestartKernel(surface) | Purpose::DeleteSurface(surface) => *surface,
+            Purpose::EndKernel(kernel) => self.workbench.kernel_session(*kernel)?.surface,
+            _ => return None,
+        };
+        let view = self.workbench.active_view()?;
+        self.panes.keys().copied().find(|pane| {
+            self.workbench.placement(view, *pane).is_some_and(|p| p.surface.id == surface)
+        })
+    }
+
+    /// Makes `pane` the shown view's focused pane and gives it the keyboard focus: its live
+    /// cell or its editor.
+    fn focus_notebook(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.workbench.active_view() else { return };
+        self.workbench.set_focused(view, pane);
+        self.focus_pane(view, window, cx);
     }
 
     /// Gives the keyboard focus back after a dialog: to where it was, else to the shown view's

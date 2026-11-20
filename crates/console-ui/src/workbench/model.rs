@@ -87,6 +87,8 @@ enum Pending {
     CreateView,
     /// A reopened view, shown once it is open.
     ReopenView,
+    /// A restart of this surface's kernel: a second one is not sent while it is in flight.
+    RestartKernel(SurfaceId),
     /// Anything else; `what` names it in a notice when it fails.
     Other { what: &'static str },
 }
@@ -380,6 +382,7 @@ impl Workbench {
                     Pending::CreateWorkspace => "The workspace could not be created",
                     Pending::CreateView => "The view could not be created",
                     Pending::ReopenView => "The view could not be reopened",
+                    Pending::RestartKernel(_) => "The kernel could not be restarted",
                     Pending::Other { what } => what,
                     Pending::Layout(_) => "The layout could not be changed",
                 };
@@ -516,6 +519,11 @@ impl Workbench {
     pub fn kernel_of(&self, surface: SurfaceId) -> Option<&KernelSessionInfo> {
         self.live_kernel(surface)
             .or_else(|| self.kernels.values().rev().find(|info| info.surface == surface))
+    }
+
+    /// Every kernel session of `surface` the daemon announced, oldest first.
+    pub fn kernels_of(&self, surface: SurfaceId) -> impl Iterator<Item = &KernelSessionInfo> {
+        self.kernels.values().filter(move |info| info.surface == surface)
     }
 
     /// The view the window shows.
@@ -1154,9 +1162,14 @@ impl Workbench {
     /// Restarts the kernel of `surface` (spec §3.10 "Restart kernel"); the daemon adds the
     /// "Kernel restarted" cell.
     pub fn restart_kernel(&mut self, surface: SurfaceId) -> Vec<DaemonRequest> {
+        // One restart at a time: a second one while the first is in flight would only end
+        // the kernel session the first is starting.
+        if self.pending.values().any(|p| matches!(p, Pending::RestartKernel(s) if *s == surface)) {
+            return Vec::new();
+        }
         vec![self.op(
             WorkbenchOp::RestartKernel { surface, size: None },
-            Pending::Other { what: "The kernel could not be restarted" },
+            Pending::RestartKernel(surface),
         )]
     }
 }
