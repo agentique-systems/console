@@ -1,0 +1,4 @@
+# nextest settings for the desktop scenarios (`tests/scenarios.rs`), which take minutes; used only
+# with `--config-file` on an EC2 desktop builder (see the top of `tests/scenarios.rs`).
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 30 }
