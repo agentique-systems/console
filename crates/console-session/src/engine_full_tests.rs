@@ -1248,9 +1248,9 @@ proptest! {
         let mut world = full_world();
         world.launch(KernelLevel::Full);
         let token = world.init();
-        let mut unread = Unread::default();
-        unread.tty = (0..startup).flat_map(|n| format!("s-{n}\r\n").into_bytes()).collect();
-        unread.tty.extend(Marker::Hello { token }.encode());
+        let mut tty: Vec<u8> = (0..startup).flat_map(|n| format!("s-{n}\r\n").into_bytes()).collect();
+        tty.extend(Marker::Hello { token }.encode());
+        let mut unread = Unread { tty, ..Unread::default() };
         unread.read_all(&mut world, &mut cuts);
         world.line(&hello(Some(1)));
         world.line(&ShellMessage::Ready { cwd: absolute("home") });

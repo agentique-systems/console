@@ -46,17 +46,19 @@
 //! handed over) and no other completion is outstanding; otherwise it is answered `busy` at once,
 //! and `unavailable` at once by a kernel that cannot complete. The kernel's answer goes back,
 //! with its `req`, on the connection the question came on; on a later connection it is dropped.
-//! Once ready, a kernel that answers `complete` gets one throw-away request ([`WARM_UP`]), so
-//! that its shell loads its completion system before the user's first Tab.
+//! A question waits for the kernel at most [`COMPLETION_WAIT`]; then it is answered `busy`, and
+//! the kernel's late answer is dropped. Once the kernel has been idle for [`WARM_UP_IDLE`] with
+//! no run handed over, a kernel that answers `complete` gets one throw-away request
+//! ([`WARM_UP`]), so that its shell loads its completion system before the user's first Tab.
 //!
-//! A run submitted while a completion is outstanding is handed over (`status` names it), but
-//! its `run` line waits in the host until the kernel has answered. An interrupt for such a run
-//! ends it at once, `Interrupted` without starting (its line never goes out), and writes Ctrl-C
-//! to stop the completion: a kernel whose completion code runs with the user's SIGINT
-//! disposition (bash) abandons it and says `ready` again, which ends the completion as well
-//! (its question is answered `busy`). PowerShell takes Ctrl-C as a key while idle, and its
-//! console host stops no pipeline inside `PSConsoleHostReadLine`, so `TabExpansion2` runs to its
-//! end; the key is type-ahead, discarded at the next run (spec §4.4 item 4).
+//! The kernel reads its channel in order, so a run submitted while a completion is outstanding
+//! goes to it at once and starts after the completion. An interrupt for such a run before its
+//! start writes Ctrl-C at once, for the completion, and holds one for the run: a kernel whose
+//! completion code runs with the user's SIGINT disposition (bash) abandons the completion and
+//! says `ready` again (the question is answered `busy`). PowerShell takes Ctrl-C as a key while
+//! idle, and its console host stops no pipeline inside `PSConsoleHostReadLine`, so
+//! `TabExpansion2` runs to its end; the key is type-ahead, discarded at the run's start (spec
+//! §4.4 item 4). Either way the run then starts and is interrupted: `Interrupted`.
 //!
 //! The channel's end is not the shell's exit (K-0): a kernel whose channel ended takes no
 //! further runs, and the run in progress goes on until its end marker or the kernel's exit.
