@@ -386,13 +386,24 @@ fn reads_hold_no_more_chunks_than_the_cache_allows() -> Result<()> {
     Ok(())
 }
 
+/// The schema version that counts output bytes: the migration named `output_budgets`.
+fn budgets_version() -> u32 {
+    console_store::MIGRATIONS
+        .iter()
+        .find(|migration| migration.name == "output_budgets")
+        .map(|migration| migration.version)
+        .expect("a migration adds the output budgets")
+}
+
 #[test]
-fn a_store_of_version_3_counts_its_output_when_it_migrates() -> Result<()> {
+fn a_store_from_before_the_budgets_counts_its_output_when_it_migrates() -> Result<()> {
     use console_store::rusqlite::Connection;
+    let version = budgets_version();
+    let latest = console_store::MIGRATIONS.len() as u32;
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("store");
-    // A store with output, written by this build, then taken back to what version 3 held: the
-    // columns and tables of version 4 dropped, the version set to 3.
+    // A store with output, written by this build, then taken back to the version before the
+    // budgets: their columns, table, indexes, and triggers dropped.
     let document;
     {
         let mut store = Store::open(&root)?;
@@ -419,18 +430,95 @@ fn a_store_of_version_3_counts_its_output_when_it_migrates() -> Result<()> {
              ALTER TABLE output_streams DROP COLUMN document;
              ALTER TABLE output_streams DROP COLUMN disk_bytes;
              ALTER TABLE output_streams DROP COLUMN kept;
-             ALTER TABLE documents DROP COLUMN output_bytes;
-             DELETE FROM schema_meta WHERE version = 4;
-             PRAGMA user_version = 3;",
+             ALTER TABLE documents DROP COLUMN output_bytes;",
         )?;
+        conn.execute("DELETE FROM schema_meta WHERE version >= ?1", [version])?;
+        conn.pragma_update(None, "user_version", version - 1)?;
     }
     let store = Store::open(&root)?;
-    assert_eq!(store.migration().from, 3);
-    assert_eq!(store.schema_version()?, 4);
+    assert_eq!((store.migration().from, store.migration().to), (version - 1, latest));
     let migrated = held(&store, document);
     assert!(migrated > 0);
     assert_eq!(store.output_disk_bytes(None)?, migrated);
     drop(store);
     assert_counts_are_exact(&root);
+    Ok(())
+}
+
+/// Spec §10.2 "tested forward from every released schema": a database of version 3 holding
+/// output (rows written as version 3 wrote them) migrates through every later version, and the
+/// budgets count what it holds and keep counting afterwards.
+#[test]
+fn a_version_3_database_with_output_migrates_through_every_later_version() -> Result<()> {
+    use console_store::rusqlite::{Connection, params};
+    use console_store::{MIGRATIONS, migrate};
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("console.db");
+    let backups = dir.path().join("backups");
+    let mut conn = Connection::open(&db)?;
+    migrate(&mut conn, &backups, &MIGRATIONS[..3])?;
+    let id = |n: u8| [n; 16];
+    let (profile, surface, document, kernel, command, output, run) =
+        (id(1), id(2), id(3), id(4), id(5), id(6), id(7));
+    conn.execute("INSERT INTO profiles (id, body) VALUES (?1, x'')", [profile])?;
+    conn.execute(
+        "INSERT INTO surfaces (id, document, profile, revision, body) VALUES (?1, ?2, ?3, 1, x'')",
+        [surface, document, profile],
+    )?;
+    conn.execute(
+        "INSERT INTO documents (id, surface, seq) VALUES (?1, ?2, 0)",
+        [document, surface],
+    )?;
+    conn.execute(
+        "INSERT INTO kernel_sessions (id, surface, live, runs_started, started_at_ms,          ended_at_ms, body) VALUES (?1, ?2, 0, 1, 1, 2, x'')",
+        [kernel, surface],
+    )?;
+    conn.execute(
+        "INSERT INTO cells (id, document, position, kind, revision, body)          VALUES (?1, ?3, 0, 1, 1, x''), (?2, ?3, 1, 3, 1, x'')",
+        [command, output, document],
+    )?;
+    conn.execute(
+        "INSERT INTO runs (id, cell, kernel_session, execution_number, status, body)          VALUES (?1, ?2, ?3, 1, 3, x'')",
+        [run, command, kernel],
+    )?;
+    conn.execute(
+        "INSERT INTO output_streams (id, run, lines, bytes, next_seq, sealed)          VALUES (1, ?1, 30, 300, 2, 1)",
+        [run],
+    )?;
+    conn.execute(
+        "INSERT INTO output_streams (id, cell, lines, bytes, next_seq, sealed)          VALUES (2, ?1, 10, 100, 1, 1)",
+        [output],
+    )?;
+    conn.execute_batch(
+        "INSERT INTO output_chunks (stream, seq, first_line, lines, file_len)          VALUES (1, 0, 0, 20, 1000), (1, 1, 20, 10, 500), (2, 0, 0, 10, 700);",
+    )?;
+
+    let report = migrate(&mut conn, &backups, MIGRATIONS)?;
+    assert_eq!((report.from, report.to), (3, MIGRATIONS.len() as u32));
+    let counted = |conn: &Connection| -> (u64, u64, u64, u64) {
+        conn.query_row(
+            "SELECT (SELECT disk_bytes FROM output_streams WHERE id = 1),              (SELECT disk_bytes FROM output_streams WHERE id = 2),              (SELECT output_bytes FROM documents WHERE id = ?1),              (SELECT bytes FROM output_usage)",
+            [document],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(counted(&conn), (1500, 700, 2200, 2200));
+    let documents: u64 = conn.query_row(
+        "SELECT count(*) FROM output_streams WHERE document = ?1",
+        [document],
+        |row| row.get(0),
+    )?;
+    assert_eq!(documents, 2, "every stream knows its document");
+    // The triggers count from here on.
+    conn.execute("DELETE FROM output_chunks WHERE stream = 1 AND seq = 0", [])?;
+    assert_eq!(counted(&conn), (500, 700, 1200, 1200));
+    conn.execute(
+        "INSERT INTO output_chunks (stream, seq, first_line, lines, file_len)          VALUES (2, 1, 10, 5, 50)",
+        params![],
+    )?;
+    assert_eq!(counted(&conn), (500, 750, 1250, 1250));
+    conn.execute("DELETE FROM cells WHERE id = ?1", [output])?;
+    assert_eq!(counted(&conn), (500, 0, 500, 500));
     Ok(())
 }

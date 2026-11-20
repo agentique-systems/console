@@ -17,7 +17,7 @@
 //! created (a stream is created with its run or cell), and within a stream by line. "Oldest
 //! surfaces" are the surfaces created first: documents are ordered by their UUIDv7, which is
 //! time-ordered (spec §2.4). The budgets count the bytes of chunk files that rows reference,
-//! as the database counts them (`schema_v4.sql`). A budget that is exceeded is brought down to
+//! as the database counts them (`schema_v5.sql`). A budget that is exceeded is brought down to
 //! 15/16 of itself ([`low_water`]), so that a run that keeps printing at the budget is pruned
 //! in steps of a sixteenth of the budget rather than at every flush.
 

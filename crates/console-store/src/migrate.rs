@@ -43,14 +43,15 @@ pub struct Migration {
 /// * v2 — Console's own command history (`schema_v2.sql`, spec §3.3): every submitted command
 ///   with its surface, workspace, working directory, times, and outcome, bounded in size.
 /// * v3 — the burst number of a background-output cell (`schema_v3.sql`, spec §4.5 rule 2).
-/// * v4 — output budgets (`schema_v4.sql`, spec §10.3): the chunk-file bytes each stream,
+/// * v5 — output budgets (`schema_v5.sql`, spec §10.3): the chunk-file bytes each stream,
 ///   document, and the whole store hold, kept by triggers, and the kept mark of pinned and
-///   bookmarked output.
+///   bookmarked output. Numbered 4 on this branch until the version 4 of the daemon
+///   workbench (`surface_deletions`) is merged before it.
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") },
     Migration { version: 2, name: "history_and_operations", sql: include_str!("schema_v2.sql") },
     Migration { version: 3, name: "output_bursts", sql: include_str!("schema_v3.sql") },
-    Migration { version: 4, name: "output_budgets", sql: include_str!("schema_v4.sql") },
+    Migration { version: 4, name: "output_budgets", sql: include_str!("schema_v5.sql") },
 ];
 
 /// What [`migrate`] did.

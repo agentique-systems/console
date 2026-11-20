@@ -1,4 +1,4 @@
--- Console store schema, version 4: output budgets and retention (spec §10.3).
+-- Console store schema, version 5: output budgets and retention (spec §10.3).
 --
 -- Budgets count the bytes the chunk files of output take on disk: per surface (its document)
 -- and in total. The database keeps the counts itself, so that a budget check after a flush

@@ -51,7 +51,7 @@
 //!
 //! Reads go through a cache of recently read chunk files bounded in bytes
 //! ([`CHUNK_CACHE_BYTES`]); nothing else is held. Disk is bounded by [`Budgets`]: per surface
-//! and in total, counted in chunk-file bytes by the database itself (`schema_v4.sql`), and
+//! and in total, counted in chunk-file bytes by the database itself (`schema_v5.sql`), and
 //! enforced by [`Txn::enforce_budgets`](crate::Txn::enforce_budgets), which removes the oldest
 //! output first, kept (pinned or bookmarked) output last, and the oldest lines of a running run
 //! while it runs ([`Pruned`]).
