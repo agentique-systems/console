@@ -56,5 +56,11 @@ harness = false
 name = "kernels"
 harness = false
 
+# Serving notebooks to clients: subscriptions, fetches, input, size authority, completion, history.
+# Needs `console-host` like `kernels`.
+[[test]]
+name = "serving"
+harness = false
+
 [lints]
 workspace = true

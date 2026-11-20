@@ -34,7 +34,7 @@ use console_domain::completion::{
 };
 use console_domain::document::DocumentChange;
 use console_domain::env::EnvPath;
-use console_domain::history::{HistoryQuery, TextFilter, TextMatch};
+use console_domain::history::{HistoryEntry, HistoryQuery, TextMatch};
 use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
 use console_domain::input::{InputEvent, PASTE_TIMEOUT_MS, PasteRefusal};
 use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState, TerminalSize};
@@ -43,7 +43,11 @@ use console_protocol::client::{self, pb, take_page};
 use console_protocol::common::convert::{id, optional_id};
 use console_protocol::common::{ErrorCode, RemoteError, STREAM_TARGET_LEN, pb as common_pb};
 use console_protocol::host::HostCommand;
-use console_store::Store;
+use console_store::history::MAX_HISTORY_PAGE;
+use console_store::{
+    HistoryEntry as StoredEntry, HistoryQuery as StoreQuery, Store, StoreError,
+    TextMatch as StoreMatch,
+};
 use console_sync::fetch::{OutputPage, READ_BATCH, REPLY_LINE_BYTES, fetch_range};
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
@@ -445,15 +449,12 @@ impl Hub {
         };
         let mut plan = Plan::default();
         plan.step(Step::Read(Box::new(move |store| {
-            let answer = match store.history(&filter) {
-                Ok(entries) => {
-                    // Newest first (descending run ID); `after` is the last entry received.
-                    let rest = entries
-                        .into_iter()
-                        .filter(|entry| after.is_none_or(|after| entry.run < after))
-                        .filter_map(|entry| common_pb::HistoryEntry::try_from(&entry).ok());
-                    let (entries, more) = take_page(rest, limit, STREAM_TARGET_LEN);
-                    Answer::History(pb::History { entries, more })
+            let answer = match history_page(store, &filter, after, limit) {
+                Ok((entries, more)) => {
+                    let wire =
+                        entries.iter().filter_map(|e| common_pb::HistoryEntry::try_from(e).ok());
+                    let (entries, cut) = take_page(wire, 0, STREAM_TARGET_LEN);
+                    Answer::History(pb::History { entries, more: more || cut })
                 }
                 Err(error) => Answer::Error(internal(error).into()),
             };
@@ -644,6 +645,75 @@ fn read_lines(
     Answer::OutputLines(page.into_reply())
 }
 
+/// History entries a page holds when the client lets the daemon choose *(tunable)*.
+const DEFAULT_HISTORY_PAGE: usize = 100;
+
+fn domain_entry(entry: StoredEntry) -> HistoryEntry {
+    HistoryEntry {
+        run: entry.run,
+        text: entry.text,
+        surface: entry.surface,
+        workspace: entry.workspace,
+        cwd: entry.cwd,
+        started_at: entry.started_at,
+        status: entry.status,
+    }
+}
+
+/// One page of the history `query` selects (spec §3.3), newest first, after the entry of run
+/// `after`, at most `limit` entries (0: [`DEFAULT_HISTORY_PAGE`]), and whether more remain.
+/// The store compares text exactly; a text filter that ignores case is applied here, with
+/// `HistoryQuery::matches`, which defines what a query selects.
+fn history_page(
+    store: &Store,
+    query: &HistoryQuery,
+    after: Option<RunId>,
+    limit: usize,
+) -> Result<(Vec<HistoryEntry>, bool), StoreError> {
+    let wanted = match limit {
+        0 => DEFAULT_HISTORY_PAGE,
+        n => n.min(MAX_HISTORY_PAGE),
+    };
+    let mut before = match after {
+        None => None,
+        Some(run) => match store.history_entry(run)? {
+            Some(entry) => Some(entry.id),
+            // Pruned meanwhile: nothing is older that the client has not seen.
+            None => return Ok((Vec::new(), false)),
+        },
+    };
+    let text =
+        query.text.as_ref().filter(|filter| !filter.ignore_case).map(|filter| match filter.mode {
+            TextMatch::Prefix => StoreMatch::Prefix(filter.text.clone()),
+            TextMatch::Substring => StoreMatch::Substring(filter.text.clone()),
+        });
+    let mut page = Vec::new();
+    loop {
+        let batch = store.history(&StoreQuery {
+            workspace: query.workspace,
+            cwd: query.directory.clone(),
+            text: text.clone(),
+            before,
+            limit: MAX_HISTORY_PAGE,
+        })?;
+        let exhausted = batch.len() < MAX_HISTORY_PAGE;
+        for entry in batch {
+            before = Some(entry.id);
+            let entry = domain_entry(entry);
+            if !query.matches(&entry) {
+                continue;
+            }
+            if page.len() == wanted {
+                return Ok((page, true));
+            }
+            page.push(entry);
+        }
+        if exhausted {
+            return Ok((page, false));
+        }
+    }
+}
+
 /// Whom a completion asks, and what Console's own completions need.
 struct Asked {
     /// The host task of a live, idle Full-level kernel; `None`: the kernel is not asked.
@@ -724,14 +794,10 @@ async fn own_completions(
 /// replaces the whole line.
 fn history_items(store: &Store, text: &CompletionRequest) -> Vec<CompletionItem> {
     let typed = text.before.trim_start();
-    let query = HistoryQuery {
-        workspace: None,
-        directory: None,
-        text: Some(TextFilter {
-            text: typed.to_owned(),
-            mode: TextMatch::Prefix,
-            ignore_case: false,
-        }),
+    let query = StoreQuery {
+        text: Some(StoreMatch::Prefix(typed.to_owned())),
+        limit: MAX_HISTORY_PAGE,
+        ..StoreQuery::default()
     };
     let Ok(entries) = store.history(&query) else { return Vec::new() };
     let mut seen = HashSet::new();

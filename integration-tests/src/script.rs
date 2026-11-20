@@ -779,11 +779,33 @@ pub const KERNEL_LIFETIME: Duration = Duration::from_secs(300);
 /// * `print <count> <exit code>` — prints `line 0` … `line <count - 1>`, then exits with the
 ///   code;
 /// * `wait` — prints `ready`, then waits until it is ended (by its terminal's end, a
-///   signal, or Ctrl-C), at most [`KERNEL_LIFETIME`].
+///   signal, or Ctrl-C), at most [`KERNEL_LIFETIME`];
+/// * `echo` — prints `ready`, then `echo: <line>` for every line it reads, until it reads
+///   `quit` (at most [`KERNEL_LIFETIME`]).
 fn kernel(args: &[String]) -> i32 {
-    use std::io::Write as _;
+    use std::io::{BufRead as _, Write as _};
     let mut out = std::io::stdout().lock();
     match args.first().map(String::as_str) {
+        Some("echo") => {
+            std::thread::spawn(|| {
+                std::thread::sleep(KERNEL_LIFETIME);
+                std::process::exit(0);
+            });
+            if writeln!(out, "ready").and_then(|()| out.flush()).is_err() {
+                return 1;
+            }
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { return 1 };
+                let line = line.trim();
+                if line == "quit" {
+                    return 0;
+                }
+                if writeln!(out, "echo: {line}").and_then(|()| out.flush()).is_err() {
+                    return 1;
+                }
+            }
+            0
+        }
         Some("print") => {
             let count: u64 = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10);
             let code: i32 = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
