@@ -270,11 +270,19 @@ compromised release could turn against the farm). Within that, the farm protects
   `results/`, which per-run scoping would close and which stays deferred, and the log group,
   where any builder may put events in any stream). The list of the package's files with their
   SHA-256 and the commit, and the build's exit code, come from SSM's own report
-  (`get-command-invocation`) of commands on the trial's builder, which SSM attributes to the
-  instance whose agent sent it; the client downloads only the files on that list and refuses
-  any difference (see "Trial builds"). The build runs on a builder launched for it, from the
+  (`get-command-invocation`) of commands on the trial's builder; the client downloads only the
+  files on that list, each only if it is still the object it listed, and refuses any
+  difference (see "Trial builds"). The build runs on a builder launched for it, from the
   commit's source and the image alone (no `sccache`, a new target directory), so nothing
   another run put in the shared compiler cache or left on a reused builder goes into it.
+  This rests on two assumptions. First, AWS ties the agent's `ec2messages` and `ssmmessages`
+  calls (fetching a command, `SendReply` with its output and status) to the calling instance's
+  own credentials, so no builder can report output for another instance's command: every
+  builder's role holds those actions on `"*"` (they support no resource scoping), and the
+  instance identity of the credentials is what keeps one builder from answering for another.
+  Second, the trial builder is never reused: it is launched for the trial with
+  `ConsoleReuse=no` (no later run takes it) and terminated after it, so the only code that ever
+  ran on it as `console-runner` is the trial's own (`trial_launch`, tested).
 
 It does not protect:
 
@@ -390,8 +398,11 @@ refused with uncommitted changes):
   code is likewise SSM's (the job's response code). The commit on the list must be the one the
   client resolved before it made the bundle; the notes name that commit.
 - **The download.** The client lists `results/<run>/package/` first (`list-objects-v2`): plain
-  keys only, at most 64 objects and 512 MiB, exactly the files on the list. It downloads each
-  listed key into `try\.<run>.partial\` below the developer cache root
+  keys only, each with its size and ETag, at most 64 objects and 512 MiB, exactly the files on
+  the list. It downloads each listed key with `s3api get-object --if-match <its listed ETag>`
+  (S3 refuses an object replaced since the listing, so no more bytes arrive than the listing
+  showed; the size S3 reports and the size on disk must be the listed one) into
+  `try\.<run>.partial\` below the developer cache root
   (`%LOCALAPPDATA%\console-dev`, or `CONSOLE_DEV_CACHE`) and checks the folder: exactly the
   listed files, no links (a symbolic link or junction is refused), each with its listed
   SHA-256, and nothing but the three programs, the ConPTY pair with the hashes of

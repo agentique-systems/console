@@ -18,8 +18,10 @@
 //!
 //! **The download.** The client lists `results/<run>/package/` first: plain keys only, exactly
 //! the files on the list, at most [`MAX_FILES`] and [`MAX_BYTES`]. It downloads each listed key
-//! into `try\.<run>.partial\` below the developer cache root (`%LOCALAPPDATA%\console-dev`, or
-//! `CONSOLE_DEV_CACHE`) and [`take_package`] checks the folder: exactly the listed files, no
+//! only while it is the object it listed (`get-object --if-match` its ETag, then the listed
+//! size checked), into `try\.<run>.partial\` below the developer cache root
+//! (`%LOCALAPPDATA%\console-dev`, or `CONSOLE_DEV_CACHE`), and [`take_package`] checks the
+//! folder: exactly the listed files, no
 //! links, each file's SHA-256 as listed, only the three programs, the pinned ConPTY pair, and
 //! pinned runtime libraries. Then it writes `SHA256SUMS` and a `README.txt` and renames the
 //! folder to `try\<run>\`; a failed check deletes the folder (retried, and reported if it stays).
@@ -109,22 +111,8 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let (_, size) = remote_run::upload_bundle(ctx, &run_id, &dir)?;
     println!("try {run_id}: bundle of HEAD uploaded ({} KiB)", size / 1024);
 
-    let launch = Launch {
-        os: Os::Windows,
-        // The GUI application: the GPUI memory floor.
-        gpui: true,
-        image: &image,
-        purpose: &purpose,
-        lifetime_minutes: MAX_LIFETIME_MINUTES,
-        // A builder of its own: no earlier run has left anything on it.
-        reusable: false,
-        desktop: false,
-        // The build runs for most of an hour; a spot interruption would lose all of it.
-        spot: false,
-        instance_type: None,
-    };
     let requested = Instant::now();
-    let machine = builder::launch(ctx, &infra, &launch)?;
+    let machine = builder::launch(ctx, &infra, &trial_launch(&image, &purpose))?;
     let store = S3Store::new(&ctx.aws, ctx.bucket());
     let ttl = u64::from(args.timeout) * 60 + lease::TTL_MARGIN_SECS;
     let held = match lease::acquire(&store, &machine.id, &run_id, clock::now(), ttl) {
@@ -186,12 +174,13 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 
     fs::create_dir_all(&root)?;
     fs::create_dir(&partial).with_context(|| format!("creating {}", partial.display()))?;
-    let fetched = objects.iter().try_for_each(|(path, _)| {
-        let file = partial.join(path);
+    let bucket = ctx.bucket();
+    let fetched = objects.iter().try_for_each(|listed| {
+        let file = partial.join(&listed.path);
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
-        download(ctx, &format!("s3://{}/{prefix}{path}", ctx.bucket()), &file, &[])
+        download_listed(ctx, &bucket, &format!("{prefix}{}", listed.path), listed, &file)
     });
     if let Err(error) = fetched {
         return Err(match remove_retrying(&partial) {
@@ -222,6 +211,25 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     print!("{summary}");
     fs::write(dir.join("summary.txt"), &summary)?;
     Ok(0)
+}
+
+/// The builder of a trial build: a new Windows instance of the current image, launched for this
+/// build alone. It is never reused (`ConsoleReuse=no`: no later run takes it, and it is
+/// terminated after the build), so the only code that ever ran on it as `console-runner` is
+/// the trial's own; not a desktop builder; on demand, since the build runs for most of an hour
+/// and a spot interruption would lose all of it; the GPUI memory floor for the GUI application.
+pub fn trial_launch<'a>(image: &'a ami::Image, purpose: &'a str) -> Launch<'a> {
+    Launch {
+        os: Os::Windows,
+        gpui: true,
+        image,
+        purpose,
+        lifetime_minutes: MAX_LIFETIME_MINUTES,
+        reusable: false,
+        desktop: false,
+        spot: false,
+        instance_type: None,
+    }
 }
 
 /// The output of `git <args>` in the checkout, trimmed.
@@ -380,14 +388,38 @@ pub fn parse_kept(output: &str) -> Result<List, String> {
     Ok(List { commit: commit.to_string(), entries })
 }
 
-/// Parses `list-objects-v2` of `prefix`: every key is `prefix` plus a plain path, at most
-/// [`MAX_FILES`] keys (a longer listing is cut and carries `NextToken`) and [`MAX_BYTES`] in
-/// all. Returns (path below `prefix`, size).
-pub fn parse_listing(value: &Value, prefix: &str) -> Result<Vec<(String, u64)>, String> {
+/// One object of a package's listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// The path below the package's prefix.
+    pub path: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its ETag as S3 lists it (with the quotes), which the download requires (`--if-match`).
+    pub etag: String,
+}
+
+/// An S3 ETag: hex digits (a multipart upload adds `-<parts>`) in double quotes.
+fn plain_etag(etag: &str) -> bool {
+    let Some(inner) = etag.strip_prefix('"').and_then(|e| e.strip_suffix('"')) else {
+        return false;
+    };
+    let (hex, parts) = inner.split_once('-').unwrap_or((inner, "1"));
+    (1..=64).contains(&hex.len())
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && !parts.is_empty()
+        && parts.len() <= 5
+        && parts.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses `list-objects-v2` of `prefix`: every key is `prefix` plus a plain path with a size
+/// and a plain ETag, at most [`MAX_FILES`] keys (a longer listing is cut and carries
+/// `NextToken`) and [`MAX_BYTES`] in all.
+pub fn parse_listing(value: &Value, prefix: &str) -> Result<Vec<Listed>, String> {
     if value.get("NextToken").is_some() || value.get("IsTruncated") == Some(&Value::Bool(true)) {
         return Err(format!("more than {MAX_FILES} objects below {prefix}"));
     }
-    let mut objects: Vec<(String, u64)> = Vec::new();
+    let mut objects: Vec<Listed> = Vec::new();
     for object in array_at(value, "/Contents") {
         let key = str_at(object, "/Key").ok_or("an object without a key")?;
         let path = key
@@ -395,12 +427,15 @@ pub fn parse_listing(value: &Value, prefix: &str) -> Result<Vec<(String, u64)>, 
             .filter(|path| plain_path(path))
             .ok_or_else(|| format!("not a plain key below {prefix}: {key:?}"))?;
         let size = object.get("Size").and_then(Value::as_u64).ok_or("an object without a size")?;
-        if objects.iter().any(|(p, _)| p.eq_ignore_ascii_case(path)) {
+        let etag = str_at(object, "/ETag")
+            .filter(|etag| plain_etag(etag))
+            .ok_or_else(|| format!("{path}: no plain ETag"))?;
+        if objects.iter().any(|o| o.path.eq_ignore_ascii_case(path)) {
             return Err(format!("{path} twice"));
         }
-        objects.push((path.to_string(), size));
+        objects.push(Listed { path: path.to_string(), size, etag: etag.to_string() });
     }
-    let total: u64 = objects.iter().map(|(_, size)| size).sum();
+    let total: u64 = objects.iter().map(|o| o.size).sum();
     if objects.is_empty() || objects.len() > MAX_FILES || total > MAX_BYTES {
         return Err(format!(
             "{} objects, {total} bytes below {prefix}; 1 to {MAX_FILES} and at most {MAX_BYTES} expected",
@@ -410,10 +445,44 @@ pub fn parse_listing(value: &Value, prefix: &str) -> Result<Vec<(String, u64)>, 
     Ok(objects)
 }
 
+/// Downloads one listed object to `file` with `get-object --if-match` its listed ETag: S3
+/// refuses an object replaced since the listing, so no more bytes arrive than the listing
+/// showed; the size S3 reports and the size on disk must both be the listed one.
+fn download_listed(
+    ctx: &Ctx,
+    bucket: &str,
+    key: &str,
+    listed: &Listed,
+    file: &Path,
+) -> anyhow::Result<()> {
+    let words: [&OsStr; 9] = [
+        OsStr::new("s3api"),
+        OsStr::new("get-object"),
+        OsStr::new("--bucket"),
+        OsStr::new(bucket),
+        OsStr::new("--key"),
+        OsStr::new(key),
+        OsStr::new("--if-match"),
+        OsStr::new(&listed.etag),
+        file.as_os_str(),
+    ];
+    let response = ctx.aws.json(words)?;
+    let reported = response.get("ContentLength").and_then(Value::as_u64);
+    let on_disk = fs::metadata(file).with_context(|| format!("{}", file.display()))?.len();
+    if reported != Some(listed.size) || on_disk != listed.size {
+        bail!(
+            "{}: {on_disk} bytes arrived ({reported:?} reported), the listing showed {}",
+            listed.path,
+            listed.size
+        );
+    }
+    Ok(())
+}
+
 /// The objects in the bucket are exactly the files on the list.
-fn same_files(objects: &[(String, u64)], entries: &[Entry]) -> Result<(), String> {
+fn same_files(objects: &[Listed], entries: &[Entry]) -> Result<(), String> {
     let mut listed: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-    let mut stored: Vec<&str> = objects.iter().map(|(p, _)| p.as_str()).collect();
+    let mut stored: Vec<&str> = objects.iter().map(|o| o.path.as_str()).collect();
     listed.sort_unstable();
     stored.sort_unstable();
     if listed != stored {
@@ -699,6 +768,28 @@ mod tests {
     }
 
     #[test]
+    fn a_trial_runs_on_a_new_on_demand_builder_that_is_never_reused() {
+        let image = ami::Image {
+            id: "ami-1".into(),
+            name: "console-windows-x".into(),
+            os: Some(Os::Windows),
+            created_at: 0,
+            state: "available".into(),
+            root_device: "/dev/sda1".into(),
+            snapshots: vec![],
+        };
+        let launch = trial_launch(&image, "M1-06");
+        // Never reused: the only code that ran there as console-runner is the trial's own.
+        assert!(!launch.reusable);
+        assert_eq!(builder::reuse_tag(&launch), "no");
+        assert!(!launch.desktop);
+        // On demand: a spot interruption would lose the build.
+        assert!(!launch.spot);
+        assert_eq!((launch.os, launch.gpui, launch.instance_type), (Os::Windows, true, None));
+        assert_eq!((launch.image.id.as_str(), launch.purpose), ("ami-1", "M1-06"));
+    }
+
+    #[test]
     fn options_parse_with_a_bounded_timeout() {
         let cli = Cli::try_parse_from(["try"]).unwrap();
         assert_eq!((cli.args.timeout, cli.args.wp), (120, None));
@@ -766,12 +857,29 @@ mod tests {
     #[test]
     fn the_listing_holds_plain_keys_within_the_limits() {
         let prefix = "results/r/package/";
-        let object = |key: &str, size: u64| json!({"Key": key, "Size": size});
+        let etag = "\"0123456789abcdef0123456789abcdef\"";
+        let object = |key: &str, size: u64| json!({"Key": key, "Size": size, "ETag": etag});
         let ok = json!({"Contents": [object("results/r/package/console.exe", 10), object("results/r/package/conpty/1/x64/conpty.dll", 5)]});
         let objects = parse_listing(&ok, prefix).unwrap();
-        assert_eq!(
-            objects,
-            [("console.exe".to_string(), 10), ("conpty/1/x64/conpty.dll".to_string(), 5)]
+        let listed = |path: &str, size: u64| Listed { path: path.into(), size, etag: etag.into() };
+        assert_eq!(objects, [listed("console.exe", 10), listed("conpty/1/x64/conpty.dll", 5)]);
+        // ETags: quoted hex, a multipart one with its part count; nothing else.
+        assert!(plain_etag("\"0123abcd-12\""));
+        for bad_tag in
+            ["0123abcd", "\"\"", "\"xyz\"", "\"0123abcd-\"", "\"0123\" --x", "\"ab\"cd\""]
+        {
+            assert!(!plain_etag(bad_tag), "{bad_tag}");
+            let value =
+                json!({"Contents": [{"Key": "results/r/package/a", "Size": 1, "ETag": bad_tag}]});
+            assert!(parse_listing(&value, prefix).is_err(), "{bad_tag}");
+        }
+        assert!(
+            parse_listing(
+                &json!({"Contents": [{"Key": "results/r/package/a", "Size": 1}]}),
+                prefix
+            )
+            .is_err(),
+            "an object without an ETag"
         );
         for bad in [
             json!({"Contents": []}),
