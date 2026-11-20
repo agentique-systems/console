@@ -20,9 +20,17 @@
 //! once [`super::Tunables::flush_bytes`] of host messages wait, but at most one acknowledgement
 //! of a session is on its way at a time: output that reaches the flush size while the commit
 //! before it is still queued on the store thread waits for it and goes with the next flush,
-//! which then carries more (group commit, ADR-113). Each commit costs the store a few flushes of files
-//! to disk whatever it carries, so a flood is written in fewer, larger commits instead of
-//! queueing one commit per 256 KB; the credit window (1 MB, spec §10.3) bounds what waits.
+//! which then carries more (group commit, ADR-113). Each commit costs the store a flush of its
+//! files and of its log whatever it carries, so a flood is written in fewer, larger commits
+//! instead of queueing one commit per 256 KB.
+//!
+//! **Credit and acknowledgement are separate** (ADR-114, `docs/protocols/host.md` "Flow
+//! control"): every [`super::Tunables::flush_bytes`] of host messages, and before every flush,
+//! their lines are written to their chunk files (`Step::Write`) and their output credit
+//! returns once that is done; the acknowledgement follows the commit that makes them durable,
+//! as before. So the credit window (1 MB, spec §10.3) bounds the lines in the daemon's memory,
+//! not the lines waiting for a commit: those are in their chunk files, and the host keeps
+//! them unacknowledged within its 8 MB.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -144,8 +152,13 @@ struct OutputBook {
     streams: HashMap<OutputSource, StreamSize>,
     /// Streams with lines that are not published yet.
     dirty: BTreeSet<OutputSource>,
-    /// Credit of the host's `output` messages since the last flush, returned after it.
+    /// Credit of the host's `output` messages whose lines are not written to their chunk files
+    /// yet: in the daemon's memory, within the credit window. Returned once they are written,
+    /// by a write or by the flush that publishes them.
     credit: u64,
+    /// Bytes of the host's `output` messages since the last flush, written or not: what the
+    /// next flush makes durable.
+    unflushed: u64,
     /// When the oldest unflushed output arrived.
     since: Option<Instant>,
     /// Acknowledgements planned for the session's host and not carried out yet: the commits
@@ -157,7 +170,7 @@ impl OutputBook {
     /// Whether the output waiting has reached `flush_bytes` and no acknowledgement is on its
     /// way: it is flushed now.
     fn full(&self, flush_bytes: u64) -> bool {
-        self.since.is_some() && self.credit >= flush_bytes && self.acks_queued == 0
+        self.since.is_some() && self.unflushed >= flush_bytes && self.acks_queued == 0
     }
 }
 
@@ -933,7 +946,8 @@ impl Notebook {
     }
 
     /// One reliable message of a kernel session's host (spec §6.2 "run events, output
-    /// lines"). `credit` is the output credit it took, returned after its lines are flushed.
+    /// lines"). `credit` is the output credit it took, returned once its lines are written to
+    /// their chunk files; the message is acknowledged once they are flushed.
     pub fn host_event(
         &mut self,
         id: KernelSessionId,
@@ -954,9 +968,12 @@ impl Notebook {
             self.output(id, previous, stream, first_line, lines, at, &mut plan, now);
             let Some(kernel) = self.kernel_mut(id) else { return plan };
             kernel.output.credit += credit;
+            kernel.output.unflushed += credit;
             kernel.output.since.get_or_insert(now.mono);
             if kernel.output.full(flush_bytes) {
                 self.flush(id, &mut plan, now);
+            } else if kernel.output.credit >= flush_bytes {
+                self.write_out(id, &mut plan);
             }
         } else {
             self.flush_writes(id, &mut plan);
@@ -988,6 +1005,7 @@ impl Notebook {
             .filter_map(|source| kernel.output.streams.get(&source).map(|size| (source, *size)))
             .collect();
         kernel.output.since = None;
+        kernel.output.unflushed = 0;
         let commit = plan.commit();
         commit.publish = Some(id);
         for (source, size) in &dirty {
@@ -1023,8 +1041,22 @@ impl Notebook {
         }
     }
 
-    /// Publishes the unflushed lines of `id` and acknowledges what they came with.
+    /// Writes the lines of `id` that are in memory to their chunk files and returns their
+    /// output credit once that is done, ahead of the commit that makes them durable (ADR-114).
+    fn write_out(&mut self, id: KernelSessionId, plan: &mut Plan) {
+        let Some(kernel) = self.kernel_mut(id) else { return };
+        let credit = std::mem::take(&mut kernel.output.credit);
+        if credit == 0 {
+            return;
+        }
+        plan.step(Step::Write { kernel: id });
+        plan.effect(Effect::Host { kernel: id, request: HostRequest::Credit { credit } });
+    }
+
+    /// Publishes the unflushed lines of `id` and acknowledges what they came with: their credit
+    /// returns once they are written, before the commit, and the acknowledgement after it.
     pub(super) fn flush(&mut self, id: KernelSessionId, plan: &mut Plan, _now: Now) {
+        self.write_out(id, plan);
         self.flush_writes(id, plan);
         self.durable(id, plan);
     }
