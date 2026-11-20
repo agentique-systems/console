@@ -168,8 +168,11 @@ message Ack {
 // (spec §4.2). The host then sends `kernel_hello` RAW and `run_started` for that run itself,
 // with no message from the daemon in between (so it works while no daemon is connected): the
 // output after the fallback point belongs to that run, which gets no `run_finished` and ends
-// with the kernel, and `status.run` names it from then on. A launch without `raw_run` never
-// falls back to RAW; a daemon sends none to a 1.0 host, whose launch rule refuses it.
+// with the kernel, and `status.run` names it from then on. The daemon records the fallback run
+// durably with the kernel session before it sends `launch` (console_domain::kernel
+// KernelSessionInfo.fallback_run). A launch without `raw_run` never falls back to RAW; a daemon
+// sends none to a 1.0 host, whose launch rule refuses it (console_protocol::host::launch_command,
+// supports_fallback).
 message Launch {
   console.common.v1.LaunchSpec launch = 1;
   console.common.v1.TerminalSize size = 2;
@@ -201,6 +204,10 @@ message Resize {
 // When `run` is handed over but held behind a completion the kernel is still answering (see the
 // header), the host interrupts that completion (Ctrl-C to the kernel) and withdraws the run: it
 // is never given to the kernel and ends INTERRUPTED with `run_finished` and no `run_started`.
+// The kernel is idle again when it answers that completion (an empty answer after an
+// interrupt) or reports K-0 `ready`; PowerShell cannot stop a running completion, which then
+// ends by itself and answers late (dropped by `req`), and `terminate` or `kill` ends a kernel
+// stuck in one.
 message Interrupt {
   bytes run = 1;
 }
