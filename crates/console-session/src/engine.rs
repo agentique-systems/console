@@ -73,9 +73,10 @@
 //!   "Clipboard (1.2)"). An OSC 52 read is never answered. A write is reported only where the
 //!   verdict the daemon sent on the current connection lets it through
 //!   ([`host::ClipboardGate`]): the host keeps no verdict across connections and holds at most
-//!   one write until it hears one. A write let through waits for the daemon's credit, at most
-//!   one, the newest; one not sent when the connection ends waits for the next connection's
-//!   verdict like any other. Nothing goes to a daemon below 1.2.
+//!   one write until it hears one. Writes let through go out in order within the daemon's
+//!   credit; of those the credit does not cover yet only one waits, the newest. The newest not
+//!   sent when the connection ends waits for the next connection's verdict like any other.
+//!   Nothing goes to a daemon below 1.2.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -798,9 +799,11 @@ pub struct Engine<S: VtScreen> {
     // --- OSC 52 writes (host 1.2, spec §12.2) ----------------------------------------------
     /// Which writes the daemon's verdict on the current connection lets through.
     clipboard: host::ClipboardGate,
-    /// A write let through, as it goes on the wire, with its payload length: it waits for a
-    /// ready connection of 1.2 and the daemon's credit. At most one, the newest.
-    clipboard_out: Option<(common_pb::ClipboardWrite, u64)>,
+    /// Writes let through, in order, as they go on the wire, with their payload lengths: they
+    /// wait for a ready connection of 1.2 and the daemon's credit. Under allow every write is
+    /// reported; of the writes the credit does not cover yet only one waits, the newest
+    /// ([`Self::report_clipboard`]).
+    clipboard_out: VecDeque<(common_pb::ClipboardWrite, u64)>,
     actions: VecDeque<Action>,
 }
 
@@ -875,7 +878,7 @@ impl<S: VtScreen> Engine<S> {
             last_screen: None,
             sync_since: None,
             clipboard: host::ClipboardGate::new(),
-            clipboard_out: None,
+            clipboard_out: VecDeque::new(),
             actions: VecDeque::new(),
         }
     }
@@ -1066,11 +1069,13 @@ impl<S: VtScreen> Engine<S> {
             self.old_input_held += window.held();
         }
         self.clipboard.connection_changed();
-        if let Some((wire, _)) = self.clipboard_out.take()
+        // Of the writes not sent, the newest waits for the next verdict: with no verdict heard
+        // the gate holds it, and a newer write it holds already wins.
+        let unsent = std::mem::take(&mut self.clipboard_out);
+        if let Some((wire, _)) = unsent.into_iter().next_back()
             && self.clipboard.held().is_none()
             && let Ok(write) = ClipboardWrite::try_from(wire)
         {
-            // With no verdict heard the gate holds it; a newer write it holds already wins.
             let _ = self.clipboard.write(write);
         }
     }
@@ -1432,7 +1437,7 @@ impl<S: VtScreen> Engine<S> {
             return false;
         }
         let fits = |len: u64| conn.credit.available() >= len;
-        if conn.clipboard && self.clipboard_out.as_ref().is_some_and(|(_, len)| fits(*len)) {
+        if conn.clipboard && self.clipboard_out.front().is_some_and(|(_, len)| fits(*len)) {
             return true;
         }
         if conn.screen_parts.front().is_some_and(|(_, len)| fits(*len)) {
@@ -1465,9 +1470,9 @@ impl<S: VtScreen> Engine<S> {
             return None;
         }
         if conn.clipboard
-            && let Some((_, len)) = &self.clipboard_out
+            && let Some((_, len)) = self.clipboard_out.front()
             && conn.credit.try_spend(*len)
-            && let Some((wire, _)) = self.clipboard_out.take()
+            && let Some((wire, _)) = self.clipboard_out.pop_front()
         {
             // Data, never resent: seq 0 (host.md "Clipboard (1.2)").
             return Some(unsequenced(HostBody::ClipboardWrite(wire)));
@@ -1775,18 +1780,36 @@ impl<S: VtScreen> Engine<S> {
     /// undecided; after a deny none is, and a write not sent yet is dropped.
     fn clipboard_verdict(&mut self, verdict: ClipboardVerdict) {
         if verdict == ClipboardVerdict::Deny {
-            self.clipboard_out = None;
+            self.clipboard_out.clear();
         }
         if let Some(write) = self.clipboard.heard(verdict) {
             self.report_clipboard(&write);
         }
     }
 
-    /// Queues `write` for the daemon: it replaces a write that still waits for credit.
+    /// Queues `write` for the daemon after the writes before it (host.md "Clipboard (1.2)":
+    /// under allow every write is reported). The writes the daemon's credit covers now stay;
+    /// of the ones beyond, only the newest waits: `write` replaces a write that waits for
+    /// credit. A program that writes in a loop thus holds at most a window's worth and one more.
     fn report_clipboard(&mut self, write: &ClipboardWrite) {
         let wire = common_pb::ClipboardWrite::from(write);
         let len = host_message(HostBody::ClipboardWrite(wire.clone())).encoded_len() as u64;
-        self.clipboard_out = Some((wire, len));
+        let available = self
+            .conn
+            .as_ref()
+            .filter(|conn| conn.clipboard)
+            .map_or(0, |conn| conn.credit.available());
+        let mut covered = 0u64;
+        let keep = self
+            .clipboard_out
+            .iter()
+            .take_while(|(_, len)| {
+                covered += len;
+                covered <= available
+            })
+            .count();
+        self.clipboard_out.truncate(keep);
+        self.clipboard_out.push_back((wire, len));
     }
 
     /// A title or directory a program reported: it belongs to the live run's display (spec

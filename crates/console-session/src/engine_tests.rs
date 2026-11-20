@@ -1287,7 +1287,7 @@ fn a_deny_drops_the_held_write_and_a_new_connection_forgets_the_verdict() {
     // Let through, then the connection ends before it is sent: it waits for the next verdict.
     world.pty.extend_from_slice(b"\x1b]52;c;c2Vjb25k\x07");
     world.feed(64 * 1024);
-    assert!(world.engine.clipboard_out.is_some(), "let through, not sent");
+    assert!(!world.engine.clipboard_out.is_empty(), "let through, not sent");
     world.connect(true, false);
     assert_eq!(
         world.engine.clipboard.held(),
@@ -1321,10 +1321,10 @@ fn a_disconnect_keeps_only_the_newest_unsent_write() {
     // Fed, not sent.
     world.feed(64 * 1024);
     let second = clipboard_write(&world, true, false, "second");
-    assert!(world.engine.clipboard_out.is_some(), "W1, the question, waits to be sent");
+    assert_eq!(world.engine.clipboard_out.len(), 1, "W1, the question, waits to be sent");
     assert_eq!(world.engine.clipboard.held(), Some(&second));
     world.connect(true, false);
-    assert!(world.engine.clipboard_out.is_none());
+    assert!(world.engine.clipboard_out.is_empty());
     assert_eq!(world.engine.clipboard.held(), Some(&second), "only W2");
     assert!(world.clipboard.is_empty());
     world.clipboard_verdict(ClipboardVerdict::Undecided);
