@@ -161,7 +161,7 @@ pub struct FrameCell {
 }
 
 /// What the pane draws in one frame, and what to ask the daemon for.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PaneFrame {
     /// The visible cells, in document order.
     pub cells: Vec<FrameCell>,
