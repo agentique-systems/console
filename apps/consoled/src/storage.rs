@@ -168,6 +168,10 @@ pub enum Write {
     HistoryStarted(RunId, Option<EnvPath>, Timestamp),
     /// [`Txn::history_finished`].
     HistoryFinished(RunId, RunStatus, Timestamp),
+    /// [`Txn::remember_operation`], then [`Txn::prune_operations`] before the given time: the
+    /// operation ID of a mutating request with its answer, in the transaction of its change
+    /// (spec §7.5, ADR-112).
+    Operation(console_store::OperationRecord, Timestamp),
 }
 
 /// What the store thread reports to the daemon.
@@ -323,6 +327,10 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::AddHistory(entry) => txn.add_history(&entry),
         Write::HistoryStarted(run, cwd, at) => txn.history_started(run, cwd.as_ref(), at),
         Write::HistoryFinished(run, status, at) => txn.history_finished(run, status, at),
+        Write::Operation(record, forget_before) => {
+            txn.remember_operation(&record)?;
+            txn.prune_operations(forget_before).map(|_| ())
+        }
     }
 }
 

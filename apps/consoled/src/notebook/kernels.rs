@@ -136,7 +136,9 @@ pub struct Kernel {
     /// The `System` cell of the startup output while it takes lines (spec §4.4 item 7).
     startup: Option<CellId>,
     /// The `Output` cell of the current burst of background output (spec §4.5 rule 2).
-    burst: Option<(u64, CellId)>,
+    /// The burst number is unknown for a cell restored from the store (a daemon restart): the
+    /// next burst the host reports continues that cell.
+    burst: Option<(Option<u64>, CellId)>,
     /// The next step of an end request and when it is due.
     ending: Option<(EndStep, Instant)>,
     /// A restart: the kernel session that starts once this one has ended.
@@ -877,12 +879,16 @@ impl Notebook {
         plan: &mut Plan,
         _now: Now,
     ) -> Option<OutputSource> {
-        let current = self.kernel(id)?.burst;
+        let current = self.kernel_mut(id)?.burst.as_mut();
         match current {
-            Some((n, cell)) if n == burst => return Some(OutputSource::Cell(cell)),
-            Some((n, _)) if n > burst => return None,
+            Some((n, cell)) if n.is_none_or(|n| n == burst) => {
+                *n = Some(burst);
+                return Some(OutputSource::Cell(*cell));
+            }
+            Some((Some(n), _)) if *n > burst => return None,
             _ => {}
         }
+        let current = self.kernel(id)?.burst;
         self.structural(id, previous, plan);
         if let Some((_, old)) = current {
             self.seal(id, document, old, plan);
@@ -890,7 +896,7 @@ impl Notebook {
         let cell = CellId::new();
         self.change_document(plan, document, |doc| doc.append_output_cell(cell, id, at)).ok()?;
         let kernel = self.kernel_mut(id)?;
-        kernel.burst = Some((burst, cell));
+        kernel.burst = Some((Some(burst), cell));
         kernel.output.streams.insert(OutputSource::Cell(cell), StreamSize::default());
         Some(OutputSource::Cell(cell))
     }
@@ -1232,6 +1238,74 @@ impl Notebook {
         plan.write(Write::UpdateKernel(ended.clone()));
         self.kernels.insert(id, KernelEntry::Stored(Box::new(ended)));
         plan
+    }
+
+    /// Rebuilds a live kernel session the store records, for a reconnect to its host after a
+    /// daemon restart (spec §10.4): its state machine (`KernelSession::restore`, with its
+    /// queue from the document), the last host message stored (`acked`, where the host
+    /// resumes), and the streams that still take lines at their stored sizes (`size`, read
+    /// from the store): the run in progress once started, and the startup and burst cells
+    /// that are not sealed. A restart that was waiting for the session's end is not restored:
+    /// its successor was never stored (ADR-112).
+    ///
+    /// # Errors
+    ///
+    /// When the record and the document do not agree, or a size cannot be read; the caller
+    /// keeps the session as recorded then (`Notebook::keep_stored`).
+    pub fn restore_kernel(
+        &mut self,
+        record: &KernelSessionRecord,
+        acked: u64,
+        mut size: impl FnMut(OutputSource) -> Result<StreamSize, String>,
+    ) -> Result<(), String> {
+        let id = record.info.id;
+        let document = self.document_of_surface(record.info.surface).ok_or("no document")?;
+        let doc = self.documents.get(&document).ok_or("no document")?;
+        let current = record.info.state.run();
+        let current_started =
+            current.and_then(|run| doc.run(run)).is_some_and(|run| run.started_at.is_some());
+        // Run IDs are time-ordered: their order is the order of submission.
+        let queued: Vec<RunId> = doc
+            .runs()
+            .filter(|run| run.kernel_session == id && run.status == RunStatus::Queued)
+            .map(|run| run.id)
+            .filter(|run| Some(*run) != current)
+            .collect();
+        let raw_run = (record.info.launch.level == KernelLevel::Raw)
+            .then(|| doc.runs().find(|run| run.kernel_session == id).map(|run| run.id))
+            .flatten();
+        let open: Vec<(CellId, bool)> = doc
+            .cells()
+            .iter()
+            .filter(|cell| cell.output().is_some_and(|o| o.kernel_session == id && !o.sealed))
+            .map(|cell| (cell.id, matches!(cell.kind, CellKind::System(_))))
+            .collect();
+        let session = KernelSession::restore(
+            record.info.clone(),
+            record.runs_started,
+            current_started,
+            queued,
+            None,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut kernel = Kernel::new(session, record.started_at, HostPhase::Connecting);
+        kernel.routed = acked;
+        kernel.raw_run = raw_run;
+        if let Some(run) = current.filter(|_| current_started) {
+            let source = OutputSource::Run(run);
+            kernel.output.streams.insert(source, size(source)?);
+        }
+        for (cell, startup) in open {
+            let source = OutputSource::Cell(cell);
+            kernel.output.streams.insert(source, size(source)?);
+            if startup {
+                kernel.startup = Some(cell);
+            } else {
+                kernel.burst = Some((None, cell));
+            }
+        }
+        self.kernels.insert(id, KernelEntry::Live(Box::new(kernel)));
+        Ok(())
     }
 
     /// Keeps a kernel session as the store records it, without a state machine (a live one

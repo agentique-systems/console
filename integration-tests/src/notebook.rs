@@ -226,7 +226,8 @@ pub fn host_refused(
         "{scenario}: the session host could not be started, and {REQUIRE_DETACHMENT} is set"
     );
     println!(
-        "SKIP: {scenario}: the session host could not be started detached (inside a job that          forbids breakaway, run it with `remote run --direct-nextest`)"
+        "SKIP: {scenario}: the session host could not be started detached (inside a job that \
+         forbids breakaway; run it with `remote run --direct-nextest`)"
     );
     Ok(true)
 }

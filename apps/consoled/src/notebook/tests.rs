@@ -17,6 +17,7 @@ use console_domain::workspace::Surface;
 use console_protocol::client::pb;
 use console_protocol::common::ErrorCode;
 use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
+use console_store::StreamSize;
 
 use super::*;
 use crate::storage::{Commit, Step, Write};
@@ -1100,4 +1101,110 @@ fn a_kernel_that_falls_back_to_raw_gets_its_one_run_by_submit_run() {
     let lost = HostStatus { launched: true, next_seq: 2, run: None, ..fresh(kernel) };
     let plan = notebook.host_connected(kernel, &lost, at(22));
     assert_eq!(commands(&plan), vec![HostCommand::SubmitRun { run: raw, text: String::new() }]);
+}
+
+/// Spec §10.4: a live session restored from the store after a daemon restart resumes where
+/// the store is: its run in progress, its queue, the last host message stored, and its run's
+/// stream at the stored size; the reconnected host's resent messages finish the run and the
+/// next run is handed over.
+#[test]
+fn a_session_restored_from_the_store_resumes_where_the_store_is() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let (one, _) = submit(&mut notebook, document, "one");
+    let (two, _) = submit(&mut notebook, document, "two");
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run: one, at: Timestamp(5), cwd: None },
+        0,
+        at(5),
+    );
+    // What a restarted daemon loads: the record, and three lines of the run stored.
+    let record = notebook.live(kernel).record();
+    notebook.kernels.remove(&kernel);
+    let lines: Vec<LogicalLine> = (0..3).map(|n| line(&format!("line {n}"))).collect();
+    let mut stored = StreamSize::default();
+    stored.append(0, &lines).unwrap();
+    notebook
+        .restore_kernel(&record, 2, |source| match source {
+            OutputSource::Run(run) if run == one => Ok(stored),
+            other => Err(format!("no stream {other:?}")),
+        })
+        .expect("restored");
+    let restored = notebook.live(kernel);
+    assert_eq!(restored.session().state(), KernelState::Busy(one));
+    assert_eq!(restored.session().queued().collect::<Vec<_>>(), vec![two]);
+    assert_eq!(notebook.stored_seq(kernel), 2);
+
+    // The host holds the run and resends one message: nothing is handed over meanwhile.
+    let status = HostStatus { launched: true, next_seq: 4, run: Some(one), ..fresh(kernel) };
+    assert!(commands(&notebook.host_connected(kernel, &status, at(10))).is_empty());
+    let resent: Vec<LogicalLine> = (0..4).map(|n| line(&format!("line {n}"))).collect();
+    let plan = notebook.host_event(
+        kernel,
+        3,
+        HostEvent::Output {
+            stream: OutputStream::Run(one),
+            first_line: 0,
+            lines: resent,
+            at: Timestamp(11),
+        },
+        0,
+        at(11),
+    );
+    assert!(commands(&plan).is_empty(), "still catching up");
+    let plan = notebook.host_event(
+        kernel,
+        4,
+        HostEvent::RunFinished {
+            run: one,
+            at: Timestamp(12),
+            status: RunStatus::Succeeded,
+            cwd: None,
+            interactive: false,
+        },
+        0,
+        at(12),
+    );
+    assert_eq!(commands(&plan), vec![HostCommand::SubmitRun { run: two, text: "two".into() }]);
+}
+
+/// A record that does not agree with itself is not restored (the caller keeps it as recorded).
+#[test]
+fn a_record_that_does_not_agree_is_not_restored() {
+    let (mut notebook, surface, _document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let mut record = notebook.live(kernel).record();
+    notebook.kernels.remove(&kernel);
+    // Fell back to Raw without a fallback run.
+    record.info.level = KernelLevel::Raw;
+    assert!(notebook.restore_kernel(&record, 1, |_| Ok(StreamSize::default())).is_err());
+    assert!(notebook.kernel(kernel).is_none());
+}
+
+/// A Raw kernel restored with its one run started resumes without handing anything over.
+#[test]
+fn a_raw_session_restored_from_the_store_hands_nothing_over() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Raw);
+    let (info, _) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
+    notebook.host_connected(info.id, &fresh(info.id), at(2));
+    let run = notebook.live(info.id).raw_run().unwrap();
+    notebook.host_event(
+        info.id,
+        1,
+        HostEvent::RunStarted { run, at: Timestamp(3), cwd: None },
+        0,
+        at(3),
+    );
+    let record = notebook.live(info.id).record();
+    notebook.kernels.remove(&info.id);
+    notebook.restore_kernel(&record, 1, |_| Ok(StreamSize::default())).expect("restored");
+    assert_eq!(notebook.live(info.id).raw_run(), Some(run));
+    assert_eq!(notebook.live(info.id).session().state(), KernelState::Busy(run));
+    let status = HostStatus { launched: true, next_seq: 2, run: Some(run), ..fresh(info.id) };
+    assert!(commands(&notebook.host_connected(info.id, &status, at(4))).is_empty());
+    assert!(notebook.document(document).unwrap().run(run).unwrap().started_at.is_some());
 }

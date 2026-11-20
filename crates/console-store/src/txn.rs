@@ -1030,7 +1030,7 @@ impl<'s> Txn<'s> {
 
     /// Records the operation ID of a mutating request with its answer, in the transaction
     /// that makes the request's change durable (spec §7.5, [`crate::operations`]). An ID that
-    /// is recorded already is refused.
+    /// is recorded already is replaced.
     pub fn remember_operation(
         &mut self,
         record: &crate::OperationRecord,

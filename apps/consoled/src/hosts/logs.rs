@@ -1,12 +1,14 @@
 //! The session hosts' logs, `<log dir>/<kernel session>.log` (spec §6.3: a host appends its
 //! standard output and error there), bounded in number, in total size, and each in size.
 //!
-//! The daemon leaves the logs of live kernel sessions alone: their hosts write them. Before
-//! it starts a host it bounds the others, newest first: the newest [`Limits::files`] are kept
-//! while together they hold at most [`Limits::total`] bytes, a kept log longer than
-//! [`Limits::file`] is cut to its last [`Limits::file`] bytes (the end is where a failure is
-//! reported), and the rest are deleted. A running host's log grows until its session ends;
-//! bounding that is the host's own logging's task.
+//! The daemon leaves alone the logs a host may still write: those of live kernel sessions and
+//! of hosts whose task runs, and every log written in the last [`Limits::quiet`] (a host whose
+//! session the daemon gave up on may still run). Before it starts a host it bounds the others,
+//! newest first: the newest [`Limits::files`] are kept while together they hold at most
+//! [`Limits::total`] bytes, a kept log longer than [`Limits::file`] is cut to its last
+//! [`Limits::file`] bytes (the end is where a failure is reported), and the rest are deleted.
+//! A running host's log grows until its session ends; bounding that is the host's own
+//! logging's task.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -25,11 +27,19 @@ pub struct Limits {
     pub file: u64,
     /// Bytes of all of them.
     pub total: u64,
+    /// How long after its last write a log is left alone.
+    pub quiet: std::time::Duration,
 }
 
 impl Limits {
-    /// The daemon's bounds: 32 logs of at most 4 MiB, 32 MiB in all.
-    pub const DEFAULT: Limits = Limits { files: 32, file: 4 << 20, total: 32 << 20 };
+    /// The daemon's bounds: 32 logs of at most 4 MiB, 32 MiB in all, untouched for 10 minutes
+    /// after their last write.
+    pub const DEFAULT: Limits = Limits {
+        files: 32,
+        file: 4 << 20,
+        total: 32 << 20,
+        quiet: std::time::Duration::from_secs(600),
+    };
 }
 
 /// What [`prune`] did.
@@ -62,7 +72,12 @@ pub fn prune(dir: &Path, live: &HashSet<KernelSessionId>, limits: Limits) -> Pru
                 return None;
             }
             let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
-            Some((path, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()))
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let age = SystemTime::now().duration_since(modified).unwrap_or_default();
+            if age < limits.quiet {
+                return None;
+            }
+            Some((path, modified, meta.len()))
         })
         .collect();
     logs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -130,7 +145,8 @@ mod tests {
     fn the_newest_logs_are_kept_within_the_bounds_and_live_ones_are_not_touched() {
         let dir = tempfile::tempdir().unwrap();
         // Counted as cut: 8 + 10 bytes fit in 20.
-        let limits = Limits { files: 2, file: 10, total: 20 };
+        let limits = Limits { files: 2, file: 10, total: 20, quiet: Duration::from_secs(5) };
+        let (_, written) = log(dir.path(), 1, 100);
         let (_, newest) = log(dir.path(), 10, 8);
         let (_, long) = log(dir.path(), 20, 26);
         let (_, third) = log(dir.path(), 30, 1);
@@ -146,6 +162,7 @@ mod tests {
         assert!(!third.exists(), "the third newest is over the count");
         assert_eq!(std::fs::read(&running_log).unwrap().len(), 100);
         assert!(other.exists());
+        assert_eq!(std::fs::read(&written).unwrap().len(), 100, "written to recently");
 
         // Within the bounds now: nothing more to do.
         assert_eq!(prune(dir.path(), &live, limits), Pruned::default());
@@ -154,7 +171,7 @@ mod tests {
     #[test]
     fn logs_over_the_total_are_deleted_oldest_first() {
         let dir = tempfile::tempdir().unwrap();
-        let limits = Limits { files: 10, file: 10, total: 12 };
+        let limits = Limits { files: 10, file: 10, total: 12, quiet: Duration::ZERO };
         let (_, a) = log(dir.path(), 1, 5);
         let (_, b) = log(dir.path(), 2, 5);
         let (_, c) = log(dir.path(), 3, 5);

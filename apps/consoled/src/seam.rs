@@ -31,11 +31,20 @@
 //!    `HostCommand::WatchScreen { run, watch }` (the first update after a watch is a reset
 //!    holding the whole screen, spec §7.4 kind 3). Coalescing per client is the serving
 //!    layer's. [`crate::notebook::Notebook::executing`] names the kernel session that executes
-//!    a run.
+//!    a run. A watch lasts as long as the host connection: requests waiting for a connection
+//!    that broke are dropped, and a new connection starts with no watch. Every (re)connection
+//!    is announced on [`crate::hub::Core::connected`] once the host's status is handled;
+//!    the serving layer sends its watches again then.
 //! 4. **Input.** [`crate::hub::Hub::host_request`] with
 //!    [`crate::notebook::HostRequest::Input`]: the event reaches the host with the next number of
 //!    the session's input order (spec §4.6), or comes back refused for want of credit or of a
-//!    host. `HostCommand::Resize` and `HostCommand::Interrupt` go the same way. A host task's
+//!    host. `HostCommand::Resize` and `HostCommand::Interrupt` go the same way.
+//!    [`crate::hub::Hub::host_request`] goes straight to the host task, so it can overtake the
+//!    notebook's own requests for that host that wait for a commit (a run's `submit_run` waits
+//!    for the run's queued state to be durable): input for a run that was just submitted can
+//!    reach the host before the run. Where order matters, use
+//!    [`crate::hub::Hub::host_request_in_order`] (with a place in the store's queue reserved
+//!    first), which sends the request after everything queued before it. A host task's
 //!    request channel is unbounded: the notebook puts at most a few requests into it per host
 //!    message or client request, but input from clients is not bounded there. The serving
 //!    layer bounds input before it enters (spec §6.5: every queue is bounded, in bytes): by
@@ -54,9 +63,10 @@ use crate::hub::{SharedHub, lock};
 /// At the daemon's start: kernel sessions the store records as live (spec §10.4 "the new
 /// daemon reads the store, finds registered session hosts, and reconnects"). A session whose
 /// host is not registered is lost, and its surface shows "Session ended" with *Restart kernel*.
-/// A session whose host runs stays recorded as live and its host keeps waiting: reconnecting
-/// rebuilds the session's state machine from its record with `KernelSession::restore`, which
-/// contract C-2.1 adds.
+/// A session whose host runs was restored from the store when it was loaded
+/// (`Notebook::restore_kernel`): a host task reconnects to its host, which resends what the
+/// store does not hold yet. One that could not be restored stays recorded as live and its host
+/// keeps waiting (actions on it are refused with `BUSY`).
 pub async fn resume_at_start(hub: &SharedHub, registry: &Path, live: Vec<KernelSessionRecord>) {
     if live.is_empty() {
         return;
@@ -82,12 +92,19 @@ pub async fn resume_at_start(hub: &SharedHub, registry: &Path, live: Vec<KernelS
     for record in live {
         let id = record.info.id;
         if found.iter().any(|registration| registration.kernel_session == id) {
-            tracing::warn!(
-                kernel_session = %id,
-                "a session host from before the daemon's start runs; reconnecting to it needs \
-                 KernelSession::restore (C-2.1), so it keeps waiting"
-            );
-            lock(hub).keep_unreconnected(record);
+            let mut hub = lock(hub);
+            let restored = hub.core().is_some_and(|core| core.notebook().kernel(id).is_some());
+            if restored {
+                tracing::info!(kernel_session = %id, "reconnecting to the host of a live kernel session");
+                hub.reconnect_host(id);
+            } else {
+                tracing::warn!(
+                    kernel_session = %id,
+                    "the host of a kernel session that could not be restored runs; it is kept \
+                     as recorded and cannot be ended from here"
+                );
+                hub.keep_unreconnected(record);
+            }
             continue;
         }
         tracing::info!(kernel_session = %id, "the host of a live kernel session is gone: lost");
