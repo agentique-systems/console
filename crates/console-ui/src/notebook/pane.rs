@@ -1557,11 +1557,14 @@ struct Painter<'a> {
     highlight: Option<&'a SearchQuery>,
     /// The matches in each logical line shown in this frame, found once for all its rows;
     /// `None` for a line searched row by row. The line is held so its address stays its own.
-    line_matches: HashMap<usize, (Arc<console_text::Line>, Option<Vec<Range<usize>>>)>,
+    line_matches: HashMap<usize, LineMatches>,
     /// Where the find's current match is, marked besides the highlights.
     current: Option<&'a MatchPlace>,
     app: &'a App,
 }
+
+/// A logical line shown in a frame and the find's matches in it (`None`: searched row by row).
+type LineMatches = (Arc<console_text::Line>, Option<Vec<Range<usize>>>);
 
 impl Painter<'_> {
     /// The region of the cells, each at its offset; or the text shown instead of cells.
