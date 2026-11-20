@@ -1050,8 +1050,10 @@ fn ssh_command(
 /// followed by a title report request (and the other hostile requests of [`remote_role`]):
 /// nothing is injected into the input, which the remote side reads back to the test; the
 /// answer to a cursor position query does arrive there (on Windows, where the remote side has
-/// no terminal, it may not). File-based kitty graphics from the remote side are rejected: the
-/// temporary file it names is untouched. The remote host is this machine through an SSH server
+/// no terminal, it may not), and the remote terminal has the session's `TERM` (Linux). The
+/// title is the cell's display title, and the clipboard write becomes a request to the user.
+/// File-based kitty graphics from the remote side are rejected: the temporary file it names is
+/// untouched. The remote host is this machine through an SSH server
 /// on 127.0.0.1 that the test starts (on Windows only where the image has the OpenSSH server
 /// and it runs as a standard user; otherwise `SKIP`).
 fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
@@ -1145,23 +1147,20 @@ fn ssh_stays_live_and_untrusted_output_injects_nothing(kind: Kind) {
         let titled = daemon.screens.iter().any(|u| u.title.as_deref() == Some(title.as_str()));
         let requested = session.log().contains("a clipboard write was not made");
         note(kind, &format!("title shown: {titled}; clipboard write requested: {requested}"));
+        assert!(titled, "{kind:?}: the remote title is the cell's title");
+        assert!(requested, "{kind:?}: the remote clipboard write reached the host as a request");
         if windows() {
+            // Without a remote terminal the answer to the position query does not travel back.
             assert!(
                 before.is_empty() || cpr_shaped,
                 "{kind:?}: injected {}",
                 before.escape_ascii()
             );
         } else {
-            assert!(titled, "{kind:?}: the remote title is the cell's title");
             assert!(
                 cpr_shaped,
                 "{kind:?}: only the cursor position answer: {}",
                 before.escape_ascii()
-            );
-            assert!(
-                session.log().contains("a clipboard write was not made"),
-                "{kind:?}: the remote clipboard write reached the host as a request\n{}",
-                session.log()
             );
             // Spec §15.2: the remote terminal has the session's TERM (spec §6.7).
             assert!(
