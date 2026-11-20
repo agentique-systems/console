@@ -49,6 +49,10 @@ fn main() {
     runner::main(scenarios)
 }
 
+/// The daemons' log level: `info` holds every line the scenarios look for, and keeps the log
+/// of a scenario whose kernels print all the time far from its rotation.
+const LOG_LEVEL: &str = "info";
+
 /// How often the ticking kernels print a line, in milliseconds.
 const TICK_MS: u64 = 20;
 
@@ -112,7 +116,7 @@ impl ChildDaemon {
             .arg(harness.data_dir())
             .arg("--idle-exit-secs")
             .arg(harness.idle_exit_secs().to_string())
-            .args(["--log-level", "debug"])
+            .args(["--log-level", LOG_LEVEL])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -156,10 +160,16 @@ impl Drop for ChildDaemon {
 /// once session hosts were started detached, so a start this test's job refuses is an error.
 fn autostarting(harness: &DaemonHarness, build: &Build) -> anyhow::Result<Client> {
     let mut options = harness.options(ClientKind::Cli);
-    let Autostart::IfAbsent { daemon_program, .. } = &mut options.autostart else {
+    let Autostart::IfAbsent { daemon_program, daemon_args, .. } = &mut options.autostart else {
         bail!("the harness does not start daemons");
     };
     *daemon_program = build.dir().join(exe("consoled"));
+    *daemon_args = vec![
+        "--idle-exit-secs".into(),
+        harness.idle_exit_secs().to_string().into(),
+        "--log-level".into(),
+        LOG_LEVEL.into(),
+    ];
     Client::connect(&options).context("connect, starting the daemon")
 }
 
