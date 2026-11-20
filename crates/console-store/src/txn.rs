@@ -1034,7 +1034,9 @@ impl<'s> Txn<'s> {
     /// budget, or the store more than the total, the oldest output is removed, a chunk at a
     /// time, down to 15/16 of the budget; output marked kept ([`Txn::set_output_kept`]) goes
     /// last, and a running run loses its oldest lines while it runs. Rows go now, files after
-    /// the commit, as for [`Txn::remove_output`].
+    /// the commit, as for [`Txn::remove_output`]; at most
+    /// [`MAX_PRUNED_CHUNKS`](crate::output::MAX_PRUNED_CHUNKS) chunks per call, so a larger
+    /// excess goes down over the next calls.
     ///
     /// Returns what was removed, one entry per stream: the daemon tells its clients through a
     /// document delta (`Document::remove_output`), which the store needs no part of (output

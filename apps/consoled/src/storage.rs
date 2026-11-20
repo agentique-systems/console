@@ -186,7 +186,9 @@ pub enum Done {
     /// Everything before these effects is durable: carry them out.
     Effects(Vec<Effect>),
     /// A commit removed this output to keep the disk budgets (spec §10.3); it is durable.
-    /// The documents should say so (`crate::notebook::Notebook::output_pruned`).
+    /// The documents say so once the hub has a place in the store's queue for the delta
+    /// (`crate::notebook::Notebook::output_pruned`); fetches meanwhile already report the
+    /// store's first kept line (`crate::hub` `read_lines`).
     Pruned(Vec<Pruned>),
     /// The store failed; the thread took no further job. The text names the failure, never
     /// stored content (spec §12.2).
@@ -527,7 +529,9 @@ mod tests {
     }
 
     /// Spec §10.3: a commit that takes a surface past its budget removes the oldest output in
-    /// the same transaction, and the thread reports it before the effects that follow.
+    /// the same transaction, and the thread reports the removal once it is committed, before
+    /// the effects queued after that commit (the documents learn it later, through a plan of
+    /// their own).
     #[tokio::test]
     async fn a_commit_past_the_budget_removes_the_oldest_output_and_says_so() {
         let budget = 16 * 1024;

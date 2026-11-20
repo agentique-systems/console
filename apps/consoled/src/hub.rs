@@ -793,6 +793,33 @@ impl Hub {
         Outcome::Read(plan)
     }
 
+    /// Whether handling `frame` may plan work on the store thread, so that its connection must
+    /// take a place in the store's queue first. Answered under the same lock as the
+    /// [`Hub::handle`] that follows when it is `false`, so nothing changes in between.
+    ///
+    /// Only input is ever handled without a place (spec §1.5 M-08: a keystroke never waits for
+    /// a store job): input with a plain operation ID is recorded durably, a repeated one is
+    /// answered behind the queued work, and input to a session with commands or input still
+    /// queued on the store thread waits behind them (`Core::host_order`); other input plans
+    /// only effects for the host and the reply.
+    #[must_use]
+    pub fn needs_store_slot(&self, frame: &pb::ClientMessage) -> bool {
+        let Some(Request::Input(input)) = &frame.body else { return true };
+        let Some(core) = self.core.as_ref() else { return false };
+        let key = match OperationKey::from_wire(&frame.operation_id) {
+            Ok(Some(key @ OperationKey::Sequenced(_))) => key,
+            // A unique ID is recorded with the change; anything else is refused at once.
+            Ok(Some(OperationKey::Unique(_))) => return true,
+            Ok(None) | Err(_) => return false,
+        };
+        let request = Request::Input(input.clone());
+        if matches!(self.operations.peek(key, &request), Ok(Check::Repeat(_))) {
+            return true;
+        }
+        let Ok(run) = id::<console_domain::ids::RunId>("run", &input.run) else { return false };
+        core.notebook.executing(run).is_some_and(|kernel| core.host_order.contains_key(&kernel))
+    }
+
     /// Queues a plan on the store thread with `permit`, or carries out its effects at once when
     /// it needs no store. The ordered host requests of a queued plan are counted until they
     /// are carried out (`Core::host_order`).
@@ -990,5 +1017,7 @@ fn unsupported(why: &str) -> RemoteError {
     RemoteError::new(ErrorCode::Unsupported, why)
 }
 
+#[cfg(test)]
+mod order_tests;
 #[cfg(test)]
 mod tests;

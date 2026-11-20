@@ -639,12 +639,20 @@ impl Hub {
 
 /// Reads lines `range` of `source` (whose size is `size`) into one reply that fits a frame,
 /// in batches (`console_sync::fetch`).
+///
+/// Retention may have removed lines that the document does not say are removed yet: the store
+/// reports a removal after its commit, and the document's delta follows once the hub has a
+/// place in the store's queue for it (`crate::storage::Done::Pruned`). The reply's size starts
+/// at the store's first kept line then, so that it never claims removed lines exist.
 fn read_lines(
     store: &Store,
     source: OutputSource,
     range: std::ops::Range<u64>,
-    size: OutputSize,
+    mut size: OutputSize,
 ) -> Answer {
+    if let Ok(stored) = store.output_size(source) {
+        size.first_line = size.first_line.max(stored.first_line).min(size.lines);
+    }
     let mut page = OutputPage::new(source, range.start, size, REPLY_LINE_BYTES);
     let mut next = range.start;
     'reading: while next < range.end {

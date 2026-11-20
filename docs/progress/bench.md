@@ -47,7 +47,7 @@ candidates (collected with `--save-baseline`), and judges them when baselines of
 
 | Id | What |
 |---|---|
-| `M-08.flood.ingest` | 1 GB of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel through the real daemon, session host, and pseudoterminal: kernel bytes per second from the first to the last line durable in the store (the client's document deltas), per quarter of the flood, MB/s |
+| `M-08.flood.ingest` | 1 GB of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel through the real daemon, session host, and pseudoterminal: kernel bytes per second from the run's first growth to its end in the client's document deltas, per quarter of the flood, MB/s; the daemon publishes a size delta when it plans the commit, at most one commit before it is durable, which over 1 GB leaves the rate unchanged |
 | `M-08.flood.live_cell` | meanwhile, key event sent by a client into another surface's live cell → the screen update with its echo at the client, ns (p95); no GUI |
 | `M-08.idle.live_cell` | the same with nothing else running: the reference of the "× 2" rule |
 | `M-08.stage.pty` | the kernel through the pseudoterminal alone (pinned ConPTY on Windows), read and thrown away, MB/s |
@@ -85,7 +85,7 @@ moves 34 MB/s with the kernel writing through Rust's console stdout (UTF-16 piec
 Fixes before run 2 (all in `9e9f910`): input waits only behind commands and input of its own
 kernel session still queued on the store thread (`consoled` hub, `Core::host_order`); a
 session's output that reaches the flush size while its previous acknowledgement is still on its
-way waits for it and goes with the next flush (group commit, `notebook/kernels.rs`); the flood
+way waits for it and goes with the next flush (group commit, ADR-113); the flood
 kernel writes 64 KiB blocks with one write each, as `cat` does. The pinned ConPTY is not the
 limit (165 MB/s); the session host is just below the target and the store is the limit end to
 end.

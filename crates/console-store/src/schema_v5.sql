@@ -43,15 +43,17 @@ UPDATE output_streams SET document = (
 UPDATE output_streams SET disk_bytes = (
     SELECT coalesce(sum(file_len), 0) FROM output_chunks WHERE stream = output_streams.id
 );
+-- Retention walks a surface's streams oldest first with kept output last; the sums below use
+-- the same index, so it exists before them.
+CREATE INDEX output_streams_by_document ON output_streams (document, kept, id);
 UPDATE documents SET output_bytes = (
     SELECT coalesce(sum(disk_bytes), 0) FROM output_streams WHERE document = documents.id
 );
 INSERT INTO output_usage (one, bytes)
     VALUES (1, (SELECT coalesce(sum(disk_bytes), 0) FROM output_streams));
 
--- Retention walks a surface's streams, and then all streams, oldest first with kept output
--- last; the budget check finds the documents above their budget.
-CREATE INDEX output_streams_by_document ON output_streams (document, kept, id);
+-- The total budget walks all streams the same way; the budget check finds the documents above
+-- their budget.
 CREATE INDEX output_streams_by_age ON output_streams (kept, document, id);
 CREATE INDEX documents_by_output_bytes ON documents (output_bytes);
 

@@ -334,8 +334,10 @@ fn flood() -> anyhow::Result<()> {
         throughput(
             "M-08.flood.ingest",
             &rates,
-            "kernel bytes per second from the first to the last line durable in the daemon's \
-             store, per quarter of the flood (from the client's document deltas)",
+            "kernel bytes per second from the run's first growth to its end in the client's \
+             document deltas, per quarter of the flood; the daemon publishes a size delta when \
+             it plans the commit, at most one commit before it is durable, which over 1 GB \
+             leaves the rate unchanged",
         ),
         latency(
             "M-08.flood.live_cell",

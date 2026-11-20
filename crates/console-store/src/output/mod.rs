@@ -63,7 +63,7 @@ mod retention;
 
 pub use cache::CHUNK_CACHE_BYTES;
 pub(crate) use cache::ChunkCache;
-pub use retention::{Budgets, Pruned};
+pub use retention::{Budgets, MAX_PRUNED_CHUNKS, Pruned};
 pub(crate) use retention::{disk_bytes, enforce, set_kept};
 
 use std::fs::File;

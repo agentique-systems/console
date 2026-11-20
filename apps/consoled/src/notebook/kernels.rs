@@ -20,7 +20,7 @@
 //! once [`super::Tunables::flush_bytes`] of host messages wait, but at most one acknowledgement
 //! of a session is on its way at a time: output that reaches the flush size while the commit
 //! before it is still queued on the store thread waits for it and goes with the next flush,
-//! which then carries more (group commit). Each commit costs the store a few flushes of files
+//! which then carries more (group commit, ADR-113). Each commit costs the store a few flushes of files
 //! to disk whatever it carries, so a flood is written in fewer, larger commits instead of
 //! queueing one commit per 256 KB; the credit window (1 MB, spec §10.3) bounds what waits.
 

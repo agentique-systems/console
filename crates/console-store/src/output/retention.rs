@@ -20,6 +20,11 @@
 //! as the database counts them (`schema_v5.sql`). A budget that is exceeded is brought down to
 //! 15/16 of itself ([`low_water`]), so that a run that keeps printing at the budget is pruned
 //! in steps of a sixteenth of the budget rather than at every flush.
+//!
+//! One call removes at most [`MAX_PRUNED_CHUNKS`] chunk files, so that the files a commit
+//! deletes after it (`Txn::commit`) never hold the store's thread for long: an excess larger
+//! than that (a budget lowered, a surface that grew without a publish) goes down over the next
+//! publishing commits, each of which removes up to as many chunks again and adds at most one.
 
 use std::path::{Path, PathBuf};
 
@@ -62,6 +67,10 @@ pub struct Pruned {
     /// The stream's first kept line now; it equals the line count when nothing is left.
     pub first_line: u64,
 }
+
+/// Most chunk files one call of [`enforce`] removes *(tunable)*: with chunks of up to a few MB,
+/// the deletions after its commit stay at tens of milliseconds.
+pub const MAX_PRUNED_CHUNKS: usize = 64;
 
 /// What an exceeded budget is brought down to: 15/16 of it.
 pub(crate) fn low_water(budget: u64) -> u64 {
@@ -117,6 +126,7 @@ pub(crate) fn enforce(
 ) -> Result<(Vec<Pruned>, Vec<PathBuf>), StoreError> {
     let mut pruned: Vec<Pruned> = Vec::new();
     let mut files = Vec::new();
+    let mut allowed = MAX_PRUNED_CHUNKS;
     let over: Vec<([u8; 16], u64)> = tx
         .prepare_cached("SELECT id, output_bytes FROM documents WHERE output_bytes > ?1")?
         // SQLite integers are signed: a budget above `i64::MAX` is no budget at all.
@@ -124,24 +134,27 @@ pub(crate) fn enforce(
         .collect::<Result<_, _>>()?;
     for (document, held) in over {
         let excess = held - low_water(budgets.surface);
-        let cuts = oldest(tx, Some(document), excess)?;
+        let (cuts, chunks) = oldest(tx, Some(document), excess, allowed)?;
+        allowed -= chunks;
         apply(tx, output, cuts, &mut pruned, &mut files)?;
     }
     let total = disk_bytes(tx, None)?;
     if total > budgets.total {
-        let cuts = oldest(tx, None, total - low_water(budgets.total))?;
+        let (cuts, _) = oldest(tx, None, total - low_water(budgets.total), allowed)?;
         apply(tx, output, cuts, &mut pruned, &mut files)?;
     }
     Ok((pruned, files))
 }
 
 /// The oldest chunks of `document` (or of the whole store) that together hold at least
-/// `excess` bytes, as one cut per stream, oldest stream first; kept streams come last.
+/// `excess` bytes, but no more than `allowed` chunks, as one cut per stream, oldest stream
+/// first; kept streams come last. Also returns how many chunks the cuts hold.
 fn oldest(
     tx: &Connection,
     document: Option<[u8; 16]>,
     excess: u64,
-) -> Result<Vec<Cut>, StoreError> {
+    allowed: usize,
+) -> Result<(Vec<Cut>, usize), StoreError> {
     const COLUMNS: &str = "SELECT s.id, s.document, s.run, s.cell, c.first_line + c.lines, \
                            c.file_len FROM output_streams s JOIN output_chunks c ON c.stream = s.id";
     let mut statement = match document {
@@ -158,12 +171,14 @@ fn oldest(
     };
     let mut cuts: Vec<Cut> = Vec::new();
     let mut freed = 0u64;
-    while freed < excess {
+    let mut chunks = 0usize;
+    while freed < excess && chunks < allowed {
         let Some(row) = rows.next()? else { break };
         let stream: i64 = row.get(0)?;
         let end: u64 = row.get(4)?;
         let file_len: u64 = row.get(5)?;
         freed += file_len;
+        chunks += 1;
         match cuts.last_mut() {
             Some(cut) if cut.stream == stream => cut.end = end,
             _ => {
@@ -187,7 +202,7 @@ fn oldest(
             }
         }
     }
-    Ok(cuts)
+    Ok((cuts, chunks))
 }
 
 /// Removes the lines of each cut and records what it removed.

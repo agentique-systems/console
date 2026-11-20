@@ -302,6 +302,35 @@ fn the_total_budget_takes_the_oldest_surfaces_first() -> Result<()> {
 }
 
 #[test]
+fn a_large_excess_goes_down_over_several_calls_a_bounded_number_of_chunks_each() -> Result<()> {
+    use console_store::output::MAX_PRUNED_CHUNKS;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("store");
+    let mut store = Store::open(&root)?;
+    let mut nb = notebook(&mut store);
+    let runs: Vec<RunId> = (0..25).map(|i| finished_run(&mut store, &mut nb, i)).collect();
+    let chunks = |root: &std::path::Path| common::files_under(&root.join("output")).len();
+    let all = runs.len() * CHUNKS_PER_RUN as usize;
+    assert_eq!(chunks(&root), all);
+    assert!(all > MAX_PRUNED_CHUNKS);
+
+    // Room for nothing: the first call removes the oldest chunks it may, the next one the rest.
+    store.set_budgets(Budgets { surface: 16, total: u64::MAX });
+    enforce(&mut store, &mut [&mut nb]);
+    assert_eq!(chunks(&root), all - MAX_PRUNED_CHUNKS);
+    let (first, lines) = kept_lines(&store, runs[0]);
+    assert_eq!(first, lines, "the oldest went first");
+    assert_eq!(kept_lines(&store, runs[24]).0, 0, "the newest is still whole");
+    enforce(&mut store, &mut [&mut nb]);
+    assert_eq!(chunks(&root), 0);
+    assert_eq!(held(&store, nb.surface.document), 0);
+    assert!(enforce(&mut store, &mut [&mut nb]).is_empty(), "nothing left to do");
+    drop(store);
+    assert_counts_are_exact(&root);
+    Ok(())
+}
+
+#[test]
 fn byte_counts_stay_exact_through_clears_deletes_and_rewrites() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("store");
