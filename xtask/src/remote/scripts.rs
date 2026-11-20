@@ -15,6 +15,7 @@
 //! | running-command markers | `/var/console/active/<run>` | `C:\console\active\<run>` |
 //! | last activity | `/var/console/last-activity` | `C:\console\last-activity` |
 //! | guard, task scripts | `/usr/local/sbin/console-guard` | `C:\console\guard.ps1`, `C:\console\tasks\` |
+//! | hydration at boot (script, log) | (none) | `C:\console\hydrate.ps1`, `C:\console\hydrate.log` |
 //! | a run's directory (new for each run) | [`LINUX_RUNS`]`/<run>` | [`WINDOWS_RUNS`]`\<run>` |
 //! | the run files SYSTEM reads | (root's own `/var/console/out-<run>`) | [`WINDOWS_RUN_FILES`]`\<run>` |
 //! | Rust | `/opt/rustup`, `/opt/cargo` | `C:\rust\rustup`, `C:\rust\cargo` |
@@ -48,7 +49,20 @@
 //! fails instead), and `--direct-nextest` jobs set `CONSOLE_REQUIRE_DETACHMENT=1`. The Linux
 //! images also carry GPUI's build dependencies ([`GPUI_LINUX_PACKAGES`]); the Windows image
 //! carries the input methods and keyboard layouts of [`INPUT_METHODS`] in the standard user's
-//! language list (the IMEs are part of Windows Server; nothing is downloaded for them).
+//! language list (the IMEs are part of Windows Server; nothing is downloaded for them), and the
+//! programs of the acceptance scenarios (spec §18): Neovim (D) and Python (E) on the machine
+//! Path, and Git Bash (F, G) at its fixed location, each checked by version as SYSTEM and, by
+//! name, as the standard user.
+//!
+//! # Hydration at boot (Windows)
+//!
+//! A builder's volume is restored from the image lazily: the first read of each block is a
+//! network fetch (the first start of PowerShell took half a minute on a new builder). The image
+//! has a SYSTEM task, `console-hydrate`, that runs at every boot at below-normal priority and
+//! reads the trees of [`hydrate_trees`] once, several at a time ([`HYDRATE`]), logging per tree
+//! what it read and when to `C:\console\hydrate.log`. It only reads, follows no link, and reads
+//! only trees the bake checked console-runner cannot write (a tree it could write is left out).
+//! No job waits for it.
 //!
 //! # Who runs the command
 //!
@@ -96,8 +110,10 @@
 //!   directory under a parent of root's/SYSTEM's, given to the user while it is empty; the
 //!   user's next run on a Windows builder deletes the earlier ones itself, as the user (Linux
 //!   builders serve one run). Windows SYSTEM reads exactly two files of a run, `job.log` and
-//!   `exit-code`, which it creates itself in a directory of its own before the user gets any
-//!   access, and reads through handles it opened then and keeps open: the user may read and
+//!   `exit-code` (a trial build adds its package list, which SYSTEM keeps in
+//!   `C:\console\kept\<run>`; see [`trial`]), which it creates itself in a directory of its own
+//!   before the user gets any access, and reads through handles it opened then and keeps
+//!   open: the user may read and
 //!   write them, but cannot delete, rename, re-permission, or own them, nor create anything
 //!   next to them. Linux root reads only its own output directory. The user's own job uploads
 //!   everything else of the results (`--no-follow-symlinks`), and on Windows the log and status
@@ -196,6 +212,7 @@ use super::{Os, pins};
 mod vt_pin;
 
 pub mod fresh;
+pub mod trial;
 
 /// A builder powers itself off after this long without a running command.
 pub const IDLE_MINUTES: u32 = 20;
@@ -297,6 +314,58 @@ pub const INPUT_METHODS: &[(&str, &str)] = &[
     ),
     ("ko-KR", "0412:{A028AE76-01B1-46C2-99C4-ACD9858AE02F}{B5FE1F02-D5F2-4445-9C03-C568F23C99A1}"),
 ];
+
+/// The options of python.org's installer in the bake: for all users, on the machine Path (a
+/// shell session finds `python` by name, Scenario E), nothing else (no launcher, tests,
+/// documentation, Tcl/Tk, shortcuts, or file associations).
+fn python_args() -> Vec<String> {
+    [
+        "/quiet",
+        "InstallAllUsers=1",
+        "PrependPath=1",
+        "Include_launcher=0",
+        "Include_test=0",
+        "Include_doc=0",
+        "Include_tcltk=0",
+        "Shortcuts=0",
+        "AssociateFiles=0",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// What a Windows builder reads once at every boot, in this order, [`HYDRATE_READERS`] trees
+/// at a time, as SYSTEM in the background (see "Hydration at boot"): what a shell starts first
+/// (Windows PowerShell, its engine assembly, PSReadLine, PowerShell 7), the Rust toolchain, Git
+/// (with Git Bash), Neovim, Python, and last the other Windows PowerShell modules (the largest
+/// and least used tree: 689 MiB in 4,019 files on the builders).
+/// Only trees console-runner cannot write: the bake checks each one and leaves out one it could
+/// (none is expected).
+pub fn hydrate_trees() -> Vec<String> {
+    let python = pins::for_os(Os::Windows).windows.map(|w| pins::python_home(w.python.version));
+    [
+        r"%SystemRoot%\System32\WindowsPowerShell",
+        r"%SystemRoot%\Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation",
+        r"C:\Program Files\WindowsPowerShell\Modules\PSReadLine",
+        r"C:\Program Files\PowerShell",
+        r"C:\rust\rustup",
+        r"C:\rust\cargo\bin",
+        r"C:\Program Files\Git",
+        r"C:\Program Files\Neovim",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .chain(python)
+    .chain([r"C:\Program Files\WindowsPowerShell".to_string()])
+    .collect()
+}
+
+/// How many trees the hydration reads at once. Each reader waits for the network fetch of one
+/// block at a time, so several overlap their waits; on new builders four and six readers
+/// reached about the same total rate (a few MiB/s, shared with the run's own first reads), and
+/// the order of [`hydrate_trees`] decides what is ready first.
+pub const HYDRATE_READERS: u32 = 6;
 
 /// A desktop job saves a screenshot of the desktop this often (seconds), when it changed.
 pub const SCREENSHOT_EVERY_SECS: u32 = 5;
@@ -462,6 +531,15 @@ fn fill(template: &str, values: &[(&str, String)]) -> String {
     out
 }
 
+/// The first `@NAME@` left in `script`, if any (a placeholder [`fill`] had no value for).
+fn left_placeholder(script: &str) -> Option<String> {
+    script.match_indices('@').find_map(|(i, _)| {
+        let name: String =
+            script[i + 1..].chars().take_while(|c| c.is_ascii_uppercase() || *c == '_').collect();
+        (!name.is_empty() && script[i + 1 + name.len()..].starts_with('@')).then_some(name)
+    })
+}
+
 /// User data: installs the guard (see "Self-destruct" in the module documentation) and, for a
 /// Windows desktop builder (`desktop`), sets up the auto-logon and restarts once (see "Desktop
 /// builders"). It holds no instance-specific value, so an image baked from a builder carries a
@@ -481,6 +559,35 @@ pub fn user_data(os: Os, desktop: bool) -> String {
         ("DESKTOP_SETUP", desktop_setup),
     ];
     fill(if os.is_windows() { WINDOWS_USER_DATA } else { LINUX_USER_DATA }, &values)
+}
+
+/// The line before the kept content in the output of [`read_kept`].
+pub const KEPT_BEGIN: &str = "== kept begin";
+
+/// The line after the kept content in the output of [`read_kept`].
+pub const KEPT_END: &str = "== kept end";
+
+/// A short SYSTEM script (Windows) that prints what a job kept for `run_id`
+/// (`C:\console\kept\<run>`, which only SYSTEM and Administrators may write) between
+/// [`KEPT_BEGIN`] and [`KEPT_END`], then deletes it. Its output is read with
+/// `get-command-invocation`: SSM's own report of that command on that instance, which no other
+/// builder can write (unlike the bucket and the log group).
+pub fn read_kept(run_id: &str) -> String {
+    fill(
+        r##"$ErrorActionPreference = 'Stop'
+$path = Join-Path 'C:\console\kept' @RUN@
+$text = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding $false))
+[System.IO.File]::Delete($path)
+Write-Output '@BEGIN@'
+Write-Output $text.TrimEnd("`r", "`n")
+Write-Output '@END@'
+"##,
+        &[
+            ("RUN", ps_quote(run_id)),
+            ("BEGIN", KEPT_BEGIN.to_string()),
+            ("END", KEPT_END.to_string()),
+        ],
+    )
 }
 
 /// The desktop probe (SYSTEM, through SSM): exits 0 once `console-runner`'s desktop session
@@ -591,6 +698,7 @@ pub fn job(job: &Job<'_>) -> String {
         let mut values = common.to_vec();
         values.extend([
             ("AS_SYSTEM", ps_bool(job.as_system)),
+            ("KEEP", ps_quote("")),
             ("TIMEOUT_MIN", job.timeout_minutes.to_string()),
             ("MIN_FREE_GIB", MIN_FREE_GIB.to_string()),
             ("BUILDER_FULL", BUILDER_FULL.to_string()),
@@ -717,7 +825,8 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
         .map(str::to_string)
         .collect();
     match pins.windows {
-        Some([git, pwsh, vs]) => {
+        Some(windows) => {
+            let pins::WindowsPins { git, pwsh, vs, neovim, python } = windows;
             let conpty = conpty_files();
             let conpty_pairs: Vec<(&str, &str)> =
                 conpty.iter().map(|(file, sha)| (file.as_str(), *sha)).collect();
@@ -743,6 +852,16 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
                 ("VS_URL", vs.url.to_string()),
                 ("VS_SHA", vs.sha256.to_string()),
                 ("VS_ARGS", ps_array(&vs_args)),
+                ("NVIM_VERSION", neovim.version.to_string()),
+                ("NVIM_URL", neovim.url.to_string()),
+                ("NVIM_SHA", neovim.sha256.to_string()),
+                ("PYTHON_VERSION", python.version.to_string()),
+                ("PYTHON_URL", python.url.to_string()),
+                ("PYTHON_SHA", python.sha256.to_string()),
+                ("PYTHON_HOME", pins::python_home(python.version)),
+                ("PYTHON_ARGS", ps_array(&python_args())),
+                ("HYDRATE_TREES", ps_array(&hydrate_trees())),
+                ("HYDRATE", fill(HYDRATE, &[("HYDRATE_READERS", HYDRATE_READERS.to_string())])),
                 ("RUSTUP_ARGS", ps_array(&rustup)),
                 ("BUNDLE_URL", ps_quote(&format!("s3://{}/{}", source.bucket, source.bundle))),
                 ("REGION", ps_quote(source.region)),
@@ -1263,6 +1382,11 @@ $minFreeGiB = @MIN_FREE_GIB@
 $taskScript = 'C:\console\tasks\task.ps1'
 $taskName = 'console-run'
 $environmentFile = 'C:\console\tasks\environment.json'
+# The name of a third run file whose content SYSTEM keeps after the run (C:\console\kept\<run>)
+# for the client to read through SSM's own report of a later command (a trial build's list of
+# hashes); empty for other runs.
+$keep = @KEEP@
+$keepFile = $null
 $body = @'
 @BODY@
 '@
@@ -1368,6 +1492,7 @@ try {
   New-Item -ItemType Directory -Path $files | Out-Null
   $logFile = Open-RunFile (Join-Path $files 'job.log')
   $exitFile = Open-RunFile (Join-Path $files 'exit-code')
+  if ($keep) { $keepFile = Open-RunFile (Join-Path $files $keep) }
   # The run's own directory: new for every run, under C:\r (SYSTEM's). SYSTEM never deletes,
   # re-permissions, or walks it once the user has had access; the user's next run deletes it.
   New-Item -ItemType Directory -Path $runDir | Out-Null
@@ -1431,6 +1556,13 @@ try {
   Show-Log $true
   $text = [System.Text.Encoding]::ASCII.GetString((Read-RunFile $exitFile 0)).Trim()
   if ($text -match '^-?\d{1,10}$') { $code = [int]$text } elseif ($text) { Write-Output 'error: exit-code does not hold a number' }
+  if ($keepFile) {
+    # Read through SYSTEM's handle, kept where only SYSTEM and Administrators may write.
+    $kept = Read-RunFile $keepFile 0
+    New-Item -ItemType Directory -Force -Path 'C:\console\kept' | Out-Null
+    [System.IO.File]::WriteAllBytes("C:\console\kept\$run", $kept)
+    Write-Output ('== kept {0}: {1} bytes' -f $keep, $kept.Length)
+  }
 } catch {
   Write-Output "error: $_"
 } finally {
@@ -1451,10 +1583,12 @@ try {
   }
   if ($logFile) { $logFile.Dispose() }
   if ($exitFile) { $exitFile.Dispose() }
+  if ($keepFile) { $keepFile.Dispose() }
   try { Clear-Runner } catch { Write-Output "note: $_" }
   # SYSTEM's own two files, in its own directory: the user could write what is in them, never
   # their names (delete, rename, or link). The run's directory stays for the user's next run.
   foreach ($name in 'job.log', 'exit-code') { try { [System.IO.File]::Delete((Join-Path $files $name)) } catch { } }
+  if ($keep) { try { [System.IO.File]::Delete((Join-Path $files $keep)) } catch { } }
   try { [System.IO.Directory]::Delete($files) } catch { }
   # SYSTEM frees no space: a builder whose disk is nearly full is retired (the run's client
   # sees this line and tags it so that no later run takes it; it then powers itself off).
@@ -1865,10 +1999,66 @@ sync
 echo "== image ready"
 "##;
 
+/// The hydration script of the Windows image (`C:\console\hydrate.ps1`, task
+/// `console-hydrate`; see "Hydration at boot"). The bake writes `$trees` above it.
+const HYDRATE: &str = r##"# Console builder: hydration at boot (task console-hydrate: at startup, as SYSTEM, below-normal
+# priority, in the background; no run waits for it). A new builder's volume is restored from
+# its image lazily: the first read of each block is a network fetch, which made the first start
+# of PowerShell take half a minute. This reads the files runs start first once, several trees at a
+# time, and logs what it read and when. It only reads: it writes nothing but its log, follows no
+# link, and reads only the trees in $trees, which the bake checked console-runner cannot write.
+$ErrorActionPreference = 'Continue'
+$log = 'C:\console\hydrate.log'
+function Get-SinceBoot { '{0:N1} s after boot' -f ([Environment]::TickCount / 1000) }
+function Write-HydrateLog([string]$Text) { [System.IO.File]::AppendAllText($log, "$Text`r`n") }
+[System.IO.File]::WriteAllText($log, '')
+Write-HydrateLog ('start: {0} trees, {1}' -f $trees.Count, (Get-SinceBoot))
+$readTree = {
+  param([string]$Tree)
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $buffer = New-Object byte[] 1048576
+  $files = 0
+  $bytes = [long]0
+  $pending = New-Object 'System.Collections.Generic.Stack[string]'
+  $pending.Push($Tree)
+  while ($pending.Count -gt 0) {
+    $path = $pending.Pop()
+    try { $attributes = [IO.File]::GetAttributes($path) } catch { continue }
+    if ($attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+    if ($attributes -band [IO.FileAttributes]::Directory) {
+      try { foreach ($entry in [IO.Directory]::GetFileSystemEntries($path)) { $pending.Push($entry) } } catch { }
+      continue
+    }
+    try {
+      $stream = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete', 1048576, [IO.FileOptions]::SequentialScan)
+      try { while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { $bytes += $read } } finally { $stream.Dispose() }
+      $files++
+    } catch { }
+  }
+  '{0}: {1} files, {2:N0} MiB in {3:N1} s, done {4:N1} s after boot' -f $Tree, $files, ($bytes / 1MB), $clock.Elapsed.TotalSeconds, ([Environment]::TickCount / 1000)
+}
+$pool = [RunspaceFactory]::CreateRunspacePool(1, @HYDRATE_READERS@)
+$pool.Open()
+$readers = @(foreach ($tree in $trees) {
+  $shell = [PowerShell]::Create()
+  $shell.RunspacePool = $pool
+  $null = $shell.AddScript($readTree).AddArgument([Environment]::ExpandEnvironmentVariables($tree))
+  New-Object PSObject -Property @{ Shell = $shell; Handle = $shell.BeginInvoke() }
+})
+foreach ($reader in $readers) {
+  try { foreach ($line in $reader.Shell.EndInvoke($reader.Handle)) { Write-HydrateLog "$line" } } catch { Write-HydrateLog "error: $_" }
+  $reader.Shell.Dispose()
+}
+$pool.Close()
+Write-HydrateLog ('done: {0}' -f (Get-SinceBoot))
+"##;
+
 const WINDOWS_BAKE: &str = r##"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-# Every program is called by its full path; the machine Path is not changed.
+# Every program is called by its full path. The machine Path gets only what the installers add
+# and Neovim's bin (what a shell session of the user finds by name); SYSTEM looks nothing up on
+# it, and the checks below fail the bake if console-runner could write any of its entries.
 $system = "$env:SystemRoot\System32"
 $cargoBin = 'C:\rust\cargo\bin'
 $powershell = "$system\WindowsPowerShell\v1.0\powershell.exe"
@@ -1945,6 +2135,24 @@ function Install-Package([string]$File, [string[]]$Arguments) {
   $process.WaitForExit()
   if (@(0, 3010) -notcontains $process.ExitCode) { throw "$File exited with $($process.ExitCode)" }
 }
+function Add-MachinePath([string]$Dir) {
+  # Appended to the machine Path, which stays an expandable string (as installers keep it).
+  $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+  try {
+    $path = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if (@($path -split ';' | ForEach-Object { $_.Trim().TrimEnd('\') }) -notcontains $Dir.TrimEnd('\')) {
+      $key.SetValue('Path', $path.TrimEnd(';') + ';' + $Dir, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    }
+  } finally {
+    $key.Close()
+  }
+}
+function Assert-Version([string]$File, [string]$Expected) {
+  # The first line of `$File --version` must be $Expected (the pinned version).
+  $first = "$(@(Invoke-Native $File @('--version'))[0])".Trim()
+  Write-Output $first
+  if ($first -ne $Expected) { throw "$File --version says '$first', not '$Expected'" }
+}
 function Install-Tool([string]$Archive, [string]$Exe) {
   $dir = Join-Path $dl ([IO.Path]::GetFileNameWithoutExtension($Exe))
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -1962,6 +2170,16 @@ Install-Package "$dl\git.exe" @('/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-'
 Write-Output '== PowerShell @PWSH_VERSION@'
 Get-Pinned '@PWSH_URL@' '@PWSH_SHA@' "$dl\pwsh.msi"
 Install-Package "$system\msiexec.exe" @('/i', "$dl\pwsh.msi", '/qn', '/norestart', 'ADD_PATH=1')
+Write-Output '== Neovim @NVIM_VERSION@ (Scenario D)'
+Get-Pinned '@NVIM_URL@' '@NVIM_SHA@' "$dl\nvim.zip"
+Invoke-Native "$system\tar.exe" @('-xf', "$dl\nvim.zip", '-C', $dl)
+if (-not (Test-Path -LiteralPath "$dl\nvim-win64\bin\nvim.exe" -PathType Leaf)) { throw 'the Neovim archive has no nvim-win64\bin\nvim.exe' }
+# A copy, not a move: the new files take the permissions of Program Files.
+Copy-Item -LiteralPath "$dl\nvim-win64" -Destination 'C:\Program Files\Neovim' -Recurse
+Add-MachinePath 'C:\Program Files\Neovim\bin'
+Write-Output '== Python @PYTHON_VERSION@ (Scenario E)'
+Get-Pinned '@PYTHON_URL@' '@PYTHON_SHA@' "$dl\python.exe"
+Install-Package "$dl\python.exe" @PYTHON_ARGS@
 Write-Output '== Visual Studio Build Tools @VS_VERSION@ (MSVC x64 and ARM64, Windows SDK)'
 Get-Pinned '@VS_URL@' '@VS_SHA@' "$dl\vs_buildtools.exe"
 Install-Package "$dl\vs_buildtools.exe" @VS_ARGS@
@@ -1987,6 +2205,8 @@ Invoke-Native 'C:\Program Files\Amazon\AWSCLIV2\aws.exe' @('--version')
 Invoke-Native 'C:\Program Files\Git\cmd\git.exe' @('--version')
 Invoke-Native 'C:\Program Files\PowerShell\7\pwsh.exe' @('--version')
 Invoke-Native 'C:\Program Files\Git\bin\bash.exe' @('--version')
+Assert-Version 'C:\Program Files\Neovim\bin\nvim.exe' 'NVIM v@NVIM_VERSION@'
+Assert-Version '@PYTHON_HOME@\python.exe' 'Python @PYTHON_VERSION@'
 Invoke-Native "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" @('-products', '*', '-property', 'installationVersion')
 Invoke-Native "$cargoBin\rustup.exe" @('target', 'list', '--installed')
 Write-Output '== standard user console-runner (no administrator rights)'
@@ -2340,6 +2560,18 @@ foreach ($target in 'C:\rust\cargo\bin\cargo.exe', 'C:\rust\cargo\config.toml', 
 foreach ($target in 'C:\.cargo\config.toml', 'C:\rust\cargo\bin\cargo-console-check.exe', 'C:\rust\rustup\console-check.txt') {
   try { [System.IO.File]::WriteAllText($target, ''); Note "toolchain: create $target ALLOWED" } catch { Note "toolchain: create $target refused" }
 }
+# The scenario tools, found the way a shell session of the user finds them: Neovim and Python
+# by name on the machine Path, Git Bash at its fixed location (where Console's bash profile
+# looks for it).
+$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+foreach ($tool in @(@('nvim', 'nvim'), @('python', 'python'), @('bash', 'C:\Program Files\Git\bin\bash.exe'))) {
+  try {
+    $lines = @(& $tool[1] --version 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $found = Get-Command $tool[1] -CommandType Application | Select-Object -First 1
+    Note "tool $($tool[0]): $($lines[0])"
+    Note "tool $($tool[0]) at: $($found.Source)"
+  } catch { Note "tool $($tool[0]): failed: $_" }
+}
 # For the log only: what the logon gave this task.
 Note "logon environment: USERPROFILE=$env:USERPROFILE APPDATA=$env:APPDATA LOCALAPPDATA=$env:LOCALAPPDATA USERDOMAIN=$env:USERDOMAIN"
 '@
@@ -2355,6 +2587,10 @@ Test-Report 'run directory: create refused' 'console-runner can create a file ne
 Test-Report 'toolchain: cargo cache writable' 'console-runner cannot write the cargo cache'
 if ($report -match '^toolchain: .* ALLOWED$') { throw ('console-runner can change the toolchain: ' + (@($report -match '^toolchain: .* ALLOWED$') -join '; ')) }
 Write-Output ('ok: console-runner can neither rename, write, nor add to what runs execute and read ({0} attempts refused)' -f @($report -match '^toolchain: .* refused$').Count)
+Test-Report 'tool nvim: NVIM v@NVIM_VERSION@' 'console-runner does not find Neovim @NVIM_VERSION@ by name'
+Test-Report 'tool python: Python @PYTHON_VERSION@' 'console-runner does not find Python @PYTHON_VERSION@ by name'
+if (-not ($report -like 'tool bash: GNU bash, version *')) { throw 'console-runner cannot run Git Bash' }
+Write-Output "ok: $(@($report -like 'tool bash: *')[0])"
 $text = [System.Text.Encoding]::UTF8.GetString((Read-RunFile $runFile 0))
 $runFile.Dispose()
 $reportFile.Dispose()
@@ -2427,6 +2663,38 @@ foreach ($root in @($devCache, 'C:\rust\rustup', $cargoBin, 'C:\rust\cargo\confi
 }
 if (($machinePath | ForEach-Object { $_.Trim().TrimEnd('\') }) -contains $cargoBin) { $unsafe += "$cargoBin on the machine Path" }
 if ($unsafe.Count -gt 0) { throw ('owned or writable by console-runner or its groups: ' + ($unsafe -join ', ')) }
+Write-Output '== hydration at boot: the files runs start first, read once in the background (task console-hydrate, SYSTEM)'
+# SYSTEM reads only trees console-runner cannot write: each one is checked, entry by entry, and
+# one console-runner could write is left out (with the reason in this log).
+$hydrateTrees = @()
+foreach ($tree in @HYDRATE_TREES@) {
+  $path = [Environment]::ExpandEnvironmentVariables($tree)
+  if (-not (Test-Path -LiteralPath $path)) { Write-Output "not hydrated: $path does not exist"; continue }
+  $found = @(Find-Writable $path)
+  if ($found.Count -gt 0) { Write-Output ("not hydrated: console-runner can write in {0}: {1}" -f $path, (@($found | Select-Object -First 3) -join ', ')); continue }
+  $hydrateTrees += $tree
+  Write-Output "hydrated at boot: $path"
+}
+$hydrateBody = @'
+@HYDRATE@
+'@
+$treeList = '$trees = @(' + (@($hydrateTrees | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ', ') + ')'
+Set-Content -LiteralPath 'C:\console\hydrate.ps1' -Value ($treeList + "`r`n" + $hydrateBody) -Encoding UTF8
+$action = New-ScheduledTaskAction -Execute $powershell -Argument '-NoProfile -NonInteractive -File C:\console\hydrate.ps1'
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 60) -MultipleInstances IgnoreNew -Priority 7
+Register-ScheduledTask -TaskName 'console-hydrate' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+# Once now, as a check: the files are local on this instance, so it is quick.
+Remove-Item -LiteralPath 'C:\console\hydrate.log' -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName 'console-hydrate'
+$deadline = (Get-Date).AddMinutes(20)
+do {
+  Start-Sleep -Seconds 5
+  $hydrateLog = @(Get-Content -LiteralPath 'C:\console\hydrate.log' -ErrorAction SilentlyContinue)
+} until (($hydrateLog -match '^done: ') -or (Get-Date) -gt $deadline)
+$hydrateLog
+if (-not ($hydrateLog -match '^done: ')) { throw ('the hydration task did not finish; task result 0x{0:X8}' -f (Get-ScheduledTaskInfo -TaskName 'console-hydrate').LastTaskResult) }
+if ($hydrateLog -match '^error: ') { throw 'the hydration task reported an error' }
+Remove-Item -LiteralPath 'C:\console\hydrate.log'
 Write-Output '== console-runner: no process and no scheduled task in the image'
 $left = @(Stop-Runner)
 if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
@@ -2986,6 +3254,11 @@ mod tests {
         let job = windows_job(false, &["nextest", "run"]);
         let windows_bake = bake(Os::Windows, &toolchain(), &source());
         let windows_data = user_data(Os::Windows, true);
+        let trial_job = trial::job(&trial::TrialJob {
+            run_id: "20261119-101500-ab12",
+            bucket: "b",
+            timeout_minutes: 120,
+        });
         let data = windows_data
             .strip_prefix("<powershell>\n")
             .unwrap()
@@ -3003,6 +3276,13 @@ mod tests {
             ("bake-build.ps1", here_string(&windows_bake, "buildScript").to_string()),
             ("bake-check.ps1", here_string(&windows_bake, "checkScript").to_string()),
             ("bake-settings.ps1", here_string(&windows_bake, "settingsScript").to_string()),
+            (
+                "hydrate.ps1",
+                format!("$trees = @('C:\\x')\r\n{}", here_string(&windows_bake, "hydrateBody")),
+            ),
+            ("trial-job.ps1", trial_job.clone()),
+            ("trial-body.ps1", here_string(&trial_job, "body").to_string()),
+            ("read-kept.ps1", read_kept("20261119-101500-ab12")),
         ];
         for (name, text) in scripts {
             let path = dir.path().join(name);
@@ -3823,7 +4103,7 @@ mod tests {
             let pins = pins::for_os(os);
             let mut all =
                 vec![pins.aws_cli, pins.rustup_init, pins.nextest, pins.deny, pins.sccache];
-            all.extend(pins.windows.into_iter().flatten());
+            all.extend(pins.windows.iter().flat_map(pins::WindowsPins::all));
             for d in all {
                 assert!(script.contains(d.url), "{os:?}: {}", d.url);
                 assert!(script.contains(d.sha256), "{os:?}: {}", d.name);
@@ -3851,11 +4131,140 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_image_has_the_scenario_tools_checked_as_system_and_as_the_runner() {
+        let script = bake(Os::Windows, &toolchain(), &source());
+        let pins::WindowsPins { neovim, python, .. } = pins::for_os(Os::Windows).windows.unwrap();
+        // Installed by SYSTEM from the pinned downloads; Neovim and Python on the machine Path.
+        assert!(script.contains(&format!(
+            "Get-Pinned '{}' '{}' \"$dl\\nvim.zip\"",
+            neovim.url, neovim.sha256
+        )));
+        assert!(script.contains(&format!(
+            "Get-Pinned '{}' '{}' \"$dl\\python.exe\"",
+            python.url, python.sha256
+        )));
+        assert!(script.contains("Copy-Item -LiteralPath \"$dl\\nvim-win64\" -Destination 'C:\\Program Files\\Neovim' -Recurse"));
+        assert!(script.contains("Add-MachinePath 'C:\\Program Files\\Neovim\\bin'"));
+        assert!(script.contains("[Microsoft.Win32.RegistryValueKind]::ExpandString"));
+        assert!(script.contains("Install-Package \"$dl\\python.exe\" @('/quiet', 'InstallAllUsers=1', 'PrependPath=1', 'Include_launcher=0'"));
+        // Each one's version, as SYSTEM by full path ...
+        assert!(script.contains(&format!(
+            "Assert-Version 'C:\\Program Files\\Neovim\\bin\\nvim.exe' 'NVIM v{}'",
+            neovim.version
+        )));
+        assert!(script.contains(&format!(
+            "Assert-Version 'C:\\Program Files\\Python314\\python.exe' 'Python {}'",
+            python.version
+        )));
+        assert!(
+            script.contains("Invoke-Native 'C:\\Program Files\\Git\\bin\\bash.exe' @('--version')")
+        );
+        // ... and as console-runner, by name on the machine Path (Git Bash at its location).
+        let check = here_string(&script, "checkScript");
+        assert!(
+            check.contains("$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')")
+        );
+        assert!(check.contains(
+            "@(@('nvim', 'nvim'), @('python', 'python'), @('bash', 'C:\\Program Files\\Git\\bin\\bash.exe'))"
+        ));
+        assert!(script.contains(&format!("Test-Report 'tool nvim: NVIM v{}'", neovim.version)));
+        assert!(script.contains(&format!("Test-Report 'tool python: Python {}'", python.version)));
+        assert!(script.contains(
+            "if (-not ($report -like 'tool bash: GNU bash, version *')) { throw 'console-runner cannot run Git Bash' }"
+        ));
+        // The machine Path's entries, the new ones included, are checked for writability.
+        let installs = script.find("Add-MachinePath 'C:\\Program Files\\Neovim\\bin'").unwrap();
+        let path_check = script
+            .find("$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')")
+            .unwrap();
+        assert!(installs < path_check);
+    }
+
+    #[test]
+    fn hydration_reads_only_checked_trees_at_boot_in_the_background_as_system() {
+        let trees = hydrate_trees();
+        // What a shell starts first, then the toolchain, Git, Neovim, Python, and last the
+        // largest and least used tree (the other Windows PowerShell modules).
+        assert_eq!(trees[0], r"%SystemRoot%\System32\WindowsPowerShell");
+        assert_eq!(trees[2], r"C:\Program Files\WindowsPowerShell\Modules\PSReadLine");
+        assert_eq!(trees[3], r"C:\Program Files\PowerShell");
+        assert_eq!(trees.last().unwrap(), r"C:\Program Files\WindowsPowerShell");
+        for tree in [
+            r"C:\rust\rustup",
+            r"C:\rust\cargo\bin",
+            r"C:\Program Files\Git",
+            r"C:\Program Files\Neovim",
+            r"C:\Program Files\Python314",
+        ] {
+            assert!(trees.iter().any(|t| t == tree), "{tree}");
+        }
+        // Never what console-runner can write: not its cargo caches, not the runs, not profiles.
+        for tree in &trees {
+            assert!(!tree.starts_with(r"C:\r") || tree.starts_with(r"C:\rust\"), "{tree}");
+            assert!(
+                !tree.contains(r"C:\rust\cargo\registry") && !tree.contains(r"C:\rust\cargo\git")
+            );
+            assert!(!tree.contains(r"C:\Users"), "{tree}");
+        }
+        let script = bake(Os::Windows, &toolchain(), &source());
+        no_placeholder_left(&script);
+        // Each tree is checked entry by entry and left out if console-runner could write in it.
+        let section = script.split("== hydration at boot").nth(1).unwrap();
+        let section = section.split("== console-runner: no process").next().unwrap();
+        assert!(section.contains("$found = @(Find-Writable $path)"));
+        assert!(section.contains("if ($found.Count -gt 0) { Write-Output (\"not hydrated:"));
+        assert!(section.contains(&format!("foreach ($tree in {}) {{", ps_array(&trees))));
+        // A SYSTEM task at every startup, below-normal priority, its script in C:\console.
+        assert!(section.contains("New-ScheduledTaskTrigger -AtStartup"));
+        assert!(section.contains("-User 'SYSTEM' -RunLevel Highest"));
+        assert!(section.contains("-Priority 7"));
+        assert!(section.contains("Set-Content -LiteralPath 'C:\\console\\hydrate.ps1'"));
+        // Run once in the bake as a check; its log must end with done and hold no error.
+        assert!(section.contains("Start-ScheduledTask -TaskName 'console-hydrate'"));
+        assert!(section.contains("if (-not ($hydrateLog -match '^done: ')) { throw"));
+        // The hydration only reads: files opened for reading, links skipped, its log the only
+        // file it writes.
+        let body = here_string(&script, "hydrateBody");
+        let readers = [("HYDRATE_READERS", HYDRATE_READERS.to_string())];
+        assert_eq!(body.trim_end(), fill(HYDRATE, &readers).trim_end());
+        assert!(body.contains(&format!("CreateRunspacePool(1, {HYDRATE_READERS})")));
+        assert!(HYDRATE.contains("[IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete'"));
+        assert!(
+            HYDRATE
+                .contains("if ($attributes -band [IO.FileAttributes]::ReparsePoint) { continue }")
+        );
+        assert_eq!(HYDRATE.matches("FileStream(").count(), 1);
+        let writes: Vec<&str> = HYDRATE
+            .lines()
+            .filter(|l| l.contains("WriteAllText") || l.contains("AppendAllText"))
+            .collect();
+        assert!(writes.iter().all(|l| l.contains("($log,")), "{writes:?}");
+        for verb in [
+            "Remove-Item",
+            "Set-Content",
+            "Copy-Item",
+            "Move-Item",
+            "icacls",
+            "New-Item",
+            "Delete(",
+        ] {
+            assert!(!HYDRATE.contains(verb), "{verb}");
+        }
+        // No job waits for it.
+        for job in [windows_job(false, &["check"]), desktop_job()] {
+            assert!(!job.contains("hydrate"));
+        }
+    }
+
+    #[test]
     fn no_script_overrides_the_execution_policy_or_encodes_itself() {
         let cargo = args(&["check"]);
-        let mut scripts = vec![];
-        scripts.push(desktop_probe());
-        scripts.push(desktop_job());
+        let mut scripts = vec![
+            desktop_probe(),
+            desktop_job(),
+            trial::job(&trial::TrialJob { run_id: "r", bucket: "b", timeout_minutes: 90 }),
+            read_kept("r"),
+        ];
         for os in Os::ALL {
             scripts.push(user_data(os, false));
             scripts.push(user_data(os, true));

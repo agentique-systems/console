@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn bad_ids_become_invalid_request() {
         let err: RemoteError =
-            console_domain::ResourceId::from_bytes(&[1, 2, 3]).unwrap_err().into();
+            console_domain::DocumentId::from_bytes(&[1, 2, 3]).unwrap_err().into();
         assert_eq!(err.code, pb::ErrorCode::InvalidRequest);
     }
 }

@@ -10,8 +10,6 @@ syntax = "proto3";
 
 package console.v1;
 
-import "console/v1/session.proto";
-
 // ---------------------------------------------------------------------------
 // Handshake
 // ---------------------------------------------------------------------------
@@ -189,18 +187,8 @@ message ToyDestroyResponse {}
 message ClientFrame {
   // Chosen by the client, non-zero, unique per connection. The reply echoes it.
   uint64 request_id = 1;
-  // Idempotency key for mutating requests: a 16-byte UUID, or empty (spec §6.5).
-  //
-  // Rule (C-1.5). It applies to `session_create`, `session_input`, and `session_terminate`;
-  // other requests ignore it. The daemon remembers the outcome of a request that carried a
-  // key (at least the 1,024 most recent keys, for at least 60 seconds each, across
-  // connections of the same daemon process). A request that repeats a remembered key is not
-  // carried out again: it gets the remembered reply (for `session_create`, the session that
-  // was created, as it is now; for `session_input`, the same `input_seq`). A repeated key on
-  // another kind of request, or with another session id, is ERROR_CODE_INVALID_REQUEST. A
-  // key of another length than 0 or 16 bytes is ERROR_CODE_INVALID_REQUEST. A client that
-  // retries after a lost connection therefore never starts a second shell and never types
-  // its input twice.
+  // Idempotency key of the v1 session requests (C-1.5), which are deleted (salvage S12); every
+  // remaining request ignores it.
   bytes operation_id = 2;
 
   oneof body {
@@ -214,19 +202,13 @@ message ClientFrame {
     ToyBumpRequest toy_bump = 102;
     ToySubscribeRequest toy_subscribe = 103;
     ToyDestroyRequest toy_destroy = 104;
-
-    SessionCreateRequest session_create = 200;
-    SessionListRequest session_list = 201;
-    SessionInputRequest session_input = 202;
-    SessionResizeRequest session_resize = 203;
-    SessionTerminateRequest session_terminate = 204;
-    SessionSubscribeRequest session_subscribe = 205;
-
-    DocumentSubscribeRequest document_subscribe = 220;
-    DocumentSetWindowRequest document_set_window = 221;
-    DocumentUnsubscribeRequest document_unsubscribe = 222;
-    BlockRowsRequest block_rows = 223;
   }
+
+  // The v1 terminal session and block document requests (session.proto, deleted in salvage S12).
+  reserved 200 to 205, 220 to 223;
+  reserved "session_create", "session_list", "session_input", "session_resize",
+      "session_terminate", "session_subscribe", "document_subscribe", "document_set_window",
+      "document_unsubscribe", "block_rows";
 }
 
 // Every daemon -> client frame.
@@ -247,19 +229,12 @@ message ServerFrame {
     ToySubscribeResponse toy_subscribe = 103;
     ToyDestroyResponse toy_destroy = 104;
     ToyEvent toy_event = 105;
-
-    SessionCreateResponse session_create = 200;
-    SessionListResponse session_list = 201;
-    SessionInputResponse session_input = 202;
-    SessionResizeResponse session_resize = 203;
-    SessionTerminateResponse session_terminate = 204;
-    SessionSubscribeResponse session_subscribe = 205;
-    SessionEvent session_event = 206;
-
-    DocumentSubscribeResponse document_subscribe = 220;
-    DocumentSetWindowResponse document_set_window = 221;
-    DocumentUnsubscribeResponse document_unsubscribe = 222;
-    BlockRowsResponse block_rows = 223;
-    DocumentDelta document_delta = 224;
   }
+
+  // The v1 terminal session and block document replies and events (session.proto, deleted in
+  // salvage S12).
+  reserved 200 to 206, 220 to 224;
+  reserved "session_create", "session_list", "session_input", "session_resize",
+      "session_terminate", "session_subscribe", "session_event", "document_subscribe",
+      "document_set_window", "document_unsubscribe", "block_rows", "document_delta";
 }

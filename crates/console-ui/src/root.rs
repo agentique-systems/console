@@ -88,16 +88,18 @@ impl RootView {
     ///
     /// With a `connection` the view shows what that entity knows and is redrawn when it
     /// changes, and only then (spec §1.5 M-09); its pane shows the notebook the daemon
-    /// places there. Without one the window is offline and the pane empty.
+    /// places there. Without one the window is offline and the pane empty. The pane's input
+    /// editor has the keyboard focus in `window`.
     #[must_use]
     pub fn new(
         channel: Channel,
         connection: Option<Entity<DaemonConnection>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let connection_changed =
             connection.as_ref().map(|connection| cx.observe(connection, |_, _, cx| cx.notify()));
-        let pane = cx.new(|cx| NotebookPane::new(connection.clone(), cx));
+        let pane = cx.new(|cx| NotebookPane::new(connection.clone(), window, cx));
         Self {
             channel,
             connection,

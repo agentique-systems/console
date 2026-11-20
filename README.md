@@ -87,6 +87,25 @@ cargo run -p console -- --channel dev                  # the application
 The window shows the empty workspace list and, at the bottom, "Daemon: connected". (`console
 daemon status` does not exist yet, spec F-044.)
 
+## Try a build
+
+With access to the project's EC2 build farm ([`docs/infra/remote.md`](docs/infra/remote.md)),
+one command makes a Windows build to try without building anything on your PC:
+
+```sh
+cargo xtask remote try
+```
+
+It builds `console`, `consoled`, and `console-host` in release mode from your committed `HEAD`
+on a build machine of its own (no compiler cache), packages them with the pinned ConPTY pair
+and the Visual C++ runtime they need, and downloads the package to
+`%LOCALAPPDATA%\console-dev\try\<run>\`, checking every file against the SHA-256 list that
+build machine reported through AWS Systems Manager. It starts nothing. The folder's
+`README.txt` says what the build is and gives the lines to start it, to stop everything it
+started, and to remove it. Started with that line, a trial build uses a release channel of
+its own (`try-<run>`) and keeps its data in its own folder, so it never touches another
+Console or your `dev` instance; started any other way (a double-click), it runs on `stable`.
+
 ## The gate
 
 `cargo xtask ci` is the gate. It runs these steps in this order; every step runs even when an
@@ -114,7 +133,7 @@ fix each kind of violation):
 - OS-specific `cfg` only in the adapter crates (`console-platform`, `console-pty`,
   `console-wsl`) and the GPUI glue (spec §11.1 rule 4);
 - the crate dependency direction of spec §12 (domain and protocol crates have no GPUI and
-  no I/O; the pure crates `console-blocks`, `console-input`, and `console-render` have no
+  no I/O; the pure crates `console-text` and `console-document-view` have no
   GPUI and no Tokio; daemon crates have no GPUI; GUI crates have no PTY, store, or VT library);
 - no `todo!()`, no untagged `unimplemented!()`, and no `#[ignore]` without a
   `// STATUS: <reason>` comment.

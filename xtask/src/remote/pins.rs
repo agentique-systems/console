@@ -1,8 +1,9 @@
 //! Every tool a builder image downloads, pinned by version and SHA-256.
 //!
 //! Sources of the hashes: the SHA-256 digests GitHub records for release assets (nextest,
-//! cargo-deny, sccache, PowerShell, Git for Windows), the `.sha256` files rustup publishes, the
-//! hash segment of Microsoft's fixed-version Build Tools download URL (verified by hashing the
+//! cargo-deny, sccache, PowerShell, Git for Windows, Neovim), the SHA-256 python.org publishes
+//! for each release file (its downloads API), the `.sha256` files rustup publishes, the hash
+//! segment of Microsoft's fixed-version Build Tools download URL (verified by hashing the
 //! file), and, for the AWS CLI (which publishes no hashes), the hash of the file downloaded
 //! over TLS from `awscli.amazonaws.com`. A mismatch fails the image build.
 //!
@@ -36,9 +37,40 @@ pub struct Pins {
     pub deny: Download,
     /// `sccache` (tar.gz).
     pub sccache: Download,
-    /// Windows only: Git for Windows, PowerShell 7, and the Visual Studio Build Tools
-    /// bootstrapper of a fixed version.
-    pub windows: Option<[Download; 3]>,
+    /// Windows only: the tools only the Windows image has.
+    pub windows: Option<WindowsPins>,
+}
+
+/// The downloads only the Windows image has.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowsPins {
+    /// Git for Windows, with Git Bash (the bash of Scenarios F and G, spec §18).
+    pub git: Download,
+    /// PowerShell 7 (MSI).
+    pub pwsh: Download,
+    /// The Visual Studio Build Tools bootstrapper of a fixed version.
+    pub vs: Download,
+    /// Neovim (zip), for Scenario D (spec §18: `nvim notes.txt`).
+    pub neovim: Download,
+    /// Python 3 (python.org's installer), for Scenario E (spec §18: `python`).
+    pub python: Download,
+}
+
+#[cfg(test)]
+impl WindowsPins {
+    /// Every download, in the order the bake installs them.
+    pub fn all(&self) -> [Download; 5] {
+        [self.git, self.pwsh, self.vs, self.neovim, self.python]
+    }
+}
+
+/// Where python.org's installer puts Python `version` for all users:
+/// `C:\Program Files\Python<major><minor>` (`3.14.10` → `Python314`).
+pub fn python_home(version: &str) -> String {
+    let mut parts = version.split('.');
+    let major = parts.next().unwrap_or_default();
+    let minor = parts.next().unwrap_or_default();
+    format!(r"C:\Program Files\Python{major}{minor}")
 }
 
 /// The pins for `os`.
@@ -141,32 +173,75 @@ pub fn for_os(os: Os) -> Pins {
                 url: "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-pc-windows-msvc.tar.gz",
                 sha256: "130e4f8eb672e76590e9993c2ab890c4763b88238577bb11d8062158c7698353",
             },
-            windows: Some([
-                Download {
+            windows: Some(WindowsPins {
+                git: Download {
                     name: "Git for Windows",
                     version: "2.56.0.windows.4",
                     url: "https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.4/Git-2.56.0.4-64-bit.exe",
                     sha256: "4961a4a8cc778d8b6e00a5819e5fe4d078b754555aff7aedc2d77a5d74c2de80",
                 },
-                Download {
+                pwsh: Download {
                     name: "PowerShell",
                     version: "7.6.9",
                     url: "https://github.com/PowerShell/PowerShell/releases/download/v7.6.9/PowerShell-7.6.9-win-x64.msi",
                     sha256: "50d33c7494aaf82b987cfd4de3f232d04f91fdd4c0deeca8a669cced3e7cf8f9",
                 },
-                Download {
+                vs: Download {
                     name: "Visual Studio Build Tools",
                     version: "17.14.44",
                     url: "https://download.visualstudio.microsoft.com/download/pr/6bd63d7f-1818-4e03-a552-9feb11496c19/5dc747350fb0589f908915c7b5fa52ec22d22b37ae2e5f4964d83519667498b2/vs_BuildTools.exe",
                     sha256: "5dc747350fb0589f908915c7b5fa52ec22d22b37ae2e5f4964d83519667498b2",
                 },
-            ]),
+                neovim: Download {
+                    name: "Neovim",
+                    version: "0.12.6",
+                    url: "https://github.com/neovim/neovim/releases/download/v0.12.6/nvim-win64.zip",
+                    sha256: "4e12b7103b601ffc8f25954b4da100f339faa73dccb69a5b135e897fa3d893ed",
+                },
+                python: Download {
+                    name: "Python",
+                    version: "3.14.10",
+                    url: "https://www.python.org/ftp/python/3.14.10/python-3.14.10-amd64.exe",
+                    sha256: "92480239264744fe0386a1bd8275786fefa126e3129e56a68e22b52c73329965",
+                },
+            }),
         },
     }
 }
 
+/// The Visual C++ runtime's redistributable files of the pinned Build Tools, below the Build
+/// Tools' installation directory (a trial build ships from here what its programs import).
+pub const VC_REDIST: &str = r"VC\Redist\MSVC\14.44.35112\x64\Microsoft.VC143.CRT";
+
+/// The libraries of [`VC_REDIST`] a trial build may ship, lower case, with their SHA-256 (read
+/// with `sha256sum` on a builder of the image with the pinned Build Tools, run
+/// 20261120-011859-fc66); the build and the download both check them.
+pub const VC_RUNTIME: &[(&str, &str)] = &[
+    ("concrt140.dll", "2405355f0a58067b258f8df33c327e3a3d716eaac5a3a5aebb757842d85bd376"),
+    ("msvcp140.dll", "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"),
+    ("msvcp140_1.dll", "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d"),
+    ("msvcp140_2.dll", "3ea06f0ee098b4823cb79599df3780e7f23cce52c19aac31d2a0d47efe33a5e9"),
+    (
+        "msvcp140_atomic_wait.dll",
+        "640b2aefced484d0368eea5bdd06addd0658a3a70a49256e560d6923b404a479",
+    ),
+    (
+        "msvcp140_codecvt_ids.dll",
+        "f2069a52880ec885ee7f0511186100eb7fada0411a2b4948fafea7735b878a18",
+    ),
+    ("vccorlib140.dll", "19839407c3fdbc824e5bce189bf68ddf8097f12ec28b757797ffa0415c144ddd"),
+    ("vcruntime140.dll", "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"),
+    ("vcruntime140_1.dll", "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"),
+    (
+        "vcruntime140_threads.dll",
+        "219915cf20822f34d5e7c1fdd4e21ae7f3396881096c51036225fb8f84b47afa",
+    ),
+];
+
 /// The Visual Studio Build Tools workloads of the Windows image: the MSVC x64 and ARM64
 /// compilers and a Windows 11 SDK (targets `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`).
+/// The compilers bring `dumpbin` and the Visual C++ runtime's redistributable files, which a
+/// trial build lists and ships (`remote try`).
 pub const VS_COMPONENTS: &[&str] = &[
     "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
     "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
@@ -180,8 +255,26 @@ mod tests {
     fn all(os: Os) -> Vec<Download> {
         let p = for_os(os);
         let mut list = vec![p.aws_cli, p.rustup_init, p.nextest, p.deny, p.sccache];
-        list.extend(p.windows.into_iter().flatten());
+        list.extend(p.windows.iter().flat_map(WindowsPins::all));
         list
+    }
+
+    #[test]
+    fn the_windows_image_has_the_scenario_tools_for_x64() {
+        let windows = for_os(Os::Windows).windows.unwrap();
+        // Scenario D (nvim), E (python), F and G (Git Bash).
+        assert!(windows.neovim.url.ends_with("/nvim-win64.zip"));
+        assert!(
+            windows.python.url.ends_with(&format!("python-{}-amd64.exe", windows.python.version))
+        );
+        assert!(windows.git.url.ends_with("-64-bit.exe"));
+        assert_eq!(python_home(windows.python.version), r"C:\Program Files\Python314");
+        assert_eq!(python_home("3.9.1"), r"C:\Program Files\Python39");
+        let names: Vec<&str> = windows.all().iter().map(|d| d.name).collect();
+        assert_eq!(
+            names,
+            ["Git for Windows", "PowerShell", "Visual Studio Build Tools", "Neovim", "Python"]
+        );
     }
 
     #[test]

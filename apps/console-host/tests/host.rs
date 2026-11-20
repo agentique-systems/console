@@ -437,7 +437,7 @@ fn a_host_asked_to_stop_ends_its_kernel_and_exits() {
     let channel = unique_channel("stop");
     let identity = common::identity(&channel);
     let kernel_session = KernelSessionId::new();
-    let options = HostOptions { channel, kernel_session, registry_dir: dir.path().join("hosts") };
+    let options = HostOptions::new(channel, kernel_session, dir.path().join("hosts"));
     let (stop, shutdown) = tokio::sync::mpsc::unbounded_channel();
     let host = std::thread::spawn(move || console_host::run(&options, shutdown));
     runtime().block_on(async {

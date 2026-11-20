@@ -11,13 +11,12 @@
 //! The crate is runtime-agnostic: the daemon, the session hosts, the GUI, and the CLI drive the
 //! same sans-I/O codec and handshake functions (spec §14.3).
 //!
-//! The modules [`pb`], [`convert`], [`error`], and [`handshake`] and the [`capability`]
-//! constants carry the `console.v1` protocol, which is not part of the spec §6.3 and §7
-//! protocols; new code does not use them.
+//! The modules [`pb`], [`error`], and [`handshake`] and the [`capability`] constants carry
+//! the `console.v1` protocol, which is not part of the spec §6.3 and §7 protocols; new code does
+//! not use them.
 
 pub mod client;
 pub mod common;
-pub mod convert;
 pub mod endpoint;
 pub mod error;
 pub mod frame;
@@ -60,12 +59,11 @@ mod wire {
 pub mod capability {
     /// The M0 toy resource (removed once terminal sessions exist).
     pub const TOY: &str = "toy.v1";
-    /// Terminal sessions and content documents (`session.proto`). Unstable until the
-    /// Milestone 2 exit, hence `v0`.
+    /// The v1 terminal sessions and block documents. Their messages are deleted (salvage S12);
+    /// the string stays only as a handshake capability.
     pub const SESSIONS: &str = "sessions.v0";
 }
 
-pub use convert::ConvertError;
 pub use endpoint::{Channel, ChannelError};
 pub use error::RemoteError;
 pub use frame::{DEFAULT_MAX_FRAME_LEN, FrameCodec, FrameError, STREAM_FRAME_TARGET_LEN};

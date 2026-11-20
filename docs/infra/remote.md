@@ -41,10 +41,11 @@ shared `xtask.exe`.
 | `remote setup` | Creates or verifies the bucket, the IAM role, instance profile, and agent policy, the security group, the log group (and the region's default VPC if it has none). A second run prints `setup: nothing changed`. |
 | `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--desktop] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`; with `--desktop` also `screenshots/*.png`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below); with `--desktop` it runs in the standard user's desktop session on a Windows desktop builder (see "Desktop builders"). |
 | `remote fresh [--wp <id>] [--from <step>] [--until <step>] [--keep] [--instance <id>]` | The M0 fresh-machine check: the README's steps on a new Windows Server from the base image (see "Fresh machine"). Exits with the first failing step's status. |
+| `remote try [--wp <id>] [--timeout <min>]` | A trial build for the developer's PC: a Windows release build of `console`, `consoled`, and `console-host` from `HEAD` on a builder of its own, without the compiler cache, packaged and downloaded to `%LOCALAPPDATA%\console-dev\try\<run>\` with every file checked against the list SSM reports from that builder (see "Trial builds"). Runs nothing locally; exits with the build's status. |
 | `remote launch --os <os> [--lifetime <min>] [--wait]` | Starts an idle builder: pre-warm a Windows builder before a session, or test the self-destruct with a short lifetime (10 to 180 minutes). |
 | `remote status` | Every live resource tagged `Project=console`: instances (with their kind, `windows+desktop` for a desktop builder, and the runs holding them, or `unknown` when the leases cannot be read), volumes, spot requests, images (one current per OS) and snapshots, bucket size, log group size, and the free infrastructure (default VPC, security group, IAM role with its policies, instance profile, agent policy); estimated cost; and the line `summary: running instances: N, unattached volumes: N, open spot requests: N`. |
 | `remote sweep [--dry-run] [--all]` | Terminates idle builders (a builder whose leases cannot be read counts as busy); with `--all` (the kill switch) every builder, without reading anything from S3. Then cancels open spot requests, deletes unattached volumes, images older than the current one per OS with their snapshots (except an image a live builder runs from), and orphan snapshots, and verifies and prints the three counts. Fails if anything billable is left. |
-| `remote ami build\|list\|prune --os <os>` | Bakes an image from the checkout's `HEAD` (pinned tools and libraries, see below; refused with uncommitted changes), lists images, deregisters older images and deletes their snapshots, except an image a live builder (another agent's, say) still runs from, which a later `prune` or `sweep` removes. `build` ends with `prune`: one current image per OS replaces the previous one. |
+| `remote ami build\|list\|prune --os <os>` | Bakes an image from the checkout's `HEAD` (pinned tools and libraries, see below; refused with uncommitted changes), lists images, deregisters older images and deletes their snapshots, except an image a live builder (another agent's, say) still runs from, which a later `prune` or `sweep` removes. `build` ends with `prune`: one current image per OS replaces the previous one. A bake's ID, and the name of its image (`console-<os>-<bake ID>`), is the time plus a random part, so two bakes started in the same second do not collide. |
 | `remote prices [--os <os>] [--gpui]` | The candidate table (spot price per vCPU-hour, memory floor) and the choice per OS. |
 | `remote cost` | Month-to-date spend of the budget and its share of the limit. |
 
@@ -180,13 +181,15 @@ status. The timeout bounds both commands together.
   collected and uploaded by the user's own process, with `--no-follow-symlinks`. Linux root
   uploads only its own output directory (`/var/console/out-<run>`: log, status, cache
   statistics), which the user cannot write. Windows SYSTEM reads exactly two files of a run,
-  `job.log` and `exit-code`: it creates them in a directory of its own
+  `job.log` and `exit-code` (a trial build adds a third, its package list; see "Trial
+  builds"): it creates them in a directory of its own
   (`C:\console\runs\<run>`, where the user can create nothing) before the user has any access,
   with permissions that let `console-runner` read and write them but not delete, rename,
   re-permission, or own them, and reads them only through handles it opened then and keeps
   open without delete sharing, so a swapped name, hard link, or reparse point cannot redirect a
   read. The user's task uploads those two files to the bucket itself at its end; SYSTEM then
-  closes its handles and deletes the two files and their directory.
+  closes its handles and deletes the files and their directory (it keeps a trial's list, as
+  read through its handle, in `C:\console\kept\<run>`, which only SYSTEM may write).
 - **Programs and configuration root, SYSTEM, and later runs use.** Nothing root or SYSTEM runs
   or finds by name is the user's. Root's part of a Linux job and the guard use a fixed system
   PATH (`/opt/cargo/bin` is only in the build's PATH). The SYSTEM part of a Windows job, the
@@ -227,14 +230,31 @@ status. The timeout bounds both commands together.
 - **Caching.** `sccache` with the bucket's `cache/<os>/` prefix. Dependencies keep their paths
   (in `CARGO_HOME`) from run to run; each run's directory has a new path, so cache entries
   whose keys contain the workspace's path do not hit.
+- **Hydration at boot (Windows).** A builder's volume is restored from its image lazily: the
+  first read of each block is a network fetch, which made the first start of PowerShell 7 on a
+  new builder take 10 to 12 s (34 s for an interactive Windows PowerShell, M0-25). The image
+  has a SYSTEM task, `console-hydrate`, that runs at every boot at below-normal priority and
+  reads, once and in the background, six trees at a time, in this order: what a shell starts
+  first (Windows PowerShell, its engine assembly in the GAC, PSReadLine, PowerShell 7), the
+  Rust toolchain (`C:\rust\rustup`, `C:\rust\cargo\bin`), Git (with Git Bash), Neovim,
+  Python, and last the rest of `Program Files\WindowsPowerShell` (689 MiB in 4,019 files, the
+  largest tree). On a new builder PSReadLine was read 105 s after boot, PowerShell 7 377 s,
+  the toolchain 306 s, and the first start of PowerShell 7 took 2.0 to 2.6 s; the volume gives
+  a few MiB/s, so the rest takes longer (Git was not done 660 s after boot). It only reads (it
+  writes nothing but its log), follows no link, and reads only trees the bake checked, entry
+  by entry, that `console-runner` cannot write (one it could is left out, with a note in the
+  bake log; not the cargo caches, which the user writes). No run waits for it; its log is
+  `C:\console\hydrate.log` (per tree: files, MiB, seconds, and when it finished after boot),
+  which runs may read.
 - **JUnit.** If the checkout's `.config/nextest.toml` has no `junit` setting, the job adds
   `[profile.default.junit]` and `[profile.ci.junit]` with `path = "junit.xml"` to the throwaway
   clone (not to the repository).
 
 ### Threat model
 
-Builders are disposable and run only this project's own code: its checkouts, sent by its
-developers and agents. Within that, the farm protects:
+Builders are disposable and run this project's checkouts, sent by its developers and agents,
+and with them the build scripts and tests of hundreds of third-party crates (any of which a
+compromised release could turn against the farm). Within that, the farm protects:
 
 - **No escalation.** A run cannot gain root or SYSTEM rights: root and SYSTEM run nothing the
   user can write, read only the files described above and only in the way described, and never
@@ -245,8 +265,33 @@ developers and agents. Within that, the farm protects:
 - **The cloud account.** The instance role gives a run nothing beyond the two policies under
   [Builder permissions](#builder-permissions): it can read bundles and the compiler cache,
   write results and the compiler cache, and report to SSM and CloudWatch.
+- **Trial builds against every other run.** A trial package reaches a developer's PC, so
+  nothing of its integrity comes from what every builder's role may write (the bucket's
+  `results/`, which per-run scoping would close and which stays deferred, and the log group,
+  where any builder may put events in any stream). The list of the package's files with their
+  SHA-256 and the commit, and the build's exit code, come from SSM's own report
+  (`get-command-invocation`) of commands on the trial's builder; the client downloads only the
+  files on that list, each only if it is still the object it listed, and refuses any
+  difference (see "Trial builds"). The build runs on a builder launched for it, from the
+  commit's source and the image alone (no `sccache`, a new target directory), so nothing
+  another run put in the shared compiler cache or left on a reused builder goes into it.
+  This rests on two assumptions. First, AWS ties the agent's `ec2messages` and `ssmmessages`
+  calls (fetching a command, `SendReply` with its output and status) to the calling instance's
+  own credentials, so no builder can report output for another instance's command: every
+  builder's role holds those actions on `"*"` (they support no resource scoping), and the
+  instance identity of the credentials is what keeps one builder from answering for another.
+  Second, the trial builder is never reused: it is launched for the trial with
+  `ConsoleReuse=no` (no later run takes it) and terminated after it, so the only code that ever
+  ran on it as `console-runner` is the trial's own (`trial_launch`, tested).
 
 It does not protect:
+
+- **A trial build against its own builder.** The commit's own code and its dependencies'
+  build scripts run on the trial builder as `console-runner`, which writes the package and the
+  list: what they do there they could do on the developer's PC building the same commit, so a
+  trial build is as trustworthy as building that commit locally with the image's toolchain,
+  dependency sources, and pinned libraries, and no more. The ConPTY pair and the Visual C++
+  runtime are checked against their pins on the PC as well.
 
 - **A run's own results.** Code under test runs as the user that writes the run's log, exit
   code, JUnit, and screenshots, so it can falsify them. The exit status `remote run` reports
@@ -319,6 +364,64 @@ standard user `console-runner` is logged on to the console session by Winlogon's
   first, terminated by `sweep`. No process of a desktop run outlives it (the logoff); what the
   user's profile starts at logon runs in each fresh session (see the threat model).
 
+### Trial builds (Windows, `remote try`)
+
+A build the developer can try on their own PC, made by the farm and downloaded, never started
+by the command. `cargo xtask remote try [--wp <id>] [--timeout <min>]` (default 120 minutes;
+refused with uncommitted changes):
+
+- **The builder.** One of its own, launched for this build from the current Windows image, on
+  demand (the build runs for most of an hour), with the GPUI memory floor (32 GiB), tagged
+  `ConsoleReuse=no` and `Purpose=<wp>` (default `try`), terminated at the end: no earlier run
+  has used it. Cap, budget guard, guard, lease, and `sweep` apply as to every builder.
+- **The build.** The ordinary Windows job (run files, the user's password task, hygiene); its
+  work part (`scripts/trial.rs`) runs as `console-runner`: `cargo build --release --locked -p
+  console -p consoled -p console-host` in a fresh clone of the bundle, with **no compiler
+  cache** (no `sccache`; every `RUSTC_WRAPPER` variable cleared; the image's cargo
+  configuration is empty and read-only) and a **new target directory** (the job fails if it
+  exists). What reaches the PC is compiled from the commit's source and the image alone (the
+  toolchain, the dependency sources, and the pinned libraries: libghostty-vt, which
+  `console-terminal` links, and the ConPTY pair).
+- **The package.** `console.exe`, `consoled.exe`, `console-host.exe`; the pinned ConPTY pair at
+  `conpty\<version>\x64\` beside them, where a release build looks for it (spec §5.8 MUST 1);
+  and each Visual C++ runtime library a shipped file imports (`dumpbin /dependents`), from the
+  pinned Build Tools' redistributable files (`pins::VC_REDIST`), checked against its SHA-256 in
+  `pins::VC_RUNTIME`, its own imports checked in turn. Every other import must be on the
+  explicit list of Windows 10 22H2 libraries and API sets (`scripts::trial::WINDOWS_DLLS`), or
+  the build fails; a new name joins the list once it is confirmed on Windows 10 22H2.
+- **The list, through SSM.** The job writes the list of the package's files (`commit <id>`,
+  then `<sha256>  <path>` per file) into a third run file, which SYSTEM opened before the user
+  had any access, reads through its handle after the run, and keeps in `C:\console\kept\<run>`
+  (SYSTEM's). The client then sends a second, short command to the same builder that prints the
+  kept list, and reads it with `get-command-invocation` of that command on that instance: SSM's
+  own report, not the bucket or the log group, which every builder may write. The build's exit
+  code is likewise SSM's (the job's response code). The commit on the list must be the one the
+  client resolved before it made the bundle; the notes name that commit.
+- **The download.** The client lists `results/<run>/package/` first (`list-objects-v2`): plain
+  keys only, each with its size and ETag, at most 64 objects and 512 MiB, exactly the files on
+  the list. It downloads each listed key with `s3api get-object --if-match <its listed ETag>`
+  (S3 refuses an object replaced since the listing, so no more bytes arrive than the listing
+  showed; the size S3 reports and the size on disk must be the listed one) into
+  `try\.<run>.partial\` below the developer cache root
+  (`%LOCALAPPDATA%\console-dev`, or `CONSOLE_DEV_CACHE`) and checks the folder: exactly the
+  listed files, no links (a symbolic link or junction is refused), each with its listed
+  SHA-256, and nothing but the three programs, the ConPTY pair with the hashes of
+  `console_pty::pin`, and pinned runtime libraries. Then it writes `SHA256SUMS` (the list) and a
+  `README.txt` (what the build is, how to start it, how to stop everything it started with a
+  `Get-Process … | Stop-Process` line that matches only programs started from that folder, how
+  to remove it), and renames the folder to `try\<run>\`. A failed check deletes the folder,
+  retrying a few times, and names it if it stays; an interrupted command leaves at most the
+  `.partial` folder, never a `try\<run>\` that was not checked. The run's log, `job.log` (the
+  build, each file's imports, the list), and `summary.txt` are in `target/remote/<run>/` (for
+  reading only; nothing trusts them).
+- **Its own channel.** Started with the line `README.txt` and the summary give, the package
+  runs on the release channel `try-<run>` with `--data-dir <folder>\data`, so it has its own
+  endpoint, lock, and data (spec §6.8) and never touches another Console, a development
+  instance on the `dev` channel included. Started any other way (a double-click on
+  `console.exe`), it runs on `stable` with Console's default data folder; `README.txt` says so.
+- **Nothing runs locally.** The command uploads a bundle, downloads, hashes, and writes the
+  notes; it starts nothing of the package.
+
 ### Fresh machine (Windows, `remote fresh`)
 
 The M0 exit check (spec §17: a fresh Windows machine with the documented prerequisites can
@@ -366,10 +469,23 @@ The instance profile `console-builder-<region>` carries two policies, nothing el
 | OS | Base | Baked in |
 |---|---|---|
 | `linux-arm64`, `linux-x64` | Ubuntu 24.04 LTS (Canonical's SSM parameter) | build-essential, pkg-config, git, bash, zsh, fish, musl-tools, the cross C compiler for the other architecture (configured as its linker), GPUI's build dependencies (fontconfig, FreeType, Wayland, xkbcommon with X11, X11/XCB, the Vulkan loader and headers), AWS CLI, Rust from `rust-toolchain.toml` with its components and the §13.5 Linux and toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; libghostty-vt for `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` in `/opt/console-dev`; user `runner`; the guard |
-| `windows` | Latest Windows Server 2025 base (`ami-windows-latest`), SSM preinstalled | AWS CLI, Git for Windows (Git Bash), PowerShell 7, Visual Studio Build Tools (MSVC x64 and ARM64, Windows 11 SDK), Rust with `aarch64-pc-windows-msvc` and the toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; the pinned ConPTY pair and libghostty-vt for `x86_64-pc-windows-msvc` in `C:\console-dev`; user `console-runner` with the input methods and desktop settings above; the guard |
+| `windows` | Latest Windows Server 2025 base (`ami-windows-latest`), SSM preinstalled | AWS CLI, Git for Windows (Git Bash), PowerShell 7, Neovim and Python 3 on the machine Path (the programs of Scenarios D and E; Git Bash is that of F and G), Visual Studio Build Tools (MSVC x64 and ARM64, Windows 11 SDK), Rust with `aarch64-pc-windows-msvc` and the toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; the pinned ConPTY pair and libghostty-vt for `x86_64-pc-windows-msvc` in `C:\console-dev`; user `console-runner` with the input methods and desktop settings above; the guard; the hydration task |
 
 Every downloaded tool is pinned by version and SHA-256 in `xtask/src/remote/pins.rs`; a
 mismatch fails the bake. To update a tool, change its version, URL, and hash there and rebake.
+The Windows bake checks the scenario tools twice: their versions as SYSTEM by full path
+(`nvim --version`, `python --version`, Git Bash's `bash --version`), and as `console-runner`
+the way a shell session finds them (Neovim and Python by name on the machine Path, Git Bash at
+`C:\Program Files\Git\bin\bash.exe`). It then registers the hydration task, runs it once, and
+fails unless its log ends with `done`.
+
+**Checking a new Windows image as the runner.** A run on a builder of its own can show what a
+fresh builder gives the standard user, through cargo's runner setting (the program cargo starts
+a binary with) and Git Bash; the script may contain no quotes:
+
+```
+cargo xtask remote run --os windows --exclusive --wp <id> -- --config "target.x86_64-pc-windows-msvc.runner=['C:\Program Files\Git\bin\bash.exe', '-c', 'cat /proc/uptime; nvim --version | head -1; python --version; bash --version | head -1; time pwsh -NoProfile -NonInteractive -Command exit; cat /c/console/hydrate.log']" run -p xtask
+```
 The pinned libraries are built by the bake with the repository's own `cargo xtask conpty` and
 `cargo xtask vt` from the commit the image was baked from (tag `ConsoleCommit`): the same
 pinned downloads, SHA-256 checks, and build as on a developer's PC (pins in

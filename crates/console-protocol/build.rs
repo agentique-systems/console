@@ -8,7 +8,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let descriptors = protox::compile(
         [
             "console/v1/ipc.proto",
-            "console/v1/session.proto",
             "console/common/v1/common.proto",
             "console/client/v1/client.proto",
             "console/host/v1/host.proto",

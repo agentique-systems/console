@@ -233,7 +233,10 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
     let toolchain = Toolchain::parse(&toolchain_text)?;
     let infra = Infra::lookup(ctx)?;
     let commit = remote_run::head(ctx)?;
-    let run_id = format!("bake-{}", clock::compact(clock::now()));
+    // Time plus a random part: two bakes started in the same second get different bundles,
+    // results, and image names.
+    let id = clock::new_id();
+    let run_id = format!("bake-{id}");
     let dir = ctx.root.join("target").join("remote").join(&run_id);
     std::fs::create_dir_all(&dir)?;
     let (bundle, size) = remote_run::upload_bundle(ctx, &run_id, &dir)?;
@@ -266,7 +269,7 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
     // The lease tells `sweep` that the bake instance is busy; without it, do not bake at all.
     let held = lease::acquire(&store, &bake_instance.id, &run_id, clock::now(), ttl);
     let result = match &held {
-        Ok(Some(_)) => bake_on(ctx, os, &toolchain, &source, &bake_instance, started),
+        Ok(Some(_)) => bake_on(ctx, os, &toolchain, &source, &bake_instance, &id, started),
         Ok(None) => Err(anyhow::anyhow!("the new bake instance has no free lease")),
         Err(error) => Err(anyhow::anyhow!("cannot take the bake lease: {error:#}")),
     };
@@ -290,12 +293,19 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The name of the image a bake makes: `console-<os>-<bake ID>`. Image names are unique per
+/// account and region, so the name carries the bake ID's random part as well as its time.
+fn image_name(os: Os, bake_id: &str) -> String {
+    format!("console-{}-{bake_id}", os.name())
+}
+
 fn bake_on(
     ctx: &Ctx,
     os: Os,
     toolchain: &Toolchain,
     source: &Source<'_>,
     instance: &builder::Builder,
+    id: &str,
     started: Instant,
 ) -> anyhow::Result<String> {
     builder::wait_online(ctx, &instance.id, Duration::from_secs(20 * 60))?;
@@ -312,8 +322,7 @@ fn bake_on(
     }
     println!("bake: tools installed after {} min", started.elapsed().as_secs() / 60);
 
-    let now = clock::now();
-    let name = format!("console-{}-{}", os.name(), clock::compact(now));
+    let name = image_name(os, id);
     let tags = Tags::new("ami", None)
         .with(tags::OS_KEY, os.name())
         .with("ConsoleToolchain", &toolchain.channel)
@@ -354,6 +363,14 @@ fn bake_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bake_names_its_image_after_its_id_with_the_random_part() {
+        let id = clock::new_id();
+        let name = image_name(Os::Windows, &id);
+        assert_eq!(name, format!("console-windows-{id}"));
+        assert!(name.ends_with(&id[id.len() - 4..]), "{name}");
+    }
 
     #[test]
     fn prune_keeps_an_image_a_live_builder_runs_from() {

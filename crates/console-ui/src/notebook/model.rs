@@ -23,16 +23,16 @@
 //! # Heights
 //!
 //! Heights are integer layout units ([`UNITS_PER_PX`] per logical pixel). A cell is laid out
-//! as the document view counts it (`chrome + rows × row_height`), except where this pane draws
-//! more or less: a running run's live screen adds its rows below the output, and hidden output
-//! (kernel startup output, spec §4.4 item 7; output the user collapsed) takes none. Those
-//! heights are recorded with [`DocumentView::set_measured`] in each frame.
+//! as the document view counts it (`chrome + rows × row_height`). The view is told what this
+//! pane draws besides: a running run's live screen adds its rows below the output
+//! ([`DocumentView::set_extra_rows`]), and hidden output (kernel startup output, spec §4.4
+//! item 7; output the user collapsed) takes none ([`DocumentView::set_output_hidden`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use console_document_view::{
-    DocumentView, Layout, OutputRow, ScrollAnchor, ViewConfig, ViewportId, VisibleCell,
+    DocumentView, Layout, OutputRow, ScrollAnchor, ViewConfig, ViewportId,
 };
 use console_domain::document::{Cell, CellKind, CommandCell, Document, OutputCell, SystemNotice};
 use console_domain::env::ExecEnv;
@@ -180,17 +180,6 @@ struct Asked {
     awaiting_reset: BTreeSet<RunId>,
 }
 
-/// A height this pane recorded for a cell it lays out differently from the document view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Recorded {
-    /// The index revision it was recorded at.
-    revision: u64,
-    /// The height the document view counted, without the pane's own parts.
-    base: u64,
-    /// The height recorded.
-    total: u64,
-}
-
 /// The notebook of one pane: what the daemon said, the view of it, and what was asked for.
 pub struct NotebookModel {
     view: DocumentView,
@@ -200,18 +189,17 @@ pub struct NotebookModel {
     /// The kernel sessions of the placed surface, by ID.
     kernels: BTreeMap<KernelSessionId, KernelSessionInfo>,
     screens: BTreeMap<RunId, LiveScreen>,
-    /// The user's choice to hide a cell's output, or to show it; absent: the default
-    /// (kernel startup output is hidden, spec §4.4 item 7).
-    hidden: BTreeMap<CellId, bool>,
     /// Cells whose collapsed output the user expanded (spec §3.4 "show all").
     expanded: BTreeSet<CellId>,
-    /// Heights this pane recorded, by cell.
-    recorded: HashMap<CellId, Recorded>,
+    /// Cells the document view was given a live screen's rows for.
+    live_cells: BTreeSet<CellId>,
     /// Streams whose last fetch failed or came back empty, at the size they had then: not
     /// asked again until the stream changes.
     failed: HashMap<OutputSource, OutputSize>,
     /// `None` while there is no connection.
     asked: Option<Asked>,
+    /// Runs that started since [`Self::take_started`] was last called, in order.
+    started: Vec<RunId>,
 }
 
 impl Default for NotebookModel {
@@ -235,11 +223,11 @@ impl NotebookModel {
             placement: None,
             kernels: BTreeMap::new(),
             screens: BTreeMap::new(),
-            hidden: BTreeMap::new(),
             expanded: BTreeSet::new(),
-            recorded: HashMap::new(),
+            live_cells: BTreeSet::new(),
             failed: HashMap::new(),
             asked: None,
+            started: Vec::new(),
         }
     }
 
@@ -251,7 +239,6 @@ impl NotebookModel {
     pub fn connected(&mut self, instance: [u8; 16]) {
         if self.view.bind_instance(instance) {
             self.screens.clear();
-            self.recorded.clear();
             self.failed.clear();
         }
         self.asked = Some(Asked::default());
@@ -289,11 +276,18 @@ impl NotebookModel {
             }
             DaemonEvent::Delta(delta) => {
                 let ours = self.view.document().map(Document::id);
-                if ours == Some(delta.document)
-                    && let Err(error) = self.view.apply_delta(&delta)
-                {
-                    tracing::debug!(%error, "a document delta does not apply; subscribing again");
-                    self.resubscribe();
+                if ours == Some(delta.document) {
+                    let before = self.running();
+                    match self.view.apply_delta(&delta) {
+                        Ok(_) => {
+                            let after = self.running();
+                            self.started.extend(after.difference(&before));
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "a document delta does not apply; subscribing again");
+                            self.resubscribe();
+                        }
+                    }
                 }
             }
             DaemonEvent::DocumentEnded(document) => {
@@ -310,6 +304,8 @@ impl NotebookModel {
                 self.screens.remove(&run);
             }
             DaemonEvent::Lines(lines) => self.store_lines(lines),
+            // The input editor's answers: the pane passes them on.
+            DaemonEvent::Completions { .. } | DaemonEvent::History { .. } => {}
             DaemonEvent::Failed { request, error } => {
                 // The daemon's messages carry no terminal output and no command text
                 // (`docs/protocols/client.md` "Errors"); still, debug level only.
@@ -342,10 +338,10 @@ impl NotebookModel {
             self.view = view;
             self.kernels.clear();
             self.screens.clear();
-            self.hidden.clear();
             self.expanded.clear();
-            self.recorded.clear();
+            self.live_cells.clear();
             self.failed.clear();
+            self.started.clear();
         }
         self.placement = placement;
     }
@@ -507,6 +503,41 @@ impl NotebookModel {
         self.screens.get(&run)
     }
 
+    /// The runs that started while this pane watched, since the last call: a starting run
+    /// takes the keyboard focus (spec §3.5). A run found running in a snapshot did not start
+    /// now and is not listed.
+    pub fn take_started(&mut self) -> Vec<RunId> {
+        std::mem::take(&mut self.started)
+    }
+
+    /// Whether `run` is running.
+    #[must_use]
+    pub fn is_running(&self, run: RunId) -> bool {
+        self.view
+            .document()
+            .and_then(|document| document.run(run))
+            .is_some_and(|run| run.status == RunStatus::Running)
+    }
+
+    /// The run that is running, the most recent one if several are (one per kernel session,
+    /// spec §3.6): what Ctrl+C in an empty input editor interrupts (spec §3.5).
+    #[must_use]
+    pub fn running_run(&self) -> Option<RunId> {
+        // Run IDs are UUIDv7: a later run has a larger ID.
+        self.running().into_iter().next_back()
+    }
+
+    /// Whether the input editor may submit a command now: the document is here, and its kernel
+    /// is not a Raw-level session, which is one live cell (spec §4.2). A busy kernel queues the
+    /// command (spec §3.6); a surface without a live kernel gets one.
+    #[must_use]
+    pub fn takes_submissions(&self) -> bool {
+        self.view.document().is_some()
+            && !self
+                .kernel()
+                .is_some_and(|info| info.state.is_live() && info.level == KernelLevel::Raw)
+    }
+
     /// The running run whose program uses the alternate screen: its cell fills the pane
     /// (spec §3.5, §5.4).
     #[must_use]
@@ -556,12 +587,7 @@ impl NotebookModel {
     /// output (spec §4.4 item 7).
     #[must_use]
     pub fn is_hidden(&self, cell: CellId) -> bool {
-        if let Some(choice) = self.hidden.get(&cell) {
-            return *choice;
-        }
-        self.view.document().and_then(|d| d.cell(cell)).is_some_and(|cell| {
-            matches!(cell.kind, CellKind::System(SystemNotice::StartupOutput(_)))
-        })
+        self.view.is_output_hidden(cell)
     }
 
     /// Whether `cell`'s output is collapsed: hidden, or shown as head and tail only (spec §3.4).
@@ -575,15 +601,14 @@ impl NotebookModel {
     /// is long, and is hidden otherwise.
     pub fn toggle_collapsed(&mut self, cell: CellId) {
         if self.is_hidden(cell) {
-            self.hidden.insert(cell, false);
-            self.restore_height(cell);
+            self.view.set_output_hidden(cell, false);
         } else if self.view.is_collapsed(cell) {
             self.expanded.insert(cell);
             self.view.set_expanded(cell, true);
         } else if self.expanded.remove(&cell) {
             self.view.set_expanded(cell, false);
         } else {
-            self.hidden.insert(cell, true);
+            self.view.set_output_hidden(cell, true);
         }
     }
 
@@ -599,7 +624,6 @@ impl NotebookModel {
     pub fn set_geometry(&mut self, geometry: Geometry) {
         if geometry != self.geometry {
             self.geometry = geometry;
-            self.recorded.clear();
             self.view.set_layout(layout_of(geometry));
         }
     }
@@ -637,19 +661,19 @@ impl NotebookModel {
     /// The visible cells for this frame, with `overdraw` layout units above and below the
     /// viewport, and the output lines to fetch for them (spec §7.4 "viewport-sized IPC").
     pub fn frame(&mut self, overdraw: u64) -> PaneFrame {
+        self.give_live_rows();
         let Some(frame) = self.view.frame(self.viewport, overdraw) else {
             return PaneFrame::default();
         };
         let mut requests = Vec::new();
         for fetch in frame.fetch {
-            let hidden = self.cell_of(fetch.source).is_some_and(|cell| self.is_hidden(cell));
             let failed = self
                 .failed
                 .get(&fetch.source)
                 .is_some_and(|size| self.size_of(fetch.source).as_ref() == Some(size));
-            if hidden || failed || self.asked.is_none() {
-                // Not asked: the lines are not shown, the stream failed at this size, or there
-                // is no connection. Not in flight either, so that a later frame may ask.
+            if failed || self.asked.is_none() {
+                // Not asked: the stream failed at this size, or there is no connection. Not in
+                // flight either, so that a later frame may ask.
                 self.view.fetch_failed(fetch.source, fetch.first_line);
                 continue;
             }
@@ -661,16 +685,7 @@ impl NotebookModel {
             });
         }
 
-        // Cells this pane lays out differently: record their heights, then look again.
-        let mut moved = false;
-        for visible in &frame.visible.cells {
-            moved |= self.record_height(visible);
-        }
-        let visible = match self.view.viewport(self.viewport) {
-            Some(viewport) if moved => viewport.visible(self.view.index(), overdraw),
-            _ => frame.visible,
-        };
-
+        let visible = frame.visible;
         let top_offset = i64::try_from(visible.top_offset).unwrap_or(i64::MAX);
         let row = self.geometry.row_height.max(1);
         let cells = visible
@@ -685,10 +700,11 @@ impl NotebookModel {
                 } else {
                     0..0
                 };
-                let live_top = self
-                    .live_rows(cell.id)
-                    .and_then(|_| self.recorded.get(&cell.id))
-                    .map(|recorded| recorded.base);
+                // The live screen is the rows below the output.
+                let live = self.view.extra_rows(cell.id);
+                let live_top = (live > 0).then(|| {
+                    cell.height.saturating_sub(live.saturating_mul(self.geometry.row_height))
+                });
                 FrameCell {
                     id: cell.id,
                     top: i64::try_from(cell.top).unwrap_or(i64::MAX).saturating_sub(top_offset),
@@ -706,14 +722,6 @@ impl NotebookModel {
     /// output row.
     pub fn output_rows(&mut self, cell: CellId, rows: Range<u64>) -> Vec<OutputRow> {
         self.view.output_rows(cell, rows)
-    }
-
-    /// The cell that shows `source`.
-    fn cell_of(&self, source: OutputSource) -> Option<CellId> {
-        match source {
-            OutputSource::Cell(cell) => Some(cell),
-            OutputSource::Run(run) => self.view.document()?.run(run).map(|run| run.cell),
-        }
     }
 
     /// The height of a cell's header and own text, as the document view counts it.
@@ -738,51 +746,27 @@ impl NotebookModel {
         }
     }
 
-    /// Gives the index back the height the document view counted for `cell`, when the height
-    /// this pane recorded is still the one it holds. The next frame then asks for what the cell
-    /// shows as the document view lays it out.
-    fn restore_height(&mut self, cell: CellId) {
-        let Some(recorded) = self.recorded.remove(&cell) else { return };
-        if let Some(info) = self.view.index().info(cell)
-            && info.revision == recorded.revision
-            && info.height == recorded.total
-        {
-            self.view.set_measured(cell, info.revision, recorded.base);
-        }
-    }
-
-    /// Records the height of a cell that this pane lays out differently from the document
-    /// view; returns whether the index changed.
-    fn record_height(&mut self, visible: &VisibleCell) -> bool {
-        let id = visible.id;
-        let current = visible.height;
-        let base = match self.recorded.get(&id) {
-            Some(recorded)
-                if recorded.revision == visible.revision && recorded.total == current =>
-            {
-                recorded.base
-            }
-            _ => current,
-        };
-        let total = if self.is_hidden(id) {
-            self.chrome_of(id)
-        } else if let Some(rows) = self.live_rows(id) {
-            base.saturating_add(rows.saturating_mul(self.geometry.row_height))
-        } else {
-            // Laid out as the document view counts it again: give the index back its height.
-            return match self.recorded.remove(&id) {
-                Some(recorded)
-                    if recorded.revision == visible.revision
-                        && recorded.total == current
-                        && recorded.base != current =>
-                {
-                    self.view.set_measured(id, visible.revision, recorded.base)
+    /// Tells the document view the rows of the live screens it holds (spec §3.5): a running
+    /// run's screen is drawn below its output, unless the output is hidden. O(live screens).
+    fn give_live_rows(&mut self) {
+        let mut live = BTreeMap::new();
+        if let Some(document) = self.view.document() {
+            for run in self.screens.keys() {
+                let Some(cell) = document.run(*run).map(|run| run.cell) else { continue };
+                if let Some(rows) = self.live_rows(cell).filter(|_| !self.is_hidden(cell)) {
+                    live.insert(cell, rows);
                 }
-                _ => false,
-            };
-        };
-        self.recorded.insert(id, Recorded { revision: visible.revision, base, total });
-        total != current && self.view.set_measured(id, visible.revision, total)
+            }
+        }
+        for cell in std::mem::take(&mut self.live_cells) {
+            if !live.contains_key(&cell) {
+                self.view.set_extra_rows(cell, 0);
+            }
+        }
+        for (cell, rows) in &live {
+            self.view.set_extra_rows(*cell, *rows);
+        }
+        self.live_cells = live.into_keys().collect();
     }
 }
 
