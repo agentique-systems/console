@@ -24,7 +24,8 @@ use console_domain::workspace::Surface;
 use console_integration_tests::follower::{Follower, ctrl, type_text};
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
-    Answer, HostsGuard, REQUIRE_DETACHMENT, Request, call, host_refused, kernel_sessions,
+    Answer, HostsGuard, REQUIRE_DETACHMENT, Request, call, host_refused, kernel_sessions, seed,
+    start_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_protocol::client::pb;
@@ -39,6 +40,7 @@ fn main() {
         ("scenario_e_a_repl_answers_and_the_queued_command_runs_after", e_repl),
         ("scenario_f_interrupt_ends_the_program_and_keeps_the_kernel_state", f_interrupt),
         ("scenario_f_ctrl_c_in_the_live_cell_shows_interrupted", f_ctrl_c_key),
+        ("scenario_g_background_output_lands_in_its_own_cell", g_background_output),
     ];
     runner::main(scenarios)
 }
@@ -466,4 +468,101 @@ fn interrupt_ping(tag: &str, key: bool) -> anyhow::Result<()> {
         ensure!(text.contains(&path_name(dir.path())), "cwd intact: {text}");
         Ok(())
     })
+}
+
+/// The launch of Git Bash at Prompt level (spec §4.2, ADR-102), when this build has it.
+fn git_bash_launch() -> Option<console_domain::kernel::LaunchSpec> {
+    let detection = console_platform::profiles::detect();
+    let detected = detection.profiles.iter().find(|p| p.id == "host:git-bash")?;
+    let profile = consoled::notebook::first_run::profile_of(detected)?;
+    (profile.launch.level == KernelLevel::Prompt).then_some(profile.launch)
+}
+
+/// Scenario G (spec §18, F-009): in Git Bash `(sleep 2; echo done) &` finishes its cell at once,
+/// and two seconds later "done" lands in a background-output cell, not inside any command cell.
+fn g_background_output() -> anyhow::Result<()> {
+    if !cfg!(windows) {
+        println!("SKIP: scenario G: Git Bash is a Windows shell");
+        return Ok(());
+    }
+    let Some(launch) = git_bash_launch() else {
+        println!("SKIP: scenario G: this build has no Prompt-level Git Bash kernel");
+        return Ok(());
+    };
+    let mut harness = DaemonHarness::without_daemon("sceng")?;
+    let hosts = HostsGuard::new(&harness);
+    let result = (|| -> anyhow::Result<()> {
+        let seeded = seed(&harness, launch)?;
+        let client = harness.restart()?;
+        let info = start_kernel(&client, seeded.surface)?;
+        let mut ready = None;
+        wait_until(HELLO, || {
+            ready = kernel_sessions(&client)
+                .ok()
+                .and_then(|all| all.into_iter().find(|k| k.id == info.id))
+                .filter(|k| k.state != KernelState::Starting);
+            ready.is_some()
+        });
+        let ready = ready.context("the kernel is listed")?;
+        if host_refused(&harness, &ready, "scenario_g")? {
+            drop(client);
+            return harness.stop();
+        }
+        ensure!(ready.state == KernelState::Idle, "the kernel is {:?}", ready.state);
+        let mut follower = Follower::new(harness.client(ClientKind::Gui)?);
+        follower.subscribe(seeded.document)?;
+        let began = Instant::now();
+        let run = submit(&follower, seeded.document, "(sleep 2; echo done) &")?;
+        let finished = follower.finished(run, RUN)?;
+        let took = began.elapsed();
+        ensure!(
+            took < Duration::from_millis(1500),
+            "the cell finished at once, not after {took:?}"
+        );
+        ensure!(!finished.verified, "a Prompt-level run is labelled unverified");
+        ensure!(
+            matches!(finished.status, RunStatus::Succeeded | RunStatus::Unknown),
+            "{:?}",
+            finished.status
+        );
+        ensure!(
+            !follower.output(run)?.iter().any(|l| l.contains("done")),
+            "\"done\" is not in the command cell"
+        );
+        // Two seconds later the burst has its own cell.
+        let mut found = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !found && Instant::now() < deadline {
+            follower.pump(Duration::from_millis(300));
+            let cells: Vec<_> = follower
+                .document()?
+                .cells()
+                .iter()
+                .filter(|c| matches!(c.kind, CellKind::Output(_)))
+                .map(|c| c.id)
+                .collect();
+            for cell in cells {
+                let page = follower.client().fetch_output(
+                    console_domain::output::OutputSource::Cell(cell),
+                    0,
+                    0,
+                )?;
+                found |= page.lines.iter().any(|l| l.text.text().contains("done"));
+            }
+        }
+        ensure!(found, "\"done\" arrived in a background-output cell");
+        let end = Request::EndKernel(pb::EndKernel { kernel_session: info.id.to_wire() });
+        let _ = client.request(end);
+        drop((client, follower));
+        let _ = harness.stop();
+        Ok(())
+    })();
+    let log = harness.log_tail();
+    if harness.daemon_running() {
+        let _ = harness.kill_daemon();
+    }
+    let left = hosts.end_all();
+    result.map_err(|error| anyhow!("{error:#}\n{log}"))?;
+    ensure!(left == 0, "{left} session host(s) were left running\n{log}");
+    Ok(())
 }
