@@ -312,7 +312,10 @@ async fn end_host(kernel: KernelSessionId, identity: &DaemonIdentity) -> anyhow:
         }
         Err(error) => return Err(error.into()),
     };
-    conn.resume(0).await?;
+    // Everything the host sent counts as taken: nobody stores it here, and a host that dropped
+    // what an earlier daemon acknowledged refuses to be resumed below that.
+    let sent = conn.status().next_seq - 1;
+    conn.resume(sent).await?;
     let command = if conn.status().launched { HostCommand::Kill } else { HostCommand::Terminate };
     conn.send(&command).await?;
     loop {
