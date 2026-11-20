@@ -995,7 +995,7 @@ mod tests {
         ensure_private_dir(&dir, me().uid).unwrap();
         let path = dir.join("c.sock");
         let mut listener = Listener::bind_at(path.clone(), me()).unwrap();
-        let accept = tokio::spawn(async move { listener.accept().await.map(|(_, pid)| pid) });
+        let accept = tokio::spawn(async move { listener.accept().await.map(|(_, pid, _)| pid) });
         let client = |path: PathBuf| {
             tokio::task::spawn_blocking(move || Helper::start("client", &path).report())
         };
