@@ -398,7 +398,8 @@ impl World {
                 | Action::Channel(_)
                 | Action::Rebind { .. }
                 | Action::SwitchChannel
-                | Action::CloseChannel => {}
+                | Action::CloseChannel
+                | Action::Type(_) => {}
             }
         }
     }

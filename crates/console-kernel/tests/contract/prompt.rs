@@ -1,0 +1,513 @@
+//! Prompt level (spec §4.2, §4.9, ADR-102): cmd.exe, Git Bash, and PowerShell started from their
+//! Prompt-level plans in the pinned ConPTY, without a session host: the prompt markers each
+//! prompt writes (`A` with the status, the directory as OSC 9;9, `B`; Git Bash also `C` after an
+//! accepted line), what the terminal shows of a typed line, interrupts, background output, and
+//! the UTF-8 code page. Windows only; a shell that is not installed prints `SKIP`.
+//!
+//! These tests drive the shell the way the session host does at Prompt level: they type only
+//! after the input marker `B`. The bytes between the markers are printed (`--no-capture`) as the
+//! evidence for K.md's Prompt-level section.
+
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use console_domain::ExitStatus;
+use console_domain::env::ExecEnv;
+use console_domain::kernel::{KernelLevel, LaunchSpec};
+use console_kernel::marker::Marker;
+use console_kernel::{BootstrapRequest, ShellKind, plan};
+use console_pty::{Pty, PtySize, PtyWriter, SpawnSpec};
+
+use crate::harness::{
+    Screen, Shared, TIMEOUT, backend, capture_screen, environment, find, printable, scan, visible,
+    windows,
+};
+
+/// Bound for a shell to show its first prompt.
+const FIRST_PROMPT: Duration = Duration::from_secs(90);
+
+/// One shell at Prompt level.
+struct Session {
+    pty: Pty,
+    input: Arc<Mutex<PtyWriter>>,
+    screen: Arc<Shared<Screen>>,
+    work: PathBuf,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+/// Where a prompt is: its `A` marker and the end of its `B` marker.
+#[derive(Debug, Clone)]
+struct Prompt {
+    at: usize,
+    input: usize,
+    exit: Option<i32>,
+    discarded: u64,
+    /// The session's nonce, as hex (bash, PowerShell).
+    nonce: Option<String>,
+}
+
+impl Session {
+    /// Starts `program` with `args` from its Prompt-level plan, in a hermetic home that `setup`
+    /// fills, and waits for its first prompt.
+    fn start(program: &Path, args: &[&str], setup: &dyn Fn(&Path)) -> Option<(Session, Prompt)> {
+        Session::start_with(program, args, &[], setup)
+    }
+
+    /// [`Session::start`] with `env` added to the environment.
+    fn start_with(
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        setup: &dyn Fn(&Path),
+    ) -> Option<(Session, Prompt)> {
+        let backend = backend()?;
+        let home = tempfile::Builder::new().prefix("ck-home-").tempdir().expect("home");
+        let work = tempfile::Builder::new().prefix("ck-work-").tempdir().expect("work");
+        let integration = tempfile::Builder::new().prefix("ck-int-").tempdir().expect("dir");
+        for sub in ["AppData\\Roaming", "AppData\\Local", "Documents"] {
+            std::fs::create_dir_all(home.path().join(sub)).expect("home layout");
+        }
+        setup(home.path());
+        let spec = LaunchSpec {
+            env: ExecEnv::Host,
+            program: program.display().to_string(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            cwd: None,
+            env_overrides: Vec::new(),
+            level: KernelLevel::Prompt,
+        };
+        let mut base = environment(Some(home.path()));
+        base.extend(env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+        let plan = plan(&BootstrapRequest {
+            spec: &spec,
+            base_env: &base,
+            channel: None,
+            integration_dir: integration.path(),
+            windows: true,
+        })
+        .expect("a Prompt-level plan");
+        assert_eq!(plan.level, KernelLevel::Prompt);
+        for file in &plan.files {
+            let path = integration.path().join(&file.relative_path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(&path, &file.contents).expect("write plan file");
+        }
+        let spawn = SpawnSpec {
+            program: OsString::from(&plan.program),
+            args: plan.args.iter().map(OsString::from).collect(),
+            cwd: Some(work.path().to_path_buf()),
+            env: plan.env.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect(),
+            size: PtySize::new(100, 30),
+        };
+        let started = Instant::now();
+        let (pty, reader, writer) =
+            Pty::spawn_inheriting(&backend, &spawn, Vec::new()).expect("spawn the shell");
+        let input = Arc::new(Mutex::new(writer));
+        let screen = Shared::new(Screen::default());
+        capture_screen(reader, Arc::clone(&screen), Arc::clone(&input));
+        let session = Session {
+            pty,
+            input,
+            screen,
+            work: work.path().to_path_buf(),
+            _dirs: vec![home, work, integration],
+        };
+        let first = session.prompt(0, FIRST_PROMPT);
+        eprintln!(
+            "MEASURE first_prompt_ms_{} {}",
+            plan.shell.name(),
+            started.elapsed().as_millis()
+        );
+        Some((session, first))
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.screen.lock().bytes.clone()
+    }
+
+    fn type_bytes(&self, bytes: &[u8]) {
+        let mut input = self.input.lock().expect("lock");
+        input.write_all(bytes).expect("write the terminal");
+        input.flush().expect("flush");
+    }
+
+    /// The next whole prompt (`A`, then `B`) that starts at or after `from`.
+    fn prompt(&self, from: usize, timeout: Duration) -> Prompt {
+        let mut found = None;
+        let (guard, ok) = self.screen.wait_until(timeout, |screen| {
+            let markers = scan(&screen.bytes, from);
+            let a = markers.iter().find_map(|(at, _, marker)| match marker {
+                Some(Marker::Prompt { exit, discarded, nonce }) => Some((
+                    *at,
+                    *exit,
+                    *discarded,
+                    nonce.as_ref().map(console_kernel::Token::to_hex),
+                )),
+                _ => None,
+            });
+            if let Some((at, exit, discarded, nonce)) = a
+                && let Some((_, input, b)) = markers
+                    .iter()
+                    .find(|(b, _, m)| *b > at && matches!(m, Some(Marker::Input { .. })))
+            {
+                let Some(Marker::Input { nonce: same }) = b else { unreachable!() };
+                assert_eq!(
+                    same.as_ref().map(console_kernel::Token::to_hex),
+                    nonce,
+                    "B's nonce is A's"
+                );
+                found = Some(Prompt { at, input: *input, exit, discarded, nonce });
+                return true;
+            }
+            screen.ended
+        });
+        drop(guard);
+        match (ok, found) {
+            (true, Some(prompt)) => prompt,
+            _ => panic!(
+                "no prompt after {from}. Terminal: {}",
+                printable(&self.bytes()[from.min(self.bytes().len())..])
+            ),
+        }
+    }
+
+    /// Waits until `text` is visible after `from`; its offset.
+    fn wait_text(&self, from: usize, text: &str, timeout: Duration) -> usize {
+        let mut at = None;
+        let (guard, ok) = self.screen.wait_until(timeout, |screen| {
+            at = find(&screen.bytes[from.min(screen.bytes.len())..], text.as_bytes());
+            at.is_some() || screen.ended
+        });
+        drop(guard);
+        match (ok, at) {
+            (true, Some(at)) => from + at,
+            _ => panic!("{text:?} not seen. Terminal: {}", printable(&self.bytes()[from..])),
+        }
+    }
+
+    /// Types `line` and Enter after `prompt`, and returns the next prompt and the bytes between.
+    fn run(&self, prompt: &Prompt, typed: &[u8]) -> (Prompt, Vec<u8>) {
+        self.type_bytes(typed);
+        let next = self.prompt(prompt.input, TIMEOUT);
+        let between = self.bytes()[prompt.input..next.at].to_vec();
+        (next, between)
+    }
+
+    /// The directory the prompt at `prompt` reported (OSC 9;9 between `A` and `B`).
+    fn directory(&self, prompt: &Prompt) -> Option<String> {
+        let bytes = self.bytes();
+        let region = &bytes[prompt.at..prompt.input];
+        let start = find(region, b"\x1b]9;9;")? + 6;
+        let end = find(&region[start..], b"\x1b\\")?;
+        Some(String::from_utf8_lossy(&region[start..start + end]).into_owned())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.pty.kill();
+        let _ = self.pty.wait(TIMEOUT);
+        let _ = self.pty.terminate();
+        let ended = self.screen.wait_until(TIMEOUT, |screen| screen.ended).1;
+        if !ended {
+            eprintln!("the terminal output did not end within {TIMEOUT:?}");
+        }
+        if let Ok(Some(count)) = self.pty.process_count() {
+            assert_eq!(count, 0, "a process of the session was left running");
+        }
+    }
+}
+
+fn system32(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    Path::new(&root).join("System32").join(name)
+}
+
+fn evidence(what: &str, bytes: &[u8]) {
+    eprintln!("EVIDENCE {what}: {}", printable(bytes));
+}
+
+/// cmd.exe at Prompt level: `PROMPT` writes `A` (no status: cmd cannot report one), the
+/// directory, and `B`; the terminal shows the typed line (cmd's echo) before its output; the code
+/// page is UTF-8; Ctrl-C ends `ping -t`; multi-line text cmd continues (`More?`) shows no prompt
+/// until the block is complete.
+#[test]
+fn cmd_marks_its_prompt() {
+    if !windows() {
+        eprintln!("SKIP: cmd.exe is Windows only");
+        return;
+    }
+    let cmd = system32("cmd.exe");
+    let Some((session, first)) = Session::start(&cmd, &["/d"], &|_| {}) else { return };
+    assert_eq!(first.exit, None, "cmd has no exit status");
+    assert_eq!(first.nonce, None, "cmd's PROMPT is in every program's environment: no nonce");
+    let name = session.work.file_name().expect("a name").to_string_lossy().into_owned();
+    let dir = session.directory(&first).expect("a directory");
+    assert!(dir.ends_with(&name), "{dir} is the work directory {}", session.work.display());
+    evidence("cmd first prompt", &session.bytes()[first.at..first.input]);
+
+    let (one, between) = session.run(&first, b"echo ck-one\r");
+    evidence("cmd echo ck-one", &between);
+    assert_eq!(
+        visible(&between).matches("ck-one").count(),
+        2,
+        "the echo of the typed line, then the output"
+    );
+    assert_eq!(one.exit, None);
+
+    let (page, between) = session.run(&one, b"chcp\r");
+    assert!(visible(&between).contains("65001"), "{}", visible(&between));
+
+    let started = session.bytes().len();
+    session.type_bytes(b"ping -t 127.0.0.1\r");
+    let reply = session.wait_text(started, "Reply", TIMEOUT);
+    std::thread::sleep(Duration::from_millis(1500));
+    let sent = Instant::now();
+    session.type_bytes(b"\x03");
+    let interrupted = session.prompt(reply, TIMEOUT);
+    eprintln!("MEASURE cmd_interrupt_to_prompt_ms {}", sent.elapsed().as_millis());
+    evidence("cmd after Ctrl-C", &session.bytes()[reply..interrupted.at]);
+    let _ = page;
+
+    // A block cmd continues: no prompt until it is complete.
+    let before = session.bytes().len();
+    session.type_bytes(b"(\r");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        !scan(&session.bytes(), before)
+            .iter()
+            .any(|(_, _, m)| matches!(m, Some(Marker::Prompt { .. }))),
+        "no prompt while cmd continues the block"
+    );
+    session.type_bytes(b"echo ck-in-block\r");
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(b")\r");
+    let block = session.prompt(interrupted.input, TIMEOUT);
+    evidence("cmd block", &session.bytes()[interrupted.input..block.at]);
+
+    let long = format!("echo ck-long-{}\r", "x".repeat(150));
+    let (wrapped, between) = session.run(&block, long.as_bytes());
+    evidence("cmd long line", &between);
+
+    let (up, _) = session.run(&wrapped, b"cd ..\r");
+    let parent = session.work.parent().and_then(Path::file_name).expect("a parent");
+    let up = session.directory(&up).expect("a directory");
+    assert!(up.ends_with(&*parent.to_string_lossy()), "{up}");
+    session.type_bytes(b"exit 3\r");
+    assert!(matches!(session.pty.wait(TIMEOUT), Ok(Some(ExitStatus::Code(3)))));
+}
+
+/// Git Bash at Prompt level (ADR-102): `A` with `$?` and the type-ahead count, the directory
+/// as a Windows path, `B` at the end of PS1, bracketed paste on before it, `C` after an accepted
+/// line; multi-line text as one paste runs as one line with one prompt after it; background
+/// output after the prompt; Ctrl-C under MSYS2; type-ahead; the UTF-8 code page.
+#[test]
+fn git_bash_marks_its_prompt() {
+    if !windows() {
+        eprintln!("SKIP: Git Bash is Windows only");
+        return;
+    }
+    let bash = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
+    if !bash.is_file() {
+        eprintln!("SKIP: Git Bash is not installed on this machine");
+        return;
+    }
+    let setup = |home: &Path| {
+        std::fs::write(
+            home.join(".bash_profile"),
+            "echo ck-startup-output\nck_greet() { echo ck-greeting; }\n",
+        )
+        .expect("profile");
+    };
+    let Some((session, first)) = Session::start(&bash, &["--login", "-i"], &setup) else { return };
+    let start = session.bytes();
+    assert!(visible(&start[..first.at]).contains("ck-startup-output"));
+    assert!(
+        find(&start[..first.input], b"\x1b[?2004h").is_some(),
+        "bracketed paste is on: {}",
+        printable(&start)
+    );
+    evidence("bash first prompt", &start[first.at..first.input]);
+    let nonce = first.nonce.clone().expect("bash's prompt carries the session's nonce");
+    let dir = session.directory(&first).expect("a directory");
+    eprintln!("bash directory {dir:?}, work {}", session.work.display());
+
+    let paste = |text: &str| format!("\x1b[200~{text}\x1b[201~\r").into_bytes();
+    let (two, between) = session.run(&first, &paste("echo ck-a\necho ck-b; ck_greet"));
+    evidence("bash two lines", &between);
+    let execute = scan(&between, 0)
+        .into_iter()
+        .filter(|(_, _, m)| matches!(m, Some(Marker::Execute { .. })))
+        .map(|(_, end, _)| end)
+        .collect::<Vec<_>>();
+    assert!(!execute.is_empty(), "C after the accepted line");
+    let output = visible(&between[execute[0]..]);
+    assert!(
+        output.contains("ck-a") && output.contains("ck-b") && output.contains("ck-greeting"),
+        "{output}"
+    );
+    assert_eq!(two.exit, Some(0));
+    assert_eq!(two.nonce.as_deref(), Some(nonce.as_str()), "one nonce for the session");
+    assert!(
+        scan(&between, 0).iter().all(|(_, _, m)| match m {
+            Some(Marker::Execute { nonce: c }) =>
+                c.as_ref().map(console_kernel::Token::to_hex) == Some(nonce.clone()),
+            _ => true,
+        }),
+        "C carries the nonce"
+    );
+    eprintln!("MEASURE bash_execute_markers_for_two_lines {}", execute.len());
+
+    // The nonce is in no program's environment, also with PS1 and PS0 exported and allexport on
+    // while the prompt is made.
+    let (exported, _) = session.run(&two, &paste("set -a; export PS1 PS0"));
+    let (shown, between) =
+        session.run(&exported, &paste(&format!("echo ck-env=$(env | grep -c {nonce})")));
+    assert!(visible(&between).contains("ck-env=0"), "{}", visible(&between));
+    let (hidden, _) = session.run(&shown, &paste("set +a"));
+
+    let (failed, _) = session.run(&hidden, &paste("false"));
+    assert_eq!(failed.exit, Some(1));
+
+    let (background, between) = session.run(&failed, &paste("(sleep 2; echo ck-bg) &"));
+    let (_, executes, _) = scan(&between, 0)
+        .into_iter()
+        .find(|(_, _, m)| matches!(m, Some(Marker::Execute { .. })))
+        .expect("C after the accepted line");
+    assert!(!visible(&between[executes..]).contains("ck-bg"), "the run ends at once");
+    let bg = session.wait_text(background.input, "ck-bg", TIMEOUT);
+    evidence("bash background", &session.bytes()[background.input..bg + 5]);
+
+    let started = session.bytes().len();
+    session.type_bytes(&paste("ping -t 127.0.0.1"));
+    let reply = session.wait_text(started, "Reply", TIMEOUT);
+    std::thread::sleep(Duration::from_millis(1500));
+    let sent = Instant::now();
+    session.type_bytes(b"\x03");
+    let interrupted = session.prompt(reply, TIMEOUT);
+    eprintln!(
+        "MEASURE bash_interrupt_to_prompt_ms {} exit {:?}",
+        sent.elapsed().as_millis(),
+        interrupted.exit
+    );
+    evidence("bash after Ctrl-C", &session.bytes()[reply..interrupted.at]);
+
+    // Type-ahead: a line typed into `sleep`, which reads nothing, is dropped at the prompt.
+    session.type_bytes(&paste("sleep 2"));
+    std::thread::sleep(Duration::from_millis(500));
+    session.type_bytes(b"echo ck-typed-ahead\r");
+    let after = session.prompt(interrupted.input, TIMEOUT);
+    eprintln!("MEASURE bash_type_ahead_discarded {} (typed 20)", after.discarded);
+    std::thread::sleep(Duration::from_millis(1000));
+    let later = session.bytes();
+    evidence("bash after type-ahead", &later[after.input..]);
+    let shown = visible(&later[after.input..]);
+    assert!(
+        !shown.contains("ck-typed-ahead") && !shown.contains("not found"),
+        "the typed-ahead line never runs, not even in part"
+    );
+    assert!(after.discarded >= 19, "all of it is counted: {}", after.discarded);
+
+    let (code_page, between) =
+        session.run(&after, &paste("chcp.com; echo 'é 日本' | od -c | head -1"));
+    eprintln!("bash code page: {}", visible(&between));
+    assert!(visible(&between).contains("65001"), "{}", visible(&between));
+
+    let (root, _) = session.run(&code_page, &paste("cd /c"));
+    assert_eq!(session.directory(&root).as_deref(), Some("C:\\"));
+    session.type_bytes(&paste("exit 3"));
+    assert!(matches!(session.pty.wait(TIMEOUT), Ok(Some(ExitStatus::Code(3)))));
+}
+
+/// Review round 2 item 3: bash's nonce is in no program's environment and in no trace, also in
+/// a shell that starts with allexport and xtrace on (an inherited `SHELLOPTS`).
+#[test]
+fn git_bash_keeps_its_nonce_out_of_exports_and_traces() {
+    if !windows() {
+        eprintln!("SKIP: Git Bash is Windows only");
+        return;
+    }
+    let bash = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
+    if !bash.is_file() {
+        eprintln!("SKIP: Git Bash is not installed on this machine");
+        return;
+    }
+    let env = [("SHELLOPTS", "allexport:xtrace")];
+    let Some((session, first)) = Session::start_with(&bash, &["--login", "-i"], &env, &|_| {})
+    else {
+        return;
+    };
+    let nonce = first.nonce.clone().expect("bash's prompt carries the session's nonce");
+    let check = "{ set +x; } 2>/dev/null; if [[ $(env) == *\"$__ck_nonce\"* ]]; then echo ck-leak; \
+                 else echo ck-clean; fi; set -x";
+    let (next, between) = session.run(&first, format!("\x1b[200~{check}\x1b[201~\r").as_bytes());
+    assert!(visible(&between).contains("ck-clean"), "{}", visible(&between));
+    let (_, traced) = session.run(&next, b"\x1b[200~echo ck-traced\x1b[201~\r");
+    assert!(visible(&traced).contains("+ echo ck-traced"), "xtrace is on: {}", visible(&traced));
+    let all = session.bytes();
+    assert!(!visible(&all).contains(&nonce), "the nonce is never shown as text");
+}
+
+/// PowerShell started from its Prompt-level plan (no channel): the kernel marks the user's
+/// prompt; `A` carries `$?` and a native program's exit code.
+#[test]
+fn powershell_marks_its_prompt_without_a_channel() {
+    if !windows() {
+        eprintln!("SKIP: the Prompt-level PowerShell test runs on Windows");
+        return;
+    }
+    for kind in [ShellKind::Pwsh, ShellKind::WindowsPowerShell] {
+        let program = match kind {
+            ShellKind::WindowsPowerShell => system32("WindowsPowerShell\\v1.0\\powershell.exe"),
+            _ => PathBuf::from("C:\\Program Files\\PowerShell\\7\\pwsh.exe"),
+        };
+        if !program.is_file() {
+            eprintln!("SKIP: {kind:?} is not installed on this machine");
+            continue;
+        }
+        let setup = |home: &Path| {
+            let profile = crate::harness::powershell_profile(kind, home);
+            std::fs::create_dir_all(profile.parent().expect("parent")).expect("dir");
+            std::fs::write(&profile, "function prompt { 'CKPROMPT> ' }\n").expect("profile");
+        };
+        let Some((session, first)) = Session::start(&program, &[], &setup) else { return };
+        evidence(&format!("{kind:?} first prompt"), &session.bytes()[first.at..first.input]);
+        assert!(visible(&session.bytes()[first.at..first.input]).contains("CKPROMPT> "));
+        assert!(first.nonce.is_some(), "PowerShell's prompt carries the session's nonce");
+        let (one, between) = session.run(&first, b"Write-Output 'ck-one'\r");
+        evidence(&format!("{kind:?} echo ck-one"), &between);
+        assert_eq!(one.exit, Some(0));
+        let (three, _) = session.run(&one, b"cmd.exe /d /c exit 3\r");
+        assert_eq!(three.exit, Some(3), "{kind:?}");
+        let (failed, _) = session.run(&three, b"Get-Item -LiteralPath 'ck-nothing'\r");
+        assert_eq!(failed.exit, Some(1), "{kind:?}");
+
+        // A program that prints a forged prompt and reads a line: what it prints after the
+        // line it read comes before the shell's next prompt marker.
+        let forged = session.work.join("ck-forged-prompt.txt");
+        std::fs::write(&forged, "\x1b]7711;A;0;0\x1b\\ck-fake> \x1b]7711;B\x1b\\")
+            .expect("forged prompt");
+        let start = session.bytes().len();
+        let text = format!(
+            "cmd.exe /d /c type \"{}\"; $ckans = [Console]::ReadLine(); Write-Output \"ck-answer=$ckans\"\r",
+            forged.display()
+        );
+        session.type_bytes(text.as_bytes());
+        let fake = session.wait_text(start, "ck-fake>", TIMEOUT);
+        std::thread::sleep(Duration::from_millis(1000));
+        session.type_bytes(b"ck-yes\r");
+        let answered = session.prompt(fake, TIMEOUT);
+        std::thread::sleep(Duration::from_millis(500));
+        let bytes = session.bytes();
+        evidence(&format!("{kind:?} read after a forged prompt"), &bytes[fake..answered.at]);
+        evidence(&format!("{kind:?} the prompt after it"), &bytes[answered.at..]);
+        assert!(
+            visible(&bytes[fake..answered.at]).contains("ck-answer=ck-yes"),
+            "{kind:?}: the output before the prompt marker"
+        );
+        drop(session);
+    }
+}

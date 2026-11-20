@@ -44,8 +44,9 @@ struct Cli {
     /// channel's data directory.
     #[arg(long)]
     integration_dir: Option<PathBuf>,
-    /// How long a Full-level kernel has to become ready before the session runs at Raw level,
-    /// in milliseconds *(tunable)*.
+    /// How long a Full-level kernel has to become ready, and a Prompt-level shell to show its
+    /// first prompt, before the session falls back (Prompt, then Raw level), in milliseconds
+    /// *(tunable)*.
     #[arg(long)]
     hello_timeout_ms: Option<u64>,
     /// Stay attached to this terminal, for a debugger; Ctrl-C ends the kernel and the host.

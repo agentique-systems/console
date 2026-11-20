@@ -8,9 +8,10 @@
 //!   the emulator into reliable, sequenced output lines of their stream (a run, the start-up
 //!   output, or a burst of background output, spec §4.5) held until acknowledged within the
 //!   8 MB budget; the host's side of the kernel channel of a Full-level kernel (start, hello,
-//!   runs and their verified markers, fallback to Raw level, spec §4.2–§4.4); live screens of
-//!   the running run only while watched, with its title and directory; input events into
-//!   bytes (a Full run's once its start marker arrived); resize, interrupt, terminate, kill;
+//!   runs and their verified markers, fallback, spec §4.2–§4.4); a Prompt-level kernel (runs
+//!   typed at its prompt, unverified boundaries from its prompt markers); live screens of the
+//!   running run only while watched, with its title and directory; input events into bytes (a
+//!   Full run's once its start marker arrived); resize, interrupt, terminate, kill;
 //!   and the host half of host protocol 1.0 (handshake, `status`, reliability, credit). Sans
 //!   I/O: the driver feeds it and carries out its [`Action`]s.
 //! * [`convert`] — the emulator's lines and screens in the domain's types.
@@ -27,4 +28,6 @@ pub mod engine;
 pub mod input;
 pub mod osc;
 
-pub use engine::{Action, Engine, Frame, KernelChannel, KernelPhase, ProtocolError, WriteCredit};
+pub use engine::{
+    Action, Engine, Frame, Integration, KernelChannel, KernelPhase, ProtocolError, WriteCredit,
+};

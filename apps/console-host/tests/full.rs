@@ -4,9 +4,10 @@
 //! For every shell with a Full-level kernel found on the machine (PowerShell 7 and Windows
 //! PowerShell 5.1 on Windows; bash, zsh, and PowerShell 7 elsewhere): start-up output, runs with
 //! exit status 0 and other statuses, output in order, the directory after `cd`, an end marker a
-//! run's own output forges, an interrupt, background output between runs, and `exit`; and the
-//! fallback to Raw level when the kernel does not say hello in time. A shell that is not
-//! installed prints `SKIP` and the test passes without testing it.
+//! run's own output forges, an interrupt, background output between runs, and `exit`; the
+//! fallback to Raw level when the kernel does not say hello in time and the shell shows no
+//! prompt either, and, for PowerShell, to Prompt level when its kernel starts too late. A shell
+//! that is not installed prints `SKIP` and the test passes without testing it.
 //!
 //! Sessions are hermetic: the home directory (and on Windows the profile and application data
 //! directories) is a temporary one with the test's own startup file, given in the launch
@@ -55,6 +56,7 @@ tests!(
     an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run,
     background_output_between_runs_is_a_burst_of_its_own,
     a_kernel_without_hello_in_time_continues_at_raw_level,
+    a_kernel_that_starts_late_continues_at_prompt_level,
 );
 
 fn main() {
@@ -166,10 +168,6 @@ fn shell(kind: Kind) -> Option<Shell> {
         println!("SKIP: {kind:?} is not installed on this machine");
         return None;
     };
-    if windows() && std::env::var_os("CONSOLE_DEV_CACHE").is_some() {
-        note(kind, "reading the shell's files once (builder)");
-        warm_shell_files(kind);
-    }
     let mut env = Vec::new();
     if kind == Kind::Pwsh && !windows() && !has_icu() {
         env.push(("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT".to_owned(), "1".to_owned()));
@@ -250,60 +248,6 @@ fn run_tool(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Reads a Windows PowerShell installation once per builder before the first start, so that
-/// starts are not timed against a builder volume that is restored lazily from its image
-/// (K.md "Cold start"). Only on a builder (`CONSOLE_DEV_CACHE` set). The marker and lock are the
-/// kernel contract suite's (`warm_shell_files` in its harness): one reader at a time, and
-/// whichever suite reads first spares the other.
-fn warm_shell_files(kind: Kind) {
-    fn read_tree(dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                read_tree(&path);
-            } else {
-                let _ = std::fs::read(&path);
-            }
-        }
-    }
-    let root =
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
-    let (name, trees) = match kind {
-        Kind::WindowsPowerShell => (
-            "windows-powershell",
-            vec![
-                root.join("System32\\WindowsPowerShell"),
-                root.join("Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation"),
-                PathBuf::from("C:\\Program Files\\WindowsPowerShell"),
-            ],
-        ),
-        Kind::Pwsh => ("pwsh", vec![PathBuf::from("C:\\Program Files\\PowerShell")]),
-        _ => return,
-    };
-    let done = std::env::temp_dir().join(format!("console-kernel-tests-warm-{name}.done"));
-    let lock = std::env::temp_dir().join("console-kernel-tests-warm.lock");
-    let until = Instant::now() + Duration::from_secs(240);
-    while !done.exists() && Instant::now() < until {
-        if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
-            for tree in &trees {
-                read_tree(tree);
-            }
-            let _ = std::fs::write(&done, b"");
-            let _ = std::fs::remove_file(&lock);
-        } else {
-            let stale = std::fs::metadata(&lock)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|time| time.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(150));
-            if stale {
-                let _ = std::fs::remove_file(&lock);
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-}
 impl Kind {
     fn powershell(self) -> bool {
         matches!(self, Kind::Pwsh | Kind::WindowsPowerShell)
@@ -494,6 +438,17 @@ fn line(text: &str) -> InputEvent {
     InputEvent::Paste(PastePart { text: format!("{text}\n"), first: true, last: true })
 }
 
+/// Ctrl+C typed on a client's keyboard.
+fn ctrl_c() -> InputEvent {
+    InputEvent::Key(KeyEvent {
+        key: Key::Char('c'),
+        action: KeyAction::Press,
+        modifiers: Modifiers::CTRL_LEFT,
+        text: String::new(),
+        physical: None,
+    })
+}
+
 /// `text` typed into a live run, then Enter, as keys: a line editor with bracketed paste on
 /// (readline, ZLE) would only insert a pasted line break.
 async fn type_line(daemon: &mut Daemon, run: RunId, text: &str) {
@@ -594,7 +549,10 @@ fn runs_have_verified_boundaries_statuses_output_and_directories(kind: Kind) {
 }
 
 /// Spec §4.4 item 5, §6.7: an interrupt ends the run's foreground program; the host decides the
-/// run was `Interrupted`; the kernel takes the next run.
+/// run was `Interrupted`; the kernel takes the next run. Spec §3.5 (review rounds 3 and 4): so
+/// does Ctrl+C typed into the run as a key when a Ctrl-C ends the program (Windows: no
+/// STATUS_CONTROL_C_EXIT failure; POSIX: no 130); a program that takes Ctrl+C and goes on (the
+/// Python REPL, on Linux) keeps the status it ends with.
 fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
     let session = Session::new(&shell, "", SLOW);
@@ -618,6 +576,49 @@ fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Ki
         assert_eq!(status(&daemon, endless), RunStatus::Interrupted, "{kind:?}");
         let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
         assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
+
+        let keyed = RunId::new();
+        daemon.submit(keyed, &kind.endless()).await.expect("submit");
+        wait(&session, &mut daemon, "the second endless run starts", |daemon| {
+            daemon.runs.get(&keyed).is_some_and(|r| r.started)
+        })
+        .await;
+        wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+        let _ = daemon.until(Duration::from_millis(1500), |_| false).await;
+        daemon.conn.input(keyed, ctrl_c()).await.expect("Ctrl+C");
+        wait(&session, &mut daemon, "the run ends after Ctrl+C", |daemon| {
+            daemon.runs[&keyed].finished.is_some()
+        })
+        .await;
+        assert_eq!(status(&daemon, keyed), RunStatus::Interrupted, "{kind:?}: Ctrl+C typed");
+        let after = run_text(&session, &mut daemon, &kind.echo("ck-after-key")).await;
+        assert_eq!(lines(&daemon, after), ["ck-after-key"], "{kind:?}");
+
+        // Only where the REPL is the Linux one (Windows has a store alias by that name).
+        let python = || {
+            let probe = std::process::Command::new("python3").args(["-c", "pass"]).status();
+            probe.is_ok_and(|status| status.success())
+        };
+        if !windows() && matches!(kind, Kind::Bash | Kind::Zsh) && python() {
+            let repl = RunId::new();
+            daemon.submit(repl, "python3 -q").await.expect("submit");
+            wait(&session, &mut daemon, "the REPL starts", |daemon| {
+                daemon.runs.get(&repl).is_some_and(|r| r.started)
+            })
+            .await;
+            wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+            let _ = daemon.until(Duration::from_millis(1500), |_| false).await;
+            daemon.conn.input(repl, ctrl_c()).await.expect("Ctrl+C");
+            let _ = daemon.until(Duration::from_millis(1000), |_| false).await;
+            type_line(&mut daemon, repl, "exit()").await;
+            wait(&session, &mut daemon, "the REPL ends", |daemon| {
+                daemon.runs[&repl].finished.is_some()
+            })
+            .await;
+            assert_eq!(status(&daemon, repl), RunStatus::Succeeded, "{kind:?}: it took Ctrl+C");
+        } else {
+            println!("SKIP: the Python REPL case runs with bash and zsh on Linux, with python3");
+        }
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
         daemon.until_closed(SLOW).await.expect("the host ends");
@@ -659,18 +660,23 @@ fn background_output_between_runs_is_a_burst_of_its_own(kind: Kind) {
 }
 
 /// Spec §4.2: a startup file that waits for input keeps the kernel from saying hello; after
-/// the hello timeout the session continues at Raw level: `kernel_hello` says so and the host
-/// starts the launch's fallback run itself (host.md "Fallback to Raw level"), in which the user
-/// answers. The kernel then finds its channel
-/// closed (the host has closed both ends: its late hello goes nowhere, and what it writes after
-/// that fails) and gives the terminal back to the shell's own line editor: the shell works as an
+/// the hello timeout (for PowerShell, whose kernel marks the prompt when it cannot run, after a
+/// second wait for a prompt) the session continues at Raw level: `kernel_hello` says so and the
+/// host starts the launch's fallback run itself (host.md "Fallback to Raw level"), in which the
+/// user answers. The rows on the screen at the fallback (the question, and the last of many
+/// lines before it) are the fallback run's; the lines that had scrolled off before stay
+/// start-up output, each line in exactly one of them. The kernel then finds its channel closed
+/// (the host has closed both ends: its late hello goes nowhere, and what it writes after that
+/// fails) and gives the terminal back to the shell's own line editor: the shell works as an
 /// ordinary shell in the live run, and its exit status is the session's.
 fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
+    // More lines than the screen has rows, so that the first ones scroll off before the
+    // fallback.
     let startup = if kind.powershell() {
-        "Write-Output 'ck-waiting'\n$null = [Console]::ReadLine()\n"
+        "1..80 | ForEach-Object { Write-Output \"ck-early-$_\" }\nWrite-Output 'ck-waiting'\n$null = [Console]::ReadLine()\n"
     } else {
-        "echo ck-waiting\nread -r ck_answer\n"
+        "i=1; while [ $i -le 80 ]; do echo \"ck-early-$i\"; i=$((i+1)); done\necho ck-waiting\nread -r ck_answer\n"
     };
     let session = Session::new(&shell, startup, Duration::from_secs(4));
     runtime().block_on(async {
@@ -688,9 +694,12 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
         let shown = |daemon: &Daemon, text: &str| {
             daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| r.text.text().contains(text))
                 || daemon.stream(OutputStream::Run(live)).iter().any(|l| l.contains(text))
-                || daemon.stream(OutputStream::Startup).iter().any(|l| l.contains(text))
         };
         wait(&session, &mut daemon, "the question is shown", |d| shown(d, "ck-waiting")).await;
+        // host.md "Fallback to Raw level": the rows on the screen at the fallback belong to
+        // the fallback run; only lines that had scrolled off stay start-up output.
+        let startup = daemon.stream(OutputStream::Startup);
+        assert!(!startup.iter().any(|l| l.contains("ck-waiting")), "{kind:?}: {startup:?}");
         daemon.conn.input(live, line("")).await.expect("answer");
         // The shell reads the terminal itself now.
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -705,6 +714,65 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
         wait(&session, &mut daemon, "the shell exits", |daemon| daemon.exit.is_some()).await;
         assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
         assert!(daemon.runs[&live].finished.is_none(), "a Raw run ends with the kernel");
+        daemon.until_closed(SLOW).await.expect("the host ends");
+        // Each early line is start-up output or the fallback run's, exactly once; the first
+        // scrolled off before the fallback, the last was on the screen.
+        let startup = daemon.stream(OutputStream::Startup);
+        let run = daemon.stream(OutputStream::Run(live));
+        for n in 1..=80 {
+            let line = format!("ck-early-{n}");
+            let count = startup.iter().chain(&run).filter(|l| l.trim() == line).count();
+            assert_eq!(count, 1, "{kind:?}: {line}\nstartup {startup:?}\nrun {run:?}");
+        }
+        assert!(startup.iter().any(|l| l.trim() == "ck-early-1"), "{kind:?}: {startup:?}");
+        assert!(run.iter().any(|l| l.trim() == "ck-early-80"), "{kind:?}: {run:?}");
+        assert!(run.iter().any(|l| l.trim() == "ck-waiting"), "{kind:?}: {run:?}");
+    });
+    note(kind, "done");
+}
+
+/// Spec §4.2 (fallback to Prompt where the shell supports it): a PowerShell kernel that starts
+/// after the hello timeout finds its channel closed and marks the user's prompt instead; the
+/// session continues at Prompt level (`kernel_hello` says so) with runs typed at that prompt,
+/// their output, and the status from `$?` and `$LASTEXITCODE`. bash and zsh fall back to Raw
+/// level (the test above).
+fn a_kernel_that_starts_late_continues_at_prompt_level(kind: Kind) {
+    if !kind.powershell() {
+        println!("SKIP: {kind:?} continues at Raw level when its kernel does not start");
+        return;
+    }
+    let Some(shell) = shell(kind) else { return };
+    let session = Session::new(&shell, "", Duration::from_secs(4));
+    // The profile goes on only once the host has given up waiting for the kernel.
+    let go = session.dir.path().join("ck-go");
+    let profile = format!(
+        "Write-Output 'ck-slow-profile'\nwhile (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 100 }}\n",
+        go.display()
+    );
+    std::fs::write(kind.startup_file(&session.home()), profile).expect("startup file");
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        let deadline = Instant::now() + SLOW;
+        while !session.log().contains("waits for the shell's prompt") {
+            assert!(Instant::now() < deadline, "{kind:?}: no fallback\n{}", session.log());
+            let _ = daemon.until(Duration::from_millis(200), |_| false).await;
+        }
+        std::fs::write(&go, "go").expect("go");
+        wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
+        assert_eq!(daemon.hello, Some(KernelLevel::Prompt), "{kind:?}\n{}", session.log());
+        let startup = daemon.stream(OutputStream::Startup);
+        assert!(startup.iter().any(|l| l.contains("ck-slow-profile")), "{kind:?}: {startup:?}");
+        let one = run_text(&session, &mut daemon, &kind.echo("ck-prompt-level")).await;
+        assert_eq!(status(&daemon, one), RunStatus::Succeeded, "{kind:?}");
+        let output: Vec<String> =
+            lines(&daemon, one).into_iter().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(output, ["ck-prompt-level"], "{kind:?}");
+        let three = run_text(&session, &mut daemon, &kind.native_exit(3)).await;
+        assert_eq!(status(&daemon, three), RunStatus::Failed(3), "{kind:?}");
+        let exit = RunId::new();
+        daemon.submit(exit, "exit 5").await.expect("submit");
+        wait(&session, &mut daemon, "the kernel exits", |daemon| daemon.exit.is_some()).await;
+        assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
         daemon.until_closed(SLOW).await.expect("the host ends");
     });
     note(kind, "done");

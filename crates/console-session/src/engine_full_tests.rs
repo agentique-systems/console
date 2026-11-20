@@ -11,12 +11,12 @@ use std::time::Duration;
 use console_domain::completion::{CompletionRequest, CompletionSource, KernelCompletion};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
-use console_domain::input::InputEvent;
+use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, PastePart};
 use console_domain::kernel::{KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::run::RunStatus;
 use console_domain::screen::ScreenUpdate;
 use console_domain::time::Timestamp;
-use console_kernel::{HostMessage, Marker, ShellMessage, Token};
+use console_kernel::{HostMessage, Marker, PromptMarkers, ShellMessage, Token};
 use console_protocol::Channel;
 use console_protocol::host::{
     CompletionQuery, CompletionReply, DAEMON_UNFLUSHED_BUDGET, HostCommand, HostEvent,
@@ -61,6 +61,9 @@ struct Driver {
     channel: bool,
     /// The kernel moves to a second channel (Windows).
     rebind: bool,
+    /// The shell marks its prompt (a Prompt-level plan; for a Full-level one, when its kernel
+    /// cannot run).
+    prompt: Option<PromptMarkers>,
 }
 
 struct World {
@@ -77,6 +80,8 @@ struct World {
     /// Lines the host wrote to the kernel channel.
     channel: Vec<String>,
     written: Vec<u8>,
+    /// What the host typed into a Prompt-level shell, one entry per action.
+    typed: Vec<String>,
     interrupts: usize,
     closed: bool,
     rebinds: Vec<u32>,
@@ -103,6 +108,7 @@ impl World {
             answers: Vec::new(),
             channel: Vec::new(),
             written: Vec::new(),
+            typed: Vec::new(),
             interrupts: 0,
             closed: false,
             rebinds: Vec::new(),
@@ -200,15 +206,25 @@ impl World {
     fn act(&mut self, action: Action) {
         match action {
             Action::Spawn { launch, .. } => {
-                let channel = (launch.level == KernelLevel::Full && self.driver.channel)
-                    .then_some(KernelChannel { rebind: self.driver.rebind });
-                self.engine.spawned(self.at(), channel);
+                let Driver { channel, rebind, prompt } = self.driver;
+                let integration = match launch.level {
+                    KernelLevel::Full if channel => {
+                        Some(Integration::Full(KernelChannel { rebind, prompt }))
+                    }
+                    KernelLevel::Full | KernelLevel::Prompt => prompt.map(Integration::Prompt),
+                    KernelLevel::Raw => None,
+                };
+                self.engine.spawned(self.at(), integration);
             }
             Action::Write { bytes, credit } => {
                 self.written.extend_from_slice(&bytes);
                 if let Some(credit) = credit {
                     self.engine.written(credit);
                 }
+            }
+            Action::Type(bytes) => {
+                self.typed.push(String::from_utf8_lossy(&bytes).into_owned());
+                self.written.extend_from_slice(&bytes);
             }
             Action::Interrupt => self.interrupts += 1,
             Action::Channel(line) => self.channel.push(String::from_utf8(line).unwrap()),
@@ -390,7 +406,7 @@ fn hello(pid: Option<u32>) -> ShellMessage {
 }
 
 fn full_world() -> World {
-    World::new(Driver { channel: true, rebind: false })
+    World::new(Driver { channel: true, rebind: false, prompt: None })
 }
 
 fn path(text: &str) -> Option<EnvPath> {
@@ -582,6 +598,61 @@ fn background_output_comes_in_bursts_after_two_seconds_of_silence() {
 /// key), and then reach the terminal in the order they came; a run the host interrupted ends
 /// `Interrupted` whatever its exit status. The start marker's count of discarded type-ahead
 /// reaches `run_started`.
+/// Ctrl+C typed on a client's keyboard.
+fn ctrl_c() -> InputEvent {
+    InputEvent::Key(KeyEvent {
+        key: Key::Char('c'),
+        action: KeyAction::Press,
+        modifiers: Modifiers::CTRL_LEFT,
+        text: String::new(),
+        physical: None,
+    })
+}
+
+/// Spec §3.5, §4.4 item 5 (review rounds 3 and 4): a Ctrl-C key typed into a run reaches the
+/// program like any key (the byte 0x03, or a win32-input-mode record once the console host
+/// asked for those). The run ends `Interrupted` when its status says a Ctrl-C ended it (the
+/// console host's STATUS_CONTROL_C_EXIT, POSIX's 130); a program that took the Ctrl-C and went
+/// on (a REPL) keeps the status it ends with; a 130 without a Ctrl-C key, or after a pasted
+/// U+0003 (removed from the paste), is a plain failure.
+#[test]
+fn a_ctrl_c_key_typed_into_a_run_ends_it_interrupted_when_a_ctrl_c_ended_it() {
+    let mut world = full_world();
+    world.start();
+    let finish = |world: &mut World, before: &[InputEvent], exit: Option<i32>| {
+        let (run, token) = world.submit("ck-run");
+        world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode());
+        for event in before {
+            world.input(run, event.clone());
+        }
+        world.pty(&Marker::End { run_id: run, token, exit }.encode());
+        world.line(&ShellMessage::Finished { run_id: run, exit, cwd: absolute("home") });
+        world.finished(run).map(|f| f.0)
+    };
+    for win32 in [false, true] {
+        if win32 {
+            world.pty(b"\x1b[?9001h");
+        }
+        let before = world.written.len();
+        let status = finish(&mut world, &[ctrl_c()], Some(-1_073_741_510));
+        let written = world.written[before..].to_vec();
+        let encoded = if win32 { written.starts_with(b"\x1b[") } else { written == [0x03] };
+        assert!(encoded, "win32 {win32}: {:?}", String::from_utf8_lossy(&written));
+        assert_eq!(world.interrupts, 0, "a key, not the host's interrupt");
+        assert_eq!(status, Some(RunStatus::Interrupted), "win32 {win32}");
+    }
+    assert_eq!(finish(&mut world, &[ctrl_c()], Some(130)), Some(RunStatus::Interrupted));
+    // A REPL took it, and the user left with `exit()`.
+    let repl = [ctrl_c(), InputEvent::Text("exit()".into())];
+    assert_eq!(finish(&mut world, &repl, Some(0)), Some(RunStatus::Succeeded));
+    assert_eq!(finish(&mut world, &[ctrl_c()], Some(1)), Some(RunStatus::Failed(1)));
+    assert_eq!(finish(&mut world, &[], Some(130)), Some(RunStatus::Failed(130)));
+    let before = world.written.len();
+    let paste = PastePart { text: "a\u{3}b".into(), first: true, last: true };
+    let status = finish(&mut world, &[InputEvent::Paste(paste)], Some(130));
+    assert!(!world.written[before..].contains(&0x03), "U+0003 is removed from a paste");
+    assert_eq!(status, Some(RunStatus::Failed(130)));
+}
 #[test]
 fn input_and_interrupts_before_the_start_marker_wait_for_it_in_order() {
     let mut world = full_world();
@@ -779,8 +850,9 @@ fn busy_and_unavailable_are_answered_at_once() {
 
 /// Spec §4.8, K.md "Cold start": a kernel that answers `complete` gets one throw-away request
 /// once it has been idle for a while with no run handed over (a run submitted at once does not
-/// wait behind it); its answer goes nowhere. A run submitted while the kernel works on it goes
-/// out at once (the kernel reads its channel in order). A kernel without `complete` gets none.
+/// wait behind it); its answer goes nowhere. A run submitted while the kernel works on it is
+/// handed over but its `run` line waits in the host until the kernel has answered (host.md
+/// "Completion"). A kernel without `complete` gets none.
 #[test]
 fn an_idle_kernel_that_completes_is_warmed_once() {
     let mut world = completing_world();
@@ -1022,7 +1094,9 @@ fn no_hello_in_time_falls_back_to_raw_level_as_the_fallback_run() {
     assert!(world.finished(run).is_none(), "the fallback run ends with the kernel");
     assert!(world.engine.is_done());
 
-    // A launch without a fallback run: no fallback, and the output stays start-up output.
+    // A launch without a fallback run (a 1.0 daemon) has nothing to fall back to: no wait ends,
+    // the channel stays open, and a slow kernel still comes up at Full level; the output until
+    // then is start-up output.
     let mut world = full_world();
     world.engine.set_hello_timeout(Duration::from_secs(1));
     let launch = LaunchSpec {
@@ -1036,15 +1110,21 @@ fn no_hello_in_time_falls_back_to_raw_level_as_the_fallback_run() {
     let size = TerminalSize::new(80, 24).unwrap();
     world.send(&HostCommand::Launch { launch, size, raw_run: None });
     world.tick(0);
-    world.tick(1_100);
-    assert!(world.closed, "the channel is closed");
+    world.tick(60_000);
+    assert!(!world.closed, "the channel stays open");
     assert!(world.hellos().is_empty());
     assert_eq!(world.engine.level(), None);
+    assert!(
+        world.engine.next_deadline().is_none_or(|due| due > Duration::from_millis(world.now)),
+        "no wait is due, so the driver sleeps"
+    );
     world.pty(b"still startup\r\n");
-    world.engine.kernel_exited(KernelExit::Code(0), world.at());
-    world.engine.pty_closed(world.at());
-    world.pump();
-    assert_eq!(world.lines.get(&OutputStream::Startup).map(Vec::len), Some(1));
+    let token = world.init();
+    world.pty(&Marker::Hello { token }.encode());
+    world.line(&hello(Some(1)));
+    world.line(&ShellMessage::Ready { cwd: absolute("home") });
+    assert_eq!(world.hellos(), [(KernelLevel::Full, path(&absolute("home")))]);
+    assert_eq!(world.lines[&OutputStream::Startup], ["still startup"]);
 }
 
 /// Spec §4.2: the wait for the hello counts only while the engine takes output, so a hello
@@ -1077,7 +1157,7 @@ fn the_hello_timeout_counts_only_while_output_is_taken() {
 /// the program), or a kernel that does not speak K-0, runs at Raw level.
 #[test]
 fn a_kernel_without_its_channel_or_with_another_protocol_runs_at_raw_level() {
-    let mut world = World::new(Driver { channel: false, rebind: false });
+    let mut world = World::new(Driver { channel: false, rebind: false, prompt: None });
     world.launch(KernelLevel::Full);
     assert_eq!(world.hellos(), [(KernelLevel::Raw, path(&absolute("start")))]);
     let mut world = full_world();
@@ -1099,7 +1179,7 @@ fn a_kernel_without_its_channel_or_with_another_protocol_runs_at_raw_level() {
 /// fails, or a kernel that names no process, falls back to Raw level.
 #[test]
 fn windows_kernels_move_to_a_second_channel_before_they_take_runs() {
-    let mut world = World::new(Driver { channel: true, rebind: true });
+    let mut world = World::new(Driver { channel: true, rebind: true, prompt: None });
     world.launch(KernelLevel::Full);
     let token = world.init();
     world.line(&hello(Some(77)));
@@ -1120,7 +1200,7 @@ fn windows_kernels_move_to_a_second_channel_before_they_take_runs() {
     world.submit("echo after rebind");
 
     for case in ["fails", "no pid", "times out"] {
-        let mut world = World::new(Driver { channel: true, rebind: true });
+        let mut world = World::new(Driver { channel: true, rebind: true, prompt: None });
         world.launch(KernelLevel::Full);
         let token = world.init();
         world.pty(&Marker::Hello { token }.encode());
@@ -1378,3 +1458,6 @@ proptest! {
             startup + background + runs.iter().map(|(_, o, _)| o.len()).sum::<usize>());
     }
 }
+
+#[path = "engine_prompt_tests.rs"]
+mod prompt_tests;
