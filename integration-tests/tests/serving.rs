@@ -55,6 +55,7 @@ fn main() {
         ("completion_answers_within_its_deadline_from_history_and_paths", completion),
         ("a_full_kernel_completes_when_idle_with_history_after_its_items", full_completion),
         ("history_is_filtered_by_directory_and_paged", history),
+        ("a_programs_clipboard_write_is_asked_once_per_kernel_session", clipboard),
     ];
     runner::main(scenarios)
 }
@@ -267,6 +268,101 @@ fn same_document_and_screen() -> anyhow::Result<()> {
         harness.stop()?;
         ensure!(replica == stored_document(harness, seeded.document)?, "the daemon's document");
         Ok(())
+    })
+}
+
+/// A clipboard stream message (client protocol 2.2).
+#[derive(Debug)]
+enum Clip {
+    Request(console_domain::clipboard::ClipboardRequest),
+    Settled(console_protocol::client::ClipboardSettled),
+}
+
+/// The clipboard messages that arrive on `events` until none has for `quiet`, or until `count`
+/// did.
+fn clipboard_messages(
+    events: &EventReceiver,
+    count: usize,
+    quiet: Duration,
+) -> anyhow::Result<Vec<Clip>> {
+    let mut found = Vec::new();
+    while found.len() < count {
+        match events.recv_timeout(quiet) {
+            Ok(ClientEvent::Stream(body)) => match StreamMessage::decode(*body)? {
+                StreamMessage::Clipboard(request) => found.push(Clip::Request(request)),
+                StreamMessage::ClipboardSettled(settled) => found.push(Clip::Settled(settled)),
+                _ => {}
+            },
+            Ok(ClientEvent::Disconnected(reason)) => bail!("disconnected: {reason:?}"),
+            Err(_) => break,
+        }
+    }
+    Ok(found)
+}
+
+/// `line` and Enter, pasted into `run`.
+fn type_line(client: &Client, run: RunId, line: &str) -> anyhow::Result<()> {
+    let paste =
+        console_domain::input::PastePart { text: format!("{line}\n"), first: true, last: true };
+    client.input(run, &InputEvent::Paste(paste))?;
+    Ok(())
+}
+
+/// Spec §12.2, client.md "Clipboard", host.md "Clipboard (1.2)", through the real daemon and a
+/// real session host: a program's first OSC 52 write is asked about (the 2.2 client showing
+/// the surface gets it with `ask`); later writes wait, the newest replacing; the first answer
+/// allows: the question is settled and the newest write follows as allowed, as does the next
+/// one. A restarted kernel is a new kernel session and asks again; a deny settles it and
+/// nothing more comes.
+fn clipboard() -> anyhow::Result<()> {
+    use console_domain::clipboard::ClipboardVerdict;
+    with_notebook("clip", raw_kernel(&["clipboard"])?, |harness, seeded| {
+        let client = harness.restart()?;
+        let events = client.events();
+        ensure!(client.subscribe_document(seeded.document, None)?.snapshot);
+        let Some((kernel, run)) = running_kernel(harness, &client, seeded, "clip")? else {
+            return harness.stop();
+        };
+        let text = |clip: &Clip| match clip {
+            Clip::Request(request) => (request.ask, request.write.text.clone()),
+            Clip::Settled(settled) => (false, format!("settled {:?}", settled.verdict)),
+        };
+        type_line(&client, run, "w one")?;
+        let asked = clipboard_messages(&events, 1, STEP)?;
+        ensure!(asked.iter().map(text).eq([(true, "one".to_owned())]), "{asked:?}");
+        let Clip::Request(request) = &asked[0] else { bail!("a request") };
+        ensure!(request.kernel_session == kernel && request.surface == seeded.surface);
+        ensure!(request.write.run == Some(run) && request.write.clipboard, "{request:?}");
+        type_line(&client, run, "w two")?;
+        type_line(&client, run, "w three")?;
+        let held = clipboard_messages(&events, 1, Duration::from_secs(2))?;
+        ensure!(held.is_empty(), "nothing until the answer: {held:?}");
+
+        ensure!(client.decide_clipboard(kernel, true)? == ClipboardVerdict::Allow);
+        let after = clipboard_messages(&events, 2, STEP)?;
+        let expected = [(false, "settled Allow".to_owned()), (false, "three".to_owned())];
+        ensure!(after.iter().map(text).eq(expected), "the newest held write: {after:?}");
+        type_line(&client, run, "w four")?;
+        let four = clipboard_messages(&events, 1, STEP)?;
+        ensure!(four.iter().map(text).eq([(false, "four".to_owned())]), "{four:?}");
+        end_kernel(&client, kernel)?;
+        ensure!(client.decide_clipboard(kernel, true).is_err(), "an ended kernel session");
+
+        let Some((next, run)) = running_kernel(harness, &client, seeded, "clip")? else {
+            return harness.stop();
+        };
+        type_line(&client, run, "w five")?;
+        let asked = clipboard_messages(&events, 1, STEP)?;
+        ensure!(asked.iter().map(text).eq([(true, "five".to_owned())]), "asks again: {asked:?}");
+        ensure!(client.decide_clipboard(next, false)? == ClipboardVerdict::Deny);
+        let denied = clipboard_messages(&events, 1, STEP)?;
+        ensure!(denied.iter().map(text).eq([(false, "settled Deny".to_owned())]), "{denied:?}");
+        type_line(&client, run, "w six")?;
+        let none = clipboard_messages(&events, 1, Duration::from_secs(2))?;
+        ensure!(none.is_empty(), "denied: {none:?}");
+        end_kernel(&client, next)?;
+        drop((events, client));
+        harness.stop()
     })
 }
 
