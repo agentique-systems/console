@@ -14,7 +14,7 @@ use console_domain::env::ExecEnv;
 use console_domain::ids::{DocumentId, ProfileId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::{KernelLevel, LaunchSpec, Profile};
 use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
-use console_platform::profiles::{DetectedProfile, Detection, ProfileSource, ShellFamily};
+use console_platform::profiles::{DetectedProfile, Detection, HostOs, ProfileSource, ShellFamily};
 
 use super::{Notebook, Now, Plan};
 use crate::storage::Write;
@@ -32,7 +32,9 @@ pub fn level_of(profile: &DetectedProfile) -> KernelLevel {
         (ShellFamily::Pwsh | ShellFamily::WindowsPowerShell, _) => KernelLevel::Full,
         (ShellFamily::Bash, ProfileSource::GitBash | ProfileSource::Msys2) => KernelLevel::Prompt,
         // bash on Windows outside Git for Windows and MSYS2 is WSL's launcher.
-        (ShellFamily::Bash | ShellFamily::Zsh, ProfileSource::HostShell) if !cfg!(windows) => {
+        (ShellFamily::Bash | ShellFamily::Zsh, ProfileSource::HostShell)
+            if HostOs::current() != HostOs::Windows =>
+        {
             KernelLevel::Full
         }
         (ShellFamily::Cmd | ShellFamily::Fish | ShellFamily::Bash | ShellFamily::Zsh, _) => {

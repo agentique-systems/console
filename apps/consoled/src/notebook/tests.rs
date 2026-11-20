@@ -1076,6 +1076,7 @@ fn a_handed_over_run_that_never_started_ends_interrupted_with_its_kernel() {
 /// with level Raw): queued runs are withdrawn and the host is told of the one live run with
 /// `submit_run { run, "" }`. A lost `submit_run` of that run is handed over again.
 #[test]
+// STATUS: un-ignored in M1-04 round 2, after C-2.1 round 2 lets the domain accept Hello(Raw).
 #[ignore = "needs the domain to accept Hello(Raw) (M1-01's next round)"]
 fn a_kernel_that_falls_back_to_raw_gets_its_one_run_by_submit_run() {
     let (mut notebook, surface, document) = notebook(KernelLevel::Full);
