@@ -1380,6 +1380,13 @@ impl<S: VtScreen> Engine<S> {
     }
 
     fn resize(&mut self, size: TerminalSize) {
+        if !self.prompt_holds_resize(size) {
+            self.apply_resize(size);
+        }
+    }
+
+    /// The emulator and the pseudoterminal take `size`.
+    fn apply_resize(&mut self, size: TerminalSize) {
         self.size = size;
         if let Some(emulator) = self.emulator.as_mut() {
             emulator.resize(size.cols(), size.rows());
@@ -1389,6 +1396,7 @@ impl<S: VtScreen> Engine<S> {
         if matches!(self.kernel, KernelPhase::Spawning | KernelPhase::Running) {
             self.actions.push_back(Action::Resize(size));
         }
+        self.prompt_resized();
     }
 
     fn end(&mut self, action: Action) {

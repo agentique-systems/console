@@ -53,15 +53,17 @@ impl Session {
     /// Starts `program` with `args` from its Prompt-level plan, in a hermetic home that `setup`
     /// fills, and waits for its first prompt.
     fn start(program: &Path, args: &[&str], setup: &dyn Fn(&Path)) -> Option<(Session, Prompt)> {
-        Session::start_with(program, args, &[], setup)
+        Session::start_with(program, args, &[], setup, &|_| {})
     }
 
-    /// [`Session::start`] with `env` added to the environment.
+    /// [`Session::start`] with `env` added to the environment, and `starting` done to the
+    /// pseudoterminal while the shell starts (before its first prompt).
     fn start_with(
         program: &Path,
         args: &[&str],
         env: &[(&str, &str)],
         setup: &dyn Fn(&Path),
+        starting: &dyn Fn(&Pty),
     ) -> Option<(Session, Prompt)> {
         let backend = backend()?;
         let home = tempfile::Builder::new().prefix("ck-home-").tempdir().expect("home");
@@ -115,6 +117,7 @@ impl Session {
             work: work.path().to_path_buf(),
             _dirs: vec![home, work, integration],
         };
+        starting(&session.pty);
         let first = session.prompt(0, FIRST_PROMPT);
         eprintln!(
             "MEASURE first_prompt_ms_{} {}",
@@ -436,7 +439,8 @@ fn git_bash_keeps_its_nonce_out_of_exports_and_traces() {
         return;
     }
     let env = [("SHELLOPTS", "allexport:xtrace")];
-    let Some((session, first)) = Session::start_with(&bash, &["--login", "-i"], &env, &|_| {})
+    let Some((session, first)) =
+        Session::start_with(&bash, &["--login", "-i"], &env, &|_| {}, &|_| {})
     else {
         return;
     };
@@ -512,9 +516,84 @@ fn powershell_marks_its_prompt_without_a_channel() {
     }
 }
 
+/// Waits until `session` has written nothing for `period` (at most 10 s).
+fn quiet(session: &Session, period: Duration) {
+    let mut len = session.bytes().len();
+    let mut since = Instant::now();
+    let limit = Instant::now() + Duration::from_secs(10);
+    while since.elapsed() < period && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(5));
+        let now = session.bytes().len();
+        if now != len {
+            len = now;
+            since = Instant::now();
+        }
+    }
+}
+
+/// `text` as one bracketed paste and Enter.
+fn paste(text: &str) -> Vec<u8> {
+    format!("\x1b[200~{text}\x1b[201~\r").into_bytes()
+}
+
+/// What one way of typing did, over its runs.
+#[derive(Default)]
+struct Tally {
+    runs: u32,
+    failed: u32,
+    shown_after_b: u32,
+    input_marker_again: u32,
+}
+
+impl Tally {
+    /// Checks the run of `typed` (whose output is `ck-<n>`) from `prompt` to `next`, and what
+    /// the terminal showed after `next` once it was quiet for 300 ms.
+    fn check(&mut self, mode: &str, session: &Session, prompt: &Prompt, next: &Prompt, n: u32) {
+        quiet(session, Duration::from_millis(300));
+        let bytes = session.bytes();
+        self.runs += 1;
+        let text = visible(&bytes[prompt.input..next.at]);
+        let ok = next.exit == Some(0)
+            && !text.contains("[200~")
+            && !text.contains("not found")
+            && text.lines().any(|line| line.trim() == format!("ck-{n}"));
+        if !ok {
+            self.failed += 1;
+            if self.failed <= 2 {
+                eprintln!(
+                    "EVIDENCE {mode} run {n} failed (exit {:?}): {}",
+                    next.exit,
+                    printable(&bytes[prompt.input..next.input])
+                );
+            }
+        }
+        let after = &bytes[next.input..];
+        let again = scan(after, 0).iter().any(|(_, _, m)| matches!(m, Some(Marker::Input { .. })));
+        self.input_marker_again += u32::from(again);
+        if !visible(after).trim().is_empty() {
+            self.shown_after_b += 1;
+            if self.shown_after_b <= 2 {
+                eprintln!(
+                    "EVIDENCE {mode} run {n} shown after B: {} (the run: {})",
+                    printable(after),
+                    printable(&bytes[prompt.input..next.input])
+                );
+            }
+        }
+    }
+
+    fn print(&self, mode: &str) {
+        eprintln!(
+            "MEASURE pastes_{mode} failed {}/{}, text shown after B {}, B drawn again {}",
+            self.failed, self.runs, self.shown_after_b, self.input_marker_again
+        );
+    }
+}
+
 /// Diagnostics: Git Bash takes back-to-back pastes typed the way the session host types them
 /// (after `B` and 150 ms without output), and the same with a resize of the terminal around the
-/// typing (a window that lays itself out). Prints what each way of typing did.
+/// typing, while a run runs, or while the shell starts (a window that lays itself out). Prints
+/// what each way of typing did, and what the terminal shows after each prompt.
 #[test]
 fn git_bash_takes_back_to_back_pastes() {
     if !windows() {
@@ -529,95 +608,89 @@ fn git_bash_takes_back_to_back_pastes() {
     let Some((session, first)) = Session::start(&bash, &["--login", "-i"], &|_| {}) else {
         return;
     };
-    let quiet = |period: Duration| {
-        let mut len = session.bytes().len();
-        let mut since = Instant::now();
-        let limit = Instant::now() + Duration::from_secs(10);
-        while since.elapsed() < period && Instant::now() < limit {
-            std::thread::sleep(Duration::from_millis(5));
-            let now = session.bytes().len();
-            if now != len {
-                len = now;
-                since = Instant::now();
-            }
-        }
-    };
-    let paste = |text: &str| format!("\x1b[200~{text}\x1b[201~\r").into_bytes();
     let (_, version) = session.run(&first, &paste("uname -r; echo \"$BASH_VERSION\""));
     eprintln!("EVIDENCE msys runtime and bash: {}", visible(&version));
     let mut prompt = session.prompt(first.input, TIMEOUT);
     let mut n = 0u32;
-    let mut wide = true;
-    for mode in ["quiet", "at-b", "resize-then-quiet", "resize-then-type", "type-then-resize"] {
-        let (mut failed, mut shown_after_b, mut no_2004) = (0, 0, 0);
-        for i in 0..20u32 {
+    let wide = std::cell::Cell::new(true);
+    let resize = || {
+        wide.set(!wide.get());
+        let cols = if wide.get() { 100 } else { 60 };
+        session.pty.resize(PtySize::new(cols, 30)).expect("resize");
+    };
+    for mode in [
+        "quiet",
+        "resize-then-quiet",
+        "resize-then-type",
+        "idle-resize-then-1s",
+        "type-then-resize",
+        "resize-during-run",
+    ] {
+        let mut tally = Tally::default();
+        for i in 0..12u32 {
             n += 1;
-            let resize = |wide: &mut bool| {
-                *wide = !*wide;
-                let cols = if *wide { 100 } else { 60 };
-                session.pty.resize(PtySize::new(cols, 30)).expect("resize");
-            };
+            let mut text = format!("echo ck-{n}");
             match mode {
-                "quiet" | "type-then-resize" => quiet(Duration::from_millis(150)),
                 "resize-then-quiet" => {
-                    resize(&mut wide);
-                    quiet(Duration::from_millis(150));
+                    resize();
+                    quiet(&session, Duration::from_millis(150));
                 }
                 "resize-then-type" => {
-                    resize(&mut wide);
-                    std::thread::sleep(Duration::from_millis(u64::from(i % 5) * 5));
+                    resize();
+                    std::thread::sleep(Duration::from_millis(u64::from(i % 4) * 10));
+                }
+                "idle-resize-then-1s" => {
+                    resize();
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+                "resize-during-run" => text = format!("sleep 0.3; echo ck-{n}"),
+                _ => quiet(&session, Duration::from_millis(150)),
+            }
+            session.type_bytes(&paste(&text));
+            match mode {
+                "type-then-resize" => {
+                    std::thread::sleep(Duration::from_millis(u64::from(i % 4) * 2));
+                    resize();
+                }
+                "resize-during-run" => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    resize();
                 }
                 _ => {}
             }
-            let typed_at = session.bytes().len();
-            let after_b = session.bytes()[prompt.input..typed_at].to_vec();
-            if !visible(&after_b).trim().is_empty() {
-                shown_after_b += 1;
-                if shown_after_b <= 2 {
-                    eprintln!(
-                        "EVIDENCE {mode} shown after B before typing: {}",
-                        printable(&after_b)
-                    );
-                }
-            }
-            session.type_bytes(&paste(&format!("echo ck-{n}")));
-            if mode == "type-then-resize" {
-                std::thread::sleep(Duration::from_millis(u64::from(i % 5)));
-                resize(&mut wide);
-            }
             let next = session.prompt(prompt.input, TIMEOUT);
-            let bytes = session.bytes();
-            let text = visible(&bytes[prompt.input..next.at]);
-            let ok = next.exit == Some(0)
-                && !text.contains("[200~")
-                && !text.contains("not found")
-                && text.lines().any(|line| line.trim() == format!("ck-{n}"));
-            if find(&bytes[prompt.input..next.input], b"\x1b[?2004h").is_none() {
-                no_2004 += 1;
-            }
-            if !ok {
-                failed += 1;
-                if failed <= 2 {
-                    eprintln!(
-                        "EVIDENCE {mode} run {n} failed (exit {:?}): {}",
-                        next.exit,
-                        printable(&bytes[prompt.input..next.input])
-                    );
-                }
-            } else if i == 0 {
-                eprintln!(
-                    "EVIDENCE {mode} run {n}: {}",
-                    printable(&bytes[prompt.input..next.input])
-                );
-            }
+            tally.check(mode, &session, &prompt, &next, n);
             prompt = next;
         }
-        eprintln!(
-            "MEASURE pastes_{mode} failed {failed}/20, text shown after B {shown_after_b}/20, \
-             no 2004h before the next B {no_2004}/20"
-        );
+        tally.print(mode);
     }
-    quiet(Duration::from_millis(500));
-    let bytes = session.bytes();
-    eprintln!("EVIDENCE after the last prompt: {}", printable(&bytes[prompt.input..]));
+
+    // A resize while the shell starts, then the first paste once its prompt is quiet (a new
+    // notebook whose window gives it its size).
+    let mut tally = Tally::default();
+    for i in 0..8u32 {
+        let delay = Duration::from_millis(u64::from(i) * 120);
+        let starting = |pty: &Pty| {
+            std::thread::sleep(delay);
+            pty.resize(PtySize::new(60, 20)).expect("resize");
+        };
+        let Some((fresh, first)) =
+            Session::start_with(&bash, &["--login", "-i"], &[], &|_| {}, &starting)
+        else {
+            return;
+        };
+        quiet(&fresh, Duration::from_millis(150));
+        n += 1;
+        fresh.type_bytes(&paste(&format!("echo ck-{n}")));
+        let next = fresh.prompt(first.input, TIMEOUT);
+        tally.check("resize-while-starting", &fresh, &first, &next, n);
+        if i == 0 {
+            let start = fresh.bytes();
+            eprintln!(
+                "EVIDENCE resize-while-starting first prompt: {}",
+                printable(&start[..first.input])
+            );
+        }
+    }
+    tally.print("resize-while-starting");
 }

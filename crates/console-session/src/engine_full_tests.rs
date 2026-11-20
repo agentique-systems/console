@@ -82,6 +82,8 @@ struct World {
     written: Vec<u8>,
     /// What the host typed into a Prompt-level shell, one entry per action.
     typed: Vec<String>,
+    /// The sizes the pseudoterminal was given, in order.
+    resizes: Vec<TerminalSize>,
     interrupts: usize,
     closed: bool,
     rebinds: Vec<u32>,
@@ -109,6 +111,7 @@ impl World {
             channel: Vec::new(),
             written: Vec::new(),
             typed: Vec::new(),
+            resizes: Vec::new(),
             interrupts: 0,
             closed: false,
             rebinds: Vec::new(),
@@ -231,7 +234,8 @@ impl World {
             Action::Rebind { pid } => self.rebinds.push(pid),
             Action::SwitchChannel => self.switched = true,
             Action::CloseChannel => self.closed = true,
-            Action::Resize(_) | Action::Terminate | Action::Kill => {}
+            Action::Resize(size) => self.resizes.push(size),
+            Action::Terminate | Action::Kill => {}
         }
     }
 

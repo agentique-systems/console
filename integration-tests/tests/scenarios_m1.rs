@@ -24,8 +24,8 @@ use console_domain::workspace::Surface;
 use console_integration_tests::follower::{Follower, ctrl, type_text};
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
-    Answer, HostsGuard, REQUIRE_DETACHMENT, Request, call, host_refused, kernel_sessions, seed,
-    start_kernel,
+    Answer, HostsGuard, REQUIRE_DETACHMENT, Request, call, host_log, host_refused, kernel_sessions,
+    seed, start_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_protocol::client::pb;
@@ -486,10 +486,13 @@ struct GitBash {
 }
 
 /// Runs `body` against a fresh daemon with a seeded Git Bash notebook whose kernel is idle at
-/// Prompt level, with a follower subscribed to its document. Afterwards the kernel and the
-/// daemon are ended and no session host may be left. `SKIP` off Windows and without Git Bash.
+/// Prompt level, with a follower subscribed to its document. With `starting_size` the client
+/// gives the kernel that size while it starts, as a window does for a new notebook. Afterwards
+/// the kernel and the daemon are ended and no session host may be left. `SKIP` off Windows and
+/// without Git Bash.
 fn with_git_bash(
     tag: &str,
+    starting_size: Option<TerminalSize>,
     body: impl FnOnce(&mut Follower, &GitBash) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     if !cfg!(windows) {
@@ -506,6 +509,9 @@ fn with_git_bash(
         let seeded = seed(&harness, launch)?;
         let client = harness.restart()?;
         let info = start_kernel(&client, seeded.surface)?;
+        if let Some(size) = starting_size {
+            client.resize(info.id, size, true)?;
+        }
         let mut ready = None;
         wait_until(HELLO, || {
             ready = kernel_sessions(&client)
@@ -524,7 +530,12 @@ fn with_git_bash(
         let mut follower = Follower::new(harness.client(ClientKind::Gui)?);
         follower.subscribe(seeded.document)?;
         let notebook = GitBash { document: seeded.document, kernel: info.id };
-        let outcome = body(&mut follower, &notebook);
+        let outcome = body(&mut follower, &notebook).map_err(|error| {
+            let log = host_log(&harness, info.id);
+            let tail: Vec<&str> = log.lines().rev().take(30).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            anyhow!("{error:#}\n--- the session host's log ---\n{}", tail.join("\n"))
+        });
         let end = Request::EndKernel(pb::EndKernel { kernel_session: info.id.to_wire() });
         let _ = client.request(end);
         drop((client, follower));
@@ -565,7 +576,7 @@ fn background_cells(follower: &Follower) -> anyhow::Result<Vec<Vec<String>>> {
 /// Scenario G (spec §18, F-009): in Git Bash `(sleep 2; echo done) &` finishes its cell at once,
 /// and two seconds later "done" lands in a background-output cell, not inside any command cell.
 fn g_background_output() -> anyhow::Result<()> {
-    with_git_bash("sceng", |follower, notebook| {
+    with_git_bash("sceng", None, |follower, notebook| {
         let began = Instant::now();
         let run = submit(follower, notebook.document, "(sleep 2; echo done) &")?;
         let finished = follower.finished(run, RUN)?;
@@ -597,32 +608,47 @@ fn g_background_output() -> anyhow::Result<()> {
 }
 
 /// Spec §4.2, §4.5 rule 2, §5.5: fifty Git Bash commands back to back, as a person types them
-/// one after another, some right after the window gave the terminal a new size (spec §7.6):
+/// one after another, in a notebook whose window gave the kernel its size while it started, some
+/// right before or a while after the window gave the terminal a new size (spec §7.6):
 /// every one reaches bash as typed (bracketed paste only into a prompt that turned it on, never
 /// a stray `[200~`), succeeds, and has exactly its own output; no prompt becomes background
 /// output; and a real background job (`(sleep 1; echo done) &`) still gets a cell of its own
 /// with exactly its line.
 fn g_fifty_runs_back_to_back() -> anyhow::Result<()> {
-    with_git_bash("scengf", |follower, notebook| {
+    let starting = TerminalSize::new(70, 22)?;
+    with_git_bash("scengf", Some(starting), |follower, notebook| {
         let sizes = [TerminalSize::new(60, 20)?, TerminalSize::new(100, 30)?];
+        let mut failed = Vec::new();
         for n in 1..=50u32 {
-            if n % 5 == 0 {
-                let size = sizes[(n as usize / 5) % 2];
-                follower.client().resize(notebook.kernel, size, true)?;
+            // The resizes (before runs 3, 5, 8, 10, …) alternate between the two sizes.
+            let size = sizes[((n / 5) * 2 + u32::from(n % 5 == 3)) as usize % 2];
+            match n % 5 {
+                // Right before the run: the daemon applies it while bash takes or runs it.
+                0 => {
+                    follower.client().resize(notebook.kernel, size, true)?;
+                }
+                // At the idle prompt, a while before the run.
+                3 => {
+                    follower.client().resize(notebook.kernel, size, true)?;
+                    follower.pump(Duration::from_millis(400));
+                }
+                _ => {}
             }
             let text = format!("echo ck-run-{n}");
             let run = submit(follower, notebook.document, &text)?;
             let finished = follower.finished(run, RUN)?;
             let output = trimmed(&follower.output(run)?.join("\n"));
-            ensure!(
-                finished.status == RunStatus::Succeeded && output == [format!("ck-run-{n}")],
-                "run {n} ({text:?}): {:?} with {output:?}",
-                finished.status
-            );
+            if finished.status != RunStatus::Succeeded || output != [format!("ck-run-{n}")] {
+                failed.push(format!("run {n} ({text:?}): {:?} with {output:?}", finished.status));
+            }
         }
         follower.pump(Duration::from_millis(1500));
         let stray = background_cells(follower)?;
-        ensure!(stray.is_empty(), "no prompt becomes background output: {stray:?}");
+        ensure!(
+            failed.is_empty() && stray.is_empty(),
+            "every run as typed with its own output: {failed:#?}; no prompt becomes background \
+             output: {stray:?}"
+        );
 
         let run = submit(follower, notebook.document, "(sleep 1; echo done) &")?;
         let finished = follower.finished(run, RUN)?;

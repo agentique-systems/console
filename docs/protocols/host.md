@@ -46,7 +46,7 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 | `launch` | Start the kernel from a launch spec and size; `raw_run` names the one run of a Raw launch, which counts as handed over, or (1.1) the fallback run of a Full or Prompt launch (see "Fallback to Raw level") |
 | `submit_run` | Hand the next run's exact text to an idle kernel |
 | `input` | An input event for the running run, with its per-session input sequence number; the host encodes it with the current modes (spec §5.5) and drops it if that run is no longer running or the number is not above the last applied; (1.2) also modifier and media keys |
-| `resize` | The terminal size in effect |
+| `resize` | The terminal size in effect. A Prompt-level bash kernel may apply it up to 2 s *(tunable)* late, while bash has not yet taken a pasted run (see "Prompt level") |
 | `interrupt` (run) / `terminate` / `kill` | Spec §6.7 |
 | `watch_screen` | Start or stop sending a run's live screen |
 | `complete` (1.1) | A question for the kernel's completion system: `req`, the text before and after the cursor |
@@ -226,7 +226,10 @@ changes; what the host does:
   the cmd prompt does not settle. The shell's echo of the typed text is no output: lines that
   end with a typed line, and with `C` everything up to it. For cmd and PowerShell the run's
   output starts at its echo (a line typed ahead that ran first belongs to the stream before).
-  What the terminal shows while the shell sits at its prompt is background output.
+  What the terminal shows while the shell sits at its prompt is background output, except the
+  prompt's last line drawn again (its `B` with the session's nonce once more, as readline does
+  on a resize). A resize restarts bash's 150 ms wait, and one that comes while bash has not
+  taken a pasted run (no `C` yet) waits until it has, at most 2 s *(tunable)*.
 - **`run_finished`** follows the prompt after the run's last line, once it counts, with its
   directory: `INTERRUPTED` if the host interrupted the run, or a Ctrl-C key it wrote ended it
   (see "Interrupt and input"); `UNKNOWN` if the shell never showed

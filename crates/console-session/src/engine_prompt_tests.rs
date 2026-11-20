@@ -5,7 +5,7 @@
 
 use console_kernel::{Marker, PromptMarkers, Token};
 
-use super::super::prompt::{PROMPT_DRAW_LIMIT, PROMPT_QUIET};
+use super::super::prompt::{PROMPT_DRAW_LIMIT, PROMPT_QUIET, RESIZE_HOLD_LIMIT};
 use super::*;
 
 /// cmd: no nonce, no execute marker; `More? ` for a continued line.
@@ -902,4 +902,103 @@ fn a_nonce_seen_again_is_never_learned_again() {
     world.pty(b"\r\n");
     world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
     assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Unknown), "no execute marker");
+}
+
+fn terminal(cols: u16, rows: u16) -> TerminalSize {
+    TerminalSize::new(cols, rows).expect("a valid size")
+}
+
+/// readline drawing the prompt's last line again, as it does on a resize: return, erase, the
+/// line, and its input marker.
+fn redraw(shell: &Shell, line: &str) -> Vec<u8> {
+    let mut bytes = format!("\r\x1b[K{line}").into_bytes();
+    bytes.extend(Marker::Input { nonce: shell.nonce.clone() }.encode());
+    bytes
+}
+
+/// Spec §4.5 rule 2: the prompt after a run belongs to no cell. bash's input marker with the
+/// session's nonce while it sits at its prompt is readline drawing the prompt's last line
+/// again (on a resize): that row is no background output, while what a background program
+/// printed before it still is, and the next run has exactly its own output.
+#[test]
+fn a_prompt_bash_draws_again_is_no_background_output() {
+    let shell = Shell::new(BASH);
+    let mut world = shell.ready();
+    let run = world.submit_text("(sleep 1; echo done) &");
+    world.pty(b"(sleep 1; echo done) &\r\n");
+    world.pty(&shell.execute());
+    world.pty(b"[1] 1234\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "user@host MINGW64 ~\r\n$ "));
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
+    world.pty(&redraw(&shell, "$ "));
+    world.tick(2_100);
+    assert!(world.background().is_empty(), "{:?}", world.background());
+    world.pty(b"done\r\n");
+    world.pty(&redraw(&shell, "$ "));
+    world.tick(2_100);
+    assert_eq!(world.background(), ["done"]);
+
+    let next = world.submit_text("echo ck");
+    assert!(world.started(next));
+    world.pty(b"echo ck\r\n");
+    world.pty(&shell.execute());
+    world.pty(b"ck\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert_eq!(world.run_lines(next), ["ck"]);
+    assert!(!world.everywhere().iter().any(|line| line.trim() == "$"), "{:?}", world.lines);
+}
+
+/// readline that is waiting for the rest of an escape sequence (the paste's `ESC [ 200 ~`)
+/// when SIGWINCH arrives takes the ESC alone and types `[200~` into the line. So a resize
+/// while bash has not taken a pasted run (no execute marker yet) waits until it has, or until
+/// [`RESIZE_HOLD_LIMIT`]; a resize at the prompt starts the quiet wait before typing again. cmd
+/// and PowerShell resize at once.
+#[test]
+fn a_resize_never_meets_a_paste_bash_has_not_taken() {
+    let shell = Shell::new(BASH);
+    let mut world = shell.ready();
+    let run = world.submit_text("echo a");
+    assert_eq!(world.typed.len(), 1);
+    world.send(&HostCommand::Resize(terminal(60, 20)));
+    world.tick(500);
+    assert!(world.resizes.is_empty(), "held until bash took the run");
+    world.send(&HostCommand::Resize(terminal(70, 20)));
+    world.pty(b"echo a\r\n");
+    world.pty(&shell.execute());
+    assert_eq!(world.resizes, [terminal(70, 20)], "the last size, once bash took the run");
+    world.pty(b"a\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
+    assert_eq!(world.run_lines(run), ["a"]);
+
+    // At the prompt a resize goes at once, and the next run waits until the terminal has been
+    // quiet since (readline's redraw restarts the wait).
+    world.quiet();
+    world.send(&HostCommand::Resize(terminal(100, 30)));
+    assert_eq!(world.resizes.len(), 2);
+    let next = world.submit_text("echo b");
+    assert_eq!(world.typed.len(), 1, "not right after a resize");
+    world.pty(&redraw(&shell, "$ "));
+    world.tick(millis(PROMPT_QUIET) - 1);
+    assert_eq!(world.typed.len(), 1);
+    world.tick(1);
+    assert_eq!(world.typed.len(), 2);
+    assert!(world.started(next));
+
+    // A resize held for a line bash does not take (it continues it) goes after the limit.
+    world.send(&HostCommand::Resize(terminal(80, 24)));
+    world.tick(1);
+    world.tick(millis(RESIZE_HOLD_LIMIT) - 1);
+    assert_eq!(world.resizes.len(), 2);
+    world.tick(1);
+    assert_eq!(world.resizes.last(), Some(&terminal(80, 24)));
+
+    for markers in [CMD, PS] {
+        let shell = Shell::new(markers);
+        let mut world = shell.ready();
+        world.submit_text("ping -n 3 127.0.0.1");
+        assert_eq!(world.typed.len(), 1);
+        world.send(&HostCommand::Resize(terminal(60, 20)));
+        assert_eq!(world.resizes, [terminal(60, 20)], "{markers:?}: at once");
+    }
 }
