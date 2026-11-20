@@ -14,6 +14,9 @@ console-protocol.workspace = true
 # The per-user data directory of the channel, where the window keeps its cache of the
 # workbench, created private to the user (spec §10.1, §10.4, §10.5).
 console-platform.workspace = true
+# The window's log, when `CONSOLE_GUI_LOG` names a file (diagnostics on the build farm's
+# desktops); it also takes GPUI's `log` records.
+tracing-subscriber.workspace = true
 # All GPUI code lives in console-ui (spec §8.1); this binary does not depend on GPUI itself. The
 # daemon is reached through console-ui's connection to it.
 console-ui.workspace = true

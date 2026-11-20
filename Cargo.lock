@@ -1010,6 +1010,7 @@ dependencies = [
  "console-protocol",
  "console-ui",
  "tempfile",
+ "tracing-subscriber",
 ]
 
 [[package]]

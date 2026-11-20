@@ -222,7 +222,10 @@ function StartConsole {
   $launcher = Join-Path $Out "launch-$($script:launches).cmd"
   $line = 'start "" "' + $Exe + '" --channel ' + $Channel + ' --data-dir "' + $DataDir + '"'
   $cache = if ($env:CONSOLE_DEV_CACHE) { 'set "CONSOLE_DEV_CACHE=' + $env:CONSOLE_DEV_CACHE + '"' + "`r`n" } else { '' }
-  [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$line`r`n")
+  # The window's own log (GPUI's accessibility activation among it), dumped on a failure.
+  $guiLog = Join-Path (Join-Path $Out 'logs') "console-gui-$($script:launches).log"
+  $log = 'set "CONSOLE_GUI_LOG=' + $guiLog + '"' + "`r`n"
+  [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$log$line`r`n")
   $before = @(Get-Process -Name console -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
   Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
   $script:proc = WaitFor {
@@ -232,7 +235,20 @@ function StartConsole {
   if ($null -eq $script:proc) { Log 'console.exe did not start'; return $false }
   $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
   $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pidCondition) } 60
-  return $null -ne $script:win
+  if ($null -eq $script:win) { return $false }
+  # The accessibility tree appears a frame after the first query. When it does not, say what
+  # UI Automation sees, and look for the window again by its handle.
+  $bar = WaitFor { ById 'console.status-bar' } 20
+  if ($null -eq $bar) {
+    $children = @($script:win.FindAll($Scope::Children, $Any)).Count
+    Log "no accessibility tree under the window ($children children, framework '$($script:win.Current.FrameworkId)', handle $($script:win.Current.NativeWindowHandle)); looking again"
+    $script:proc.Refresh()
+    $byHandle = $AE::FromHandle($script:proc.MainWindowHandle)
+    if ($byHandle) { $script:win = $byHandle }
+    $bar = WaitFor { ById 'console.status-bar' } 20
+    Log "after looking again: $(if ($bar) { 'the tree is there' } else { 'still no tree' })"
+  }
+  return $true
 }
 
 function CloseConsole {
