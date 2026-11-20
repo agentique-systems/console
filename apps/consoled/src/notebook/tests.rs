@@ -24,6 +24,9 @@ use crate::storage::{Commit, Step, Write};
 
 type Request = pb::client_message::Body;
 
+/// The host protocol of the hosts in these tests: with the fallback to Raw level.
+const HOST: console_protocol::ProtocolVersion = console_protocol::host::CURRENT;
+
 fn at(ms: u64) -> Now {
     Now { wall: Timestamp(ms), mono: tokio::time::Instant::now() }
 }
@@ -147,7 +150,7 @@ fn effect_step_of(plan: &Plan, matches: impl Fn(&HostCommand) -> bool) -> Option
 fn started(notebook: &mut Notebook, surface: SurfaceId) -> KernelSessionId {
     let (info, plan) = notebook.start_kernel(surface, size(), None, at(1)).expect("started");
     assert!(effects(&plan).iter().any(|e| matches!(e, Effect::StartHost(id) if *id == info.id)));
-    notebook.host_connected(info.id, &fresh(info.id), at(2));
+    notebook.host_connected(info.id, &fresh(info.id), HOST, at(2));
     info.id
 }
 
@@ -178,7 +181,7 @@ fn a_raw_kernel_is_one_run_that_ends_unknown_with_its_kernel() {
     assert_eq!(doc.run(run).unwrap().submitted_text, "", "a Raw run is given no text");
 
     // A fresh host is launched with the run.
-    let plan = notebook.host_connected(kernel, &fresh(kernel), at(2));
+    let plan = notebook.host_connected(kernel, &fresh(kernel), HOST, at(2));
     assert!(
         matches!(&commands(&plan)[..], [HostCommand::Launch { raw_run: Some(r), .. }] if *r == run)
     );
@@ -582,7 +585,7 @@ fn restart_ends_the_kernel_then_starts_a_new_session_numbered_from_one() {
     let doc = notebook.document(document).unwrap();
     assert!(doc.cells().iter().any(|c| matches!(c.kind, CellKind::System(SystemNotice::KernelRestarted { kernel_session }) if kernel_session == new)));
 
-    notebook.host_connected(new, &fresh(new), at(9));
+    notebook.host_connected(new, &fresh(new), HOST, at(9));
     notebook.host_event(
         new,
         1,
@@ -734,7 +737,7 @@ fn after_a_reconnect_runs_wait_until_the_resent_messages_are_handled() {
     notebook.host_disconnected(kernel, at(5));
     // The host had started and finished the first run meanwhile: it resends seq 2 and 3.
     let status = HostStatus { launched: true, next_seq: 4, run: None, ..fresh(kernel) };
-    let plan = notebook.host_connected(kernel, &status, at(6));
+    let plan = notebook.host_connected(kernel, &status, HOST, at(6));
     assert!(commands(&plan).is_empty(), "no run before the resent messages are handled");
     notebook.host_event(
         kernel,
@@ -857,7 +860,7 @@ fn a_kernel_ended_before_its_launch_ends_without_one() {
     assert!(commands(&plan).is_empty());
     assert!(matches!(notebook.live(info.id).session().state(), KernelState::Ending(None)));
     // The host connects: it gets the end of its session instead of a launch.
-    let plan = notebook.host_connected(info.id, &fresh(info.id), at(3));
+    let plan = notebook.host_connected(info.id, &fresh(info.id), HOST, at(3));
     assert_eq!(commands(&plan), vec![HostCommand::Terminate]);
     assert_eq!(notebook.live(info.id).session().state(), KernelState::Ended(KernelExit::Unknown));
     let ended = notebook.document(document).unwrap().run(run).unwrap().clone();
@@ -965,18 +968,18 @@ fn a_run_handed_over_before_a_broken_connection_is_handed_over_again() {
     // The connection broke before the host read it: nothing to resend, no run held.
     notebook.host_disconnected(kernel, at(5));
     let lost = HostStatus { launched: true, next_seq: 2, run: None, ..fresh(kernel) };
-    let plan = notebook.host_connected(kernel, &lost, at(6));
+    let plan = notebook.host_connected(kernel, &lost, HOST, at(6));
     assert_eq!(commands(&plan), vec![submit_run.clone()]);
 
     // It broke again after the host took it: the host holds the run, nothing is sent.
     notebook.host_disconnected(kernel, at(7));
     let held = HostStatus { launched: true, next_seq: 2, run: Some(run), ..fresh(kernel) };
-    assert!(commands(&notebook.host_connected(kernel, &held, at(8))).is_empty());
+    assert!(commands(&notebook.host_connected(kernel, &held, HOST, at(8))).is_empty());
 
     // The host started it and resends that first: once handled, nothing is handed over.
     notebook.host_disconnected(kernel, at(9));
     let resent = HostStatus { launched: true, next_seq: 3, run: None, ..fresh(kernel) };
-    assert!(commands(&notebook.host_connected(kernel, &resent, at(10))).is_empty());
+    assert!(commands(&notebook.host_connected(kernel, &resent, HOST, at(10))).is_empty());
     let plan = notebook.host_event(
         kernel,
         2,
@@ -1073,15 +1076,31 @@ fn a_handed_over_run_that_never_started_ends_interrupted_with_its_kernel() {
     assert_eq!(notebook.live(kernel).session().state(), KernelState::Ended(KernelExit::Code(1)));
 }
 
-/// M1-02: a Full kernel whose integration does not come up falls back to Raw (`kernel_hello`
-/// with level Raw): queued runs are withdrawn and the host is told of the one live run with
-/// `submit_run { run, "" }`. A lost `submit_run` of that run is handed over again.
+/// Spec §4.2, host protocol 1.1: a Full kernel's launch names its fallback run, recorded with
+/// the session before. When its integration does not come up the host says `kernel_hello` RAW
+/// and starts that run itself: the runs queued meanwhile end Interrupted without starting, the
+/// fallback run gets a command cell without text, and nothing is handed over. The run ends
+/// with the session. A 1.0 host is never told of a fallback run.
 #[test]
-// STATUS: un-ignored in M1-04 round 2, after C-2.1 round 2 lets the domain accept Hello(Raw).
-#[ignore = "needs the domain to accept Hello(Raw) (M1-01's next round)"]
-fn a_kernel_that_falls_back_to_raw_gets_its_one_run_by_submit_run() {
+fn a_kernel_that_falls_back_to_raw_is_its_fallback_run() {
     let (mut notebook, surface, document) = notebook(KernelLevel::Full);
-    let kernel = started(&mut notebook, surface);
+    let (info, plan) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
+    let kernel = info.id;
+    let fallback = notebook.live(kernel).session().fallback_run().expect("a fallback run");
+    let inserted = commits(&plan)
+        .iter()
+        .flat_map(|c| c.writes.iter())
+        .any(|w| matches!(w, Write::InsertKernel(r) if r.info.fallback_run == Some(fallback)));
+    assert!(inserted, "recorded with the session");
+    let old = notebook.host_connected(kernel, &fresh(kernel), console_protocol::host::V1_0, at(2));
+    assert!(matches!(&commands(&old)[..], [HostCommand::Launch { raw_run: None, .. }]), "1.0");
+    notebook.host_disconnected(kernel, at(2));
+    let plan = notebook.host_connected(kernel, &fresh(kernel), HOST, at(2));
+    assert!(
+        matches!(&commands(&plan)[..], [HostCommand::Launch { raw_run: Some(r), .. }] if *r == fallback),
+        "1.1"
+    );
+
     let (queued, _) = submit(&mut notebook, document, "echo early");
     let plan = notebook.host_event(
         kernel,
@@ -1090,17 +1109,75 @@ fn a_kernel_that_falls_back_to_raw_gets_its_one_run_by_submit_run() {
         0,
         at(20),
     );
-    let raw = notebook.live(kernel).raw_run().expect("the one run");
-    assert_eq!(commands(&plan), vec![HostCommand::SubmitRun { run: raw, text: String::new() }]);
+    assert!(commands(&plan).is_empty(), "nothing is handed over");
+    assert_eq!(notebook.live(kernel).raw_run(), Some(fallback));
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(fallback));
     let doc = notebook.document(document).unwrap();
-    assert!(doc.run(queued).is_none(), "the queue is withdrawn");
-    assert_eq!(doc.run(raw).unwrap().submitted_text, "");
-    assert_eq!(notebook.live(kernel).session().level(), KernelLevel::Raw);
+    let early = doc.run(queued).expect("kept");
+    assert_eq!((early.status, early.started_at), (RunStatus::Interrupted, None));
+    assert_eq!(doc.run(fallback).unwrap().submitted_text, "");
 
-    notebook.host_disconnected(kernel, at(21));
-    let lost = HostStatus { launched: true, next_seq: 2, run: None, ..fresh(kernel) };
-    let plan = notebook.host_connected(kernel, &lost, at(22));
-    assert_eq!(commands(&plan), vec![HostCommand::SubmitRun { run: raw, text: String::new() }]);
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted {
+            run: fallback,
+            at: Timestamp(21),
+            cwd: None,
+            type_ahead_discarded: 0,
+        },
+        0,
+        at(21),
+    );
+    // A lost connection: the host holds its run, nothing is handed over again.
+    notebook.host_disconnected(kernel, at(22));
+    let status = HostStatus { launched: true, next_seq: 3, run: Some(fallback), ..fresh(kernel) };
+    assert!(commands(&notebook.host_connected(kernel, &status, HOST, at(23))).is_empty());
+    notebook.host_event(
+        kernel,
+        3,
+        HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(30) },
+        0,
+        at(30),
+    );
+    let ended = notebook.document(document).unwrap().run(fallback).unwrap().clone();
+    assert_eq!(ended.status, RunStatus::Unknown, "it ends with the session");
+}
+
+/// A session that fell back to Raw is restored with its fallback run as its one run.
+#[test]
+fn a_session_that_fell_back_is_restored_with_its_fallback_run() {
+    let (mut notebook, surface, _document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    let fallback = notebook.live(kernel).session().fallback_run().unwrap();
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None },
+        0,
+        at(20),
+    );
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted {
+            run: fallback,
+            at: Timestamp(21),
+            cwd: None,
+            type_ahead_discarded: 0,
+        },
+        0,
+        at(21),
+    );
+    let record = notebook.live(kernel).record();
+    assert_eq!(record.info.fallback_run, Some(fallback));
+    notebook.kernels.remove(&kernel);
+    notebook
+        .restore_kernel(&record, 2, |_| Ok(StreamSize::default()), |_| Ok(None))
+        .expect("restored");
+    assert_eq!(notebook.live(kernel).raw_run(), Some(fallback));
+    let status = HostStatus { launched: true, next_seq: 3, run: Some(fallback), ..fresh(kernel) };
+    assert!(commands(&notebook.host_connected(kernel, &status, HOST, at(23))).is_empty());
 }
 
 /// Spec §10.4: a live session restored from the store after a daemon restart resumes where
@@ -1145,7 +1222,7 @@ fn a_session_restored_from_the_store_resumes_where_the_store_is() {
 
     // The host holds the run and resends one message: nothing is handed over meanwhile.
     let status = HostStatus { launched: true, next_seq: 4, run: Some(one), ..fresh(kernel) };
-    assert!(commands(&notebook.host_connected(kernel, &status, at(10))).is_empty());
+    assert!(commands(&notebook.host_connected(kernel, &status, HOST, at(10))).is_empty());
     let resent: Vec<LogicalLine> = (0..4).map(|n| line(&format!("line {n}"))).collect();
     let plan = notebook.host_event(
         kernel,
@@ -1197,7 +1274,7 @@ fn a_record_that_does_not_agree_is_not_restored() {
 fn a_raw_session_restored_from_the_store_hands_nothing_over() {
     let (mut notebook, surface, document) = notebook(KernelLevel::Raw);
     let (info, _) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
-    notebook.host_connected(info.id, &fresh(info.id), at(2));
+    notebook.host_connected(info.id, &fresh(info.id), HOST, at(2));
     let run = notebook.live(info.id).raw_run().unwrap();
     notebook.host_event(
         info.id,
@@ -1214,7 +1291,7 @@ fn a_raw_session_restored_from_the_store_hands_nothing_over() {
     assert_eq!(notebook.live(info.id).raw_run(), Some(run));
     assert_eq!(notebook.live(info.id).session().state(), KernelState::Busy(run));
     let status = HostStatus { launched: true, next_seq: 2, run: Some(run), ..fresh(info.id) };
-    assert!(commands(&notebook.host_connected(info.id, &status, at(4))).is_empty());
+    assert!(commands(&notebook.host_connected(info.id, &status, HOST, at(4))).is_empty());
     assert!(notebook.document(document).unwrap().run(run).unwrap().started_at.is_some());
 }
 
@@ -1231,7 +1308,7 @@ fn a_run_handed_over_by_the_daemon_before_starts_when_its_host_says_so() {
         let run = if level == KernelLevel::Raw {
             notebook.live(kernel).raw_run().unwrap()
         } else {
-            notebook.host_connected(kernel, &fresh(kernel), at(2));
+            notebook.host_connected(kernel, &fresh(kernel), HOST, at(2));
             hello(&mut notebook, kernel);
             let (run, plan) = submit(&mut notebook, document, "one");
             assert_eq!(commands(&plan).len(), 1, "handed over");
@@ -1250,7 +1327,7 @@ fn a_run_handed_over_by_the_daemon_before_starts_when_its_host_says_so() {
 
         let status =
             HostStatus { launched: true, next_seq: seq + 3, run: Some(run), ..fresh(kernel) };
-        assert!(commands(&notebook.host_connected(kernel, &status, at(10))).is_empty());
+        assert!(commands(&notebook.host_connected(kernel, &status, HOST, at(10))).is_empty());
         notebook.host_event(
             kernel,
             seq + 1,
@@ -1322,7 +1399,7 @@ fn the_first_queued_run_of_a_restored_session_is_not_withdrawn_before_its_host_c
 fn the_run_the_host_holds_executes_whatever_the_restored_order() {
     let (mut notebook, kernel, document, a, b) = restored_idle();
     let status = HostStatus { launched: true, next_seq: 2, run: Some(b), ..fresh(kernel) };
-    let plan = notebook.host_connected(kernel, &status, at(6));
+    let plan = notebook.host_connected(kernel, &status, HOST, at(6));
     assert!(commands(&plan).is_empty(), "the host holds it");
     assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(b));
     assert_eq!(notebook.live(kernel).session().queued().collect::<Vec<_>>(), vec![a]);
@@ -1396,7 +1473,7 @@ fn a_restored_burst_cell_continues_its_burst_and_the_next_burst_gets_a_new_cell(
             .restore_kernel(&record, 2, |_| Ok(size), |c| Ok((c == cell).then_some(1)))
             .expect("restored");
         let status = HostStatus { launched: true, next_seq: 3, run: None, ..fresh(kernel) };
-        notebook.host_connected(kernel, &status, at(11));
+        notebook.host_connected(kernel, &status, HOST, at(11));
 
         let event = if next_burst {
             background(2, 0, &["x", "y", "z"])

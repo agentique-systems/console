@@ -37,8 +37,16 @@ impl Hub {
 
     /// The host task connected to the host of `kernel` and read its status. The connection
     /// is announced on [`super::Core::connected`].
-    pub fn host_connected(&mut self, kernel: KernelSessionId, status: &HostStatus, permit: Permit) {
-        self.plan_with(permit, |notebook, now| notebook.host_connected(kernel, status, now));
+    pub fn host_connected(
+        &mut self,
+        kernel: KernelSessionId,
+        status: &HostStatus,
+        negotiated: console_protocol::ProtocolVersion,
+        permit: Permit,
+    ) {
+        self.plan_with(permit, |notebook, now| {
+            notebook.host_connected(kernel, status, negotiated, now)
+        });
         if let Some(core) = &self.core {
             let _ = core.connected.send(kernel);
         }

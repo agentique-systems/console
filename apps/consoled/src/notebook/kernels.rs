@@ -28,8 +28,9 @@ use console_domain::kernel::{
 use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
+use console_protocol::ProtocolVersion;
 use console_protocol::common::{ErrorCode, RemoteError};
-use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
+use console_protocol::host::{self, HostCommand, HostEvent, HostStatus, OutputStream};
 use console_store::{KernelSessionRecord, StreamSize};
 use tokio::time::Instant;
 
@@ -125,9 +126,6 @@ pub struct Kernel {
     ended_at: Option<Timestamp>,
     /// The one run of a Raw-level kernel (spec §4.2).
     raw_run: Option<RunId>,
-    /// The kernel fell back to Raw after its launch (`kernel_hello` with level Raw): its one
-    /// run is handed over with `submit_run`, not with the launch.
-    fell_back: bool,
     phase: HostPhase,
     /// The last reliable host message handled.
     routed: u64,
@@ -159,7 +157,6 @@ impl Kernel {
             started_at,
             ended_at: None,
             raw_run: None,
-            fell_back: false,
             phase,
             routed: 0,
             catch_up: None,
@@ -227,11 +224,18 @@ fn unreconnected() -> RemoteError {
 }
 
 /// What the `launch` of a kernel session carries.
-fn launch_command(kernel: &Kernel) -> HostCommand {
-    HostCommand::Launch {
-        launch: kernel.session.launch().clone(),
-        size: kernel.session.size(),
-        raw_run: kernel.raw_run,
+/// The `launch` of a kernel on a connection that negotiated `negotiated`: a Raw launch names
+/// its one run, a Full or Prompt launch its fallback run where the host carries the fallback
+/// (`host::supports_fallback`; a 1.0 host never falls back).
+fn launch_command(kernel: &Kernel, negotiated: ProtocolVersion) -> Option<HostCommand> {
+    let session = &kernel.session;
+    let run = kernel.raw_run.or(session.fallback_run());
+    match host::launch_command(session.launch().clone(), session.size(), run, negotiated) {
+        Ok(command) => Some(command),
+        Err(error) => {
+            tracing::warn!(kernel_session = %session.id(), %error, "no launch for the kernel");
+            None
+        }
     }
 }
 
@@ -249,7 +253,6 @@ fn adopt_held_run(kernel: &mut Kernel, held: RunId) {
             session.runs_started(),
             false,
             std::iter::once(held).chain(rest),
-            session.fallback_run(),
         );
         match reordered {
             Ok(session) => kernel.session = session,
@@ -390,8 +393,16 @@ impl Notebook {
         if cwd.is_some() {
             launch.cwd = cwd;
         }
-        KernelSession::new(KernelSessionId::new(), surface, launch, size)
-            .map_err(|e| RemoteError::new(ErrorCode::Unsupported, e.to_string()))
+        let level = launch.level;
+        let session = KernelSession::new(KernelSessionId::new(), surface, launch, size)
+            .map_err(|e| RemoteError::new(ErrorCode::Unsupported, e.to_string()))?;
+        // The run a Full or Prompt kernel becomes if its integration does not come up (spec
+        // §4.2): recorded with the session before its launch names it.
+        if level == KernelLevel::Raw {
+            Ok(session)
+        } else {
+            session.with_fallback_run(RunId::new()).map_err(internal)
+        }
     }
 
     /// Stores a kernel session that is to start now, binds it to its surface, and plans the
@@ -579,7 +590,13 @@ impl Notebook {
     /// "Connection"). A fresh host gets `launch`, or the end of its session if an end was
     /// requested meanwhile; after a reconnect, runs wait until the host's resent messages are
     /// handled.
-    pub fn host_connected(&mut self, id: KernelSessionId, status: &HostStatus, now: Now) -> Plan {
+    pub fn host_connected(
+        &mut self,
+        id: KernelSessionId,
+        status: &HostStatus,
+        negotiated: ProtocolVersion,
+        now: Now,
+    ) -> Plan {
         let mut plan = Plan::default();
         let step = self.tunables.end_step;
         let Some(kernel) = self.kernel_mut(id) else { return plan };
@@ -610,7 +627,7 @@ impl Notebook {
             if kernel.raw_run.is_some() {
                 kernel.session.dispatch();
             }
-            Some(launch_command(kernel))
+            launch_command(kernel, negotiated)
         } else if ending {
             Some(HostCommand::Terminate)
         } else {
@@ -637,9 +654,9 @@ impl Notebook {
     fn resume_runs(&mut self, id: KernelSessionId, plan: &mut Plan) {
         let Some(kernel) = self.kernel(id) else { return };
         // A kernel that is ending gets no run: its host was told to end the session. A Raw
-        // kernel's run came with the launch, unless the kernel fell back to Raw later.
+        // kernel's run, a fallback run included, is the host's own: never handed over.
         let pending = match kernel.session.state() {
-            KernelState::Busy(run) if Some(run) != kernel.raw_run || kernel.fell_back => Some(run),
+            KernelState::Busy(run) if Some(run) != kernel.raw_run => Some(run),
             KernelState::Busy(_) | KernelState::Ending(_) => return,
             _ => None,
         };
@@ -1009,45 +1026,38 @@ impl Notebook {
     }
 
     /// A Full or Prompt kernel whose integration did not come up fell back to Raw
-    /// (`kernel_hello` with level Raw; spec §4.2): runs queued meanwhile are withdrawn (spec
-    /// §3.6 "No hidden replay"), and the kernel gets its one run, a command cell without text,
-    /// which the host is told of with `submit_run { run, "" }` ([`Notebook::dispatch`], after
-    /// this event). The run gets no `run_finished`: it ends with the session.
+    /// (`kernel_hello` RAW, spec §4.2): the runs queued meanwhile end Interrupted without
+    /// starting (spec §3.6 "No hidden replay"), and the kernel is its fallback run from now on,
+    /// which the host started itself (it reports `run_started`, never `run_finished`: the run
+    /// ends with the session). Its cell is a command cell without text.
     fn fall_back_to_raw(
         &mut self,
         id: KernelSessionId,
         document: DocumentId,
+        withdrawn: Vec<RunId>,
         plan: &mut Plan,
         now: Now,
     ) {
-        let Some(kernel) = self.kernel_mut(id) else { return };
-        let queued: Vec<RunId> = kernel.session.queued().collect();
-        for run in &queued {
-            let _ = kernel.session.cancel(*run);
-        }
-        for run in queued {
-            if let Err(error) = self.change_document(plan, document, |doc| doc.remove_run(run)) {
-                tracing::warn!(kernel_session = %id, %error, "a queued run was not withdrawn");
+        for run in withdrawn {
+            let ended = self.change_document(plan, document, |doc| {
+                doc.finish_run(run, RunStatus::Interrupted, now.wall, None, false)
+            });
+            if let Err(error) = ended {
+                tracing::warn!(kernel_session = %id, %error, "a queued run of a fallback did not end");
             }
             plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
         }
-        let (cell, run) = (CellId::new(), RunId::new());
+        let Some(run) = self.kernel(id).and_then(|kernel| kernel.session.fallback_run()) else {
+            return;
+        };
         let appended = self.change_document(plan, document, |doc| {
-            doc.append_command(cell, run, id, String::new(), RunOrigin::User)
+            doc.append_command(CellId::new(), run, id, String::new(), RunOrigin::User)
         });
         if let Err(error) = appended {
-            tracing::warn!(kernel_session = %id, %error, "the Raw run of a fallback was refused");
-            return;
+            tracing::warn!(kernel_session = %id, %error, "the cell of the fallback run was refused");
         }
-        let Some(kernel) = self.kernel_mut(id) else { return };
-        match kernel.session.submit(run) {
-            Ok(()) => {
-                kernel.raw_run = Some(run);
-                kernel.fell_back = true;
-            }
-            Err(error) => {
-                tracing::warn!(kernel_session = %id, %error, "the Raw run of a fallback was refused");
-            }
+        if let Some(kernel) = self.kernel_mut(id) {
+            kernel.raw_run = Some(run);
         }
     }
 
@@ -1057,19 +1067,21 @@ impl Notebook {
         match event {
             HostEvent::KernelHello { level, cwd } => {
                 let Some(kernel) = self.kernel_mut(id) else { return };
-                if let Err(error) = kernel.session.apply(KernelEvent::Hello(level)) {
-                    tracing::warn!(kernel_session = %id, %error, "a hello was refused");
-                    return;
-                }
+                let applied = match kernel.session.apply(KernelEvent::Hello(level)) {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        tracing::warn!(kernel_session = %id, %error, "a hello was refused");
+                        return;
+                    }
+                };
                 if let Some(cwd) = cwd {
                     let _ = kernel.session.set_cwd(cwd);
                 }
-                let fell_back = level == KernelLevel::Raw && kernel.raw_run.is_none();
                 if let Some(cell) = kernel.startup.take() {
                     self.seal(id, document, cell, plan);
                 }
-                if fell_back {
-                    self.fall_back_to_raw(id, document, plan, now);
+                if let Applied::FellBack { withdrawn } = applied {
+                    self.fall_back_to_raw(id, document, withdrawn, plan, now);
                 }
                 self.write_kernel(plan, id, false);
             }
@@ -1365,9 +1377,14 @@ impl Notebook {
             .map(|run| run.id)
             .filter(|run| Some(*run) != current)
             .collect();
-        let raw_run = (record.info.launch.level == KernelLevel::Raw)
-            .then(|| doc.runs().find(|run| run.kernel_session == id).map(|run| run.id))
-            .flatten();
+        // A Raw kernel's one run; for one that fell back to Raw, its fallback run.
+        let raw_run = if record.info.launch.level == KernelLevel::Raw {
+            doc.runs().find(|run| run.kernel_session == id).map(|run| run.id)
+        } else if record.info.level == KernelLevel::Raw {
+            record.info.fallback_run
+        } else {
+            None
+        };
         let open: Vec<(CellId, bool)> = doc
             .cells()
             .iter()
@@ -1379,7 +1396,6 @@ impl Notebook {
             record.runs_started,
             current_started,
             queued,
-            None,
         )
         .map_err(|error| error.to_string())?;
         let mut kernel = Kernel::new(session, record.started_at, HostPhase::Connecting);

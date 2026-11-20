@@ -277,7 +277,9 @@ async fn serve(
     let status = *conn.status();
     {
         let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
-        lock(hub).host_connected(kernel, &status, permit);
+        // `negotiated` is known once the handshake is done, which `connect` waits for.
+        let negotiated = conn.link().negotiated().unwrap_or(console_protocol::host::V1_0);
+        lock(hub).host_connected(kernel, &status, negotiated, permit);
     }
     tracing::info!(kernel_session = %kernel, resumed_from = stored, next = status.next_seq, "connected to the session host");
     loop {
