@@ -1381,16 +1381,16 @@ fn cancel(document: DocumentId, run: RunId) -> Request {
     })
 }
 
-/// Review M1-04 round 2: until the host has connected, the first queued run of a restored
-/// session may have been handed over, so it is not withdrawn; the others may be.
+/// Review M1-04 rounds 2 and 3: until the host has connected, any queued run of a restored
+/// session may have been handed over, so none is withdrawn.
 #[test]
-fn the_first_queued_run_of_a_restored_session_is_not_withdrawn_before_its_host_connects() {
+fn no_queued_run_of_a_restored_session_is_withdrawn_before_its_host_connects() {
     let (mut notebook, _kernel, document, a, b) = restored_idle();
-    let refused = notebook.serve(&cancel(document, a), at(5)).unwrap().unwrap_err();
-    assert_eq!(refused.code, ErrorCode::Busy);
-    assert!(notebook.document(document).unwrap().run(a).is_some());
-    notebook.serve(&cancel(document, b), at(5)).unwrap().expect("withdrawn");
-    assert!(notebook.document(document).unwrap().run(b).is_none());
+    for run in [a, b] {
+        let refused = notebook.serve(&cancel(document, run), at(5)).unwrap().unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Busy);
+        assert!(notebook.document(document).unwrap().run(run).is_some());
+    }
 }
 
 /// Review M1-04 round 2: the host says which run it holds, and that one executes, whatever the
@@ -1504,4 +1504,114 @@ fn a_restored_burst_cell_continues_its_burst_and_the_next_burst_gets_a_new_cell(
             assert_eq!(appended[0].0, OutputSource::Cell(cell));
         }
     }
+}
+
+/// Review M1-04 round 3, item 2: with a run in progress, no queued run was handed over: a
+/// restored session lost before its host connected withdraws its whole queue.
+#[test]
+fn a_restored_session_with_a_run_in_progress_withdraws_its_queue_when_lost() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let (one, _) = submit(&mut notebook, document, "one");
+    let (two, _) = submit(&mut notebook, document, "two");
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run: one, at: Timestamp(5), cwd: None, type_ahead_discarded: 0 },
+        0,
+        at(5),
+    );
+    let record = notebook.live(kernel).record();
+    notebook.kernels.remove(&kernel);
+    notebook
+        .restore_kernel(&record, 2, |_| Ok(StreamSize::default()), |_| Ok(None))
+        .expect("restored");
+    notebook.host_failed(kernel, HostFailure::Lost, at(8));
+    let doc = notebook.document(document).unwrap();
+    assert_eq!(doc.run(one).unwrap().status, RunStatus::Interrupted);
+    assert!(doc.run(two).is_none(), "never handed over: withdrawn");
+}
+
+/// Review M1-04 round 3, item 3: an output cell stored before burst numbers were continues
+/// with lines that go on where its lines end, and takes that burst's number; other lines get a
+/// cell of their own.
+#[test]
+fn a_cell_without_a_burst_number_continues_where_its_lines_end() {
+    for continues in [true, false] {
+        let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+        let kernel = started(&mut notebook, surface);
+        hello(&mut notebook, kernel);
+        notebook.host_event(kernel, 2, background(1, 0, &["a", "b"]), 0, at(10));
+        let cell = output_cells(&notebook, document)[0];
+        let record = notebook.live(kernel).record();
+        notebook.kernels.remove(&kernel);
+        let mut size = StreamSize::default();
+        size.append(0, &[line("a"), line("b")]).unwrap();
+        // As a schema v2 store holds it: no burst number.
+        notebook.restore_kernel(&record, 2, |_| Ok(size), |_| Ok(None)).expect("restored");
+        let status = HostStatus { launched: true, next_seq: 3, run: None, ..fresh(kernel) };
+        notebook.host_connected(kernel, &status, HOST, at(11));
+        let event = if continues { background(1, 2, &["c"]) } else { background(2, 0, &["x"]) };
+        let plan = notebook.host_event(kernel, 3, event, 0, at(12));
+        let cells = output_cells(&notebook, document);
+        if continues {
+            assert_eq!(cells, vec![cell]);
+            let stored = commits(&plan)
+                .iter()
+                .flat_map(|c| c.writes.iter())
+                .any(|w| matches!(w, Write::OutputBurst(c, 1) if *c == cell));
+            assert!(stored, "the cell takes the burst's number");
+        } else {
+            assert_eq!(cells.len(), 2, "another burst: a cell of its own");
+        }
+    }
+}
+
+/// Review M1-04 round 3, item 4: a session waiting for the registry refuses an interrupt; one
+/// later found lost ends from what it is now (a run queued while it waited is withdrawn, not
+/// left queued as at load), with the reason from the boot time.
+#[test]
+fn a_waiting_session_refuses_interrupts_and_ends_from_what_it_is_when_found_lost() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let (one, _) = submit(&mut notebook, document, "one");
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run: one, at: Timestamp(5), cwd: None, type_ahead_discarded: 0 },
+        0,
+        at(5),
+    );
+    let record = notebook.live(kernel).record();
+    notebook.kernels.remove(&kernel);
+    notebook
+        .restore_kernel(&record, 2, |_| Ok(StreamSize::default()), |_| Ok(None))
+        .expect("restored");
+    notebook.await_host(kernel);
+    let interrupt = Request::InterruptRun(pb::InterruptRun {
+        document: document.to_bytes().to_vec(),
+        run: one.to_bytes().to_vec(),
+    });
+    assert_eq!(notebook.serve(&interrupt, at(6)).unwrap().unwrap_err().code, ErrorCode::Busy);
+    let (late, _) = submit(&mut notebook, document, "submitted while waiting");
+
+    let plan = notebook.lost_at_start(record, Some(Timestamp(50)), at(60));
+    let doc = notebook.document(document).unwrap();
+    assert_eq!(doc.run(one).unwrap().status, RunStatus::Interrupted);
+    assert!(doc.run(late).is_none(), "withdrawn");
+    assert!(doc.cells().iter().any(|c| matches!(
+        c.kind,
+        CellKind::System(SystemNotice::SessionEnded { reason: LostReason::SystemRestart, .. })
+    )));
+    let written = commits(&plan)
+        .into_iter()
+        .flat_map(|c| c.writes.iter())
+        .find_map(|w| match w {
+            Write::UpdateKernel(r) if r.info.id == kernel => Some(r.clone()),
+            _ => None,
+        })
+        .expect("the record is written");
+    assert_eq!(written.info.state, KernelState::Lost(LostReason::SystemRestart));
 }

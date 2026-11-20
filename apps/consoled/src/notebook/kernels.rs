@@ -286,16 +286,24 @@ impl Notebook {
         }
     }
 
-    /// Whether `run` is the first queued run of a session not reconnected since the daemon's
-    /// start: the daemon before this one may have handed it over, so it cannot be withdrawn
-    /// until the host says.
+    /// Whether `run` is queued in a session not reconnected since the daemon's start, with no
+    /// run in progress: the daemon before this one may have handed it over (the order of the
+    /// queue across daemon instances is not known for sure), so it cannot be withdrawn until
+    /// the host says which run it holds.
     #[must_use]
     pub fn may_be_handed_over(&self, kernel: KernelSessionId, run: RunId) -> bool {
         self.kernel(kernel).is_some_and(|k| {
             k.handed_unknown
                 && k.session.state().run().is_none()
-                && k.session.queued().next() == Some(run)
+                && k.session.queued().any(|queued| queued == run)
         })
+    }
+
+    /// Whether the session waits for the registry of session hosts to be read: nothing can be
+    /// done to it until then.
+    #[must_use]
+    pub fn waits_for_host(&self, kernel: KernelSessionId) -> bool {
+        self.kernel(kernel).is_some_and(|k| k.phase == HostPhase::Waiting)
     }
 
     fn kernel_mut(&mut self, id: KernelSessionId) -> Option<&mut Kernel> {
@@ -905,7 +913,7 @@ impl Notebook {
             OutputStream::Run(run) => Some(OutputSource::Run(run)),
             OutputStream::Startup => self.startup_cell(id, document, previous, at, plan),
             OutputStream::Background(burst) => {
-                self.burst_cell(id, document, previous, burst, at, plan, now)
+                self.burst_cell(id, document, previous, burst, first_line, at, plan, now)
             }
         };
         let Some(kernel) = self.kernel_mut(id) else { return };
@@ -970,6 +978,7 @@ impl Notebook {
         document: DocumentId,
         previous: u64,
         burst: u64,
+        first_line: u64,
         at: Timestamp,
         plan: &mut Plan,
         _now: Now,
@@ -978,7 +987,18 @@ impl Notebook {
         match current {
             Some((Some(n), cell)) if n == burst => return Some(OutputSource::Cell(cell)),
             Some((Some(n), _)) if n > burst => return None,
-            // A cell of an unknown burst (stored before burst numbers were) ends here too.
+            Some((None, cell)) => {
+                // A cell stored before burst numbers were (schema v2): lines that go on where
+                // its lines end are its burst's; anything else is another burst.
+                let kernel = self.kernel_mut(id)?;
+                let source = OutputSource::Cell(cell);
+                let lines = kernel.output.streams.get(&source).map_or(0, |s| s.size().lines);
+                if lines > 0 && first_line == lines {
+                    kernel.burst = Some((Some(burst), cell));
+                    plan.write(Write::OutputBurst(cell, burst));
+                    return Some(source);
+                }
+            }
             _ => {}
         }
         self.structural(id, previous, plan);
@@ -1184,8 +1204,9 @@ impl Notebook {
         let raw = kernel.raw_run;
         // The first queued run of a session not reconnected since the daemon's start may have
         // been handed over: it ends Interrupted (spec §4.5 rule 3), it is not withdrawn.
-        let handed =
-            kernel.handed_unknown.then(|| termination.never_started.first().copied()).flatten();
+        let handed = (kernel.handed_unknown && termination.run_in_progress.is_none())
+            .then(|| termination.never_started.first().copied())
+            .flatten();
         let open: Vec<CellId> =
             kernel.startup.take().into_iter().chain(kernel.burst.take().map(|(_, c)| c)).collect();
         let successor = kernel.successor.take();
@@ -1280,6 +1301,22 @@ impl Notebook {
             Some(_) => LostReason::EngineStopped,
             None => LostReason::HostLost,
         };
+        // Restored at load: it may have changed since (runs queued or withdrawn while it
+        // waited), so it ends from what it is now, not from the record read at load.
+        if let Some(kernel) = self.kernel_mut(id) {
+            kernel.phase = HostPhase::Gone;
+            match kernel.session.apply(KernelEvent::Lost(reason)) {
+                Ok(Applied::Ended(termination)) => {
+                    self.flush_writes(id, &mut plan);
+                    self.terminate(id, termination, now.wall, Some(reason), &mut plan, now);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(kernel_session = %id, %error, "a lost session was refused")
+                }
+            }
+            return plan;
+        }
         let document = self.document_of_surface(record.info.surface);
         if let Some(document) = document {
             let runs: Vec<(RunId, bool)> = self

@@ -16,14 +16,13 @@
 use anyhow::{Context, anyhow, ensure};
 use console_domain::document::{CellKind, SystemNotice};
 use console_domain::ids::SurfaceId;
-use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, KernelState, LaunchSpec};
+use console_domain::kernel::{KernelExit, KernelLevel, KernelState, LaunchSpec};
 use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
-    Answer, HostsGuard, RAW_ONLY_HOST, Request, Seeded, call, host_log, host_refused,
-    kernel_sessions, raw_kernel, refused, seed, start_kernel, stored_document, stored_lines,
-    wait_kernel,
+    Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, raw_kernel, refused,
+    seed, start_kernel, stored_document, stored_lines, wait_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_integration_tests::script::ClientScript;
@@ -339,36 +338,27 @@ fn first_run() -> anyhow::Result<()> {
         ensure!(!surface.kernel.is_empty(), "the surface's kernel was started");
         let kernels = kernel_sessions(&gui)?;
         ensure!(kernels.len() == 1 && kernels[0].id.to_wire() == surface.kernel, "{kernels:?}");
-        // Started, or still starting (a Full-level kernel waits for its integration): never
-        // failed. A host that cannot be started fails at once; a few seconds tell.
+        // The default kernel comes up: a Full or Prompt kernel says `Hello` (Idle), a Raw one
+        // runs its one run. A cold PowerShell on a busy builder may take a while.
         let mut kernel = kernels[0].clone();
-        wait_until(std::time::Duration::from_secs(5), || {
+        wait_until(std::time::Duration::from_secs(60), || {
             if let Ok(all) = kernel_sessions(&gui)
                 && let Some(now) = all.into_iter().find(|k| k.id == kernel.id)
             {
                 kernel = now;
             }
-            matches!(kernel.state, KernelState::Failed(_))
+            kernel.state != KernelState::Starting
         });
-        // Until the session engine of M1-02, hosts serve Raw-level kernels only, and the
-        // default profiles are Full: that refusal, logged by the host, is the one failure
-        // accepted here.
-        let raw_only = kernel.state == KernelState::Failed(FailureReason::Other)
-            && kernel.launch.level != KernelLevel::Raw
-            && wait_until(std::time::Duration::from_secs(5), || {
-                host_log(&harness, kernel.id).contains(RAW_ONLY_HOST)
-            });
-        if raw_only {
-            println!(
-                "NOTE: the default profile is {:?}; this host serves Raw-level kernels only",
-                kernel.launch.level
-            );
-        } else if host_refused(&harness, &kernel, "the_first_gui_client")? {
+        if host_refused(&harness, &kernel, "the_first_gui_client")? {
             drop((cli, gui));
             return harness.stop();
-        } else {
-            ensure!(!matches!(kernel.state, KernelState::Failed(_)), "{kernel:?}");
         }
+        let expected = if kernel.launch.level == KernelLevel::Raw {
+            matches!(kernel.state, KernelState::Busy(_))
+        } else {
+            kernel.state == KernelState::Idle && kernel.level == kernel.launch.level
+        };
+        ensure!(expected, "the default kernel did not come up: {kernel:?}");
         let profiles = Request::ListProfiles(pb::ListProfiles { after: Vec::new(), limit: 0 });
         let Answer::Profiles(profiles) = call(&gui, profiles)? else { anyhow::bail!("profiles") };
         ensure!(!profiles.profiles.is_empty());

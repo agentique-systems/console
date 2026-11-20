@@ -386,6 +386,9 @@ impl Notebook {
             return Err(not_found("run"));
         }
         let kernel = self.executing(run).ok_or_else(|| busy("the run is not running"))?;
+        if self.waits_for_host(kernel) {
+            return Err(busy("the kernel's host is not reconnected yet"));
+        }
         // After the work queued before it: the run's `submit_run` may still be in the queue.
         let mut plan = Plan::after_queued_work();
         plan.effect(super::Effect::Host {
@@ -414,8 +417,8 @@ impl Notebook {
         }
         if self.may_be_handed_over(kernel, run) {
             return Err(busy(
-                "the run may have been handed to the kernel before the daemon restarted; \
-                 try again once the kernel is reconnected",
+                "a queued run may have been handed to the kernel before the daemon \
+                 restarted; try again once the kernel is reconnected",
             ));
         }
         let mut plan = Plan::default();

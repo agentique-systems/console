@@ -6,25 +6,21 @@
 //! as `profile_of` makes it (the first run's), starts the daemon as a child of the test, drives
 //! it through `console-client`, and reads the store back after the daemon has stopped.
 //!
-//! **Until the session engine of M1-02 is merged**, hosts serve Raw-level kernels only and
-//! refuse a Full launch (`notebook::RAW_ONLY_HOST` in the host's log): the scenarios then
-//! print a visible `SKIP`. On Windows a test inside cargo's job cannot start hosts detached;
-//! run them with `remote run --direct-nextest`.
+//! On Windows a test inside cargo's job cannot start hosts detached: the scenarios then print a
+//! visible `SKIP` (run them with `remote run --direct-nextest`).
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use console_domain::document::{CellKind, Document, SystemNotice};
 use console_domain::ids::{DocumentId, KernelSessionId, RunId};
-use console_domain::kernel::{
-    FailureReason, KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec,
-};
+use console_domain::kernel::{KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec};
 use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
-    Answer, HostsGuard, RAW_ONLY_HOST, Request, Seeded, call, host_log, host_refused,
-    kernel_sessions, seed, start_kernel, stored_document, stored_lines, wait_kernel,
+    Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, seed, start_kernel,
+    stored_document, stored_lines, wait_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_protocol::client::pb;
@@ -106,7 +102,7 @@ fn with_full(
 }
 
 /// Starts the surface's kernel and waits for its `Hello`. `Ok(None)`: the scenario cannot go
-/// on here (a host that serves Raw only, or one that cannot be started detached).
+/// on here (a host that cannot be started detached).
 fn started(
     harness: &DaemonHarness,
     client: &console_client::Client,
@@ -115,12 +111,6 @@ fn started(
 ) -> anyhow::Result<Option<KernelSessionInfo>> {
     let info = start_kernel(client, seeded.surface)?;
     let ready = wait_state(client, info.id, HELLO, |s| s == KernelState::Idle || s.is_final())?;
-    if ready.state == KernelState::Failed(FailureReason::Other)
-        && wait_until(Duration::from_secs(5), || host_log(harness, info.id).contains(RAW_ONLY_HOST))
-    {
-        println!("SKIP: {scenario}: this session host serves Raw-level kernels only (M1-02)");
-        return Ok(None);
-    }
     if host_refused(harness, &ready, scenario)? {
         return Ok(None);
     }
