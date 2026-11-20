@@ -12,9 +12,11 @@
 //!
 //! * [`message`]: the messages and their line encoding (version `k0`), [`codec`] the field
 //!   encoding every shell can read and write without another program.
-//! * [`marker`]: the in-band markers.
+//! * [`marker`]: the in-band markers, and the prompt markers of Prompt level (spec §4.2,
+//!   §4.9: no token, unverified).
 //! * [`token`]: single-use tokens.
-//! * [`bootstrap`]: how to start each shell with its kernel ([`ShellKind`]).
+//! * [`bootstrap`]: how to start each shell with its integration ([`ShellKind`]): the kernel
+//!   loop at Full level, or the prompt markers at Prompt level (cmd.exe, Git Bash).
 //!
 //! The crate does no I/O. The session engine creates the channel, writes the plan's files,
 //! starts the process, and scans the markers (`console-terminal` owns the production scanner).
@@ -27,7 +29,7 @@ pub mod message;
 mod shell;
 pub mod token;
 
-pub use bootstrap::{BootstrapPlan, BootstrapRequest, ChannelNames, PlanFile, plan};
+pub use bootstrap::{BootstrapPlan, BootstrapRequest, ChannelNames, PlanFile, PromptMarkers, plan};
 pub use error::{KernelError, MessageError};
 pub use marker::Marker;
 pub use message::{Completeness, HostMessage, LineReader, ShellMessage};

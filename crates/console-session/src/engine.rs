@@ -28,10 +28,13 @@
 //! `launch`; its end is the kernel's exit. A Full-level kernel gets runs over its kernel channel
 //! (`engine_full.rs`): the host starts it with the channel, finds the end of its start-up output
 //! at the hello marker, and from then on attributes every byte by the in-band markers of runs
-//! that carry their single-use tokens. If the integration does not start, the session falls
-//! back to Raw level by itself: the kernel becomes the fallback run the launch named (host 1.1;
-//! host.md "Fallback to Raw level"). Prompt level is not served yet; a Prompt-level launch falls
-//! back the same way.
+//! that carry their single-use tokens. A Prompt-level kernel (`engine_prompt.rs`: cmd.exe, Git
+//! Bash) gets each run typed into the terminal at its prompt, and its boundaries come from the
+//! prompt markers its prompt writes, which carry no token (unverified, spec §4.9). If the
+//! integration does not start, the session falls back by itself: a Full-level kernel whose
+//! shell marks its prompt without it (PowerShell) to Prompt level, any other to Raw level,
+//! where the kernel becomes the fallback run the launch named (host 1.1; host.md "Fallback to
+//! Raw level").
 //!
 //! **Attribution (spec §4.5).** Every line the emulator produces belongs to exactly one stream:
 //! the start-up output until the hello marker; a run between its start (or output) marker and
@@ -62,7 +65,8 @@
 //!   that are sent (and resent), so the memory they take is what the budget counts.
 //! * **Screens only while watched.** After a (re)connection no `screen` is sent until
 //!   `watch_screen`; the first one after it is a reset carrying the whole screen. Screens are
-//!   of the live run only: a Raw run, or a Full run between its start and end markers.
+//!   of the live run only: a Raw run, a Full run between its start and end markers, or a
+//!   Prompt run from its typing to the next prompt.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -73,6 +77,7 @@ use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::output::LogicalLine;
 use console_domain::time::Timestamp;
+use console_kernel::{Marker, PromptMarkers};
 use console_protocol::Channel;
 use console_protocol::common::error::RemoteError;
 use console_protocol::common::handshake::{self, ClientKind, HandshakeError};
@@ -98,7 +103,19 @@ use pb::host_message::Body as HostBody;
 #[path = "engine_full.rs"]
 mod full;
 
+#[path = "engine_prompt.rs"]
+mod prompt;
+
 pub use full::KernelChannel;
+
+/// How the driver set up the kernel's integration (see [`Engine::spawned`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integration {
+    /// Full level: the kernel channel.
+    Full(KernelChannel),
+    /// Prompt level: the shell marks its prompt (`console_kernel::marker`).
+    Prompt(PromptMarkers),
+}
 
 /// Shortest time between two live-screen updates, in milliseconds *(tunable)*: under heavy
 /// output the screen is sent at most this often (coalesced, spec §5.2, §6.5); a single change
@@ -161,8 +178,9 @@ pub struct WriteCredit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Start the kernel in a pseudoterminal of `size`, contained (spec §6.3), then report
-    /// [`Engine::spawned`] or [`Engine::spawn_failed`]. A Full-level launch is started with a
-    /// kernel channel when the driver can prepare one (spec §4.3, `console_kernel::plan`).
+    /// [`Engine::spawned`] or [`Engine::spawn_failed`]. A Full- or Prompt-level launch is
+    /// started with its integration (a Full-level one with a kernel channel) when the driver
+    /// has a plan for it (spec §4.2, §4.3, `console_kernel::plan`).
     Spawn {
         /// What to start.
         launch: LaunchSpec,
@@ -177,6 +195,10 @@ pub enum Action {
         /// The credit to return once written.
         credit: Option<WriteCredit>,
     },
+    /// Write a run's text, as the host types it into a Prompt-level shell (spec §4.2), to the
+    /// pseudoterminal, in order with [`Action::Write`]. Never dropped: unlike replies, it is
+    /// bounded by the size of a run's text.
+    Type(Vec<u8>),
     /// Resize the pseudoterminal.
     Resize(TerminalSize),
     /// Interrupt the foreground program (spec §6.7).
@@ -386,13 +408,293 @@ enum Sink {
 
 /// How the kernel session runs (spec §4.2).
 enum Mode {
-    /// Not launched, or a Full-level launch whose kernel has not been spawned yet.
+    /// Not launched, or a Full- or Prompt-level launch whose kernel has not been spawned yet.
     Unset,
     /// Raw level: the session is one run, `None` for a kernel whose integration did not come
     /// up and that has no fallback run (it stays without a level).
     Raw(Option<RunId>),
     /// Full level: the kernel channel.
     Full(Box<full::Full>),
+    /// Prompt level: the shell's prompt markers.
+    Prompt(Box<prompt::Prompt>),
+}
+
+/// The echo of text typed into a Prompt-level shell (`engine_prompt.rs`), dropped from the
+/// output: blank lines before it, then each line that ends with the next typed line (it may
+/// hold the prompt before it, or a continuation prompt). The first line that does not is
+/// output, and nothing more is dropped: output is never taken for an echo that differs from
+/// what was typed. For a shell without an execute marker (cmd, PowerShell) the run's own output
+/// starts at its echo (`attribute`): lines before it belong to the stream before (a line typed
+/// ahead that ran first), and the echo is waited for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Echo {
+    /// No echo is expected.
+    None,
+    /// The typed lines whose echo has not been seen, in order.
+    Waiting {
+        /// The lines as the shell shows them.
+        lines: VecDeque<String>,
+        /// One was seen.
+        seen: bool,
+        /// The run whose output starts at the first echo.
+        attribute: Option<RunId>,
+    },
+    /// The echo's last line was longer than one output line: its continuations are dropped
+    /// too.
+    Continuing,
+}
+
+/// What became of an output event with an echo expected.
+enum EchoFate {
+    /// It is output.
+    Output,
+    /// It is the echo: dropped.
+    Dropped,
+    /// It is the first echo of this run, whose output starts after it: dropped.
+    Attribute(RunId),
+    /// It starts with the echo, and the rest of it (the row after the echo's last row) is
+    /// output; with the run whose output starts there.
+    Split(console_terminal::OutputLine, Option<RunId>),
+}
+
+/// Which bytes of the terminal stream are shown text, as opposed to escape sequences, and the
+/// last shown bytes: a Prompt-level shell's quiet gate and continuation prompt
+/// (`engine_prompt.rs`). The console host's own sequences (its cursor-position query, cursor
+/// moves, modes) are not shown text.
+#[derive(Debug, Default)]
+struct Shown {
+    state: Escape,
+    tail: VecDeque<u8>,
+    /// Shown bytes so far.
+    count: u64,
+}
+
+/// Where [`Shown`] is in an escape sequence.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    #[default]
+    Ground,
+    /// After ESC.
+    Esc,
+    /// After ESC and intermediate bytes.
+    Intermediate,
+    /// In a CSI sequence.
+    Csi,
+    /// In a string sequence (OSC, DCS, SOS, PM, APC).
+    Text,
+    /// After ESC in a string sequence.
+    TextEsc,
+}
+
+/// How many shown bytes [`Shown`] keeps.
+const SHOWN_TAIL: usize = 32;
+
+impl Shown {
+    /// Takes the next bytes of the stream; whether any of them is shown text (a printable
+    /// character, a line break, a tab, a backspace).
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut shown = false;
+        for &byte in bytes {
+            self.state = match (self.state, byte) {
+                (Escape::Ground, 0x1b) => Escape::Esc,
+                (Escape::Ground, 0x08..=0x0a | 0x0d | 0x20..=0x7e | 0x80..=0xff) => {
+                    shown = true;
+                    self.count += 1;
+                    self.tail.push_back(byte);
+                    if self.tail.len() > SHOWN_TAIL {
+                        self.tail.pop_front();
+                    }
+                    Escape::Ground
+                }
+                (Escape::Ground, _) => Escape::Ground,
+                (Escape::Esc, b'[') => Escape::Csi,
+                (Escape::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Escape::Text,
+                (Escape::Esc | Escape::Intermediate, 0x20..=0x2f) => Escape::Intermediate,
+                (Escape::Esc | Escape::Intermediate, _) => Escape::Ground,
+                (Escape::Csi, 0x40..=0x7e) => Escape::Ground,
+                (Escape::Csi, _) => Escape::Csi,
+                (Escape::Text, 0x07) => Escape::Ground,
+                (Escape::Text, 0x1b) => Escape::TextEsc,
+                (Escape::Text, _) => Escape::Text,
+                (Escape::TextEsc, b'\\') => Escape::Ground,
+                (Escape::TextEsc, _) => Escape::Text,
+            };
+        }
+        shown
+    }
+
+    /// Whether the last shown bytes are `text`, blanks at the end of either aside (the console
+    /// host may move the cursor over trailing blanks instead of writing them).
+    fn ends_with(&self, text: &str) -> bool {
+        self.ends_with_bytes(text.as_bytes())
+    }
+
+    /// [`Shown::ends_with`] for bytes.
+    fn ends_with_bytes(&self, text: &[u8]) -> bool {
+        let text = text.trim_ascii_end();
+        let blanks = self.tail.iter().rev().take_while(|&&byte| byte == b' ').count();
+        let shown = self.tail.len() - blanks;
+        shown >= text.len() && self.tail.iter().take(shown).skip(shown - text.len()).eq(text)
+    }
+
+    /// The last line of what was shown since the count was `since` (at most the bytes kept),
+    /// without blanks at its end.
+    fn line_since(&self, since: u64) -> Vec<u8> {
+        let n = usize::try_from(self.count.saturating_sub(since)).unwrap_or(usize::MAX);
+        let shown: Vec<u8> =
+            self.tail.iter().skip(self.tail.len().saturating_sub(n)).copied().collect();
+        let start =
+            shown.iter().rposition(|&byte| byte == b'\r' || byte == b'\n').map_or(0, |at| at + 1);
+        shown[start..].trim_ascii_end().to_vec()
+    }
+}
+
+/// How long after the last Ctrl-C key a run whose status is unknown (cmd) still ends
+/// `Interrupted` by it *(tunable)*.
+const CTRL_C_WINDOW: Duration = Duration::from_secs(1);
+
+/// The exit statuses of a program that Ctrl-C ended: POSIX 128 + SIGINT, and the console host's
+/// STATUS_CONTROL_C_EXIT (0xC000013A) as a signed code.
+const CTRL_C_EXITS: [i32; 2] = [130, -1_073_741_510];
+
+/// The Ctrl-C keys written into a run (spec §3.5: Ctrl-C reaches the program like any key).
+/// Many programs take Ctrl-C and go on (a REPL, an editor, a pager, `ssh`), so a Ctrl-C key
+/// makes the run `Interrupted` (spec §4.4 item 5: the host decides, as it wrote the key) only
+/// when the run's status then says a Ctrl-C ended it, or, for a run whose status is unknown
+/// (cmd), when it ended within [`CTRL_C_WINDOW`] of the last Ctrl-C key with no other key
+/// after it. Otherwise the reported status stands.
+#[derive(Debug, Default, Clone, Copy)]
+struct CtrlC {
+    /// A Ctrl-C key was written into the run.
+    typed: bool,
+    /// When the last one was, while no other key followed it: the time of the engine's next
+    /// tick after it (input carries no time of the driver's monotonic clock), `pending` until
+    /// then.
+    last: Option<Duration>,
+    pending: bool,
+}
+
+impl CtrlC {
+    /// `event` was written as bytes that are a Ctrl-C key (`key`) or not.
+    fn written(&mut self, event: &console_domain::input::InputEvent, key: bool) {
+        use console_domain::input::{InputEvent, KeyAction};
+        if key {
+            self.typed = true;
+            self.pending = true;
+            return;
+        }
+        // Another key, text, or paste; not a key release, a mouse, or a focus event.
+        let other = match event {
+            InputEvent::Key(key) => key.action != KeyAction::Release,
+            InputEvent::Text(_) | InputEvent::Paste(_) => true,
+            InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
+        };
+        if other {
+            self.last = None;
+            self.pending = false;
+        }
+    }
+
+    /// The engine ticked at `now`: the time of a Ctrl-C key written since the last tick.
+    fn tick(&mut self, now: Duration) {
+        if self.pending {
+            self.pending = false;
+            self.last = Some(now);
+        }
+    }
+
+    /// Whether a Ctrl-C key ended the run, which ended at `now` with `exit` (see [`CtrlC`]).
+    fn ended_the_run(self, exit: Option<i32>, now: Duration) -> bool {
+        self.typed
+            && match exit {
+                Some(code) => CTRL_C_EXITS.contains(&code),
+                None => {
+                    self.pending
+                        || self.last.is_some_and(|at| now.saturating_sub(at) <= CTRL_C_WINDOW)
+                }
+            }
+    }
+}
+
+/// Whether `bytes` hold Ctrl-C as the terminal sends it: the byte 0x03, or a win32-input-mode
+/// key-down record of it (character 3; ADR-111).
+fn ctrl_c(bytes: &[u8]) -> bool {
+    bytes.contains(&0x03)
+        || bytes.split(|&byte| byte == 0x1b).any(|sequence| {
+            let Some(record) = sequence.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"_"))
+            else {
+                return false;
+            };
+            let fields: Vec<&[u8]> = record.split(|&byte| byte == b';').collect();
+            fields.len() >= 4 && fields[2] == b"3" && fields[3] == b"1"
+        })
+}
+
+/// `line` starts with the echo of `typed`, padded with blanks to the end of a row, and the
+/// next row's text is part of it as one wrapped line (PSReadLine pads a redrawn line with blanks
+/// to the margin, and the console host then continues in a wrapped row): the text after the
+/// echo, as a line of its own. The echo must start the line, or follow one of `anchors` (the
+/// prompt's last line, the continuation prompt) and nothing else. `None` otherwise, and when
+/// the blanks after the echo do not end a row of `cols` cells.
+fn after_padded_echo(
+    line: &console_terminal::OutputLine,
+    typed: &str,
+    cols: u16,
+    anchors: &[Vec<u8>],
+) -> Option<console_terminal::OutputLine> {
+    let at = line.text.find(typed)?;
+    let before = line.text[..at].trim_end().as_bytes();
+    if !before.is_empty() && !anchors.iter().any(|anchor| !anchor.is_empty() && anchor == before) {
+        return None;
+    }
+    let end = at + typed.len();
+    let rest = &line.text[end..];
+    let start = end + (rest.len() - rest.trim_start_matches(' ').len());
+    if start == end || start == line.text.len() || cols == 0 {
+        return None;
+    }
+    let width = |text: &str, wide: bool| text.chars().count() * if wide { 2 } else { 1 };
+    let cells: usize = line
+        .runs
+        .iter()
+        .map(|run| {
+            let (from, to) = (run.start as usize, (run.start + run.len) as usize);
+            if to <= start {
+                usize::from(run.cells)
+            } else if from < start {
+                width(&line.text[from..start], run.wide)
+            } else {
+                0
+            }
+        })
+        .sum();
+    if !cells.is_multiple_of(usize::from(cols)) {
+        return None;
+    }
+    let runs = line
+        .runs
+        .iter()
+        .filter(|run| (run.start + run.len) as usize > start)
+        .map(|run| {
+            let (from, to) = ((run.start as usize).max(start), (run.start + run.len) as usize);
+            let cells = if from == run.start as usize {
+                run.cells
+            } else {
+                u16::try_from(width(&line.text[from..to], run.wide)).unwrap_or(u16::MAX)
+            };
+            console_terminal::StyleRun {
+                start: u32::try_from(from - start).unwrap_or(u32::MAX),
+                len: u32::try_from(to - from).unwrap_or(u32::MAX),
+                cells,
+                ..*run
+            }
+        })
+        .collect();
+    Some(console_terminal::OutputLine {
+        text: line.text[start..].to_owned(),
+        runs,
+        continues: line.continues,
+    })
 }
 
 /// What the live run's programs reported for display (spec §5.6): kept per run, sent with the
@@ -459,6 +761,13 @@ pub struct Engine<S: VtScreen> {
     /// Background bytes arrived since the last tick.
     background_fed: bool,
     silence: Countdown,
+    /// Lines held while a Prompt-level shell draws its prompt: dropped with the prompt, or
+    /// released as output when no prompt follows (`engine_prompt.rs`).
+    held: Option<Vec<OutputEvent>>,
+    /// A Prompt-level shell's echo of typed text, dropped from the output.
+    echo: Echo,
+    /// Shown text of the stream, for a Prompt-level shell.
+    shown: Shown,
     // --- reliable messages ----------------------------------------------------------------
     next_seq: u64,
     unacked: VecDeque<Reliable>,
@@ -532,6 +841,9 @@ impl<S: VtScreen> Engine<S> {
             burst_open: false,
             background_fed: false,
             silence: Countdown::new(BACKGROUND_GAP),
+            held: None,
+            echo: Echo::None,
+            shown: Shown::default(),
             next_seq: 1,
             unacked: VecDeque::new(),
             unacked_bytes: 0,
@@ -548,9 +860,9 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// How long a Full-level kernel has to say hello before the session falls back to Raw level
-    /// (spec §4.2); [`full::HELLO_TIMEOUT`] unless set. It counts only while the engine takes
-    /// output.
+    /// How long a Full-level kernel has to say hello, and a Prompt-level shell to show its first
+    /// prompt, before the session falls back (spec §4.2); [`full::HELLO_TIMEOUT`] unless set. It
+    /// counts only while the engine takes output, and only for a launch with a fallback run.
     pub fn set_hello_timeout(&mut self, timeout: Duration) {
         self.hello_timeout = timeout;
     }
@@ -576,15 +888,16 @@ impl<S: VtScreen> Engine<S> {
         self.kernel
     }
 
-    /// The level the session runs at once it is known: the requested one, or Raw after a
-    /// fallback (spec §4.2). `None` before the launch, while a Full-level kernel starts, and for
-    /// one whose integration did not come up without a fallback run.
+    /// The level the session runs at once it is known: the one achieved, Prompt or Raw after a
+    /// fallback (spec §4.2). `None` before the launch, while a Full- or Prompt-level kernel
+    /// starts, and for one whose integration did not come up without a fallback run.
     #[must_use]
     pub fn level(&self) -> Option<KernelLevel> {
         match &self.mode {
             Mode::Unset => None,
             Mode::Raw(run) => run.map(|_| KernelLevel::Raw),
             Mode::Full(full) => full.is_ready().then_some(KernelLevel::Full),
+            Mode::Prompt(prompt) => prompt.is_ready().then_some(KernelLevel::Prompt),
         }
     }
 
@@ -625,13 +938,14 @@ impl<S: VtScreen> Engine<S> {
         self.kernel == KernelPhase::Ended && self.unacked.is_empty()
     }
 
-    /// The run whose screen is live: a Raw run once named, or a Full run between its start and
-    /// end markers.
+    /// The run whose screen is live: a Raw run once named, a Full run between its start and
+    /// end markers, or a Prompt run from its typing to its prompt.
     fn live_run(&self) -> Option<RunId> {
         match &self.mode {
             Mode::Unset => None,
             Mode::Raw(run) => *run,
             Mode::Full(full) => full.live_run(),
+            Mode::Prompt(prompt) => prompt.live_run(),
         }
     }
 
@@ -646,8 +960,10 @@ impl<S: VtScreen> Engine<S> {
             if self.burst_open {
                 deadlines.push(self.silence.deadline());
             }
-            if let Mode::Full(full) = &self.mode {
-                deadlines.extend(full.deadlines());
+            match &self.mode {
+                Mode::Full(full) => deadlines.extend(full.deadlines()),
+                Mode::Prompt(prompt) => deadlines.extend(prompt.deadlines()),
+                Mode::Unset | Mode::Raw(_) => {}
             }
         }
         deadlines.into_iter().flatten().min()
@@ -835,8 +1151,10 @@ impl<S: VtScreen> Engine<S> {
             Consumption::WhenWritten if self.kernel == KernelPhase::Running => {
                 let fate = match &mut self.mode {
                     // Spec §4.4 item 4, K-0: a Full run's live input is written only after its
-                    // start marker; until then it waits here, not as type-ahead.
+                    // start marker; until then it waits here, not as type-ahead. A Prompt run's
+                    // waits until its text is typed.
                     Mode::Full(kernel) => kernel.input_for(run, event, credit),
+                    Mode::Prompt(kernel) => kernel.input_for(run, event, credit),
                     _ => full::InputFate::Write(event),
                 };
                 match fate {
@@ -851,14 +1169,30 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// Writes an input event with the terminal's modes as of the last byte fed (spec §5.5,
-    /// ADR-105); its credit returns once written, or now if it writes nothing.
+    /// ADR-105); its credit returns once written, or now if it writes nothing. The run in
+    /// progress keeps account of the Ctrl-C keys written into it (see [`CtrlC`]).
     fn write_input(&mut self, event: &console_domain::input::InputEvent, credit: WriteCredit) {
         let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
         let bytes = self.encoder.encode(event, &modes);
+        if !bytes.is_empty() {
+            let key = ctrl_c(&bytes);
+            if let Some(keys) = self.run_ctrl_c() {
+                keys.written(event, key);
+            }
+        }
         if bytes.is_empty() {
             self.written(credit);
         } else {
             self.actions.push_back(Action::Write { bytes, credit: Some(credit) });
+        }
+    }
+
+    /// The account of Ctrl-C keys of the run in progress, if one has started.
+    fn run_ctrl_c(&mut self) -> Option<&mut CtrlC> {
+        match &mut self.mode {
+            Mode::Full(full) => full.ctrl_c(),
+            Mode::Prompt(prompt) => prompt.ctrl_c(),
+            Mode::Unset | Mode::Raw(_) => None,
         }
     }
 
@@ -880,6 +1214,12 @@ impl<S: VtScreen> Engine<S> {
                         Mode::Full(full) => match full.interrupt(run) {
                             full::InterruptFate::Write => self.actions.push_back(Action::Interrupt),
                             full::InterruptFate::Withdraw => self.withdraw(),
+                            full::InterruptFate::Held | full::InterruptFate::Ignored => {}
+                        },
+                        // A run not typed yet is withdrawn: nothing reaches the shell.
+                        Mode::Prompt(prompt) => match prompt.interrupt(run) {
+                            full::InterruptFate::Write => self.actions.push_back(Action::Interrupt),
+                            full::InterruptFate::Withdraw => self.withdraw_prompt_run(),
                             full::InterruptFate::Held | full::InterruptFate::Ignored => {}
                         },
                         _ => {}
@@ -914,7 +1254,8 @@ impl<S: VtScreen> Engine<S> {
 
     /// `submit_run` (spec §3.6, §4.4; host.md "Resume after a daemon restart"): a repetition of
     /// the run handed over last is ignored (also the fallback run, which the host started
-    /// itself); a Full kernel gets it over its channel; a Raw-level kernel takes none.
+    /// itself); a Full kernel gets it over its channel, a Prompt kernel typed at its prompt; a
+    /// Raw-level kernel takes none.
     fn submit_run(&mut self, run: RunId, text: &str) -> Result<(), ProtocolError> {
         let mut probe = self.handed;
         if probe.submit(run) == Ok(Submission::AlreadyHandedOver) {
@@ -928,6 +1269,7 @@ impl<S: VtScreen> Engine<S> {
             Mode::Raw(_) => Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel")),
             Mode::Unset => Err(ProtocolError::Unexpected("submit_run before the kernel is ready")),
             Mode::Full(_) => self.submit_full(run, text),
+            Mode::Prompt(_) => self.submit_prompt(run, text),
         }
     }
 
@@ -1116,11 +1458,12 @@ impl<S: VtScreen> Engine<S> {
 
     // --- the kernel -------------------------------------------------------------------------
 
-    /// The kernel of [`Action::Spawn`] runs (spec §6.6). `channel` says how its kernel channel
-    /// was set up: `None` for a Raw-level launch, and for a Full-level one the driver could not
-    /// give a channel (no bootstrap plan for the program, spec §4.2: the session then falls back
-    /// to Raw level).
-    pub fn spawned(&mut self, now: Timestamp, channel: Option<KernelChannel>) {
+    /// The kernel of [`Action::Spawn`] runs (spec §6.6). `integration` says how the driver set
+    /// up its integration (`console_kernel::plan`): `None` for a Raw-level launch, and for one
+    /// the driver could not integrate (no bootstrap plan for the program, spec §4.2: the
+    /// session then falls back to Raw level); a Full-level launch may get a Prompt-level
+    /// integration (cmd.exe and Git Bash have no Full level).
+    pub fn spawned(&mut self, now: Timestamp, integration: Option<Integration>) {
         self.now = now;
         if self.kernel != KernelPhase::Spawning {
             return;
@@ -1137,8 +1480,11 @@ impl<S: VtScreen> Engine<S> {
                     type_ahead_discarded: 0,
                 });
             }
-            _ => match (self.requested, channel) {
-                (KernelLevel::Full, Some(channel)) => self.start_full(channel),
+            _ => match (self.requested, integration) {
+                (KernelLevel::Full, Some(Integration::Full(channel))) => self.start_full(channel),
+                (KernelLevel::Full | KernelLevel::Prompt, Some(Integration::Prompt(markers))) => {
+                    self.start_prompt(markers, false);
+                }
                 _ => self.fall_back("the kernel was started without its integration"),
             },
         }
@@ -1230,6 +1576,8 @@ impl<S: VtScreen> Engine<S> {
             return;
         }
         let Some(exit) = self.exit else { return };
+        // Lines held for a prompt that never came are output.
+        self.release_held();
         if let Some(emulator) = self.emulator.as_mut() {
             if matches!(self.sink, Sink::Run(_)) && emulator.modes().alt_screen {
                 self.live.alternate = true;
@@ -1245,6 +1593,7 @@ impl<S: VtScreen> Engine<S> {
                 self.handed.finished(run);
             }
             Mode::Full(_) => self.end_full_run_at_exit(),
+            Mode::Prompt(_) => self.end_prompt_run_at_exit(),
             Mode::Raw(None) | Mode::Unset => {}
         }
         self.emulator = None;
@@ -1260,19 +1609,28 @@ impl<S: VtScreen> Engine<S> {
             if let Piece::Vt(bytes) = front {
                 let len = bytes.len();
                 let Some(emulator) = self.emulator.as_mut() else { break };
-                let used = emulator.feed(&bytes[self.pending_taken..]);
+                let from = self.pending_taken;
+                let used = emulator.feed(&bytes[from..]);
+                let shown = self.shown.feed(&bytes[from..from + used]);
                 self.pending_taken += used;
                 if self.pending_taken >= len {
                     self.pending.pop_front();
                     self.pending_taken = 0;
                 }
+                // A Prompt-level run typed and waiting for its echo is no background burst: its
+                // screen stays whole until the echo says whose lines they are.
+                let typed = matches!(self.echo, Echo::Waiting { attribute: Some(_), .. });
                 match self.sink {
                     Sink::Run(_) if emulator.modes().alt_screen => self.live.alternate = true,
-                    Sink::Background => {
+                    Sink::Background if !typed => {
                         self.burst_open = true;
                         self.background_fed = true;
                     }
                     _ => {}
+                }
+                if shown {
+                    // Before the lines it produced: it may decide what the held lines are.
+                    self.prompt_shown();
                 }
                 self.collect();
                 self.screen_dirty = true;
@@ -1281,6 +1639,19 @@ impl<S: VtScreen> Engine<S> {
             }
         }
         self.maybe_end();
+    }
+
+    /// An OSC 7711 at its position: a boundary of the kernel's level, or removed (spec §4.3,
+    /// §4.9; logged at debug level, never with its content).
+    fn kernel_marker(&mut self, payload: &str) {
+        let marker = Marker::parse_payload(payload.as_bytes()).ok();
+        match &self.mode {
+            Mode::Full(_) => self.full_marker(marker),
+            Mode::Prompt(_) => self.prompt_marker(marker),
+            Mode::Unset | Mode::Raw(_) => {
+                tracing::debug!("a kernel marker that is no boundary was removed");
+            }
+        }
     }
 
     /// A sequence the scanner took out, at its position (spec §5.6).
@@ -1309,8 +1680,16 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// A title or directory a program reported: it belongs to the live run's display (spec
-    /// §4.10, §5.6); outside a run nobody shows it.
+    /// §4.10, §5.6); outside a run nobody shows it. A directory in a Prompt-level shell's prompt
+    /// becomes the kernel's own once that prompt counts as the shell's (unverified, like
+    /// everything at that level; `engine_prompt.rs`).
     fn report(&mut self, report: Report) {
+        if let (Mode::Prompt(prompt), Report::Cwd(cwd)) = (&mut self.mode, &report)
+            && prompt.drawing()
+        {
+            prompt.prompt_cwd(cwd.clone());
+            return;
+        }
         if self.live_run().is_none() {
             return;
         }
@@ -1377,8 +1756,32 @@ impl<S: VtScreen> Engine<S> {
     /// became output; before the first line of a background burst it marks nothing (a burst of
     /// a clear alone would be noise).
     fn push_lines(&mut self, events: Vec<OutputEvent>) {
+        // While a Prompt-level shell draws its prompt the lines wait (`engine_prompt.rs`).
+        if let Some(held) = self.held.as_mut() {
+            held.extend(events);
+            return;
+        }
         let mut lines = Vec::new();
         for event in events {
+            match self.is_echo(&event) {
+                EchoFate::Output => {}
+                EchoFate::Dropped => continue,
+                EchoFate::Attribute(run) => {
+                    // What came before the echo belongs to the stream before it.
+                    self.emit_lines(std::mem::take(&mut lines));
+                    self.set_sink(Sink::Run(run));
+                    continue;
+                }
+                EchoFate::Split(rest, attribute) => {
+                    if let Some(run) = attribute {
+                        self.emit_lines(std::mem::take(&mut lines));
+                        self.set_sink(Sink::Run(run));
+                    }
+                    lines.extend(convert::segments(&rest));
+                    self.after_marker = false;
+                    continue;
+                }
+            }
             match event {
                 OutputEvent::Line(line) => {
                     lines.extend(convert::segments(&line));
@@ -1391,6 +1794,18 @@ impl<S: VtScreen> Engine<S> {
                 OutputEvent::Cleared => {}
             }
         }
+        self.emit_lines(lines);
+    }
+
+    /// Lines held while a prompt was drawn are output after all (no prompt followed).
+    fn release_held(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.push_lines(held);
+        }
+    }
+
+    /// `lines` as `output` messages of the current stream (see [`Engine::push_lines`]).
+    fn emit_lines(&mut self, lines: Vec<LogicalLine>) {
         if lines.is_empty() {
             return;
         }
@@ -1430,6 +1845,66 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
+    /// What `event` is with an echo of typed text expected (see [`Echo`]); the expectation
+    /// moves on with it.
+    fn is_echo(&mut self, event: &OutputEvent) -> EchoFate {
+        let cols = self.size.cols();
+        let (expected, seen, attribute) = match &mut self.echo {
+            Echo::None => return EchoFate::Output,
+            Echo::Continuing => {
+                let line = matches!(event, OutputEvent::Line(_));
+                if !matches!(event, OutputEvent::Line(line) if line.continues) {
+                    self.echo = Echo::None;
+                }
+                return if line { EchoFate::Dropped } else { EchoFate::Output };
+            }
+            Echo::Waiting { lines, seen, attribute } => (lines, seen, attribute),
+        };
+        let blank = |seen: bool| if seen { EchoFate::Output } else { EchoFate::Dropped };
+        let line = match event {
+            OutputEvent::Cleared => return blank(*seen),
+            OutputEvent::Line(line) if line.text.trim().is_empty() => return blank(*seen),
+            OutputEvent::Line(line) => line,
+        };
+        let echo = expected.front().is_some_and(|typed| line.text.trim_end().ends_with(typed));
+        let split = if echo {
+            None
+        } else {
+            let anchors = match &self.mode {
+                Mode::Prompt(prompt) => prompt.echo_anchors(),
+                _ => Vec::new(),
+            };
+            expected.front().and_then(|typed| after_padded_echo(line, typed, cols, &anchors))
+        };
+        if let Some(rest) = split {
+            expected.pop_front();
+            *seen = true;
+            let attribute = attribute.take();
+            if expected.is_empty() {
+                self.echo = Echo::None;
+            }
+            return EchoFate::Split(rest, attribute);
+        }
+        if !echo {
+            tracing::debug!("a line after the typing is not the echo of the typed text: output");
+            // A run whose output starts at its echo waits for it: this line belongs to the
+            // stream before (a line typed ahead ran first). Otherwise nothing more is dropped.
+            if attribute.is_none() {
+                self.echo = Echo::None;
+            }
+            return EchoFate::Output;
+        }
+        expected.pop_front();
+        *seen = true;
+        let fate = attribute.take().map_or(EchoFate::Dropped, EchoFate::Attribute);
+        if line.continues {
+            self.echo = Echo::Continuing;
+        } else if expected.is_empty() {
+            self.echo = Echo::None;
+        }
+        fate
+    }
+
     fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: Vec<common_pb::Line>) {
         use pb::output_stream::Stream;
         let stream = match stream {
@@ -1454,6 +1929,9 @@ impl<S: VtScreen> Engine<S> {
     /// that a change of the wall clock neither holds nor hurries anything (spec §5.3).
     pub fn tick(&mut self, now: Duration) {
         self.mono = now;
+        if let Some(keys) = self.run_ctrl_c() {
+            keys.tick(now);
+        }
         self.drain();
         if self.kernel == KernelPhase::Running {
             let taking = self.wants_pty_output();
@@ -1469,6 +1947,7 @@ impl<S: VtScreen> Engine<S> {
                 }
             }
             self.full_timers(now, taking);
+            self.prompt_timers(now, taking);
             self.drain();
         }
         self.screen_tick(now);
