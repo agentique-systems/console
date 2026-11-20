@@ -7,13 +7,17 @@
 //! * [`ClipboardPrompts`] keeps the client's rules, GPUI-free: per kernel session only the
 //!   latest question; the clipboard is written only for a request without `ask`, which only
 //!   the window that allowed (the kernel session's one writer) gets; never on a settlement and
-//!   never on the window's own answer; questions wait for the user, the oldest first, and end
-//!   with a settlement, an allowed write, their kernel session, or the connection.
-//! * The question is a bar in the pane of the kernel session's notebook ([`bar`]). It never
-//!   takes the keyboard focus: keys typed meanwhile go where they went. A keyboard user reaches
-//!   it on purpose (F6, or the action *Answer clipboard question*), and even then
-//!   [`KeyGuard`] lets no key answer that was held before, repeats, or comes within
-//!   [`KEY_GRACE`] of the focus. Enter and Escape deny; only a click or Alt+A allows.
+//!   never on the window's own answer; questions wait for the user and end with a settlement,
+//!   an allowed write, their kernel session, or the connection.
+//! * Each pane whose notebook's kernel session asks shows the question as a bar laid over the
+//!   bottom of its output ([`bar`]): no row moves. A question whose notebook no shown pane
+//!   displays is counted in the status bar and marked on the views that show it.
+//! * The bar never takes the keyboard focus by itself, not even on a click: keys typed
+//!   meanwhile go where they went. A keyboard user moves the focus to it on purpose (F6, the
+//!   action *Answer clipboard question*, Ctrl+Shift+F6 from a running program). Then Enter and
+//!   Escape deny and Alt+A allows; a click on *Allow* allows. [`AnswerGuard`] lets nothing
+//!   answer within [`KEY_GRACE`] of the bar appearing, moving, changing its size or its text,
+//!   or of the focus; no key held from before the focus, and no repeat.
 //! * The text is shown framed, in the terminal font, as text from the program ([`preview`]):
 //!   plain, never interpreted, invisible and control characters made visible.
 
@@ -102,7 +106,8 @@ impl ClipboardPrompts {
     }
 }
 
-/// How long after the question gets the keyboard focus every key is ignored *(tunable)*.
+/// How long the question's bar takes no answer after it appeared, moved, changed its size or
+/// its text, or got the keyboard focus *(tunable)*.
 pub const KEY_GRACE: Duration = Duration::from_millis(750);
 
 /// Modifier keys, as bits: Alt, Control, Shift, Super (platform).
@@ -128,30 +133,63 @@ pub enum QuestionKey {
     Ignored,
 }
 
-/// Which keys may answer the question while it has the keyboard focus (see the module
-/// documentation). Time is the window's executor clock.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct KeyGuard {
+/// Which keys and clicks may answer the question (see the module documentation). Time is the
+/// window's executor clock.
+#[derive(Debug, Clone, Copy)]
+pub struct AnswerGuard {
+    grace: Duration,
+    /// When the bar last appeared, moved, changed its size or its text.
+    changed_at: Option<Instant>,
+    /// When a deliberate step of the user gave the bar the keyboard focus.
     focused_at: Option<Instant>,
     /// Modifiers held when the focus came and not released since.
     stuck: u8,
+    /// A press on *Allow* that may become a click that answers.
+    press: bool,
 }
 
-impl KeyGuard {
-    /// The question got the focus at `now`, with the modifiers `held` (bits of [`modifier`]).
+impl AnswerGuard {
+    /// A guard with this grace time, never shorter than [`KEY_GRACE`]. Nothing answers until
+    /// the bar was seen ([`Self::changed`]).
+    #[must_use]
+    pub fn new(grace: Duration) -> Self {
+        Self {
+            grace: grace.max(KEY_GRACE),
+            changed_at: None,
+            focused_at: None,
+            stuck: 0,
+            press: false,
+        }
+    }
+
+    /// Its grace time.
+    #[must_use]
+    pub fn grace(&self) -> Duration {
+        self.grace
+    }
+
+    /// The bar appeared, moved, or changed its size or its text at `now`: the grace time
+    /// starts again, and a press on *Allow* before it counts no more.
+    pub fn changed(&mut self, now: Instant) {
+        self.changed_at = Some(now);
+        self.press = false;
+    }
+
+    /// A deliberate step of the user gave the bar the keyboard focus at `now`, with the
+    /// modifiers `held` (bits of [`modifier`]).
     pub fn focused(&mut self, now: Instant, held: u8) {
         self.focused_at = Some(now);
         self.stuck = held;
     }
 
-    /// Whether the question's focus is known ([`Self::focused`] since the last
+    /// Whether the bar has a focus a deliberate step gave it ([`Self::focused`] since the last
     /// [`Self::blurred`]).
     #[must_use]
     pub fn is_focused(&self) -> bool {
         self.focused_at.is_some()
     }
 
-    /// The question lost the focus.
+    /// The bar lost the focus.
     pub fn blurred(&mut self) {
         self.focused_at = None;
         self.stuck = 0;
@@ -163,14 +201,23 @@ impl KeyGuard {
         self.stuck &= held;
     }
 
-    /// A key-down on the focused question: `key` is GPUI's name of the key, `modifiers` the
-    /// bits of [`modifier`] held with it, `repeat` whether it is an automatic repeat (a key
-    /// held, perhaps since before the focus). Nothing answers before the focus is known, within
-    /// [`KEY_GRACE`] of it, on a repeat, or with a modifier held since before it.
+    /// Whether the grace time since the last change is over at `now`.
+    fn settled(&self, now: Instant) -> bool {
+        self.changed_at.is_some_and(|at| now.saturating_duration_since(at) >= self.grace)
+    }
+
+    /// A key-down on the bar: `key` is GPUI's name of the key, `modifiers` the bits of
+    /// [`modifier`] held with it, `repeat` whether it is an automatic repeat. Nothing answers
+    /// without a deliberate focus, within the grace time of the focus or of the last change,
+    /// on a repeat, or with a modifier held since before the focus.
     #[must_use]
     pub fn key(&self, key: &str, modifiers: u8, repeat: bool, now: Instant) -> QuestionKey {
         let Some(at) = self.focused_at else { return QuestionKey::Ignored };
-        if repeat || now.saturating_duration_since(at) < KEY_GRACE || modifiers & self.stuck != 0 {
+        if repeat
+            || !self.settled(now)
+            || now.saturating_duration_since(at) < self.grace
+            || modifiers & self.stuck != 0
+        {
             return QuestionKey::Ignored;
         }
         match (key, modifiers) {
@@ -179,8 +226,29 @@ impl KeyGuard {
             _ => QuestionKey::Ignored,
         }
     }
+
+    /// The left button went down on *Allow* at `now`: it may become a click that answers only
+    /// if the grace time since the last change is over.
+    pub fn allow_pressed(&mut self, now: Instant) {
+        self.press = self.settled(now);
+    }
+
+    /// The button came up on *Allow* after going down there: whether this click allows (the
+    /// press counted and nothing changed since).
+    pub fn allow_clicked(&mut self) -> bool {
+        std::mem::take(&mut self.press)
+    }
 }
 
+/// The status bar's count of questions that no shown pane displays; empty for none.
+#[must_use]
+pub fn waiting_text(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => "1 clipboard question waiting".to_owned(),
+        n => format!("{n} clipboard questions waiting"),
+    }
+}
 /// The question's sentence: in which notebook a program asks, and, when the window knows it,
 /// which command was running then. It never says that the command asked: any program of the
 /// kernel session may have.
@@ -287,14 +355,16 @@ mod tests {
         assert!(prompts.question().is_none());
     }
 
-    /// The question's keys: nothing answers within the grace time, on a repeat, or with a
-    /// modifier held since before the focus; Enter and Escape deny; only Alt+A allows; Tab and
-    /// every other key answer nothing.
+    /// The question's keys: nothing answers without a deliberate focus, within the grace time
+    /// of the focus or of a change, on a repeat, or with a modifier held since before the
+    /// focus; Enter and Escape deny; only Alt+A allows; Tab and every other key answer nothing.
     #[test]
     fn only_deliberate_keys_answer_and_only_alt_a_allows() {
         let start = Instant::now();
         let after = |ms: u64| start + Duration::from_millis(ms);
-        let mut guard = KeyGuard::default();
+        let mut guard = AnswerGuard::new(Duration::ZERO);
+        assert_eq!(guard.grace(), KEY_GRACE, "never shorter");
+        guard.changed(start);
         assert_eq!(guard.key("enter", 0, false, after(5_000)), QuestionKey::Ignored, "unfocused");
         guard.focused(start, 0);
         assert!(guard.is_focused());
@@ -311,6 +381,11 @@ mod tests {
         assert_eq!(guard.key("enter", modifier::ALT, false, after(800)), QuestionKey::Ignored);
         assert_eq!(guard.key("a", modifier::ALT, false, after(800)), QuestionKey::Allow);
 
+        // A change (new text, a move, a new size) starts the grace time again.
+        guard.changed(after(1_000));
+        assert_eq!(guard.key("a", modifier::ALT, false, after(1_500)), QuestionKey::Ignored);
+        assert_eq!(guard.key("a", modifier::ALT, false, after(1_750)), QuestionKey::Allow);
+
         // Alt held since before the focus: no Alt+A until Alt was released.
         guard.focused(start, modifier::ALT);
         assert_eq!(guard.key("a", modifier::ALT, false, after(2_000)), QuestionKey::Ignored);
@@ -319,8 +394,45 @@ mod tests {
         guard.blurred();
         assert!(!guard.is_focused());
         assert_eq!(guard.key("escape", 0, false, after(3_000)), QuestionKey::Ignored);
+
+        // A longer grace time (tests on a desktop) holds the keys longer.
+        let mut slow = AnswerGuard::new(Duration::from_secs(3));
+        slow.changed(start);
+        slow.focused(start, 0);
+        assert_eq!(slow.key("enter", 0, false, after(2_000)), QuestionKey::Ignored);
+        assert_eq!(slow.key("enter", 0, false, after(3_000)), QuestionKey::Deny);
     }
 
+    /// A click on *Allow* answers only when its press came the grace time after the bar last
+    /// appeared or changed, and nothing changed before the release. No focus is needed.
+    #[test]
+    fn a_click_allows_only_when_the_bar_stood_still() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut guard = AnswerGuard::new(KEY_GRACE);
+        guard.allow_pressed(after(5_000));
+        assert!(!guard.allow_clicked(), "never seen: no click counts");
+        guard.changed(start);
+        guard.allow_pressed(after(100));
+        assert!(!guard.allow_clicked(), "right after it appeared");
+        guard.allow_pressed(after(800));
+        assert!(guard.allow_clicked(), "after the grace time");
+        assert!(!guard.allow_clicked(), "one click, one answer");
+        guard.allow_pressed(after(900));
+        guard.changed(after(950));
+        assert!(!guard.allow_clicked(), "the text changed under the pointer");
+        guard.allow_pressed(after(1_000));
+        assert!(!guard.allow_clicked(), "right after the change");
+        guard.allow_pressed(after(1_700));
+        assert!(guard.allow_clicked());
+    }
+
+    #[test]
+    fn the_status_bar_counts_questions_not_shown() {
+        assert_eq!(waiting_text(0), "");
+        assert_eq!(waiting_text(1), "1 clipboard question waiting");
+        assert_eq!(waiting_text(3), "3 clipboard questions waiting");
+    }
     /// The question names the notebook and, when known, the command that was running, never
     /// as the one that asked.
     #[test]

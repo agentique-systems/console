@@ -943,7 +943,9 @@ fn clipboard_bar(
     window: WindowHandle<RootView>,
     cx: &VisualTestContext,
 ) -> Option<Entity<ClipboardBar>> {
-    window.read_with(cx, |root, _| root.clipboard_bar().cloned()).expect("open")
+    window
+        .read_with(cx, |root, _| root.clipboard_bars().next().map(|(_, bar)| bar.clone()))
+        .expect("open")
 }
 
 /// Spec §12.2: the question is a bar in the notebook's pane that never takes the keyboard
@@ -965,10 +967,12 @@ fn a_clipboard_question_never_takes_the_focus_and_type_ahead_never_answers(
     daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
     settle(&mut cx, &daemon);
     assert_eq!(focus(&pane, &mut cx), (false, true), "the live cell has the keyboard");
+    let live = painted(&mut cx, live_screen_id(run));
     cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
 
     daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "secret\u{1b}[2J", true)));
     settle(&mut cx, &daemon);
+    assert_eq!(painted(&mut cx, live_screen_id(run)), live, "the bar lies over: no row moves");
     painted(&mut cx, bar_id::BAR.to_owned());
     painted(&mut cx, bar_id::TEXT.to_owned());
     painted(&mut cx, bar_id::ALLOW.to_owned());
@@ -1072,4 +1076,113 @@ fn the_focused_question_answers_only_deliberate_keys(cx: &mut TestAppContext) {
     settle(&mut cx, &daemon);
     assert_eq!(clip_answers(&daemon), [false, true, false]);
     assert_eq!(clipboard_text(&cx).as_deref(), Some("two"));
+}
+
+/// Spec §12.2: a click on *Allow* answers only when the bar stood still for the grace time:
+/// not right after it appeared, not right after its text changed. A click on the bar never
+/// moves the keyboard focus, and Alt+A without a deliberate focus goes to the program.
+#[gpui::test]
+fn a_click_allows_only_after_the_bar_stood_still(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let (cell, run) = (CellId::new(), RunId::new());
+    let kernel = daemon.lock().kernel.id;
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> ")]));
+    daemon
+        .change(|d| d.append_command(cell, run, kernel, "python".into(), RunOrigin::User).unwrap());
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "one", true)));
+    settle(&mut cx, &daemon);
+    let allow = painted(&mut cx, bar_id::ALLOW.to_owned());
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "right after it appeared");
+    assert_eq!(focus(&pane, &mut cx), (false, true), "a click moves no focus");
+    let headline = painted(&mut cx, bar_id::HEADLINE.to_owned());
+    cx.simulate_click(headline.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true), "not even to the bar");
+
+    // New text starts the grace time again.
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "two", true)));
+    settle(&mut cx, &daemon);
+    let allow = painted(&mut cx, bar_id::ALLOW.to_owned());
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "right after the text changed");
+
+    // Alt+A without a deliberate focus is the program's.
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_keystrokes("alt-a");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new());
+
+    // The bar stood still: a click on Allow allows.
+    cx.simulate_click(allow.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [true]);
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("before"), "nothing on its own answer");
+    assert!(clipboard_bar(window, &cx).is_none());
+}
+
+/// Spec §12.2, §3.1: Ctrl+Shift+F6 from a running program moves the focus to the question and
+/// answers nothing; Alt+A after the grace time allows. With no question it is the program's.
+#[gpui::test]
+fn ctrl_shift_f6_reaches_the_question_from_a_running_program(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let (cell, run) = (CellId::new(), RunId::new());
+    let kernel = daemon.lock().kernel.id;
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> ")]));
+    daemon
+        .change(|d| d.append_command(cell, run, kernel, "python".into(), RunOrigin::User).unwrap());
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+    // Presses of F6 the program got.
+    let inputs = |daemon: &Daemon| {
+        daemon
+            .received()
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    DaemonRequest::Input { run: to, event: InputEvent::Key(key) }
+                        if *to == run
+                            && key.key == Key::Function(6)
+                            && key.action == KeyAction::Press
+                )
+            })
+            .count()
+    };
+    let before = inputs(&daemon);
+    cx.simulate_keystrokes("ctrl-shift-f6");
+    settle(&mut cx, &daemon);
+    assert!(inputs(&daemon) > before, "no question: the key is the program's");
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "live", true)));
+    settle(&mut cx, &daemon);
+    let before = inputs(&daemon);
+    cx.simulate_keystrokes("ctrl-shift-f6");
+    settle(&mut cx, &daemon);
+    let bar = clipboard_bar(window, &cx).expect("a bar");
+    assert!(cx.update(|window, cx| bar.read(cx).focus_handle(cx).is_focused(window)));
+    assert_eq!(inputs(&daemon), before, "the program got nothing");
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "moving the focus answers nothing");
+    cx.simulate_keystrokes("alt-a");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "within the grace time");
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_keystrokes("alt-a");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [true]);
+    assert_eq!(focus(&pane, &mut cx), (false, true), "the focus goes back to the program");
 }

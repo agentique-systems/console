@@ -9,14 +9,17 @@
 #   S  side by side: Ctrl+Shift+N, "Git Bash": a second notebook to the right of PowerShell; a
 #      command runs in each; Alt+Left / Alt+Right move the focus between them.
 #   C  a program's clipboard write (spec §12.2, OSC 52): a PowerShell one-liner asks first in a
-#      bar in its pane that takes no focus; Alt+A and a command typed ahead go to the editor and
-#      answer nothing; Shift+F6 reaches the bar, Tab and Enter deny, and the kernel session asks
-#      no more; a Git Bash printf asks, Alt+A on the reached bar allows it once for the kernel
-#      session, the window writes the text, and the next write goes without asking. The
-#      builder's clipboard is read back after each step.
+#      bar over its pane that takes no focus; Alt+A and a command typed ahead go to the editor
+#      and answer nothing; Shift+F6 reaches the bar, Tab and Enter deny, and the kernel session
+#      asks no more; a Git Bash printf asks, a click on Allow within the grace time answers
+#      nothing and moves no focus, one after it allows once for the kernel session, the window
+#      writes the text, and the next write goes without asking. The builder's clipboard is read
+#      back after each step.
 #   R  resize by keyboard: Alt+Shift+Right widens the focused pane.
 #   M  Scenario M: `exit` in PowerShell, then Restart kernel (the notebook's menu): a "Kernel
 #      restarted" cell, execution numbers from 1, the last working directory, earlier cells kept.
+#   C2 the restarted kernel asks again from a command that keeps running: Ctrl+Shift+F6 from
+#      its live cell reaches the question, Alt+A allows.
 #   L  Scenario L: a second view shows the Git Bash notebook too; closing the first view lists
 #      PowerShell as exclusive (Keep running / End) and Git Bash as unaffected; Keep running
 #      leaves PowerShell detached.
@@ -36,6 +39,9 @@ param(
   [Parameter(Mandatory = $true)] [string] $Out
 )
 $ErrorActionPreference = 'Stop'
+# The clipboard question's grace time in this run, in milliseconds (console --clipboard-grace-ms;
+# the product's is 750): long enough that a click right after the question appears lands within it.
+$ClipboardGrace = 3000
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
@@ -226,7 +232,8 @@ $script:launches = 0
 function StartConsole {
   $script:launches += 1
   $launcher = Join-Path $Out "launch-$($script:launches).cmd"
-  $line = 'start "" "' + $Exe + '" --channel ' + $Channel + ' --data-dir "' + $DataDir + '"'
+  # A longer grace time for the clipboard question, so that a click can land within it.
+  $line = 'start "" "' + $Exe + '" --channel ' + $Channel + ' --data-dir "' + $DataDir + '" --clipboard-grace-ms ' + $ClipboardGrace
   $cache = if ($env:CONSOLE_DEV_CACHE) { 'set "CONSOLE_DEV_CACHE=' + $env:CONSOLE_DEV_CACHE + '"' + "`r`n" } else { '' }
   # The window's own log (GPUI's accessibility activation among it), dumped on a failure.
   $guiLog = Join-Path (Join-Path $Out 'logs') "console-gui-$($script:launches).log"
@@ -369,9 +376,10 @@ Shot 'w-1-side-by-side'
 
 # ---- C: a program's clipboard write (OSC 52), asked once per kernel session -----------------------
 # The builder's clipboard only: this script never runs on a developer's PC.
-# The question is a bar in the notebook's pane that never takes the focus (spec §12.2): keys
-# typed while it shows go where they went; it is reached on purpose with F6 / Shift+F6, then
-# Enter or Escape denies and only Alt+A (or a click) allows.
+# The question is a bar over the bottom of its notebook's pane that never takes the focus, not
+# even on a click (spec §12.2): keys typed while it shows go where they went. F6 / Shift+F6
+# reach it on purpose; then Enter or Escape denies and Alt+A allows. A click on Allow counts
+# only once the bar stood still for its grace time (here $ClipboardGrace, see StartConsole).
 function ClipboardText {
   try { return ([string](Get-Clipboard -Raw)).TrimEnd("`r", "`n") } catch { return "(unreadable: $_)" }
 }
@@ -383,15 +391,15 @@ function QuestionFocused {
   $bar = ById 'console.clipboard-question'
   return ($null -ne $bar) -and $bar.Current.HasKeyboardFocus
 }
-# Moves the focus region by region (Shift+F6) until the question has it, then waits out the
-# question's key grace time.
+# Moves the focus region by region (Shift+F6) until a question has it, then waits out the
+# question's grace time.
 function FocusQuestion {
   for ($i = 0; $i -lt 6 -and -not (QuestionFocused); $i++) {
     Keys '+{F6}'
     Start-Sleep -Milliseconds 300
   }
   $focused = [bool](QuestionFocused)
-  Start-Sleep -Milliseconds 1200
+  Start-Sleep -Milliseconds ($ClipboardGrace + 500)
   return $focused
 }
 Set-Clipboard -Value 'ck-sentinel'
@@ -437,15 +445,20 @@ Keys '%{RIGHT}'
 TypeText $bashWrite
 Keys '{ENTER}'
 $askedBash = WaitFor { if ((QuestionPart 'text') -match 'ck-clip-allow') { ById 'console.clipboard-question' } } 30
+$seen = Get-Date
 Check 'C' 'a Git Bash printf asks first' ($null -ne $askedBash) "$(QuestionPart 'headline') | $(QuestionPart 'text')"
-Check 'C' 'still nothing written' ((ClipboardText) -eq 'ck-sentinel') "$(ClipboardText)"
+# A click within the grace time: nothing answers, and the focus stays in the editor.
+[void](ClickId 'console.clipboard-question.allow')
+$clickedAfter = ((Get-Date) - $seen).TotalMilliseconds
+Start-Sleep -Seconds 1
+Check 'C' 'a click on Allow within the grace time answers nothing' (($null -ne (ById 'console.clipboard-question')) -and (ClipboardText) -eq 'ck-sentinel') "clicked $([int]$clickedAfter) ms after the bar was seen; $(ClipboardText)"
+Check 'C' 'a click on the bar moves no focus' ([bool](EditorFocusedIn $bash))
 Shot 'c-2-asked'
-Check 'C' 'Shift+F6 reaches the question again' (FocusQuestion)
-Keys '%a'
+Start-Sleep -Milliseconds ($ClipboardGrace + 500)
+[void](ClickId 'console.clipboard-question.allow')
 $allowed = WaitFor { if ((ClipboardText) -eq 'ck-clip-allow') { $true } } 10
-Check 'C' 'Alt+A allows it once: the window writes the text' ([bool]$allowed) "$(ClipboardText)"
+Check 'C' 'a click on Allow after the grace time allows it once: the window writes the text' ([bool]$allowed) "$(ClipboardText)"
 Check 'C' 'the question is closed' ($null -eq (ById 'console.clipboard-question'))
-Keys '%{RIGHT}'
 [void](WaitFor { EditorFocusedIn $bash } 10)
 TypeText ($bashWrite -replace 'ck-clip-allow', 'ck-clip-second')
 Keys '{ENTER}'
@@ -486,6 +499,29 @@ $dir = if ($where) { WaitFor { $o = OutputIn $pwsh $where.Cell; if ($o -and $o.C
 Check 'M' 'the new kernel starts in the last working directory' ($null -ne $dir) "$(if ($where) { OutputIn $pwsh $where.Cell })"
 Check 'M' 'earlier cells and runs remain' ($null -ne (HeaderIn $pwsh '$PSVersionTable.PSVersion.Major'))
 Shot 'm-3-after'
+
+# ---- C2: the question from a running program (Ctrl+Shift+F6), in the restarted kernel ------------
+# The restarted PowerShell is a new kernel session: it asks again. Its write comes from a
+# command that keeps running (it waits for a line), so the live cell has the keyboard.
+Set-Clipboard -Value 'ck-sentinel'
+$liveWrite = "[Console]::Out.Write([char]27 + ']52;c;' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('ck-clip-live')) + [char]7); [void][Console]::ReadLine()"
+[void](WaitFor { EditorFocusedIn $pwsh } 10)
+TypeText $liveWrite
+Keys '{ENTER}'
+$askedLive = WaitFor { if ((QuestionPart 'text') -match 'ck-clip-live') { ById 'console.clipboard-question' } } 30
+Check 'C2' 'the restarted kernel session asks again' ($null -ne $askedLive) "$(QuestionPart 'headline') | $(QuestionPart 'text')"
+Check 'C2' 'the running program keeps the keyboard' ((-not (EditorFocusedIn $pwsh)) -and -not (QuestionFocused))
+Keys '^+{F6}'
+Check 'C2' 'Ctrl+Shift+F6 from the running program reaches the question' ([bool](WaitFor { if (QuestionFocused) { $true } } 5))
+Check 'C2' 'and answers nothing' (($null -ne (ById 'console.clipboard-question')) -and (ClipboardText) -eq 'ck-sentinel') "$(ClipboardText)"
+Start-Sleep -Milliseconds ($ClipboardGrace + 500)
+Keys '%a'
+$allowedLive = WaitFor { if ((ClipboardText) -eq 'ck-clip-live') { $true } } 10
+Check 'C2' 'Alt+A then allows: the window writes the text' ([bool]$allowedLive) "$(ClipboardText)"
+Shot 'c2-allowed'
+# The program still waits for its line: give it one.
+Keys '{ENTER}'
+Check 'C2' 'the program gets its line and ends; the editor has the keyboard again' ([bool](WaitFor { EditorFocusedIn $pwsh } 20))
 
 # ---- L: close a view ------------------------------------------------------------------------------
 $workspaceItem = Matching $script:win '^console\.sidebar\.workspace\.[0-9a-f-]+$' | Select-Object -First 1

@@ -5,10 +5,12 @@
 //!
 //! What it checks: two notebooks side by side (PowerShell and Git Bash, created from the "New
 //! notebook" dialog), a program's clipboard write (spec §12.2: the question's bar that takes
-//! no focus, type-ahead that answers nothing, Shift+F6 to it, Tab and Enter deny, Alt+A allows
-//! once for the kernel session, the builder's clipboard read back), resizing by keyboard,
-//! Scenario M (`exit`, then *Restart kernel*: the
-//! "Kernel restarted" cell, execution numbers from 1, the last working directory), Scenario L
+//! no focus, type-ahead that answers nothing, Shift+F6 to it, Tab and Enter deny, a click on
+//! Allow within the grace time answers nothing and one after it allows once for the kernel
+//! session, the builder's clipboard read back), resizing by keyboard, Scenario M (`exit`, then
+//! *Restart kernel*: the "Kernel restarted" cell, execution numbers from 1, the last working
+//! directory; the new kernel session asks again and Ctrl+Shift+F6 from its running program
+//! reaches the question, Alt+A allows), Scenario L
 //! (closing a view with an exclusive and a shared kernel: the dialog lists them, *Keep running*
 //! leaves the exclusive one detached), and a GUI restart that restores the layout and the
 //! focused pane. Screenshots of each step are saved.

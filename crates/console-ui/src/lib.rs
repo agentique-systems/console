@@ -65,6 +65,7 @@ pub mod workbench;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use console_protocol::Channel;
 use gpui::{
@@ -136,6 +137,10 @@ pub struct AppOptions {
     /// Where the window keeps its own cache of the workbench, shown before the daemon answers
     /// (spec §10.4): a directory private to the user, which must exist. `None`: no cache.
     pub cache_dir: Option<PathBuf>,
+    /// How long a clipboard question takes no answer after it appeared, changed, or got the
+    /// focus (spec §12.2): [`clipboard::KEY_GRACE`], or longer for tests on a desktop that
+    /// must click within it; a shorter value counts as [`clipboard::KEY_GRACE`].
+    pub clipboard_grace: Duration,
 }
 
 impl Default for AppOptions {
@@ -149,6 +154,7 @@ impl Default for AppOptions {
             daemon: DaemonLaunch::Offline,
             data_dir: None,
             cache_dir: None,
+            clipboard_grace: clipboard::KEY_GRACE,
         }
     }
 }
@@ -293,6 +299,7 @@ pub fn open_main_window(
 ) -> Result<WindowHandle<RootView>, RunError> {
     let channel = options.channel.clone();
     let cache_dir = options.cache_dir.clone();
+    let clipboard_grace = options.clipboard_grace;
     let window_options = main_window_options(cx, options)?;
     init(cx);
     cx.open_window(window_options, |window, cx| {
@@ -301,7 +308,7 @@ pub fn open_main_window(
         window.set_window_title(WINDOW_TITLE);
         let connection =
             connector.map(|connector| cx.new(|cx| DaemonConnection::new(connector, cx)));
-        cx.new(|cx| RootView::new(channel, connection, cache_dir, window, cx))
+        cx.new(|cx| RootView::new(channel, connection, cache_dir, clipboard_grace, window, cx))
     })
     .map_err(|error| RunError::OpenWindow(error.into()))
 }

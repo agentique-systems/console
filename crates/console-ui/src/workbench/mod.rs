@@ -21,8 +21,10 @@
 //! downwards with a new notebook; Ctrl+Shift+N asks for the new notebook's profile;
 //! Ctrl+Shift+W closes the pane; Alt+Shift+M maximizes or restores it; Alt+Shift+U and
 //! Alt+Shift+Y undo and redo layout changes; Ctrl+Shift+E focuses the sidebar; F6 and Shift+F6
-//! move between the sidebar, an open clipboard question, and the panes (spec §8.5 focus order).
-//! None of them applies while a dialog is open or passthrough is on (spec §8.3).
+//! move between the sidebar, the panes, and their open clipboard questions (spec §8.5 focus
+//! order); Ctrl+Shift+F6, also from a running program, moves the focus to the focused pane's
+//! clipboard question (spec §12.2). None of them applies while a dialog is open or passthrough
+//! is on (spec §8.3).
 
 pub mod cache;
 pub mod dialog;
@@ -104,8 +106,9 @@ actions!(
         FocusNextControl,
         /// Moves the focus to the previous control.
         FocusPreviousControl,
-        /// Moves the focus to the open clipboard question (spec §12.2), which never takes it
-        /// by itself; F6 reaches it too.
+        /// Moves the focus to the focused pane's clipboard question, else the first one shown
+        /// (spec §12.2), which never takes it by itself. It answers nothing; F6 reaches the
+        /// questions too.
         AnswerClipboardQuestion,
     ]
 );
@@ -173,6 +176,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-shift-up", ResizePaneUp, workbench),
         KeyBinding::new("alt-shift-down", ResizePaneDown, workbench),
         KeyBinding::new("ctrl-shift-e", FocusSidebar, workbench),
+        // Spec §3.1: Ctrl+Shift for the application's chords during live input.
+        KeyBinding::new("ctrl-shift-f6", AnswerClipboardQuestion, workbench),
         KeyBinding::new("f6", NextRegion, regions),
         KeyBinding::new("shift-f6", PreviousRegion, regions),
         KeyBinding::new("tab", FocusNextControl, controls),

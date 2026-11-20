@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
 use console_domain::document::{Document, SystemNotice};
 use console_domain::env::ExecEnv;
 use console_domain::ids::{
@@ -33,9 +34,10 @@ use console_ui::daemon::{
 };
 use console_ui::notebook::{NotebookPane, PaneAction, pane_action_id, pane_id, pane_node_id};
 use console_ui::workbench::dialog::{action_button_id, view_button_id};
-use console_ui::workbench::{dialog_id, toast_id};
+use console_ui::workbench::{SidebarItem, dialog_id, toast_id};
 use console_ui::{
-    AppOptions, CACHE_DELAY, RootView, ShellText, divider_id, open_main_window, sidebar_button_id,
+    AppOptions, CACHE_DELAY, RootView, ShellText, a11y_id, divider_id, open_main_window,
+    sidebar_button_id, sidebar_item_id,
 };
 use gpui::{
     Bounds, Entity, Focusable, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext,
@@ -862,4 +864,59 @@ fn a_restarted_window_shows_its_cached_layout_before_the_daemon_answers(app: &mu
 
 fn cache_written(dir: &Path) -> bool {
     dir.join(console_ui::workbench::cache::CACHE_FILE).is_file()
+}
+
+/// Spec §12.2: every pane of the shown view whose notebook's kernel session asks shows its own
+/// clipboard question. A question whose notebook no shown pane displays shows no bar; the
+/// status bar counts it and the sidebar marks the views that show it; showing such a view
+/// shows its bar.
+#[gpui::test]
+fn a_question_is_shown_in_each_pane_of_its_notebook_and_marked_elsewhere(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let main = daemon.lock().workbench.views[0].id;
+    let first = daemon.lock().workbench.surfaces[0].id;
+    let bash = daemon.surface(1, true);
+    let side = daemon.view(workspace, "Side", &[bash, first]);
+    let (window, mut cx) = open(cx, &daemon);
+    assert_eq!(active_view(window, &cx), main);
+    let ask = |surface: SurfaceId, text: &str| {
+        let kernel = daemon.live_kernel(surface).expect("a live kernel").id;
+        let write =
+            ClipboardWrite { run: None, clipboard: true, primary: false, text: text.into() };
+        DaemonEvent::Clipboard(ClipboardRequest {
+            kernel_session: kernel,
+            surface,
+            write,
+            ask: true,
+        })
+    };
+    let bars = |window: WindowHandle<RootView>, cx: &VisualTestContext| {
+        window.read_with(cx, |root, _| root.clipboard_bars().count()).expect("open")
+    };
+
+    daemon.say(ask(bash, "from bash"));
+    settle(&mut cx, &daemon);
+    assert_eq!(bars(window, &cx), 0, "no pane of the shown view displays it");
+    let text = shown(window, &cx);
+    assert_eq!(text.clipboard, "1 clipboard question waiting");
+    painted(&mut cx, a11y_id::CLIPBOARD.to_owned());
+    let marked: Vec<&String> = text.sidebar.iter().filter(|l| l.contains("clipboard")).collect();
+    assert_eq!(marked.len(), 1, "{:?}", text.sidebar);
+    assert!(marked[0].starts_with("Side"), "{marked:?}");
+
+    // Showing the view shows the question in the pane of its notebook.
+    click(&mut cx, sidebar_item_id(SidebarItem::View(side)));
+    settle(&mut cx, &daemon);
+    assert_eq!(active_view(window, &cx), side);
+    assert_eq!(bars(window, &cx), 1);
+    let text = shown(window, &cx);
+    assert_eq!(text.clipboard, "");
+    assert!(!text.sidebar.iter().any(|l| l.contains("clipboard")), "{:?}", text.sidebar);
+
+    // A question of the other notebook: each pane shows its own.
+    daemon.say(ask(first, "from pwsh"));
+    settle(&mut cx, &daemon);
+    assert_eq!(bars(window, &cx), 2);
+    assert_eq!(shown(window, &cx).clipboard, "");
 }

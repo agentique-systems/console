@@ -366,8 +366,8 @@ pub struct NotebookPane {
     renders: u64,
     /// The timer that lets held output streams be asked again.
     fetch_retry: Option<Task<()>>,
-    /// The clipboard question about this notebook's kernel session, shown below the header
-    /// (spec §12.2); the window decides which pane shows it.
+    /// The clipboard question about this notebook's kernel session, laid over the bottom of
+    /// the output (spec §12.2).
     clipboard_bar: Option<Entity<ClipboardBar>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -431,7 +431,8 @@ impl NotebookPane {
         self.model.placement().map(|placement| placement.surface.id)
     }
 
-    /// Shows the clipboard question's bar below the header, or none. It takes no focus.
+    /// Shows the clipboard question's bar over the bottom of the output, or none. It takes no
+    /// focus and moves no row.
     pub fn set_clipboard_bar(&mut self, bar: Option<Entity<ClipboardBar>>, cx: &mut Context<Self>) {
         if self.clipboard_bar != bar {
             self.clipboard_bar = bar;
@@ -1104,7 +1105,13 @@ impl Render for NotebookPane {
                 cx.listener(|pane, event: &ScrollEvent, _window, cx| pane.on_scroll(event, cx)),
             )
             .child(measure)
-            .child(body);
+            .child(body)
+            // The clipboard question lies over the bottom of the output: no row moves.
+            .children(
+                self.clipboard_bar
+                    .clone()
+                    .map(|bar| div().absolute().left_0().right_0().bottom_0().child(bar)),
+            );
 
         let pane = self.pane_id();
         let node_id: SharedString = match pane {
@@ -1149,7 +1156,6 @@ impl Render for NotebookPane {
                     .child(pane_header_element(&header))
                     .children(buttons),
             )
-            .children(self.clipboard_bar.clone())
             .child(body)
             .child(
                 identified(pane_id::EDITOR)

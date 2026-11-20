@@ -1,14 +1,20 @@
-//! The clipboard question as a bar in the pane of the kernel session's notebook (spec §12.2,
-//! §8.5): non-modal, never focused by itself, answered by a click, or from the keyboard once a
-//! user moved the focus to it on purpose ([`super::KeyGuard`]).
+//! The clipboard question as a bar laid over the bottom of a notebook pane's output (spec
+//! §12.2, §8.5): non-modal, moving no row, never focused by itself (not even by a click),
+//! answered by a click on its buttons, or from the keyboard once a user moved the focus to it
+//! on purpose. [`super::AnswerGuard`] decides which keys and clicks count.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
 
 use console_domain::ids::KernelSessionId;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight, KeyDownEvent,
-    ModifiersChangedEvent, Role, SharedString, Subscription, Window, div, prelude::*, rgb,
+    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, Pixels, Role, SharedString, Subscription, Window, canvas,
+    div, prelude::*, px, rgb,
 };
 
-use super::{KeyGuard, QuestionKey, modifier};
+use super::{AnswerGuard, QuestionKey, modifier};
 use crate::terminal::default_terminal_font;
 
 /// Stable ids of the bar's elements: GPUI element id, accessibility id, and debug selector.
@@ -31,6 +37,10 @@ pub const CONTEXT: &str = "ClipboardQuestion";
 /// The label of the frame around the text.
 pub const TEXT_LABEL: &str = "Text from the program";
 
+/// What the bar tells assistive technology besides its question.
+pub const DESCRIPTION: &str = "F6, or Ctrl+Shift+F6 from a running program, moves the focus \
+                               here. Then Enter or Escape denies and Alt+A allows.";
+
 /// The answer the user gave in the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardAnswer {
@@ -47,7 +57,10 @@ pub struct ClipboardBar {
     preview: String,
     font: Font,
     focus: FocusHandle,
-    guard: KeyGuard,
+    /// Shared with the element that watches where the bar is painted.
+    guard: Rc<RefCell<AnswerGuard>>,
+    /// Where the bar was painted last.
+    painted: Rc<Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -74,29 +87,29 @@ fn bits(modifiers: &gpui::Modifiers) -> u8 {
 
 impl ClipboardBar {
     /// The question about `kernel`'s write: `headline` ([`super::headline`]) and `preview`
-    /// ([`super::preview`]). It takes no focus.
+    /// ([`super::preview`]), with this grace time ([`AnswerGuard::new`]). It takes no focus.
     #[must_use]
     pub fn new(
         kernel: KernelSessionId,
         headline: String,
         preview: String,
+        grace: Duration,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        let subscriptions = vec![
-            cx.on_focus(&focus, window, |bar, window, cx| {
-                bar.guard.focused(cx.background_executor().now(), bits(&window.modifiers()));
-            }),
-            cx.on_blur(&focus, window, |bar, _, _| bar.guard.blurred()),
-        ];
+        let guard = Rc::new(RefCell::new(AnswerGuard::new(grace)));
+        let subscriptions = vec![cx.on_blur(&focus, window, |bar, _, _| {
+            bar.guard.borrow_mut().blurred();
+        })];
         Self {
             kernel,
             headline,
             preview,
             font: default_terminal_font(cx),
             focus,
-            guard: KeyGuard::default(),
+            guard,
+            painted: Rc::new(Cell::new(None)),
             _subscriptions: subscriptions,
         }
     }
@@ -119,13 +132,31 @@ impl ClipboardBar {
         &self.preview
     }
 
-    /// A newer write of the same kernel session asks instead.
+    /// A newer write of the same kernel session asks instead: new text starts the grace time
+    /// again.
     pub fn set_text(&mut self, headline: String, preview: String, cx: &mut Context<Self>) {
         if self.headline != headline || self.preview != preview {
             self.headline = headline;
             self.preview = preview;
+            self.guard.borrow_mut().changed(cx.background_executor().now());
             cx.notify();
         }
+    }
+
+    /// The bar is shown again after it was not (its pane was hidden): the grace time starts
+    /// again.
+    pub fn reappeared(&self, cx: &App) {
+        self.guard.borrow_mut().changed(cx.background_executor().now());
+    }
+
+    /// A deliberate step of the user (F6, the action *Answer clipboard question*,
+    /// Ctrl+Shift+F6) gives the bar the keyboard focus. Only then do keys answer, after the
+    /// grace time.
+    pub fn focus_deliberately(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.guard.borrow_mut().focused(now, bits(&window.modifiers()));
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     fn answer(&mut self, allow: bool, cx: &mut Context<Self>) {
@@ -137,16 +168,25 @@ impl ClipboardBar {
         cx.stop_propagation();
         let now = cx.background_executor().now();
         let modifiers = bits(&event.keystroke.modifiers);
-        // A key that reaches the bar before its focus listener ran (the focus moved within
-        // this frame) answers nothing and starts the grace time.
-        if !self.guard.is_focused() {
-            self.guard.focused(now, modifiers);
-            return;
-        }
-        match self.guard.key(&event.keystroke.key, modifiers, event.is_held, now) {
+        let answer = self.guard.borrow().key(&event.keystroke.key, modifiers, event.is_held, now);
+        match answer {
             QuestionKey::Deny => self.answer(false, cx),
             QuestionKey::Allow => self.answer(true, cx),
             QuestionKey::Ignored => {}
+        }
+    }
+
+    /// The left button went down on *Allow*.
+    fn allow_pressed(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.guard.borrow_mut().allow_pressed(now);
+    }
+
+    /// The left button came up on *Allow* after going down there.
+    fn allow_clicked(&mut self, cx: &mut Context<Self>) {
+        let counts = self.guard.borrow_mut().allow_clicked();
+        if counts {
+            self.answer(true, cx);
         }
     }
 }
@@ -160,6 +200,9 @@ mod color {
     pub const BOX: u32 = 0x11111b;
     pub const FOCUSED: u32 = 0x89b4fa;
 }
+
+/// The most the framed text takes, in logical pixels: a long text is cut, not the output.
+const TEXT_MAX_HEIGHT: f32 = 48.;
 
 fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
@@ -178,25 +221,48 @@ fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
 impl Render for ClipboardBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let name = format!("Clipboard question. {}", self.headline);
+        // Where the bar is painted: a new place or size starts the grace time again (the
+        // first one is the bar appearing).
+        let watch = {
+            let (guard, painted) = (Rc::clone(&self.guard), Rc::clone(&self.painted));
+            canvas(
+                move |bounds, _window, cx| {
+                    if painted.get() != Some(bounds) {
+                        painted.set(Some(bounds));
+                        guard.borrow_mut().changed(cx.background_executor().now());
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
         let deny = button(bar_id::DENY, "Deny")
             .on_click(cx.listener(|bar, _, _, cx| bar.answer(false, cx)));
         let allow = button(bar_id::ALLOW, "Allow once for this kernel session (Alt+A)")
             .aria_keyshortcuts("Alt+A")
-            .on_click(cx.listener(|bar, _, _, cx| bar.answer(true, cx)));
+            .on_mouse_down(MouseButton::Left, cx.listener(|bar, _, _, cx| bar.allow_pressed(cx)))
+            .on_click(cx.listener(|bar, _, _, cx| bar.allow_clicked(cx)));
         div()
             .id(bar_id::BAR)
             .accessibility_id(bar_id::BAR)
             .debug_selector(|| bar_id::BAR.to_owned())
             .role(Role::Alert)
             .aria_label(name)
-            .aria_description("Enter or Escape denies; Alt+A allows")
+            .aria_description(DESCRIPTION)
             .track_focus(&self.focus)
             .key_context(CONTEXT)
             .on_key_down(cx.listener(|bar, event: &KeyDownEvent, _, cx| bar.key_down(event, cx)))
             .on_modifiers_changed(cx.listener(|bar, event: &ModifiersChangedEvent, _, _| {
-                bar.guard.modifiers_changed(bits(&event.modifiers));
+                bar.guard.borrow_mut().modifiers_changed(bits(&event.modifiers));
             }))
-            .flex_none()
+            // A click never moves the keyboard focus, to the bar or behind it; the buttons
+            // still take their clicks. What is behind takes no click, only scrolling.
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .block_mouse_except_scroll()
+            .relative()
             .flex()
             .flex_col()
             .gap_1()
@@ -206,10 +272,12 @@ impl Render for ClipboardBar {
             .border_color(rgb(color::BORDER))
             .focus(|style| style.border_color(rgb(color::FOCUSED)))
             .text_color(rgb(color::TEXT))
+            .child(watch)
             .child(
                 div()
                     .id(bar_id::HEADLINE)
                     .accessibility_id(bar_id::HEADLINE)
+                    .debug_selector(|| bar_id::HEADLINE.to_owned())
                     .role(Role::Label)
                     .aria_value(self.headline.clone())
                     .font_weight(FontWeight::BOLD)
@@ -231,9 +299,10 @@ impl Render for ClipboardBar {
                     .child(
                         div()
                             .px_1()
+                            .max_h(px(TEXT_MAX_HEIGHT))
+                            .overflow_hidden()
                             .bg(rgb(color::BOX))
                             .font(self.font.clone())
-                            .overflow_hidden()
                             .child(self.preview.clone()),
                     ),
             )
