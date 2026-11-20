@@ -128,6 +128,32 @@ fn durable(plan: &Plan) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The output credit returned ahead of an acknowledgement (ADR-114).
+fn credits(plan: &Plan) -> Vec<u64> {
+    effects(plan)
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Host { request: HostRequest::Credit { credit }, .. } => Some(*credit),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The kinds of the plan's steps, in order.
+fn step_kinds(plan: &Plan) -> Vec<&'static str> {
+    plan.steps()
+        .iter()
+        .map(|step| match step {
+            Step::Append { .. } => "append",
+            Step::Write { .. } => "write",
+            Step::Commit(commit) if commit.is_empty() => "empty commit",
+            Step::Commit(_) => "commit",
+            Step::Effects(_) => "effects",
+            Step::Read(_) => "read",
+        })
+        .collect()
+}
+
 /// Index of the first step that is a commit holding a write `matches` finds, and of the first
 /// effect step holding a command `command` finds.
 fn step_of(plan: &Plan, matches: impl Fn(&Write) -> bool) -> Option<usize> {
@@ -455,28 +481,85 @@ fn unflushed_output_is_flushed_by_size_and_by_time() {
     };
     let start = at(4);
     let plan = notebook.host_event(kernel, 2, output(0), 1_000, start);
-    assert!(durable(&plan).is_empty());
+    assert!(durable(&plan).is_empty() && credits(&plan).is_empty(), "held in memory");
     assert_eq!(notebook.deadline(kernel), Some(start.mono + notebook.tunables().flush_interval));
     // Not yet due.
     assert!(notebook.tick(kernel, start).is_empty());
     let later = Now { mono: start.mono + Duration::from_secs(1), ..start };
     let plan = notebook.tick(kernel, later);
-    assert_eq!(durable(&plan), vec![(2, 1_000)]);
+    // ADR-114: the lines are written first and their credit returns then; the acknowledgement
+    // follows the commit.
+    assert_eq!(step_kinds(&plan), ["write", "effects", "commit", "effects"]);
+    assert_eq!((credits(&plan), durable(&plan)), (vec![1_000], vec![(2, 0)]));
     assert_eq!(notebook.deadline(kernel), None);
     // By size: at the flush threshold the lines go at once, unless the acknowledgement before
-    // them is still on its way (its commit is queued on the store thread); then they go as
-    // soon as it is carried out, with whatever arrived meanwhile.
+    // them is still on its way (its commit is queued on the store thread); then they are only
+    // written, their credit returns, and they are published as soon as that acknowledgement
+    // is carried out, with whatever arrived meanwhile.
     let big = notebook.tunables().flush_bytes;
     let plan = notebook.host_event(kernel, 3, output(1), big, at(5));
     assert!(durable(&plan).is_empty(), "the flush before is still on its way");
+    assert_eq!(step_kinds(&plan), ["append", "write", "effects"]);
+    assert_eq!(credits(&plan), vec![big], "written: out of memory, not durable");
     notebook.durable_carried_out(kernel);
     let due = notebook.deadline(kernel).expect("a flush is due");
     assert!(due <= at(5).mono, "due at once");
     let plan = notebook.tick(kernel, at(5));
-    assert_eq!(durable(&plan), vec![(3, big)]);
+    assert_eq!((credits(&plan), durable(&plan)), (vec![], vec![(3, 0)]), "acknowledged after");
+    assert_eq!(step_kinds(&plan), ["commit", "effects"]);
     notebook.durable_carried_out(kernel);
     let plan = notebook.host_event(kernel, 4, output(2), big, at(6));
-    assert_eq!(durable(&plan), vec![(4, big)], "with nothing on its way, at once");
+    assert_eq!(
+        step_kinds(&plan),
+        ["append", "write", "effects", "commit", "effects"],
+        "with nothing on its way, at once"
+    );
+    assert_eq!((credits(&plan), durable(&plan)), (vec![big], vec![(4, 0)]));
+    assert_eq!(commits(&plan)[0].acked, Some((kernel, 4)));
+}
+
+/// ADR-114: while acknowledgements wait for their commits, every flush size of output is
+/// written and its credit returned, so the host goes on within its window; nothing is
+/// acknowledged before the commit that holds it, and the next flush acknowledges everything
+/// written meanwhile.
+#[test]
+fn credit_returns_when_lines_are_written_and_acknowledgements_wait_for_their_commit() {
+    let (mut notebook, surface, _document) = notebook(KernelLevel::Raw);
+    let kernel = started(&mut notebook, surface);
+    let run = notebook.live(kernel).raw_run().unwrap();
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::RunStarted { run, at: Timestamp(3), cwd: None, type_ahead_discarded: 0 },
+        0,
+        at(3),
+    );
+    // The acknowledgement of message 1 stays on its way: its commit is queued.
+    let big = notebook.tunables().flush_bytes;
+    let mut returned = 0;
+    for seq in 2..10u64 {
+        let plan = notebook.host_event(
+            kernel,
+            seq,
+            HostEvent::Output {
+                stream: OutputStream::Run(run),
+                first_line: seq - 2,
+                lines: vec![line("x")],
+                at: Timestamp(4),
+            },
+            big / 2,
+            at(4),
+        );
+        assert!(durable(&plan).is_empty(), "message {seq} is not durable yet");
+        returned += credits(&plan).iter().sum::<u64>();
+        assert!(seq < 3 || returned >= (seq - 2) * big / 2, "credit returned as written");
+    }
+    assert_eq!(returned, 8 * big / 2);
+    notebook.durable_carried_out(kernel);
+    let plan = notebook.tick(kernel, at(4));
+    assert_eq!(durable(&plan), vec![(9, 0)], "one acknowledgement for everything written");
+    let commit = commits(&plan)[0];
+    assert_eq!((commit.publish, commit.acked), (Some(kernel), Some((kernel, 9))));
 }
 
 #[test]

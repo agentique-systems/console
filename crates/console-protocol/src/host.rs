@@ -372,8 +372,8 @@ impl Window {
         }
     }
 
-    /// `len` bytes were consumed (flushed to the store, written to the pseudoterminal). Returns
-    /// the grant to send back promptly: exactly the bytes consumed.
+    /// `len` bytes were consumed (written to the store's chunk files, written to the
+    /// pseudoterminal). Returns the grant to send back promptly: exactly the bytes consumed.
     pub fn consumed(&mut self, len: u64) -> u64 {
         let len = len.min(self.held);
         self.held -= len;
@@ -388,7 +388,8 @@ pub enum Consumption {
     /// the daemon already has (resent after a reconnect), a `clipboard_write` (passed on or
     /// dropped, never stored), an `input` the host drops.
     Now,
-    /// Once the daemon has flushed the lines of an `output` to its store (spec §10.2).
+    /// Once the daemon has written the lines of an `output` to their chunk files (not
+    /// necessarily durable, ADR-114; only `ack` says that, spec §10.2).
     WhenFlushed,
     /// Once the host has written an `input` to the pseudoterminal.
     WhenWritten,

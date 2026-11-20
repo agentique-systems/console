@@ -8,7 +8,8 @@
 //!   returned at once), and a gap is a protocol error ([`ReliableReceiver`]). The caller stores a
 //!   new message, then acknowledges it ([`Link::ack`]); spec §10.2: acknowledge after flush.
 //! * **Flow control.** The output window opens at [`Link::resume`]; `output` credit returns when
-//!   the caller says its lines are flushed ([`Link::consumed`]), `screen` credit at once. Input
+//!   the caller says its lines are written to their chunk files ([`Link::consumed`], ADR-114:
+//!   before they are durable, which only the acknowledgement says), `screen` credit at once. Input
 //!   is sent only within the host's window: with sequence numbers that continue from
 //!   `status.last_input_seq` ([`Link::input`]), or with the number the daemon's serving layer
 //!   assigned ([`Link::input_with_seq`], spec §4.6).
@@ -114,7 +115,7 @@ pub enum FromHost {
     /// [`Link::resume`] next.
     Status(HostStatus),
     /// A new reliable message: store it, then acknowledge `seq` ([`Link::ack`]) and, for
-    /// `output`, return `credit` once its lines are flushed ([`Link::consumed`]). `credit` is 0
+    /// `output`, return `credit` once its lines are written ([`Link::consumed`]). `credit` is 0
     /// for every other kind.
     Event {
         /// Its sequence number.
@@ -385,7 +386,8 @@ impl Link {
         Ok(())
     }
 
-    /// The lines of `output` messages worth `credit` bytes are flushed: return the credit.
+    /// The lines of `output` messages worth `credit` bytes are written to their chunk files and
+    /// out of the daemon's memory: return the credit.
     pub fn consumed(&mut self, credit: u64) {
         if let Some(window) = self.window.as_mut() {
             self.credit_to_return += window.consumed(credit);

@@ -360,7 +360,8 @@ Credit bounds data, never control, and is a **bounded window** per connection.
   program that reads no input.
 - **Window.** The first `credit` on a connection opens the window, at least the frame limit
   (`host::MIN_WINDOW`, 1 MiB): the daemon opens 1 MB for output and screens (its §10.3 budget
-  of unflushed output per kernel session, `DAEMON_UNFLUSHED_BUDGET`), the host 1 MiB for input
+  of output per kernel session held in its memory, not yet written to the store,
+  `DAEMON_UNFLUSHED_BUDGET`), the host 1 MiB for input
   (`HOST_INPUT_WINDOW`: the most unwritten input it holds). The host opens its window right
   after `status`, the daemon right after its `ack`.
 - **Returns.** Every later `credit` returns exactly the bytes the receiver has consumed since,
@@ -368,13 +369,24 @@ Credit bounds data, never control, and is a **bounded window** per connection.
   data beyond it, is a protocol error (`host::Credit`, `host::Window`).
 - **Consumed** means, per kind (`host::Consumption`, `host_data_consumption`,
   `input_consumption`):
-  - `output`: flushed to the store, or discarded as a duplicate resent after a reconnect;
+  - `output`: its lines written to their chunk files and out of the daemon's memory, not
+    necessarily durable yet (ADR-114), or discarded as a duplicate resent after a reconnect;
   - `screen`: applied to the relay's screen state, on receipt;
   - `clipboard_write`: on receipt (passed on or dropped, never stored);
   - `input`: written to the pseudoterminal, or dropped because its run is not running or its
     sequence number is not above the last applied.
 
   So screens and resent duplicates never wait for a flush, and never exhaust the window.
+- **Credit is not acknowledgement.** Returned `output` credit says only that the daemon no
+  longer holds the lines in memory; `ack` alone says they are durable, and it follows the store
+  commit that holds them (see "Reliability", spec §10.2). The host keeps every unacknowledged
+  message within its 8 MB whatever credit it has, and resends after a reconnect what was not
+  acknowledged. So under a flood the host runs a window ahead of the daemon's last write (which
+  may itself wait behind a store commit), not of its last commit, and stops reading the
+  pseudoterminal when either its credit or its 8 MB runs out. The daemon writes the lines of every 256 KB of `output` (the flush size, spec
+  §10.2) and before every flush, and returns their credit once they are written, at the latest
+  with the acknowledgement of the flush that publishes them (a commit for a new output cell or
+  a run event returns the credit of lines not written yet with its `ack`).
 - **Bounded and live.** Outstanding credit never exceeds the window, so the receiver never
   holds more than its budget; and a blocked sender always gets its whole window back, which
   fits any frame, so it never stalls forever (property test
@@ -388,4 +400,4 @@ Credit bounds data, never control, and is a **bounded window** per connection.
 - A host without credit stops reading the pseudoterminal (output is never dropped) and keeps
   only the latest screen state; a daemon without credit holds its input. A reliable control
   message still waits for the reliable messages before it (their order matters), which wait
-  only for credit the daemon returns as it flushes.
+  only for credit the daemon returns as it writes their lines.

@@ -62,6 +62,8 @@
 //! [`Client::subscribe_kernel_sessions`], …) decode their replies into the domain's types, and
 //! [`StreamMessage::decode`] does the same for what arrives on [`Client::events`] (spec §7.4).
 //! With feature `fake`, `fake::NotebookDaemon` serves one notebook in the test process.
+//! [`find::Find`] keeps one find in output (spec §3.8, F-019) over the pages of
+//! [`Client::search`].
 //!
 //! # The workbench
 //!
@@ -74,6 +76,7 @@ mod client;
 mod error;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+pub mod find;
 mod notebook;
 #[cfg(test)]
 mod notebook_tests;

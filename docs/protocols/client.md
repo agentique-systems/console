@@ -186,8 +186,11 @@ in output, including output no client has loaded (`console_domain::search`). Not
   present: every match up to and including `next` has been answered, `next` is after the
   request's `after`, and it is the position of the page's last match or a position after the
   end of every match answered. The client continues with `after = next` until a page comes
-  without `next`. Pages, not a stream: the daemon keeps no search state between requests, and
-  every page fits a frame (4,096 matches are under 400 KiB).
+  without `next`. Pages, not a stream: every page fits a frame (4,096 matches are under
+  400 KiB), and the daemon keeps no search state between requests, apart from which search of
+  a scope is the newest on a connection: a page still waiting when the same connection sends a
+  newer search of the same scope is answered `BUSY` (it was replaced, not failed). A client
+  that still wants that page asks for it again; one that moved on ignores the answer.
 - *Where a search resumes.* `after` is the position of a match received or a `next`. The search
   resumes there as a search of the whole line would (`SearchQuery::resume_after`): when the
   text matches at `after`, at `after` plus the length of that match; otherwise at the character
