@@ -362,6 +362,7 @@ impl Chunk {
     }
 
     fn add_frames(&mut self, frames: &[FrameAt], chain: u32) {
+        self.frames.reserve_exact(frames.len());
         for frame in frames {
             self.frames.push(Frame { first: self.lines, lines: frame.lines, table: frame.table });
             self.lines += frame.lines;
@@ -380,6 +381,9 @@ impl Chunk {
     pub(crate) fn extend(&mut self, more: &[u8]) -> Result<(), &'static str> {
         let chain = self.chain.ok_or("a chunk of version 1 never grows")?;
         let old = self.bytes.len();
+        // Exactly what is added: a growing chunk must not hold twice its bytes (the cache
+        // counts what it holds, `held_bytes`).
+        self.bytes.reserve_exact(more.len());
         self.bytes.extend_from_slice(more);
         match parse_frames(&self.bytes, old, chain) {
             Ok((frames, chain)) => {
@@ -408,9 +412,9 @@ impl Chunk {
         self.bytes.len()
     }
 
-    /// Memory the parsed chunk takes: its bytes and its frame table.
+    /// Memory the parsed chunk takes: the capacity of its bytes and of its frame table.
     pub(crate) fn held_bytes(&self) -> usize {
-        self.bytes.len() + self.frames.len() * std::mem::size_of::<Frame>()
+        self.bytes.capacity() + self.frames.capacity() * std::mem::size_of::<Frame>()
     }
 
     /// Decodes line `i` of the chunk (0-based within the chunk) and checks it as the domain

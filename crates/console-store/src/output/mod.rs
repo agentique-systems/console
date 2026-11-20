@@ -47,7 +47,9 @@
 //! | step 2 (not committed) | the same as step 1 | the same |
 //!
 //! A writer never appends to a chunk of an earlier writer: after a restart the stream goes on
-//! in a new chunk. A row without its file is never produced. Deleting output runs the other way
+//! in a new chunk, and [`Store::open`](crate::Store::open) cuts the last chunk of every stream
+//! that may still take lines back to what its row records ([`truncate_tails`]), so the frames a
+//! writer wrote after its last commit do not stay on disk uncounted. A row without its file is never produced. Deleting output runs the other way
 //! round: rows first, committed, then files ([`Txn::commit`](crate::Txn::commit)). When
 //! retention or a clear removes the chunk a writer appends to while lines written to it are not
 //! recorded yet, the next publish reads those lines back through the handle the writer holds
@@ -317,6 +319,17 @@ impl ChunkFile {
         self.stored == Some(self.written)
     }
 
+    /// A row may record what is written only once all of it is durable under the chunk's final
+    /// name (spec §10.2: the file before the row that references it); anything else is a defect
+    /// of the write path, refused before it reaches the database.
+    fn check_durable(&self) -> Result<(), StoreError> {
+        if self.published && self.flushed == self.written.len {
+            Ok(())
+        } else {
+            Err(StoreError::corrupt("output chunk", "a row for bytes that are not durable"))
+        }
+    }
+
     /// Appends `records` as one frame after everything written, unflushed.
     fn append(&mut self, records: &Records) -> Result<(), StoreError> {
         let Some(file) = self.file.as_mut() else {
@@ -375,13 +388,28 @@ impl ChunkFile {
             self.path = path;
             self.published = true;
             self.flushed = self.written.len;
+            failpoints.check(Failpoint::ChunkAfterRename)?;
             if self.written.len < open_bytes {
                 // Opening can meet a scanner that grabbed the file when the publish closed it.
-                let reopened = retry_transient(&RetryPolicy::DEFAULT, || {
-                    OpenOptions::new().read(true).write(true).open(&self.path)
-                })
-                .map_err(|err| StoreError::io("open", &self.path, err))?;
-                self.file = Some(reopened);
+                // The chunk is durable either way, so that never fails the publish (spec §10.2:
+                // a scanner cannot fail a publish): a chunk that cannot be opened again stays
+                // closed, and the next write starts a new chunk.
+                let reopened = failpoints
+                    .check(Failpoint::ChunkReopenFails)
+                    .map_err(|err| io::Error::other(err.to_string()))
+                    .and_then(|()| {
+                        retry_transient(&RetryPolicy::DEFAULT, || {
+                            OpenOptions::new().read(true).write(true).open(&self.path)
+                        })
+                    });
+                match reopened {
+                    Ok(file) => self.file = Some(file),
+                    Err(error) => tracing::warn!(
+                        path = %self.path.display(),
+                        %error,
+                        "a published chunk could not be opened again; the next write starts a new chunk"
+                    ),
+                }
             }
         } else if self.flushed < self.written.len {
             let Some(file) = self.file.as_ref() else {
@@ -563,7 +591,12 @@ impl OutputWriter {
     /// The chunk the last commit left open may have been removed since (retention or a clear):
     /// then the lines written to it after that commit are recorded nowhere, so they are read
     /// back and written to a new chunk (module documentation).
-    fn reclaim(&mut self, tx: &Connection, output_temp: &Path) -> Result<(), StoreError> {
+    fn reclaim(
+        &mut self,
+        tx: &Connection,
+        output_temp: &Path,
+        failpoints: Failpoints,
+    ) -> Result<(), StoreError> {
         let Some(open) = self.chunks.first() else { return Ok(()) };
         let Some(stored) = open.stored else { return Ok(()) };
         let row: Option<(u64, u64, u64)> = tx
@@ -587,7 +620,7 @@ impl OutputWriter {
         self.next_seq += 1;
         // The removed chunk's handle closes here; its file is gone or goes at the next open.
         self.chunks[0] = chunk;
-        Ok(())
+        failpoints.check(Failpoint::ChunkReclaimed)
     }
 
     /// Applies a committed publish.
@@ -874,7 +907,7 @@ pub(crate) fn publish(
         return Err(StoreError::OutputClosed { stream: source });
     }
 
-    writer.reclaim(tx, output_temp)?;
+    writer.reclaim(tx, output_temp, failpoints)?;
     writer.write(output_temp, failpoints)?;
     for chunk in &mut writer.chunks {
         chunk.make_durable(output, source, writer.open_chunk_bytes, failpoints)?;
@@ -888,6 +921,7 @@ pub(crate) fn publish(
          file_len = excluded.file_len",
     )?;
     for chunk in writer.chunks.iter().filter(|chunk| !chunk.is_recorded()) {
+        chunk.check_durable()?;
         upsert.execute(params![
             writer.stream,
             chunk.seq,
@@ -915,6 +949,74 @@ pub(crate) fn publish(
 
     let recorded = writer.chunks.iter().map(|chunk| (chunk.seq, chunk.written)).collect();
     Ok(Some(Staged { size: stream_size, next_seq: writer.next_seq, recorded }))
+}
+
+/// Cuts the last chunk of every stream that is not sealed back to the length its row records
+/// (part of [`Store::open`](crate::Store::open)'s recovery): the bytes after it are frames a
+/// writer of an earlier process wrote and never recorded, which no row references and nothing
+/// reads (module documentation). Only version 2 chunks: a version 1 row may record a prefix of
+/// its file's lines but not of its bytes. Safe because the store has one owner and no writer
+/// exists yet. A chunk that cannot be opened is left as it is (its tail is harmless, and the
+/// next open tries again); the cut is not flushed (a tail that comes back after a power loss is
+/// as harmless). Returns how many chunks were cut.
+pub(crate) fn truncate_tails(conn: &Connection, output: &Path) -> Result<usize, StoreError> {
+    let mut statement = conn.prepare(
+        "SELECT s.run, s.cell, c.seq, c.file_len FROM output_streams s \
+         JOIN output_chunks c ON c.stream = s.id \
+         WHERE s.sealed = 0 AND c.first_line = \
+         (SELECT max(first_line) FROM output_chunks WHERE stream = s.id)",
+    )?;
+    let rows = statement.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<[u8; 16]>>(0)?,
+            r.get::<_, Option<[u8; 16]>>(1)?,
+            r.get::<_, u64>(2)?,
+            r.get::<_, u64>(3)?,
+        ))
+    })?;
+    let mut cut = 0;
+    for row in rows {
+        let (run, cell, seq, file_len) = row?;
+        let source = match (run, cell) {
+            (Some(run), _) => OutputSource::Run(
+                RunId::from_bytes(&run).map_err(|e| StoreError::corrupt("output stream", e))?,
+            ),
+            (None, Some(cell)) => OutputSource::Cell(
+                CellId::from_bytes(&cell).map_err(|e| StoreError::corrupt("output stream", e))?,
+            ),
+            (None, None) => return Err(StoreError::corrupt("output stream", "no source")),
+        };
+        let path = chunk_path(output, source, seq);
+        match truncate_tail(&path, file_len) {
+            Ok(true) => cut += 1,
+            Ok(false) => {}
+            // A missing file is counted by the open's recovery (`chunks_missing`).
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not cut the unrecorded end of a chunk; it is harmless and tried again at the next open"
+            ),
+        }
+    }
+    Ok(cut)
+}
+
+/// Cuts the version 2 chunk at `path` to `len` bytes if it is longer. Returns whether it did.
+fn truncate_tail(path: &Path, len: u64) -> io::Result<bool> {
+    let mut file = retry_transient(&RetryPolicy::DEFAULT, || {
+        OpenOptions::new().read(true).write(true).open(path)
+    })?;
+    if file.metadata()?.len() <= len {
+        return Ok(false);
+    }
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)?;
+    if magic != chunk::MAGIC {
+        return Ok(false);
+    }
+    file.set_len(len)?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1115,6 +1217,7 @@ fn read_chunk(
             (&mut file).take(row.file_len).read_to_end(&mut bytes).map_err(read_failed)?;
             if bytes.starts_with(&chunk::MAGIC_V1) {
                 file.take(len - row.file_len).read_to_end(&mut bytes).map_err(read_failed)?;
+                bytes.shrink_to_fit();
             }
             Chunk::parse(bytes).map_err(corrupt)?
         }

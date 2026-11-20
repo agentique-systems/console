@@ -285,6 +285,9 @@ fn failpoint() -> impl Strategy<Value = Option<Failpoint>> {
         6 => Just(None),
         1 => Just(Some(Failpoint::ChunkAppended)),
         1 => Just(Some(Failpoint::ChunkBeforeRename)),
+        1 => Just(Some(Failpoint::ChunkAfterRename)),
+        1 => Just(Some(Failpoint::ChunkReopenFails)),
+        1 => Just(Some(Failpoint::ChunkReclaimed)),
         1 => Just(Some(Failpoint::ChunkAfterPublish)),
         1 => Just(Some(Failpoint::BeforeCommit)),
         1 => Just(Some(Failpoint::AfterCommit)),
@@ -369,14 +372,16 @@ fn written_lines_are_recorded_only_by_a_commit() {
 
     h.append(0, 4);
     h.write(0, None);
+    assert_eq!(h.lines_on_disk(0, 0), 19);
     h.crash();
     assert_eq!(h.model.committed[0], 15, "the written lines went with the crash");
-    assert_eq!(h.lines_on_disk(0, 0), 19, "they stay on disk after the recorded prefix");
+    assert_eq!(h.store().recovery().tails_truncated, 1);
+    assert_eq!(h.lines_on_disk(0, 0), 15, "the open cut the chunk back to its recorded prefix");
     assert_eq!(h.writers[0].next_line(), 15);
     h.append(0, 3);
     h.publish(1, None);
     assert!(h.chunk(0, 1).is_file(), "a new writer starts a new chunk");
-    assert_eq!(h.lines_on_disk(0, 0), 19, "and never appends to an earlier writer's");
+    assert_eq!(h.lines_on_disk(0, 0), 15, "and never appends to an earlier writer's");
     h.check_all();
 }
 
@@ -387,10 +392,10 @@ fn frames_appended_before_a_crash_are_never_served() {
         let first_version = std::fs::read(h.chunk(0, 0)).unwrap();
         h.append(0, 5);
         // Appended in place (and with the second failpoint flushed); the row still says 10.
+        // The crash's open cuts the frames after the recorded prefix off again.
         h.publish(1, Some(fail));
-        let now = std::fs::read(h.chunk(0, 0)).unwrap();
-        assert_eq!(now[..first_version.len()], first_version[..], "the recorded prefix stays");
-        assert!(now.len() > first_version.len(), "{fail:?}");
+        assert_eq!(std::fs::read(h.chunk(0, 0)).unwrap(), first_version, "{fail:?}");
+        assert_eq!(h.store().recovery().tails_truncated, 1, "{fail:?}");
         assert_eq!(h.store().recovery().chunk_orphans_removed, 0, "it has a row: not an orphan");
         assert_eq!(h.model.committed[0], 10);
         // The new writer starts a new chunk at line 10; chunk 0 keeps its extra lines on disk.
@@ -504,12 +509,74 @@ fn a_line_takes_at_most_twice_its_message_bytes_in_a_chunk_file() {
 
 #[test]
 fn a_new_chunk_published_before_a_crash_is_an_orphan_collected_at_open() {
+    for fail in [Failpoint::ChunkAfterRename, Failpoint::ChunkAfterPublish] {
+        let mut h = Harness::new();
+        h.append(1, 3);
+        h.publish(2, Some(fail));
+        assert_eq!(h.store().recovery().chunk_orphans_removed, 1, "{fail:?}");
+        assert_eq!(h.model.committed[1], 0);
+        assert!(!h.chunk(1, 0).exists());
+    }
+}
+
+/// Spec §10.2 "a scanner cannot fail a publish": a chunk that cannot be opened again after its
+/// publish is durable all the same; the commit goes through, the chunk is closed, and the next
+/// write starts a new one.
+#[test]
+fn a_chunk_that_cannot_be_opened_again_after_its_publish_is_closed_not_failed() {
     let mut h = Harness::new();
-    h.append(1, 3);
-    h.publish(2, Some(Failpoint::ChunkAfterPublish));
-    assert_eq!(h.store().recovery().chunk_orphans_removed, 1);
-    assert_eq!(h.model.committed[1], 0);
-    assert!(!h.chunk(1, 0).exists());
+    h.append(0, 3);
+    h.publish(1, Some(Failpoint::ChunkReopenFails));
+    assert_eq!(h.model.committed[0], 3, "committed");
+    assert!(!h.writers[0].unpublished());
+    h.check_all();
+    h.append(0, 2);
+    h.write(0, None);
+    assert!(!h.chunk(0, 1).exists(), "written under a temporary name until its publish");
+    h.publish(1, None);
+    assert!(h.chunk(0, 1).is_file(), "the next write started a new chunk");
+    assert_eq!(h.lines_on_disk(0, 0), 3, "the closed chunk was never written again");
+    h.check_all();
+    h.crash();
+}
+
+/// The flush rule in code: a row is never written for bytes that are not durable under their
+/// chunk's final name; the publish refuses it before it reaches the database.
+#[test]
+fn a_row_for_bytes_that_are_not_durable_is_refused() {
+    let mut h = harness_with_open_chunk();
+    assert!(h.writers[0].chunks[0].check_durable().is_ok(), "published and flushed");
+    h.append(0, 2);
+    h.write(0, None);
+    let err = h.writers[0].chunks[0].check_durable().unwrap_err();
+    assert!(matches!(err, StoreError::Corrupt { .. }), "appended, not flushed: {err:?}");
+    let mut fresh = Harness::new();
+    fresh.append(1, 2);
+    fresh.write(1, None);
+    let err = fresh.writers[1].chunks[0].check_durable().unwrap_err();
+    assert!(matches!(err, StoreError::Corrupt { .. }), "under a temporary name: {err:?}");
+    h.publish(1, None);
+    assert!(h.writers[0].chunks[0].check_durable().is_ok());
+    h.check_all();
+}
+
+/// A crash while lines written to a removed chunk move to a new one loses only those lines,
+/// which were never acknowledged: the new chunk is a temporary file the open removes.
+#[test]
+fn a_crash_while_lines_move_out_of_a_removed_chunk_loses_only_unrecorded_lines() {
+    let mut h = harness_with_open_chunk();
+    h.append(0, 5);
+    h.write(0, None);
+    h.remove(0, 10);
+    h.append(0, 1);
+    h.publish(1, Some(Failpoint::ChunkReclaimed));
+    assert_eq!(h.store().recovery().temps_removed, 1);
+    assert_eq!((h.model.first[0], h.model.committed[0]), (10, 10));
+    assert_eq!(h.writers[0].next_line(), 10);
+    h.append(0, 3);
+    h.publish(1, None);
+    h.check_all();
+    h.check_read(0, 10, 3);
 }
 
 #[test]
@@ -643,6 +710,8 @@ fn version_1_chunks_of_an_earlier_build_are_still_read() {
     conn.execute("UPDATE output_chunks SET file_len = ?1 WHERE seq = 0", [recorded_len]).unwrap();
     drop(conn);
     h.crash();
+    assert_eq!(h.store().recovery().tails_truncated, 0, "a version 1 file is never cut");
+    assert_eq!(std::fs::read(h.chunk(0, 0)).unwrap(), file);
     h.check_read(0, 0, 12);
     h.append(0, 4);
     h.publish(1, None);

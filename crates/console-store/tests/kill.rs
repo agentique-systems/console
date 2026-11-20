@@ -34,6 +34,8 @@ const SEED_ENV: &str = "CONSOLE_STORE_KILL_SEED";
 const READY_ENV: &str = "CONSOLE_STORE_KILL_READY";
 const PROBE_ENV: &str = "CONSOLE_STORE_PROBE_ROOT";
 const ROUNDS: u64 = 20;
+/// The open-chunk size of the output writer child: a new chunk every few publishes.
+const KILL_OPEN_CHUNK_BYTES: u64 = 4 * 1024;
 /// Exit code of the probe child when the store is in use by another process.
 const PROBE_BUSY: i32 = 3;
 
@@ -235,6 +237,8 @@ fn helper_kill_output_writer() {
     let mut rng = XorShift(seed | 1);
 
     let mut store = Store::open(Path::new(&root)).unwrap();
+    // Small open chunks: kills land in rollovers, renames, and reopens as well as in appends.
+    store.set_open_chunk_bytes(KILL_OPEN_CHUNK_BYTES);
     let streams = running_streams(&store);
     let mut writers: Vec<_> =
         streams.iter().map(|(_, source, _)| store.output_writer(*source).unwrap()).collect();

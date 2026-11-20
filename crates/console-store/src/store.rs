@@ -84,6 +84,9 @@ pub struct RecoveryReport {
     /// §10.2: "metadata never points to a missing chunk"); a non-zero count means files were
     /// removed from outside. Reading those lines returns [`StoreError::ChunkMissing`].
     pub chunks_missing: usize,
+    /// Chunk files cut back to what their rows record: lines a writer wrote after its last
+    /// commit before the process ended (never acknowledged; the session host resends them).
+    pub tails_truncated: usize,
 }
 
 /// Points at which a test can stop an operation, as if the process had died there.
@@ -103,6 +106,15 @@ pub enum Failpoint {
     ChunkAppended,
     /// `Txn::publish`: a new chunk's temporary file is written, the rename has not happened.
     ChunkBeforeRename,
+    /// `Txn::publish`: a new chunk is under its final name, not opened again for appends, its
+    /// rows not written.
+    ChunkAfterRename,
+    /// `Txn::publish`: opening a chunk again after its publish fails, as when a scanner holds
+    /// it past every retry. Not a stop: the publish goes on without it.
+    ChunkReopenFails,
+    /// `Txn::publish`: lines written to a chunk that was removed since are read back and
+    /// written to a new chunk under a temporary name, which is not published yet.
+    ChunkReclaimed,
     /// `Txn::publish`: the chunk files are durable (published or flushed), their rows are not
     /// written.
     ChunkAfterPublish,
@@ -237,6 +249,7 @@ impl Store {
                 temps_removed = recovery.temps_removed,
                 orphans_removed = recovery.orphans_removed,
                 chunk_orphans_removed = recovery.chunk_orphans_removed,
+                tails_truncated = recovery.tails_truncated,
                 leftover = recovery.leftover,
                 "store opened"
             );
@@ -303,6 +316,14 @@ impl Store {
     /// Bytes of chunk files the read cache holds now.
     pub fn chunk_cache_held(&self) -> usize {
         self.cache.borrow().held()
+    }
+
+    /// Sets the size below which the chunks of writers created from now on take more frames
+    /// ([`output::OPEN_CHUNK_BYTES`] until changed, *tunable*). For crash tests: a few KiB, so
+    /// that a few lines start new chunks and a kill can land in a rollover or a rename.
+    #[doc(hidden)]
+    pub fn set_open_chunk_bytes(&mut self, bytes: u64) {
+        self.open_chunk_bytes = bytes;
     }
 
     /// Every profile, in ID order.
@@ -606,6 +627,7 @@ impl Store {
         }
 
         self.recover_chunks(&mut report)?;
+        report.tails_truncated = output::truncate_tails(&self.conn, &self.paths.output)?;
         self.recover_blobs(&mut report)?;
         Ok(report)
     }
@@ -810,12 +832,6 @@ impl Store {
     /// Arms a failpoint for the operations that follow (tests only).
     pub(crate) fn arm(&mut self, at: Option<Failpoint>) {
         self.failpoints.armed = at;
-    }
-
-    /// Sets the size below which the chunks of writers created from now on take more frames
-    /// (tests only: small, so that a few lines start new chunks).
-    pub(crate) fn set_open_chunk_bytes(&mut self, bytes: u64) {
-        self.open_chunk_bytes = bytes;
     }
 }
 
