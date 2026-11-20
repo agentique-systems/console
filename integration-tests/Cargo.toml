@@ -13,6 +13,8 @@ console-client.workspace = true
 # Notebooks: kernel launch specs, documents, and the store a scenario seeds and reads back.
 console-domain.workspace = true
 console-platform.workspace = true
+# The pinned ConPTY pair an optimised build loads from beside its programs (scenarios_desktop).
+console-pty.workspace = true
 console-protocol.workspace = true
 console-store.workspace = true
 # The daemon's library: exit codes, the fixed log messages, and the log file name. The daemon
@@ -75,6 +77,12 @@ harness = false
 # like `kernels`.
 [[test]]
 name = "workbench"
+harness = false
+
+# Spec §18 Scenarios A, C, D, E, F (and G with Git Bash) through the daemon, real session hosts,
+# and real programs (git, nvim, python, ping). Needs `console-host` like `kernels`.
+[[test]]
+name = "scenarios_m1"
 harness = false
 
 [lints]

@@ -48,6 +48,11 @@ flood = [
   "dep:memchr",
 ]
 
+# M-05 end to end through a real daemon and session host (spec §1.5), a test target because hosts start detached (see the file's docs); cargo xtask bench runs it with --direct-nextest.
+[[test]]
+name = "m05e2e"
+harness = false
+
 [dependencies]
 bytes.workspace = true
 # The optional dependencies are the flood test's (feature `flood`).
@@ -70,6 +75,10 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+# `m05e2e`: a real daemon and session host, driven through the integration-test harness.
+console-integration-tests = { path = "../integration-tests" }
+consoled.workspace = true
+console-pty.workspace = true
 anyhow.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
