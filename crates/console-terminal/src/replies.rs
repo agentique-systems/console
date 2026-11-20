@@ -265,6 +265,10 @@ mod tests {
             (b"\x9b6n", b""),
             (b"\x1b\x9b6n", b"\x1b[5;10R"),
             (b"\x1b G\x1b[6n", b"\x1b[5;10R"),
+            // An 8-bit OSC inside a sequence reaches the library past the scanner: a clipboard
+            // read and a title report after a title set are not answered there either.
+            (b"\x1b\x9d52;c;?\x07", b""),
+            (b"\x1b\x9d2;$(id)\x07\x1b[21t", b""),
         ];
         for (query, reply) in table {
             let mut emulator =
