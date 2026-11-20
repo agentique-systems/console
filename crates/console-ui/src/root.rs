@@ -26,15 +26,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use console_domain::ids::{PaneId, SurfaceId, ViewId};
+use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
+use console_domain::ids::{KernelSessionId, PaneId, SurfaceId, ViewId};
 use console_domain::workspace::{Axis, Edge, LayoutNode};
 use console_protocol::Channel;
 use gpui::{
-    AnyElement, App, Bounds, Div, Entity, FocusHandle, Focusable, Font, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, SharedString, Size, Stateful,
+    AnyElement, App, Bounds, ClipboardItem, Div, Entity, FocusHandle, Focusable, Font, FontWeight,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, SharedString, Size, Stateful,
     Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
+use crate::clipboard::ClipboardPrompts;
 use crate::daemon::{
     ConnectionMessage, DaemonConnection, DaemonEvent, DaemonRequest, DaemonStatus, RequestKind,
     display_line,
@@ -46,6 +48,21 @@ use crate::workbench::{
     self, Answer, Dialog, DialogInput, Direction, Purpose, SidebarItem, Toast, Workbench, cache,
     dialog_element, layout, toast_id,
 };
+
+/// Writes a clipboard write the daemon let through to the selections it names (spec §12.2,
+/// §8.4: the clipboard, and on Linux the primary selection; elsewhere a write of the primary
+/// selection alone changes nothing). The text is written as it came; empty empties them.
+fn write_clipboard(write: &ClipboardWrite, cx: &App) {
+    if write.clipboard {
+        cx.write_to_clipboard(ClipboardItem::new_string(write.text.clone()));
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        if write.primary {
+            cx.write_to_primary(ClipboardItem::new_string(write.text.clone()));
+        }
+    }
+}
 
 /// Stable identifiers of the shell elements.
 ///
@@ -216,6 +233,8 @@ pub struct RootView {
     sidebar_cursor: Option<SidebarItem>,
     dialog_focus: FocusHandle,
     dialog: Option<OpenDialog>,
+    /// Programs' clipboard writes and the questions about them (spec §12.2).
+    clipboard: ClipboardPrompts,
     toast: Option<Toast>,
     toast_timer: Option<Task<()>>,
     drag: Option<Drag>,
@@ -307,6 +326,7 @@ impl RootView {
             sidebar_cursor: None,
             dialog_focus: cx.focus_handle(),
             dialog: None,
+            clipboard: ClipboardPrompts::new(),
             toast: None,
             toast_timer: None,
             drag: None,
@@ -422,6 +442,9 @@ impl RootView {
                 for slot in self.panes.values() {
                     slot.entity.update(cx, |notebook, cx| notebook.connection_closed(window, cx));
                 }
+                // Client.md "Clipboard": requests and questions end with the connection.
+                self.clipboard.disconnected();
+                self.close_clipboard_question(None, window, cx);
             }
             ConnectionMessage::Event(event) => self.route(*event, window, cx),
         }
@@ -447,8 +470,25 @@ impl RootView {
                 }
             }
             DaemonEvent::Kernel(info) => {
+                if info.state.is_final() {
+                    self.clipboard.kernel_ended(info.id);
+                    self.close_clipboard_question(Some(info.id), window, cx);
+                }
                 self.workbench.kernel_changed(info.clone());
                 self.hand_to_panes(|_| true, &DaemonEvent::Kernel(info), window, cx);
+            }
+            DaemonEvent::Clipboard(request) => {
+                if let Some(write) = self.clipboard.request(request) {
+                    write_clipboard(&write, cx);
+                }
+                self.ask_clipboard(window, cx);
+            }
+            DaemonEvent::ClipboardSettled(settled) => {
+                if let Some(write) = self.clipboard.settled(&settled) {
+                    write_clipboard(&write, cx);
+                }
+                self.close_clipboard_question(Some(settled.kernel_session), window, cx);
+                self.ask_clipboard(window, cx);
             }
             DaemonEvent::Snapshot(snapshot) => {
                 let document = snapshot.document;
@@ -1047,15 +1087,12 @@ impl RootView {
             name.or_else(|| open.editor.as_ref().map(|editor| editor.read(cx).text().to_owned()));
         let name = name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
         let dialog = open.dialog;
-        match open.returns_to {
-            Some(focus) => window.focus(&focus, cx),
-            None => {
-                if let Some(view) = self.workbench.active_view() {
-                    self.focus_pane(view, window, cx);
-                }
-            }
-        }
+        self.return_focus(open.returns_to, window, cx);
         let requests = match (answer, dialog.purpose) {
+            // Spec §12.2: anything but *Allow* denies (Deny, Enter on the default, Escape).
+            (answer, Purpose::Clipboard(kernel)) => {
+                vec![self.clipboard.answered(kernel, answer == Answer::Confirm)]
+            }
             (Answer::Cancel, _) => Vec::new(),
             (Answer::Profile(profile), Purpose::NewNotebook { view, edge }) => {
                 let (area, min) = self.area_and_min();
@@ -1112,7 +1149,85 @@ impl RootView {
         };
         self.send(requests);
         self.after_change(window, cx);
+        // A clipboard question that waited for this dialog comes next.
+        self.ask_clipboard(window, cx);
         cx.notify();
+    }
+
+    /// Gives the keyboard focus back after a dialog: to where it was, else to the shown view's
+    /// focused pane.
+    fn return_focus(
+        &mut self,
+        returns_to: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match returns_to {
+            Some(focus) => window.focus(&focus, cx),
+            None => {
+                if let Some(view) = self.workbench.active_view() {
+                    self.focus_pane(view, window, cx);
+                }
+            }
+        }
+    }
+
+    // ---- clipboard writes (spec §12.2) -------------------------------------------------------
+
+    /// Shows the oldest clipboard question waiting, unless a dialog is open: it waits for that
+    /// dialog to close.
+    fn ask_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let Some(request) = self.clipboard.question().cloned() else { return };
+        let program = self.clipboard_program(&request, cx);
+        let notebook = self
+            .workbench
+            .surface(request.surface)
+            .map_or_else(|| "a notebook".to_owned(), |surface| surface.title.clone());
+        let dialog =
+            Dialog::clipboard(request.kernel_session, &program, &notebook, &request.write.text);
+        self.open_dialog(dialog, window, cx);
+    }
+
+    /// Closes the open question about `kernel`'s clipboard writes (any kernel's with `None`)
+    /// without answering it: another window answered, the kernel ended, or the connection did.
+    fn close_clipboard_question(
+        &mut self,
+        kernel: Option<KernelSessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.dialog.as_ref().map(|open| open.dialog.purpose);
+        let asked =
+            matches!(open, Some(Purpose::Clipboard(asked)) if kernel.is_none_or(|k| k == asked));
+        if !asked {
+            return;
+        }
+        if let Some(open) = self.dialog.take() {
+            self.return_focus(open.returns_to, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// What asks to write the clipboard, as its question names it: the command of the run it
+    /// came from when a pane shows that run, else the kernel's program.
+    fn clipboard_program(&self, request: &ClipboardRequest, cx: &App) -> String {
+        let command = request.write.run.and_then(|run| {
+            self.panes.values().find_map(|slot| {
+                let document = slot.entity.read(cx).model().document()?;
+                let text = document.run(run)?.submitted_text.trim();
+                (!text.is_empty()).then(|| text.to_owned())
+            })
+        });
+        command
+            .or_else(|| {
+                let info = self.workbench.kernel_session(request.kernel_session)?;
+                let program = info.launch.program.as_str();
+                Some(program.rsplit(['/', '\\']).next().unwrap_or(program).to_owned())
+            })
+            .unwrap_or_else(|| "A program".to_owned())
     }
 
     // ---- the sidebar (spec §3.1) -------------------------------------------------------------

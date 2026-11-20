@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use console_domain::clipboard::{ClipboardRequest, ClipboardVerdict, ClipboardWrite};
 use console_domain::document::{Document, SystemNotice};
 use console_domain::env::ExecEnv;
 use console_domain::ids::{
@@ -26,6 +27,7 @@ use console_domain::kernel::{
 };
 use console_domain::time::Timestamp;
 use console_domain::workspace::{Edge, LayoutNode, Pane, Surface, View, Workspace};
+use console_protocol::client::ClipboardSettled;
 use console_protocol::common::ErrorCode;
 use console_ui::daemon::{
     ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
@@ -33,13 +35,13 @@ use console_ui::daemon::{
 };
 use console_ui::notebook::{NotebookPane, PaneAction, pane_action_id, pane_id, pane_node_id};
 use console_ui::workbench::dialog::{action_button_id, view_button_id};
-use console_ui::workbench::{dialog_id, toast_id};
+use console_ui::workbench::{body_id, dialog_id, toast_id};
 use console_ui::{
     AppOptions, CACHE_DELAY, RootView, ShellText, divider_id, open_main_window, sidebar_button_id,
 };
 use gpui::{
-    Bounds, Entity, Focusable, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext,
-    WindowHandle, px,
+    Bounds, ClipboardItem, Entity, Focusable, Modifiers, MouseButton, Pixels, TestAppContext,
+    VisualTestContext, WindowHandle, px,
 };
 
 const INSTANCE: [u8; 16] = [9; 16];
@@ -862,4 +864,69 @@ fn a_restarted_window_shows_its_cached_layout_before_the_daemon_answers(app: &mu
 
 fn cache_written(dir: &Path) -> bool {
     dir.join(console_ui::workbench::cache::CACHE_FILE).is_file()
+}
+
+/// Spec §12.2 (client.md "Clipboard"): a write the daemon asks about opens the question (the
+/// program, the text as plain text, *Deny* the default); the user's own answer writes nothing,
+/// the daemon's settlement does, with the text as it came; an allowed write is written at
+/// once; another window's answer closes the question; Enter and Escape deny.
+#[gpui::test]
+fn a_clipboard_write_is_written_only_after_the_daemon_settles_it(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let surface = daemon.lock().workbench.surfaces[0].id;
+    let kernel = daemon.live_kernel(surface).unwrap().id;
+    let request = |text: &str, ask: bool| ClipboardRequest {
+        kernel_session: kernel,
+        surface,
+        write: ClipboardWrite { run: None, clipboard: true, primary: false, text: text.into() },
+        ask,
+    };
+    let settled = |verdict| ClipboardSettled { kernel_session: kernel, verdict };
+    let clipboard = |cx: &VisualTestContext| cx.read_from_clipboard().and_then(|item| item.text());
+    let answers = |daemon: &Daemon, allow: bool| {
+        let wanted = DaemonRequest::DecideClipboard { kernel, allow };
+        daemon.received().iter().filter(|request| **request == wanted).count()
+    };
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+
+    daemon.say(DaemonEvent::Clipboard(request("secret\u{1b}[2J", true)));
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("Copy to the clipboard?"));
+    painted(&mut cx, dialog_id::CLIPBOARD_DENY.to_owned());
+    painted(&mut cx, body_id(1));
+    let dialog = window.read_with(&cx, |root, _| root.dialog().cloned()).unwrap().unwrap();
+    assert!(dialog.body[0].starts_with("\u{201c}pwsh.exe\u{201d}"), "{:?}", dialog.body);
+    assert!(dialog.body[1].contains("secret⟨U+001B⟩[2J"), "{:?}", dialog.body);
+    click(&mut cx, dialog_id::CLIPBOARD_ALLOW.to_owned());
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog, None);
+    assert_eq!(answers(&daemon, true), 1);
+    assert_eq!(clipboard(&cx).as_deref(), Some("before"), "nothing on the user's own answer");
+    daemon.say(DaemonEvent::ClipboardSettled(settled(ClipboardVerdict::Allow)));
+    settle(&mut cx, &daemon);
+    assert_eq!(clipboard(&cx).as_deref(), Some("secret\u{1b}[2J"), "the text as it came");
+    daemon.say(DaemonEvent::Clipboard(request("next", false)));
+    settle(&mut cx, &daemon);
+    assert_eq!(clipboard(&cx).as_deref(), Some("next"));
+    assert_eq!(shown(window, &cx).dialog, None, "an allowed write asks nothing");
+
+    // Another window denied: the question closes and nothing is written.
+    daemon.say(DaemonEvent::Clipboard(request("elsewhere", true)));
+    settle(&mut cx, &daemon);
+    assert!(shown(window, &cx).dialog.is_some());
+    daemon.say(DaemonEvent::ClipboardSettled(settled(ClipboardVerdict::Deny)));
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog, None);
+    // Enter (the default button) and Escape deny.
+    for key in ["enter", "escape"] {
+        daemon.say(DaemonEvent::Clipboard(request(key, true)));
+        settle(&mut cx, &daemon);
+        assert!(shown(window, &cx).dialog.is_some(), "{key}");
+        cx.simulate_keystrokes(key);
+        settle(&mut cx, &daemon);
+        assert_eq!(shown(window, &cx).dialog, None, "{key}");
+    }
+    assert_eq!(answers(&daemon, false), 2);
+    assert_eq!(clipboard(&cx).as_deref(), Some("next"));
 }

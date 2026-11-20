@@ -535,6 +535,8 @@ fn key_down(info: native::KeyInfo, repeat: bool, key_char: Option<String>) -> Ke
         modifiers: info.modifiers,
         key_char,
         physical: info.physical,
+        shifted: info.shifted,
+        windows_vk: info.windows_vk,
     }
 }
 

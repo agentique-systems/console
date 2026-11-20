@@ -8,6 +8,11 @@
 # What it does, in one window session and one reopened one:
 #   S  side by side: Ctrl+Shift+N, "Git Bash": a second notebook to the right of PowerShell; a
 #      command runs in each; Alt+Left / Alt+Right move the focus between them.
+#   C  a program's clipboard write (spec §12.2, OSC 52): a PowerShell one-liner asks first, the
+#      question shows the command and the text, Escape denies, and the kernel session asks no
+#      more; a Git Bash printf asks, Tab and Enter allow it once for the kernel session, the
+#      window writes the text, and the next write goes without asking. The builder's clipboard
+#      is read back after each step.
 #   R  resize by keyboard: Alt+Shift+Right widens the focused pane.
 #   M  Scenario M: `exit` in PowerShell, then Restart kernel (the notebook's menu): a "Kernel
 #      restarted" cell, execution numbers from 1, the last working directory, earlier cells kept.
@@ -360,6 +365,64 @@ Check 'S' 'PowerShell runs a command beside it' ($null -ne $seven) "$($major.Lab
 Keys '%{RIGHT}'
 Check 'S' 'Alt+Right moves the focus back' ([bool](WaitFor { EditorFocusedIn $bash } 10))
 Shot 'w-1-side-by-side'
+
+# ---- C: a program's clipboard write (OSC 52), asked once per kernel session -----------------------
+# The builder's clipboard only: this script never runs on a developer's PC.
+function ClipboardText {
+  try { return ([string](Get-Clipboard -Raw)).TrimEnd("`r", "`n") } catch { return "(unreadable: $_)" }
+}
+function DialogBody([int] $index) {
+  $body = ById "console.dialog.body.$index"
+  if ($body) { return $body.Current.Name } else { return '' }
+}
+Set-Clipboard -Value 'ck-sentinel'
+$pwshWrite = @'
+[Console]::Out.Write([char]27 + ']52;c;' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('ck-clip-deny')) + [char]7)
+'@
+Keys '%{LEFT}'
+[void](WaitFor { EditorFocusedIn $pwsh } 10)
+TypeText $pwshWrite
+Keys '{ENTER}'
+$asked = WaitFor { $d = ById 'console.dialog'; if ($d -and (DialogBody 1) -match 'ck-clip-deny') { $d } } 30
+Check 'C' 'a PowerShell write asks first, showing its text' ($null -ne $asked) "$(DialogBody 0) | $(DialogBody 1)"
+Check 'C' 'the question names the command' ((DialogBody 0) -match 'Out\.Write') "$(DialogBody 0)"
+$allow = ById 'console.dialog.clipboard.allow'
+Check 'C' 'Deny and "Allow once for this kernel session" are offered' (($null -ne (ById 'console.dialog.clipboard.deny')) -and $allow -and $allow.Current.Name -eq 'Allow once for this kernel session')
+Check 'C' 'nothing is written before the answer' ((ClipboardText) -eq 'ck-sentinel') "$(ClipboardText)"
+Shot 'c-1-asked'
+Keys '{ESC}'
+Check 'C' 'Escape denies and closes the question' ([bool](WaitFor { if ($null -eq (ById 'console.dialog')) { $true } } 10))
+Start-Sleep -Seconds 2
+Check 'C' 'denied: the clipboard is unchanged' ((ClipboardText) -eq 'ck-sentinel') "$(ClipboardText)"
+[void](WaitFor { EditorFocusedIn $pwsh } 10)
+TypeText ($pwshWrite -replace 'ck-clip-deny', 'ck-clip-again')
+Keys '{ENTER}'
+$again = WaitFor { ById 'console.dialog' } 6
+Check 'C' 'a denied kernel session is not asked again' ($null -eq $again) "$(DialogBody 1)"
+Check 'C' 'and its writes change nothing' ((ClipboardText) -eq 'ck-sentinel') "$(ClipboardText)"
+if ($again) { Keys '{ESC}' }
+
+$bashWrite = 'printf ''\e]52;c;%s\a'' "$(printf ck-clip-allow | base64)"'
+Keys '%{RIGHT}'
+[void](WaitFor { EditorFocusedIn $bash } 10)
+TypeText $bashWrite
+Keys '{ENTER}'
+$askedBash = WaitFor { $d = ById 'console.dialog'; if ($d -and (DialogBody 1) -match 'ck-clip-allow') { $d } } 30
+Check 'C' 'a Git Bash printf asks first, showing its text' ($null -ne $askedBash) "$(DialogBody 0) | $(DialogBody 1)"
+Check 'C' 'still nothing written' ((ClipboardText) -eq 'ck-sentinel') "$(ClipboardText)"
+Shot 'c-2-asked'
+Keys '{TAB}'
+Keys '{ENTER}'
+$allowed = WaitFor { if ((ClipboardText) -eq 'ck-clip-allow') { $true } } 10
+Check 'C' 'Tab, Enter allow it once: the window writes the text' ([bool]$allowed) "$(ClipboardText)"
+Check 'C' 'the question is closed' ($null -eq (ById 'console.dialog'))
+[void](WaitFor { EditorFocusedIn $bash } 10)
+TypeText ($bashWrite -replace 'ck-clip-allow', 'ck-clip-second')
+Keys '{ENTER}'
+$second = WaitFor { if ((ClipboardText) -eq 'ck-clip-second') { $true } } 15
+Check 'C' 'the next write of the kernel session goes without asking' ([bool]$second -and $null -eq (ById 'console.dialog')) "$(ClipboardText)"
+Shot 'c-3-allowed'
+if (ById 'console.dialog') { Keys '{ESC}' }
 
 # ---- R: resize by keyboard ------------------------------------------------------------------------
 Keys '%{LEFT}'

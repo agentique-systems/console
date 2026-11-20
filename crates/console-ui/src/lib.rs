@@ -21,7 +21,9 @@
 //!
 //! The window is a client of the per-user daemon (spec §6.1): [`daemon`] connects, starting the
 //! daemon if it is absent, shows the state of the connection, reconnects by itself, and passes
-//! what the daemon says to the notebook.
+//! what the daemon says to the notebook. A program's clipboard write (OSC 52) reaches the
+//! system clipboard only through the window, after the daemon allowed it or the user did
+//! ([`clipboard`], spec §12.2).
 //!
 //! **Nothing in this crate reaches a real daemon by default.** A real connection touches the
 //! person's own environment: it creates the per-user directories of the channel, connects to
@@ -51,6 +53,7 @@
 //! drives the window with a scripted daemon.
 
 pub mod cell;
+pub mod clipboard;
 pub mod daemon;
 pub mod editor;
 pub mod keys;

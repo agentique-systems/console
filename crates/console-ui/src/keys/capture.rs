@@ -36,6 +36,36 @@ pub(crate) struct KeyDown {
     pub(crate) key_char: Option<String>,
     /// USB HID usage of the physical key.
     pub(crate) physical: Option<u16>,
+    /// For a character key, the character it produces with Shift on the current layout
+    /// (C-2.2), where the platform gives it.
+    pub(crate) shifted: Option<char>,
+    /// The Windows virtual-key code (C-2.2), where the platform gives it.
+    pub(crate) windows_vk: Option<u16>,
+}
+
+/// A key whose press was sent: what its release carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    id: PressId,
+    key: Key,
+    physical: Option<u16>,
+    shifted: Option<char>,
+    windows_vk: Option<u16>,
+}
+
+impl Held {
+    /// The key's release with `modifiers`.
+    fn release(self, modifiers: Modifiers) -> InputEvent {
+        InputEvent::Key(KeyEvent {
+            key: self.key,
+            action: KeyAction::Release,
+            modifiers,
+            text: String::new(),
+            physical: self.physical,
+            shifted: self.shifted,
+            windows_vk: self.windows_vk,
+        })
+    }
 }
 
 /// Where a key-down goes.
@@ -52,8 +82,8 @@ pub(crate) enum Route {
 pub(crate) struct KeyCapture {
     /// A key left to the text path, waiting for its text.
     pending: Option<(PressId, KeyEvent)>,
-    /// Keys whose press was sent: (id, key, physical key).
-    held: Vec<(PressId, Key, Option<u16>)>,
+    /// Keys whose press was sent.
+    held: Vec<Held>,
 }
 
 impl KeyCapture {
@@ -72,8 +102,8 @@ impl KeyCapture {
             modifiers,
             text: String::new(),
             physical: down.physical,
-            shifted: None,
-            windows_vk: None,
+            shifted: down.shifted,
+            windows_vk: down.windows_vk,
         };
         if !text.is_empty() && !command {
             self.pending = Some((down.id, event));
@@ -95,21 +125,12 @@ impl KeyCapture {
         if self.pending.as_ref().is_some_and(|(pending, _)| *pending == id) {
             self.flush();
         }
-        let Some(index) = self.held.iter().position(|(held, _, _)| *held == id) else {
+        let Some(index) = self.held.iter().position(|held| held.id == id) else {
             // A release whose press was never sent: a dead key, or an input method consumed
             // the press.
             return false;
         };
-        let (_, key, physical) = self.held.remove(index);
-        out.push(InputEvent::Key(KeyEvent {
-            key,
-            action: KeyAction::Release,
-            modifiers,
-            text: String::new(),
-            physical,
-            shifted: None,
-            windows_vk: None,
-        }));
+        out.push(self.held.remove(index).release(modifiers));
         true
     }
 
@@ -142,23 +163,19 @@ impl KeyCapture {
     /// sees a key held forever.
     pub(crate) fn focus_lost(&mut self, out: &mut Vec<InputEvent>) {
         self.flush();
-        for (_, key, physical) in self.held.drain(..) {
-            out.push(InputEvent::Key(KeyEvent {
-                key,
-                action: KeyAction::Release,
-                modifiers: Modifiers::empty(),
-                text: String::new(),
-                physical,
-                shifted: None,
-                windows_vk: None,
-            }));
-        }
+        out.extend(self.held.drain(..).map(|held| held.release(Modifiers::empty())));
     }
 
     /// Sends a press (or repeat) and remembers the key as held, for its release.
     fn send_press(&mut self, id: PressId, event: KeyEvent, out: &mut Vec<InputEvent>) {
-        if !self.held.iter().any(|(held, _, _)| *held == id) && self.held.len() < MAX_HELD {
-            self.held.push((id, event.key, event.physical));
+        if !self.held.iter().any(|held| held.id == id) && self.held.len() < MAX_HELD {
+            self.held.push(Held {
+                id,
+                key: event.key,
+                physical: event.physical,
+                shifted: event.shifted,
+                windows_vk: event.windows_vk,
+            });
         }
         out.push(InputEvent::Key(event));
     }
@@ -195,7 +212,46 @@ mod tests {
             modifiers,
             key_char: key_char.map(str::to_owned),
             physical: Some(id as u16),
+            shifted: None,
+            windows_vk: None,
         }
+    }
+
+    /// C-2.2: a key's shifted character and Windows virtual key go with its press and its
+    /// release, on the key path and the text path.
+    #[test]
+    fn the_shifted_character_and_the_virtual_key_go_with_press_and_release() {
+        let fields = |event: &InputEvent| match event {
+            InputEvent::Key(key) => (key.action, key.shifted, key.windows_vk),
+            other => panic!("not a key: {other:?}"),
+        };
+        let mut capture = KeyCapture::default();
+        let mut out = Vec::new();
+        let two = KeyDown {
+            shifted: Some('@'),
+            windows_vk: Some(0x32),
+            ..down(Key::Char('2'), 3, Modifiers::CTRL_LEFT | Modifiers::SHIFT_LEFT, None)
+        };
+        assert_eq!(capture.key_down(two, &mut out), Route::Key);
+        assert!(capture.key_up(3, Modifiers::empty(), &mut out));
+        let o = KeyDown {
+            shifted: Some('Ö'),
+            windows_vk: Some(0xC0),
+            ..down(Key::Char('ö'), 0x33, Modifiers::empty(), Some("ö"))
+        };
+        assert_eq!(capture.key_down(o, &mut out), Route::Text);
+        capture.text("ö", &mut out);
+        capture.focus_lost(&mut out);
+        let seen: Vec<_> = out.iter().map(fields).collect();
+        assert_eq!(
+            seen,
+            [
+                (KeyAction::Press, Some('@'), Some(0x32)),
+                (KeyAction::Release, Some('@'), Some(0x32)),
+                (KeyAction::Press, Some('Ö'), Some(0xC0)),
+                (KeyAction::Release, Some('Ö'), Some(0xC0)),
+            ]
+        );
     }
 
     fn key(event: &InputEvent) -> (&Key, KeyAction, &str) {

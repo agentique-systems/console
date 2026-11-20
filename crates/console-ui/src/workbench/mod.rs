@@ -5,7 +5,7 @@
 //! |---|---|
 //! | [`Workbench`] | the GPUI-free model: what the daemon listed, the window's selection, layout transactions with undo, close impact; every action returns its requests |
 //! | [`layout`] | layout operations ([`LayoutOp`]) and geometry: neighbours, keyboard resize, divider drags, minimum pane size |
-//! | [`Dialog`] | the lifecycle and naming dialogs, and their element |
+//! | [`Dialog`] | the lifecycle and naming dialogs, the clipboard question, and their element |
 //! | [`cache`] | the window's own cache of the workbench, shown before the daemon answers (spec §10.4) |
 //! | actions | every workbench command as a named GPUI action, so the command palette can list it; [`init`] binds their keys |
 //!
@@ -32,7 +32,7 @@ mod model;
 use console_domain::ids::{KernelSessionId, ViewId};
 use gpui::{App, KeyBinding, actions};
 
-pub use dialog::{Answer, Dialog, DialogInput, Purpose, dialog_element, dialog_id};
+pub use dialog::{Answer, Dialog, DialogInput, Purpose, body_id, dialog_element, dialog_id};
 pub use layout::{Direction, LayoutOp};
 pub use model::{
     ClosedPane, FIRST_VIEW_NAME, Impact, KernelRow, Selection, SidebarItem, Workbench,

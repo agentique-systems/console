@@ -26,6 +26,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use console_domain::clipboard::ClipboardRequest;
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, Snapshot};
 use console_domain::history::{HistoryEntry, HistoryQuery};
@@ -37,6 +38,7 @@ use console_domain::kernel::{KernelSessionInfo, Profile, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::screen::ScreenUpdate;
 use console_domain::workspace::{LayoutNode, ScrollAnchor, Surface, View, Workspace};
+use console_protocol::client::ClipboardSettled;
 use console_protocol::common::ErrorCode;
 
 /// A boxed future, as an object-safe trait method returns it.
@@ -385,6 +387,11 @@ pub enum DaemonEvent {
         /// Why it failed.
         error: String,
     },
+    /// A program asked to write the clipboard (OSC 52, client protocol 2.2): write it, or with
+    /// `ask` ask the user (`crate::clipboard`).
+    Clipboard(ClipboardRequest),
+    /// The question about a kernel session's clipboard writes was answered (by any client).
+    ClipboardSettled(ClipboardSettled),
 }
 
 /// What the window asks of the daemon (spec §7.3). Every request names its target by ID.
@@ -504,5 +511,14 @@ pub enum DaemonRequest {
         after: Option<RunId>,
         /// Most entries wanted.
         limit: u32,
+    },
+    /// The user's answer to the question about a kernel session's clipboard writes
+    /// (`decide_clipboard`, C-2.2, spec §12.2). What is written follows from the daemon's
+    /// [`DaemonEvent::ClipboardSettled`], never from this answer's reply.
+    DecideClipboard {
+        /// The kernel session.
+        kernel: KernelSessionId,
+        /// Allow its writes for the kernel session; `false` denies them.
+        allow: bool,
     },
 }

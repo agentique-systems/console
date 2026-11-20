@@ -362,6 +362,13 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
                 Err(error) => failed(RequestKind::History(id), error),
             }
         }
+        // The reply writes nothing (client.md "Clipboard"): the settlement that follows does.
+        DaemonRequest::DecideClipboard { kernel, allow } => {
+            if let Err(error) = client.decide_clipboard(kernel, allow) {
+                tracing::debug!(%error, "a clipboard answer was refused");
+            }
+            None
+        }
     }
 }
 
@@ -471,9 +478,13 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
                 Translated::End("the daemon ended the kernel status subscription".to_owned())
             }
         },
-        // OSC 52 writes need the GUI's prompt (spec §12.2): until it exists nothing is written,
-        // and an asking write stays unanswered, so the kernel session stays undecided.
-        StreamMessage::Clipboard(_) | StreamMessage::ClipboardSettled(_) => Translated::Nothing,
+        // OSC 52 writes (spec §12.2): the window writes them or asks (`crate::clipboard`).
+        StreamMessage::Clipboard(request) => {
+            Translated::Event(Box::new(DaemonEvent::Clipboard(request)))
+        }
+        StreamMessage::ClipboardSettled(settled) => {
+            Translated::Event(Box::new(DaemonEvent::ClipboardSettled(settled)))
+        }
     }
 }
 

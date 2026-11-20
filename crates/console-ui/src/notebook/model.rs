@@ -360,13 +360,15 @@ impl NotebookModel {
                     self.store_lines(lines);
                 }
             }
-            // The input editor's answers: the pane passes them on. The workbench's are the
-            // window's.
+            // The input editor's answers: the pane passes them on. The workbench's and the
+            // clipboard's are the window's.
             DaemonEvent::Completions { .. }
             | DaemonEvent::History { .. }
             | DaemonEvent::Workbench(_)
             | DaemonEvent::Answered { .. }
-            | DaemonEvent::PaneDraft { .. } => {}
+            | DaemonEvent::PaneDraft { .. }
+            | DaemonEvent::Clipboard(_)
+            | DaemonEvent::ClipboardSettled(_) => {}
             DaemonEvent::Failed { request, error } => {
                 // The daemon's messages carry no terminal output and no command text
                 // (`docs/protocols/client.md` "Errors"); still, debug level only.
