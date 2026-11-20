@@ -170,8 +170,11 @@ fn kernel_states_and_session_info_round_trip_and_reject_mixed_fields() {
         state: KernelState::Busy(run),
         size: size(),
         cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/tmp".into() }),
+        fallback_run: Some(RunId::new()),
     };
     assert_eq!(round_trip::<KernelSessionInfo, pb::KernelSessionInfo>(&info), info);
+    let none = KernelSessionInfo { fallback_run: None, ..info };
+    assert_eq!(round_trip::<KernelSessionInfo, pb::KernelSessionInfo>(&none), none);
     assert!(TerminalSize::try_from(pb::TerminalSize { cols: 70_000, rows: 24 }).is_err());
     assert!(TerminalSize::try_from(pb::TerminalSize { cols: 10, rows: 24 }).is_err());
 }
@@ -750,6 +753,7 @@ fn the_largest_records_fit_one_frame() {
         state: KernelState::Ended(KernelExit::Code(1)),
         size: size(),
         cwd: Some(path(MAX_PATH_BYTES)),
+        fallback_run: Some(RunId::new()),
     };
     frame(pb::KernelSessionInfo::try_from(&info).unwrap().encoded_len());
     frame(

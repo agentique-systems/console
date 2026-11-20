@@ -113,6 +113,7 @@ mod tests {
             state,
             size: TerminalSize::new(80, 24).unwrap(),
             cwd: Some(EnvPath::Host(PathBuf::from("C:\\src\\api"))),
+            fallback_run: None,
         }
     }
 
