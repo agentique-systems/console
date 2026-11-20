@@ -11,9 +11,14 @@
 //!   (`console_domain::input::PasteOrder`); and a bound on input on its way to a host
 //!   ([`InputGate`]), because a host task's request channel is unbounded.
 //! * The size authority of each kernel session's terminal ([`SizeAuthority`], spec §7.6).
-//! * Requests for hosts that have no client request to travel with (the end of a paste whose
-//!   client left, a screen nobody watches any more): kept until the next tick, which queues
-//!   them behind the work already queued on the store thread (`crate::notebook::Plan`).
+//! * What a client's departure leaves to do at the next tick, which queues it behind the work
+//!   already queued on the store thread (`crate::notebook::Plan`): the end of its open pastes,
+//!   numbered there so that it takes its place after every event numbered before (the paste
+//!   keeps refusing other input until then), and the unwatching of the runs it was the last to
+//!   watch, unless somebody watches them again by then.
+//! * Console's own path completions ([`paths`]): local directories only, one scan per surface.
+
+pub mod paths;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -204,8 +209,13 @@ pub struct Serving {
     pub(crate) paste_deadlines: HashMap<KernelSessionId, Instant>,
     pub(crate) sizes: HashMap<KernelSessionId, SizeAuthority>,
     pub(crate) gates: HashMap<KernelSessionId, Arc<InputGate>>,
-    /// Host requests waiting for the next tick, in order.
-    pub(crate) outbox: Vec<(KernelSessionId, HostRequest)>,
+    /// Open pastes whose client left, ended at the next tick.
+    pub(crate) left_pastes: Vec<(KernelSessionId, ConnId)>,
+    /// Runs whose last watcher left, unwatched at their hosts at the next tick unless watched
+    /// again by then.
+    pub(crate) unwatched: Vec<RunId>,
+    /// The surfaces whose path scan still runs.
+    pub(crate) scans: paths::ScanSlots,
 }
 
 impl Default for Serving {
@@ -225,7 +235,9 @@ impl Serving {
             paste_deadlines: HashMap::new(),
             sizes: HashMap::new(),
             gates: HashMap::new(),
-            outbox: Vec::new(),
+            left_pastes: Vec::new(),
+            unwatched: Vec::new(),
+            scans: paths::ScanSlots::default(),
         }
     }
 
@@ -234,7 +246,8 @@ impl Serving {
         Arc::clone(self.gates.entry(kernel).or_default())
     }
 
-    /// An input event of the hub's own (the end of a paste): numbered, for the outbox.
+    /// An input event of the hub's own (the end of a paste), numbered: to be planned at once,
+    /// under the same lock, so that it reaches the host in its number's place.
     pub(crate) fn own_input(
         &mut self,
         kernel: KernelSessionId,
@@ -245,11 +258,13 @@ impl Serving {
         (kernel, HostRequest::Input { run, seq, event, ticket: None })
     }
 
-    /// The earliest time something is due: a resize, or the end of a paste.
+    /// The earliest time something is due: a resize, the end of a paste, or what a client's
+    /// departure left to do (now).
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
         let sizes = self.sizes.values().filter_map(SizeAuthority::deadline);
-        sizes.chain(self.paste_deadlines.values().copied()).min()
+        let left = (!self.left_pastes.is_empty() || !self.unwatched.is_empty()).then(Instant::now);
+        sizes.chain(self.paste_deadlines.values().copied()).chain(left).min()
     }
 
     /// Forgets what is kept for a kernel session that ended.

@@ -466,7 +466,9 @@ impl World {
         for delta in deltas {
             let bytes = pb::DocumentDelta::try_from(&delta).expect("encodes").encoded_len();
             self.largest_delta = self.largest_delta.max(bytes);
-            let woken = self.sync.publish(&delta).expect("deltas are published in order");
+            let published = self.sync.publish(&delta);
+            assert_eq!(published.dropped, None, "deltas are published in order");
+            let woken = published.clients;
             self.pump_conns(&woken);
             let kept = self.sync.kept_delta_bytes(self.daemon.doc.id());
             assert!(kept <= self.limits.resume_bytes.max(self.largest_delta), "resume buffer");

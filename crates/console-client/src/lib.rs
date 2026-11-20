@@ -83,7 +83,7 @@ pub use client::{
 };
 pub use console_platform::spawn::{SpawnMethod, Spawned};
 pub use error::ClientError;
-pub use notebook::{HistoryPage, OutputLines, PASTE_PART_BYTES, paste_parts};
+pub use notebook::{HistoryPage, OutputLines, PASTE_PART_BYTES, PASTE_RETRY_PAUSES, paste_parts};
 pub use operation::{Operation, OperationStream};
 pub use options::{Autostart, ClientOptions, default_daemon_program};
 pub use start::{DAEMON_PROGRAM_NAME, DAEMON_STDIO_LOG};

@@ -10,22 +10,32 @@
 //! * A run's screen is watched at its host while at least one client watches it; after a host
 //!   (re)connection the watches are sent again (host.md: no `screen` before `watch_screen`).
 //! * **Fetches and history** are reads on the store thread, in order with the writes queued
-//!   before them, so a fetch sees every line whose size a delta reported.
+//!   before them, so a fetch sees every line whose size a delta reported. Their replies, and
+//!   those of completions, are built off the hub: each reserves a frame's bytes on the client's
+//!   queue when its request is handled (`crate::outlet::Outlet::reserve`), so the connection
+//!   stops reading requests before their replies could overfill it.
 //! * **Input** is numbered here, in one order per kernel session across clients (spec §4.6),
 //!   answered at once with its number, and queued behind the work already queued on the store
-//!   thread, so it never overtakes a `submit_run` or `launch` planned before it. One paste is
-//!   open per kernel session (`PasteOrder`); its end is sent by the daemon when the pasting
-//!   client leaves or the paste sees no part for 5 s. Input on its way to a host is bounded
-//!   (`crate::serving::InputGate`): beyond it a client gets `BUSY`.
+//!   thread, so it never overtakes a `submit_run` or `launch` planned before it. Input is taken
+//!   only while the kernel's session host is connected to this daemon: the numbering continues
+//!   above what the host applied, which the daemon learns when it connects. One paste is open
+//!   per kernel session (`PasteOrder`); its end is sent by the daemon when the pasting client
+//!   leaves or the paste sees no part for 5 s, numbered when it is planned, like any event.
+//!   Input on its way to a host is bounded (`crate::serving::InputGate`): beyond it a client
+//!   gets `BUSY`.
 //! * **Resize** follows the size authority (spec §7.6), debounced and clamped to 20 × 4.
 //! * **Completion** (spec §4.8) asks a live, idle Full-level kernel through a host of protocol
-//!   1.1 and answers within the client's deadline; Console's own history and path completions
-//!   answer when the kernel is busy, cannot complete, or is late (whose answer is dropped).
+//!   1.1 and answers within the client's deadline. Console's own completions are gathered at
+//!   the same time, each bound by the same deadline: earlier commands follow the kernel's items
+//!   (spec §3.3 "Console adds history-based suggestions"), and path names answer with them when
+//!   the kernel is busy, cannot complete, or is late (its answer is then dropped). What they
+//!   found when the deadline passes is what the reply holds, `truncated` when they were cut
+//!   short (`crate::serving::paths`).
 //!
 //! Closing a connection ends its subscriptions and nothing else (spec §7.5).
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use console_domain::completion::{
@@ -34,16 +44,19 @@ use console_domain::completion::{
 };
 use console_domain::document::DocumentChange;
 use console_domain::env::EnvPath;
-use console_domain::history::{HistoryEntry, HistoryQuery, TextMatch};
+use console_domain::history::{HistoryEntry, HistoryQuery, TextMatch, comes_after};
 use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
 use console_domain::input::{InputEvent, PASTE_TIMEOUT_MS, PasteRefusal};
 use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState, TerminalSize};
+use console_domain::limits::MAX_COMPLETION_ITEMS;
 use console_domain::output::{OutputSize, OutputSource};
 use console_protocol::client::{self, pb, take_page};
 use console_protocol::common::convert::{id, optional_id};
-use console_protocol::common::{ErrorCode, RemoteError, STREAM_TARGET_LEN, pb as common_pb};
+use console_protocol::common::{
+    ErrorCode, MAX_FRAME_LEN, RemoteError, STREAM_TARGET_LEN, pb as common_pb,
+};
 use console_protocol::host::HostCommand;
-use console_store::history::MAX_HISTORY_PAGE;
+use console_store::history::{HistoryPageQuery, MAX_HISTORY_PAGE};
 use console_store::{
     HistoryEntry as StoredEntry, HistoryQuery as StoreQuery, Store, StoreError,
     TextMatch as StoreMatch,
@@ -57,18 +70,17 @@ use super::{ConnId, Hub, Next, Order, Outcome, message};
 use crate::notebook::kernels::HostPhase;
 use crate::notebook::{Changes, Effect, HostRequest, Notebook, Now, Plan};
 use crate::ops::{Answer, Request};
-use crate::outlet::Outlet;
+use crate::outlet::ReplySlot;
+use crate::serving::paths::{self, Scan, ScanSlot};
 use crate::serving::{PUMP_BYTES, PUMP_FRAMES};
 use crate::storage::{Permit, Step, StoreHandle};
 
 /// History completions offered at most *(tunable)*.
 const MAX_HISTORY_ITEMS: usize = 32;
 
-/// Directory entries looked at for one path completion at most *(tunable)*.
-const MAX_SCANNED_ENTRIES: usize = 4096;
-
-/// Path completions offered at most *(tunable)*.
-const MAX_PATH_ITEMS: usize = 256;
+/// The bytes reserved on a client's queue for a reply built off the hub: a frame, which every
+/// reply fits (spec §7.2).
+const REPLY_RESERVE: usize = MAX_FRAME_LEN;
 
 fn now_answer(answer: Answer) -> Outcome {
     Outcome::Now(answer, Next::Continue)
@@ -161,14 +173,14 @@ impl Hub {
     // --- stream messages ----------------------------------------------------------------------
 
     /// Queues the next stream messages of `conn` while its queue holds less than
-    /// [`PUMP_BYTES`] and [`PUMP_FRAMES`] (`crate::serving`). Called after an answer, after
-    /// published changes, and when the client's writer made room (`crate::conn`).
+    /// [`PUMP_BYTES`] and [`PUMP_FRAMES`] of them (`crate::serving`). Called after an answer,
+    /// after published changes, and when the client's writer made room (`crate::conn`). Only
+    /// this, under the hub's lock, queues stream frames, so the room it saw is still there when
+    /// it queues one, whatever replies arrive meanwhile (`crate::outlet`).
     pub fn pump(&mut self, conn: ConnId) {
         let Some(outlet) = self.clients.get(&conn).cloned() else { return };
         let Some(core) = self.core.as_mut() else { return };
-        while outlet.queued_bytes() < PUMP_BYTES
-            && outlet.backlog().is_some_and(|frames| frames < PUMP_FRAMES)
-        {
+        while outlet.stream_room(PUMP_BYTES, PUMP_FRAMES) {
             let Some(body) = core.serving.sync.next(conn) else { break };
             if !outlet.stream(message(0, body)) {
                 break;
@@ -190,9 +202,11 @@ impl Hub {
         let serving = &mut core.serving;
         let mut woken = BTreeSet::new();
         for delta in &changes.deltas {
-            match serving.sync.publish(delta) {
-                Ok(clients) => woken.extend(clients),
-                Err(error) => tracing::error!(%error, "a document change could not be published"),
+            let published = serving.sync.publish(delta);
+            woken.extend(published.clients);
+            if let Some(error) = published.dropped {
+                // Its subscribers start again from a snapshot (`OVERRUN`).
+                tracing::error!(%error, "a document change could not be published");
             }
             for change in &delta.changes {
                 if let DocumentChange::RunUpdated(run) = change
@@ -259,34 +273,30 @@ impl Hub {
         }
     }
 
-    /// A client left: its subscriptions end; runs nobody watches any more are unwatched at their
-    /// hosts, its open paste is ended, and it is no longer a size authority. Those requests
-    /// travel behind the work queued before them, at the next tick.
+    /// A client left: its subscriptions end, and it is no longer a size authority. The runs
+    /// nobody watches any more are unwatched at their hosts, and its open pastes ended, at the
+    /// next tick ([`Hub::serving_tick`]), behind the work queued before them: the paste end is
+    /// numbered there, so it reaches the host after every event numbered before it, and until
+    /// then the paste refuses other input as it did.
     pub(super) fn serving_client_left(&mut self, conn: ConnId) {
         let Some(core) = self.core.as_mut() else { return };
         let serving = &mut core.serving;
-        let mut outbox = Vec::new();
-        for run in serving.sync.client_left(conn) {
-            if let Some(kernel) = core.notebook.executing(run) {
-                let unwatch = HostCommand::WatchScreen { run, watch: false };
-                outbox.push((kernel, HostRequest::Command(unwatch)));
-            }
-        }
-        let kernels: Vec<KernelSessionId> = serving.pastes.keys().copied().collect();
-        for kernel in kernels {
-            let ended = serving.pastes.get_mut(&kernel).and_then(|order| order.client_gone(conn));
-            if let Some((run, ending)) = ended {
-                serving.paste_deadlines.remove(&kernel);
-                outbox.push(serving.own_input(kernel, run, ending));
-            }
-        }
+        let unwatched = serving.sync.client_left(conn);
+        let pasting: Vec<KernelSessionId> = serving
+            .pastes
+            .iter()
+            .filter(|(_, order)| order.open().is_some_and(|(client, _)| client == conn))
+            .map(|(kernel, _)| *kernel)
+            .collect();
         for sizes in serving.sizes.values_mut() {
             sizes.left(conn);
         }
-        if !outbox.is_empty() {
-            serving.outbox.extend(outbox);
-            self.wake_at(Instant::now());
+        if unwatched.is_empty() && pasting.is_empty() {
+            return;
         }
+        serving.unwatched.extend(unwatched);
+        serving.left_pastes.extend(pasting.into_iter().map(|kernel| (kernel, conn)));
+        self.wake_at(Instant::now());
     }
 
     /// Asks the executor for a [`Hub::serving_tick`] at `at`.
@@ -296,15 +306,37 @@ impl Hub {
         }
     }
 
-    /// What is due in the serving layer: the end of pastes that saw no part for 5 s, the host
-    /// requests kept for this tick, and debounced resizes. Queued behind the work queued
-    /// before it, with `permit` (`None` when the store is gone: nothing is queued then).
+    /// What is due in the serving layer: the end of pastes whose client left or that saw no
+    /// part for 5 s, the unwatching of runs nobody watches any more, and debounced resizes.
+    /// Queued behind the work queued before it, with `permit` (`None` when the store is gone:
+    /// nothing is queued then). Input is numbered here, under the hub's lock, as the plan is
+    /// queued, so it takes its place after every event queued before.
     pub fn serving_tick(&mut self, permit: Option<Permit>) {
         let Some(core) = self.core.as_mut() else { return };
         let now = Now::current();
         let serving = &mut core.serving;
         let mut plan = Plan::after_queued_work();
         let mut any = false;
+        for (kernel, conn) in std::mem::take(&mut serving.left_pastes) {
+            let ended = serving.pastes.get_mut(&kernel).and_then(|order| order.client_gone(conn));
+            if let Some((run, ending)) = ended {
+                serving.paste_deadlines.remove(&kernel);
+                let (kernel, request) = serving.own_input(kernel, run, ending);
+                plan.effect(Effect::Host { kernel, request });
+                any = true;
+            }
+        }
+        for run in std::mem::take(&mut serving.unwatched) {
+            // Watched again meanwhile: that watch was sent after this departure, and stays.
+            if serving.sync.is_watched(run) {
+                continue;
+            }
+            if let Some(kernel) = core.notebook.executing(run) {
+                let unwatch = HostCommand::WatchScreen { run, watch: false };
+                plan.effect(Effect::Host { kernel, request: HostRequest::Command(unwatch) });
+                any = true;
+            }
+        }
         let timed_out: Vec<KernelSessionId> = serving
             .paste_deadlines
             .iter()
@@ -326,10 +358,6 @@ impl Hub {
                 }
                 None => {}
             }
-        }
-        for (kernel, request) in serving.outbox.drain(..) {
-            plan.effect(Effect::Host { kernel, request });
-            any = true;
         }
         let due: Vec<(KernelSessionId, TerminalSize)> = serving
             .sizes
@@ -418,13 +446,11 @@ impl Hub {
             return refuse(not_found("output"));
         };
         let range = fetch_range(fetch.first_line, fetch.max_lines, &size);
-        let Some(outlet) = self.clients.get(&conn).cloned() else {
-            return Outcome::Read(Plan::default());
-        };
+        let Some(reply) = self.reply_slot(conn) else { return Outcome::Read(Plan::default()) };
         let mut plan = Plan::default();
         plan.step(Step::Read(Box::new(move |store| {
             let answer = read_lines(store, source, range, size);
-            let _ = outlet.reply(message(request_id, answer));
+            let _ = reply.reply(message(request_id, answer));
         })));
         Outcome::Read(plan)
     }
@@ -444,9 +470,7 @@ impl Hub {
             Err(error) => return refuse(malformed(error)),
         };
         let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
-        let Some(outlet) = self.clients.get(&conn).cloned() else {
-            return Outcome::Read(Plan::default());
-        };
+        let Some(reply) = self.reply_slot(conn) else { return Outcome::Read(Plan::default()) };
         let mut plan = Plan::default();
         plan.step(Step::Read(Box::new(move |store| {
             let answer = match history_page(store, &filter, after, limit) {
@@ -458,9 +482,15 @@ impl Hub {
                 }
                 Err(error) => Answer::Error(internal(error).into()),
             };
-            let _ = outlet.reply(message(request_id, answer));
+            let _ = reply.reply(message(request_id, answer));
         })));
         Outcome::Read(plan)
+    }
+
+    /// A frame's bytes reserved on the queue of `conn` for a reply built off the hub; `None`
+    /// when it is not a client (any more).
+    fn reply_slot(&self, conn: ConnId) -> Option<ReplySlot> {
+        Some(self.clients.get(&conn)?.reserve(REPLY_RESERVE))
     }
 
     // --- input and size (spec §4.6, §7.6) ---------------------------------------------------
@@ -482,6 +512,13 @@ impl Hub {
         let Some(kernel) = core.notebook.executing(run) else {
             return refuse(busy("the run is not running"));
         };
+        // Numbers continue above what the host applied, which this daemon learns when the host
+        // connects to it (after a daemon restart, too): no input before that.
+        let connected =
+            core.notebook.kernel(kernel).is_some_and(|k| matches!(k.phase(), HostPhase::Connected));
+        if !connected {
+            return refuse(busy("the kernel's session host is not connected"));
+        }
         let applied = core.notebook.kernel_size(kernel);
         let now = Now::current();
         let serving = &mut core.serving;
@@ -600,11 +637,11 @@ impl Hub {
             }
             _ => (None, KernelCompletion::Unavailable),
         };
-        let Some(outlet) = self.clients.get(&conn).cloned() else {
-            return Outcome::Read(Plan::default());
-        };
-        let asked = Asked { host, not_asked, store: core.store.clone(), cwd };
-        tokio::spawn(answer_completion(outlet, request_id, text, deadline, asked));
+        // One path scan per surface: while its last one still runs, this one gets none.
+        let scan = core.serving.scans.take(surface);
+        let asked = Asked { host, not_asked, store: core.store.clone(), cwd, scan };
+        let Some(reply) = self.reply_slot(conn) else { return Outcome::Read(Plan::default()) };
+        tokio::spawn(answer_completion(reply, request_id, text, deadline, asked));
         Outcome::Read(Plan::default())
     }
 }
@@ -660,10 +697,11 @@ fn domain_entry(entry: StoredEntry) -> HistoryEntry {
     }
 }
 
-/// One page of the history `query` selects (spec §3.3), newest first, after the entry of run
-/// `after`, at most `limit` entries (0: [`DEFAULT_HISTORY_PAGE`]), and whether more remain.
-/// The store compares text exactly; a text filter that ignores case is applied here, with
-/// `HistoryQuery::matches`, which defines what a query selects.
+/// One page of the history `query` selects (spec §3.3), newest first: entries whose run ID is
+/// below `after` ([`comes_after`]: whether or not the entry `after` names still exists), at
+/// most `limit` (0: [`DEFAULT_HISTORY_PAGE`]), and whether more remain. The store applies every
+/// filter (`console_store::history::HistoryPageQuery`, with `HistoryQuery::matches`' rule, which
+/// is checked again here).
 fn history_page(
     store: &Store,
     query: &HistoryQuery,
@@ -672,46 +710,35 @@ fn history_page(
 ) -> Result<(Vec<HistoryEntry>, bool), StoreError> {
     let wanted = match limit {
         0 => DEFAULT_HISTORY_PAGE,
-        n => n.min(MAX_HISTORY_PAGE),
+        n => n.min(MAX_HISTORY_PAGE - 1),
     };
-    let mut before = match after {
-        None => None,
-        Some(run) => match store.history_entry(run)? {
-            Some(entry) => Some(entry.id),
-            // Pruned meanwhile: nothing is older that the client has not seen.
-            None => return Ok((Vec::new(), false)),
-        },
+    let (text, ignore_case) = match &query.text {
+        None => (None, false),
+        Some(filter) => (
+            Some(match filter.mode {
+                TextMatch::Prefix => StoreMatch::Prefix(filter.text.clone()),
+                TextMatch::Substring => StoreMatch::Substring(filter.text.clone()),
+            }),
+            filter.ignore_case,
+        ),
     };
-    let text =
-        query.text.as_ref().filter(|filter| !filter.ignore_case).map(|filter| match filter.mode {
-            TextMatch::Prefix => StoreMatch::Prefix(filter.text.clone()),
-            TextMatch::Substring => StoreMatch::Substring(filter.text.clone()),
-        });
-    let mut page = Vec::new();
-    loop {
-        let batch = store.history(&StoreQuery {
-            workspace: query.workspace,
-            cwd: query.directory.clone(),
-            text: text.clone(),
-            before,
-            limit: MAX_HISTORY_PAGE,
-        })?;
-        let exhausted = batch.len() < MAX_HISTORY_PAGE;
-        for entry in batch {
-            before = Some(entry.id);
-            let entry = domain_entry(entry);
-            if !query.matches(&entry) {
-                continue;
-            }
-            if page.len() == wanted {
-                return Ok((page, true));
-            }
-            page.push(entry);
-        }
-        if exhausted {
-            return Ok((page, false));
-        }
-    }
+    // One more than wanted tells whether more remain.
+    let found = store.history_page(&HistoryPageQuery {
+        workspace: query.workspace,
+        cwd: query.directory.clone(),
+        text,
+        ignore_case,
+        after,
+        limit: wanted + 1,
+    })?;
+    let more = found.len() > wanted;
+    let page = found
+        .into_iter()
+        .take(wanted)
+        .map(domain_entry)
+        .filter(|entry| comes_after(entry.run, after) && query.matches(entry))
+        .collect();
+    Ok((page, more))
 }
 
 /// Whom a completion asks, and what Console's own completions need.
@@ -723,27 +750,47 @@ struct Asked {
     store: StoreHandle,
     /// The kernel session's last working directory, for path completion.
     cwd: Option<EnvPath>,
+    /// The surface's path scan, unless its last one still runs.
+    scan: Option<ScanSlot>,
 }
 
-/// Answers one `complete` within its deadline (spec §4.8): the kernel's completions when it
-/// answers in time, otherwise Console's own (computed meanwhile, within the same deadline).
+/// Answers one `complete` within its deadline (spec §4.8). The kernel is asked, and Console's
+/// own completions are gathered meanwhile, each on its own and bound by the same deadline: the
+/// kernel's items when it answers in time, followed by earlier commands; otherwise earlier
+/// commands and path names. What Console's own completions found when the deadline passed is
+/// what the reply holds, `truncated` when they were cut short.
 async fn answer_completion(
-    outlet: std::sync::Arc<Outlet>,
+    reply: ReplySlot,
     request_id: u64,
     text: CompletionRequest,
     deadline: Duration,
     asked: Asked,
 ) {
     let end = Instant::now() + deadline;
-    let own = tokio::spawn(own_completions(asked.store, text.clone(), asked.cwd));
+    let mut history_read = {
+        let (store, text) = (asked.store.clone(), text.clone());
+        tokio::spawn(async move { store.read(move |store| history_items(store, &text)).await })
+    };
+    let scan = Arc::new(Scan::default());
+    let scanning = asked.scan.map(|slot| {
+        let (scan, text, cwd) = (Arc::clone(&scan), text.clone(), asked.cwd.clone());
+        tokio::task::spawn_blocking(move || {
+            // The surface may scan again once this one has ended, stopped or not.
+            let _slot = slot;
+            paths::scan(&text, cwd.as_ref(), &scan)
+        })
+    });
     let kernel = match asked.host {
         Some(host) => {
             let (reply, answer) = oneshot::channel();
-            if host.send(HostRequest::Complete { text, reply }).is_err() {
+            if host.send(HostRequest::Complete { text: text.clone(), reply }).is_err() {
                 Err(KernelCompletion::Unavailable)
             } else {
                 match tokio::time::timeout_at(end, answer).await {
-                    Ok(Ok(reply)) => Ok(reply.completions),
+                    Ok(Ok(reply)) if reply.completions.kernel == KernelCompletion::Answered => {
+                        Ok(reply.completions)
+                    }
+                    Ok(Ok(reply)) => Err(reply.completions.kernel),
                     // The host connection broke meanwhile.
                     Ok(Err(_)) => Err(KernelCompletion::Unavailable),
                     // Late: the answer is dropped when it comes (by its `req`).
@@ -753,41 +800,57 @@ async fn answer_completion(
         }
         None => Err(asked.not_asked),
     };
-    let completions = match kernel {
-        Ok(completions) if completions.kernel == KernelCompletion::Answered => completions,
-        Ok(completions) => own_answer(own, end, completions.kernel).await,
-        Err(kernel) => own_answer(own, end, kernel).await,
+    let (history, history_cut) = match tokio::time::timeout_at(end, &mut history_read).await {
+        Ok(Ok(Ok(items))) => (items, false),
+        // The store is gone; nothing to wait for.
+        Ok(Ok(Err(_)) | Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            // Not queued yet, or answering into the void: it holds no place in the store's
+            // queue for longer than its read.
+            history_read.abort();
+            (Vec::new(), true)
+        }
     };
+    let mut completions =
+        match kernel {
+            Ok(mut completions) => {
+                scan.stop();
+                let lines: HashSet<String> = completions
+                    .items
+                    .iter()
+                    .filter_map(|item| item.apply(&text).map(|(line, _)| line))
+                    .collect();
+                // Each earlier command once, unless the kernel offered the same line.
+                completions.items.extend(history.into_iter().filter(|item| {
+                    item.apply(&text).is_some_and(|(line, _)| !lines.contains(&line))
+                }));
+                completions.truncated |= history_cut;
+                completions
+            }
+            Err(kernel) => {
+                let finished = match scanning {
+                    Some(scanning) => match tokio::time::timeout_at(end, scanning).await {
+                        Ok(Ok(finished)) => finished,
+                        Ok(Err(_)) => true,
+                        // It stops at its next name; what it found so far is used.
+                        Err(_) => false,
+                    },
+                    // The surface's last scan still runs.
+                    None => false,
+                };
+                scan.stop();
+                let (path_items, paths_cut) = paths::items(&text, scan.found());
+                let mut items = history;
+                items.extend(path_items);
+                Completions { items, truncated: history_cut || paths_cut || !finished, kernel }
+            }
+        };
+    if completions.items.len() > MAX_COMPLETION_ITEMS {
+        completions.items.truncate(MAX_COMPLETION_ITEMS);
+        completions.truncated = true;
+    }
     let answer = Answer::Completions((&completions).into());
-    let _ = outlet.reply(message(request_id, answer));
-}
-
-async fn own_answer(
-    own: tokio::task::JoinHandle<Vec<CompletionItem>>,
-    end: Instant,
-    kernel: KernelCompletion,
-) -> Completions {
-    let items = match tokio::time::timeout_at(end, own).await {
-        Ok(Ok(items)) => items,
-        _ => Vec::new(),
-    };
-    Completions { items, truncated: false, kernel }
-}
-
-/// Console's own completions (spec §4.8): earlier commands that start with the text before the
-/// cursor, and names in the directory of the word being typed.
-async fn own_completions(
-    store: StoreHandle,
-    text: CompletionRequest,
-    cwd: Option<EnvPath>,
-) -> Vec<CompletionItem> {
-    let for_history = text.clone();
-    let history = store.read(move |store| history_items(store, &for_history));
-    let paths = tokio::task::spawn_blocking(move || path_items(&text, cwd.as_ref()));
-    let (history, paths) = tokio::join!(history, paths);
-    let mut items = history.unwrap_or_default();
-    items.extend(paths.unwrap_or_default());
-    items
+    let _ = reply.reply(message(request_id, answer));
 }
 
 /// Earlier commands that start with the line typed so far, newest first, each once: each
@@ -824,99 +887,4 @@ fn history_items(store: &Store, text: &CompletionRequest) -> Vec<CompletionItem>
         }
     }
     items
-}
-
-/// Names in the directory of the word before the cursor that start with what is typed of it,
-/// read as the user from the kernel's last working directory (spec §4.8). Paths of a WSL
-/// distribution are not read from the host.
-fn path_items(text: &CompletionRequest, cwd: Option<&EnvPath>) -> Vec<CompletionItem> {
-    let Some(EnvPath::Host(cwd)) = cwd else { return Vec::new() };
-    let word = text.before.rsplit(char::is_whitespace).next().unwrap_or_default();
-    let cut = word.rfind(['/', '\\']).map_or(0, |at| at + 1);
-    let (dir, typed) = word.split_at(cut);
-    let base: PathBuf =
-        if Path::new(dir).is_absolute() { PathBuf::from(dir) } else { cwd.join(dir) };
-    let Ok(entries) = std::fs::read_dir(&base) else { return Vec::new() };
-    let separator = if dir.contains('\\') {
-        '\\'
-    } else if dir.contains('/') {
-        '/'
-    } else {
-        std::path::MAIN_SEPARATOR
-    };
-    let mut names: Vec<(String, bool)> = entries
-        .take(MAX_SCANNED_ENTRIES)
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let matches =
-                name.get(..typed.len()).is_some_and(|head| head.eq_ignore_ascii_case(typed));
-            // Hidden names only when asked for.
-            if !matches || (typed.is_empty() && name.starts_with('.')) {
-                return None;
-            }
-            let directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            Some((name, directory))
-        })
-        .collect();
-    names.sort();
-    names
-        .into_iter()
-        .take(MAX_PATH_ITEMS)
-        .map(|(name, directory)| CompletionItem {
-            text: if directory {
-                format!("{dir}{name}{separator}")
-            } else {
-                format!("{dir}{name}")
-            },
-            replace_before: u32_len(word.len()),
-            replace_after: 0,
-            display: None,
-            description: None,
-            kind: Some(if directory { CompletionKind::Directory } else { CompletionKind::File }),
-            source: CompletionSource::Path,
-        })
-        .filter(|item| item.validate().is_ok())
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn path_completion_offers_the_names_that_continue_the_word() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("src")).unwrap();
-        std::fs::create_dir(dir.path().join("src").join("bin")).unwrap();
-        std::fs::write(dir.path().join("Setup.ps1"), "").unwrap();
-        std::fs::write(dir.path().join("server.log"), "").unwrap();
-        std::fs::write(dir.path().join(".hidden"), "").unwrap();
-        let cwd = EnvPath::Host(dir.path().to_path_buf());
-        let request =
-            |before: &str| CompletionRequest { before: before.into(), after: String::new() };
-
-        let items = path_items(&request("cat se"), Some(&cwd));
-        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
-        assert_eq!(texts, ["Setup.ps1", "server.log"], "ASCII case is ignored");
-        assert!(items.iter().all(|i| i.replace_before == 2 && i.source == CompletionSource::Path));
-
-        let items = path_items(&request("cd s"), Some(&cwd));
-        let dir_item = items.iter().find(|i| i.kind == Some(CompletionKind::Directory)).unwrap();
-        assert_eq!(dir_item.text, format!("src{}", std::path::MAIN_SEPARATOR));
-
-        let items = path_items(&request("ls src/b"), Some(&cwd));
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].text, "src/bin/");
-        assert_eq!(items[0].replace_before, 5);
-        let applied = items[0].apply(&request("ls src/b")).unwrap();
-        assert_eq!(applied.0, "ls src/bin/");
-
-        let all = path_items(&request("ls "), Some(&cwd));
-        assert!(all.iter().all(|i| !i.text.starts_with('.')), "hidden names only when asked");
-        assert_eq!(path_items(&request("ls ."), Some(&cwd)).len(), 1);
-        let wsl = EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home".into() };
-        assert!(path_items(&request("ls "), Some(&wsl)).is_empty());
-        assert!(path_items(&request("ls "), None).is_empty());
-    }
 }

@@ -79,6 +79,16 @@ impl Default for SyncLimits {
     }
 }
 
+/// What [`SyncService::publish`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published<C> {
+    /// The clients that may now have something new: pull for them.
+    pub clients: Vec<C>,
+    /// The delta could not be published: the document's publisher was dropped, and its
+    /// subscribers were told to subscribe again (`OVERRUN`).
+    pub dropped: Option<SyncError>,
+}
+
 /// A change the service cannot publish. Each one is a fault of the caller, not of a client.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SyncError {
@@ -234,27 +244,35 @@ impl<C: Copy + Ord> SyncService<C> {
     }
 
     /// Publishes the next delta of a document (sequence numbers +1, no gaps). Documents that no
-    /// client subscribed to in this daemon instance keep nothing. Returns the subscribers.
-    pub fn publish(&mut self, delta: &Delta) -> Result<Vec<C>, SyncError> {
+    /// client subscribed to in this daemon instance keep nothing. Returns the subscribers to
+    /// pull for.
+    ///
+    /// A delta that cannot be published (out of sequence, or not encodable) would leave the
+    /// document's subscribers waiting for it forever: the document's publisher is dropped, its
+    /// subscribers receive `unsubscribed` (`OVERRUN`) and subscribe again (from a snapshot),
+    /// and the error is returned in [`Published::dropped`].
+    pub fn publish(&mut self, delta: &Delta) -> Published<C> {
         let Some(publisher) = self.documents.get_mut(&delta.document) else {
-            return Ok(Vec::new());
+            return Published { clients: Vec::new(), dropped: None };
         };
-        publisher.publish(delta)?;
-        Ok(publisher.subscribers().collect())
+        match publisher.publish(delta) {
+            Ok(()) => Published { clients: publisher.subscribers().collect(), dropped: None },
+            Err(error) => {
+                let clients = self.drop_document(delta.document, pb::UnsubscribedReason::Overrun);
+                Published { clients, dropped: Some(error) }
+            }
+        }
     }
 
-    /// The document was deleted: its subscribers receive `unsubscribed` (`DELETED`) and it keeps
-    /// nothing. Returns the subscribers.
-    pub fn document_deleted(&mut self, document: DocumentId) -> Vec<C> {
+    /// Forgets a document's publisher; its subscribers receive `unsubscribed` for `reason`.
+    /// Returns them.
+    fn drop_document(&mut self, document: DocumentId, reason: pb::UnsubscribedReason) -> Vec<C> {
         self.idle.retain(|id| *id != document);
         let Some(publisher) = self.documents.remove(&document) else {
             return Vec::new();
         };
         let clients: Vec<C> = publisher.subscribers().collect();
-        let notice = unsubscribed(
-            pb::unsubscribed::Target::Document(document.to_wire()),
-            pb::UnsubscribedReason::Deleted,
-        );
+        let notice = unsubscribed(pb::unsubscribed::Target::Document(document.to_wire()), reason);
         for client in &clients {
             if let Some(state) = self.clients.get_mut(client) {
                 state.remove(Subscription::Document(document));
@@ -262,6 +280,12 @@ impl<C: Copy + Ord> SyncService<C> {
             }
         }
         clients
+    }
+
+    /// The document was deleted: its subscribers receive `unsubscribed` (`DELETED`) and it keeps
+    /// nothing. Returns the subscribers.
+    pub fn document_deleted(&mut self, document: DocumentId) -> Vec<C> {
+        self.drop_document(document, pb::UnsubscribedReason::Deleted)
     }
 
     /// Encoded bytes of the deltas `document` keeps for resuming subscribers (for tests and
@@ -358,6 +382,12 @@ impl<C: Copy + Ord> SyncService<C> {
     /// `watch_screen` for its run if it is one of these.
     pub fn watched_runs(&self) -> impl Iterator<Item = RunId> + '_ {
         self.screens.keys().copied()
+    }
+
+    /// Whether somebody watches `run`.
+    #[must_use]
+    pub fn is_watched(&self, run: RunId) -> bool {
+        self.screens.contains_key(&run)
     }
 
     /// The latest complete screen of a watched run, once the host has sent one.

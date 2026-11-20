@@ -2,12 +2,15 @@
 //! §7.3 "Subscriptions: kernel session status").
 //!
 //! A subscriber receives every kernel session the daemon holds, one per message, then one
-//! message for each change. Status is latest-wins: a subscriber that has not yet received a
-//! session's earlier change receives only the latest state, so what is held per subscriber is a
-//! set of kernel session IDs, and the latest record is kept only while a subscriber still has to
-//! receive it.
+//! message for each change, in the order the changes happened (client.md). A change of a
+//! session whose earlier change the subscriber has not received yet takes that change's place
+//! with the latest state: a subscriber that falls behind may get only the latest state of a
+//! session, but never one session's change before another session's earlier one (the old
+//! session's end always comes before its restart's start). What is held per subscriber is the
+//! queue of the sessions it has still to receive, one entry per session, and the latest record
+//! is kept only while a subscriber still has to receive it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use console_domain::ids::KernelSessionId;
 use console_domain::kernel::KernelSessionInfo;
@@ -21,8 +24,9 @@ use crate::SyncError;
 pub(crate) struct KernelSessions<C> {
     /// The latest record of each kernel session a subscriber has still to receive.
     latest: BTreeMap<KernelSessionId, common_pb::KernelSessionInfo>,
-    /// Per subscriber, the kernel sessions it has still to receive.
-    pending: BTreeMap<C, BTreeSet<KernelSessionId>>,
+    /// Per subscriber, the kernel sessions it has still to receive, in the order of their
+    /// first change it has not received; each at most once.
+    pending: BTreeMap<C, VecDeque<KernelSessionId>>,
 }
 
 impl<C> Default for KernelSessions<C> {
@@ -38,10 +42,12 @@ impl<C: Copy + Ord> KernelSessions<C> {
         client: C,
         sessions: impl IntoIterator<Item = &'a KernelSessionInfo>,
     ) -> Result<(), SyncError> {
-        let mut ids = BTreeSet::new();
+        let mut ids = VecDeque::new();
         for info in sessions {
             self.latest.insert(info.id, common_pb::KernelSessionInfo::try_from(info)?);
-            ids.insert(info.id);
+            if !ids.contains(&info.id) {
+                ids.push_back(info.id);
+            }
         }
         self.pending.insert(client, ids);
         self.collect();
@@ -62,14 +68,16 @@ impl<C: Copy + Ord> KernelSessions<C> {
         }
         self.latest.insert(info.id, common_pb::KernelSessionInfo::try_from(info)?);
         for ids in self.pending.values_mut() {
-            ids.insert(info.id);
+            if !ids.contains(&info.id) {
+                ids.push_back(info.id);
+            }
         }
         Ok(self.pending.keys().copied().collect())
     }
 
     /// The next status message for `client`, if any.
     pub(crate) fn pull(&mut self, client: C) -> Option<pb::server_message::Body> {
-        let id = self.pending.get_mut(&client)?.pop_first()?;
+        let id = self.pending.get_mut(&client)?.pop_front()?;
         let info = self.latest.get(&id).cloned();
         if !self.pending.values().any(|ids| ids.contains(&id)) {
             self.latest.remove(&id);
@@ -158,6 +166,31 @@ mod tests {
         let latest = KernelSessionInfo::try_from(changed.kernel_session.unwrap()).unwrap();
         assert_eq!(latest, a3, "only the latest state");
         assert!(sessions.pull(1).is_none());
+    }
+
+    #[test]
+    fn changes_arrive_in_the_order_they_happened() {
+        let mut sessions = KernelSessions::default();
+        let old = info(KernelState::Idle);
+        sessions.subscribe(1, [&old]).unwrap();
+        assert_eq!(ids(&mut sessions, 1).len(), 1);
+        // A restart: the old session ends, then its successor starts and changes again before
+        // the subscriber reads anything.
+        let ended = KernelSessionInfo { state: ended(), ..old.clone() };
+        let new = info(KernelState::Starting);
+        let new_idle = KernelSessionInfo { state: KernelState::Idle, ..new.clone() };
+        sessions.changed(&ended).unwrap();
+        sessions.changed(&new).unwrap();
+        sessions.changed(&new_idle).unwrap();
+        let received: Vec<KernelSessionInfo> = std::iter::from_fn(|| sessions.pull(1))
+            .map(|body| match body {
+                pb::server_message::Body::KernelSessionChanged(changed) => {
+                    KernelSessionInfo::try_from(changed.kernel_session.unwrap()).unwrap()
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(received, [ended, new_idle], "the old end first; the new one coalesced");
     }
 
     #[test]

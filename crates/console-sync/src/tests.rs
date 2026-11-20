@@ -82,15 +82,35 @@ fn an_overrun_subscriber_is_told_and_resumes_with_a_snapshot() {
     sync.subscribe_document(1, &daemon, None).unwrap();
     drain(&mut sync, 1);
     for text in ["a", "b", "c"] {
-        assert_eq!(sync.publish(&add(&mut daemon, text)).unwrap(), [1]);
+        assert_eq!(sync.publish(&add(&mut daemon, text)).clients, [1]);
     }
     let bodies = drain(&mut sync, 1);
     assert_eq!(bodies.len(), 1);
     assert_eq!(reason(&bodies[0]), Some(pb::UnsubscribedReason::Overrun));
-    assert!(sync.publish(&add(&mut daemon, "d")).unwrap().is_empty(), "no subscriber left");
+    assert!(sync.publish(&add(&mut daemon, "d")).clients.is_empty(), "no subscriber left");
     let reply = sync.subscribe_document(1, &daemon, Some(0)).unwrap();
     assert!(reply.snapshot);
     assert_eq!(reply.seq, 4);
+}
+
+#[test]
+fn a_delta_that_cannot_be_published_sends_its_subscribers_to_a_new_snapshot() {
+    let mut daemon = document();
+    let mut sync = SyncService::new(SyncLimits::default());
+    sync.subscribe_document(1, &daemon, None).unwrap();
+    drain(&mut sync, 1);
+    let _skipped = add(&mut daemon, "lost");
+    let published = sync.publish(&add(&mut daemon, "out of sequence"));
+    assert!(matches!(published.dropped, Some(SyncError::OutOfSequence { .. })));
+    assert_eq!(published.clients, [1]);
+    let bodies = drain(&mut sync, 1);
+    assert_eq!(
+        bodies.iter().map(reason).collect::<Vec<_>>(),
+        [Some(pb::UnsubscribedReason::Overrun)]
+    );
+    assert_eq!(sync.published_seq(daemon.id()), None, "the publisher is gone");
+    let again = sync.subscribe_document(1, &daemon, Some(0)).unwrap();
+    assert_eq!(again, pb::DocumentSubscribed { snapshot: true, seq: 2 }, "a new snapshot");
 }
 
 #[test]
@@ -100,7 +120,7 @@ fn a_reconnecting_client_resumes_from_a_document_without_subscribers() {
     sync.subscribe_document(1, &daemon, None).unwrap();
     drain(&mut sync, 1);
     assert!(sync.client_left(1).is_empty());
-    sync.publish(&add(&mut daemon, "while away")).unwrap();
+    assert!(sync.publish(&add(&mut daemon, "while away")).dropped.is_none());
     let reply = sync.subscribe_document(2, &daemon, Some(0)).unwrap();
     assert_eq!(reply, pb::DocumentSubscribed { snapshot: false, seq: 0 });
     assert_eq!(drain(&mut sync, 2).iter().map(kind).collect::<Vec<_>>(), ["delta"]);
@@ -137,7 +157,7 @@ fn a_deleted_document_and_an_ended_run_end_their_subscriptions() {
         reasons,
         [Some(pb::UnsubscribedReason::Finished), Some(pb::UnsubscribedReason::Deleted)]
     );
-    assert!(sync.publish(&add(&mut daemon, "x")).unwrap().is_empty());
+    assert!(sync.publish(&add(&mut daemon, "x")).clients.is_empty());
     assert_eq!(sync.watched_runs().count(), 0);
 }
 
@@ -150,8 +170,10 @@ fn the_host_watches_a_run_while_at_least_one_client_does() {
     assert!(!sync.subscribe_screen(1, run), "watching again");
     assert!(!sync.unsubscribe_screen(1, run));
     assert!(!sync.unsubscribe_screen(1, run), "not watching");
+    assert!(sync.is_watched(run));
     assert_eq!(sync.client_left(2), [run], "the last watcher left");
     assert_eq!(sync.watched_runs().count(), 0);
+    assert!(!sync.is_watched(run));
     assert!(sync.screen_update(&reset(run, &[])).unwrap().is_empty(), "nobody watches");
     assert!(sync.subscribe_screen(3, run));
     assert!(sync.unsubscribe_screen(3, run));

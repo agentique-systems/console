@@ -87,6 +87,8 @@ struct State {
     completions: Completions,
     history: Vec<HistoryEntry>,
     input_seq: u64,
+    /// How the next inputs are answered, in turn: `true` refuses one with `BUSY`.
+    busy_inputs: std::collections::VecDeque<bool>,
     requests: Vec<pb::ClientMessage>,
     peers: BTreeMap<u64, Peer>,
     next_peer: u64,
@@ -287,6 +289,9 @@ impl State {
                 if self.document.run(run).is_none_or(|r| r.status != RunStatus::Running) {
                     return Err(refuse(ErrorCode::Busy, "the run is not running"));
                 }
+                if self.busy_inputs.pop_front() == Some(true) {
+                    return Err(refuse(ErrorCode::Busy, "the input is backed up"));
+                }
                 self.input_seq += 1;
                 Answer::InputAccepted(pb::InputAccepted { seq: self.input_seq })
             }
@@ -398,6 +403,7 @@ impl NotebookDaemon {
             },
             history: Vec::new(),
             input_seq: 0,
+            busy_inputs: std::collections::VecDeque::new(),
             requests: Vec::new(),
             peers: BTreeMap::new(),
             next_peer: 1,
@@ -538,6 +544,13 @@ impl NotebookDaemon {
     /// The answer to every `complete` from now on.
     pub fn set_completions(&self, completions: Completions) {
         lock(&self.state).completions = completions;
+    }
+
+    /// How the next inputs to a running run are answered, in turn: `true` refuses one with
+    /// `BUSY` (the session's input is backed up), `false` accepts it. Then every one is
+    /// accepted again.
+    pub fn busy_inputs(&self, answers: &[bool]) {
+        lock(&self.state).busy_inputs.extend(answers.iter().copied());
     }
 
     /// Adds an entry to the history that `query_history` answers from.

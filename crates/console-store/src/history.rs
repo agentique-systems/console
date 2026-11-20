@@ -335,3 +335,79 @@ pub(crate) fn entry(conn: &Connection, run: RunId) -> Result<Option<HistoryEntry
     .map(RawEntry::check)
     .transpose()
 }
+
+/// One page of the history for a client's query (client protocol `query_history`, spec §3.3):
+/// newest first by run ID, every filter applied by SQLite, so that a filtered page never needs a
+/// scan of the whole history outside it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoryPageQuery {
+    /// Only entries submitted in this workspace.
+    pub workspace: Option<WorkspaceId>,
+    /// Only entries whose working directory is exactly this one.
+    pub cwd: Option<EnvPath>,
+    /// Only entries whose text matches.
+    pub text: Option<TextMatch>,
+    /// Compare the text ignoring the case of ASCII letters; every other character matches only
+    /// itself (`console_domain::history::TextFilter::matches`).
+    pub ignore_case: bool,
+    /// Only entries whose run ID is lower than this one in ID order (the order of submission),
+    /// whether or not its own entry still exists (`console_domain::history::comes_after`).
+    pub after: Option<RunId>,
+    /// At most this many entries; 0 or more than [`MAX_HISTORY_PAGE`] means that bound.
+    pub limit: usize,
+}
+
+/// The entries of one [`HistoryPageQuery`] page, newest first.
+pub(crate) fn page(
+    conn: &Connection,
+    query: &HistoryPageQuery,
+) -> Result<Vec<HistoryEntry>, StoreError> {
+    let limit = match query.limit {
+        0 => MAX_HISTORY_PAGE,
+        n => n.min(MAX_HISTORY_PAGE),
+    };
+    let (distro, cwd) = cwd_columns(query.cwd.as_ref())?;
+    let (prefix, substring) = match &query.text {
+        None => (None, None),
+        Some(TextMatch::Prefix(text)) => (Some(text.as_str()), None),
+        Some(TextMatch::Substring(text)) => (None, Some(text.as_str())),
+    };
+    // Text is compared with `substr` and `instr`, which take no wildcards, so a filter needs no
+    // escaping and has no length limit (a `LIKE` pattern has one). Without case, both sides go
+    // through SQLite's built-in `lower`, which folds ASCII letters only (this build has no ICU):
+    // the rule of `TextFilter::matches`. `lower` keeps the length in characters, so the prefix
+    // comparison stays exact. Every condition is skipped when its parameter is NULL. Run IDs
+    // compare as bytes, which is their order (UUIDv7); `run` is UNIQUE and so indexed.
+    let mut statement = conn.prepare_cached(
+        "SELECT id, run, surface, workspace, text, cwd_distro, cwd, submitted_at_ms, \
+         started_at_ms, ended_at_ms, status, exit_code FROM history \
+         WHERE (?1 IS NULL OR workspace = ?1) \
+           AND (?2 IS NULL OR (cwd = ?2 AND cwd_distro IS ?3)) \
+           AND (?4 IS NULL OR CASE WHEN ?6 \
+                THEN lower(substr(text, 1, length(?4))) = lower(?4) \
+                ELSE substr(text, 1, length(?4)) = ?4 END) \
+           AND (?5 IS NULL OR CASE WHEN ?6 \
+                THEN instr(lower(text), lower(?5)) > 0 \
+                ELSE instr(text, ?5) > 0 END) \
+           AND (?7 IS NULL OR run < ?7) \
+         ORDER BY run DESC LIMIT ?8",
+    )?;
+    let rows = statement.query_map(
+        params![
+            query.workspace.map(WorkspaceId::to_bytes),
+            cwd,
+            distro,
+            prefix,
+            substring,
+            query.ignore_case,
+            query.after.map(RunId::to_bytes),
+            limit as i64
+        ],
+        entry_from,
+    )?;
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row?.check()?);
+    }
+    Ok(entries)
+}

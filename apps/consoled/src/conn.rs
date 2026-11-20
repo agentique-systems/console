@@ -8,11 +8,13 @@
 //!
 //! **Backpressure, in both directions (spec §6.5):**
 //!
-//! * *Replies.* While a client's queue holds [`Limits::reply_pause_mark`] frames or more, the
-//!   reader stops reading requests, and starts again once the writer has brought the queue
-//!   down to [`Limits::reply_resume_mark`]. The requests wait in the transport, which is what
-//!   slows the client down. A client is never disconnected for sending requests quickly, and
-//!   a client that sends requests without reading the answers only stalls itself.
+//! * *Replies.* While a client's queue holds [`Limits::reply_pause_mark`] frames or more, or
+//!   [`Limits::reply_pause_bytes`] counting the bytes reserved for replies still being built
+//!   (`crate::outlet::Outlet::pending_bytes`), the reader stops reading requests, and starts
+//!   again once the writer has brought the queue down to [`Limits::reply_resume_mark`]. The
+//!   requests wait in the transport, which is what slows the client down. A client is never
+//!   disconnected for sending requests quickly, and a client that sends requests without
+//!   reading the answers only stalls itself.
 //! * *Stream frames.* The serving layer queues a client's stream messages only while its queue
 //!   has room, and again when the writer made room (`crate::hub::Hub::pump`), so a slow client
 //!   gets coalesced screens or `unsubscribed` instead of a full queue. A client whose queue is
@@ -348,7 +350,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     while let Some(first) = frames.recv().await {
         let mut next = Some(first);
         while let Some(queued) = next {
-            outlet.taken(queued.bytes);
+            outlet.taken(&queued);
             if let Err(error) = outbound.push(&queued.frame) {
                 // Only a message larger than the frame limit; the daemon builds none.
                 tracing::error!(conn, error = %sanitized(&error), "closing: a frame cannot be encoded");
@@ -445,7 +447,7 @@ pub async fn serve_connection<S>(
             // No longer a client: the hub or the outlet disconnected it.
             break End::Abort;
         };
-        let bytes = outlet.queued_bytes();
+        let bytes = outlet.pending_bytes();
         if paused {
             if limits.may_resume(frames, bytes) {
                 paused = false;

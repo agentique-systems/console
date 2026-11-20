@@ -38,7 +38,7 @@ use console_domain::ids::{KernelSessionId, PaneId, ViewId};
 use console_protocol::client::{self, OperationKey, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::handshake::DaemonInstanceId;
-use console_protocol::common::{ErrorCode, RemoteError, WireId};
+use console_protocol::common::{ErrorCode, MAX_FRAME_LEN, RemoteError, WireId};
 use console_protocol::{Channel, ProtocolVersion};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -714,7 +714,9 @@ impl Hub {
         if !held {
             return refuse(RemoteError::new(ErrorCode::NotFound, "no such pane"));
         }
-        let Some(outlet) = self.clients.get(&conn).cloned() else {
+        // Built off the hub: its bytes are reserved now (`crate::outlet::Outlet::reserve`).
+        let Some(reply) = self.clients.get(&conn).map(|outlet| outlet.reserve(MAX_FRAME_LEN))
+        else {
             return Outcome::Read(Plan::default());
         };
         let mut plan = Plan::default();
@@ -725,7 +727,7 @@ impl Hub {
                     Answer::Error(RemoteError::new(ErrorCode::Internal, error.to_string()).into())
                 }
             };
-            let _ = outlet.reply(message(request_id, body));
+            let _ = reply.reply(message(request_id, body));
         })));
         Outcome::Read(plan)
     }

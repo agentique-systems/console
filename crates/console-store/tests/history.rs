@@ -13,7 +13,7 @@ use console_domain::kernel::{KernelEvent, KernelExit};
 use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
-use console_store::history::MAX_HISTORY_PAGE;
+use console_store::history::{HistoryPageQuery, MAX_HISTORY_PAGE};
 use console_store::{
     HistoryEntry, HistoryQuery, KernelSessionRecord, NewHistoryEntry, Store, StoreError,
     StreamSize, TextMatch,
@@ -141,6 +141,82 @@ fn queries_filter_by_workspace_directory_and_text_and_page_backwards() -> Result
     let next = query(HistoryQuery { limit: 2, before: Some(first[1].id), ..Default::default() });
     assert_eq!(texts(&next), ["git status", "git log --oneline"]);
     assert_eq!(MAX_HISTORY_PAGE, 1_000);
+    Ok(())
+}
+
+#[test]
+fn a_client_page_filters_in_the_store_ignores_ascii_case_and_continues_by_comparison() -> Result<()>
+{
+    let (_dir, _root, mut store) = open();
+    let nb = notebook(&mut store);
+    let texts_in = ["Git Status", "GIT log", "gitk", "echo ÉCOLE git", "école 100%_done"];
+    let mut runs = Vec::new();
+    let mut txn = store.begin()?;
+    for (n, text) in texts_in.iter().enumerate() {
+        let run = RunId::new();
+        runs.push(run);
+        txn.add_history(&NewHistoryEntry {
+            run,
+            surface: nb.surface.id,
+            workspace: None,
+            text: (*text).into(),
+            cwd: None,
+            submitted_at: Timestamp(n as u64),
+        })?;
+    }
+    txn.commit()?;
+    let page = |q: HistoryPageQuery| store.history_page(&q).unwrap();
+    let text = |mode: fn(String) -> TextMatch, t: &str| Some(mode(t.into()));
+    // ASCII letters fold; other characters match only themselves; `%` and `_` are literal.
+    let found = page(HistoryPageQuery {
+        text: text(TextMatch::Prefix, "git"),
+        ignore_case: true,
+        ..Default::default()
+    });
+    assert_eq!(texts(&found), ["gitk", "GIT log", "Git Status"]);
+    let exact =
+        page(HistoryPageQuery { text: text(TextMatch::Prefix, "git"), ..Default::default() });
+    assert_eq!(texts(&exact), ["gitk"]);
+    let accented = page(HistoryPageQuery {
+        text: text(TextMatch::Substring, "école"),
+        ignore_case: true,
+        ..Default::default()
+    });
+    assert_eq!(texts(&accented), ["école 100%_done"], "É is not é");
+    let literal = page(HistoryPageQuery {
+        text: text(TextMatch::Substring, "0%_D"),
+        ignore_case: true,
+        ..Default::default()
+    });
+    assert_eq!(texts(&literal), ["école 100%_done"]);
+    assert!(
+        page(HistoryPageQuery {
+            text: text(TextMatch::Substring, "1_0"),
+            ignore_case: true,
+            ..Default::default()
+        })
+        .is_empty()
+    );
+
+    // Pages continue below `after` by run ID, even when its entry is gone.
+    let first = page(HistoryPageQuery { limit: 2, ..Default::default() });
+    assert_eq!(first.iter().map(|e| e.run).collect::<Vec<_>>(), [runs[4], runs[3]]);
+    let mut txn = store.begin()?;
+    txn.prune_history(1, u64::MAX)?;
+    txn.commit()?;
+    let mut txn = store.begin()?;
+    txn.add_history(&NewHistoryEntry {
+        run: runs[2],
+        surface: nb.surface.id,
+        workspace: None,
+        text: "gitk".into(),
+        cwd: None,
+        submitted_at: Timestamp(9),
+    })?;
+    txn.commit()?;
+    // Now only runs[4] (newest) and runs[2] (added again) are left; `after` names runs[3].
+    let next = page(HistoryPageQuery { after: Some(runs[3]), ..Default::default() });
+    assert_eq!(next.iter().map(|e| e.run).collect::<Vec<_>>(), [runs[2]]);
     Ok(())
 }
 

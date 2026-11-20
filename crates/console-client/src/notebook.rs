@@ -5,6 +5,8 @@
 //!
 //! What follows a subscription arrives on [`Client::events`]; call it before subscribing.
 
+use std::time::Duration;
+
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
@@ -21,6 +23,20 @@ use crate::error::ClientError;
 
 /// Bytes of pasted text per `paste` part *(tunable)*: well inside a frame (spec §7.2).
 pub const PASTE_PART_BYTES: usize = 256 * 1024;
+
+/// The pauses before a paste part refused with `BUSY` is sent again, in turn *(tunable)*:
+/// together under 3 s, well within the daemon's paste timeout (5 s, client.md "Paste"), after
+/// which it ends the open paste itself.
+pub const PASTE_RETRY_PAUSES: [Duration; 8] = [
+    Duration::from_millis(10),
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1000),
+];
 
 /// The lines of one `fetch_output` reply (spec §7.4 kind 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,10 +218,28 @@ impl Client {
     /// the other (client.md "Paste"; the session host sanitizes the whole paste and brackets it
     /// when the program asked for bracketed paste, spec §4.6, §12.2). Nothing is sent for empty
     /// text. While the paste is open, other input of this client to the session is refused
-    /// (`BUSY`); when a part fails, the daemon ends the paste itself.
+    /// (`BUSY`).
+    ///
+    /// A part after the first that is refused with `BUSY` (the session's input is backed up) is
+    /// sent again after a pause, a few times ([`PASTE_RETRY_PAUSES`], well within the daemon's
+    /// paste timeout), so that the open paste completes; a refused first part opened nothing
+    /// and is not repeated. When a part fails for good, the daemon ends the paste itself.
     pub fn paste(&self, run: RunId, text: &str) -> Result<(), ClientError> {
-        for part in paste_parts(text, PASTE_PART_BYTES) {
-            self.input(run, &InputEvent::Paste(part))?;
+        for (index, part) in paste_parts(text, PASTE_PART_BYTES).into_iter().enumerate() {
+            let event = InputEvent::Paste(part);
+            let mut pauses = PASTE_RETRY_PAUSES.iter();
+            loop {
+                match self.input(run, &event) {
+                    Ok(_) => break,
+                    Err(error) if index > 0 && error.code() == Some(ErrorCode::Busy) => {
+                        match pauses.next() {
+                            Some(pause) => std::thread::sleep(*pause),
+                            None => return Err(error),
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(())
     }

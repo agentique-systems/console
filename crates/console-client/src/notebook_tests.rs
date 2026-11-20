@@ -188,6 +188,45 @@ fn input_paste_and_resize_reach_the_daemon_in_order() {
 }
 
 #[test]
+fn a_paste_part_refused_as_busy_is_sent_again_so_the_paste_completes() {
+    let daemon = NotebookDaemon::start("pb");
+    let client = daemon.connect().unwrap();
+    let events = client.events();
+    client.subscribe_document(daemon.document().id(), None).unwrap();
+    let mut replica = receive_snapshot(&events);
+    let run = running_command(&daemon, &client, &events, &mut replica);
+
+    // The second part is refused twice, then taken.
+    daemon.busy_inputs(&[false, true, true]);
+    let pasted = "y".repeat(crate::PASTE_PART_BYTES + 10);
+    client.paste(run, &pasted).unwrap();
+    let parts: Vec<(bool, bool)> = daemon
+        .inputs()
+        .into_iter()
+        .map(|(_, event)| match event {
+            InputEvent::Paste(part) => (part.first, part.last),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(parts, [(true, false), (false, true), (false, true), (false, true)]);
+
+    // A refused first part opened nothing: it is not sent again.
+    daemon.busy_inputs(&[true]);
+    let refused = client.paste(run, "z");
+    assert_eq!(refused.as_ref().map_err(ClientError::code), Err(Some(ErrorCode::Busy)));
+    assert_eq!(daemon.inputs().len(), 5);
+
+    // A part refused every time gives up, well within the daemon's paste timeout.
+    daemon.busy_inputs(&[false, true, true, true, true, true, true, true, true, true]);
+    let started = std::time::Instant::now();
+    let given_up = client.paste(run, &pasted);
+    assert_eq!(given_up.as_ref().map_err(ClientError::code), Err(Some(ErrorCode::Busy)));
+    let tries = 1 + crate::PASTE_RETRY_PAUSES.len();
+    assert_eq!(daemon.inputs().len(), 5 + 1 + tries);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
 fn a_client_that_reconnects_resumes_after_its_last_delta() {
     let daemon = NotebookDaemon::start("re");
     let client = daemon.connect().unwrap();
