@@ -21,13 +21,24 @@
 #[test]
 #[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
 fn the_latency_on_a_desktop() {
-    real::run();
+    real::run("latency.ps1", "latency.json", false);
+}
+
+/// Scenario G in the window: a Git Bash notebook (the store is seeded with one), `(sleep 2; echo
+/// done) &`. Run with the same command as the latency test and this name.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_git_bash_notebook_on_a_desktop() {
+    real::run("git_bash.ps1", "g-results.json", true);
 }
 
 #[cfg(not(windows))]
 mod real {
     pub(super) fn run() {
         eprintln!("SKIP: the desktop measurements run on Windows only");
+    }
+    pub(super) fn run(_: &str, _: &str, _: bool) {
+        eprintln!("SKIP: the desktop scenarios run on Windows only");
     }
 }
 
@@ -77,7 +88,22 @@ mod real {
         }
     }
 
-    pub(super) fn run() {
+    /// Seeds the store the window will open with one Git Bash surface (Prompt level).
+    fn seed_git_bash(data_dir: &Path, channel: &Channel) {
+        let detection = console_platform::profiles::detect();
+        let detected =
+            detection.profiles.iter().find(|p| p.id == "host:git-bash").expect("Git Bash");
+        let profile =
+            consoled::notebook::first_run::profile_of(detected).expect("a Git Bash profile");
+        let dirs = console_platform::dirs::Dirs::under_root(data_dir, channel);
+        console_integration_tests::notebook::seed_store(
+            &consoled::store_root(&dirs.data),
+            profile.launch,
+        )
+        .expect("the seeded store");
+    }
+
+    pub(super) fn run(script_name: &str, results_name: &str, git_bash: bool) {
         let user = std::env::var("USERNAME").unwrap_or_default();
         assert!(
             user.eq_ignore_ascii_case(DESKTOP_USER),
@@ -112,10 +138,13 @@ mod real {
             .join("console-ui")
             .join("examples")
             .join("m1_scenarios")
-            .join("latency.ps1");
+            .join(script_name);
         let channel = Channel::new(format!("m111-{}", std::process::id())).expect("a channel");
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let data_dir: PathBuf = scratch.path().join("data");
+        if git_bash {
+            seed_git_bash(&data_dir, &channel);
+        }
         let daemon = StopDaemon(channel.clone());
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-File"])
@@ -128,7 +157,7 @@ mod real {
             .status();
         drop(daemon);
         let status = status.expect("powershell.exe starts");
-        let results = std::fs::read_to_string(out.join("latency.json")).unwrap_or_default();
+        let results = std::fs::read_to_string(out.join(results_name)).unwrap_or_default();
         println!("results ({}):\n{results}", out.display());
         assert!(status.success(), "the measurement failed: {status}");
     }

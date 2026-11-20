@@ -46,7 +46,7 @@ const SAMPLES: usize = 40;
 const REPEATS: usize = 3;
 
 /// Whether this build has a Prompt-level Git Bash kernel (it comes with the Prompt-level kernels).
-const GIT_BASH_KERNEL: bool = false;
+const GIT_BASH_KERNEL: bool = true;
 
 /// A shell: the metric, its profile, its name, and the command that prints one word.
 struct Shell {

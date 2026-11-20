@@ -152,7 +152,7 @@ $W = 120; $H = 40   # the probe rectangle, in pixels
 
 # Calibrates and measures one metric. `$rect` is where the character appears (left, top of the
 # probe rectangle); `$vk` the key (0x4D = M, a wide glyph); `$settle` waits between samples.
-function Measure([string] $name, [int] $x, [int] $y, [int] $vk) {
+function MeasureKey([string] $name, [int] $x, [int] $y, [int] $vk) {
   [Probe]::Open($W, $H)
   $empty = [Probe]::Grab($x, $y)
   # Calibration: how many pixels does the character change (the median of five tries)?
@@ -202,7 +202,7 @@ Start-Sleep -Seconds 2
 # M-02: the input editor (no daemon involved).
 $editor = ById 'console.input-editor'
 $r = $editor.Current.BoundingRectangle
-$m02 = Measure 'M-02' ([int]($r.X + 24)) ([int]($r.Y + 2)) 0x4D
+$m02 = MeasureKey 'M-02' ([int]($r.X + 24)) ([int]($r.Y + 2)) 0x4D
 Log "M-02: $($m02 | ConvertTo-Json -Compress -Depth 3)"
 
 # M-03: a live cell, the prompt of Python.
@@ -218,7 +218,7 @@ if ($null -ne $screen) {
   Start-Sleep -Seconds 1
   $s = $screen.Current.BoundingRectangle
   # The prompt is on the first rows of a fresh screen; the probe starts after the 4-column prompt.
-  $m03 = Measure 'M-03' ([int]($s.X + 40)) ([int]($s.Y + 2)) 0x4D
+  $m03 = MeasureKey 'M-03' ([int]($s.X + 40)) ([int]($s.Y + 2)) 0x4D
   Log "M-03: $($m03 | ConvertTo-Json -Compress -Depth 3)"
 } else { Log 'python did not show its prompt' }
 CloseConsole
