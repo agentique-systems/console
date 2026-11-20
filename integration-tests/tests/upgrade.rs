@@ -300,14 +300,18 @@ fn end_kernel(client: &Client, kernel: KernelSessionId) -> anyhow::Result<Kernel
 }
 
 /// Waits until no program runs from `build`, then collects the builds older than `current`
-/// and requires `build` to be among those removed.
+/// until `build` is removed (a host process that just exited may still hold its files for a
+/// moment on Windows; a collection then keeps the build and the next one removes it).
 fn collected_once_unused(build: &Build, current: &Build) -> anyhow::Result<()> {
     eventually("no program runs from the older build", || {
         builds::in_use(build).is_ok_and(|used| !used)
     })?;
-    let collected = builds::collect_older(current)?;
-    ensure!(collected.removed == [build.name()], "{collected:?}");
-    ensure!(!build.dir().exists(), "the older build is gone");
+    let mut last = None;
+    let removed = eventually("the older build is removed", || {
+        last = Some(builds::collect_older(current));
+        !build.dir().exists()
+    });
+    removed.with_context(|| format!("the last collection: {last:?}"))?;
     ensure!(current.dir().join(exe("consoled")).is_file(), "the current build is untouched");
     Ok(())
 }
