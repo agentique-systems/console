@@ -99,11 +99,12 @@ cargo xtask remote try
 It builds `console`, `consoled`, and `console-host` in release mode from your committed `HEAD`
 on a build machine of its own (no compiler cache), packages them with the pinned ConPTY pair
 and the Visual C++ runtime they need, and downloads the package to
-`%LOCALAPPDATA%\console-dev\try\<run>\`, checking every file against the SHA-256 list the
-build machine recorded. It starts nothing. The folder's `README.txt` says what the build is and
-gives the lines to start it, to stop everything it started, and to remove it. A trial build
-uses a release channel of its own (`try-<run>`) and keeps its data in its own folder, so it
-never touches another Console or your `dev` instance.
+`%LOCALAPPDATA%\console-dev\try\<run>\`, checking every file against the SHA-256 list that
+build machine reported through AWS Systems Manager. It starts nothing. The folder's
+`README.txt` says what the build is and gives the lines to start it, to stop everything it
+started, and to remove it. Started with that line, a trial build uses a release channel of
+its own (`try-<run>`) and keeps its data in its own folder, so it never touches another
+Console or your `dev` instance; started any other way (a double-click), it runs on `stable`.
 
 ## The gate
 

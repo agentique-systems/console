@@ -41,7 +41,7 @@ shared `xtask.exe`.
 | `remote setup` | Creates or verifies the bucket, the IAM role, instance profile, and agent policy, the security group, the log group (and the region's default VPC if it has none). A second run prints `setup: nothing changed`. |
 | `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--desktop] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`; with `--desktop` also `screenshots/*.png`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below); with `--desktop` it runs in the standard user's desktop session on a Windows desktop builder (see "Desktop builders"). |
 | `remote fresh [--wp <id>] [--from <step>] [--until <step>] [--keep] [--instance <id>]` | The M0 fresh-machine check: the README's steps on a new Windows Server from the base image (see "Fresh machine"). Exits with the first failing step's status. |
-| `remote try [--wp <id>] [--timeout <min>]` | A trial build for the developer's PC: a Windows release build of `console`, `consoled`, and `console-host` from `HEAD` on a builder of its own, without the compiler cache, packaged and downloaded to `%LOCALAPPDATA%\console-dev\try\<run>\` with every file's SHA-256 checked (see "Trial builds"). Runs nothing locally; exits with the build's status. |
+| `remote try [--wp <id>] [--timeout <min>]` | A trial build for the developer's PC: a Windows release build of `console`, `consoled`, and `console-host` from `HEAD` on a builder of its own, without the compiler cache, packaged and downloaded to `%LOCALAPPDATA%\console-dev\try\<run>\` with every file checked against the list SSM reports from that builder (see "Trial builds"). Runs nothing locally; exits with the build's status. |
 | `remote launch --os <os> [--lifetime <min>] [--wait]` | Starts an idle builder: pre-warm a Windows builder before a session, or test the self-destruct with a short lifetime (10 to 180 minutes). |
 | `remote status` | Every live resource tagged `Project=console`: instances (with their kind, `windows+desktop` for a desktop builder, and the runs holding them, or `unknown` when the leases cannot be read), volumes, spot requests, images (one current per OS) and snapshots, bucket size, log group size, and the free infrastructure (default VPC, security group, IAM role with its policies, instance profile, agent policy); estimated cost; and the line `summary: running instances: N, unattached volumes: N, open spot requests: N`. |
 | `remote sweep [--dry-run] [--all]` | Terminates idle builders (a builder whose leases cannot be read counts as busy); with `--all` (the kill switch) every builder, without reading anything from S3. Then cancels open spot requests, deletes unattached volumes, images older than the current one per OS with their snapshots (except an image a live builder runs from), and orphan snapshots, and verifies and prints the three counts. Fails if anything billable is left. |
@@ -181,13 +181,15 @@ status. The timeout bounds both commands together.
   collected and uploaded by the user's own process, with `--no-follow-symlinks`. Linux root
   uploads only its own output directory (`/var/console/out-<run>`: log, status, cache
   statistics), which the user cannot write. Windows SYSTEM reads exactly two files of a run,
-  `job.log` and `exit-code`: it creates them in a directory of its own
+  `job.log` and `exit-code` (a trial build adds a third, its package list; see "Trial
+  builds"): it creates them in a directory of its own
   (`C:\console\runs\<run>`, where the user can create nothing) before the user has any access,
   with permissions that let `console-runner` read and write them but not delete, rename,
   re-permission, or own them, and reads them only through handles it opened then and keeps
   open without delete sharing, so a swapped name, hard link, or reparse point cannot redirect a
   read. The user's task uploads those two files to the bucket itself at its end; SYSTEM then
-  closes its handles and deletes the two files and their directory.
+  closes its handles and deletes the files and their directory (it keeps a trial's list, as
+  read through its handle, in `C:\console\kept\<run>`, which only SYSTEM may write).
 - **Programs and configuration root, SYSTEM, and later runs use.** Nothing root or SYSTEM runs
   or finds by name is the user's. Root's part of a Linux job and the guard use a fixed system
   PATH (`/opt/cargo/bin` is only in the build's PATH). The SYSTEM part of a Windows job, the
@@ -250,8 +252,9 @@ status. The timeout bounds both commands together.
 
 ### Threat model
 
-Builders are disposable and run only this project's own code: its checkouts, sent by its
-developers and agents. Within that, the farm protects:
+Builders are disposable and run this project's checkouts, sent by its developers and agents,
+and with them the build scripts and tests of hundreds of third-party crates (any of which a
+compromised release could turn against the farm). Within that, the farm protects:
 
 - **No escalation.** A run cannot gain root or SYSTEM rights: root and SYSTEM run nothing the
   user can write, read only the files described above and only in the way described, and never
@@ -262,24 +265,31 @@ developers and agents. Within that, the farm protects:
 - **The cloud account.** The instance role gives a run nothing beyond the two policies under
   [Builder permissions](#builder-permissions): it can read bundles and the compiler cache,
   write results and the compiler cache, and report to SSM and CloudWatch.
+- **Trial builds against every other run.** A trial package reaches a developer's PC, so
+  nothing of its integrity comes from what every builder's role may write (the bucket's
+  `results/`, which per-run scoping would close and which stays deferred, and the log group,
+  where any builder may put events in any stream). The list of the package's files with their
+  SHA-256 and the commit, and the build's exit code, come from SSM's own report
+  (`get-command-invocation`) of commands on the trial's builder, which SSM attributes to the
+  instance whose agent sent it; the client downloads only the files on that list and refuses
+  any difference (see "Trial builds"). The build runs on a builder launched for it, from the
+  commit's source and the image alone (no `sccache`, a new target directory), so nothing
+  another run put in the shared compiler cache or left on a reused builder goes into it.
 
 It does not protect:
+
+- **A trial build against its own builder.** The commit's own code and its dependencies'
+  build scripts run on the trial builder as `console-runner`, which writes the package and the
+  list: what they do there they could do on the developer's PC building the same commit, so a
+  trial build is as trustworthy as building that commit locally with the image's toolchain,
+  dependency sources, and pinned libraries, and no more. The ConPTY pair and the Visual C++
+  runtime are checked against their pins on the PC as well.
 
 - **A run's own results.** Code under test runs as the user that writes the run's log, exit
   code, JUnit, and screenshots, so it can falsify them. The exit status `remote run` reports
   comes from the `exit-code` file the run's own job uploads to `results/`, which every
   builder's role may write; scoping the bucket per run is deferred (with the cache scoping
   below).
-- **Trial builds against another builder.** Per-run scoping of the bucket stays deferred, so
-  every builder's role may also write `results/<run>/package/` of a trial build and its
-  `SHA256SUMS`: a run of the project's own code on another builder could replace both while
-  the trial runs. Trial builds are protected by the no-cache rule instead: they are compiled
-  on a builder of their own, launched for them from the image, from the commit's source and
-  the image alone (no `sccache`, a new target directory), so nothing another run put in the
-  shared compiler cache or left on a reused builder goes into them. The SHA-256 check of the
-  download guards the transfer (a missing, extra, changed, or partial file) and the ConPTY
-  pair against its pins, not against that replacement; it is accepted with the deferred
-  scoping, for builders that run only Console's own code.
 - **Later runs on a reused Windows builder.** A run can leave state in the reused account that
   affects later runs on the same builder: its saved and volatile environment
   (`HKCU\Environment`, `HKCU\Volatile Environment`; Windows builds every logon's environment
@@ -366,23 +376,38 @@ refused with uncommitted changes):
   `console-terminal` links, and the ConPTY pair).
 - **The package.** `console.exe`, `consoled.exe`, `console-host.exe`; the pinned ConPTY pair at
   `conpty\<version>\x64\` beside them, where a release build looks for it (spec §5.8 MUST 1);
-  every Visual C++ runtime library the programs import (`dumpbin /dependents`), from the Build
-  Tools' redistributable files (every other import must be part of Windows, or the build fails);
-  and `SHA256SUMS`, the SHA-256 of every file, recorded on the builder (`<sha256>  <path>`, as
-  `sha256sum` writes it).
-- **The download.** To `try\<run>\` below the developer cache root
-  (`%LOCALAPPDATA%\console-dev`, or `CONSOLE_DEV_CACHE`). The folder must hold exactly the
-  files `SHA256SUMS` lists, each with its listed SHA-256 (plain relative paths only, at most
-  64 files, no links), the three programs among them, and the ConPTY pair with the hashes
-  pinned in `console_pty::pin`; otherwise the folder is deleted and the command fails. Then a
-  `README.txt` says what the build is (commit, date), how to start it, how to stop everything
-  it started (a `Get-Process … | Stop-Process` line that matches only programs started from
-  that folder), and how to remove it. The run's log, `job.log` (with the build, the imports
-  of each program, and the list), and `summary.txt` are in `target/remote/<run>/`.
-- **Its own channel.** The package runs on the release channel `try-<run>` with
-  `--data-dir <folder>\data` (the start line in `README.txt` and the summary), so it has its own
+  and each Visual C++ runtime library a shipped file imports (`dumpbin /dependents`), from the
+  pinned Build Tools' redistributable files (`pins::VC_REDIST`), checked against its SHA-256 in
+  `pins::VC_RUNTIME`, its own imports checked in turn. Every other import must be on the
+  explicit list of Windows 10 22H2 libraries and API sets (`scripts::trial::WINDOWS_DLLS`), or
+  the build fails; a new name joins the list once it is confirmed on Windows 10 22H2.
+- **The list, through SSM.** The job writes the list of the package's files (`commit <id>`,
+  then `<sha256>  <path>` per file) into a third run file, which SYSTEM opened before the user
+  had any access, reads through its handle after the run, and keeps in `C:\console\kept\<run>`
+  (SYSTEM's). The client then sends a second, short command to the same builder that prints the
+  kept list, and reads it with `get-command-invocation` of that command on that instance: SSM's
+  own report, not the bucket or the log group, which every builder may write. The build's exit
+  code is likewise SSM's (the job's response code). The commit on the list must be the one the
+  client resolved before it made the bundle; the notes name that commit.
+- **The download.** The client lists `results/<run>/package/` first (`list-objects-v2`): plain
+  keys only, at most 64 objects and 512 MiB, exactly the files on the list. It downloads each
+  listed key into `try\.<run>.partial\` below the developer cache root
+  (`%LOCALAPPDATA%\console-dev`, or `CONSOLE_DEV_CACHE`) and checks the folder: exactly the
+  listed files, no links (a symbolic link or junction is refused), each with its listed
+  SHA-256, and nothing but the three programs, the ConPTY pair with the hashes of
+  `console_pty::pin`, and pinned runtime libraries. Then it writes `SHA256SUMS` (the list) and a
+  `README.txt` (what the build is, how to start it, how to stop everything it started with a
+  `Get-Process … | Stop-Process` line that matches only programs started from that folder, how
+  to remove it), and renames the folder to `try\<run>\`. A failed check deletes the folder,
+  retrying a few times, and names it if it stays; an interrupted command leaves at most the
+  `.partial` folder, never a `try\<run>\` that was not checked. The run's log, `job.log` (the
+  build, each file's imports, the list), and `summary.txt` are in `target/remote/<run>/` (for
+  reading only; nothing trusts them).
+- **Its own channel.** Started with the line `README.txt` and the summary give, the package
+  runs on the release channel `try-<run>` with `--data-dir <folder>\data`, so it has its own
   endpoint, lock, and data (spec §6.8) and never touches another Console, a development
-  instance on the `dev` channel included.
+  instance on the `dev` channel included. Started any other way (a double-click on
+  `console.exe`), it runs on `stable` with Console's default data folder; `README.txt` says so.
 - **Nothing runs locally.** The command uploads a bundle, downloads, hashes, and writes the
   notes; it starts nothing of the package.
 

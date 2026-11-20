@@ -10,18 +10,103 @@
 //! - `console.exe`, `consoled.exe`, `console-host.exe` (release, from the commit that travels);
 //! - the pinned ConPTY pair from the image's developer cache, at the place the release programs
 //!   look for it (`conpty\<version>\<arch>\` beside them; spec §5.8 MUST 1);
-//! - each Visual C++ runtime library the programs import, from the Build Tools'
-//!   redistributable files (every other import must be part of Windows, or the job fails);
-//! - `SHA256SUMS`: the SHA-256 of every file above, which the download checks.
+//! - each pinned Visual C++ runtime library ([`pins::VC_RUNTIME`]) a shipped file imports, from
+//!   the image's Build Tools; every other import must be on [`WINDOWS_DLLS`], or the job fails.
+//!
+//! The list of the package's files with their SHA-256 ([`KEPT_LIST`]: `commit <id>`, then
+//! `<sha256>  <path>` lines) does not go into the package: the job writes it into a third run
+//! file, which SYSTEM keeps after the run, and the client reads it through SSM's own report of
+//! a later command ([`super::read_kept`]), which no other builder can write.
 
 use super::*;
 
 /// The programs a trial build ships (the binaries of the packages it builds, spec §6.1).
 pub const PROGRAMS: [&str; 3] = ["console.exe", "consoled.exe", "console-host.exe"];
 
-/// The name of the package's list of SHA-256 values (`<sha256>  <path>` per line, as
-/// `sha256sum` writes it, paths with `/`).
+/// The name of the package's list of SHA-256 values on the developer's PC (`<sha256>  <path>`
+/// per line, as `sha256sum` writes it, paths with `/`).
 pub const MANIFEST: &str = "SHA256SUMS";
+
+/// The run file the job writes the list into (`commit <id>`, then the lines of [`MANIFEST`]);
+/// SYSTEM keeps it (see the job's `$keep`).
+pub const KEPT_LIST: &str = "package-list";
+
+/// The libraries a shipped file may import from Windows: system libraries of Windows 10 22H2
+/// (the oldest Windows Console supports) and the API sets it resolves (the Universal C Runtime
+/// and the few core sets the programs use), lower case. A program that imports anything else
+/// (and is not satisfied by a pinned Visual C++ runtime library) fails the trial build; a new
+/// name joins this list once it is confirmed on Windows 10 22H2.
+pub const WINDOWS_DLLS: &[&str] = &[
+    "advapi32.dll",
+    "bcrypt.dll",
+    "bcryptprimitives.dll",
+    "cfgmgr32.dll",
+    "combase.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "crypt32.dll",
+    "d2d1.dll",
+    "d3d11.dll",
+    "d3d12.dll",
+    "d3dcompiler_47.dll",
+    "dbghelp.dll",
+    "dcomp.dll",
+    "dwmapi.dll",
+    "dwrite.dll",
+    "dxgi.dll",
+    "gdi32.dll",
+    "icuin.dll",
+    "icuuc.dll",
+    "imm32.dll",
+    "iphlpapi.dll",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "msvcrt.dll",
+    "ncrypt.dll",
+    "netapi32.dll",
+    "ntdll.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "powrprof.dll",
+    "propsys.dll",
+    "psapi.dll",
+    "rpcrt4.dll",
+    "sechost.dll",
+    "secur32.dll",
+    "setupapi.dll",
+    "shcore.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "ucrtbase.dll",
+    "uiautomationcore.dll",
+    "user32.dll",
+    "userenv.dll",
+    "uxtheme.dll",
+    "version.dll",
+    "windowscodecs.dll",
+    "winmm.dll",
+    "ws2_32.dll",
+    "wtsapi32.dll",
+    "api-ms-win-core-synch-l1-2-0.dll",
+    "api-ms-win-core-winrt-error-l1-1-0.dll",
+    "api-ms-win-core-winrt-l1-1-0.dll",
+    "api-ms-win-core-winrt-string-l1-1-0.dll",
+    "api-ms-win-crt-conio-l1-1-0.dll",
+    "api-ms-win-crt-convert-l1-1-0.dll",
+    "api-ms-win-crt-environment-l1-1-0.dll",
+    "api-ms-win-crt-filesystem-l1-1-0.dll",
+    "api-ms-win-crt-heap-l1-1-0.dll",
+    "api-ms-win-crt-locale-l1-1-0.dll",
+    "api-ms-win-crt-math-l1-1-0.dll",
+    "api-ms-win-crt-multibyte-l1-1-0.dll",
+    "api-ms-win-crt-process-l1-1-0.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-crt-stdio-l1-1-0.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+    "api-ms-win-crt-time-l1-1-0.dll",
+    "api-ms-win-crt-utility-l1-1-0.dll",
+    "api-ms-win-shcore-scaling-l1-1-1.dll",
+];
 
 /// The cargo command of a trial build: the three programs, in release mode, from the locked
 /// dependencies.
@@ -59,6 +144,7 @@ pub fn job(job: &TrialJob<'_>) -> String {
         ("DESKTOP", ps_bool(false)),
     ];
     let programs: Vec<String> = PROGRAMS.iter().map(|p| p.to_string()).collect();
+    let windows: Vec<String> = WINDOWS_DLLS.iter().map(|d| d.to_string()).collect();
     let mut body_values = common.to_vec();
     body_values.extend([
         ("BUCKET", ps_quote(job.bucket)),
@@ -67,12 +153,16 @@ pub fn job(job: &TrialJob<'_>) -> String {
         ("PROGRAMS", ps_array(&programs)),
         ("CONPTY_DIR", ps_quote(&conpty_dir())),
         ("CONPTY_FILES", ps_array(&[pin::DLL_NAME.to_string(), pin::HOST_NAME.to_string()])),
-        ("MANIFEST", ps_quote(MANIFEST)),
+        ("WINDOWS_DLLS", ps_array(&windows)),
+        ("RUNTIME_DLLS", ps_pairs(pins::VC_RUNTIME)),
+        ("VC_REDIST", ps_quote(pins::VC_REDIST)),
+        ("KEPT_LIST", ps_quote(KEPT_LIST)),
         ("FINISH_RUN", PS_FINISH_RUN.to_string()),
     ]);
     let mut values = common.to_vec();
     values.extend([
         ("AS_SYSTEM", ps_bool(false)),
+        ("KEEP", ps_quote(KEPT_LIST)),
         ("TIMEOUT_MIN", job.timeout_minutes.to_string()),
         ("MIN_FREE_GIB", MIN_FREE_GIB.to_string()),
         ("BUILDER_FULL", BUILDER_FULL.to_string()),
@@ -165,40 +255,60 @@ try {
   # The pinned ConPTY pair, where the release programs look for it: beside them.
   $conpty = @CONPTY_DIR@
   foreach ($name in @CONPTY_FILES@) { Add-PackageFile (Join-Path (Join-Path $env:CONSOLE_DEV_CACHE $conpty) $name) (Join-Path $conpty $name) }
-  # Runtime libraries: every library a program imports is part of Windows, or a Visual C++
-  # runtime library, which goes beside the programs (from the Build Tools' redistributable
-  # files); anything else fails the build.
+  # Imports: every library a shipped file imports is on the list of Windows 10 22H2 libraries,
+  # or a pinned Visual C++ runtime library from the image's Build Tools, which is shipped
+  # beside the programs and whose own imports are checked the same way. Anything else fails.
+  $windowsDlls = @WINDOWS_DLLS@
+  $runtime = @{}
+  foreach ($pair in @RUNTIME_DLLS@) { $runtime[$pair[0]] = $pair[1] }
   $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
   $vs = "$(@(& $vswhere -products '*' -latest -property installationPath)[0])".Trim()
-  $build = Join-Path $vs 'VC\Auxiliary\Build'
-  $tools = (Get-Content -LiteralPath "$build\Microsoft.VCToolsVersion.default.txt" | Select-Object -First 1).Trim()
+  $tools = (Get-Content -LiteralPath (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') | Select-Object -First 1).Trim()
   $dumpbin = Join-Path $vs "VC\Tools\MSVC\$tools\bin\Hostx64\x64\dumpbin.exe"
-  $redist = (Get-Content -LiteralPath "$build\Microsoft.VCRedistVersion.default.txt" | Select-Object -First 1).Trim()
-  $crt = @(Get-ChildItem -LiteralPath (Join-Path $vs "VC\Redist\MSVC\$redist\x64") -Directory -Filter 'Microsoft.VC*.CRT')[0].FullName
+  $crt = Join-Path $vs @VC_REDIST@
   $log.WriteLine("dumpbin: $dumpbin")
   $log.WriteLine("Visual C++ runtime: $crt")
-  foreach ($program in $programs) {
+  $pending = New-Object 'System.Collections.Generic.Queue[string]'
+  foreach ($program in $programs) { $pending.Enqueue($program) }
+  $checked = @{}
+  while ($pending.Count -gt 0) {
+    $name = $pending.Dequeue()
+    if ($checked.ContainsKey($name)) { continue }
+    $checked[$name] = $true
     $global:LASTEXITCODE = 1
-    $dump = @(& $dumpbin '/nologo' '/dependents' (Join-Path $release $program))
-    if ($LASTEXITCODE -ne 0) { throw "dumpbin exited with $LASTEXITCODE for $program" }
-    foreach ($dll in @($dump | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.-]+\.dll$' })) {
-      if ($dll -match '^(vcruntime|msvcp|concrt|vccorlib|vcomp)\d') {
-        if (-not (Test-Path -LiteralPath (Join-Path $package $dll))) { Add-PackageFile (Join-Path $crt $dll) $dll }
-        $log.WriteLine("$program imports ${dll}: Visual C++ runtime, shipped beside it")
-      } elseif ($dll -match '^(api|ext)-ms-win-' -or (Test-Path -LiteralPath "$env:SystemRoot\System32\$dll" -PathType Leaf)) {
-        $log.WriteLine("$program imports ${dll}: part of Windows")
+    $dump = @(& $dumpbin '/nologo' '/dependents' (Join-Path $package $name))
+    if ($LASTEXITCODE -ne 0) { throw "dumpbin exited with $LASTEXITCODE for $name" }
+    foreach ($dll in @($dump | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ -match '^[a-z0-9_.-]+\.dll$' })) {
+      if ($runtime.ContainsKey($dll)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $package $dll))) {
+          Add-PackageFile (Join-Path $crt $dll) $dll
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $package $dll)).Hash.ToLowerInvariant()
+          if ($hash -ne $runtime[$dll]) { throw "$crt\$dll has SHA-256 $hash, not the pinned $($runtime[$dll])" }
+          $pending.Enqueue($dll)
+        }
+        $log.WriteLine("$name imports ${dll}: Visual C++ runtime (pinned), shipped")
+      } elseif ($windowsDlls -contains $dll) {
+        $log.WriteLine("$name imports ${dll}: Windows")
       } else {
-        throw "$program imports $dll, which is neither part of Windows nor a Visual C++ runtime library"
+        throw "$name imports $dll, which is neither on the list of Windows 10 22H2 libraries nor a pinned Visual C++ runtime library"
       }
     }
   }
-  # The SHA-256 of every file of the package, which the download checks.
+  # The list of the package's files: the commit, then the SHA-256 of every file. It goes to
+  # the run file SYSTEM keeps (opened as it is: SYSTEM holds it), not into the package.
+  $commit = "$(& $git -C $work rev-parse HEAD)".Trim()
+  if ($commit -notmatch '^[0-9a-f]{40}$') { throw "git rev-parse HEAD said '$commit'" }
   $manifest = @(Get-ChildItem -LiteralPath $package -Recurse -File | Sort-Object FullName | ForEach-Object {
     '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.FullName.Substring($package.Length + 1).Replace('\', '/')
   })
-  [System.IO.File]::WriteAllText((Join-Path $package @MANIFEST@), (($manifest -join "`n") + "`n"))
-  $log.WriteLine('== package: ' + @MANIFEST@)
-  foreach ($line in $manifest) { $log.WriteLine($line) }
+  $listText = "commit $commit`n" + ($manifest -join "`n") + "`n"
+  $listBytes = [System.Text.Encoding]::ASCII.GetBytes($listText)
+  $listStream = New-Object System.IO.FileStream((Join-Path $files @KEPT_LIST@), 'Open', 'Write', 'ReadWrite')
+  $listStream.SetLength(0)
+  $listStream.Write($listBytes, 0, $listBytes.Length)
+  $listStream.Dispose()
+  $log.WriteLine('== package list (kept by SYSTEM)')
+  foreach ($line in $listText.TrimEnd("`n").Split("`n")) { $log.WriteLine($line) }
   $code = 0
 } catch {
   $log.WriteLine("error: $_")
@@ -270,13 +380,94 @@ mod tests {
         assert_eq!(under.to_string_lossy().replace('/', "\\"), conpty_dir());
         assert!(script.contains(&format!("$conpty = '{}'", conpty_dir())));
         assert!(script.contains("foreach ($name in @('conpty.dll', 'OpenConsole.exe'))"));
-        assert!(script.contains(
-            "throw \"$program imports $dll, which is neither part of Windows nor a Visual C++ runtime library\""
-        ));
-        assert!(
-            script.contains("[System.IO.File]::WriteAllText((Join-Path $package 'SHA256SUMS')")
-        );
         // The results (and with them the package) are uploaded by the user's own process.
         assert!(script.contains("@('s3', 'cp', $results, \"s3://$bucket/results/$run/\", '--recursive', '--no-follow-symlinks', '--only-show-errors')"));
+    }
+
+    #[test]
+    fn every_import_is_on_the_windows_list_or_a_pinned_runtime_library_shipped_and_checked() {
+        let script = rendered();
+        let body = body(&script);
+        let windows: Vec<String> = WINDOWS_DLLS.iter().map(|d| d.to_string()).collect();
+        assert!(body.contains(&format!("$windowsDlls = {}", ps_array(&windows))));
+        assert!(body.contains(&format!("foreach ($pair in {})", ps_pairs(pins::VC_RUNTIME))));
+        assert!(body.contains(&format!("$crt = Join-Path $vs '{}'", pins::VC_REDIST)));
+        // No lookup in the builder's System32 and no name patterns: two explicit lists.
+        assert!(!body.contains("System32\\$dll") && !body.contains("-ms-win-' -or"));
+        assert!(body.contains(
+            "throw \"$name imports $dll, which is neither on the list of Windows 10 22H2 libraries nor a pinned Visual C++ runtime library\""
+        ));
+        // A shipped runtime library is hashed against its pin and its own imports are checked.
+        assert!(body.contains("if ($hash -ne $runtime[$dll]) { throw"));
+        assert!(body.contains("$pending.Enqueue($dll)"));
+        assert!(
+            body.contains(
+                "$dump = @(& $dumpbin '/nologo' '/dependents' (Join-Path $package $name))"
+            )
+        );
+        // The list: lower case, sorted, unique; what the programs import today is on it.
+        for dll in WINDOWS_DLLS {
+            assert_eq!(*dll, dll.to_ascii_lowercase());
+            assert!(dll.ends_with(".dll"));
+        }
+        let mut sorted = WINDOWS_DLLS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), WINDOWS_DLLS.len());
+        for imported in
+            ["kernel32.dll", "icuuc.dll", "dcomp.dll", "api-ms-win-crt-runtime-l1-1-0.dll"]
+        {
+            assert!(WINDOWS_DLLS.contains(&imported), "{imported}");
+        }
+        for (name, sha) in pins::VC_RUNTIME {
+            assert_eq!(*name, name.to_ascii_lowercase());
+            assert_eq!(sha.len(), 64);
+            assert!(!WINDOWS_DLLS.contains(name), "{name} is shipped, not taken from Windows");
+        }
+    }
+
+    #[test]
+    fn the_list_goes_to_the_run_file_system_keeps_not_into_the_package() {
+        let script = rendered();
+        let body = body(&script);
+        // The SYSTEM part opens the third run file before the user has access, and keeps it.
+        assert!(script.contains(&format!("$keep = '{KEPT_LIST}'")));
+        let opened =
+            script.find("if ($keep) { $keepFile = Open-RunFile (Join-Path $files $keep) }");
+        let granted = script.find("/grant 'console-runner:(OI)(CI)M'");
+        assert!(opened.unwrap() < granted.unwrap());
+        assert!(script.contains("$kept = Read-RunFile $keepFile 0"));
+        assert!(
+            script.contains("[System.IO.File]::WriteAllBytes(\"C:\\console\\kept\\$run\", $kept)")
+        );
+        // The user's part writes the commit and the hashes into that run file, as it is.
+        assert!(body.contains(&format!(
+            "$listStream = New-Object System.IO.FileStream((Join-Path $files '{KEPT_LIST}'), 'Open', 'Write', 'ReadWrite')"
+        )));
+        assert!(
+            body.contains("$listText = \"commit $commit`n\" + ($manifest -join \"`n\") + \"`n\"")
+        );
+        assert!(!body.contains("Join-Path $package 'SHA256SUMS'"), "not in the package");
+        // Other jobs keep nothing.
+        let plain = super::super::job(&Job {
+            os: Os::Windows,
+            run_id: "r",
+            bucket: "b",
+            region: "x",
+            program: Program::Cargo,
+            cargo_args: &["check".to_string()],
+            prepare: &[],
+            as_system: false,
+            desktop: false,
+            timeout_minutes: 30,
+        });
+        assert!(plain.contains("$keep = ''\n"));
+        // The client reads it through SSM: a short SYSTEM script, its file SYSTEM's own.
+        let read = read_kept("20261119-101500-ab12");
+        assert_eq!(left_placeholder(&read), None);
+        assert!(read.contains("$path = Join-Path 'C:\\console\\kept' '20261119-101500-ab12'"));
+        assert!(read.contains(&format!("Write-Output '{KEPT_BEGIN}'")));
+        assert!(read.contains(&format!("Write-Output '{KEPT_END}'")));
+        assert!(read.contains("[System.IO.File]::Delete($path)"));
     }
 }

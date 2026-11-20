@@ -218,6 +218,7 @@ pub fn job(job: &FreshJob<'_>) -> String {
     let mut values = common.to_vec();
     values.extend([
         ("AS_SYSTEM", ps_bool(system)),
+        ("KEEP", ps_quote("")),
         ("TIMEOUT_MIN", job.timeout_minutes().to_string()),
         ("MIN_FREE_GIB", MIN_FREE_GIB.to_string()),
         ("BUILDER_FULL", BUILDER_FULL.to_string()),

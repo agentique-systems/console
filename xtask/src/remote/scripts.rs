@@ -110,8 +110,10 @@
 //!   directory under a parent of root's/SYSTEM's, given to the user while it is empty; the
 //!   user's next run on a Windows builder deletes the earlier ones itself, as the user (Linux
 //!   builders serve one run). Windows SYSTEM reads exactly two files of a run, `job.log` and
-//!   `exit-code`, which it creates itself in a directory of its own before the user gets any
-//!   access, and reads through handles it opened then and keeps open: the user may read and
+//!   `exit-code` (a trial build adds its package list, which SYSTEM keeps in
+//!   `C:\console\kept\<run>`; see [`trial`]), which it creates itself in a directory of its own
+//!   before the user gets any access, and reads through handles it opened then and keeps
+//!   open: the user may read and
 //!   write them, but cannot delete, rename, re-permission, or own them, nor create anything
 //!   next to them. Linux root reads only its own output directory. The user's own job uploads
 //!   everything else of the results (`--no-follow-symlinks`), and on Windows the log and status
@@ -559,6 +561,35 @@ pub fn user_data(os: Os, desktop: bool) -> String {
     fill(if os.is_windows() { WINDOWS_USER_DATA } else { LINUX_USER_DATA }, &values)
 }
 
+/// The line before the kept content in the output of [`read_kept`].
+pub const KEPT_BEGIN: &str = "== kept begin";
+
+/// The line after the kept content in the output of [`read_kept`].
+pub const KEPT_END: &str = "== kept end";
+
+/// A short SYSTEM script (Windows) that prints what a job kept for `run_id`
+/// (`C:\console\kept\<run>`, which only SYSTEM and Administrators may write) between
+/// [`KEPT_BEGIN`] and [`KEPT_END`], then deletes it. Its output is read with
+/// `get-command-invocation`: SSM's own report of that command on that instance, which no other
+/// builder can write (unlike the bucket and the log group).
+pub fn read_kept(run_id: &str) -> String {
+    fill(
+        r##"$ErrorActionPreference = 'Stop'
+$path = Join-Path 'C:\console\kept' @RUN@
+$text = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding $false))
+[System.IO.File]::Delete($path)
+Write-Output '@BEGIN@'
+Write-Output $text.TrimEnd("`r", "`n")
+Write-Output '@END@'
+"##,
+        &[
+            ("RUN", ps_quote(run_id)),
+            ("BEGIN", KEPT_BEGIN.to_string()),
+            ("END", KEPT_END.to_string()),
+        ],
+    )
+}
+
 /// The desktop probe (SYSTEM, through SSM): exits 0 once `console-runner`'s desktop session
 /// exists (waiting up to two minutes), 1 if it does not exist yet, 2 if the auto-logon setup of
 /// the user data failed (its error is printed).
@@ -667,6 +698,7 @@ pub fn job(job: &Job<'_>) -> String {
         let mut values = common.to_vec();
         values.extend([
             ("AS_SYSTEM", ps_bool(job.as_system)),
+            ("KEEP", ps_quote("")),
             ("TIMEOUT_MIN", job.timeout_minutes.to_string()),
             ("MIN_FREE_GIB", MIN_FREE_GIB.to_string()),
             ("BUILDER_FULL", BUILDER_FULL.to_string()),
@@ -1350,6 +1382,11 @@ $minFreeGiB = @MIN_FREE_GIB@
 $taskScript = 'C:\console\tasks\task.ps1'
 $taskName = 'console-run'
 $environmentFile = 'C:\console\tasks\environment.json'
+# The name of a third run file whose content SYSTEM keeps after the run (C:\console\kept\<run>)
+# for the client to read through SSM's own report of a later command (a trial build's list of
+# hashes); empty for other runs.
+$keep = @KEEP@
+$keepFile = $null
 $body = @'
 @BODY@
 '@
@@ -1455,6 +1492,7 @@ try {
   New-Item -ItemType Directory -Path $files | Out-Null
   $logFile = Open-RunFile (Join-Path $files 'job.log')
   $exitFile = Open-RunFile (Join-Path $files 'exit-code')
+  if ($keep) { $keepFile = Open-RunFile (Join-Path $files $keep) }
   # The run's own directory: new for every run, under C:\r (SYSTEM's). SYSTEM never deletes,
   # re-permissions, or walks it once the user has had access; the user's next run deletes it.
   New-Item -ItemType Directory -Path $runDir | Out-Null
@@ -1518,6 +1556,13 @@ try {
   Show-Log $true
   $text = [System.Text.Encoding]::ASCII.GetString((Read-RunFile $exitFile 0)).Trim()
   if ($text -match '^-?\d{1,10}$') { $code = [int]$text } elseif ($text) { Write-Output 'error: exit-code does not hold a number' }
+  if ($keepFile) {
+    # Read through SYSTEM's handle, kept where only SYSTEM and Administrators may write.
+    $kept = Read-RunFile $keepFile 0
+    New-Item -ItemType Directory -Force -Path 'C:\console\kept' | Out-Null
+    [System.IO.File]::WriteAllBytes("C:\console\kept\$run", $kept)
+    Write-Output ('== kept {0}: {1} bytes' -f $keep, $kept.Length)
+  }
 } catch {
   Write-Output "error: $_"
 } finally {
@@ -1538,10 +1583,12 @@ try {
   }
   if ($logFile) { $logFile.Dispose() }
   if ($exitFile) { $exitFile.Dispose() }
+  if ($keepFile) { $keepFile.Dispose() }
   try { Clear-Runner } catch { Write-Output "note: $_" }
   # SYSTEM's own two files, in its own directory: the user could write what is in them, never
   # their names (delete, rename, or link). The run's directory stays for the user's next run.
   foreach ($name in 'job.log', 'exit-code') { try { [System.IO.File]::Delete((Join-Path $files $name)) } catch { } }
+  if ($keep) { try { [System.IO.File]::Delete((Join-Path $files $keep)) } catch { } }
   try { [System.IO.Directory]::Delete($files) } catch { }
   # SYSTEM frees no space: a builder whose disk is nearly full is retired (the run's client
   # sees this line and tags it so that no later run takes it; it then powers itself off).
@@ -3235,6 +3282,7 @@ mod tests {
             ),
             ("trial-job.ps1", trial_job.clone()),
             ("trial-body.ps1", here_string(&trial_job, "body").to_string()),
+            ("read-kept.ps1", read_kept("20261119-101500-ab12")),
         ];
         for (name, text) in scripts {
             let path = dir.path().join(name);
@@ -4211,14 +4259,12 @@ mod tests {
     #[test]
     fn no_script_overrides_the_execution_policy_or_encodes_itself() {
         let cargo = args(&["check"]);
-        let mut scripts = vec![];
-        scripts.push(desktop_probe());
-        scripts.push(desktop_job());
-        scripts.push(trial::job(&trial::TrialJob {
-            run_id: "r",
-            bucket: "b",
-            timeout_minutes: 90,
-        }));
+        let mut scripts = vec![
+            desktop_probe(),
+            desktop_job(),
+            trial::job(&trial::TrialJob { run_id: "r", bucket: "b", timeout_minutes: 90 }),
+            read_kept("r"),
+        ];
         for os in Os::ALL {
             scripts.push(user_data(os, false));
             scripts.push(user_data(os, true));

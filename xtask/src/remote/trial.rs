@@ -3,21 +3,33 @@
 //! It builds `console`, `consoled`, and `console-host` for Windows from the checkout's
 //! committed `HEAD`, in release mode, on a builder of its own (launched for this build from the
 //! current image, on demand, terminated afterwards), as the builder's standard user, without
-//! the shared compiler cache and into a new target directory ([`scripts::trial`]): what reaches
-//! the PC is compiled from that commit's source and the image alone. The package holds the
-//! programs, the pinned ConPTY pair beside them (spec §5.8 MUST 1), the Visual C++ runtime
-//! libraries they import, and `SHA256SUMS`, which the builder records.
+//! the shared compiler cache and into a new target directory ([`scripts::trial`]). The package
+//! holds the programs, the pinned ConPTY pair beside them (spec §5.8 MUST 1), and the pinned
+//! Visual C++ runtime libraries they import.
 //!
-//! The package is downloaded to `try\<run>\` below the developer cache root
-//! (`%LOCALAPPDATA%\console-dev`, or `CONSOLE_DEV_CACHE`), and every file is checked against
-//! `SHA256SUMS`: the folder must hold exactly the listed files, each with its listed SHA-256,
-//! and the ConPTY pair must be the pinned one (`console_pty::pin`). A package that fails the
-//! check is deleted. Then a `README.txt` says what the build is, how to start it, and how to
-//! stop it. The command runs nothing of the package on the local PC.
+//! **Where the list of files comes from.** The bucket's `results/` prefix is writable by every
+//! builder's role, and builders run hundreds of third-party build scripts and tests, so
+//! nothing of the package's integrity is taken from the bucket: the job writes the list of the
+//! package's files (the commit, then each file's SHA-256) into a run file that SYSTEM keeps,
+//! and the client reads it with `get-command-invocation` of a later command on the trial's own
+//! builder ([`scripts::read_kept`]), SSM's report of that command on that instance, which no
+//! other builder can write. The build's exit code is SSM's too. The commit on the list must be
+//! the one the client resolved and sent.
+//!
+//! **The download.** The client lists `results/<run>/package/` first: plain keys only, exactly
+//! the files on the list, at most [`MAX_FILES`] and [`MAX_BYTES`]. It downloads each listed key
+//! into `try\.<run>.partial\` below the developer cache root (`%LOCALAPPDATA%\console-dev`, or
+//! `CONSOLE_DEV_CACHE`) and [`take_package`] checks the folder: exactly the listed files, no
+//! links, each file's SHA-256 as listed, only the three programs, the pinned ConPTY pair, and
+//! pinned runtime libraries. Then it writes `SHA256SUMS` and a `README.txt` and renames the
+//! folder to `try\<run>\`; a failed check deletes the folder (retried, and reported if it stays).
+//! An interrupted download leaves only the `.partial` folder. The command runs nothing of the
+//! package on the local PC.
 //!
 //! The package uses a release channel of its own, `try-<run>`, and keeps its data in its own
-//! folder, so it never touches another Console, a development instance on the `dev` channel
-//! included (spec §6.8: each channel has its own endpoint, lock, and data directory).
+//! folder when started with the line `README.txt` gives, so it never touches another Console, a
+//! development instance on the `dev` channel included (spec §6.8: each channel has its own
+//! endpoint, lock, and data directory).
 
 use std::ffi::OsStr;
 use std::fs;
@@ -27,14 +39,16 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use super::aws::{array_at, str_at};
 use super::builder::{self, Builder, Launch, Outcome};
 use super::lease::{self, S3Store};
 use super::scripts::trial::{self as package, TrialJob};
 use super::scripts::{self, MAX_LIFETIME_MINUTES, ps_quote};
 use super::setup::Infra;
-use super::{Ctx, Os, ami, clock, run as remote_run, tags};
+use super::{Ctx, Os, ami, clock, pins, run as remote_run, tags};
 
 /// Arguments for `cargo xtask remote try`.
 #[derive(clap::Args, Debug)]
@@ -51,8 +65,11 @@ pub struct Args {
 /// The name of the package's own notes, written after the check.
 pub const README: &str = "README.txt";
 
-/// The most files a package may list.
-const MAX_FILES: usize = 64;
+/// The most files a package may hold.
+pub const MAX_FILES: usize = 64;
+
+/// The most bytes a package may hold.
+pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The release channel of a trial build: `try-<run>`, its own endpoint, lock, and data
 /// (spec §6.8).
@@ -76,18 +93,16 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         .context("neither CONSOLE_DEV_CACHE nor LOCALAPPDATA is set: no place for the package")?
         .join("try");
     let commit = git(ctx, &["rev-parse", "HEAD"])?;
-    let subject = git(ctx, &["log", "-1", "--format=%s"])?;
+    let subject = git(ctx, &["log", "-1", "--format=%s", &commit])?;
     let run_id = clock::new_id();
     let target = root.join(&run_id);
-    if target.exists() {
-        bail!("{} exists already", target.display());
+    let partial = root.join(format!(".{run_id}.partial"));
+    if target.exists() || partial.exists() {
+        bail!("{} or {} exists already", target.display(), partial.display());
     }
     let dir = ctx.root.join("target").join("remote").join(&run_id);
     fs::create_dir_all(&dir)?;
-    println!(
-        "try {run_id}: windows release build of console, consoled, console-host at {}",
-        &commit[..commit.len().min(12)]
-    );
+    println!("try {run_id}: windows release build of console, consoled, console-host at {commit}");
     let infra = Infra::lookup(ctx)?;
     let image = ami::current(ctx, Os::Windows)?
         .context("no image for windows; run `cargo xtask remote ami build --os windows`")?;
@@ -119,62 +134,86 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             bail!("no lease on the new builder {}: {other:?}", machine.id);
         }
     };
-    let outcome = build_on(ctx, &machine, &run_id, args.timeout, &dir, requested);
-    if outcome.as_ref().is_ok_and(Outcome::releases_lease)
+    let built = build_on(ctx, &machine, &run_id, args.timeout, &dir, requested);
+    if built.as_ref().is_ok_and(|(outcome, _)| outcome.releases_lease())
         && let Err(error) = lease::release(&store, &held)
     {
         eprintln!("warning: releasing the lease on {} failed: {error:#}", machine.id);
     }
     terminate(ctx, &machine.id);
-    let ssm_code = match outcome? {
+    let (outcome, kept) = built?;
+
+    // The job's log and the results, for reading only: nothing below trusts them.
+    let results = format!("s3://{}/results/{run_id}/", ctx.bucket());
+    if let Err(error) = download(ctx, &results, &dir, &["--recursive", "--exclude", "package/*"]) {
+        eprintln!("warning: downloading the log of {run_id} failed: {error:#}");
+    }
+    let code = match outcome {
         Outcome::Finished { code, .. } => code,
         Outcome::Lost(reason) => {
             bail!("builder {} lost ({reason}); run `remote try` again", machine.id)
         }
         Outcome::Abandoned(reason) => bail!("build abandoned on {} ({reason})", machine.id),
     };
-
-    let results = format!("s3://{}/results/{run_id}/", ctx.bucket());
-    download(ctx, &results, &dir, &["--exclude", "package/*"])?;
-    let code =
-        remote_run::true_code(fs::read_to_string(dir.join("exit-code")).ok().as_deref(), ssm_code);
     if code != 0 {
         let summary = format!(
-            "try {run_id}: the build failed, exit code {code}; see {}\n",
+            "try {run_id}: the build failed, exit code {code} (SSM); see {}\n",
             dir.join("job.log").display()
         );
         print!("{summary}");
         fs::write(dir.join("summary.txt"), &summary)?;
-        return Ok(code);
+        return Ok(if code == -1 { 1 } else { code });
     }
+    let kept = kept.context("the build succeeded but its list was not read")??;
+    let list = parse_kept(&kept).map_err(|e| anyhow!("the list SSM reported: {e}"))?;
+    if list.commit != commit {
+        bail!("the builder built {}, not the commit sent ({commit})", list.commit);
+    }
+
+    let prefix = format!("results/{run_id}/package/");
+    let listing = ctx.aws.json([
+        "s3api",
+        "list-objects-v2",
+        "--bucket",
+        &ctx.bucket(),
+        "--prefix",
+        &prefix,
+        "--max-items",
+        &(MAX_FILES + 1).to_string(),
+    ])?;
+    let objects = parse_listing(&listing, &prefix).map_err(anyhow::Error::msg)?;
+    same_files(&objects, &list.entries).map_err(anyhow::Error::msg)?;
+
     fs::create_dir_all(&root)?;
-    let downloaded = download(ctx, &format!("{results}package/"), &target, &[]);
-    let entries = match downloaded.and_then(|()| verify(&target)) {
-        Ok(entries) => entries,
-        Err(error) => {
-            if let Err(remove) = fs::remove_dir_all(&target)
-                && target.exists()
-            {
-                eprintln!("warning: deleting {} failed: {remove}", target.display());
-            }
-            return Err(error.context(format!("the package of {run_id} is not taken")));
+    fs::create_dir(&partial).with_context(|| format!("creating {}", partial.display()))?;
+    let fetched = objects.iter().try_for_each(|(path, _)| {
+        let file = partial.join(path);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
         }
-    };
+        download(ctx, &format!("s3://{}/{prefix}{path}", ctx.bucket()), &file, &[])
+    });
+    if let Err(error) = fetched {
+        return Err(match remove_retrying(&partial) {
+            Ok(()) => error.context(format!("downloading the package of {run_id}")),
+            Err(remove) => anyhow!("downloading the package of {run_id}: {error:#}; {remove:#}"),
+        });
+    }
     let notes = Notes {
         run_id: &run_id,
-        commit: &commit,
+        commit: &list.commit,
         subject: &subject,
         built_at: clock::now(),
         dir: &target,
-        entries: &entries,
+        entries: &list.entries,
     };
-    fs::write(target.join(README), readme(&notes))?;
+    take_package(&partial, &target, &list.entries, &Allowed::pinned(), &readme(&notes))
+        .with_context(|| format!("the package of {run_id} is not taken"))?;
     let summary = format!(
-        "try {run_id}: {} files verified against {} in {}\n\
+        "try {run_id}: {} files verified against the list SSM reported, in {}\n\
          start: & {} --channel {} --data-dir {}\n\
          (see README.txt there for how to stop it; nothing was started)\n",
-        entries.len(),
-        package::MANIFEST,
+        list.entries.len(),
         target.display(),
         ps_quote(&target.join("console.exe").display().to_string()),
         channel(&run_id),
@@ -194,14 +233,13 @@ fn git(ctx: &Ctx, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// `aws s3 cp <from> <to> --recursive` with `extra` options.
+/// `aws s3 cp <from> <to>` with `extra` options.
 fn download(ctx: &Ctx, from: &str, to: &Path, extra: &[&str]) -> anyhow::Result<()> {
     let mut words: Vec<&OsStr> = vec![
         OsStr::new("s3"),
         OsStr::new("cp"),
         OsStr::new(from),
         to.as_os_str(),
-        OsStr::new("--recursive"),
         OsStr::new("--only-show-errors"),
     ];
     words.extend(extra.iter().map(OsStr::new));
@@ -220,7 +258,9 @@ fn terminate(ctx: &Ctx, id: &str) {
     }
 }
 
-/// Waits for the builder, then sends the job and follows it into `dir/log.txt`.
+/// Waits for the builder, sends the job and follows it into `dir/log.txt`; after a build that
+/// succeeded (by SSM's exit code), reads the list SYSTEM kept, through SSM's report of a second
+/// command on the same builder.
 fn build_on(
     ctx: &Ctx,
     machine: &Builder,
@@ -228,7 +268,7 @@ fn build_on(
     timeout_minutes: u32,
     dir: &Path,
     requested: Instant,
-) -> anyhow::Result<Outcome> {
+) -> anyhow::Result<(Outcome, Option<anyhow::Result<String>>)> {
     builder::wait_online(ctx, &machine.id, Duration::from_secs(20 * 60))?;
     println!(
         "try {run_id}: {} {} on demand, SSM online {} s after the request",
@@ -242,16 +282,36 @@ fn build_on(
     let comment = format!("console remote try {run_id}");
     let command = builder::send(ctx, machine, Os::Windows, &script, timeout_secs, &comment)?;
     let mut log = fs::File::create(dir.join("log.txt"))?;
-    builder::follow(ctx, machine, &command, &mut log)
+    let outcome = builder::follow(ctx, machine, &command, &mut log)?;
+    let kept = match &outcome {
+        Outcome::Finished { code: 0, .. } => Some(builder::run_short(
+            ctx,
+            machine,
+            Os::Windows,
+            &scripts::read_kept(run_id),
+            &format!("console remote try {run_id}: the package list"),
+        )),
+        _ => None,
+    };
+    Ok((outcome, kept))
 }
 
-/// One line of a package's `SHA256SUMS`.
+/// One line of a package's list: a file and its SHA-256.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// Lowercase hex SHA-256 of the file.
     pub sha256: String,
     /// The file's path below the package, with `/` between its parts.
     pub path: String,
+}
+
+/// The list a trial build's job kept: the commit it built and the package's files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct List {
+    /// The full commit ID the builder checked out.
+    pub commit: String,
+    /// The package's files.
+    pub entries: Vec<Entry>,
 }
 
 /// A path a package may list: relative, `/` between parts, each part made of ASCII letters,
@@ -268,9 +328,9 @@ fn plain_path(path: &str) -> bool {
         })
 }
 
-/// Parses `SHA256SUMS`: `<64 lowercase hex digits>  <path>` per line, at least one file and at
-/// most [`MAX_FILES`], each path plain and listed once (names differing only in case count as
-/// one, as on Windows), and neither the list itself nor the notes.
+/// Parses the lines of `SHA256SUMS`: `<64 lowercase hex digits>  <path>` per line, at least one
+/// file and at most [`MAX_FILES`], each path plain and listed once (names differing only in
+/// case count as one, as on Windows), and neither the list itself nor the notes.
 pub fn parse_manifest(text: &str) -> Result<Vec<Entry>, String> {
     let mut entries: Vec<Entry> = Vec::new();
     for (n, line) in text.lines().enumerate().filter(|(_, line)| !line.is_empty()) {
@@ -298,8 +358,72 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+/// Parses the output of [`scripts::read_kept`] for a trial build: exactly one block between
+/// [`scripts::KEPT_BEGIN`] and [`scripts::KEPT_END`], holding `commit <40 hex digits>` and then
+/// the lines of `SHA256SUMS`.
+pub fn parse_kept(output: &str) -> Result<List, String> {
+    let lines: Vec<&str> = output.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let begins: Vec<usize> =
+        (0..lines.len()).filter(|&i| lines[i] == scripts::KEPT_BEGIN).collect();
+    let ends: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == scripts::KEPT_END).collect();
+    let (begin, end) = match (begins.as_slice(), ends.as_slice()) {
+        ([begin], [end]) if begin < end => (*begin, *end),
+        _ => return Err("not exactly one complete list in the output".into()),
+    };
+    let body = &lines[begin + 1..end];
+    let commit = body
+        .first()
+        .and_then(|line| line.strip_prefix("commit "))
+        .filter(|id| id.len() == 40 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or("the list does not start with `commit <40 hex digits>`")?;
+    let entries = parse_manifest(&body[1..].join("\n"))?;
+    Ok(List { commit: commit.to_string(), entries })
+}
+
+/// Parses `list-objects-v2` of `prefix`: every key is `prefix` plus a plain path, at most
+/// [`MAX_FILES`] keys (a longer listing is cut and carries `NextToken`) and [`MAX_BYTES`] in
+/// all. Returns (path below `prefix`, size).
+pub fn parse_listing(value: &Value, prefix: &str) -> Result<Vec<(String, u64)>, String> {
+    if value.get("NextToken").is_some() || value.get("IsTruncated") == Some(&Value::Bool(true)) {
+        return Err(format!("more than {MAX_FILES} objects below {prefix}"));
+    }
+    let mut objects: Vec<(String, u64)> = Vec::new();
+    for object in array_at(value, "/Contents") {
+        let key = str_at(object, "/Key").ok_or("an object without a key")?;
+        let path = key
+            .strip_prefix(prefix)
+            .filter(|path| plain_path(path))
+            .ok_or_else(|| format!("not a plain key below {prefix}: {key:?}"))?;
+        let size = object.get("Size").and_then(Value::as_u64).ok_or("an object without a size")?;
+        if objects.iter().any(|(p, _)| p.eq_ignore_ascii_case(path)) {
+            return Err(format!("{path} twice"));
+        }
+        objects.push((path.to_string(), size));
+    }
+    let total: u64 = objects.iter().map(|(_, size)| size).sum();
+    if objects.is_empty() || objects.len() > MAX_FILES || total > MAX_BYTES {
+        return Err(format!(
+            "{} objects, {total} bytes below {prefix}; 1 to {MAX_FILES} and at most {MAX_BYTES} expected",
+            objects.len()
+        ));
+    }
+    Ok(objects)
+}
+
+/// The objects in the bucket are exactly the files on the list.
+fn same_files(objects: &[(String, u64)], entries: &[Entry]) -> Result<(), String> {
+    let mut listed: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    let mut stored: Vec<&str> = objects.iter().map(|(p, _)| p.as_str()).collect();
+    listed.sort_unstable();
+    stored.sort_unstable();
+    if listed != stored {
+        return Err(format!("the bucket holds {stored:?}, the list names {listed:?}"));
+    }
+    Ok(())
+}
+
 /// Every file below `dir`, as sorted `/`-separated relative paths. Anything that is neither a
-/// file nor a directory (a link) is an error.
+/// file nor a directory (a symbolic link, a junction) is an error.
 fn files_below(dir: &Path) -> anyhow::Result<Vec<String>> {
     let mut found = Vec::new();
     let mut pending = vec![(dir.to_path_buf(), String::new())];
@@ -312,7 +436,9 @@ fn files_below(dir: &Path) -> anyhow::Result<Vec<String>> {
                 .into_string()
                 .map_err(|name| anyhow!("a name that is not UTF-8: {name:?}"))?;
             let relative = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-            if kind.is_dir() {
+            if kind.is_symlink() {
+                bail!("{} is a link", entry.path().display());
+            } else if kind.is_dir() {
                 pending.push((entry.path(), relative));
             } else if kind.is_file() {
                 found.push(relative);
@@ -340,61 +466,137 @@ fn sha256_file(path: &Path) -> anyhow::Result<String> {
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Checks a downloaded package: `dir` holds exactly the files `SHA256SUMS` lists (and the list
-/// itself), each with its listed SHA-256; the three programs are among them, and the ConPTY
-/// pair is the pinned one. Returns the list.
-pub fn verify(dir: &Path) -> anyhow::Result<Vec<Entry>> {
-    use console_pty::pin;
-    let text = fs::read_to_string(dir.join(package::MANIFEST))
-        .with_context(|| format!("the package has no readable {}", package::MANIFEST))?;
-    let entries = parse_manifest(&text).map_err(|e| anyhow!("{}: {e}", package::MANIFEST))?;
+/// What a package may hold besides the three programs: the ConPTY pair at its path, and the
+/// runtime libraries, each with its pinned SHA-256.
+pub struct Allowed {
+    /// (path below the package, SHA-256) of the ConPTY pair; both required.
+    pub conpty: Vec<(String, String)>,
+    /// (file name, lower case, SHA-256) of the runtime libraries a package may hold.
+    pub runtime: Vec<(String, String)>,
+}
+
+impl Allowed {
+    /// The pins: `console_pty::pin` for the ConPTY pair, [`pins::VC_RUNTIME`] for the runtime.
+    pub fn pinned() -> Allowed {
+        use console_pty::pin;
+        let dir = package::conpty_dir().replace('\\', "/");
+        Allowed {
+            conpty: vec![
+                (format!("{dir}/{}", pin::DLL_NAME), pin::X64.dll_sha256.to_string()),
+                (format!("{dir}/{}", pin::HOST_NAME), pin::X64.host_sha256.to_string()),
+            ],
+            runtime: pins::VC_RUNTIME
+                .iter()
+                .map(|(name, sha)| (name.to_string(), sha.to_string()))
+                .collect(),
+        }
+    }
+}
+
+/// Checks a downloaded package: `dir` holds exactly the files of `entries` (no links), each
+/// with its listed SHA-256; every file is one of the three programs, the ConPTY pair, or a
+/// runtime library of `allowed`, the last two with their pinned SHA-256; the programs and the
+/// pair are all there.
+pub fn verify(dir: &Path, entries: &[Entry], allowed: &Allowed) -> anyhow::Result<()> {
     let mut listed: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
-    listed.push(package::MANIFEST.to_string());
     listed.sort();
     let present = files_below(dir)?;
     if listed != present {
         let missing: Vec<&String> = listed.iter().filter(|p| !present.contains(p)).collect();
         let extra: Vec<&String> = present.iter().filter(|p| !listed.contains(p)).collect();
-        bail!(
-            "the files do not match {}: missing {missing:?}, not listed {extra:?}",
-            package::MANIFEST
-        );
+        bail!("the files do not match the list: missing {missing:?}, not listed {extra:?}");
     }
-    for entry in &entries {
-        let actual = sha256_file(&dir.join(&entry.path))?;
-        if actual != entry.sha256 {
+    for entry in entries {
+        let pinned = if package::PROGRAMS.contains(&entry.path.as_str()) {
+            None
+        } else if let Some((_, sha)) = allowed.conpty.iter().find(|(path, _)| *path == entry.path) {
+            Some(sha)
+        } else if let Some((_, sha)) = allowed.runtime.iter().find(|(name, _)| *name == entry.path)
+        {
+            Some(sha)
+        } else {
+            bail!("{} is not a file a trial package may hold", entry.path);
+        };
+        if let Some(pinned) = pinned
+            && *pinned != entry.sha256
+        {
             bail!(
-                "{}: SHA-256 {actual}, but {} lists {}",
+                "{}: the list says SHA-256 {}, not the pinned {pinned}",
                 entry.path,
-                package::MANIFEST,
                 entry.sha256
             );
         }
-    }
-    for program in package::PROGRAMS {
-        if !entries.iter().any(|e| e.path == program) {
-            bail!("the package has no {program}");
+        let actual = sha256_file(&dir.join(&entry.path))?;
+        if actual != entry.sha256 {
+            bail!("{}: SHA-256 {actual}, but the list says {}", entry.path, entry.sha256);
         }
     }
-    let conpty = package::conpty_dir().replace('\\', "/");
-    for (name, pinned) in
-        [(pin::DLL_NAME, pin::X64.dll_sha256), (pin::HOST_NAME, pin::X64.host_sha256)]
-    {
-        let path = format!("{conpty}/{name}");
-        match entries.iter().find(|e| e.path == path) {
-            Some(entry) if entry.sha256 == pinned => {}
-            Some(entry) => bail!("{path} has SHA-256 {}, not the pinned {pinned}", entry.sha256),
-            None => bail!("the package has no {path}"),
+    let required = package::PROGRAMS
+        .iter()
+        .map(|p| p.to_string())
+        .chain(allowed.conpty.iter().map(|(path, _)| path.clone()));
+    for path in required {
+        if !entries.iter().any(|e| e.path == path) {
+            bail!("the package has no {path}");
         }
     }
-    Ok(entries)
+    Ok(())
+}
+
+/// Deletes `path` and everything below it (links as links), retrying a few times: a scanner
+/// may hold a new file for a moment. Fails, naming the folder, if it stays.
+fn remove_retrying(path: &Path) -> anyhow::Result<()> {
+    let mut last = None;
+    for attempt in 0..5_u64 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => last = Some(error),
+        }
+        std::thread::sleep(Duration::from_millis(500 * (attempt + 1)));
+    }
+    Err(anyhow!(
+        "{} could not be deleted ({}); it is not a verified package: delete it by hand",
+        path.display(),
+        last.map_or_else(String::new, |e| e.to_string())
+    ))
+}
+
+/// Takes a downloaded package: [`verify`] the files in `partial`, write `SHA256SUMS` (from
+/// `entries`) and `readme`, and rename `partial` to `target`. If anything fails, `partial` is
+/// deleted (see [`remove_retrying`]) and nothing is at `target`.
+pub fn take_package(
+    partial: &Path,
+    target: &Path,
+    entries: &[Entry],
+    allowed: &Allowed,
+    readme: &str,
+) -> anyhow::Result<()> {
+    let taken = (|| -> anyhow::Result<()> {
+        verify(partial, entries, allowed)?;
+        let list: String = entries.iter().map(|e| format!("{}  {}\n", e.sha256, e.path)).collect();
+        fs::write(partial.join(package::MANIFEST), list)?;
+        fs::write(partial.join(README), readme)?;
+        if target.exists() {
+            bail!("{} exists already", target.display());
+        }
+        fs::rename(partial, target)
+            .with_context(|| format!("renaming {} to {}", partial.display(), target.display()))
+    })();
+    match taken {
+        Ok(()) => Ok(()),
+        Err(error) => match remove_retrying(partial) {
+            Ok(()) => Err(error),
+            Err(remove) => Err(anyhow!("{error:#}; {remove:#}")),
+        },
+    }
 }
 
 /// What the notes of a package say.
 pub struct Notes<'a> {
     /// The run ID (names the folder and the channel).
     pub run_id: &'a str,
-    /// The full commit ID that was built.
+    /// The full commit ID that was built (from the list SSM reported).
     pub commit: &'a str,
     /// Its subject line.
     pub subject: &'a str,
@@ -402,7 +604,7 @@ pub struct Notes<'a> {
     pub built_at: u64,
     /// The package's folder.
     pub dir: &'a Path,
-    /// What `SHA256SUMS` lists (all checked).
+    /// The list of its files (all checked).
     pub entries: &'a [Entry],
 }
 
@@ -410,30 +612,26 @@ pub struct Notes<'a> {
 pub fn readme(notes: &Notes<'_>) -> String {
     let dir = notes.dir.display().to_string();
     let channel = channel(notes.run_id);
-    let program = |name: &str| ps_quote(&format!("{dir}\\{name}"));
-    let runtime: Vec<&str> = notes
-        .entries
-        .iter()
-        .map(|e| e.path.as_str())
-        .filter(|p| !p.contains('/') && p.to_ascii_lowercase().ends_with(".dll"))
-        .collect();
     let mut files = String::from(
-        "  console.exe        the application (its window); it starts the daemon when none runs\n\
-         \x20 consoled.exe       the daemon; it starts one console-host.exe per shell session\n\
-         \x20 console-host.exe   the session host\n",
+        "  console.exe        the application (its window)\n\
+         \x20 consoled.exe       the daemon; the application starts it when none is running\n\
+         \x20 console-host.exe   the session host; the daemon starts one per shell session\n",
     );
     files.push_str(&format!(
-        "  {}\\   the pinned ConPTY pair (conpty.dll, OpenConsole.exe)\n",
+        "  {}\\   the pinned ConPTY pair (conpty.dll, OpenConsole.exe), SHA-256 checked\n",
         package::conpty_dir()
     ));
-    for dll in &runtime {
+    for entry in notes.entries.iter().filter(|e| !e.path.contains('/') && e.path.ends_with(".dll"))
+    {
         files.push_str(&format!(
-            "  {dll:<18} part of the Visual C++ runtime, which the programs need\n"
+            "  {:<18} Microsoft Visual C++ runtime library, from the build machine's Build\n\
+             \x20                    Tools, SHA-256 pinned and checked\n",
+            entry.path
         ));
     }
     files.push_str(&format!(
-        "  {:<18} the SHA-256 of every file above, recorded on the build machine and checked\n\
-         \x20                    when this folder was downloaded\n",
+        "  {:<18} the SHA-256 of every file above, as the build machine reported them;\n\
+         \x20                    each file was checked against it when this folder was made\n",
         package::MANIFEST
     ));
     format!(
@@ -442,22 +640,24 @@ pub fn readme(notes: &Notes<'_>) -> String {
          What it is\n\
          \x20 Console at commit {commit} (\"{subject}\"), built for Windows x64 by\n\
          \x20 `cargo xtask remote try` on a build machine of its own and checked here on {date}:\n\
-         \x20 a release build of that commit's source alone (no compiler cache, a new target\n\
-         \x20 directory). A development build, not a release.\n\
+         \x20 a release build of that commit's source (no compiler cache, a new target directory).\n\
+         \x20 A development build, not a release.\n\
          \n\
          {files}\
-         \n\
-         \x20 It uses a release channel of its own, {channel}, and keeps everything it stores in\n\
-         \x20 the folder \"data\" here, so it never touches another Console (a development instance\n\
-         \x20 on the dev channel included).\n\
          \n\
          Start (in PowerShell)\n\
          \x20 & {console} --channel {channel} --data-dir {data}\n\
          \n\
+         \x20 Only this line uses the trial's own release channel, {channel}, and keeps what it\n\
+         \x20 stores in the folder \"data\" here, apart from any other Console (a development\n\
+         \x20 instance on the dev channel included). Started any other way (a double-click on\n\
+         \x20 console.exe, or without these options), it runs on the stable channel with Console's\n\
+         \x20 default per-user data folder, as an installed Console would.\n\
+         \n\
          Stop\n\
-         \x20 Close the window. The daemon ends by itself 10 minutes after its last window has\n\
-         \x20 closed and its last shell session has ended. To stop everything this trial started at\n\
-         \x20 once (this matches only programs started from this folder):\n\
+         \x20 Close the window. By default the daemon ends by itself 10 minutes after its last\n\
+         \x20 window has closed and its last shell session has ended. To stop everything started\n\
+         \x20 from this folder at once (this matches only programs started from this folder):\n\
          \x20 Get-Process console, consoled, console-host -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith({prefix}, 'OrdinalIgnoreCase') }} | Stop-Process\n\
          \n\
          Remove\n\
@@ -466,7 +666,7 @@ pub fn readme(notes: &Notes<'_>) -> String {
         commit = notes.commit,
         subject = notes.subject,
         date = clock::format_utc(notes.built_at),
-        console = program("console.exe"),
+        console = ps_quote(&format!("{dir}\\console.exe")),
         data = ps_quote(&format!("{dir}\\data")),
         prefix = ps_quote(&format!("{dir}\\")),
     )
@@ -475,6 +675,7 @@ pub fn readme(notes: &Notes<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
+    use serde_json::json;
 
     use super::*;
 
@@ -485,6 +686,7 @@ mod tests {
     }
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     #[test]
     fn the_channel_is_the_trials_own_and_a_valid_channel_name() {
@@ -533,124 +735,248 @@ mod tests {
         assert!(parse_manifest(&many).is_err());
     }
 
-    /// A package as the builder makes it, in a new temporary folder.
-    fn package_dir(extra: impl FnOnce(&Path)) -> tempfile::TempDir {
-        use console_pty::pin;
-        let dir = tempfile::tempdir().unwrap();
-        let mut manifest = String::new();
-        let mut add = |path: &str, bytes: &[u8], sha: Option<&str>| {
-            let file = dir.path().join(path);
+    #[test]
+    fn the_kept_list_is_one_block_with_the_commit_first() {
+        let block = format!(
+            "{}\n\ncommit {COMMIT}\n{A}  console.exe\n{}\n",
+            scripts::KEPT_BEGIN,
+            scripts::KEPT_END
+        );
+        let output = format!("noise\r\n{}", block.replace("\n\n", "\n").replace('\n', "\r\n"));
+        let list = parse_kept(&output).unwrap();
+        assert_eq!(list.commit, COMMIT);
+        assert_eq!(list.entries, [Entry { sha256: A.into(), path: "console.exe".into() }]);
+        let begin = scripts::KEPT_BEGIN;
+        let end = scripts::KEPT_END;
+        for bad in [
+            // Cut off (SSM keeps the first 24,000 characters), twice, out of order, no commit.
+            format!("{begin}\ncommit {COMMIT}\n{A}  console.exe\n"),
+            format!(
+                "{begin}\ncommit {COMMIT}\n{A}  a.exe\n{end}\n{begin}\ncommit {COMMIT}\n{A}  b.exe\n{end}\n"
+            ),
+            format!("{end}\ncommit {COMMIT}\n{A}  console.exe\n{begin}\n"),
+            format!("{begin}\n{A}  console.exe\n{end}\n"),
+            format!("{begin}\ncommit {}\n{A}  console.exe\n{end}\n", &COMMIT[..12]),
+            format!("{begin}\ncommit {COMMIT}\n{end}\n"),
+        ] {
+            assert!(parse_kept(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_listing_holds_plain_keys_within_the_limits() {
+        let prefix = "results/r/package/";
+        let object = |key: &str, size: u64| json!({"Key": key, "Size": size});
+        let ok = json!({"Contents": [object("results/r/package/console.exe", 10), object("results/r/package/conpty/1/x64/conpty.dll", 5)]});
+        let objects = parse_listing(&ok, prefix).unwrap();
+        assert_eq!(
+            objects,
+            [("console.exe".to_string(), 10), ("conpty/1/x64/conpty.dll".to_string(), 5)]
+        );
+        for bad in [
+            json!({"Contents": []}),
+            json!({}),
+            json!({"Contents": [object("results/r/package/console.exe", 1)], "NextToken": "x"}),
+            json!({"Contents": [object("results/r/package/../x", 1)]}),
+            json!({"Contents": [object("results/other/package/x", 1)]}),
+            json!({"Contents": [object("results/r/package/a//b", 1)]}),
+            json!({"Contents": [object("results/r/package/a", 1), object("results/r/package/A", 1)]}),
+            json!({"Contents": [object("results/r/package/big", MAX_BYTES + 1)]}),
+        ] {
+            assert!(parse_listing(&bad, prefix).is_err(), "{bad}");
+        }
+        let many: Vec<Value> =
+            (0..=MAX_FILES).map(|n| object(&format!("results/r/package/f{n}"), 1)).collect();
+        assert!(parse_listing(&json!({ "Contents": many }), prefix).is_err());
+        let entries = vec![Entry { sha256: A.into(), path: "console.exe".into() }];
+        assert!(same_files(&objects, &entries).is_err(), "the bucket holds more than the list");
+        assert!(same_files(&objects[..1], &entries).is_ok());
+    }
+
+    /// A downloaded package with stand-ins for the pinned files, and the pins that fit them.
+    struct Fixture {
+        root: tempfile::TempDir,
+        entries: Vec<Entry>,
+        allowed: Allowed,
+    }
+
+    impl Fixture {
+        fn partial(&self) -> std::path::PathBuf {
+            self.root.path().join(".r.partial")
+        }
+        fn target(&self) -> std::path::PathBuf {
+            self.root.path().join("r")
+        }
+        fn take(&self) -> anyhow::Result<()> {
+            take_package(&self.partial(), &self.target(), &self.entries, &self.allowed, "notes\n")
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let partial = root.path().join(".r.partial");
+        let conpty = package::conpty_dir().replace('\\', "/");
+        let mut files: Vec<(String, Vec<u8>)> =
+            package::PROGRAMS.iter().map(|p| (p.to_string(), p.as_bytes().to_vec())).collect();
+        files.push((format!("{conpty}/conpty.dll"), b"dll".to_vec()));
+        files.push((format!("{conpty}/OpenConsole.exe"), b"host".to_vec()));
+        files.push(("vcruntime140.dll".to_string(), b"runtime".to_vec()));
+        let mut entries = Vec::new();
+        for (path, bytes) in &files {
+            let file = partial.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, bytes).unwrap();
-            let actual = sha256_file(&file).unwrap();
-            manifest.push_str(&format!("{}  {path}\n", sha.unwrap_or(&actual)));
+            entries.push(Entry { sha256: sha256_file(&file).unwrap(), path: path.clone() });
+        }
+        let sha = |path: &str| entries.iter().find(|e| e.path == path).unwrap().sha256.clone();
+        let allowed = Allowed {
+            conpty: vec![
+                (format!("{conpty}/conpty.dll"), sha(&format!("{conpty}/conpty.dll"))),
+                (format!("{conpty}/OpenConsole.exe"), sha(&format!("{conpty}/OpenConsole.exe"))),
+            ],
+            runtime: vec![("vcruntime140.dll".to_string(), sha("vcruntime140.dll"))],
         };
-        for program in package::PROGRAMS {
-            add(program, program.as_bytes(), None);
+        Fixture { root, entries, allowed }
+    }
+
+    /// Nothing of a refused package is left, and nothing is at the final path.
+    fn assert_refused(fixture: &Fixture, expected: &str) {
+        let error = fixture.take().unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!fixture.partial().exists(), "the partial folder is deleted");
+        assert!(!fixture.target().exists(), "nothing at the final path");
+    }
+
+    #[test]
+    fn a_checked_package_is_renamed_with_its_list_and_notes() {
+        let fixture = fixture();
+        fixture.take().unwrap();
+        assert!(!fixture.partial().exists());
+        let target = fixture.target();
+        let list = fs::read_to_string(target.join(package::MANIFEST)).unwrap();
+        assert_eq!(parse_manifest(&list).unwrap(), fixture.entries);
+        assert_eq!(fs::read_to_string(target.join(README)).unwrap(), "notes\n");
+        // The real pins are the ConPTY pins and the pinned runtime.
+        let pinned = Allowed::pinned();
+        assert_eq!(pinned.conpty[0].1, console_pty::pin::X64.dll_sha256);
+        assert!(pinned.runtime.iter().any(|(name, _)| name == "vcruntime140.dll"));
+    }
+
+    #[test]
+    fn a_failed_check_removes_everything() {
+        let changed = fixture();
+        fs::write(changed.partial().join("console.exe"), b"changed").unwrap();
+        assert_refused(&changed, "console.exe: SHA-256");
+        let extra = fixture();
+        fs::write(extra.partial().join("extra.dll"), b"x").unwrap();
+        assert_refused(&extra, "not listed [\"extra.dll\"]");
+        let missing = fixture();
+        fs::remove_file(missing.partial().join("consoled.exe")).unwrap();
+        assert_refused(&missing, "missing [\"consoled.exe\"]");
+        // A file the list names that a package may not hold, consistent hashes or not.
+        let mut foreign = fixture();
+        fs::write(foreign.partial().join("evil.dll"), b"x").unwrap();
+        let sha = sha256_file(&foreign.partial().join("evil.dll")).unwrap();
+        foreign.entries.push(Entry { sha256: sha, path: "evil.dll".into() });
+        assert_refused(&foreign, "evil.dll is not a file a trial package may hold");
+        // A runtime library or ConPTY file whose listed hash is not the pinned one.
+        let mut unpinned = fixture();
+        unpinned.allowed.runtime[0].1 = A.into();
+        assert_refused(&unpinned, "not the pinned");
+        let mut no_pair = fixture();
+        let conpty_host = no_pair.allowed.conpty[1].0.clone();
+        fs::remove_file(no_pair.partial().join(&conpty_host)).unwrap();
+        no_pair.entries.retain(|e| e.path != conpty_host);
+        assert_refused(&no_pair, &format!("the package has no {conpty_host}"));
+    }
+
+    #[test]
+    fn links_in_a_package_are_refused_and_not_followed_when_it_is_deleted() {
+        let fixture = fixture();
+        // Outside the package: what a link points at must survive the deletion.
+        let outside = fixture.root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let link = fixture.partial().join("linked");
+        if !make_dir_link(&outside, &link) {
+            eprintln!("SKIP: no directory link could be made here");
+            return;
         }
-        add("vcruntime140.dll", b"runtime", None);
-        let conpty = package::conpty_dir().replace('\\', "/");
-        // Stand-ins for the pinned pair: the manifest names the pinned hashes, which the file
-        // check then refuses (the real pair is not in the repository).
-        add(&format!("{conpty}/conpty.dll"), b"dll", Some(pin::X64.dll_sha256));
-        add(&format!("{conpty}/OpenConsole.exe"), b"host", Some(pin::X64.host_sha256));
-        fs::write(dir.path().join(package::MANIFEST), manifest).unwrap();
-        extra(dir.path());
-        dir
-    }
-
-    #[test]
-    fn a_package_whose_files_differ_from_their_hashes_is_refused() {
-        let dir = package_dir(|_| {});
-        let error = verify(dir.path()).unwrap_err().to_string();
-        assert!(error.contains("conpty.dll: SHA-256"), "{error}");
-        let dir = package_dir(|d| fs::write(d.join("console.exe"), b"changed").unwrap());
-        let error = verify(dir.path()).unwrap_err().to_string();
-        assert!(error.starts_with("console.exe: SHA-256"), "{error}");
-    }
-
-    #[test]
-    fn a_package_with_files_missing_or_not_listed_is_refused() {
-        let dir = package_dir(|d| fs::write(d.join("extra.dll"), b"x").unwrap());
-        let error = verify(dir.path()).unwrap_err().to_string();
-        assert!(error.contains("not listed [\"extra.dll\"]"), "{error}");
-        let dir = package_dir(|d| fs::remove_file(d.join("consoled.exe")).unwrap());
-        let error = verify(dir.path()).unwrap_err().to_string();
-        assert!(error.contains("missing [\"consoled.exe\"]"), "{error}");
-        let dir = package_dir(|d| fs::remove_file(d.join(package::MANIFEST)).unwrap());
-        assert!(verify(dir.path()).unwrap_err().to_string().contains("no readable SHA256SUMS"));
-    }
-
-    #[test]
-    fn a_package_without_the_pinned_conpty_pair_or_a_program_is_refused() {
-        use console_pty::pin;
-        // A consistent package (every hash right) whose ConPTY pair is not the pinned one.
-        let dir = tempfile::tempdir().unwrap();
-        let conpty = package::conpty_dir().replace('\\', "/");
-        let mut manifest = String::new();
-        for path in package::PROGRAMS
-            .iter()
-            .map(|p| p.to_string())
-            .chain([format!("{conpty}/conpty.dll"), format!("{conpty}/OpenConsole.exe")])
-        {
-            let file = dir.path().join(&path);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, path.as_bytes()).unwrap();
-            manifest.push_str(&format!("{}  {path}\n", sha256_file(&file).unwrap()));
+        assert_refused(&fixture, "is a link");
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        // A file link (where this user may make one).
+        let fixture = self::fixture();
+        let target = fixture.root.path().join("outside.txt");
+        fs::write(&target, b"keep").unwrap();
+        if make_file_link(&target, &fixture.partial().join("console-link.exe")) {
+            assert_refused(&fixture, "is a link");
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+        } else {
+            eprintln!("SKIP: this user may not make a file link");
         }
-        fs::write(dir.path().join(package::MANIFEST), &manifest).unwrap();
-        let error = verify(dir.path()).unwrap_err().to_string();
-        assert!(error.contains(&format!("not the pinned {}", pin::X64.dll_sha256)), "{error}");
-        // Without a program.
-        fs::remove_file(dir.path().join("console-host.exe")).unwrap();
-        let without: String = manifest
-            .lines()
-            .filter(|l| !l.ends_with("  console-host.exe"))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        fs::write(dir.path().join(package::MANIFEST), without).unwrap();
-        let error = verify(dir.path()).unwrap_err().to_string();
-        assert_eq!(error, "the package has no console-host.exe");
+    }
+
+    /// A directory link: a junction on Windows (any user may make one), a symbolic link on
+    /// unix. Returns whether it was made.
+    #[cfg(windows)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        Command::new(r"C:\Windows\System32\cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|out| out.status.success())
+            && link.exists()
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    /// A symbolic link to a file (Windows: needs the privilege or developer mode).
+    #[cfg(windows)]
+    fn make_file_link(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn make_file_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
     }
 
     #[test]
-    fn a_complete_package_passes_and_its_notes_say_how_to_start_and_stop_it() {
-        // The pinned pair cannot be in a test; everything else of the check runs on a package
-        // whose pair entries carry their real hashes.
-        let dir = tempfile::tempdir().unwrap();
-        let mut manifest = String::new();
-        for program in package::PROGRAMS {
-            fs::write(dir.path().join(program), program).unwrap();
-            manifest.push_str(&format!(
-                "{}  {program}\n",
-                sha256_file(&dir.path().join(program)).unwrap()
-            ));
-        }
-        fs::write(dir.path().join(package::MANIFEST), &manifest).unwrap();
-        let error = verify(dir.path()).unwrap_err().to_string();
-        assert!(error.starts_with("the package has no conpty/"), "{error}");
-        let entries = parse_manifest(&manifest).unwrap();
-        let mut with_runtime = entries.clone();
-        with_runtime.push(Entry { sha256: A.into(), path: "vcruntime140.dll".into() });
+    fn the_notes_give_the_trial_channel_line_and_say_what_any_other_start_does() {
+        let entries = vec![
+            Entry { sha256: A.into(), path: "console.exe".into() },
+            Entry { sha256: A.into(), path: "vcruntime140.dll".into() },
+        ];
         let notes = Notes {
             run_id: "20261119-101500-ab12",
-            commit: "0123456789abcdef0123456789abcdef01234567",
+            commit: COMMIT,
             subject: "a change",
             built_at: 1_794_769_445,
             dir: Path::new(r"C:\Users\x\AppData\Local\console-dev\try\20261119-101500-ab12"),
-            entries: &with_runtime,
+            entries: &entries,
         };
         let text = readme(&notes);
         let dir_text = r"C:\Users\x\AppData\Local\console-dev\try\20261119-101500-ab12";
         assert!(text.starts_with("Console trial build 20261119-101500-ab12\n"));
-        assert!(text.contains("commit 0123456789abcdef0123456789abcdef01234567 (\"a change\")"));
+        assert!(text.contains(&format!("commit {COMMIT} (\"a change\")")));
         assert!(text.contains("2026-11-15T19:04:05Z"));
         assert!(text.contains(&format!(
             "  & '{dir_text}\\console.exe' --channel try-20261119-101500-ab12 --data-dir '{dir_text}\\data'\n"
         )));
+        assert!(text.contains("Only this line uses the trial's own release channel"));
+        assert!(text.contains("a double-click on\n  console.exe"));
+        assert!(
+            text.contains(
+                "runs on the stable channel with Console's\n  default per-user data folder"
+            )
+        );
         assert!(text.contains(&format!("$_.Path.StartsWith('{dir_text}\\', 'OrdinalIgnoreCase')")));
         assert!(text.contains("| Stop-Process\n"));
-        assert!(text.contains("  vcruntime140.dll   part of the Visual C++ runtime"));
+        assert!(text.contains("  vcruntime140.dll   Microsoft Visual C++ runtime library"));
         assert!(text.contains("delete this folder"));
         // A quote in the folder's name cannot end the PowerShell string it is in.
         let quoted = Notes { dir: Path::new(r"C:\Users\o'neil\try\r"), ..notes };
