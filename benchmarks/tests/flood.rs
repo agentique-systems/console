@@ -217,8 +217,12 @@ fn flood() -> anyhow::Result<()> {
     println!("MEASURE stage.pty {pty:.1} MB/s");
     let host = stage_host(&profile).context("stage host")?;
     println!("MEASURE stage.host {host:.1} MB/s");
-    let store = stage_store().context("stage store")?;
-    println!("MEASURE stage.store {store:.1} MB/s");
+    let (store, breakdown) =
+        stage_store(STAGE_BYTES, console_store::output::FLUSH_BYTES).context("stage store")?;
+    println!("MEASURE stage.store {store:.1} MB/s; per commit {breakdown}");
+    let (larger, breakdown) =
+        stage_store(STAGE_BYTES / 2, 1024 * 1024).context("stage store, 1 MiB commits")?;
+    println!("MEASURE stage.store with 1 MiB commits {larger:.1} MB/s; per commit {breakdown}");
     let e2e = end_to_end().context("end to end")?;
 
     let lines = FLOOD_BYTES / LINE_BYTES;
@@ -542,29 +546,43 @@ impl Drop for ChildGuard {
 /// writer as host messages bring them (64 KiB at a time), published with the size delta,
 /// the budget check, and the acknowledged sequence every 256 KB (spec §10.2), with a surface
 /// budget small enough that output is removed as it goes. MB/s of the kernel's bytes.
-fn stage_store() -> anyhow::Result<f64> {
+///
+/// `bytes` of lines, a commit whenever `commit_bytes` of them wait. Also returns where the time
+/// of an average commit went.
+fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
     let dir = tempfile::Builder::new().prefix("m08-store").tempdir()?;
     let mut store = Store::open(&dir.path().join("store"))?;
     store.set_budgets(Budgets { surface: STORE_STAGE_BUDGET, total: u64::MAX });
     let (mut document, kernel, run) = stored_run(&mut store)?;
     let source = OutputSource::Run(run);
-    let total = STAGE_BYTES / LINE_BYTES;
+    let total = bytes / LINE_BYTES;
     let per_message = 64 * 1024 / LINE_BYTES;
     let mut writer = store.output_writer(source)?;
     let mut next = 0u64;
     let mut seq = 0u64;
+    // Time spent appending lines, publishing chunk files, writing the rows, and committing.
+    let mut spent = [Duration::ZERO; 4];
+    let mut clock = Instant::now();
+    let mut lap = |slot: usize, spent: &mut [Duration; 4]| {
+        let now = Instant::now();
+        spent[slot] += now - clock;
+        clock = now;
+    };
     let started = Instant::now();
     while next < total {
         let end = (next + per_message).min(total);
         let lines: Vec<LogicalLine> = (next..end)
             .map(|n| Ok(LogicalLine::segment(StyledText::plain(flood_line(n))?, 79, false)))
             .collect::<anyhow::Result<_>>()?;
+        lap(0, &mut spent);
         writer.append(next, &lines)?;
         next = end;
-        if writer.pending_bytes() >= console_store::output::FLUSH_BYTES || next == total {
+        lap(0, &mut spent);
+        if writer.pending_bytes() >= commit_bytes || next == total {
             seq += 1;
             let mut txn = store.begin()?;
             let size = txn.publish(&mut writer)?;
+            lap(1, &mut spent);
             let grown = document.grow_output(source, size)?;
             txn.apply_delta(&grown)?;
             for pruned in txn.enforce_budgets()? {
@@ -572,14 +590,26 @@ fn stage_store() -> anyhow::Result<f64> {
                 txn.apply_delta(&removed)?;
             }
             txn.set_acked_seq(kernel, seq)?;
+            lap(2, &mut spent);
             txn.commit()?;
+            lap(3, &mut spent);
         }
     }
     let elapsed = started.elapsed();
     let kept = store.output_size(source)?;
     ensure!(kept.lines == total, "the store holds {} lines, not {total}", kept.lines);
     ensure!(kept.first_line > 0, "the store stage removed no output");
-    Ok(STAGE_BYTES as f64 / MB / elapsed.as_secs_f64())
+    let per = |slot: usize| spent[slot].as_secs_f64() * 1e3 / seq.max(1) as f64;
+    let breakdown = format!(
+        "{:.2} ms over {seq} commits: lines {:.2} ms, chunk file {:.2} ms, rows {:.2} ms, \
+         commit {:.2} ms",
+        elapsed.as_secs_f64() * 1e3 / seq.max(1) as f64,
+        per(0),
+        per(1),
+        per(2),
+        per(3)
+    );
+    Ok((bytes as f64 / MB / elapsed.as_secs_f64(), breakdown))
 }
 
 /// A stored surface whose kernel session runs one run, as the daemon stores them.
