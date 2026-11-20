@@ -437,13 +437,16 @@ fn unflushed_output_is_flushed_by_size_and_by_time() {
     let (mut notebook, surface, _document) = notebook(KernelLevel::Raw);
     let kernel = started(&mut notebook, surface);
     let run = notebook.live(kernel).raw_run().unwrap();
-    notebook.host_event(
+    let plan = notebook.host_event(
         kernel,
         1,
         HostEvent::RunStarted { run, at: Timestamp(3), cwd: None, type_ahead_discarded: 0 },
         0,
         at(3),
     );
+    // Its acknowledgement is carried out, as the hub does once its commit is durable.
+    assert_eq!(durable(&plan), vec![(1, 0)]);
+    notebook.durable_carried_out(kernel);
     let output = |first_line: u64| HostEvent::Output {
         stream: OutputStream::Run(run),
         first_line,

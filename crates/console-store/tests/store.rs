@@ -84,6 +84,7 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
             "operations",
             "output_chunks",
             "output_streams",
+            "output_usage",
             "pane_drafts",
             "profiles",
             "runs",
