@@ -30,6 +30,7 @@
 pub mod clipboard;
 pub(crate) mod durable;
 mod kernels;
+mod search;
 mod serving;
 mod workbench;
 
@@ -366,6 +367,8 @@ pub struct Hub {
     /// The notebook and what serves it; `None` for a hub that only answers the daemon's own
     /// requests (its unit tests).
     core: Option<Core>,
+    /// The searches with pages on the store thread (`search`).
+    searches: search::Searches,
 }
 
 /// The two conditions the serving loop waits for.
@@ -443,6 +446,7 @@ impl Hub {
             idle_deadline,
             stop,
             core,
+            searches: search::Searches::default(),
         };
         hub.update_idle();
         // Views closed long enough ago are deleted at the first tick (spec §3.10).
@@ -544,6 +548,7 @@ impl Hub {
         if let Some(outlet) = self.clients.remove(&conn) {
             outlet.close();
         }
+        self.searches.client_left(conn);
         if self.versions.remove(&conn).is_some() {
             self.serving_client_left(conn);
         }
@@ -765,6 +770,7 @@ impl Hub {
                 };
             }
             Request::GetPaneDraft(get) => return self.pane_draft(conn, request_id, get),
+            Request::Search(search) => return self.search(conn, request_id, search),
             _ => {}
         }
         if let Some(outcome) = self.serve_clients(conn, request_id, request) {
@@ -1058,5 +1064,7 @@ fn is_temporary(answer: &Answer) -> bool {
 mod clipboard_tests;
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests;

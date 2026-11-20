@@ -67,7 +67,7 @@ candidates (collected with `--save-baseline`), and judges them when baselines of
 | `M-08.idle.live_cell` | the same with nothing else running: the reference of the "× 2" rule |
 | `M-08.stage.pty` | the kernel through the pseudoterminal alone (pinned ConPTY on Windows), read and thrown away, MB/s |
 | `M-08.stage.host` | the kernel through a `console-host` binary to a stand-in daemon that acknowledges at once (pseudoterminal, scanner, emulator, line conversion, framing), MB/s |
-| `M-08.stage.store` | the store's work for the same lines: writer, chunk files, a transaction with the size delta, budget check, and acknowledged sequence every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, MB/s |
+| `M-08.stage.store` | the store's work for the same lines: writer, the lines written to the chunk file every 256 KB (ADR-114), a transaction (chunk files flushed, rows, size delta, budget check, acknowledged sequence) every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, MB/s; a second line with 1 MiB commits |
 
 The test also fails on the functional parts of Scenario H and §10.3: the flood finishes within
 90 s with every line, its last lines are fetched back, its oldest lines were removed while it ran
@@ -117,6 +117,56 @@ The session host alone is at 47–48 MB/s (emulator, line conversion, framing).
 
 Baselines: `benchmarks/baselines/windows/M-08.*.json` are run 3's (state `quiet`); the six
 metrics are informational until three runs give their spread (`NOT_GATED`).
+
+### M2-11: credit on write, chunks appended in place (ADR-114) — measurement pending
+
+What changed after run 3 (not measured yet: AWS SSO expired during M2-11):
+
+* **Credit separate from acknowledgement.** The daemon writes a session's lines to their chunk
+  file every 256 KB of host messages and before every flush, and returns their credit then; it
+  acknowledges after the commit, as before. With one store thread a write still waits behind a
+  queued commit, so the gain expected is mostly the cheaper commit below; an I/O thread for the
+  flushes (M2-11 step 3) is the likely next lever (ADR-114 "Expected gain").
+* **Append in place.** A commit flushes the frames appended to the open chunk (one data flush)
+  and the WAL; a new chunk file (two flushes and a rename) only every 2 MiB
+  (`OPEN_CHUNK_BYTES`, was 64 KiB with a rewrite per publish).
+* **CRC slicing-by-8** for chunk checksums; `memchr3` in the session host's OSC scan.
+* `stage.store` now writes every 256 KB and prints the commit's parts as: lines, writes, chunk
+  files durable, rows, commit. Its two lines (256 KB and 1 MiB commits) stay comparable with
+  runs 1–3 in what they carry per commit, not in how.
+
+Left to run: `cargo xtask bench --os windows --metric M-08` three times on fresh reference
+instances (the numbers per stage, the spread, then `--save-baseline` for the six metrics).
+
+### M2-05: the search index — measurement pending
+
+The index of output for search (`crates/console-store/src/search.rs`, "Disk") is built while
+the store thread is idle, in steps of at most 3 ms or 64 KiB of text, and pauses for 250 ms
+after output, so M-08 does not pay for it. `stage.store` indexes everything it wrote afterwards
+and prints the index's size in pages (`dbstat`), the size it is counted at, the text indexed
+per second, and the median and slowest step.
+
+* **Counted size.** Each indexed row counts 160 bytes plus, per distinct trigram of its text,
+  10 bytes plus the trigram's own bytes (13 for ASCII, 19 for three CJK characters): what a
+  trigram new to a segment takes (its key, the row's ID, its place in the page index). Merged
+  segments hold each key once, so the count stays above the pages.
+  `search_tests::the_estimate_is_at_least_what_the_index_takes_on_disk` asserts it for ASCII
+  words, base64 and CJK text and prints both numbers.
+* **Its share of the budget.** The index may take 20 % of the total budget
+  (`INDEX_SHARE_PERCENT`, 800 MB of 4 GB). Past its share it takes its oldest rows out
+  (`indexed = 3`; searches read them as text not indexed) and indexes them again, newest first,
+  once it is below seven eighths of its share. Retention counts the chunk files plus the index,
+  up to its share, against the total: a publish prunes the oldest output to make room, and so
+  does the store thread after an index step that took the store past the total (a transaction of
+  its own, durable, reported like a commit's pruning). The per-surface budget counts chunk files
+  only.
+* **Deletion.** `search_tests::deleting_a_full_surface_takes_its_index_out_with_it` deletes the
+  output of a full surface (500 MB: 7,629 indexed rows of 64 KiB) and prints the time, and the
+  part of it that the index's size bookkeeping takes (one update per row, by trigger). Over
+  100 ms in all, the bookkeeping is to be done once per statement instead.
+
+Left to run: the console-store tests above with `--no-capture` on both builders, and the M-08
+run, to fill in the sizes, the rate, and the deletion time here.
 
 ## Noise and gating
 

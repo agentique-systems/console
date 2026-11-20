@@ -236,9 +236,13 @@ enum Stop {
     Cut,
 }
 
-/// Bytes that end OSC data: `ESC` (and with it ST), BEL, CAN, SUB.
+/// The first byte that ends OSC data: `ESC` (and with it ST), BEL, CAN, SUB. One vectorised
+/// search for the first three, then one for SUB only in the bytes before what it found (OSC
+/// data such as a long hyperlink or an OSC 52 payload is scanned a word at a time, not a byte).
 fn osc_end(bytes: &[u8]) -> Option<usize> {
-    bytes.iter().position(|&byte| matches!(byte, ESC | BEL | CAN | SUB))
+    let first = memchr::memchr3(ESC, BEL, CAN, bytes);
+    let before = &bytes[..first.unwrap_or(bytes.len())];
+    memchr::memchr(SUB, before).or(first)
 }
 
 /// Recognizes ED 2 and ED 3 (`CSI 2 J`, `CSI 3 J`) at their exact byte positions across feeds,
@@ -740,6 +744,31 @@ fn mode_sequences(modes: &Modes) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc_end_finds_the_first_of_its_four_bytes() {
+        let naive = |bytes: &[u8]| bytes.iter().position(|&b| matches!(b, ESC | BEL | CAN | SUB));
+        let enders = [ESC, BEL, CAN, SUB];
+        for len in 0..80 {
+            let mut bytes: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            assert_eq!(osc_end(&bytes), None, "{len}");
+            for at in 0..len {
+                for &first in &enders {
+                    bytes[at] = first;
+                    assert_eq!(osc_end(&bytes), Some(at), "{first:#x} at {at} of {len}");
+                    for later in at + 1..len.min(at + 8) {
+                        for &second in &enders {
+                            let kept = bytes[later];
+                            bytes[later] = second;
+                            assert_eq!(osc_end(&bytes), naive(&bytes));
+                            bytes[later] = kept;
+                        }
+                    }
+                    bytes[at] = b'a' + (at % 26) as u8;
+                }
+            }
+        }
+    }
 
     fn scan_all(parts: &[&[u8]]) -> Vec<(usize, Erase)> {
         scan_all_with(ParserDialect::Ghostty, parts)

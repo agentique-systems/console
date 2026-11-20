@@ -556,6 +556,7 @@ fn assert_one_commit_before_every_effect(plan: &Plan) {
             Step::Commit(_) => "commit",
             Step::Effects(_) => "effects",
             Step::Append { .. } => "append",
+            Step::Write { .. } => "write",
             Step::Read(_) => "read",
         })
         .collect();

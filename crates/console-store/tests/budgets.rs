@@ -337,7 +337,7 @@ fn byte_counts_stay_exact_through_clears_deletes_and_rewrites() -> Result<()> {
     let mut store = Store::open(&root)?;
     let mut nb = notebook(&mut store);
     let runs: Vec<RunId> = (0..3).map(|i| finished_run(&mut store, &mut nb, i)).collect();
-    // An open chunk rewritten by small publishes of one writer.
+    // An open chunk that small publishes of one writer append to.
     let running = start_run(&mut store, &mut nb, "tail -f");
     let source = OutputSource::Run(running);
     let mut writer = store.output_writer(source)?;
@@ -432,7 +432,8 @@ fn a_store_from_before_the_budgets_counts_its_output_when_it_migrates() -> Resul
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("store");
     // A store with output, written by this build, then taken back to the version before the
-    // budgets: their columns, table, indexes, and triggers dropped.
+    // budgets: their columns, table, indexes, and triggers dropped, and the search index of the
+    // version after them (`output_search`).
     let document;
     {
         let mut store = Store::open(&root)?;
@@ -445,6 +446,9 @@ fn a_store_from_before_the_budgets_counts_its_output_when_it_migrates() -> Resul
         let conn: Connection = connection(&root);
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DROP TABLE output_text;
+             DROP TABLE output_search;
+             DROP TABLE output_search_meta;
              DROP TRIGGER output_streams_document;
              DROP TRIGGER output_streams_document_fixed;
              DROP TRIGGER output_chunks_counted;

@@ -33,6 +33,7 @@ use console_domain::kernel::{
 use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
+use console_domain::search::{SearchPage, comes_after};
 use console_domain::time::Timestamp;
 use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
 use console_protocol::client::ClipboardSettled;
@@ -45,7 +46,8 @@ use console_ui::daemon::{
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
-    DRAFT_SAVE_DELAY, NotebookPane, PaneText, live_screen_id, local_time, output_id, pane_id,
+    DRAFT_SAVE_DELAY, FIND_DEBOUNCE, FIND_RETRY, NotebookPane, PaneText, find_id, live_screen_id,
+    local_time, output_id, pane_id,
 };
 use console_ui::terminal::{CellMetrics, default_terminal_font};
 use console_ui::workbench::AnswerClipboardQuestion;
@@ -83,6 +85,9 @@ struct State {
     /// How many of the next fetches are answered with no lines (the daemon has not flushed
     /// them yet).
     empty_fetches: usize,
+    /// How many of the next searches are answered with `BUSY` (a newer search of the same
+    /// scope on the connection replaced them).
+    busy_searches: usize,
 }
 
 #[derive(Clone)]
@@ -132,6 +137,7 @@ impl Daemon {
             draft: String::new(),
             history: Vec::new(),
             empty_fetches: 0,
+            busy_searches: 0,
         })))
     }
 
@@ -238,6 +244,24 @@ impl Daemon {
                             })
                             .collect();
                         answers.push(DaemonEvent::History { id: *id, entries, more: false });
+                    }
+                    DaemonRequest::Search { id, .. } if state.busy_searches > 0 => {
+                        state.busy_searches -= 1;
+                        answers.push(DaemonEvent::SearchBusy { id: *id });
+                    }
+                    // Every match in the lines held, in one page.
+                    DaemonRequest::Search { id, request } => {
+                        let mut matches = Vec::new();
+                        for run in state.document.runs() {
+                            let source = OutputSource::Run(run.id);
+                            let lines = state.lines.get(&source).cloned().unwrap_or_default();
+                            matches
+                                .extend(request.query.find_in_output(run.cell, source, 0, &lines));
+                        }
+                        matches.sort_by_key(|found| found.at);
+                        matches.retain(|found| comes_after(&found.at, request.after.as_ref()));
+                        let page = SearchPage { matches, next: None, unsearchable: false };
+                        answers.push(DaemonEvent::SearchResults { id: *id, page });
                     }
                     _ => {}
                 }
@@ -870,6 +894,99 @@ fn completion_and_history_come_from_the_daemon(cx: &mut TestAppContext) {
     settle(&mut cx, &daemon);
     assert!(daemon.received().iter().any(|r| matches!(r, DaemonRequest::QueryHistory { .. })));
     assert_eq!(editor_text(&pane, &mut cx), "cargo build");
+}
+
+/// Spec §3.8, F-019: Ctrl+F finds in the surface, through output no client has loaded. The
+/// pane goes to the first match, in the hidden middle of a collapsed output, and fetches the
+/// lines there; the bar says where it stands; Escape closes it and gives the keyboard back to
+/// the input editor.
+#[gpui::test]
+fn find_goes_to_a_match_in_output_not_loaded(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let lines: Vec<String> = (0..3_000)
+        .map(|n| if n == 2_500 { format!("{n} the NEEDLE") } else { format!("{n} hay") })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (_cell, run) = daemon.command("cat big.log", &lines);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let source = OutputSource::Run(run);
+    let fetched = |daemon: &Daemon, line: u64| {
+        daemon.received().iter().any(|request| {
+            matches!(request, DaemonRequest::Fetch { source: s, first_line, max_lines }
+                if *s == source && (*first_line..first_line + u64::from(*max_lines)).contains(&line))
+        })
+    };
+    assert!(!fetched(&daemon, 2_500), "collapsed (spec §3.4): the middle is not loaded");
+
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("needle");
+    settle(&mut cx, &daemon);
+    assert!(
+        !daemon.received().iter().any(|request| matches!(request, DaemonRequest::Search { .. })),
+        "nothing is asked before the text has rested"
+    );
+    cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    let searches = daemon
+        .received()
+        .iter()
+        .filter(|request| matches!(request, DaemonRequest::Search { .. }))
+        .count();
+    assert_eq!(searches, 1, "typing a word asks once");
+    assert!(daemon.received().iter().any(|request| matches!(
+        request,
+        DaemonRequest::Search { request, .. }
+            if request.query.text == "needle" && request.query.ignore_case
+    )));
+    assert!(fetched(&daemon, 2_500), "the pane went to the match and fetched its line");
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "1 of 1: 2500 the NEEDLE", "where it is, and its line");
+    painted(&mut cx, find_id::BAR.to_owned());
+
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert_eq!(cx.update(|_, cx| pane.read(cx).find_status(cx)), None);
+    assert_eq!(focus(&pane, &mut cx), (true, false), "the editor has the keyboard again");
+}
+
+/// M2-05 round 2, decision 3: a find whose page the daemon answers with `BUSY` (a newer search
+/// of the same scope on the connection, from another pane) is not a failure: the bar keeps
+/// searching and asks for the page again after a moment.
+#[gpui::test]
+fn a_find_answered_busy_asks_again_and_never_fails(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_cell, run) = daemon.command("cat small.log", &["one", "the NEEDLE", "three"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    daemon.lock().busy_searches = 2;
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let searches = |daemon: &Daemon| {
+        daemon.received().iter().filter(|r| matches!(r, DaemonRequest::Search { .. })).count()
+    };
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("needle");
+    cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(searches(&daemon), 1);
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "Searching…", "BUSY is not a failure");
+    for asked in 2..=3 {
+        cx.executor().advance_clock(FIND_RETRY + Duration::from_millis(20));
+        settle(&mut cx, &daemon);
+        assert_eq!(searches(&daemon), asked, "the same page again after a moment");
+    }
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "1 of 1: the NEEDLE");
 }
 
 /// Spec §8.5, Scenario A: the daemon announced the lines of a finished run a moment before it

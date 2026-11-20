@@ -40,9 +40,9 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
     let (_dir, root) = new_root();
     let store = Store::open(&root)?;
 
-    assert_eq!(latest(), 5, "this build's schema is v5");
-    assert_eq!(store.schema_version()?, 5);
-    assert_eq!((store.migration().from, store.migration().to), (0, 5));
+    assert_eq!(latest(), 6, "this build's schema is v6");
+    assert_eq!(store.schema_version()?, 6);
+    assert_eq!((store.migration().from, store.migration().to), (0, 6));
     assert_eq!(store.migration().backup, None, "an empty database has nothing to back up");
     assert_eq!(*store.recovery(), RecoveryReport::default());
     assert!(store.root().is_absolute());
@@ -83,7 +83,15 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
             "kernel_sessions",
             "operations",
             "output_chunks",
+            "output_search",
+            "output_search_meta",
             "output_streams",
+            // The search index (FTS5) and its shadow tables.
+            "output_text",
+            "output_text_config",
+            "output_text_data",
+            "output_text_docsize",
+            "output_text_idx",
             "output_usage",
             "pane_drafts",
             "profiles",

@@ -10,8 +10,8 @@
 //! 3. tells the host the daemon's verdict on its OSC 52 writes (host 1.2), then hands every
 //!    reliable host message to the notebook (with a place in the store's queue reserved
 //!    first), relays live screens and clipboard writes to the serving layer, carries out the
-//!    notebook's and the serving layer's requests in order (commands, acknowledgements with
-//!    credit, input, clipboard verdicts), and calls the notebook's timer (flushes,
+//!    notebook's and the serving layer's requests in order (commands, output credit,
+//!    acknowledgements, input, clipboard verdicts), and calls the notebook's timer (flushes,
 //!    escalation);
 //! 4. ends when the host closes the connection after the end of its session, which is the
 //!    normal end once that end is acknowledged (`docs/protocols/host.md` "End of a session").
@@ -391,6 +391,12 @@ async fn carry_out(
             if seq > 0 && seq > conn.link().acked() {
                 conn.ack(seq).await?;
             }
+            if credit > 0 {
+                conn.consumed(credit).await?;
+            }
+            Ok(())
+        }
+        HostRequest::Credit { credit } => {
             if credit > 0 {
                 conn.consumed(credit).await?;
             }

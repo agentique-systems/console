@@ -37,6 +37,7 @@ use console_domain::input::InputEvent;
 use console_domain::kernel::{KernelSessionInfo, Profile, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::screen::ScreenUpdate;
+use console_domain::search::{SearchPage, SearchRequest};
 use console_domain::workspace::{LayoutNode, ScrollAnchor, Surface, View, Workspace};
 use console_protocol::client::ClipboardSettled;
 use console_protocol::common::ErrorCode;
@@ -319,6 +320,8 @@ pub enum RequestKind {
     Complete(u64),
     /// The history query with this id.
     History(u64),
+    /// The search page with this id.
+    Search(u64),
     /// Listing the workbench.
     Workbench,
     /// Reading this pane's draft.
@@ -379,6 +382,21 @@ pub enum DaemonEvent {
         entries: Vec<HistoryEntry>,
         /// Older entries exist.
         more: bool,
+    },
+    /// The answer to [`DaemonRequest::Search`] (C-2.2 `search_results`), checked as far as it
+    /// can be without its request.
+    SearchResults {
+        /// The request's id.
+        id: u64,
+        /// The page.
+        page: SearchPage,
+    },
+    /// The daemon answered [`DaemonRequest::Search`] with `BUSY`: a newer search of the same
+    /// scope came on this connection while the page waited (client.md "Search"). Not a failure:
+    /// the page may be asked for again.
+    SearchBusy {
+        /// The request's id.
+        id: u64,
     },
     /// A request failed; `error` is the daemon's text (untrusted, shown only bounded).
     Failed {
@@ -520,5 +538,12 @@ pub enum DaemonRequest {
         kernel: KernelSessionId,
         /// Allow its writes for the kernel session; `false` denies them.
         allow: bool,
+    },
+    /// One page of a search of output (`search`, C-2.2, spec §3.8, F-019).
+    Search {
+        /// Names the answer ([`DaemonEvent::SearchResults`]).
+        id: u64,
+        /// The scope, the text, and where the page continues.
+        request: SearchRequest,
     },
 }

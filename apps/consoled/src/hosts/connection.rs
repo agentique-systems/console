@@ -176,7 +176,7 @@ impl HostConnection {
         self.flush().await
     }
 
-    /// Returns the credit of flushed output.
+    /// Returns the credit of output whose lines are written to their chunk files.
     pub async fn consumed(&mut self, credit: u64) -> Result<(), ConnectionError> {
         self.link.consumed(credit);
         self.flush().await

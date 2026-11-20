@@ -265,8 +265,8 @@ pub fn main_window_options(cx: &App, options: &AppOptions) -> Result<WindowOptio
     })
 }
 
-/// Binds the keys of the input editor, of live cells, and of the workbench (spec §3.3, §3.9,
-/// §8.3) for the whole application. [`open_main_window`] calls it; calling it again does
+/// Binds the keys of the input editor, of live cells, of the workbench, and of find (spec
+/// §3.3, §3.8, §3.9, §8.3) for the whole application. [`open_main_window`] calls it; calling it again does
 /// nothing.
 pub fn init(cx: &mut App) {
     /// Marks an application whose keys are bound.
@@ -279,6 +279,8 @@ pub fn init(cx: &mut App) {
     editor::init(cx);
     keys::init(cx);
     workbench::init(cx);
+    // After the editor's: the find field's keys take precedence over the editor's own.
+    notebook::init_find(cx);
 }
 
 /// Opens the main window with a [`RootView`] for the channel in `options` (spec §3.1), with

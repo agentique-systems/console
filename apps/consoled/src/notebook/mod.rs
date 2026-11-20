@@ -17,7 +17,9 @@
 //! * a run's lines are published before the delta that finishes it, and every writer of a
 //!   kernel session before its acknowledged sequence number (every commit for a kernel session
 //!   publishes all its writers first, then its writes, then the sequence number);
-//! * host messages are acknowledged and their output credit returned only after that commit.
+//! * host messages are acknowledged only after that commit; the output credit of their lines
+//!   returns once the lines are written to their chunk files, which may be before it
+//!   (ADR-114).
 //!
 //! The kernel manager is in [`kernels`], the client requests in [`requests`], workspaces, views,
 //! layouts, surfaces, and the lifecycle rules in [`workbench`], and the first-run workspace in
@@ -114,6 +116,13 @@ pub enum HostRequest {
     Durable {
         /// The last durable sequence number.
         seq: u64,
+        /// Output credit to return.
+        credit: u64,
+    },
+    /// The lines of `output` messages worth `credit` bytes are written to their chunk files and
+    /// out of the daemon's memory, not yet durable: return the credit, acknowledge nothing
+    /// (`docs/protocols/host.md` "Flow control", ADR-114).
+    Credit {
         /// Output credit to return.
         credit: u64,
     },

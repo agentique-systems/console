@@ -47,12 +47,16 @@ pub struct Migration {
 /// * v5 — output budgets (`schema_v5.sql`, spec §10.3): the chunk-file bytes each stream,
 ///   document, and the whole store hold, kept by triggers, and the kept mark of pinned and
 ///   bookmarked output.
+/// * v6 — the search index of output (`schema_v6.sql`, spec §3.8, §10.5, F-019): one row per
+///   published batch of lines, removed with its chunk, and a full-text index of their folded
+///   text; output stored before it is indexed afterwards, a few chunks at a time.
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") },
     Migration { version: 2, name: "history_and_operations", sql: include_str!("schema_v2.sql") },
     Migration { version: 3, name: "output_bursts", sql: include_str!("schema_v3.sql") },
     Migration { version: 4, name: "surface_deletions", sql: include_str!("schema_v4.sql") },
     Migration { version: 5, name: "output_budgets", sql: include_str!("schema_v5.sql") },
+    Migration { version: 6, name: "output_search", sql: include_str!("schema_v6.sql") },
 ];
 
 /// What [`migrate`] did.
@@ -72,7 +76,8 @@ pub struct MigrationReport {
 /// 1. Reads the current version. A version newer than this build knows is refused with
 ///    [`StoreError::SchemaTooNew`] before anything is written: there are no reverse
 ///    migrations, the way back is [`restore_backup`].
-/// 2. If migrations are pending and the database is not empty, writes a consistent copy to
+/// 2. If migrations are pending and the database is not empty, empties its search index (which
+///    is rebuilt from the chunk files afterwards), then writes a consistent copy to
 ///    `backups/console-v<current>-<UTC time>.db` with `VACUUM INTO`, checks that the copy
 ///    opens and passes `PRAGMA quick_check`, and publishes it atomically. A raw file copy is
 ///    never used: the live database has part of its content in the write-ahead log.
@@ -99,6 +104,9 @@ pub fn migrate(
     let backup = if from == 0 && is_empty(conn)? {
         None
     } else {
+        // The search index is rebuilt from the chunk files: the backup does not carry it, and
+        // the store indexes its output again afterwards, while it is idle (`crate::search`).
+        crate::search::empty_index(conn)?;
         Some(backup_database(conn, backups, from)?)
     };
 
