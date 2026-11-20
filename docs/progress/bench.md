@@ -31,8 +31,23 @@ Optimised (`cargo bench` profile, never `--release`).
 | `M-05.pwsh`, `M-05.bash` (Linux only) | submit to running (Spike K method), ns |
 | `vt.throughput.{plain,sgr,tui}` | emulator throughput through the adapter, MiB/s |
 
-Not registered yet: M-01, M-02, M-03, M-06, M-08 (flood), M-09, M-10 (they need the GUI, the
-daemon, or long runs).
+| `M-05.e2e.{pwsh,winps,gitbash}` (Windows only) | submit to running end to end: `submit_command` → the delta that starts the run, through a real daemon and session host; trivial command, program time excluded; PowerShell 7, Windows PowerShell 5.1, Git Bash (Prompt level), ns |
+
+The end-to-end M-05 is the test target `benchmarks/tests/m05e2e.rs`, not a `cargo bench` target:
+session hosts start detached from the daemon's job (spec §6.3), which `cargo bench`'s job object
+forbids on Windows. `cargo xtask bench` therefore runs a second remote command on the Windows
+reference builder (`remote run --direct-nextest ... --cargo-profile bench --no-capture -E
+'binary(m05e2e)'`), whose driver arguments travel in `CONSOLE_BENCH_ARGS` (`;`-separated); its
+results and baselines join those of the `cargo bench` command. The test installs the pinned
+ConPTY pair beside the programs, as an installation does (optimised builds load it only from
+there). Each sample waits for the kernel to be idle and then 250 ms more, because a PowerShell
+kernel says "ready" 100 ms after a run ended (`SettleMs` in `kernel.ps1`, which absorbs a late
+Ctrl-C): a command submitted within 100 ms of the previous run's end waits for the rest. That
+is not part of M-05 (idle kernel), but it is a visible cost of back-to-back commands; with the
+settle inside the sample, the p50 was 104 ms and the p95 112 ms.
+
+Not registered yet: M-01, M-06, M-08 (flood), M-09, M-10 (they need the GUI, the daemon, or
+long runs). M-02 and M-03 are measured on an EC2 desktop, see below, and not gated.
 
 ## Noise and gating
 
@@ -113,3 +128,34 @@ M-04.host.*, M-05.pwsh, M-07.ipc.connect, the three vt.throughput.*.
   binary, as an installation would (optimised builds load only from there, spec §13.2).
 * The session-host benchmark on Windows ran with the ConPTY the host selects on that image.
 * M0-12's v1 baselines and results are retired (`docs/progress/archive-v1/M0-12-results.md`).
+
+## M-05 end to end (Windows, c7i.2xlarge, optimised build)
+
+First baseline run (one run; the metrics are not gated until three runs give their spread):
+
+| Metric | p50 | p95 | Target | n |
+|---|---:|---:|---:|---:|
+| M-05.e2e.pwsh (PowerShell 7) | 4.72 ms | 5.71 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.winps (Windows PowerShell 5.1) | 4.90 ms | 5.79 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.gitbash (Git Bash, Prompt level) | 4.30 ms | 5.24 ms | p95 ≤ 15 ms | 3 × 40 |
+
+Machine: Windows Server 2025 (10.0.26100), Intel Xeon Platinum 8375C, 8 logical cores, 16 GiB;
+the `bench` profile. The kernel-level `M-05.pwsh` (above, 0.6 ms) is the part inside the shell;
+the rest is the client's request, the daemon's store thread and kernel manager, the host hop, and
+the delta back.
+
+## M-02 and M-03 on an EC2 desktop (indicative)
+
+`integration-tests/tests/scenarios_desktop.rs` (`the_latency_on_a_desktop`, ignored unless
+asked for) runs `crates/console-ui/examples/m1_scenarios/latency.ps1` against the real
+`console.exe` of an optimised (`bench`) build on a Windows desktop builder (`remote run --desktop`).
+Method: the script reads the clock (`QueryPerformanceCounter`), sends one key with `keybd_event`,
+and copies a 120 × 40 pixel rectangle of the **composed desktop** (`CopyFromScreen`, so DWM's
+composition is included) in a tight loop, until at least half of the pixels the glyph changes
+(calibrated by typing the key five times first) differ from the rectangle before the key. The
+sample is the time to that copy; its resolution is one copy (about 1-2 ms). Backspace restores
+the text between samples. M-02: the glyph `m` typed in the empty input editor; M-03: the same key
+at the prompt of Python in a live cell (the echo goes key → session host → daemon → window).
+Results (`latency.json`) name the hardware, OS, display and its refresh rate as Windows reports
+it, and the build profile. A builder has no GPU: rendering is software, so these numbers are
+**indicative** and carry no gate (lead decision 5 of the M1 plan).

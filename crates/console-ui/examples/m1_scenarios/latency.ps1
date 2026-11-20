@@ -61,6 +61,8 @@ public static class Probe {
       if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) n++;
     return n;
   }
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  public static long Foreground() { return GetForegroundWindow().ToInt64(); }
   public static double Now() { long c; QueryPerformanceCounter(out c); return c * 1000.0 / freq; }
   public static void Key(byte vk, bool down) { keybd_event(vk, 0, down ? 0u : 2u, UIntPtr.Zero); }
   // Presses `vk`, then copies (x, y) until at least `need` pixels differ from `baseline`.
@@ -154,10 +156,13 @@ function MeasureKey([string] $name, [int] $x, [int] $y, [int] $vk) {
     [Probe]::Key($vk, $true); [Probe]::Key($vk, $false)
     Start-Sleep -Milliseconds 400
     $with = [Probe]::Grab($x, $y)
+    if ($i -eq 0) { $first = ValueOf (ById 'console.input-editor'); $sum = 0; foreach ($b in $with) { $sum += $b } }
     $counts += [Probe]::Diff($with, $empty)
     [Probe]::Key(0x08, $true); [Probe]::Key(0x08, $false)
     Start-Sleep -Milliseconds 400
   }
+  # Evidence for a calibration that sees nothing: where the probe looked and what the editor holds.
+  Log "$name probe at ($x, $y) size ${W}x${H}; foreground window handle $([Probe]::Foreground()); editor text after the first key: [$first]; pixel sum of the grab $sum"
   $glyph = ($counts | Sort-Object)[2]
   $need = [Math]::Max(8, [int]($glyph / 2))
   Log "$name calibration: glyph changes $glyph pixels (counts $($counts -join ',')); threshold $need"
