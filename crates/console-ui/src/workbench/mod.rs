@@ -5,7 +5,7 @@
 //! |---|---|
 //! | [`Workbench`] | the GPUI-free model: what the daemon listed, the window's selection, layout transactions with undo, close impact; every action returns its requests |
 //! | [`layout`] | layout operations ([`LayoutOp`]) and geometry: neighbours, keyboard resize, divider drags, minimum pane size |
-//! | [`Dialog`] | the lifecycle and naming dialogs, the clipboard question, and their element |
+//! | [`Dialog`] | the lifecycle and naming dialogs and their element |
 //! | [`cache`] | the window's own cache of the workbench, shown before the daemon answers (spec §10.4) |
 //! | actions | every workbench command as a named GPUI action, so the command palette can list it; [`init`] binds their keys |
 //!
@@ -21,8 +21,8 @@
 //! downwards with a new notebook; Ctrl+Shift+N asks for the new notebook's profile;
 //! Ctrl+Shift+W closes the pane; Alt+Shift+M maximizes or restores it; Alt+Shift+U and
 //! Alt+Shift+Y undo and redo layout changes; Ctrl+Shift+E focuses the sidebar; F6 and Shift+F6
-//! move between the sidebar and the panes (spec §8.5 focus order). None of them applies while a
-//! dialog is open or passthrough is on (spec §8.3).
+//! move between the sidebar, an open clipboard question, and the panes (spec §8.5 focus order).
+//! None of them applies while a dialog is open or passthrough is on (spec §8.3).
 
 pub mod cache;
 pub mod dialog;
@@ -104,6 +104,9 @@ actions!(
         FocusNextControl,
         /// Moves the focus to the previous control.
         FocusPreviousControl,
+        /// Moves the focus to the open clipboard question (spec §12.2), which never takes it
+        /// by itself; F6 reaches it too.
+        AnswerClipboardQuestion,
     ]
 );
 
@@ -147,7 +150,8 @@ actions!(
 pub fn init(cx: &mut App) {
     let workbench = Some("Workbench && !Dialog && !passthrough");
     let regions = Some("Workbench && !Dialog && !LiveInput");
-    let controls = Some("Workbench && !Dialog && !InputEditor && !LiveInput");
+    // The clipboard question takes Tab itself: it answers nothing, and the focus stays.
+    let controls = Some("Workbench && !Dialog && !InputEditor && !LiveInput && !ClipboardQuestion");
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-n", NewNotebook, workbench),
         KeyBinding::new("alt-shift-d", SplitRight, workbench),

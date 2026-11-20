@@ -37,14 +37,7 @@ pub mod dialog_id {
     pub const CONFIRM: &str = "console.dialog.confirm";
     /// The button that closes it without doing anything.
     pub const CANCEL: &str = "console.dialog.cancel";
-    /// The clipboard question's *Allow once for this kernel session*.
-    pub const CLIPBOARD_ALLOW: &str = "console.dialog.clipboard.allow";
-    /// The clipboard question's *Deny* (the default button; Escape answers it too).
-    pub const CLIPBOARD_DENY: &str = "console.dialog.clipboard.deny";
 }
-
-/// Characters of a clipboard write's text its question shows *(tunable)*.
-pub const CLIPBOARD_PREVIEW_CHARS: usize = 200;
 
 /// The id of a dialog's paragraph `index` (from 0).
 #[must_use]
@@ -119,9 +112,6 @@ pub enum Purpose {
         /// The pane.
         pane: PaneId,
     },
-    /// May a program of this kernel session write the clipboard (spec §12.2)? *Confirm*
-    /// allows it for the kernel session; *Cancel*, the default, denies it.
-    Clipboard(KernelSessionId),
 }
 
 /// What a button answers.
@@ -387,33 +377,6 @@ impl Dialog {
         )
     }
 
-    /// The question about a program's clipboard write (spec §12.2: asked once per kernel
-    /// session): what asks (`program`, the run's command or the kernel's program) in which
-    /// notebook, the first [`CLIPBOARD_PREVIEW_CHARS`] characters of the text as plain text, and
-    /// *Deny* (the default: Enter and Escape answer it) or *Allow once for this kernel session*.
-    #[must_use]
-    pub fn clipboard(kernel: KernelSessionId, program: &str, notebook: &str, text: &str) -> Self {
-        let program = display_line(program, 80);
-        let notebook = display_line(notebook, 60);
-        let body = vec![
-            format!(
-                "\u{201c}{program}\u{201d} in \u{201c}{notebook}\u{201d} asks to copy this text to \
-                 the clipboard:"
-            ),
-            clipboard_preview(text),
-            "The answer holds until the kernel ends; a new kernel asks again.".to_owned(),
-        ];
-        let buttons = vec![
-            button(dialog_id::CLIPBOARD_DENY, "Deny", Answer::Cancel),
-            button(
-                dialog_id::CLIPBOARD_ALLOW,
-                "Allow once for this kernel session",
-                Answer::Confirm,
-            ),
-        ];
-        Self::new(Purpose::Clipboard(kernel), "Copy to the clipboard?".to_owned(), body, buttons)
-    }
-
     /// A dialog that asks for a name, starting with `initial`.
     #[must_use]
     pub fn name_prompt(purpose: Purpose, title: &str, initial: &str, confirm: &str) -> Self {
@@ -491,26 +454,6 @@ impl Dialog {
     pub fn ended(&self) -> Vec<KernelSessionId> {
         self.choices.iter().filter(|choice| choice.end).map(|choice| choice.row.kernel).collect()
     }
-}
-
-/// The text of a clipboard write as its question shows it: its first
-/// [`CLIPBOARD_PREVIEW_CHARS`] characters on one line, line breaks as `⏎`, tabs as spaces,
-/// other control and invisible characters as marks ([`display_line`]), `…` when there is more;
-/// plain, never interpreted.
-fn clipboard_preview(text: &str) -> String {
-    if text.is_empty() {
-        return "(nothing: the clipboard is emptied)".to_owned();
-    }
-    let mut shown: String = text
-        .chars()
-        .filter(|c| *c != '\r')
-        .take(CLIPBOARD_PREVIEW_CHARS)
-        .map(|c| if c == '\n' { '⏎' } else { c })
-        .collect();
-    if text.chars().filter(|c| *c != '\r').nth(CLIPBOARD_PREVIEW_CHARS).is_some() {
-        shown.push('…');
-    }
-    format!("\u{201c}{}\u{201d}", display_line(&shown, 2 * CLIPBOARD_PREVIEW_CHARS))
 }
 
 /// What the user did in a dialog's element.
@@ -782,29 +725,6 @@ mod tests {
         assert_eq!(labels, ["PowerShell 7", "Git Bash⟨U+001B⟩[2J", "Cancel"]);
         assert_eq!(dialog.enter(), Some(Answer::Profile(profiles[0].id)));
         assert_eq!(dialog.buttons[1].id, profile_button_id(profiles[1].id));
-    }
-
-    /// Spec §12.2: the clipboard question names what asks, shows the start of the text as
-    /// plain text, and denies unless the user picks *Allow* (Enter and Escape deny).
-    #[test]
-    fn the_clipboard_question_shows_plain_text_and_denies_by_default() {
-        let kernel = KernelSessionId::new();
-        let text = format!("line one\r\nline two \u{1b}]52;c;?\u{7}{}", "x".repeat(400));
-        let dialog = Dialog::clipboard(kernel, "printf\u{1b}[2J", "Shell", &text);
-        assert_eq!(dialog.purpose, Purpose::Clipboard(kernel));
-        assert_eq!(dialog.enter(), Some(Answer::Cancel), "Deny is the default");
-        let ids: Vec<&str> = dialog.buttons.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, [dialog_id::CLIPBOARD_DENY, dialog_id::CLIPBOARD_ALLOW]);
-        assert_eq!(dialog.buttons[1].label, "Allow once for this kernel session");
-        assert!(dialog.body[0].contains("printf⟨U+001B⟩[2J"), "{:?}", dialog.body[0]);
-        let preview = &dialog.body[1];
-        let start = "\u{201c}line one⏎line two ⟨U+001B⟩]52;c;?⟨U+0007⟩x";
-        assert!(preview.starts_with(start), "{preview}");
-        assert!(!preview.chars().any(char::is_control), "{preview:?}");
-        assert!(preview.contains('…'), "longer than the preview: {preview}");
-        assert!(preview.matches('x').count() < CLIPBOARD_PREVIEW_CHARS);
-        let empty = Dialog::clipboard(kernel, "p", "n", "");
-        assert!(empty.body[1].contains("emptied"));
     }
 
     #[test]

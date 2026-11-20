@@ -18,7 +18,9 @@
 //! pane shows it). A one-pane view shows no split UI (spec §3.1).
 //!
 //! Dialogs are modal (spec §8.3): while one is open it has the keyboard focus and covers the
-//! window. Closing a window ends nothing (spec §3.10 invariant).
+//! window. A program's clipboard question (spec §12.2) is no dialog: it is a bar in the pane of
+//! its notebook that never takes the focus; F6 or *Answer clipboard question* reaches it.
+//! Closing a window ends nothing (spec §3.10 invariant).
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -36,7 +38,8 @@ use gpui::{
     Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
-use crate::clipboard::ClipboardPrompts;
+use crate::clipboard::bar::{ClipboardAnswer, ClipboardBar};
+use crate::clipboard::{self, ClipboardPrompts};
 use crate::daemon::{
     ConnectionMessage, DaemonConnection, DaemonEvent, DaemonRequest, DaemonStatus, RequestKind,
     display_line,
@@ -202,6 +205,17 @@ struct Drag {
     weights: Option<Vec<f32>>,
 }
 
+/// The bar of the clipboard question shown (spec §12.2).
+struct OpenBar {
+    kernel: KernelSessionId,
+    /// The notebook it belongs in.
+    surface: SurfaceId,
+    entity: Entity<ClipboardBar>,
+    /// The pane of the shown view it is in, if one shows its notebook.
+    pane: Option<PaneId>,
+    _subscription: Subscription,
+}
+
 /// An open dialog, with its name field.
 struct OpenDialog {
     dialog: Dialog,
@@ -235,6 +249,8 @@ pub struct RootView {
     dialog: Option<OpenDialog>,
     /// Programs' clipboard writes and the questions about them (spec §12.2).
     clipboard: ClipboardPrompts,
+    /// The bar of the question shown.
+    clipboard_bar: Option<OpenBar>,
     toast: Option<Toast>,
     toast_timer: Option<Task<()>>,
     drag: Option<Drag>,
@@ -327,6 +343,7 @@ impl RootView {
             dialog_focus: cx.focus_handle(),
             dialog: None,
             clipboard: ClipboardPrompts::new(),
+            clipboard_bar: None,
             toast: None,
             toast_timer: None,
             drag: None,
@@ -386,6 +403,12 @@ impl RootView {
         self.dialog.as_ref().map(|open| &open.dialog)
     }
 
+    /// The bar of the clipboard question shown, if any (spec §12.2).
+    #[must_use]
+    pub fn clipboard_bar(&self) -> Option<&Entity<ClipboardBar>> {
+        self.clipboard_bar.as_ref().map(|bar| &bar.entity)
+    }
+
     /// The toast shown, if any.
     #[must_use]
     pub fn toast(&self) -> Option<&Toast> {
@@ -442,9 +465,8 @@ impl RootView {
                 for slot in self.panes.values() {
                     slot.entity.update(cx, |notebook, cx| notebook.connection_closed(window, cx));
                 }
-                // Client.md "Clipboard": requests and questions end with the connection.
+                // Client.md "Clipboard": questions end with the connection.
                 self.clipboard.disconnected();
-                self.close_clipboard_question(None, window, cx);
             }
             ConnectionMessage::Event(event) => self.route(*event, window, cx),
         }
@@ -472,24 +494,17 @@ impl RootView {
             DaemonEvent::Kernel(info) => {
                 if info.state.is_final() {
                     self.clipboard.kernel_ended(info.id);
-                    self.close_clipboard_question(Some(info.id), window, cx);
                 }
                 self.workbench.kernel_changed(info.clone());
                 self.hand_to_panes(|_| true, &DaemonEvent::Kernel(info), window, cx);
             }
+            // The bar follows in `after_change`.
             DaemonEvent::Clipboard(request) => {
                 if let Some(write) = self.clipboard.request(request) {
                     write_clipboard(&write, cx);
                 }
-                self.ask_clipboard(window, cx);
             }
-            DaemonEvent::ClipboardSettled(settled) => {
-                if let Some(write) = self.clipboard.settled(&settled) {
-                    write_clipboard(&write, cx);
-                }
-                self.close_clipboard_question(Some(settled.kernel_session), window, cx);
-                self.ask_clipboard(window, cx);
-            }
+            DaemonEvent::ClipboardSettled(settled) => self.clipboard.settled(&settled),
             DaemonEvent::Snapshot(snapshot) => {
                 let document = snapshot.document;
                 let event = DaemonEvent::Snapshot(snapshot);
@@ -593,10 +608,11 @@ impl RootView {
 
     // ---- keeping panes, focus, notices, and the cache in line with the workbench ------------
 
-    /// After every change: the panes of the shown view, the focus, the workbench's notices,
-    /// and the cache.
+    /// After every change: the panes of the shown view, the focus, the clipboard question's
+    /// bar, the workbench's notices, and the cache.
     fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_panes(window, cx);
+        self.sync_clipboard_bar(window, cx);
         for notice in self.workbench.take_notices() {
             self.show_toast(Toast { text: notice, undo: None, end_kernel: None }, cx);
         }
@@ -687,7 +703,10 @@ impl RootView {
     /// focused when a notebook opens; a new notebook gets the focus). The sidebar and a dialog
     /// keep it while they have it.
     fn sync_focus(&self, view: ViewId, window: &mut Window, cx: &mut App) {
-        if self.dialog.is_some() || self.sidebar_focus.contains_focused(window, cx) {
+        if self.dialog.is_some()
+            || self.sidebar_focus.contains_focused(window, cx)
+            || self.clipboard_bar_focused(window, cx)
+        {
             return;
         }
         let Some(target) = self.workbench.focused_pane(view) else { return };
@@ -1089,10 +1108,6 @@ impl RootView {
         let dialog = open.dialog;
         self.return_focus(open.returns_to, window, cx);
         let requests = match (answer, dialog.purpose) {
-            // Spec §12.2: anything but *Allow* denies (Deny, Enter on the default, Escape).
-            (answer, Purpose::Clipboard(kernel)) => {
-                vec![self.clipboard.answered(kernel, answer == Answer::Confirm)]
-            }
             (Answer::Cancel, _) => Vec::new(),
             (Answer::Profile(profile), Purpose::NewNotebook { view, edge }) => {
                 let (area, min) = self.area_and_min();
@@ -1149,8 +1164,6 @@ impl RootView {
         };
         self.send(requests);
         self.after_change(window, cx);
-        // A clipboard question that waited for this dialog comes next.
-        self.ask_clipboard(window, cx);
         cx.notify();
     }
 
@@ -1174,60 +1187,132 @@ impl RootView {
 
     // ---- clipboard writes (spec §12.2) -------------------------------------------------------
 
-    /// Shows the oldest clipboard question waiting, unless a dialog is open: it waits for that
-    /// dialog to close.
-    fn ask_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_some() {
-            return;
+    /// The bar of the oldest clipboard question waiting whose notebook a pane of the shown view
+    /// shows, in that pane (a question about a notebook not shown waits until one is): a new
+    /// bar for another kernel session's question, the newer text for the same one, none when
+    /// no such question waits. The bar never takes the keyboard focus; when it goes while it
+    /// has it, the focus returns to the shown view's focused pane.
+    fn sync_clipboard_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown: Vec<SurfaceId> =
+            self.panes.values().filter_map(|slot| slot.entity.read(cx).surface_id()).collect();
+        let question =
+            self.clipboard.questions().find(|question| shown.contains(&question.surface)).cloned();
+        let same = matches!(
+            (&self.clipboard_bar, &question),
+            (Some(bar), Some(question)) if bar.kernel == question.kernel_session
+        );
+        if same {
+            if let (Some(bar), Some(question)) = (&self.clipboard_bar, &question) {
+                let (headline, preview) = self.clipboard_text(question, cx);
+                bar.entity.update(cx, |bar, cx| bar.set_text(headline, preview, cx));
+            }
+        } else {
+            if let Some(old) = self.clipboard_bar.take() {
+                let had_focus = old.entity.read(cx).focus_handle(cx).contains_focused(window, cx);
+                self.place_clipboard_bar(cx);
+                if had_focus && let Some(view) = self.workbench.active_view() {
+                    self.focus_pane(view, window, cx);
+                }
+            }
+            if let Some(question) = &question {
+                let (headline, preview) = self.clipboard_text(question, cx);
+                let kernel = question.kernel_session;
+                let entity = cx.new(|cx| ClipboardBar::new(kernel, headline, preview, window, cx));
+                let subscription = cx.subscribe_in(&entity, window, Self::on_clipboard_answer);
+                self.clipboard_bar = Some(OpenBar {
+                    kernel,
+                    surface: question.surface,
+                    entity,
+                    pane: None,
+                    _subscription: subscription,
+                });
+            }
         }
-        let Some(request) = self.clipboard.question().cloned() else { return };
-        let program = self.clipboard_program(&request, cx);
+        self.place_clipboard_bar(cx);
+    }
+
+    /// Puts the bar into the pane of the shown view that shows its notebook (the focused one
+    /// when several do), and takes it out of every other pane.
+    fn place_clipboard_bar(&mut self, cx: &mut Context<Self>) {
+        let bar = self.clipboard_bar.as_ref().map(|bar| (bar.surface, bar.entity.clone()));
+        let showing: Vec<PaneId> = match &bar {
+            Some((wanted, _)) => self
+                .panes
+                .iter()
+                .filter(|(_, slot)| slot.entity.read(cx).surface_id() == Some(*wanted))
+                .map(|(pane, _)| *pane)
+                .collect(),
+            None => Vec::new(),
+        };
+        let focused =
+            self.workbench.active_view().and_then(|view| self.workbench.focused_pane(view));
+        let placed =
+            focused.filter(|pane| showing.contains(pane)).or_else(|| showing.first().copied());
+        for (pane, slot) in &self.panes {
+            let entity =
+                bar.as_ref().filter(|_| placed == Some(*pane)).map(|(_, entity)| entity.clone());
+            slot.entity.update(cx, |notebook, cx| notebook.set_clipboard_bar(entity, cx));
+        }
+        if let Some(bar) = &mut self.clipboard_bar {
+            bar.pane = placed;
+        }
+    }
+
+    /// The bar's sentence and the text it shows: the notebook, the command that was running
+    /// when a pane shows its run (never said to be what asked), the program's text.
+    fn clipboard_text(&self, question: &ClipboardRequest, cx: &App) -> (String, String) {
         let notebook = self
             .workbench
-            .surface(request.surface)
+            .surface(question.surface)
             .map_or_else(|| "a notebook".to_owned(), |surface| surface.title.clone());
-        let dialog =
-            Dialog::clipboard(request.kernel_session, &program, &notebook, &request.write.text);
-        self.open_dialog(dialog, window, cx);
-    }
-
-    /// Closes the open question about `kernel`'s clipboard writes (any kernel's with `None`)
-    /// without answering it: another window answered, the kernel ended, or the connection did.
-    fn close_clipboard_question(
-        &mut self,
-        kernel: Option<KernelSessionId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let open = self.dialog.as_ref().map(|open| open.dialog.purpose);
-        let asked =
-            matches!(open, Some(Purpose::Clipboard(asked)) if kernel.is_none_or(|k| k == asked));
-        if !asked {
-            return;
-        }
-        if let Some(open) = self.dialog.take() {
-            self.return_focus(open.returns_to, window, cx);
-            cx.notify();
-        }
-    }
-
-    /// What asks to write the clipboard, as its question names it: the command of the run it
-    /// came from when a pane shows that run, else the kernel's program.
-    fn clipboard_program(&self, request: &ClipboardRequest, cx: &App) -> String {
-        let command = request.write.run.and_then(|run| {
+        let command = question.write.run.and_then(|run| {
             self.panes.values().find_map(|slot| {
                 let document = slot.entity.read(cx).model().document()?;
                 let text = document.run(run)?.submitted_text.trim();
                 (!text.is_empty()).then(|| text.to_owned())
             })
         });
-        command
-            .or_else(|| {
-                let info = self.workbench.kernel_session(request.kernel_session)?;
-                let program = info.launch.program.as_str();
-                Some(program.rsplit(['/', '\\']).next().unwrap_or(program).to_owned())
-            })
-            .unwrap_or_else(|| "A program".to_owned())
+        (
+            clipboard::headline(&notebook, command.as_deref()),
+            clipboard::preview(&question.write.text),
+        )
+    }
+
+    /// The user answered in the bar (a click, or a deliberate key on the focused bar).
+    fn on_clipboard_answer(
+        &mut self,
+        _bar: &Entity<ClipboardBar>,
+        answer: &ClipboardAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self.clipboard.answered(answer.kernel, answer.allow);
+        self.send(vec![request]);
+        self.after_change(window, cx);
+        cx.notify();
+    }
+
+    /// Whether the bar has the keyboard focus.
+    fn clipboard_bar_focused(&self, window: &Window, cx: &App) -> bool {
+        self.clipboard_bar
+            .as_ref()
+            .is_some_and(|bar| bar.entity.read(cx).focus_handle(cx).contains_focused(window, cx))
+    }
+
+    /// Moves the keyboard focus to the bar, a deliberate step of the user (F6, or the action
+    /// *Answer clipboard question*); its pane becomes the focused one. `false` when no bar is
+    /// shown.
+    fn focus_clipboard_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (Some(bar), Some(view)) = (&self.clipboard_bar, self.workbench.active_view()) else {
+            return false;
+        };
+        let Some(pane) = bar.pane else { return false };
+        let focus = bar.entity.read(cx).focus_handle(cx);
+        self.workbench.set_focused(view, pane);
+        self.after_change(window, cx);
+        window.focus(&focus, cx);
+        cx.notify();
+        true
     }
 
     // ---- the sidebar (spec §3.1) -------------------------------------------------------------
@@ -1383,18 +1468,27 @@ impl RootView {
             .map(|l| l.panes().iter().map(|p| p.id).collect())
             .unwrap_or_default();
         let in_sidebar = self.sidebar_focus.contains_focused(window, cx);
-        let current = (!in_sidebar)
+        let in_bar = self.clipboard_bar_focused(window, cx);
+        // The regions: 0 is the sidebar, then the clipboard question while one is shown
+        // (spec §12.2: reached on purpose, never by itself), then the panes.
+        let bar = usize::from(self.clipboard_bar.as_ref().is_some_and(|bar| bar.pane.is_some()));
+        let current = (!in_sidebar && !in_bar)
             .then(|| self.workbench.focused_pane(view))
             .flatten()
             .and_then(|pane| panes.iter().position(|p| *p == pane));
-        // The regions: 0 is the sidebar, 1.. the panes.
-        let count = panes.len() + 1;
-        let at = current.map_or(0, |index| index + 1);
+        let count = panes.len() + 1 + bar;
+        let at = match current {
+            Some(index) => index + 1 + bar,
+            None if in_bar => 1,
+            None => 0,
+        };
         let next = if forward { (at + 1) % count } else { (at + count - 1) % count };
         if next == 0 {
             self.focus_sidebar(window, cx);
+        } else if next == 1 && bar == 1 {
+            self.focus_clipboard_bar(window, cx);
         } else {
-            self.workbench.set_focused(view, panes[next - 1]);
+            self.workbench.set_focused(view, panes[next - 1 - bar]);
             self.after_change(window, cx);
             self.focus_pane(view, window, cx);
             cx.notify();
@@ -1568,6 +1662,9 @@ impl RootView {
             )
             .on_action(cx.listener(|root, _: &PreviousRegion, window, cx| {
                 root.next_region(false, window, cx)
+            }))
+            .on_action(cx.listener(|root, _: &workbench::AnswerClipboardQuestion, window, cx| {
+                root.focus_clipboard_bar(window, cx);
             }))
             .on_action(cx.listener(|_, _: &FocusNextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPreviousControl, window, cx| window.focus_prev(cx)))

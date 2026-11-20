@@ -66,7 +66,7 @@ use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
 use console_domain::document::{CellKind, Document, SystemNotice};
 use console_domain::history::HistoryQuery;
-use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId};
+use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId, SurfaceId};
 use console_domain::kernel::TerminalSize;
 use console_domain::run::RunStatus;
 use console_domain::screen::ScreenModes;
@@ -83,6 +83,7 @@ use crate::cell::{
     CellAction, CellTheme, CommandHeaderModel, Notice, NoticeModel, cell_notice, collapsed_notice,
     command_header_from, display_body, display_cwd, header_content, notice_content,
 };
+use crate::clipboard::bar::ClipboardBar;
 use crate::daemon::{DaemonEvent, DaemonRequest, Placement, RequestKind, display_line};
 use crate::editor::{EditorEvent, HistoryPage, InputEditor};
 use crate::keys::{GridGeometry, LiveInput, LiveInputEvent};
@@ -365,6 +366,9 @@ pub struct NotebookPane {
     renders: u64,
     /// The timer that lets held output streams be asked again.
     fetch_retry: Option<Task<()>>,
+    /// The clipboard question about this notebook's kernel session, shown below the header
+    /// (spec §12.2); the window decides which pane shows it.
+    clipboard_bar: Option<Entity<ClipboardBar>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -416,7 +420,22 @@ impl NotebookPane {
             shown: PaneText::default(),
             renders: 0,
             fetch_retry: None,
+            clipboard_bar: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// The surface the pane shows, once the window placed it.
+    #[must_use]
+    pub fn surface_id(&self) -> Option<SurfaceId> {
+        self.model.placement().map(|placement| placement.surface.id)
+    }
+
+    /// Shows the clipboard question's bar below the header, or none. It takes no focus.
+    pub fn set_clipboard_bar(&mut self, bar: Option<Entity<ClipboardBar>>, cx: &mut Context<Self>) {
+        if self.clipboard_bar != bar {
+            self.clipboard_bar = bar;
+            cx.notify();
         }
     }
 
@@ -1130,6 +1149,7 @@ impl Render for NotebookPane {
                     .child(pane_header_element(&header))
                     .children(buttons),
             )
+            .children(self.clipboard_bar.clone())
             .child(body)
             .child(
                 identified(pane_id::EDITOR)

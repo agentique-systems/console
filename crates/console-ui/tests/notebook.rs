@@ -1,5 +1,5 @@
 //! Headless tests of the notebook pane against a scripted daemon (spec §3.1, §3.2, §3.4, §3.5,
-//! §5.4, §7.4, §7.6, §1.5 M-09).
+//! §5.4, §7.4, §7.6, §12.2, §1.5 M-09).
 //!
 //! The window is opened through [`open_main_window`] with a scripted connector in place of the
 //! IPC client: the real root view, connection worker and notebook pane run against
@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use console_domain::clipboard::{ClipboardRequest, ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
@@ -25,7 +26,7 @@ use console_domain::history::HistoryEntry;
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
-use console_domain::input::{InputEvent, Key, KeyAction};
+use console_domain::input::{InputEvent, Key, KeyAction, NamedKey};
 use console_domain::kernel::{
     KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
 };
@@ -34,7 +35,10 @@ use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
 use console_domain::time::Timestamp;
 use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
+use console_protocol::client::ClipboardSettled;
 use console_ui::cell::{CellAction, action_id};
+use console_ui::clipboard::KEY_GRACE;
+use console_ui::clipboard::bar::{ClipboardBar, bar_id};
 use console_ui::daemon::{
     ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
     LinkFuture, OutputLines, STABLE_CONNECTION, WorkbenchState,
@@ -44,10 +48,11 @@ use console_ui::notebook::{
     DRAFT_SAVE_DELAY, NotebookPane, PaneText, live_screen_id, local_time, output_id, pane_id,
 };
 use console_ui::terminal::{CellMetrics, default_terminal_font};
+use console_ui::workbench::AnswerClipboardQuestion;
 use console_ui::{AppOptions, RootView, open_main_window};
 use gpui::{
-    Bounds, Entity, Focusable, Modifiers, Pixels, TestAppContext, VisualTestContext, WindowHandle,
-    px, size,
+    Bounds, ClipboardItem, Entity, Focusable, Modifiers, Pixels, TestAppContext, VisualTestContext,
+    WindowHandle, px, size,
 };
 
 const INSTANCE: [u8; 16] = [7; 16];
@@ -900,4 +905,171 @@ fn lines_that_were_not_there_yet_are_asked_for_again(cx: &mut TestAppContext) {
     cx.executor().advance_clock(console_ui::notebook::FETCH_RETRY_DELAY * 4);
     settle(&mut cx, &daemon);
     assert_eq!(fetches(&daemon), 2);
+}
+
+// --- a program's clipboard write (spec §12.2; client.md "Clipboard") --------------------------------
+
+fn clip_request(daemon: &Daemon, run: Option<RunId>, text: &str, ask: bool) -> ClipboardRequest {
+    let state = daemon.lock();
+    ClipboardRequest {
+        kernel_session: state.kernel.id,
+        surface: state.surface.id,
+        write: ClipboardWrite { run, clipboard: true, primary: false, text: text.into() },
+        ask,
+    }
+}
+
+fn clip_settled(daemon: &Daemon, verdict: ClipboardVerdict) -> ClipboardSettled {
+    ClipboardSettled { kernel_session: daemon.lock().kernel.id, verdict }
+}
+
+/// The answers the window sent: `allow` of each `decide_clipboard`.
+fn clip_answers(daemon: &Daemon) -> Vec<bool> {
+    daemon
+        .received()
+        .into_iter()
+        .filter_map(|request| match request {
+            DaemonRequest::DecideClipboard { allow, .. } => Some(allow),
+            _ => None,
+        })
+        .collect()
+}
+
+fn clipboard_text(cx: &VisualTestContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+fn clipboard_bar(
+    window: WindowHandle<RootView>,
+    cx: &VisualTestContext,
+) -> Option<Entity<ClipboardBar>> {
+    window.read_with(cx, |root, _| root.clipboard_bar().cloned()).expect("open")
+}
+
+/// Spec §12.2: the question is a bar in the notebook's pane that never takes the keyboard
+/// focus. Keys typed into the live cell while it appears go to the program, and none of them,
+/// Tab, Enter, or Alt+A, answers it. It names the notebook and the command that was running,
+/// not as the one that asked, and shows the program's text framed and plain.
+#[gpui::test]
+fn a_clipboard_question_never_takes_the_focus_and_type_ahead_never_answers(
+    cx: &mut TestAppContext,
+) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let (cell, run) = (CellId::new(), RunId::new());
+    let kernel = daemon.lock().kernel.id;
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> ")]));
+    daemon
+        .change(|d| d.append_command(cell, run, kernel, "python".into(), RunOrigin::User).unwrap());
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true), "the live cell has the keyboard");
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, Some(run), "secret\u{1b}[2J", true)));
+    settle(&mut cx, &daemon);
+    painted(&mut cx, bar_id::BAR.to_owned());
+    painted(&mut cx, bar_id::TEXT.to_owned());
+    painted(&mut cx, bar_id::ALLOW.to_owned());
+    assert_eq!(focus(&pane, &mut cx), (false, true), "the question takes no focus");
+    let bar = clipboard_bar(window, &cx).expect("a bar");
+    let (headline, preview) =
+        cx.update(|_, cx| (bar.read(cx).headline().to_owned(), bar.read(cx).preview().to_owned()));
+    assert!(headline.contains("(while \u{201c}python\u{201d} was running)"), "{headline}");
+    assert!(headline.starts_with("A program in"), "{headline}");
+    assert_eq!(preview, "secret⟨U+001B⟩[2J");
+
+    // Typed ahead: everything goes to the program; nothing answers.
+    cx.simulate_keystrokes("tab enter alt-a enter a");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.simulate_keystrokes("alt-a enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "no answer from type-ahead");
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("before"));
+    let enter_to_program = daemon.received().iter().any(|request| {
+        matches!(
+            request,
+            DaemonRequest::Input { run: to, event: InputEvent::Key(key) }
+                if *to == run && key.key == Key::Named(NamedKey::Enter)
+        ) || matches!(
+            request,
+            DaemonRequest::Input { run: to, event: InputEvent::Text(text) }
+                if *to == run && text.contains('\r')
+        )
+    });
+    assert!(enter_to_program, "the keys went to the program");
+    assert!(clipboard_bar(window, &cx).is_some(), "the question waits");
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+}
+
+/// Spec §12.2: a keyboard user reaches the question on purpose (Shift+F6). Then nothing
+/// answers within the grace time; Tab answers nothing and keeps the focus; Enter denies; only
+/// Alt+A (or a click) allows. The window writes the clipboard only when the daemon sends the
+/// allowed write, never on its own answer; another window's answer closes the question.
+#[gpui::test]
+fn the_focused_question_answers_only_deliberate_keys(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "one", true)));
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (true, false), "no focus taken");
+    let bar_focused = |cx: &mut VisualTestContext| {
+        let bar = clipboard_bar(window, cx).expect("a bar");
+        cx.update(|window, cx| bar.read(cx).focus_handle(cx).is_focused(window))
+    };
+
+    cx.simulate_keystrokes("shift-f6");
+    settle(&mut cx, &daemon);
+    assert!(bar_focused(&mut cx), "Shift+F6 from the pane reaches the question");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), Vec::<bool>::new(), "too soon after the focus");
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_keystrokes("tab");
+    settle(&mut cx, &daemon);
+    assert!(bar_focused(&mut cx), "Tab answers nothing and keeps the focus");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [false], "Tab, Enter: Deny");
+    assert!(clipboard_bar(window, &cx).is_none());
+    assert_eq!(focus(&pane, &mut cx), (true, false), "the focus goes back to the pane");
+
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "two", true)));
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("shift-f6");
+    settle(&mut cx, &daemon);
+    cx.executor().advance_clock(KEY_GRACE + Duration::from_millis(50));
+    cx.simulate_keystrokes("alt-a");
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [false, true], "Alt+A allows");
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("before"), "nothing on its own answer");
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "two", false)));
+    daemon.say(DaemonEvent::ClipboardSettled(clip_settled(&daemon, ClipboardVerdict::Allow)));
+    settle(&mut cx, &daemon);
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("two"), "the allowed write, as it came");
+
+    // The action *Answer clipboard question* reaches it too. Another window answered: the bar
+    // closes, nothing is written, and the focus goes back to the pane.
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "three", true)));
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    cx.dispatch_action(AnswerClipboardQuestion);
+    settle(&mut cx, &daemon);
+    assert!(bar_focused(&mut cx), "the action reaches the question");
+    daemon.say(DaemonEvent::ClipboardSettled(clip_settled(&daemon, ClipboardVerdict::Deny)));
+    settle(&mut cx, &daemon);
+    assert!(clipboard_bar(window, &cx).is_none());
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    // A click on Deny answers too.
+    daemon.say(DaemonEvent::Clipboard(clip_request(&daemon, None, "four", true)));
+    settle(&mut cx, &daemon);
+    let deny = painted(&mut cx, bar_id::DENY.to_owned());
+    cx.simulate_click(deny.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(clip_answers(&daemon), [false, true, false]);
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("two"));
 }
