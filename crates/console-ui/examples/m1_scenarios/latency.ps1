@@ -55,7 +55,18 @@ public static class Probe {
     Marshal.Copy(bd.Scan0, data, 0, data.Length);
     gb.UnlockBits(bd);
     return data;
-  }  public static int Diff(byte[] a, byte[] b) {
+  }  // {count, minx, miny, maxx, maxy} of the pixels that differ.
+  public static int[] DiffBox(byte[] a, byte[] b, int w) {
+    int n = 0, x0 = int.MaxValue, y0 = int.MaxValue, x1 = -1, y1 = -1;
+    for (int i = 0; i < a.Length; i += 4) {
+      if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) {
+        n++; int p = i / 4, x = p % w, y = p / w;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+    }
+    return new int[] { n, x0, y0, x1, y1 };
+  }
+  public static int Diff(byte[] a, byte[] b) {
     int n = 0;
     for (int i = 0; i < a.Length; i += 4)
       if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) n++;
@@ -144,29 +155,39 @@ function CloseConsole {
 
 $W = 120; $H = 40   # the probe rectangle, in pixels
 
-# Calibrates and measures one metric. `$rect` is where the character appears (left, top of the
-# probe rectangle); `$vk` the key (0x4D = M, a wide glyph); `$settle` waits between samples.
-function MeasureKey([string] $name, [int] $x, [int] $y, [int] $vk) {
+# Calibrates and measures one metric. (cx, cy, cw, ch) is the area where the character may
+# appear (the editor row, or the live screen); `$vk` the key (0x4D = M, a wide glyph).
+# Calibration types the key five times, finds the box of pixels it changes, and measures on that
+# box alone (a few hundred pixels per copy keeps the copy short).
+function MeasureKey([string] $name, [int] $cx, [int] $cy, [int] $cw, [int] $ch, [int] $vk) {
   Front
-  [Probe]::Open($W, $H)
-  $empty = [Probe]::Grab($x, $y)
-  # Calibration: how many pixels does the character change (the median of five tries)?
+  [Probe]::Open($cw, $ch)
   $counts = @()
+  $box = $null
   for ($i = 0; $i -lt 5; $i++) {
+    $empty = [Probe]::Grab($cx, $cy)
     [Probe]::Key($vk, $true); [Probe]::Key($vk, $false)
-    Start-Sleep -Milliseconds 400
-    $with = [Probe]::Grab($x, $y)
-    if ($i -eq 0) { $first = ValueOf (ById 'console.input-editor'); $sum = 0; foreach ($b in $with) { $sum += $b } }
-    $counts += [Probe]::Diff($with, $empty)
+    Start-Sleep -Milliseconds 500
+    $with = [Probe]::Grab($cx, $cy)
+    $b = [Probe]::DiffBox($with, $empty, $cw)   # count, minx, miny, maxx, maxy
+    $counts += $b[0]
+    if ($b[0] -gt 0) {
+      if ($null -eq $box) { $box = @($b[1], $b[2], $b[3], $b[4]) }
+      else { $box = @([Math]::Min($box[0], $b[1]), [Math]::Min($box[1], $b[2]), [Math]::Max($box[2], $b[3]), [Math]::Max($box[3], $b[4])) }
+    }
+    if ($i -eq 0) { $first = ValueOf (ById 'console.input-editor') }
     [Probe]::Key(0x08, $true); [Probe]::Key(0x08, $false)
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 500
   }
-  # Evidence for a calibration that sees nothing: where the probe looked and what the editor holds.
-  Log "$name probe at ($x, $y) size ${W}x${H}; foreground window handle $([Probe]::Foreground()); editor text after the first key: [$first]; pixel sum of the grab $sum"
+  [Probe]::Close()
   $glyph = ($counts | Sort-Object)[2]
+  Log "$name calibration in ($cx, $cy, ${cw}x${ch}): glyph changes $glyph pixels (counts $($counts -join ',')), box $($box -join ','); editor text after the first key [$first]"
+  if ($glyph -lt 16 -or $null -eq $box) { return $null }
+  $px = [Math]::Max(0, $box[0] - 4); $py = [Math]::Max(0, $box[1] - 4)
+  $pw = [Math]::Max(16, $box[2] - $box[0] + 9); $ph = [Math]::Max(16, $box[3] - $box[1] + 9)
+  $x = $cx + $px; $y = $cy + $py
   $need = [Math]::Max(8, [int]($glyph / 2))
-  Log "$name calibration: glyph changes $glyph pixels (counts $($counts -join ',')); threshold $need"
-  if ($glyph -lt 16) { [Probe]::Close(); return $null }
+  [Probe]::Open($pw, $ph)
   $ms = New-Object System.Collections.ArrayList
   $lost = 0
   for ($i = 0; $i -lt ($Samples + 10); $i++) {
@@ -182,6 +203,7 @@ function MeasureKey([string] $name, [int] $x, [int] $y, [int] $vk) {
   function Pct($p) { if ($sorted.Count -eq 0) { return $null }; $sorted[[Math]::Max(0, [int][Math]::Ceiling($p * $sorted.Count / 100) - 1)] }
   return [pscustomobject]@{
     metric = $name; samples = $sorted.Count; lost = $lost; glyph_pixels = $glyph; threshold_pixels = $need
+    probe = "${pw}x${ph} at ($x, $y)"
     p50_ms = (Pct 50); p95_ms = (Pct 95); p99_ms = (Pct 99); min_ms = $sorted[0]; max_ms = $sorted[-1]
     all_ms = $sorted
   }
@@ -200,7 +222,7 @@ Start-Sleep -Seconds 2
 # M-02: the input editor (no daemon involved).
 $editor = ById 'console.input-editor'
 $r = $editor.Current.BoundingRectangle
-$m02 = MeasureKey 'M-02' ([int]($r.X + 24)) ([int]($r.Y + 2)) 0x4D
+$m02 = MeasureKey 'M-02' ([int]$r.X) ([int]$r.Y) ([int][Math]::Min($r.Width, 700)) 40 0x4D
 Log "M-02: $($m02 | ConvertTo-Json -Compress -Depth 3)"
 
 # M-03: a live cell, the prompt of Python.
@@ -216,7 +238,7 @@ if ($null -ne $screen) {
   Start-Sleep -Seconds 1
   $s = $screen.Current.BoundingRectangle
   # The prompt is on the first rows of a fresh screen; the probe starts after the 4-column prompt.
-  $m03 = MeasureKey 'M-03' ([int]($s.X + 40)) ([int]($s.Y + 2)) 0x4D
+  $m03 = MeasureKey 'M-03' ([int]$s.X) ([int]$s.Y) ([int][Math]::Min($s.Width, 700)) ([int][Math]::Min($s.Height, 240)) 0x4D
   Log "M-03: $($m03 | ConvertTo-Json -Compress -Depth 3)"
 } else { Log 'python did not show its prompt' }
 CloseConsole
