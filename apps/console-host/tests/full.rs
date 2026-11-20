@@ -4,9 +4,10 @@
 //! For every shell with a Full-level kernel found on the machine (PowerShell 7 and Windows
 //! PowerShell 5.1 on Windows; bash, zsh, and PowerShell 7 elsewhere): start-up output, runs with
 //! exit status 0 and other statuses, output in order, the directory after `cd`, an end marker a
-//! run's own output forges, an interrupt, background output between runs, and `exit`; and the
-//! fallback to Raw level when the kernel does not say hello in time. A shell that is not
-//! installed prints `SKIP` and the test passes without testing it.
+//! run's own output forges, an interrupt, background output between runs, and `exit`; the
+//! fallback to Raw level when the kernel does not say hello in time and the shell shows no
+//! prompt either, and, for PowerShell, to Prompt level when its kernel starts too late. A shell
+//! that is not installed prints `SKIP` and the test passes without testing it.
 //!
 //! Sessions are hermetic: the home directory (and on Windows the profile and application data
 //! directories) is a temporary one with the test's own startup file, given in the launch
@@ -55,6 +56,7 @@ tests!(
     an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run,
     background_output_between_runs_is_a_burst_of_its_own,
     a_kernel_without_hello_in_time_continues_at_raw_level,
+    a_kernel_that_starts_late_continues_at_prompt_level,
 );
 
 fn main() {
@@ -601,12 +603,14 @@ fn background_output_between_runs_is_a_burst_of_its_own(kind: Kind) {
 }
 
 /// Spec §4.2: a startup file that waits for input keeps the kernel from saying hello; after
-/// the hello timeout the session continues at Raw level: `kernel_hello` says so and the host
-/// starts the launch's fallback run itself (host.md "Fallback to Raw level"), in which the user
-/// answers. The kernel then finds its channel
-/// closed (the host has closed both ends: its late hello goes nowhere, and what it writes after
-/// that fails) and gives the terminal back to the shell's own line editor: the shell works as an
-/// ordinary shell in the live run, and its exit status is the session's.
+/// the hello timeout (for PowerShell, whose kernel marks the prompt when it cannot run, after a
+/// second wait for a prompt) the session continues at Raw level: `kernel_hello` says so and the
+/// host starts the launch's fallback run itself (host.md "Fallback to Raw level"), in which the
+/// user answers. The rows on the screen at the fallback (the question) are the fallback run's,
+/// not start-up output. The kernel then finds its channel closed (the host has closed both
+/// ends: its late hello goes nowhere, and what it writes after that fails) and gives the
+/// terminal back to the shell's own line editor: the shell works as an ordinary shell in the
+/// live run, and its exit status is the session's.
 fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
     let startup = if kind.powershell() {
@@ -630,9 +634,12 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
         let shown = |daemon: &Daemon, text: &str| {
             daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| r.text.text().contains(text))
                 || daemon.stream(OutputStream::Run(live)).iter().any(|l| l.contains(text))
-                || daemon.stream(OutputStream::Startup).iter().any(|l| l.contains(text))
         };
         wait(&session, &mut daemon, "the question is shown", |d| shown(d, "ck-waiting")).await;
+        // host.md "Fallback to Raw level": the rows on the screen at the fallback belong to
+        // the fallback run; only lines that had scrolled off stay start-up output.
+        let startup = daemon.stream(OutputStream::Startup);
+        assert!(!startup.iter().any(|l| l.contains("ck-waiting")), "{kind:?}: {startup:?}");
         daemon.conn.input(live, line("")).await.expect("answer");
         // The shell reads the terminal itself now.
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -647,6 +654,53 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
         wait(&session, &mut daemon, "the shell exits", |daemon| daemon.exit.is_some()).await;
         assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
         assert!(daemon.runs[&live].finished.is_none(), "a Raw run ends with the kernel");
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    note(kind, "done");
+}
+
+/// Spec §4.2 (fallback to Prompt where the shell supports it): a PowerShell kernel that starts
+/// after the hello timeout finds its channel closed and marks the user's prompt instead; the
+/// session continues at Prompt level (`kernel_hello` says so) with runs typed at that prompt,
+/// their output, and the status from `$?` and `$LASTEXITCODE`. bash and zsh fall back to Raw
+/// level (the test above).
+fn a_kernel_that_starts_late_continues_at_prompt_level(kind: Kind) {
+    if !kind.powershell() {
+        println!("SKIP: {kind:?} continues at Raw level when its kernel does not start");
+        return;
+    }
+    let Some(shell) = shell(kind) else { return };
+    let session = Session::new(&shell, "", Duration::from_secs(4));
+    // The profile goes on only once the host has given up waiting for the kernel.
+    let go = session.dir.path().join("ck-go");
+    let profile = format!(
+        "Write-Output 'ck-slow-profile'\nwhile (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 100 }}\n",
+        go.display()
+    );
+    std::fs::write(kind.startup_file(&session.home()), profile).expect("startup file");
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        let deadline = Instant::now() + SLOW;
+        while !session.log().contains("waits for the shell's prompt") {
+            assert!(Instant::now() < deadline, "{kind:?}: no fallback\n{}", session.log());
+            let _ = daemon.until(Duration::from_millis(200), |_| false).await;
+        }
+        std::fs::write(&go, "go").expect("go");
+        wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
+        assert_eq!(daemon.hello, Some(KernelLevel::Prompt), "{kind:?}\n{}", session.log());
+        let startup = daemon.stream(OutputStream::Startup);
+        assert!(startup.iter().any(|l| l.contains("ck-slow-profile")), "{kind:?}: {startup:?}");
+        let one = run_text(&session, &mut daemon, &kind.echo("ck-prompt-level")).await;
+        assert_eq!(status(&daemon, one), RunStatus::Succeeded, "{kind:?}");
+        let output: Vec<String> =
+            lines(&daemon, one).into_iter().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(output, ["ck-prompt-level"], "{kind:?}");
+        let three = run_text(&session, &mut daemon, &kind.native_exit(3)).await;
+        assert_eq!(status(&daemon, three), RunStatus::Failed(3), "{kind:?}");
+        let exit = RunId::new();
+        daemon.submit(exit, "exit 5").await.expect("submit");
+        wait(&session, &mut daemon, "the kernel exits", |daemon| daemon.exit.is_some()).await;
+        assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
         daemon.until_closed(SLOW).await.expect("the host ends");
     });
     note(kind, "done");

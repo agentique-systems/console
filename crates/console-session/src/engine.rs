@@ -28,10 +28,13 @@
 //! `launch`; its end is the kernel's exit. A Full-level kernel gets runs over its kernel channel
 //! (`engine_full.rs`): the host starts it with the channel, finds the end of its start-up output
 //! at the hello marker, and from then on attributes every byte by the in-band markers of runs
-//! that carry their single-use tokens. If the integration does not start, the session falls
-//! back to Raw level by itself: the kernel becomes the fallback run the launch named (host 1.1;
-//! host.md "Fallback to Raw level"). Prompt level is not served yet; a Prompt-level launch falls
-//! back the same way.
+//! that carry their single-use tokens. A Prompt-level kernel (`engine_prompt.rs`: cmd.exe, Git
+//! Bash) gets each run typed into the terminal at its prompt, and its boundaries come from the
+//! prompt markers its prompt writes, which carry no token (unverified, spec §4.9). If the
+//! integration does not start, the session falls back by itself: a Full-level kernel whose
+//! shell marks its prompt without it (PowerShell) to Prompt level, any other to Raw level,
+//! where the kernel becomes the fallback run the launch named (host 1.1; host.md "Fallback to
+//! Raw level").
 //!
 //! **Attribution (spec §4.5).** Every line the emulator produces belongs to exactly one stream:
 //! the start-up output until the hello marker; a run between its start (or output) marker and
@@ -73,6 +76,7 @@ use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::output::LogicalLine;
 use console_domain::time::Timestamp;
+use console_kernel::{Marker, PromptMarkers};
 use console_protocol::Channel;
 use console_protocol::common::error::RemoteError;
 use console_protocol::common::handshake::{self, ClientKind, HandshakeError};
@@ -98,7 +102,19 @@ use pb::host_message::Body as HostBody;
 #[path = "engine_full.rs"]
 mod full;
 
+#[path = "engine_prompt.rs"]
+mod prompt;
+
 pub use full::KernelChannel;
+
+/// How the driver set up the kernel's integration (see [`Engine::spawned`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integration {
+    /// Full level: the kernel channel.
+    Full(KernelChannel),
+    /// Prompt level: the shell marks its prompt (`console_kernel::marker`).
+    Prompt(PromptMarkers),
+}
 
 /// Shortest time between two live-screen updates, in milliseconds *(tunable)*: under heavy
 /// output the screen is sent at most this often (coalesced, spec §5.2, §6.5); a single change
@@ -177,6 +193,10 @@ pub enum Action {
         /// The credit to return once written.
         credit: Option<WriteCredit>,
     },
+    /// Write a run's text, as the host types it into a Prompt-level shell (spec §4.2), to the
+    /// pseudoterminal, in order with [`Action::Write`]. Never dropped: unlike replies, it is
+    /// bounded by the size of a run's text.
+    Type(Vec<u8>),
     /// Resize the pseudoterminal.
     Resize(TerminalSize),
     /// Interrupt the foreground program (spec §6.7).
@@ -386,13 +406,27 @@ enum Sink {
 
 /// How the kernel session runs (spec §4.2).
 enum Mode {
-    /// Not launched, or a Full-level launch whose kernel has not been spawned yet.
+    /// Not launched, or a Full- or Prompt-level launch whose kernel has not been spawned yet.
     Unset,
     /// Raw level: the session is one run, `None` for a kernel whose integration did not come
     /// up and that has no fallback run (it stays without a level).
     Raw(Option<RunId>),
     /// Full level: the kernel channel.
     Full(Box<full::Full>),
+    /// Prompt level: the shell's prompt markers.
+    Prompt(Box<prompt::Prompt>),
+}
+
+/// Where a Prompt-level shell's echo of a typed line is, for a shell that does not mark its end
+/// (cmd, PowerShell; `engine_prompt.rs`): the first line that is not blank after the typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Echo {
+    /// No echo is expected.
+    None,
+    /// Blank lines are dropped; the first other line is the echo.
+    Waiting,
+    /// The echo is a line longer than one output line: its continuations are dropped too.
+    Continuing,
 }
 
 /// What the live run's programs reported for display (spec §5.6): kept per run, sent with the
@@ -459,6 +493,11 @@ pub struct Engine<S: VtScreen> {
     /// Background bytes arrived since the last tick.
     background_fed: bool,
     silence: Countdown,
+    /// Lines are not output of any stream now: a Prompt-level shell draws its prompt, or echoes
+    /// a typed line up to its execute marker.
+    discard: bool,
+    /// A Prompt-level shell's echo of a typed line, dropped from the run's lines.
+    echo: Echo,
     // --- reliable messages ----------------------------------------------------------------
     next_seq: u64,
     unacked: VecDeque<Reliable>,
@@ -532,6 +571,8 @@ impl<S: VtScreen> Engine<S> {
             burst_open: false,
             background_fed: false,
             silence: Countdown::new(BACKGROUND_GAP),
+            discard: false,
+            echo: Echo::None,
             next_seq: 1,
             unacked: VecDeque::new(),
             unacked_bytes: 0,
@@ -576,15 +617,16 @@ impl<S: VtScreen> Engine<S> {
         self.kernel
     }
 
-    /// The level the session runs at once it is known: the requested one, or Raw after a
-    /// fallback (spec §4.2). `None` before the launch, while a Full-level kernel starts, and for
-    /// one whose integration did not come up without a fallback run.
+    /// The level the session runs at once it is known: the one achieved, Prompt or Raw after a
+    /// fallback (spec §4.2). `None` before the launch, while a Full- or Prompt-level kernel
+    /// starts, and for one whose integration did not come up without a fallback run.
     #[must_use]
     pub fn level(&self) -> Option<KernelLevel> {
         match &self.mode {
             Mode::Unset => None,
             Mode::Raw(run) => run.map(|_| KernelLevel::Raw),
             Mode::Full(full) => full.is_ready().then_some(KernelLevel::Full),
+            Mode::Prompt(prompt) => prompt.is_ready().then_some(KernelLevel::Prompt),
         }
     }
 
@@ -625,13 +667,14 @@ impl<S: VtScreen> Engine<S> {
         self.kernel == KernelPhase::Ended && self.unacked.is_empty()
     }
 
-    /// The run whose screen is live: a Raw run once named, or a Full run between its start and
-    /// end markers.
+    /// The run whose screen is live: a Raw run once named, a Full run between its start and
+    /// end markers, or a Prompt run from its typing to its prompt.
     fn live_run(&self) -> Option<RunId> {
         match &self.mode {
             Mode::Unset => None,
             Mode::Raw(run) => *run,
             Mode::Full(full) => full.live_run(),
+            Mode::Prompt(prompt) => prompt.live_run(),
         }
     }
 
@@ -646,8 +689,10 @@ impl<S: VtScreen> Engine<S> {
             if self.burst_open {
                 deadlines.push(self.silence.deadline());
             }
-            if let Mode::Full(full) = &self.mode {
-                deadlines.extend(full.deadlines());
+            match &self.mode {
+                Mode::Full(full) => deadlines.extend(full.deadlines()),
+                Mode::Prompt(prompt) => deadlines.push(prompt.deadline()),
+                Mode::Unset | Mode::Raw(_) => {}
             }
         }
         deadlines.into_iter().flatten().min()
@@ -835,8 +880,10 @@ impl<S: VtScreen> Engine<S> {
             Consumption::WhenWritten if self.kernel == KernelPhase::Running => {
                 let fate = match &mut self.mode {
                     // Spec §4.4 item 4, K-0: a Full run's live input is written only after its
-                    // start marker; until then it waits here, not as type-ahead.
+                    // start marker; until then it waits here, not as type-ahead. A Prompt run's
+                    // waits until its text is typed.
                     Mode::Full(kernel) => kernel.input_for(run, event, credit),
+                    Mode::Prompt(kernel) => kernel.input_for(run, event, credit),
                     _ => full::InputFate::Write(event),
                 };
                 match fate {
@@ -882,6 +929,12 @@ impl<S: VtScreen> Engine<S> {
                             full::InterruptFate::Withdraw => self.withdraw(),
                             full::InterruptFate::Held | full::InterruptFate::Ignored => {}
                         },
+                        // A run not typed yet is withdrawn: nothing reaches the shell.
+                        Mode::Prompt(prompt) => match prompt.interrupt(run) {
+                            full::InterruptFate::Write => self.actions.push_back(Action::Interrupt),
+                            full::InterruptFate::Withdraw => self.withdraw_prompt_run(),
+                            full::InterruptFate::Held | full::InterruptFate::Ignored => {}
+                        },
                         _ => {}
                     }
                 }
@@ -914,7 +967,8 @@ impl<S: VtScreen> Engine<S> {
 
     /// `submit_run` (spec §3.6, §4.4; host.md "Resume after a daemon restart"): a repetition of
     /// the run handed over last is ignored (also the fallback run, which the host started
-    /// itself); a Full kernel gets it over its channel; a Raw-level kernel takes none.
+    /// itself); a Full kernel gets it over its channel, a Prompt kernel typed at its prompt; a
+    /// Raw-level kernel takes none.
     fn submit_run(&mut self, run: RunId, text: &str) -> Result<(), ProtocolError> {
         let mut probe = self.handed;
         if probe.submit(run) == Ok(Submission::AlreadyHandedOver) {
@@ -928,6 +982,7 @@ impl<S: VtScreen> Engine<S> {
             Mode::Raw(_) => Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel")),
             Mode::Unset => Err(ProtocolError::Unexpected("submit_run before the kernel is ready")),
             Mode::Full(_) => self.submit_full(run, text),
+            Mode::Prompt(_) => self.submit_prompt(run, text),
         }
     }
 
@@ -1116,11 +1171,12 @@ impl<S: VtScreen> Engine<S> {
 
     // --- the kernel -------------------------------------------------------------------------
 
-    /// The kernel of [`Action::Spawn`] runs (spec §6.6). `channel` says how its kernel channel
-    /// was set up: `None` for a Raw-level launch, and for a Full-level one the driver could not
-    /// give a channel (no bootstrap plan for the program, spec §4.2: the session then falls back
-    /// to Raw level).
-    pub fn spawned(&mut self, now: Timestamp, channel: Option<KernelChannel>) {
+    /// The kernel of [`Action::Spawn`] runs (spec §6.6). `integration` says how the driver set
+    /// up its integration (`console_kernel::plan`): `None` for a Raw-level launch, and for one
+    /// the driver could not integrate (no bootstrap plan for the program, spec §4.2: the
+    /// session then falls back to Raw level); a Full-level launch may get a Prompt-level
+    /// integration (cmd.exe and Git Bash have no Full level).
+    pub fn spawned(&mut self, now: Timestamp, integration: Option<Integration>) {
         self.now = now;
         if self.kernel != KernelPhase::Spawning {
             return;
@@ -1137,8 +1193,11 @@ impl<S: VtScreen> Engine<S> {
                     type_ahead_discarded: 0,
                 });
             }
-            _ => match (self.requested, channel) {
-                (KernelLevel::Full, Some(channel)) => self.start_full(channel),
+            _ => match (self.requested, integration) {
+                (KernelLevel::Full, Some(Integration::Full(channel))) => self.start_full(channel),
+                (KernelLevel::Full | KernelLevel::Prompt, Some(Integration::Prompt(markers))) => {
+                    self.start_prompt(markers);
+                }
                 _ => self.fall_back("the kernel was started without its integration"),
             },
         }
@@ -1245,6 +1304,7 @@ impl<S: VtScreen> Engine<S> {
                 self.handed.finished(run);
             }
             Mode::Full(_) => self.end_full_run_at_exit(),
+            Mode::Prompt(_) => self.end_prompt_run_at_exit(),
             Mode::Raw(None) | Mode::Unset => {}
         }
         self.emulator = None;
@@ -1283,6 +1343,19 @@ impl<S: VtScreen> Engine<S> {
         self.maybe_end();
     }
 
+    /// An OSC 7711 at its position: a boundary of the kernel's level, or removed (spec §4.3,
+    /// §4.9; logged at debug level, never with its content).
+    fn kernel_marker(&mut self, payload: &str) {
+        let marker = Marker::parse_payload(payload.as_bytes()).ok();
+        match &self.mode {
+            Mode::Full(_) => self.full_marker(marker),
+            Mode::Prompt(_) => self.prompt_marker(marker),
+            Mode::Unset | Mode::Raw(_) => {
+                tracing::debug!("a kernel marker that is no boundary was removed");
+            }
+        }
+    }
+
     /// A sequence the scanner took out, at its position (spec §5.6).
     fn marker(&mut self, marker: vt::Marker) {
         match marker {
@@ -1309,8 +1382,15 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// A title or directory a program reported: it belongs to the live run's display (spec
-    /// §4.10, §5.6); outside a run nobody shows it.
+    /// §4.10, §5.6); outside a run nobody shows it. A directory in a Prompt-level shell's prompt
+    /// is the kernel's own (unverified, like everything at that level).
     fn report(&mut self, report: Report) {
+        if let (Mode::Prompt(prompt), Report::Cwd(cwd)) = (&self.mode, &report)
+            && prompt.drawing()
+        {
+            self.cwd = Some(cwd.clone());
+            return;
+        }
         if self.live_run().is_none() {
             return;
         }
@@ -1377,8 +1457,22 @@ impl<S: VtScreen> Engine<S> {
     /// became output; before the first line of a background burst it marks nothing (a burst of
     /// a clear alone would be noise).
     fn push_lines(&mut self, events: Vec<OutputEvent>) {
+        // A Prompt-level shell's prompt and its echo of a typed line are no output.
+        if self.discard {
+            return;
+        }
         let mut lines = Vec::new();
         for event in events {
+            match (self.echo, &event) {
+                (Echo::None, _) => {}
+                (Echo::Waiting, OutputEvent::Cleared) => continue,
+                (Echo::Waiting, OutputEvent::Line(line)) if line.text.trim().is_empty() => continue,
+                (Echo::Waiting | Echo::Continuing, OutputEvent::Line(line)) => {
+                    self.echo = if line.continues { Echo::Continuing } else { Echo::None };
+                    continue;
+                }
+                (Echo::Continuing, OutputEvent::Cleared) => self.echo = Echo::None,
+            }
             match event {
                 OutputEvent::Line(line) => {
                     lines.extend(convert::segments(&line));
@@ -1469,6 +1563,7 @@ impl<S: VtScreen> Engine<S> {
                 }
             }
             self.full_timers(now, taking);
+            self.prompt_timers(now, taking);
             self.drain();
         }
         self.screen_tick(now);

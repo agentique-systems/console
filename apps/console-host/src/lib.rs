@@ -38,8 +38,11 @@
 //! **Kernels.** A Full-level launch starts the user's shell with Console's integration and its
 //! kernel channel (spec §4.3, §4.4: `console_kernel::plan`, files written into a Console-owned
 //! integration directory versioned by the scripts' content); the engine runs the channel's
-//! protocol (K-0). A launch without a plan, and a kernel whose integration does not start in
-//! time, run at Raw level (spec §4.2).
+//! protocol (K-0). A Prompt-level launch, and a Full-level one of a shell that has only a
+//! Prompt level here (cmd.exe, Git Bash), starts the shell with its prompt markers and no
+//! channel; the engine types each run at the shell's prompt (spec §4.2). A launch without a
+//! plan runs at Raw level; a kernel whose integration does not start in time continues at
+//! Prompt level where its shell marks its prompt without it (PowerShell), else at Raw level.
 //!
 //! The loop is a [`console_session::Engine`] driven by one Tokio task on a current-thread
 //! runtime, plus the kernel's reader, writer, waiter, and interrupter threads and, for a
@@ -451,9 +454,9 @@ fn act(
                     lines: senders.lines.clone(),
                 };
                 match kernel::spawn(&launch, size, context) {
-                    Ok((started, channel)) => {
+                    Ok((started, integration)) => {
                         *kernel = Some(started);
-                        engine.spawned(now(), channel);
+                        engine.spawned(now(), integration);
                     }
                     Err(reason) => engine.spawn_failed(reason, now()),
                 }
@@ -489,6 +492,11 @@ fn act(
                     }
                 }
             },
+            Action::Type(bytes) => {
+                if let Some(kernel) = kernel.as_ref() {
+                    kernel.type_text(bytes);
+                }
+            }
             Action::Resize(size) => {
                 if let Some(kernel) = kernel.as_ref() {
                     kernel.resize(size);

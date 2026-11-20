@@ -51,7 +51,7 @@ use console_terminal::VtScreen;
 use console_terminal::input::Paste;
 
 use super::full::{InputFate, InterruptFate};
-use super::{Action, Countdown, Echo, Engine, KernelPhase, Mode, ProtocolError, Sink, WriteCredit};
+use super::{Action, Countdown, Echo, Engine, Mode, ProtocolError, Sink, WriteCredit};
 
 /// Where a Prompt-level shell is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +170,11 @@ impl Prompt {
 /// the line breaks at its end.
 fn lines_of(text: &str) -> VecDeque<String> {
     let text = text.trim_end_matches(['\r', '\n']);
-    text.split('\n').map(|line| line.trim_end_matches('\r')).flat_map(|line| line.split('\r')).map(str::to_owned).collect()
+    text.split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .flat_map(|line| line.split('\r'))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The bytes that type `text` (one paste, bracketed when `modes` say so) and Enter.
@@ -212,12 +216,13 @@ impl<S: VtScreen> Engine<S> {
                     // output ends here; the prompt is not output.
                     Phase::Starting | Phase::AtPrompt | Phase::Typed => {
                         prompt.phase = Phase::Drawing;
-                        self.echo = Echo::None;
                         if phase == Phase::Typed && last_line {
                             self.run_output_ends();
                         }
                         let events = self.finish_screen();
                         self.push_lines(events);
+                        // An echo not seen by now is not coming (a line that printed nothing).
+                        self.echo = Echo::None;
                         self.discard = true;
                     }
                     Phase::Drawing => {}
@@ -264,14 +269,16 @@ impl<S: VtScreen> Engine<S> {
         }
         let ended = prompt.run.as_ref().is_some_and(|run| run.end.is_some());
         let more = prompt.run.as_ref().is_some_and(|run| run.started && !run.lines.is_empty());
+        let waiting = prompt.run.as_ref().is_some_and(|run| !run.started);
         if ended {
             self.set_sink(Sink::Background);
             self.finish_prompt_run();
         } else if more {
+            // The next line of the run in progress.
             self.type_next();
         } else {
             self.set_sink(Sink::Background);
-            if prompt.run.as_ref().is_some_and(|run| !run.started) {
+            if waiting {
                 self.type_next();
             }
         }
@@ -280,15 +287,17 @@ impl<S: VtScreen> Engine<S> {
     /// Types the run's text, or its next line, at the shell's prompt (see the module
     /// documentation).
     fn type_next(&mut self) {
-        let modes = self.emulator.as_ref().map(console_terminal::Emulator::modes).unwrap_or_default();
+        let modes =
+            self.emulator.as_ref().map(console_terminal::Emulator::modes).unwrap_or_default();
         let Mode::Prompt(prompt) = &mut self.mode else { return };
         if prompt.phase != Phase::AtPrompt {
             return;
         }
         let execute = prompt.markers.execute;
-        let discarded = std::mem::take(&mut prompt.discarded);
         let Some(run) = prompt.run.as_mut() else { return };
         let first = !run.started;
+        // The type-ahead this prompt dropped came before the run (spec §4.4 item 4).
+        let discarded = if first { std::mem::take(&mut prompt.discarded) } else { 0 };
         let line = match run.text.take() {
             Some(text) if modes.bracketed_paste => text.trim_end_matches(['\r', '\n']).to_owned(),
             Some(text) => {
@@ -339,7 +348,9 @@ impl<S: VtScreen> Engine<S> {
         match self.handed.submit(run) {
             Ok(Submission::Execute) => {}
             Ok(Submission::AlreadyHandedOver) => return Ok(()),
-            Err(_) => return Err(ProtocolError::Unexpected("submit_run while a run is in progress")),
+            Err(_) => {
+                return Err(ProtocolError::Unexpected("submit_run while a run is in progress"));
+            }
         }
         prompt.run = Some(Run {
             id: run,

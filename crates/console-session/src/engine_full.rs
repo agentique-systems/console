@@ -13,11 +13,20 @@
 //!
 //! **Fallback (spec §4.2).** If the kernel is not ready within [`HELLO_TIMEOUT`] (counted only
 //! while the engine takes output, so a hello that waits in the terminal for a daemon is not
-//! given up), or the hello is not K-0, or the channel cannot be moved or ends first, the host
-//! closes the channel and the session continues at Raw level as the launch's fallback run
-//! (host.md "Fallback to Raw level"): `kernel_hello` says Raw, then `run_started` for that run,
-//! with the screen as it is; no daemon message is needed. A kernel that starts later finds its
-//! channel closed and gives the terminal back to the shell.
+//! given up, and only for a launch with a fallback run: without one there is nothing to fall
+//! back to, and a slow kernel can still come up at Full level), or the hello is not K-0, or the
+//! channel cannot be moved or ends first, the host closes the channel. A kernel that starts
+//! later finds its channel closed and gives the terminal back to the shell. Then:
+//!
+//! * A shell whose kernel marks the prompt when it cannot run (PowerShell,
+//!   [`KernelChannel::prompt`]) continues at Prompt level (`engine_prompt.rs`): the session
+//!   waits for the shell's first prompt marker, and a prompt marker that arrives while the
+//!   kernel is still starting means the kernel did not start (it is a downgrade only: Prompt
+//!   level verifies nothing). If no prompt comes in time either, Raw level as below.
+//! * Otherwise the session continues at Raw level as the launch's fallback run (host.md
+//!   "Fallback to Raw level"): `kernel_hello` says Raw, then `run_started` for that run, with the
+//!   screen as it is (the rows on it belong to the run; lines that scrolled off before stay
+//!   start-up output); no daemon message is needed.
 //!
 //! **Runs.** `submit_run` → K-0 `run` with a fresh single-use token (only while the kernel is
 //! ready and no run is in progress). The run's boundaries are its markers with that token,
@@ -76,7 +85,7 @@ use console_domain::kernel::KernelLevel;
 use console_domain::limits::{MAX_COMPLETION_DEADLINE_MS, MAX_COMPLETION_ITEMS};
 use console_domain::run::RunStatus;
 use console_kernel::message::PROTOCOL;
-use console_kernel::{HostMessage, Marker, MessageError, ShellMessage, Token};
+use console_kernel::{HostMessage, Marker, MessageError, PromptMarkers, ShellMessage, Token};
 use console_protocol::host::{CompletionQuery, CompletionReply, HostEvent, Submission};
 use console_terminal::VtScreen;
 
@@ -105,6 +114,9 @@ pub struct KernelChannel {
     /// an inherited handle stays inheritable in the shell. POSIX kernels close their channel
     /// descriptors for every program they start instead.
     pub rebind: bool,
+    /// The shell's prompt markers when its kernel cannot run (`console_kernel::BootstrapPlan::
+    /// prompt`): the session then continues at Prompt level. `None`: at Raw level.
+    pub prompt: Option<PromptMarkers>,
 }
 
 /// Where a Full-level kernel is in its start.
@@ -176,6 +188,8 @@ struct Question {
 pub(super) struct Full {
     init: Token,
     rebind: bool,
+    /// The shell's prompt markers when the kernel cannot run (see [`KernelChannel::prompt`]).
+    prompt: Option<PromptMarkers>,
     phase: Phase,
     /// The `hello` message, with the kernel's process id if it gave one.
     hello: Option<Option<u32>>,
@@ -184,8 +198,9 @@ pub(super) struct Full {
     hello_marker: bool,
     /// The directory of the first `ready`.
     ready: Option<String>,
-    /// The wait for the kernel to become ready.
-    start: Countdown,
+    /// The wait for the kernel to become ready (while starting: only for a launch with a
+    /// fallback run; while moving to its second channel: always).
+    start: Option<Countdown>,
     run: Option<Run>,
     /// Since when the kernel waits for requests: its `ready` after the last run line arrived
     /// (on the driver's monotonic clock, as of the last tick). `None` while a run is handed.
@@ -311,16 +326,17 @@ fn kernel_reply(question: &Question, replaced: &str, items: Vec<String>) -> Comp
 }
 
 impl Full {
-    fn new(init: Token, rebind: bool, hello_timeout: Duration) -> Self {
+    fn new(init: Token, channel: KernelChannel, hello_timeout: Option<Duration>) -> Self {
         Self {
             init,
-            rebind,
+            rebind: channel.rebind,
+            prompt: channel.prompt,
             phase: Phase::Starting,
             hello: None,
             capabilities: Vec::new(),
             hello_marker: false,
             ready: None,
-            start: Countdown::new(hello_timeout),
+            start: hello_timeout.map(Countdown::new),
             run: None,
             idle: None,
             warmed: false,
@@ -358,9 +374,16 @@ impl Full {
         self.run.as_ref().is_some_and(|run| run.end.is_some() && run.finished.is_none())
     }
 
+    /// The shell's prompt markers, for a kernel that has not started and whose shell continues
+    /// at Prompt level without it.
+    pub(super) fn prompt_fallback(&self) -> Option<PromptMarkers> {
+        self.prompt.filter(|_| self.phase != Phase::Ready)
+    }
+
     /// When the waits of this kernel end, while they count.
     pub(super) fn deadlines(&self) -> Vec<Option<Duration>> {
-        let start = (self.phase != Phase::Ready).then(|| self.start.deadline()).flatten();
+        let start = self.start.as_ref().filter(|_| self.phase != Phase::Ready);
+        let start = start.and_then(Countdown::deadline);
         let finished = self.run.as_ref().filter(|_| self.awaiting_finished());
         let finished = finished.and_then(|run| run.wait.deadline());
         vec![start, finished, self.warm_up_due(), self.question_due()]
@@ -478,6 +501,8 @@ impl Full {
                 run.wait = Countdown::new(FINISHED_WAIT);
                 Some(Boundary::End)
             }
+            // Prompt level's markers make no boundary of a Full-level kernel.
+            Marker::Prompt { .. } | Marker::Input | Marker::Execute => None,
         }
     }
 
@@ -519,17 +544,29 @@ impl<S: VtScreen> Engine<S> {
                 return;
             }
         }
-        self.mode = Mode::Full(Box::new(Full::new(init, channel.rebind, self.hello_timeout)));
+        let wait = self.fallback_run.is_some().then_some(self.hello_timeout);
+        self.mode = Mode::Full(Box::new(Full::new(init, channel, wait)));
     }
 
     /// The integration did not start (spec §4.2; host.md "Fallback to Raw level"): the host
-    /// closes the channel and the session continues at Raw level as the launch's fallback run,
-    /// which the host starts itself: `kernel_hello` Raw, then `run_started`. A launch without a
-    /// fallback run never falls back: the kernel stays without a level (its output stays
-    /// start-up output) until the daemon ends it.
+    /// closes the channel. A Full-level kernel whose shell marks its prompt without it
+    /// continues at Prompt level; otherwise the session continues at Raw level as the launch's
+    /// fallback run, which the host starts itself: `kernel_hello` Raw, then `run_started`. A
+    /// launch without a fallback run never falls back to Raw level: the kernel stays without a
+    /// level (its output stays start-up output) until the daemon ends it.
     pub(super) fn fall_back(&mut self, why: &'static str) {
-        self.mode = Mode::Raw(None);
         self.actions.push_back(Action::CloseChannel);
+        if let Mode::Full(full) = &self.mode
+            && let Some(markers) = full.prompt_fallback()
+        {
+            tracing::warn!(
+                why,
+                "the kernel's integration did not start; the session waits for the shell's prompt"
+            );
+            self.start_prompt(markers);
+            return;
+        }
+        self.mode = Mode::Raw(None);
         let Some(run) = self.fallback_run else {
             tracing::warn!(
                 why,
@@ -675,7 +712,7 @@ impl<S: VtScreen> Engine<S> {
             Readiness::Waiting => {}
             Readiness::Rebind(pid) => {
                 full.phase = Phase::Rebinding { sent: false };
-                full.start = Countdown::new(REBIND_TIMEOUT);
+                full.start = Some(Countdown::new(REBIND_TIMEOUT));
                 self.actions.push_back(Action::Rebind { pid });
             }
             Readiness::NoPid => {
@@ -885,15 +922,21 @@ impl<S: VtScreen> Engine<S> {
         Ok(())
     }
 
-    /// An OSC 7711 at its position: a boundary if it carries the right token at the right
-    /// point, otherwise removed (spec §4.3, §4.9).
-    pub(super) fn kernel_marker(&mut self, payload: &str) {
-        let boundary = match &mut self.mode {
-            Mode::Full(full) => Marker::parse_payload(payload.as_bytes())
-                .ok()
-                .and_then(|marker| full.boundary(marker)),
-            _ => None,
-        };
+    /// An OSC 7711 at its position, for a Full-level kernel: a boundary if it carries the right
+    /// token at the right point, otherwise removed (spec §4.3, §4.9). A prompt marker while the
+    /// kernel starts, from a shell that marks its prompt when its kernel cannot run, says that
+    /// the kernel did not start: the session continues at Prompt level from this prompt.
+    pub(super) fn full_marker(&mut self, marker: Option<Marker>) {
+        let Mode::Full(full) = &mut self.mode else { return };
+        if matches!(marker, Some(Marker::Prompt { .. }))
+            && full.phase == Phase::Starting
+            && full.prompt_fallback().is_some()
+        {
+            self.fall_back("the shell drew its prompt: its kernel did not start");
+            self.prompt_marker(marker);
+            return;
+        }
+        let boundary = marker.and_then(|marker| full.boundary(marker));
         match boundary {
             None => tracing::debug!("a kernel marker that is no boundary was removed"),
             Some(Boundary::Hello) => {
@@ -1008,16 +1051,16 @@ impl<S: VtScreen> Engine<S> {
         self.question_expired(now);
         self.warm_up(now);
         let Mode::Full(full) = &mut self.mode else { return };
-        let give_up = match full.phase {
-            Phase::Starting => {
-                full.start.update(now, taking);
-                full.start.expired(now).then_some("no hello from the kernel in time")
+        let give_up = match (full.phase, full.start.as_mut()) {
+            (Phase::Starting, Some(start)) => {
+                start.update(now, taking);
+                start.expired(now).then_some("no hello from the kernel in time")
             }
-            Phase::Rebinding { .. } => {
-                full.start.update(now, true);
-                full.start.expired(now).then_some("the kernel did not move to its new channel")
+            (Phase::Rebinding { .. }, Some(start)) => {
+                start.update(now, true);
+                start.expired(now).then_some("the kernel did not move to its new channel")
             }
-            Phase::Ready => None,
+            (Phase::Starting | Phase::Rebinding { .. } | Phase::Ready, _) => None,
         };
         let mut late = false;
         if let Some(run) = full.run.as_mut()

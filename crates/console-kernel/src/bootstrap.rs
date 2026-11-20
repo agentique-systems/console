@@ -356,8 +356,9 @@ pub fn integration_version() -> String {
 }
 
 /// The PowerShell kernel as the inline `-Command` text for Windows (`windows`) or POSIX: the
-/// script without its comment lines and blank lines (the command line of a Windows process
-/// holds at most 32,767 characters), and without the other platform's sections (`# [windows]`,
+/// script without its comment lines, blank lines, and indentation (the command line of a Windows
+/// process holds at most 32,767 characters; the script has no string that spans lines, so no
+/// leading blank is part of one), and without the other platform's sections (`# [windows]`,
 /// `# [posix]`, up to `# [all]`), so that neither text carries code it never runs.
 pub fn powershell_text(windows: bool) -> String {
     let mut text = String::with_capacity(POWERSHELL.len());
@@ -373,7 +374,7 @@ pub fn powershell_text(windows: bool) -> String {
         if !keep || code.is_empty() || code.starts_with('#') {
             continue;
         }
-        text.push_str(line);
+        text.push_str(code);
         text.push('\n');
     }
     text
@@ -475,6 +476,17 @@ mod tests {
         }
     }
 
+    /// The inline text drops indentation, which is safe only while no string of the script
+    /// spans lines: every code line closes the single-quoted strings it opens, and there are no
+    /// here-strings (the script has no double quote at all).
+    #[test]
+    fn no_string_of_the_powershell_kernel_spans_lines() {
+        assert!(!POWERSHELL.contains("@'") && !POWERSHELL.contains('"'));
+        for line in POWERSHELL.lines().filter(|line| !line.trim_start().starts_with('#')) {
+            assert_eq!(line.matches('\'').count() % 2, 0, "{line}");
+        }
+    }
+
     #[test]
     fn the_inline_text_is_plain_and_fits_a_command_line() {
         for windows in [true, false] {
@@ -484,6 +496,7 @@ mod tests {
             assert!(!text.contains('\r'));
             assert!(text.lines().all(|line| !line.trim_start().starts_with('#')));
             assert!(text.len() < 16 * 1024, "{} characters", text.len());
+            assert!(text.lines().all(|line| !line.starts_with([' ', '\t'])), "no indentation");
             assert!(
                 text.contains("PSConsoleHostReadLine")
                     && text.contains("AnonymousPipeClientStream")

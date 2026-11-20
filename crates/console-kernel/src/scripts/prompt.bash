@@ -13,7 +13,8 @@
 #   B                   at the end of PS1: what follows is the echo of typed text
 #   C                   first in PS0, once readline has accepted a line: it executes from here
 #
-# and the directory as OSC 9;9 (a Windows path) right after A.
+# and the directory as OSC 9;9 (a Windows path from cygpath, which runs only after the
+# directory changed) right after A.
 #
 # Console starts bash as `bash --rcfile <this file> -i`; bash reads this file instead of
 # ~/.bashrc. It loads the user's startup files as bash would (a login shell's when
@@ -32,6 +33,9 @@ __ck_login=${CONSOLE_KERNEL_LOGIN-}
 \builtin unset CONSOLE_KERNEL_LOGIN
 __ck_status=0
 __ck_input='\[\e]7711;B\e\\\]'
+# The directory as a Windows path, and the $PWD it is for: cygpath runs only after a cd.
+__ck_dir=
+__ck_dir_of=
 
 # First in PROMPT_COMMAND: keeps the status of the line before, and gives it back as $? to the
 # user's own entries (not under errexit, where a failing status would end the shell).
@@ -43,7 +47,7 @@ __ck_first() {
 # Last in PROMPT_COMMAND: drops terminal input nobody read, writes the prompt marker and the
 # directory, and makes PS1 end with the input marker.
 __ck_last() {
-  \builtin local - LC_ALL=C junk status discarded=0 rest= dir=
+  \builtin local - LC_ALL=C junk status discarded=0
   \builtin set +u
   while :; do
     junk=
@@ -52,18 +56,12 @@ __ck_last() {
     discarded=$(( discarded + ${#junk} ))
     (( status == 0 )) || \builtin break
   done
-  case $PWD in
-    /cygdrive/[a-zA-Z] | /cygdrive/[a-zA-Z]/*) rest=${PWD#/cygdrive} ;;
-    /[a-zA-Z] | /[a-zA-Z]/*) rest=$PWD ;;
-  esac
-  if [[ -n $rest ]]; then
-    dir=${rest:1:1}
-    dir="${dir^}:${rest:2}"
-    dir=${dir//\//\\}
-    if (( ${#dir} == 2 )); then dir+='\'; fi
+  if [[ $PWD != "$__ck_dir_of" ]]; then
+    __ck_dir_of=$PWD
+    __ck_dir=$(\builtin command cygpath -w -- "$PWD" 2>/dev/null) || __ck_dir=
   fi
   \builtin printf '\033]7711;A;%s;%s\033\\' "$__ck_status" "$discarded"
-  if [[ -n $dir ]]; then \builtin printf '\033]9;9;%s\033\\' "$dir"; fi
+  if [[ -n $__ck_dir ]]; then \builtin printf '\033]9;9;%s\033\\' "$__ck_dir"; fi
   case $PS1 in
     *"$__ck_input") ;;
     *) PS1=$PS1$__ck_input ;;
