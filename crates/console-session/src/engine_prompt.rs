@@ -59,7 +59,7 @@
 //! once the prompt counts), and `run_finished` follows when that prompt counts, with its
 //! directory: `Interrupted` if the host interrupted the run (spec §4.4 item 5: the host
 //! decides), or wrote a Ctrl-C key into it and a Ctrl-C ended it (`CtrlC`: the status says so,
-//! or, unknown, the run ended within a second of that key); `Unknown` if the shell never showed
+//! or the run ended within a second of that key with no other key after it); `Unknown` if the shell never showed
 //! that it took the run (no `C` from bash, no
 //! echo from cmd or PowerShell) or reports no status (cmd, spec §3.4); else the status of the
 //! prompt marker. A run whose echo has not come when the shell sits quiet at its prompt ends
