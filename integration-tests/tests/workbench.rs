@@ -565,7 +565,7 @@ fn restart_after_exit() -> anyhow::Result<()> {
     let dir = tempfile::Builder::new().prefix("scenario-m-").tempdir()?;
     let dir_path = dir.path().to_string_lossy().into_owned();
     let dir_name = dir.path().file_name().context("a name")?.to_string_lossy().into_owned();
-    with_notebook("wbrestart", launch, |harness, seeded| {
+    with_notebook("wbrstart", launch, |harness, seeded| {
         let client = harness.restart()?;
         let first = start_kernel(&client, seeded.surface)?;
         let ready =
