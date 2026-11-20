@@ -10,6 +10,18 @@ Exit criteria met (report: `docs/progress/m0-exit.md`): every spike has a result
 Server 2025 machine followed the README unmodified through clone, build, `cargo xtask ci`, and a
 dev instance (M0-24). Items carried into M1 are listed in the exit report.
 
+## Trial build 1 (2026-11-20)
+
+`%LOCALAPPDATA%\console-dev	ry61120-054030-a5b1\` — release build of main at 4fae894,
+built by `xtask remote try` (fresh builder, no compile cache; manifest through SSM; 6 files
+verified; not started). What it does: a PowerShell 7 notebook — commands become cells with
+status, exit code, duration, cwd; finished output laid out at the window's width; interactive
+programs (Python, Neovim, ping) run live in the cell and take keys; Escape returns to the editor;
+Tab completion and history (Up/Down, Ctrl+R) in the editor; closing and reopening the window
+keeps the kernel, the cells, and the draft. Known gaps: Ctrl+C in a live cell shows Failed
+(0xC000013A) instead of Interrupted (fixed in M1-10, not in this build); Git Bash and cmd come
+with M1-10; one window, one pane, no sidebar yet (M2). Start line and stop line: README.txt there.
+
 ## M1 planned (2026-11-19)
 
 Plan: `docs/progress/m1-plan.md` (11 work packages, three phases, three trial builds). The
