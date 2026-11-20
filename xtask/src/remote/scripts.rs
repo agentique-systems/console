@@ -337,7 +337,7 @@ fn python_args() -> Vec<String> {
 /// at a time, as SYSTEM in the background (see "Hydration at boot"): what a shell starts first
 /// (Windows PowerShell, its engine assembly, PSReadLine, PowerShell 7), the Rust toolchain, Git
 /// (with Git Bash), Neovim, Python, and last the other Windows PowerShell modules (the largest
-/// and least used tree: on the builders 689 MiB, most of it the AWS Tools for PowerShell).
+/// and least used tree: 689 MiB in 4,019 files on the builders).
 /// Only trees console-runner cannot write: the bake checks each one and leaves out one it could
 /// (none is expected).
 pub fn hydrate_trees() -> Vec<String> {
@@ -360,8 +360,9 @@ pub fn hydrate_trees() -> Vec<String> {
 }
 
 /// How many trees the hydration reads at once. Each reader waits for the network fetch of one
-/// block at a time; several at once give a new volume more throughput (four readers took
-/// 440 s for the trees on a new builder).
+/// block at a time, so several overlap their waits; on new builders four and six readers
+/// reached about the same total rate (a few MiB/s, shared with the run's own first reads), and
+/// the order of [`hydrate_trees`] decides what is ready first.
 pub const HYDRATE_READERS: u32 = 6;
 
 /// A desktop job saves a screenshot of the desktop this often (seconds), when it changed.

@@ -235,12 +235,13 @@ status. The timeout bounds both commands together.
   reads, once and in the background, six trees at a time, in this order: what a shell starts
   first (Windows PowerShell, its engine assembly in the GAC, PSReadLine, PowerShell 7), the
   Rust toolchain (`C:\rust\rustup`, `C:\rust\cargo\bin`), Git (with Git Bash), Neovim,
-  Python, and last the rest of `Program Files\WindowsPowerShell` (689 MiB, most of it the AWS
-  Tools for PowerShell). On a new builder the first start of PowerShell 7 then took 2 s. It
-  only reads (it writes
-  nothing but its log), follows no link, and reads only trees the bake checked, entry by entry,
-  that `console-runner` cannot write (one it could is left out, with a note in the bake log; not
-  the cargo caches, which the user writes). No run waits for it; its log is
+  Python, and last the rest of `Program Files\WindowsPowerShell` (689 MiB in 4,019 files, the
+  largest tree). On a new builder PSReadLine was read 105 s after boot, PowerShell 7 377 s,
+  the toolchain 306 s, and the first start of PowerShell 7 took 2.0 to 2.6 s; the volume gives
+  a few MiB/s, so the rest takes longer (Git was not done 660 s after boot). It only reads (it
+  writes nothing but its log), follows no link, and reads only trees the bake checked, entry
+  by entry, that `console-runner` cannot write (one it could is left out, with a note in the
+  bake log; not the cargo caches, which the user writes). No run waits for it; its log is
   `C:\console\hydrate.log` (per tree: files, MiB, seconds, and when it finished after boot),
   which runs may read.
 - **JUnit.** If the checkout's `.config/nextest.toml` has no `junit` setting, the job adds
