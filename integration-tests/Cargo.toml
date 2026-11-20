@@ -68,5 +68,11 @@ harness = false
 name = "full_kernels"
 harness = false
 
+# Spec §18 Scenarios A, C, D, E, F (and G with Git Bash) through the daemon, real session hosts,
+# and real programs (git, nvim, python, ping). Needs `console-host` like `kernels`.
+[[test]]
+name = "scenarios_m1"
+harness = false
+
 [lints]
 workspace = true
