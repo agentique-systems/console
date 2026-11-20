@@ -161,7 +161,9 @@ impl Follower {
                     ensure!(notice.reason == UnsubscribedReason::Finished, "{notice:?}");
                 }
             }
-            StreamMessage::KernelSession(_) => {}
+            StreamMessage::KernelSession(_)
+            | StreamMessage::Clipboard(_)
+            | StreamMessage::ClipboardSettled(_) => {}
         }
         Ok(())
     }
@@ -217,7 +219,15 @@ pub fn ctrl(c: char) -> InputEvent {
 }
 
 fn key(key: Key, modifiers: Modifiers, text: String) -> InputEvent {
-    InputEvent::Key(KeyEvent { key, action: KeyAction::Press, modifiers, text, physical: None })
+    InputEvent::Key(KeyEvent {
+        key,
+        action: KeyAction::Press,
+        modifiers,
+        text,
+        physical: None,
+        shifted: None,
+        windows_vk: None,
+    })
 }
 
 /// Types `text` into `run` one key at a time: a character key per character, Enter for `\n`.

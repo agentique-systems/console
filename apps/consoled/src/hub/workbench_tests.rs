@@ -94,6 +94,8 @@ impl Fixture {
         while let Ok(report) = self.reports.try_recv() {
             match report {
                 Done::Effects(effects) => self.hub.execute(effects),
+                // No budget is reached by these tests' output.
+                Done::Pruned(_) => {}
                 Done::Failed(why) => panic!("the store failed: {why}"),
             }
         }
