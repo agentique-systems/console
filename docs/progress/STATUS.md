@@ -169,6 +169,12 @@ Facts for every brief:
    stuck completion needs the kernel ended". These relax §4.9 for cmd, so they need your
    approval.
 5. M-02/M-03 on a GPU instance (plan decision 5): asked at M1 exit with the EC2-desktop numbers.
+6. Spec §10.2/§10.3 wording for the flood speed-up (M2-11, ADR-114, under review): output
+   credit returns when lines are written to their chunk file (acknowledgement still only after
+   the commit, so durability is unchanged); chunk files are appended in place and only new
+   chunks are published by rename; the daemon's 1 MB tail means "not yet written". Default
+   meanwhile: build and measure it behind the ADR (Proposed), and change the spec text only
+   with your approval.
 
 **Resolved 2026-11-18:** the human approved questions 1–3 below as proposed (spec
 clarifications adopted → spec v2.1 by M0-15; Git Bash at Prompt level and fish pending go into
