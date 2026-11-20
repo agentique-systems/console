@@ -55,7 +55,7 @@ local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
 ## Trial build (current): 3 (2026-11-20)
 
-`%LOCALAPPDATA%\console-dev	ry61120-223228-f047\` (main f6cb5cd, release build on its own
+`%LOCALAPPDATA%\console-dev\try\20261120-223228-f047\` (main f6cb5cd, release build on its own
 builder, 6 files verified; start line and stop line in its README.txt). New since trial 2: the
 workbench (sidebar of workspaces and views, split panes with resize, several notebooks with any
 detected shell, lifecycle dialogs, restart kernel), find (Ctrl+F / Ctrl+Shift+F), the clipboard
