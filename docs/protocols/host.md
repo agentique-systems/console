@@ -124,9 +124,14 @@ within a frame).
 
 **The way out of a completion that never ends** is `interrupt` of the held run: the host
 interrupts the kernel's completion (Ctrl-C to the kernel) and withdraws the run, which is never
-given to the kernel and ends `INTERRUPTED` with `run_finished` and no `run_started`. The next
-`submit_run` goes to the kernel once it is idle again; ending the kernel remains for a kernel
-that ignores the interrupt.
+given to the kernel and ends `INTERRUPTED` with `run_finished` and no `run_started`. The kernel
+tells the host it is idle again either with a `completions` for that `req` (an empty one after
+an interrupt) or with K-0 `ready` (bash's completion functions see the Ctrl-C and return to the
+loop, which sends `ready`); the host treats either as the end of that completion, and the next
+`submit_run` goes to the kernel then. PowerShell cannot stop a running `TabExpansion2` (its
+console host stops no pipeline inside `PSConsoleHostReadLine`): there the completion runs to its
+end and answers late (dropped by `req`), and a completion that never ends needs `terminate` or
+`kill`.
 
 ## Fallback to Raw level (1.1)
 
@@ -135,19 +140,28 @@ broken profile), the session continues at Raw level: the whole session is one li
 
 - **The daemon names the run in advance.** Every `launch` of a Full or Prompt kernel on a 1.1
   connection carries `raw_run`: the kernel's fallback run, which the daemon allocates with the
-  launch and keeps with the kernel session's record (`KernelSession::with_fallback_run`,
-  restored by `KernelSession::restore`). A Raw `launch` names its one run as before. A `launch`
-  without `raw_run` (and every launch to a 1.0 host, whose launch rule refuses `raw_run` for
-  Full and Prompt) never falls back this way.
+  launch and **records durably with the kernel session before it sends `launch`**
+  (`KernelSessionInfo.fallback_run`, `KernelSession::with_fallback_run`; restored by
+  `KernelSession::restore`), so a restarted daemon recognises the run. A Raw `launch` names its
+  one run as before. `host::launch_command` builds the `launch`: it names a fallback run only
+  where `host::supports_fallback` (a 1.0 host's launch rule refuses `raw_run` for Full and
+  Prompt); a launch without one never falls back this way.
 - **The host falls back by itself.** It sends `kernel_hello` with level RAW, then `run_started`
   for the fallback run, with no daemon message in between, so it works while no daemon is
   connected. The output after the fallback point belongs to that run; the startup output
   before it stays startup output. The run gets no `run_finished`: it ends with the kernel
   (`kernel_exited`). `status.run` names it from then on, like any handed-over run.
+- **A daemon below 1.1 does not adopt a host that has fallen back:** it could not read
+  `kernel_hello` RAW. A host that has fallen back accepts only a `hello_ack` of 1.1 or later
+  and treats any other like one of a version it does not speak (the connection is closed, the
+  current one keeps the session).
 - **The daemon** applies `Hello(Raw)` to the kernel session, which is then `Busy` with the
-  fallback run without a dispatch; the commands queued meanwhile cannot run there and are
-  withdrawn (`KernelSession::apply` returns them). It creates the run's record when it handles
-  the fallback; `submit_run` never names the fallback run.
+  fallback run without a dispatch (`Applied::FellBack`). The commands queued meanwhile cannot run
+  there: they are **withdrawn**, which means exactly what it means for the queued runs of an
+  ended session (`Termination::never_started`): each ends `INTERRUPTED` without starting, and
+  nothing re-executes it. The daemon creates the fallback run's record when it handles the
+  fallback; `submit_run` never names it. The fallback run is not a command: it has empty text
+  and no entry in Console's history (like the run of a Raw launch).
 ## Interrupt and input
 
 `interrupt` is **not ordered with input**. Input is written to the pseudoterminal in order, as

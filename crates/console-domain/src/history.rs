@@ -1,7 +1,9 @@
 //! Console's command history (spec §3.3, §4.8): every command submitted to any surface,
 //! searchable and filterable by workspace, directory, and text.
 //!
-//! One [`HistoryEntry`] exists per run: running a cell again adds an entry. Entries are kept by
+//! One [`HistoryEntry`] exists per run of a submitted command: running a cell again adds an
+//! entry. The run of a Raw kernel (a Raw launch's one run, or the fallback run of a kernel whose
+//! integration did not come up, spec §4.2) is no command and has none. Entries are kept by
 //! the daemon (spec §2.2) within the store's retention (spec §10.5); the kernel adds each run's
 //! text to the shell's own history itself (spec §4.8). [`HistoryQuery::matches`] defines what a
 //! query selects, and [`comes_after`] where a page continues, so that the daemon's store and any

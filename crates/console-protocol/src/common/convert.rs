@@ -575,6 +575,7 @@ impl TryFrom<&KernelSessionInfo> for pb::KernelSessionInfo {
             state: Some(info.state.into()),
             size: Some(info.size.into()),
             cwd: path_to_wire(info.cwd.as_ref())?,
+            fallback_run: optional_id_bytes(info.fallback_run),
         })
     }
 }
@@ -591,6 +592,7 @@ impl TryFrom<pb::KernelSessionInfo> for KernelSessionInfo {
             state: required("state", info.state)?.try_into()?,
             size: required("size", info.size)?.try_into()?,
             cwd: optional_path(info.cwd)?,
+            fallback_run: optional_id("fallback_run", &info.fallback_run)?,
         })
     }
 }

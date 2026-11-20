@@ -295,17 +295,32 @@ pub enum KernelEvent {
     Lost(LostReason),
 }
 
-/// The runs a kernel session can no longer execute: what it left behind when it reached a final
-/// state, or, after a fallback to Raw level (`Hello(Raw)`), the queued runs a Raw kernel cannot
-/// run (the session itself lives on; see [`KernelSession::state`]).
+/// What a kernel session left behind when it reached a final state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Termination {
     /// The run that was executing. It ends as `Interrupted` unless its end was observed
     /// (spec §4.5 rule 3).
     pub run_in_progress: Option<RunId>,
-    /// Queued runs that never started, in submission order. Nothing re-executes them
-    /// (spec §3.6 "No hidden replay").
+    /// Queued runs that never started, in submission order. They end `Interrupted` without
+    /// starting; nothing re-executes them (spec §3.6 "No hidden replay").
     pub never_started: Vec<RunId>,
+}
+
+/// What a lifecycle event ([`KernelSession::apply`]) leaves the daemon to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    /// Nothing beyond the new state.
+    Continued,
+    /// Integration fell back to Raw level (`Hello(Raw)`, spec §4.2): the session lives on,
+    /// executing its fallback run. `withdrawn` are the queued runs, in submission order, which a
+    /// Raw kernel cannot run: like [`Termination::never_started`] they end `Interrupted` without
+    /// starting, and nothing re-executes them.
+    FellBack {
+        /// The queued runs that can no longer run.
+        withdrawn: Vec<RunId>,
+    },
+    /// The session reached a final state.
+    Ended(Termination),
 }
 
 /// A kernel session operation that is not valid now. The session is unchanged.
@@ -386,6 +401,10 @@ pub struct KernelSessionInfo {
     pub size: TerminalSize,
     /// The last working directory the kernel reported (spec §10.4).
     pub cwd: Option<EnvPath>,
+    /// The run a Full or Prompt kernel becomes if its integration does not come up, or became
+    /// when it did (spec §4.2; [`KernelSession::with_fallback_run`]). Part of the session's
+    /// record, so a restarted daemon recognises the run.
+    pub fallback_run: Option<RunId>,
 }
 
 impl KernelSession {
@@ -440,9 +459,9 @@ impl KernelSession {
     /// restart or a reboot (spec §10.4): `info` as stored (state, level in effect, size, last
     /// working directory), the runs that started (`runs_started`, the last execution number
     /// handed out), whether the run in progress (`info.state.run()`) reported its start (its
-    /// run record is no longer queued), the queued runs in submission order, and the fallback
-    /// run ([`KernelSession::with_fallback_run`]), so that a restarted daemon recognises that run
-    /// when the host reports it.
+    /// run record is no longer queued), and the queued runs in submission order. The fallback
+    /// run ([`KernelSession::with_fallback_run`]) is part of `info`, so that a restarted daemon
+    /// recognises that run when the host reports it.
     ///
     /// None of the rules for a new session apply ([`KernelSession::new`] starts in `Starting` at
     /// the requested level, with no runs): state, level, counts, and queue are taken as stored,
@@ -469,10 +488,9 @@ impl KernelSession {
         runs_started: u64,
         current_started: bool,
         queued: impl IntoIterator<Item = RunId>,
-        fallback_run: Option<RunId>,
     ) -> Result<KernelSession, KernelError> {
         use KernelError::Inconsistent;
-        let KernelSessionInfo { id, surface, launch, level, state, size, cwd } = info;
+        let KernelSessionInfo { id, surface, launch, level, state, size, cwd, fallback_run } = info;
         let queue: VecDeque<RunId> = queued.into_iter().collect();
         // The level in effect decides: a kernel that fell back to Raw is a Raw kernel.
         let raw = level == KernelLevel::Raw;
@@ -631,6 +649,7 @@ impl KernelSession {
             state: self.state,
             size: self.size,
             cwd: self.cwd.clone(),
+            fallback_run: self.fallback_run,
         }
     }
 
@@ -722,12 +741,12 @@ impl KernelSession {
         self.size = size;
     }
 
-    /// Applies a lifecycle event. Returns the runs the session can no longer execute: on a final
-    /// state, the run in progress and the queued runs; on a fallback to Raw level (`Hello(Raw)`,
-    /// valid only with a [fallback run](KernelSession::with_fallback_run)), the queued runs, which
-    /// the daemon withdraws, while the session goes on `Busy` with its fallback run. On error the
-    /// session is unchanged.
-    pub fn apply(&mut self, event: KernelEvent) -> Result<Option<Termination>, KernelError> {
+    /// Applies a lifecycle event and says what is left to do ([`Applied`]): on a final state the
+    /// run in progress and the queued runs ([`Applied::Ended`]); on a fallback to Raw level
+    /// (`Hello(Raw)`, valid only with a [fallback run](KernelSession::with_fallback_run)) the
+    /// queued runs, withdrawn while the session goes on `Busy` with its fallback run
+    /// ([`Applied::FellBack`]). On error the session is unchanged.
+    pub fn apply(&mut self, event: KernelEvent) -> Result<Applied, KernelError> {
         use KernelState as S;
         let next = match (self.state, event) {
             (S::Starting, KernelEvent::Hello(level)) => {
@@ -742,22 +761,22 @@ impl KernelSession {
                     // Integration did not come up (spec §4.2): the kernel is its fallback run,
                     // which the session host started itself (no dispatch); like a Raw launch it is
                     // ready once that run reports its start. Queued commands cannot run in it.
-                    let never_started = self.queue.drain(..).collect();
+                    let withdrawn = self.queue.drain(..).collect();
                     self.state = S::Busy(run);
                     self.current_started = false;
-                    return Ok(Some(Termination { run_in_progress: None, never_started }));
+                    return Ok(Applied::FellBack { withdrawn });
                 }
                 self.state = S::Idle;
                 self.ready = true;
-                return Ok(None);
+                return Ok(Applied::Continued);
             }
             (S::Starting | S::Idle, KernelEvent::EndRequested) => {
                 self.state = S::Ending(None);
-                return Ok(None);
+                return Ok(Applied::Continued);
             }
             (S::Busy(run), KernelEvent::EndRequested) => {
                 self.state = S::Ending(Some(run));
-                return Ok(None);
+                return Ok(Applied::Continued);
             }
             // The kernel never got going: a Full or Prompt kernel before `Hello`, a Raw kernel
             // before its one run started, also when an end was requested meanwhile.
@@ -774,7 +793,7 @@ impl KernelSession {
         };
         self.state = next;
         self.current_started = false;
-        Ok(Some(termination))
+        Ok(Applied::Ended(termination))
     }
 }
 

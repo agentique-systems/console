@@ -110,7 +110,9 @@ be stopped in its completion code by waiting, so a run submitted meanwhile waits
 host until the kernel has answered, then runs: the UI never waits for a slow completion, and no
 run is dropped, reordered, or run twice. **`interrupt_run` on such a held run** is the way out
 of a completion that never ends: the host interrupts the kernel's completion (Ctrl-C), and the
-run ends `INTERRUPTED` without starting (it was never given to the kernel).
+run ends `INTERRUPTED` without starting (it was never given to the kernel). PowerShell cannot
+stop a running completion: there it runs to its end, and one that never ends needs *End kernel*
+(`host.md` "Completion").
 
 **History** (spec §3.3; 2.1). `query_history(workspace?, directory?, text?, after, limit)`
 answers `history`: pages of entries, one per command submitted to a surface that exists and is
