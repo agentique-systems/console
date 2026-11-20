@@ -1,13 +1,16 @@
 //! Program-controlled text from the terminal stream (spec §5.6, §12.1, §12.2;
-//! `docs/protocols/host.md` "Program-controlled text"): the title of a live cell (OSC 0, OSC 2)
-//! and the working directory a program reports (OSC 7, OSC 9;9).
+//! `docs/protocols/host.md` "Program-controlled text"): the title of a live cell (OSC 0, OSC 2),
+//! the working directory a program reports (OSC 7, OSC 9;9), and what a program asks of the
+//! clipboard (OSC 52).
 //!
 //! Everything here comes from the programs in the session and is untrusted. A title is
 //! sanitized (control characters removed, at most 1,024 characters,
 //! [`console_domain::limits::sanitize_title`]); a directory that is not a valid absolute path of
 //! this machine ([`EnvPath::validate`]) is dropped and stays unknown. Both are for display only
 //! (spec §4.10): neither ever changes the kernel's own working directory, which the kernel
-//! reports over its channel, and neither can trigger anything (spec §4.9, §12.2).
+//! reports over its channel, and neither can trigger anything (spec §4.9, §12.2). A clipboard
+//! read is never answered; a clipboard write is decoded and bounded here and goes to the user
+//! as a request (spec §12.2, `engine.rs`).
 
 use std::path::PathBuf;
 
@@ -16,8 +19,110 @@ use console_domain::limits::sanitize_title;
 
 /// The OSC numbers the session engine takes out of the stream besides the ones its scanner
 /// always takes (OSC 7, OSC 133, the Console-private OSC 7711, APC): titles (0, 2) and the
-/// `9;9` working directory of Windows programs (9).
+/// `9;9` working directory of Windows programs (9). [`CLIPBOARD_OSC`] is taken out too, with a
+/// limit of its own ([`CLIPBOARD_OSC_LIMIT`]).
 pub const EXTRA_OSC: &[u32] = &[0, 2, 9];
+
+/// The clipboard OSC (spec §5.6).
+pub const CLIPBOARD_OSC: u32 = 52;
+
+/// Longest OSC 52 payload (selections, `;`, base64 data) the engine takes out of the stream in
+/// bytes: spec §12.2's limit for OSC strings, 1 MiB. A longer one is dropped whole by the
+/// scanner, and its bytes never reach the emulator.
+pub const CLIPBOARD_OSC_LIMIT: usize = 1 << 20;
+
+/// Longest clipboard text a write request carries, in bytes of UTF-8. A write whose decoded
+/// text is longer is dropped without being decoded: a request then fits one host protocol frame
+/// with room to spare.
+pub const MAX_CLIPBOARD_TEXT: usize = 768 * 1024;
+
+/// What a program asked of the clipboard with OSC 52 (spec §5.6, §12.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Clipboard {
+    /// `OSC 52 ; Pc ; ?`: a read. Denied always; nothing is ever answered.
+    Read,
+    /// A write, which needs the user's consent.
+    Write(ClipboardWrite),
+}
+
+/// A clipboard write a program asked for (OSC 52), decoded and bounded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardWrite {
+    /// The program named the clipboard (`c`, or `s`, or no selection at all).
+    pub clipboard: bool,
+    /// The program named the primary selection (`p`), which only X11 and Wayland have.
+    pub primary: bool,
+    /// The text: the base64 data decoded (UTF-8), control characters other than tab, line feed,
+    /// and carriage return removed (spec §12.2 "Paste"); at most [`MAX_CLIPBOARD_TEXT`] bytes.
+    /// Empty clears the selections named.
+    pub text: String,
+}
+
+/// The clipboard request of `OSC 52 ; payload`, or `None` when it is malformed, names no
+/// selection Console has (only the secondary selection or cut buffers), decodes to something
+/// other than UTF-8 text, or is longer than [`MAX_CLIPBOARD_TEXT`] once decoded. `payload` is
+/// the text after `52;`.
+#[must_use]
+pub fn clipboard(payload: &str) -> Option<Clipboard> {
+    let (selections, data) = payload.split_once(';')?;
+    // No selection means `s 0`: the selection, which Console holds in the clipboard.
+    let mut write =
+        ClipboardWrite { clipboard: selections.is_empty(), primary: false, text: String::new() };
+    for selection in selections.chars() {
+        match selection {
+            'c' | 's' => write.clipboard = true,
+            'p' => write.primary = true,
+            'q' | '0'..='7' => {}
+            _ => return None,
+        }
+    }
+    if !write.clipboard && !write.primary {
+        return None;
+    }
+    if data == "?" {
+        return Some(Clipboard::Read);
+    }
+    // The decoded length is known before decoding; nothing longer than the limit is decoded,
+    // and the text is the decoded bytes themselves, cleaned in place.
+    if data.trim_end_matches('=').len() / 4 * 3 > MAX_CLIPBOARD_TEXT {
+        return None;
+    }
+    let mut text = String::from_utf8(decode_base64(data)?).ok()?;
+    text.retain(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'));
+    (text.len() <= MAX_CLIPBOARD_TEXT).then(|| {
+        write.text = text;
+        Clipboard::Write(write)
+    })
+}
+
+/// Standard base64 (RFC 4648 §4), padding optional, nothing else allowed; `None` otherwise.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let data = text.trim_end_matches('=');
+    if text.len() - data.len() > 2 || data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len() / 4 * 3 + 2);
+    let (mut word, mut bits) = (0u32, 0u32);
+    for byte in data.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        word = (word << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            // The top bits of `word` above `bits + 8` are always zero here.
+            out.push((word >> bits) as u8);
+            word &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
 
 /// What an intercepted OSC reports that Console shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,5 +259,80 @@ mod tests {
         assert_eq!(report(9, "build done"), None);
         assert_eq!(report(9, "9;relative"), None);
         assert_eq!(report(133, "A"), None);
+        assert_eq!(report(52, "c;aGVsbG8="), None, "the clipboard is no report");
+    }
+
+    fn write(clipboard: bool, primary: bool, text: &str) -> Option<Clipboard> {
+        Some(Clipboard::Write(ClipboardWrite { clipboard, primary, text: text.to_owned() }))
+    }
+
+    #[test]
+    fn clipboard_writes_are_decoded() {
+        assert_eq!(clipboard("c;aGVsbG8="), write(true, false, "hello"));
+        assert_eq!(clipboard("c;aGVsbG8"), write(true, false, "hello"), "padding is optional");
+        assert_eq!(clipboard(";aGk="), write(true, false, "hi"), "no selection: the clipboard");
+        assert_eq!(clipboard("s0;aGk="), write(true, false, "hi"));
+        assert_eq!(clipboard("p;aGk="), write(false, true, "hi"));
+        assert_eq!(clipboard("pc;aGk="), write(true, true, "hi"));
+        assert_eq!(clipboard("c;"), write(true, false, ""), "empty data clears");
+        // RFC 4648 §10.
+        for (encoded, plain) in [
+            ("", ""),
+            ("Zg==", "f"),
+            ("Zm8=", "fo"),
+            ("Zm9v", "foo"),
+            ("Zm9vYg==", "foob"),
+            ("Zm9vYmE=", "fooba"),
+            ("Zm9vYmFy", "foobar"),
+        ] {
+            assert_eq!(clipboard(&format!("c;{encoded}")), write(true, false, plain), "{encoded}");
+        }
+        // UTF-8, and the digits `+` and `/`.
+        assert_eq!(clipboard("c;w6nml6U="), write(true, false, "é日"));
+        assert_eq!(clipboard("c;Pz8/fn5+"), write(true, false, "???~~~"));
+        assert_eq!(clipboard("c;+/8="), None, "0xFB 0xFF is not UTF-8");
+    }
+
+    #[test]
+    fn clipboard_text_keeps_tabs_and_line_breaks_only() {
+        // "a\tb\r\nc\x1b[201~d\x07e\u{9b}f"
+        let encoded = "YQliDQpjG1syMDF+ZAdlwptm";
+        assert_eq!(clipboard(&format!("c;{encoded}")), write(true, false, "a\tb\r\nc[201~def"));
+    }
+
+    #[test]
+    fn clipboard_reads_and_bad_requests() {
+        assert_eq!(clipboard("c;?"), Some(Clipboard::Read));
+        assert_eq!(clipboard(";?"), Some(Clipboard::Read));
+        assert_eq!(clipboard("p;?"), Some(Clipboard::Read));
+        for bad in [
+            "c",
+            "x;aGk=",
+            "C;aGk=",
+            "q;aGk=",
+            "07;aGk=",
+            "q;?",
+            "c;a",
+            "c;aGk===",
+            "c;a=Gk",
+            "c;aGk\u{fffd}",
+            "c;aG k=",
+            "c;??",
+        ] {
+            assert_eq!(clipboard(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn clipboard_writes_are_bounded() {
+        // "QUFB" is "AAA".
+        let at_limit = "QUFB".repeat(MAX_CLIPBOARD_TEXT / 3);
+        let Some(Clipboard::Write(write)) = clipboard(&format!("c;{at_limit}")) else { panic!() };
+        assert_eq!(write.text.len(), MAX_CLIPBOARD_TEXT);
+        let over = "QUFB".repeat(MAX_CLIPBOARD_TEXT / 3 + 1);
+        assert_eq!(clipboard(&format!("c;{over}")), None);
+        // Within the limit, but not text ("////" is three 0xFF bytes).
+        let invalid = "////".repeat(1000);
+        assert_eq!(clipboard(&format!("c;{invalid}")), None);
     }
 }

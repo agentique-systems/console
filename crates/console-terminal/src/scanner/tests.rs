@@ -53,7 +53,7 @@ fn collect(out: &mut Vec<Ev>, feed: Feed<'_>) {
 
 /// Feeds `parts` in order, then ends the stream.
 fn scan_parts(scanner: &mut MarkerScanner, parts: &[&[u8]]) -> Vec<Ev> {
-    let bound = scanner.limits.max_osc_payload.max(scanner.limits.max_apc_payload) + SCAN_OVERHEAD;
+    let bound = scanner.max_buffered();
     let mut out = Vec::new();
     for part in parts {
         collect(&mut out, scanner.feed(part));
@@ -255,6 +255,53 @@ fn extra_osc_numbers_are_intercepted_only_when_registered() {
             vt("z"),
         ]
     );
+}
+
+/// An OSC number with a limit of its own (an OSC 52 clipboard write) is intercepted with that
+/// limit; other numbers keep theirs. A long sequence that spans feeds is held up to its limit,
+/// and its memory is given back when it ends.
+#[test]
+fn an_osc_with_a_limit_of_its_own() {
+    let mut scanner = MarkerScanner::default().with_osc_limit(52, 64 * 1024);
+    let bound = 64 * 1024 + SCAN_OVERHEAD;
+    assert_eq!(scanner.max_buffered(), bound);
+    let long = "A".repeat(60 * 1024);
+    let input = format!("a\x1b]52;c;{long}\x07b\x1b]7;{}\x07", "u".repeat(4097));
+    let mut events = Vec::new();
+    let mut held = 0;
+    for part in input.as_bytes().chunks(1000) {
+        collect(&mut events, scanner.feed(part));
+        held = held.max(scanner.buffered());
+        assert!(scanner.buffered() <= bound);
+    }
+    assert!(held > 50 * 1024, "the sequence was held across feeds: {held}");
+    assert_eq!(
+        events,
+        vec![
+            vt("a"),
+            Ev::M(Marker::Osc { number: 52, payload: format!("c;{long}") }),
+            vt("b"),
+            Ev::M(Marker::Oversized { source: MarkerSource::Osc(7), dropped: 4097 + 5 }),
+        ]
+    );
+    assert!(scanner.hold.capacity() <= HOLD_KEEP, "capacity {}", scanner.hold.capacity());
+
+    let over = format!("\x1b]52;c;{}\x07ok", "A".repeat(64 * 1024));
+    let mut events = Vec::new();
+    for part in over.as_bytes().chunks(4096) {
+        collect(&mut events, scanner.feed(part));
+        assert!(scanner.buffered() <= bound);
+    }
+    assert_eq!(
+        events,
+        vec![
+            Ev::M(Marker::Oversized { source: MarkerSource::Osc(52), dropped: over.len() - 2 }),
+            vt("ok"),
+        ]
+    );
+    assert!(scanner.hold.capacity() <= HOLD_KEEP, "capacity {}", scanner.hold.capacity());
+    // Without the limit of its own, OSC 52 passes through to the library.
+    assert_eq!(scan(b"\x1b]52;c;?\x07"), vec![Ev::Vt(b"\x1b]52;c;?\x07".to_vec())]);
 }
 
 #[test]
@@ -649,7 +696,7 @@ fn ref_marker(source: MarkerSource, payload: &[u8]) -> Marker {
 }
 
 /// Parses the sequence that starts with the ESC at `s[0]`.
-fn ref_parse(s: &[u8], limits: ScanLimits, extra: &[u32]) -> Parsed {
+fn ref_parse(s: &[u8], limits: ScanLimits, extra: &[u32], own: &[(u32, usize)]) -> Parsed {
     let (source, payload_start) = match s.get(1) {
         None => return Parsed::Unfinished,
         Some(b'_') => (MarkerSource::Apc, 2),
@@ -674,7 +721,8 @@ fn ref_parse(s: &[u8], limits: ScanLimits, extra: &[u32]) -> Parsed {
                 }
             }
             let known = number == 133 || number == 7 || number == 7711;
-            let wanted = end > 2 && (known || extra.contains(&number));
+            let listed = extra.contains(&number) || own.iter().any(|(n, _)| *n == number);
+            let wanted = end > 2 && (known || listed);
             if !wanted {
                 return Parsed::NotMarker;
             }
@@ -688,7 +736,10 @@ fn ref_parse(s: &[u8], limits: ScanLimits, extra: &[u32]) -> Parsed {
         Some(_) => return Parsed::NotMarker,
     };
     let (limit, is_osc) = match source {
-        MarkerSource::Osc(_) => (limits.max_osc_payload, true),
+        MarkerSource::Osc(number) => {
+            let limit = own.iter().find(|(n, _)| *n == number).map(|(_, limit)| *limit);
+            (limit.unwrap_or(limits.max_osc_payload), true)
+        }
         MarkerSource::Apc => (limits.max_apc_payload, false),
     };
     let stop = s[payload_start..]
@@ -723,7 +774,7 @@ fn ref_parse(s: &[u8], limits: ScanLimits, extra: &[u32]) -> Parsed {
     }
 }
 
-fn reference(input: &[u8], limits: ScanLimits, extra: &[u32]) -> Vec<Ev> {
+fn reference(input: &[u8], limits: ScanLimits, extra: &[u32], own: &[(u32, usize)]) -> Vec<Ev> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < input.len() {
@@ -732,7 +783,7 @@ fn reference(input: &[u8], limits: ScanLimits, extra: &[u32]) -> Vec<Ev> {
             i += 1;
             continue;
         }
-        match ref_parse(&input[i..], limits, extra) {
+        match ref_parse(&input[i..], limits, extra, own) {
             Parsed::Marker(marker, used) => {
                 out.push(Ev::M(marker));
                 i += used;
@@ -763,6 +814,8 @@ fn reference(input: &[u8], limits: ScanLimits, extra: &[u32]) -> Vec<Ev> {
 
 const SMALL: ScanLimits = ScanLimits { max_osc_payload: 12, max_apc_payload: 20 };
 const EXTRA: &[u32] = &[9, 633];
+/// OSC numbers with a limit of their own: a longer one, and a shorter one.
+const OWN: &[(u32, usize)] = &[(52, 30), (9, 4)];
 
 /// Byte streams dense in introducers, terminators, and aborts, so that every state of the
 /// scanner is reached often. The limits are small so that oversized payloads are common too.
@@ -784,6 +837,8 @@ fn stream() -> impl Strategy<Value = Vec<u8>> {
         1 => Just(b"9".to_vec()),
         1 => Just(b"7711".to_vec()),
         1 => Just(b"633".to_vec()),
+        1 => Just(b"52".to_vec()),
+        1 => Just(b"\x1b]52;".to_vec()),
         1 => Just(b"0".to_vec()),
         2 => Just(b"\x1b]133;".to_vec()),
         1 => Just(b"\x1b]7;".to_vec()),
@@ -811,7 +866,9 @@ fn split_at_cuts<'a>(data: &'a [u8], cuts: &[usize]) -> Vec<&'a [u8]> {
 }
 
 fn small_scanner() -> MarkerScanner {
-    MarkerScanner::new(SMALL).with_extra_osc(EXTRA)
+    OWN.iter().fold(MarkerScanner::new(SMALL).with_extra_osc(EXTRA), |scanner, (number, limit)| {
+        scanner.with_osc_limit(*number, *limit)
+    })
 }
 
 /// One piece of a stream whose scan result is known by construction.
@@ -884,7 +941,7 @@ proptest! {
         data in stream(),
         cuts in proptest::collection::vec(any::<usize>(), 0..8),
     ) {
-        let expected = reference(&data, SMALL, EXTRA);
+        let expected = reference(&data, SMALL, EXTRA, OWN);
         let parts = split_at_cuts(&data, &cuts);
         let actual = scan_parts(&mut small_scanner(), &parts);
         prop_assert_eq!(actual, expected);

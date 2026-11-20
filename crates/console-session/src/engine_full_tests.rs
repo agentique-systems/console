@@ -231,7 +231,7 @@ impl World {
             Action::Rebind { pid } => self.rebinds.push(pid),
             Action::SwitchChannel => self.switched = true,
             Action::CloseChannel => self.closed = true,
-            Action::Resize(_) | Action::Terminate | Action::Kill => {}
+            Action::Resize(_) | Action::Terminate | Action::Kill | Action::Clipboard(_) => {}
         }
     }
 
