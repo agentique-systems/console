@@ -173,6 +173,7 @@ fn succeeded_run(cell: CellId) -> Run {
         cwd_after: None,
         output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 20, first_line: 0 },
         interactive: false,
+        type_ahead_discarded: 0,
     }
 }
 
