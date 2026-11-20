@@ -114,8 +114,9 @@ pub struct HostOptions {
     /// Below which the versioned directory of the kernels' integration files goes; `None`:
     /// the channel's data directory (`Dirs::integration_dir`).
     pub integration_dir: Option<PathBuf>,
-    /// How long a Full-level kernel has to become ready before the session falls back to Raw
-    /// level (spec §4.2; `console_session::engine` default when `None`).
+    /// How long a Full-level kernel has to become ready, and a Prompt-level shell to show its
+    /// first prompt, before the session falls back (spec §4.2; only for a launch with a fallback
+    /// run; `console_session::engine` default when `None`).
     pub hello_timeout: Option<Duration>,
 }
 
