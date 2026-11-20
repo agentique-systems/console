@@ -53,19 +53,14 @@ or a second restart during a restart stopped the daemon) and M2-13's Git Bash fi
 building. The PC ran short of memory (the human was using it): at most two local watchers, no
 local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
-## Trial build (current): 2 (2026-11-20)
+## Trial build (current): 3 (2026-11-20)
 
-`%LOCALAPPDATA%\console-dev\try\20261120-065759-df56\` — release build of main at 99a2d29
-(all of M1's building blocks), built by `xtask remote try` (fresh builder, no compile cache,
-manifest through SSM, 6 files verified, not started). Trial 1 (main 4fae894) removed.
-What it does: a PowerShell 7 notebook — commands become cells with status, exit code, duration,
-cwd; finished output laid out at the window's width; interactive programs (Python, Neovim, ping)
-run live and take keys; Escape returns to the editor; Tab completion and history (Up/Down,
-Ctrl+R); Ctrl+C in a live cell ends the program and the cell shows Interrupted; closing and
-reopening the window keeps the kernel, the cells, and the draft. Not yet: choosing another
-profile (Windows PowerShell, Git Bash, cmd work underneath but the window opens only the default
-profile until M2's sidebar), several notebooks, sidebar, palette, search (M2). Start and stop
-lines: README.txt there.
+`%LOCALAPPDATA%\console-dev	ry61120-223228-f047\` (main f6cb5cd, release build on its own
+builder, 6 files verified; start line and stop line in its README.txt). New since trial 2: the
+workbench (sidebar of workspaces and views, split panes with resize, several notebooks with any
+detected shell, lifecycle dialogs, restart kernel), find (Ctrl+F / Ctrl+Shift+F), the clipboard
+question for programs' OSC 52 writes, output budgets, shells that survive a daemon crash, Git
+Bash fixes. Built with the 07:08 xtask (no build marker: programs run without the in-use lock).
 
 ## M1 planned (2026-11-19)
 
