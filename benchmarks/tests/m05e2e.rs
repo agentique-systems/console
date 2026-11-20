@@ -79,7 +79,9 @@ fn launch_of(id: &str) -> Option<LaunchSpec> {
     let detection = console_platform::profiles::detect();
     let detected = detection.profiles.iter().find(|p| p.id == id)?;
     let profile = consoled::notebook::first_run::profile_of(detected)?;
-    // Git Bash has a kernel only at Prompt level; before that its launch is not one that can run.\n    let usable = if id == "host:git-bash" { KernelLevel::Prompt } else { KernelLevel::Full };\n    (profile.launch.level == usable).then_some(profile.launch)
+    // Git Bash has a kernel only at Prompt level; before that its launch is not one that can run.
+    let usable = if id == "host:git-bash" { KernelLevel::Prompt } else { KernelLevel::Full };
+    (profile.launch.level == usable).then_some(profile.launch)
 }
 
 fn idle(follower: &Follower, kernel: console_domain::ids::KernelSessionId) -> bool {
