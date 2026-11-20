@@ -34,6 +34,35 @@ Optimised (`cargo bench` profile, never `--release`).
 Not registered yet: M-01, M-02, M-03, M-06, M-09, M-10 (they need the GUI, the daemon, or long
 runs). M-08 runs on its own; see "M-08: the output flood" below.
 
+## M-08: the output flood
+
+`cargo xtask bench --os windows --metric M-08 [--save-baseline]` runs
+`benchmarks/tests/flood.rs` (feature `flood`) on the reference builder: `remote run --exclusive
+--instance-type <reference> --direct-nextest --prepare "build --profile bench -p consoled -p
+console-host" -- nextest run --cargo-profile bench --profile ci -p console-benchmarks --features
+console-benchmarks/flood --test flood`. It cannot be a `cargo bench` target: the daemon starts
+session hosts detached, which cargo's job forbids on Windows. It runs alone (`--metric M-08`
+only, no `--slow`), writes its results like the bench targets, always offers them as baseline
+candidates (collected with `--save-baseline`), and judges them when baselines of M-08 exist.
+
+| Id | What |
+|---|---|
+| `M-08.flood.ingest` | 1 GB of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel through the real daemon, session host, and pseudoterminal: kernel bytes per second from the first to the last line durable in the store (the client's document deltas), per quarter of the flood, MB/s |
+| `M-08.flood.live_cell` | meanwhile, key event sent by a client into another surface's live cell → the screen update with its echo at the client, ns (p95); no GUI |
+| `M-08.idle.live_cell` | the same with nothing else running: the reference of the "× 2" rule |
+| `M-08.stage.pty` | the kernel through the pseudoterminal alone (pinned ConPTY on Windows), read and thrown away, MB/s |
+| `M-08.stage.host` | the kernel through a `console-host` binary to a stand-in daemon that acknowledges at once (pseudoterminal, scanner, emulator, line conversion, framing), MB/s |
+| `M-08.stage.store` | the store's work for the same lines: writer, chunk files, a transaction with the size delta, budget check, and acknowledged sequence every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, MB/s |
+
+The test also fails on the functional parts of Scenario H and §10.3: the flood finishes within
+90 s with every line, its last lines are fetched back, its oldest lines were removed while it ran
+(surface budget 500 MB), its surface holds at most 500 MB of chunk files afterwards, and the
+daemon's working set grows by less than 128 MiB. It prints `TARGET met / NOT met` for ≥ 50 MB/s
+and for the live cell's p95 within twice its idle p95; those are reported, not gated.
+
+Not measured: the GUI's part of M-02/M-03 under the flood (the M-02/M-03 desktop driver of M1-11
+would have to type while this runs), and "search finds a line near the end" (M2-05).
+
 ## Noise and gating
 
 Three runs of the unchanged build on fresh reference instances. Spread = (max - min) / median of

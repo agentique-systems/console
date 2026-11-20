@@ -400,13 +400,13 @@ mod tests {
         let line = out.join(" ");
         assert!(
             line.starts_with(
-                "remote run --os windows --wp bench --exclusive --instance-type c7i.2xlarge                  --direct-nextest --prepare"
+                "remote run --os windows --wp bench --exclusive --instance-type c7i.2xlarge --direct-nextest --prepare"
             ),
             "{line}"
         );
         assert!(out.contains(&"build --profile bench -p consoled -p console-host".to_owned()));
         assert!(line.ends_with(
-            "-- nextest run --cargo-profile bench --profile ci --no-capture -p console-benchmarks              --features console-benchmarks/flood --test flood"
+            "-- nextest run --cargo-profile bench --profile ci --no-capture -p console-benchmarks --features console-benchmarks/flood --test flood"
         ));
         assert!(!line.contains("--release"));
         assert!(out.iter().all(|word| !word.contains('"')), "{out:?}");
