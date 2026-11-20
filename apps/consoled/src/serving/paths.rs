@@ -4,8 +4,8 @@
 //! Only local directories are read (a lead decision, for security): a path on a server (UNC
 //! `\\host\share`, `\\?\UNC\…`, a mapped network drive, an NFS, SMB, or automounted directory), a
 //! device path, or a symbolic link or junction that leads to one is never opened
-//! (`console_platform::localfs::local_directory`, which checks every directory on the way
-//! before it looks up the next name). The working directory is what a program reported, and
+//! (`console_platform::localfs::open_local_directory`, which checks every directory on the
+//! way before it looks up the next name, and lists the last one from the handle it opened). The working directory is what a program reported, and
 //! the word is whatever was typed: opening such a path could authenticate the user to a server
 //! a program chose, or wait as long as that server does. A local directory the user can read
 //! leaks nothing: the user can list it anyway.
@@ -24,7 +24,7 @@ use console_domain::completion::{
 };
 use console_domain::env::EnvPath;
 use console_domain::ids::SurfaceId;
-use console_platform::localfs::local_directory;
+use console_platform::localfs::open_local_directory;
 
 /// Directory entries looked at for one path completion at most *(tunable)*.
 pub const MAX_SCANNED_ENTRIES: usize = 4096;
@@ -105,21 +105,20 @@ pub fn scan(text: &CompletionRequest, cwd: Option<&EnvPath>, scan: &Scan) -> boo
     let Some(EnvPath::Host(cwd)) = cwd else { return true };
     let (_, dir, typed) = split(&text.before);
     // An absolute directory replaces the working directory.
-    let Some(base) = local_directory(&cwd.join(dir)) else { return true };
-    let Ok(entries) = std::fs::read_dir(&base) else { return true };
-    for entry in entries.take(MAX_SCANNED_ENTRIES) {
+    // Listed from the handle the check opened: nothing can be swapped in between.
+    let Some(listing) = open_local_directory(&cwd.join(dir)) else { return true };
+    for entry in listing.take(MAX_SCANNED_ENTRIES) {
         if scan.stop.load(Ordering::SeqCst) {
             return false;
         }
-        let Ok(entry) = entry else { continue };
-        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Ok(name) = entry.name.into_string() else { continue };
         let matches = name.get(..typed.len()).is_some_and(|head| head.eq_ignore_ascii_case(typed));
         // Hidden names only when asked for.
         if !matches || (typed.is_empty() && name.starts_with('.')) {
             continue;
         }
         // The type as the directory listing gives it: a link is not followed.
-        let directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let directory = entry.directory;
         scan.found.lock().unwrap_or_else(PoisonError::into_inner).push((name, directory));
     }
     true

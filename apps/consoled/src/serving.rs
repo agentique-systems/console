@@ -27,6 +27,8 @@ use std::time::Duration;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::{InputEvent, PasteOrder};
 use console_domain::kernel::TerminalSize;
+use console_domain::limits::MAX_CELL_TEXT_BYTES;
+use console_protocol::common::{COMPLETION_ITEMS_BUDGET, MAX_FRAME_LEN, STREAM_TARGET_LEN};
 use console_protocol::host::{HOST_INPUT_WINDOW, HostCommand};
 use console_sync::{SyncLimits, SyncService};
 use tokio::time::Instant;
@@ -43,6 +45,18 @@ pub const PUMP_BYTES: usize = 512 * 1024;
 /// A client's queue gets stream messages while it holds fewer than this many frames *(tunable)*.
 pub const PUMP_FRAMES: usize = 256;
 
+/// The bytes reserved on a client's queue for a `fetch_output` reply (or a `get_pane_draft`
+/// one) while it is read (`crate::outlet::Outlet::reserve`): a frame, which every reply fits
+/// (spec §7.2).
+pub const FETCH_REPLY_BYTES: usize = MAX_FRAME_LEN;
+
+/// The bytes reserved for a `history` reply: a page ends near the stream target, at most one
+/// entry (a command's text and its directory) beyond it (`console_protocol::client::take_page`).
+pub const HISTORY_REPLY_BYTES: usize = STREAM_TARGET_LEN + 2 * MAX_CELL_TEXT_BYTES;
+
+/// The bytes reserved for a `completions` reply: its items are cut to their budget
+/// (`console_protocol::client::completion_items_to_wire`), and the rest of it is small.
+pub const COMPLETION_REPLY_BYTES: usize = COMPLETION_ITEMS_BUDGET + STREAM_TARGET_LEN;
 /// The longest a size authority's resize waits for the next one (spec §7.6: debounced 50 ms
 /// *(tunable)*).
 pub const RESIZE_DEBOUNCE: Duration = Duration::from_millis(50);

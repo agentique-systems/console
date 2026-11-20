@@ -39,7 +39,7 @@ use console_domain::ids::{KernelSessionId, PaneId, ViewId};
 use console_protocol::client::{self, OperationKey, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::handshake::DaemonInstanceId;
-use console_protocol::common::{ErrorCode, MAX_FRAME_LEN, RemoteError, WireId};
+use console_protocol::common::{ErrorCode, RemoteError, WireId};
 use console_protocol::{Channel, ProtocolVersion};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -197,6 +197,12 @@ pub struct Limits {
     /// Bytes queued for a client at which its connection stops reading requests, until the
     /// queue is down to a quarter of it.
     pub reply_pause_bytes: usize,
+    /// Bytes reserved for a client's replies that are still being built off the hub (reads on
+    /// the store thread, completions: `crate::outlet::Outlet::reserve`) at which its connection
+    /// stops reading requests, until they are below it again. A threshold of its own, above a
+    /// few such replies, so that two completions or two fetches on their way never hold back
+    /// the keystrokes that follow them.
+    pub reply_reserve_bytes: usize,
     /// Connections served at the same time; further ones are refused with `QUOTA_EXCEEDED`.
     pub max_connections: usize,
 }
@@ -210,6 +216,7 @@ impl Default for Limits {
             outbound_queue_frames: 2048,
             outbound_queue_bytes: 4 * 1024 * 1024,
             reply_pause_bytes: 2 * 1024 * 1024,
+            reply_reserve_bytes: 4 * 1024 * 1024,
             max_connections: 256,
         }
     }
@@ -228,24 +235,31 @@ impl Limits {
     }
 
     /// The most bytes queued for one client: the stream's share, plus room for the replies
-    /// that are on their way when the connection pauses (spec §6.5). A frame beyond it
-    /// disconnects the client.
+    /// that are on their way when the connection pauses, and for the replies reserved then
+    /// (spec §6.5). A frame beyond it disconnects the client.
     #[must_use]
     pub fn max_client_bytes(&self) -> usize {
-        self.outbound_queue_bytes.saturating_add(self.reply_pause_bytes)
+        self.outbound_queue_bytes
+            .saturating_add(self.reply_pause_bytes)
+            .saturating_add(self.reply_reserve_bytes)
     }
 
-    /// Whether a connection whose queue holds `frames` frames and `bytes` bytes stops reading
-    /// requests (spec §6.5).
+    /// Whether a connection whose queue holds `frames` frames and `bytes` bytes, with
+    /// `reserved` bytes reserved for replies still being built, stops reading requests (spec
+    /// §6.5).
     #[must_use]
-    pub fn should_pause(&self, frames: usize, bytes: usize) -> bool {
-        frames >= self.reply_pause_mark() || bytes >= self.reply_pause_bytes
+    pub fn should_pause(&self, frames: usize, bytes: usize, reserved: usize) -> bool {
+        frames >= self.reply_pause_mark()
+            || bytes >= self.reply_pause_bytes
+            || reserved >= self.reply_reserve_bytes
     }
 
     /// Whether a paused connection reads requests again.
     #[must_use]
-    pub fn may_resume(&self, frames: usize, bytes: usize) -> bool {
-        frames <= self.reply_resume_mark() && bytes <= self.reply_pause_bytes / 4
+    pub fn may_resume(&self, frames: usize, bytes: usize, reserved: usize) -> bool {
+        frames <= self.reply_resume_mark()
+            && bytes <= self.reply_pause_bytes / 4
+            && reserved < self.reply_reserve_bytes
     }
 
     /// Queue length at which a connection stops reading further requests: half the queue.
@@ -487,6 +501,12 @@ impl Hub {
     #[must_use]
     pub fn backlog(&self, conn: ConnId) -> Option<usize> {
         self.clients.get(&conn)?.backlog()
+    }
+
+    /// The queue of client `conn`, for tests that hold replies back.
+    #[cfg(test)]
+    pub(crate) fn outlet_of(&self, conn: ConnId) -> Option<Arc<Outlet>> {
+        self.clients.get(&conn).cloned()
     }
 
     /// Closes the client's outbound queue: what is queued can still be written, nothing new is
@@ -750,8 +770,7 @@ impl Hub {
             return refuse(RemoteError::new(ErrorCode::NotFound, "no such pane"));
         }
         // Built off the hub: its bytes are reserved now (`crate::outlet::Outlet::reserve`).
-        let Some(reply) = self.clients.get(&conn).map(|outlet| outlet.reserve(MAX_FRAME_LEN))
-        else {
+        let Some(reply) = self.reply_slot(conn, crate::serving::FETCH_REPLY_BYTES) else {
             return Outcome::Read(Plan::default());
         };
         let mut plan = Plan::default();
