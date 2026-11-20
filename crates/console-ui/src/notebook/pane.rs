@@ -50,7 +50,7 @@ use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
 use console_domain::document::{CellKind, Document, SystemNotice};
 use console_domain::history::HistoryQuery;
-use console_domain::ids::{CellId, PaneId, RunId};
+use console_domain::ids::{CellId, KernelSessionId, PaneId, RunId};
 use console_domain::kernel::TerminalSize;
 use console_domain::run::RunStatus;
 use console_domain::screen::ScreenModes;
@@ -94,8 +94,8 @@ pub mod pane_id {
     pub const EDITOR: &str = "console.pane.editor";
 }
 
-/// How long after the last change the input editor's text is saved as the pane's draft
-/// *(tunable)*.
+/// How long after the last change the pane's state (the input editor's text as its draft, the
+/// scroll position) is saved *(tunable)*.
 pub const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 /// The id of the live screen of `run`.
@@ -164,11 +164,14 @@ struct LiveSetup {
     alternate: bool,
 }
 
-/// The pane's draft (spec §3.3 "The draft is per pane and persisted with the pane").
+/// The pane's state as the daemon keeps it (spec §2.1 "Pane", §3.3 "The draft is per pane and
+/// persisted with the pane", §8.2): the draft, the scroll anchor, follow mode.
 #[derive(Debug, Default)]
 struct Draft {
     /// The editor's text changed since it was last saved.
     dirty: bool,
+    /// The user scrolled since the scroll position was last saved.
+    scroll_dirty: bool,
     /// Counts scheduled saves; a save runs only if it is the latest one.
     generation: u64,
     /// A save is scheduled.
@@ -192,6 +195,8 @@ pub struct NotebookPane {
     draft: Draft,
     /// The text of the last submission: given back to the editor if the daemon refuses it.
     last_submission: Option<String>,
+    /// The terminal size last sent for a kernel session on this connection (spec §7.6).
+    reported_size: Option<(KernelSessionId, TerminalSize)>,
     theme: CellTheme,
     terminal_theme: Arc<TerminalTheme>,
     font: Font,
@@ -237,9 +242,12 @@ impl NotebookPane {
         });
         let editor = cx.new(InputEditor::new);
         let live = cx.new(|cx| LiveInput::new(window, cx));
+        let live_focus = live.focus_handle(cx);
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor),
             cx.subscribe_in(&live, window, Self::on_live),
+            // The live cell with the keyboard makes this window the size authority (spec §7.6).
+            cx.on_focus_in(&live_focus, window, |pane, _, _| pane.report_size(true)),
         ];
         window.focus(&editor.focus_handle(cx), cx);
         Self {
@@ -251,6 +259,7 @@ impl NotebookPane {
             live_setup: None,
             draft: Draft::default(),
             last_submission: None,
+            reported_size: None,
             theme: CellTheme::dark(),
             terminal_theme: Arc::new(TerminalTheme::dark()),
             font: default_terminal_font(cx),
@@ -315,6 +324,8 @@ impl NotebookPane {
             ConnectionMessage::Connected { instance, requests } => {
                 self.model.connected(instance);
                 self.requests = Some(requests);
+                // A new connection hears this window's size again.
+                self.reported_size = None;
             }
             ConnectionMessage::Event(event) => self.apply(*event, window, cx),
             ConnectionMessage::Disconnected => {
@@ -382,10 +393,11 @@ impl NotebookPane {
                 self.editor.update(cx, |editor, cx| editor.set_text(&draft, cx));
             }
         }
-        if self.draft.dirty && !self.draft.pending {
+        if (self.draft.dirty || self.draft.scroll_dirty) && !self.draft.pending {
             // Not saved for want of a connection or a placement: try again.
             self.schedule_draft_save(cx);
         }
+        self.report_size(false);
 
         // A run that starts takes the keyboard focus (spec §3.5).
         let started = self.model.take_started().into_iter().next_back();
@@ -544,20 +556,37 @@ impl NotebookPane {
         .detach();
     }
 
-    /// Sends the draft (`set_pane_state`); without a connection or a placement it stays
-    /// unsaved until there is one.
+    /// Sends the pane's state (`set_pane_state`): the scroll position, and the draft when it
+    /// changed. Without a connection or a placement it stays unsaved until there is one.
     fn save_draft(&mut self, cx: &mut Context<Self>) {
         let Some(placement) = self.model.placement() else { return };
-        if !self.draft.dirty || self.requests.is_none() {
+        if !(self.draft.dirty || self.draft.scroll_dirty) || self.requests.is_none() {
             return;
         }
-        let request = DaemonRequest::SetDraft {
+        let (scroll, follow) = self.model.pane_scroll();
+        let draft = self.draft.dirty.then(|| self.editor.read(cx).text().to_owned());
+        let request = DaemonRequest::SetPaneState {
             view: placement.view,
             pane: placement.pane,
-            draft: self.editor.read(cx).text().to_owned(),
+            scroll,
+            follow,
+            draft,
         };
         self.send(vec![request]);
         self.draft.dirty = false;
+        self.draft.scroll_dirty = false;
+    }
+
+    /// Tells the daemon the terminal size that fits this pane for its kernel (spec §7.6): when
+    /// it changed, or with `claim` when this window takes the size authority.
+    fn report_size(&mut self, claim: bool) {
+        let kernel = self.model.kernel().filter(|info| info.state.is_live()).map(|info| info.id);
+        let (Some(size), Some(kernel)) = (self.terminal_size, kernel) else { return };
+        if self.requests.is_none() || (!claim && self.reported_size == Some((kernel, size))) {
+            return;
+        }
+        self.reported_size = Some((kernel, size));
+        self.send(vec![DaemonRequest::Resize { kernel, size, claim }]);
     }
 
     /// Tells the live cell's capture where the attached run's screen is and what it shows.
@@ -653,6 +682,10 @@ impl NotebookPane {
         let amount = if down < 0. { -magnitude } else { magnitude };
         if amount != 0 {
             self.model.scroll_by(amount);
+            self.draft.scroll_dirty = true;
+            if !self.draft.pending {
+                self.schedule_draft_save(cx);
+            }
             cx.notify();
         }
     }
@@ -684,6 +717,7 @@ impl Render for NotebookPane {
         self.renders += 1;
         let metrics = CellMetrics::measure(&self.font, self.font_size, window);
         self.update_layout(&metrics);
+        self.report_size(false);
         let now = Timestamp(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

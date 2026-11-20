@@ -274,6 +274,8 @@ impl Connector for FakeConnector {
                 pane: state.pane,
                 surface: state.surface.clone(),
                 draft: state.draft.clone(),
+                scroll: None,
+                follow: true,
             };
             events.try_send(Ok(DaemonEvent::Placement(Some(placement)))).expect("unbounded");
             events.try_send(Ok(DaemonEvent::Kernel(state.kernel.clone()))).expect("unbounded");
@@ -384,10 +386,16 @@ fn the_pane_shows_the_surface_its_kernel_and_finished_output(cx: &mut TestAppCon
     assert_eq!(text.full_screen, None);
     assert_eq!(text.empty, None);
 
-    // Spec §7.4: the document is subscribed, then the lines the pane shows are fetched.
+    // Spec §7.4: the document is subscribed, then the lines the pane shows are fetched; the
+    // pane also tells the kernel its terminal size (spec §7.6).
     let document = daemon.lock().surface.document;
+    let (resizes, others): (Vec<DaemonRequest>, Vec<DaemonRequest>) = daemon
+        .received()
+        .into_iter()
+        .partition(|request| matches!(request, DaemonRequest::Resize { claim: false, .. }));
+    assert_eq!(resizes.len(), 1, "{resizes:?}");
     assert_eq!(
-        daemon.received(),
+        others,
         [
             DaemonRequest::SubscribeDocument { document, resume_after: None },
             DaemonRequest::Fetch { source: OutputSource::Run(run), first_line: 0, max_lines: 2 },
@@ -648,6 +656,7 @@ fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppCont
                 DaemonRequest::SubscribeDocument { .. }
                     | DaemonRequest::SubscribeScreen(_)
                     | DaemonRequest::Fetch { .. }
+                    | DaemonRequest::Resize { .. }
             ),
             "{request:?}"
         );
@@ -770,7 +779,7 @@ fn the_draft_is_restored_and_saved_after_a_pause(cx: &mut TestAppContext) {
         daemon
             .received()
             .into_iter()
-            .filter(|r| matches!(r, DaemonRequest::SetDraft { .. }))
+            .filter(|r| matches!(r, DaemonRequest::SetPaneState { .. }))
             .count()
     };
     assert_eq!(saved(&daemon), 0, "not before the pause");
@@ -781,10 +790,12 @@ fn the_draft_is_restored_and_saved_after_a_pause(cx: &mut TestAppContext) {
         let state = daemon.lock();
         (state.view, state.pane)
     };
-    assert!(daemon.received().contains(&DaemonRequest::SetDraft {
+    assert!(daemon.received().contains(&DaemonRequest::SetPaneState {
         view,
         pane: pane_id,
-        draft: "echo half done".to_owned()
+        scroll: None,
+        follow: true,
+        draft: Some("echo half done".to_owned())
     }));
     assert_eq!(saved(&daemon), 1, "one save for the burst of typing");
 }
