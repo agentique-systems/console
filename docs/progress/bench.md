@@ -159,3 +159,9 @@ at the prompt of Python in a live cell (the echo goes key → session host → d
 Results (`latency.json`) name the hardware, OS, display and its refresh rate as Windows reports
 it, and the build profile. A builder has no GPU: rendering is software, so these numbers are
 **indicative** and carry no gate (lead decision 5 of the M1 plan).
+First results (run 20261120-085101-7775, `bench` build, EC2 desktop, 100 samples each after 10
+untimed): M-02 p50 46.9 ms, p95 62.6 ms, max 77.9 ms; M-03 p50 46.9 ms, p95 62.5 ms, max 91.1 ms.
+The two are the same to 0.1 ms with a floor of 46.6 ms and steps of about 16 ms, so the probe is
+limited by the basic display adapter's composition (Windows reports 1 Hz) and cannot separate the
+editor from a live cell; see `docs/progress/m1-exit.md`. A GPU instance or an in-process
+frame-presented timestamp is needed for a real M-02/M-03.

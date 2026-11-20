@@ -12,10 +12,10 @@ Windows; M-02, M-03, M-05 measured.*
 | Scenario C (close and return) | **Met** | Headless: the run goes on while the client is away; the next client finds the same document, the run `Running`, ticks produced meanwhile on the screen, and every tick once and in order in the finished output. Window: GUI closed and reopened in 460–484 ms (window start included), same cells, ping still live, draft restored, replies from the closed time in the output (`c-1…c-3`) |
 | Scenario D (`nvim notes.txt`) | **Met** | Headless: alternate screen seen, `:q` typed as keys, `interactive` recorded, exactly one new cell, no stored editor frame. Window: pane filled by nvim, one cell, output holds no frame (`d-1`, `d-2`) |
 | Scenario E (Python REPL) | **Met** | Headless: `print(6*7)` answered, a command submitted meanwhile is `Queued`, runs after `exit()` starts after Python ended. Window: Escape to the editor, queued, click back, `exit()`, queued command runs (`e-1…e-3`) |
-| Scenario F (interrupt) | **Met after M1-10** | Headless: `ping -t localhost`, Ctrl-C **as a key event** → `Interrupted`; the daemon's interrupt request → `Interrupted`; `$marker` and the directory intact. Window: Ctrl+C in the live cell → "interrupted", `$x` still 42 (`f-1`, `f-2`). Before M1-10 the key variant ended `Failed(0xC000013A)`; the test `scenario_f_ctrl_c_in_the_live_cell_shows_interrupted` failed on 4 runs and passes on the merged main |
+| Scenario F (interrupt) | **Met after M1-10** | Headless: `ping -t localhost`, Ctrl-C **as a key event** → `Interrupted`; the daemon's interrupt request → `Interrupted`; `$marker` and the directory intact. Window: Ctrl+C in the live cell → "interrupted", `$x` still 42 (`f-1`, `f-2`). Before M1-10 the key variant ended `Failed(0xC000013A)`; the test `scenario_f_ctrl_c_in_the_live_cell_shows_interrupted` failed on three runs and passes on the merged main |
 | Scenario G (Git Bash background output) | **Met** | Headless: `(sleep 2; echo done) &` finishes in under 1.5 s, run unverified, "done" lands in an `Output` cell and not in the command cell. Window (`git_bash.ps1`, a Git Bash notebook seeded into the store, kernel started through the daemon): cell finished after 1.18 s labelled unverified, "done" in another cell (`g-1…g-3`) |
 | M-05 measured | **Met** (end to end) | Table below |
-| M-02, M-03 measured | **Measured, indicative** | Table below |
+| M-02, M-03 measured | **Measured, indicative; floor-limited** (see the caveat under the table) | Table below |
 
 ## Metrics against targets
 
@@ -29,7 +29,22 @@ cores), `bench` profile, 3 × 40 samples, one baseline run (`docs/progress/bench
 | M-05 Git Bash (Prompt level) | p95 ≤ 15 ms | 4.30 / **5.24 ms** |
 
 M-02 and M-03 (`latency.ps1`, EC2 desktop builder, software rendering, no GPU, `bench`
-profile; method and caveats in `docs/progress/bench.md`): LATENCY_RESULT
+profile; method and caveats in `docs/progress/bench.md`):
+
+| Metric | Target | Measured p50 / p95 / max | n |
+|---|---|---|---|
+| M-02 input editor, key → glyph visible on the composed desktop | p95 ≤ 16.7 ms (60 Hz) | 46.9 / **62.6** / 77.9 ms | 100 |
+| M-03 live cell (Python prompt), key → echo visible | p95 ≤ 20 ms (60 Hz) | 46.9 / **62.5** / 91.1 ms | 100 |
+
+Hardware: EC2 m6i/c6i-class builder (Xeon Platinum 8375C, 8 logical cores), Windows Server 2025
+10.0.26100, Microsoft Basic Display Adapter 800 × 600 (Windows reports a refresh rate of 1 Hz),
+software rendering, `bench` profile. **These do not show whether the targets are met.** M-02 and
+M-03 agree to 0.1 ms with a floor of 46.6 ms and steps of about 16 ms: the number is set by how
+the basic display adapter composes and exposes frames to a screen copy (about three 15.6 ms
+timer ticks), not by Console, so the probe cannot tell the editor from a live cell. Reading them
+as "Console adds nothing above the floor" is as far as they go; a real answer needs a GPU instance
+with a real refresh rate (the question for the human, M1 plan decision 5) or an in-process
+frame-presented timestamp, which no code of M1 has yet.
 
 ## What M1 gives the human
 
