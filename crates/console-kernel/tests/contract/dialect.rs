@@ -325,6 +325,7 @@ impl Dialect {
                     "echo ck-startup-output\nfunction ck-greet; echo ck-greeting; end\n",
                 )
             }
+            ShellKind::Cmd => unreachable!("the contract suite runs Full-level kernels only"),
         };
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
         std::fs::write(path, text).expect("startup file");

@@ -18,6 +18,16 @@
 //! any other OSC 7711 is not a boundary, and the scanner strips it (spec §4.3, §4.9). Markers
 //! are presentation-only: none can trigger anything (§4.9).
 //!
+//! **Prompt level** (spec §4.2, ADR-102: cmd.exe, Git Bash, a PowerShell whose kernel did not
+//! start) has no channel and no token: the shell's own prompt writes these markers, so any
+//! program can print one, and every boundary they make is unverified (§4.9).
+//!
+//! | Marker | Payload | Written |
+//! |---|---|---|
+//! | prompt | `A;EXIT;DISCARDED` | first thing of every prompt: the command before it ended with `EXIT` (empty when the shell cannot say, cmd), and the prompt discarded `DISCARDED` bytes of type-ahead (empty or absent: none) |
+//! | input | `B` | last thing of every prompt: what the terminal shows after it is the shell's echo of typed text |
+//! | execute | `C` | optional: the shell accepted the typed line and executes it from here (bash's `PS0`); before it is the shell's echo of the line |
+//!
 //! The production scanner, which finds markers at their exact byte position in the
 //! pseudoterminal stream, belongs to `console-terminal` (§5.2); this module fixes the format.
 
@@ -74,6 +84,26 @@ pub enum Marker {
         /// Exit status as the shell reports it, if it can.
         exit: Option<i32>,
     },
+    /// Prompt level: the shell starts drawing its prompt.
+    Prompt {
+        /// The exit status of the command before the prompt, if the shell reports one.
+        exit: Option<i32>,
+        /// Bytes of type-ahead the prompt discarded.
+        discarded: u64,
+    },
+    /// Prompt level: the prompt is drawn; typed text follows.
+    Input,
+    /// Prompt level, optional: the typed line executes from here.
+    Execute,
+}
+
+/// An optional integer field: empty is `None`.
+fn optional<T: FromStr>(field: &str) -> Result<Option<T>, MessageError> {
+    if field.is_empty() {
+        Ok(None)
+    } else {
+        field.parse().map(Some).map_err(|_| MessageError::BadField)
+    }
 }
 
 impl Marker {
@@ -89,6 +119,12 @@ impl Marker {
                 let exit = exit.map(|code| code.to_string()).unwrap_or_default();
                 format!("E;{run_id};{};{exit}", token.to_hex())
             }
+            Marker::Prompt { exit, discarded } => {
+                let exit = exit.map(|code| code.to_string()).unwrap_or_default();
+                format!("A;{exit};{discarded}")
+            }
+            Marker::Input => "B".to_owned(),
+            Marker::Execute => "C".to_owned(),
         };
         [INTRODUCER, payload.as_bytes(), TERMINATOR].concat()
     }
@@ -121,26 +157,29 @@ impl Marker {
                 discarded: discarded.parse().map_err(|_| MessageError::BadField)?,
             }),
             ["O", id, run, ..] => Ok(Marker::Output { run_id: run_id(id)?, token: token(run)? }),
-            ["E", id, run, exit, ..] => Ok(Marker::End {
-                run_id: run_id(id)?,
-                token: token(run)?,
-                exit: if exit.is_empty() {
-                    None
-                } else {
-                    Some(exit.parse().map_err(|_| MessageError::BadField)?)
-                },
+            ["E", id, run, exit, ..] => {
+                Ok(Marker::End { run_id: run_id(id)?, token: token(run)?, exit: optional(exit)? })
+            }
+            ["A"] => Ok(Marker::Prompt { exit: None, discarded: 0 }),
+            ["A", exit] => Ok(Marker::Prompt { exit: optional(exit)?, discarded: 0 }),
+            ["A", exit, discarded, ..] => Ok(Marker::Prompt {
+                exit: optional(exit)?,
+                discarded: optional(discarded)?.unwrap_or(0),
             }),
+            ["B", ..] => Ok(Marker::Input),
+            ["C", ..] => Ok(Marker::Execute),
             [] | [_, ..] => Err(MessageError::Unknown),
         }
     }
 
-    /// The token the marker carries.
-    pub fn token(&self) -> &Token {
+    /// The token the marker carries; `None` for a Prompt-level marker, which has none.
+    pub fn token(&self) -> Option<&Token> {
         match self {
             Marker::Hello { token }
             | Marker::Start { token, .. }
             | Marker::Output { token, .. }
-            | Marker::End { token, .. } => token,
+            | Marker::End { token, .. } => Some(token),
+            Marker::Prompt { .. } | Marker::Input | Marker::Execute => None,
         }
     }
 }
@@ -173,9 +212,33 @@ mod tests {
             assert!(bytes.len() <= 128, "{} bytes", bytes.len());
             assert!(bytes.iter().all(|b| (0x20..=0x7e).contains(b)));
             let parsed = Marker::parse_payload(&bytes).expect("parses");
-            assert!(parsed.token().matches(&token));
+            assert!(parsed.token().expect("a token").matches(&token));
             assert_eq!(parsed.encode(), marker.encode());
         }
+    }
+
+    /// Prompt-level markers have no token (spec §4.9: unverified); what the shells write parses,
+    /// including cmd's prompt, which cannot say the exit status or count type-ahead.
+    #[test]
+    fn prompt_level_markers_have_no_token() {
+        for (payload, expected) in [
+            ("A;0;0", Marker::Prompt { exit: Some(0), discarded: 0 }),
+            ("A;130;7", Marker::Prompt { exit: Some(130), discarded: 7 }),
+            ("A;;", Marker::Prompt { exit: None, discarded: 0 }),
+            ("A;-1073741510", Marker::Prompt { exit: Some(-1_073_741_510), discarded: 0 }),
+            ("A", Marker::Prompt { exit: None, discarded: 0 }),
+            ("B", Marker::Input),
+            ("C", Marker::Execute),
+        ] {
+            let parsed = Marker::parse_payload(payload.as_bytes()).expect(payload);
+            assert!(parsed.token().is_none(), "{payload}");
+            assert_eq!(parsed.encode(), expected.encode(), "{payload}");
+        }
+        for bad in ["A;x", "A;0;-1", "A;0;x"] {
+            assert!(Marker::parse_payload(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+        // The Full kernel's own prompt text when no boundary is due is no marker of either level.
+        assert!(Marker::parse_payload(b"I").is_err());
     }
 
     #[test]

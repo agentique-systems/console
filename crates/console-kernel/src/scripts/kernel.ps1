@@ -33,24 +33,83 @@
 # another version the line stays in the session history. A session from which the user removed
 # PSReadLine is left without it.
 #
-# When the channel ends (the host gave up waiting for the kernel and the session runs at Raw
-# level, spec 4.2), the kernel gives the terminal back to PowerShell: its own read step
-# (PSReadLine's, if it was loaded) and the user's prompt.
+# When the channel ends (the host gave up waiting for the kernel and the session runs at
+# another level, spec 4.2), the kernel gives the terminal back to PowerShell: its own read step
+# (PSReadLine's, if it was loaded) and the user's prompt, marked for Prompt level (below).
+#
+# Prompt level (spec 4.2): when the kernel cannot run (no channel: a Prompt-level launch; a
+# language mode that forbids it; a channel that cannot be opened or that ended), the user's
+# prompt is wrapped in Console's prompt markers instead, and PowerShell reads the terminal
+# itself; Console types each run into it. Before the prompt: the prompt marker A with the
+# status of the line before (as for an end marker) and the bytes of terminal input nobody read,
+# which it drops (spec 4.4 item 4), then the directory as OSC 9;9; after the prompt text: the
+# input marker B. These markers carry no token: any program can print one, and Console shows
+# their boundaries as unverified (spec 4.9). A run that replaces the prompt function ends the
+# marking. The state is the global variable __ConsolePrompt.
 #
 # Rules for this file (checked by tests): ASCII only, no double-quote character, comments only
 # on lines of their own (they are removed before the text goes on the command line), and none
 # of the words PowerShell's script-block logging reports as suspicious. Lines after a comment
 # line `# [windows]` or `# [posix]` go only into that platform's text, up to the next `# [...]`
 # line; `# [all]` ends such a section. It
-# defines one global variable (__ConsoleKernel) and two global functions (prompt and
-# PSConsoleHostReadLine). It never changes the execution policy, reads no file, and does not
-# load profiles. If anything is missing it returns, and PowerShell goes on as an ordinary
-# interactive shell: Console then runs the session at another level (spec 4.2).
+# defines one global variable (__ConsoleKernel, or __ConsolePrompt at Prompt level) and two
+# global functions (prompt and PSConsoleHostReadLine; only prompt at Prompt level). It never
+# changes the execution policy, reads no file, and does not load profiles. If anything is
+# missing it marks the prompt and returns, and PowerShell goes on as an ordinary interactive
+# shell: Console then runs the session at Prompt level, or Raw (spec 4.2).
 & {
     $names = [string]$env:CONSOLE_KERNEL_CHANNEL
     $env:CONSOLE_KERNEL_CHANNEL = $null
-    if ([string]$ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { return }
-    if ($names -notmatch '^[0-9]+,[0-9]+$') { return }
+
+    # Prompt level (see the top): wraps the prompt function of the moment in the markers.
+    $toPrompt = {
+        try {
+            $variable = $ExecutionContext.SessionState.PSVariable.Get('global:LASTEXITCODE')
+            $before = $null
+            if ($variable) { $before = $variable.Value }
+            $global:__ConsolePrompt = @{ UserPrompt = $function:prompt; ExitBefore = $before }
+            Microsoft.PowerShell.Management\Set-Item -Path function:global:prompt -Value {
+                $ok = $?
+                $st = $global:__ConsolePrompt
+                $esc = [string][char]27
+                $code = '0'
+                $variable = $ExecutionContext.SessionState.PSVariable.Get('global:LASTEXITCODE')
+                $lastExit = $null
+                if ($variable) { $lastExit = $variable.Value }
+                if (-not $ok) {
+                    $code = '1'
+                    # A changed reference means that a native program ran in the line (as for
+                    # the end marker).
+                    if ($lastExit -is [int] -and $lastExit -ne 0 -and -not [object]::ReferenceEquals($lastExit, $st.ExitBefore)) {
+                        $code = [string]$lastExit
+                    }
+                }
+                $st.ExitBefore = $lastExit
+                $discarded = 0
+                try {
+                    while ([Console]::KeyAvailable) {
+                        $key = [Console]::ReadKey($true)
+                        if ($key.KeyChar -ne [char]0 -and $key.KeyChar -ne [char]3) { $discarded += [System.Text.Encoding]::UTF8.GetByteCount([string]$key.KeyChar) }
+                    }
+                } catch { }
+                $utf8 = [System.Text.UTF8Encoding]::new($false)
+                try {
+                    [Console]::InputEncoding = $utf8
+                    [Console]::OutputEncoding = $utf8
+                } catch { }
+                $dir = ''
+                try { $dir = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath } catch { }
+                [Console]::Write($esc + ']7711;A;' + $code + ';' + $discarded + $esc + '\' + $esc + ']9;9;' + $dir + $esc + '\')
+                $text = ''
+                try { if ($st.UserPrompt) { $text = (@(& $st.UserPrompt) | ForEach-Object { [string]$_ }) -join '' } } catch { }
+                if (-not $text) { $text = 'PS ' + $dir + '> ' }
+                $text + $esc + ']7711;B' + $esc + '\'
+            }
+        } catch { }
+    }
+
+    if ([string]$ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { & $toPrompt; return }
+    if ($names -notmatch '^[0-9]+,[0-9]+$') { & $toPrompt; return }
     $parts = $names.Split(',')
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     try {
@@ -68,13 +127,19 @@
         $in = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::In, $parts[0])
         $out = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::Out, $parts[1])
         # [all]
-    } catch { return }
+    } catch { & $toPrompt; return }
     $reader = [System.IO.StreamReader]::new($in, $utf8)
     $writer = [System.IO.StreamWriter]::new($out, $utf8)
     $writer.AutoFlush = $true
     $writer.NewLine = [string][char]10
-    $init = $reader.ReadLine()
-    if ($init -cnotmatch '^init [0-9a-f]{32}$') { return }
+    $init = $null
+    try { $init = $reader.ReadLine() } catch { }
+    if ($init -cnotmatch '^init [0-9a-f]{32}$') {
+        try { $reader.Dispose() } catch { }
+        try { $writer.Dispose() } catch { }
+        & $toPrompt
+        return
+    }
 
     $shell = 'powershell'
     if ($PSVersionTable.PSVersion.Major -ge 6) { $shell = 'pwsh' }
@@ -95,6 +160,7 @@
         OurReadLine = $null
         MaxLine     = 1048576
         LastSaved   = $null
+        ToPrompt    = $toPrompt
     }
 
     # Spec 5.8 item 4: the console's input and output code pages are UTF-8. The page belongs to
@@ -118,7 +184,8 @@
 
     # The name of PSReadLine's lock of the history file at Path: a mutex named after the
     # FNV-1a hash of the path (lower case on Windows), each character hashed as its low byte,
-    # then its high byte (PSReadLine 2.0 to 2.3, GetHistorySaveFileMutexName).
+    # then its high byte (GetHistorySaveFileMutexName of PSReadLine 2.0 and 2.4, the versions
+    # the contract tests compare it with).
     $k.HistoryMutexName = {
         param([string]$Path)
         $key = $Path
@@ -185,7 +252,8 @@
         } catch { }
     }
 
-    # Gives the terminal back to PowerShell when the channel has ended (see the top).
+    # Gives the terminal back to PowerShell when the channel has ended, with the user's prompt
+    # marked for Prompt level (see the top).
     $k.Release = {
         $st = $global:__ConsoleKernel
         try { [Console]::TreatControlCAsInput = $false } catch { }
@@ -198,6 +266,7 @@
         try { $st.Reader.Dispose() } catch { }
         try { $st.Writer.Dispose() } catch { }
         Microsoft.PowerShell.Management\Remove-Item -Path variable:global:__ConsoleKernel
+        & $st.ToPrompt
     }
 
     # A text field: '=' and the percent-encoded text, in pieces (Windows PowerShell's
@@ -329,12 +398,14 @@
             if ($f[0] -ceq 'run' -and $f.Count -ge 4 -and $f[1] -cmatch '^[0-9a-f-]{36}$' -and $f[2] -cmatch '^[0-9a-f]{32}$') {
                 $text = & $st.Dec $f[3]
                 # Spec 4.4 item 4: terminal input nobody read since the last run is discarded,
-                # and counted (as the UTF-8 length of the characters the console delivers).
+                # and counted (as the UTF-8 length of the characters the console delivers). A
+                # Ctrl-C there is an interrupt that reached the idle kernel as a key (the host's
+                # way out of a completion, or the user's), not typed text: it is not counted.
                 $discarded = 0
                 try {
                     while ([Console]::KeyAvailable) {
                         $key = [Console]::ReadKey($true)
-                        if ($key.KeyChar -ne [char]0) { $discarded += $st.Utf8.GetByteCount([string]$key.KeyChar) }
+                        if ($key.KeyChar -ne [char]0 -and $key.KeyChar -ne [char]3) { $discarded += $st.Utf8.GetByteCount([string]$key.KeyChar) }
                     }
                 } catch { }
                 try { [Console]::TreatControlCAsInput = $false } catch { }

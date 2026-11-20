@@ -33,19 +33,23 @@ pub enum KernelError {
     /// The operating system's random source failed.
     #[error("the system random source failed: {0}")]
     Random(getrandom::Error),
-    /// The program is not a shell this crate has a Full-level kernel for.
-    #[error("no Full-level kernel for this program")]
+    /// The program is not a shell this crate has an integration for at the level asked (on
+    /// this host).
+    #[error("no integration for this program at the level asked")]
     UnsupportedShell,
-    /// An argument of the launch spec would replace the kernel loop (a command or script to
-    /// run, or an option the bootstrap cannot honour); the session must run at another level.
+    /// An argument of the launch spec would replace the kernel loop or keep the shell from
+    /// drawing its prompt (a command or script to run, or an option the bootstrap cannot
+    /// honour); the session must run at another level.
     #[error("the argument {0:?} cannot be combined with the kernel bootstrap")]
     UnsupportedArgument(String),
     /// The launch spec is for an execution environment this bootstrap does not cover (WSL2
     /// kernels are started by the WSL agent, spec §6.10).
     #[error("this bootstrap is for host sessions only")]
     UnsupportedEnvironment,
-    /// The launch spec asks for another level than Full (spec §4.2); this crate plans Full
-    /// kernels only.
-    #[error("the launch spec does not ask for a Full-level kernel")]
-    NotFullLevel,
+    /// The launch spec asks for Raw level (spec §4.2): no integration.
+    #[error("the launch spec asks for Raw level")]
+    RawLevel,
+    /// A Full-level plan needs the kernel channel's pipe ends, and the request has none.
+    #[error("a Full-level plan needs the kernel channel")]
+    NoChannel,
 }

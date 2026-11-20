@@ -13,6 +13,9 @@ use crate::harness::{
     Finished, Home, Kernel, Options, START_TIMEOUT, Shell, TIMEOUT, printable, visible, windows,
 };
 
+/// The suite runs Full-level kernels; cmd has none (`Shell::find` never gives one).
+const FULL_ONLY: &str = "the contract suite runs Full-level kernels only, and cmd has none";
+
 fn hermetic(shell: &Shell, backend: &PtyBackend) -> Kernel {
     let dialect = Dialect(shell.kind);
     Kernel::start(
@@ -662,6 +665,7 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
                      complete -F _ck_probe_complete ck-probecmd\n"
                 ),
             ),
+            ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
         };
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
         std::fs::write(path, text).expect("startup file");
@@ -724,6 +728,7 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
         }
         ShellKind::Fish => format!("env CK_PROBE='run;{all}' '{exe}' {args}"),
         ShellKind::Bash | ShellKind::Zsh => format!("CK_PROBE='run;{all}' '{exe}' {args}"),
+        ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
     });
     // libtest prints its own `test probe::channel_probe ... ` in front of the report.
     let run_text = run.text();
@@ -763,6 +768,7 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
             assert!(profile.iter().all(|s| s == "absent"), "{profile:?}");
             assert!(run.iter().all(|s| s == "absent"), "{run:?}");
         }
+        ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
     }
     // The channel still works.
     assert_eq!(kernel.run(&Dialect(shell.kind).echo("ck-after-probes")).exit, Some(0));
@@ -826,7 +832,7 @@ pub fn incomplete_and_empty_text(shell: &Shell, backend: &PtyBackend) {
             Some("Write-Output @'\nck-incomplete-heredoc")
         }
         ShellKind::Bash | ShellKind::Zsh => Some("cat <<CKEOF\nck-incomplete-heredoc"),
-        ShellKind::Fish => None,
+        ShellKind::Fish | ShellKind::Cmd => None,
     };
     if let Some(text) = heredoc {
         let run = kernel.run(text);
@@ -1106,8 +1112,8 @@ pub fn user_hook_output_belongs_to_the_run(shell: &Shell, backend: &PtyBackend) 
              function ck_post --on-event fish_postexec; echo ck-hook-after; end\n",
             true,
         ),
-        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
-            eprintln!("SKIP: PowerShell has no prompt hooks of its own");
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell | ShellKind::Cmd => {
+            eprintln!("SKIP: {:?} has no prompt hooks of its own", shell.kind);
             return;
         }
     };
@@ -1154,6 +1160,7 @@ pub fn a_run_that_sets_the_prompt(shell: &Shell, backend: &PtyBackend) {
         ShellKind::Bash => "PS1='CKRUNPROMPT$ '",
         ShellKind::Zsh => "PS1='CKRUNPROMPT%# '",
         ShellKind::Fish => "function fish_prompt; echo -n 'CKRUNPROMPT> '; end",
+        ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
     };
     let mut kernel = hermetic(shell, backend);
     kernel.run(set);

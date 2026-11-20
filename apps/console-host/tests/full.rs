@@ -166,10 +166,6 @@ fn shell(kind: Kind) -> Option<Shell> {
         println!("SKIP: {kind:?} is not installed on this machine");
         return None;
     };
-    if windows() && std::env::var_os("CONSOLE_DEV_CACHE").is_some() {
-        note(kind, "reading the shell's files once (builder)");
-        warm_shell_files(kind);
-    }
     let mut env = Vec::new();
     if kind == Kind::Pwsh && !windows() && !has_icu() {
         env.push(("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT".to_owned(), "1".to_owned()));
@@ -250,60 +246,6 @@ fn run_tool(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Reads a Windows PowerShell installation once per builder before the first start, so that
-/// starts are not timed against a builder volume that is restored lazily from its image
-/// (K.md "Cold start"). Only on a builder (`CONSOLE_DEV_CACHE` set). The marker and lock are the
-/// kernel contract suite's (`warm_shell_files` in its harness): one reader at a time, and
-/// whichever suite reads first spares the other.
-fn warm_shell_files(kind: Kind) {
-    fn read_tree(dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                read_tree(&path);
-            } else {
-                let _ = std::fs::read(&path);
-            }
-        }
-    }
-    let root =
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
-    let (name, trees) = match kind {
-        Kind::WindowsPowerShell => (
-            "windows-powershell",
-            vec![
-                root.join("System32\\WindowsPowerShell"),
-                root.join("Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation"),
-                PathBuf::from("C:\\Program Files\\WindowsPowerShell"),
-            ],
-        ),
-        Kind::Pwsh => ("pwsh", vec![PathBuf::from("C:\\Program Files\\PowerShell")]),
-        _ => return,
-    };
-    let done = std::env::temp_dir().join(format!("console-kernel-tests-warm-{name}.done"));
-    let lock = std::env::temp_dir().join("console-kernel-tests-warm.lock");
-    let until = Instant::now() + Duration::from_secs(240);
-    while !done.exists() && Instant::now() < until {
-        if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
-            for tree in &trees {
-                read_tree(tree);
-            }
-            let _ = std::fs::write(&done, b"");
-            let _ = std::fs::remove_file(&lock);
-        } else {
-            let stale = std::fs::metadata(&lock)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|time| time.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(150));
-            if stale {
-                let _ = std::fs::remove_file(&lock);
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-}
 impl Kind {
     fn powershell(self) -> bool {
         matches!(self, Kind::Pwsh | Kind::WindowsPowerShell)

@@ -1,21 +1,39 @@
 //! Bootstrap plans (spec §4.4 table "Expected starting points", §14.1 `console-kernel`:
 //! "integration scripts per shell, kernel channel messages, bootstrap plans").
 //!
-//! A plan says exactly how to start a shell with its kernel loop: the program, the arguments,
+//! A plan says exactly how to start a shell with its integration: the program, the arguments,
 //! the complete environment, and the files to write into a Console-owned integration
 //! directory first (never a user file). Starting the process, creating the channel, and
 //! writing the files are the session host's work; this module computes and does no I/O.
 //!
+//! **Full level** (spec §4.3, §4.4): the kernel loop and its channel.
+//!
 //! | Shell | Started as | Files |
 //! |---|---|---|
 //! | PowerShell 7, Windows PowerShell 5.1 | `… -NoLogo -NoExit -Command <kernel.ps1 as inline text>` | none (an inline text runs under every execution policy, a script file does not) |
-//! | bash | `bash --rcfile <dir>/kernel.bash -i` | `kernel.bash` |
-//! | zsh | `zsh -i`, with `ZDOTDIR=<dir>/zsh` | `zsh/.zshenv`, `zsh/.zprofile`, `zsh/.zshrc`, `zsh/.zlogin` |
-//! | fish | `fish -i`, with `<dir>/fish-data` first on `XDG_DATA_DIRS` | `fish-data/fish/vendor_conf.d/console-kernel.fish` |
+//! | bash (not on a Windows host) | `bash --rcfile <dir>/kernel.bash -i` | `kernel.bash` |
+//! | zsh (not on a Windows host) | `zsh -i`, with `ZDOTDIR=<dir>/zsh` | `zsh/.zshenv`, `zsh/.zprofile`, `zsh/.zshrc`, `zsh/.zlogin` |
+//! | fish (not on a Windows host) | `fish -i`, with `<dir>/fish-data` first on `XDG_DATA_DIRS` | `fish-data/fish/vendor_conf.d/console-kernel.fish` |
 //!
-//! Every shell also gets `CONSOLE_KERNEL_CHANNEL=<from host>,<to host>`: the numbers of the two
-//! inherited pipe ends (spec §4.3: "Its handle number may appear in the environment; nothing
-//! secret does"). The integration takes it out of the environment before anything else.
+//! Every Full-level shell also gets `CONSOLE_KERNEL_CHANNEL=<from host>,<to host>`: the
+//! numbers of the two inherited pipe ends (spec §4.3: "Its handle number may appear in the
+//! environment; nothing secret does"). The integration takes it out of the environment before
+//! anything else.
+//!
+//! **Prompt level** (spec §4.2, ADR-102): no channel; the shell's prompt writes the prompt
+//! markers of [`crate::marker`], and the session host types each run into the terminal.
+//!
+//! | Shell | Started as | Files |
+//! |---|---|---|
+//! | cmd.exe | `cmd.exe [kept switches] /k <dir>\console-init.cmd`, with `PROMPT` = the markers around the user's `PROMPT` (default `$P$G`) | `console-init.cmd` (the UTF-8 code page, spec §5.8 item 4) |
+//! | bash on a Windows host (Git Bash, MSYS2, Cygwin) | `bash --rcfile <dir>/prompt.bash -i` | `prompt.bash` |
+//! | PowerShell 7, Windows PowerShell 5.1 | as at Full level, without the channel: `kernel.ps1` finds none and marks the user's prompt instead | none |
+//!
+//! A launch that asks for Full level gets a Prompt-level plan where the shell has no Full-level
+//! kernel on this host but has a Prompt-level integration (cmd, Git Bash); the plan's
+//! [`BootstrapPlan::level`] says which. A PowerShell kernel that cannot run (no channel, a
+//! language mode that forbids it, a channel that ended) marks the user's prompt itself, so a
+//! Full-level PowerShell session can continue at Prompt level ([`BootstrapPlan::prompt`]).
 
 use std::path::Path;
 
@@ -38,6 +56,9 @@ const PLAN_VARIABLES: &[&str] = &[
     "CONSOLE_KERNEL_XDG_DATA_DIRS",
 ];
 
+/// cmd's prompt when the user has none (cmd's own default).
+const CMD_DEFAULT_PROMPT: &str = "$P$G";
+
 const POWERSHELL: &str = include_str!("scripts/kernel.ps1");
 const BASH: &str = include_str!("scripts/kernel.bash");
 const ZSH_ENV: &str = include_str!("scripts/zsh/zshenv.zsh");
@@ -45,6 +66,10 @@ const ZSH_PROFILE: &str = include_str!("scripts/zsh/zprofile.zsh");
 const ZSH_RC: &str = include_str!("scripts/zsh/zshrc.zsh");
 const ZSH_LOGIN: &str = include_str!("scripts/zsh/zlogin.zsh");
 const FISH: &str = include_str!("scripts/kernel.fish");
+const BASH_PROMPT: &str = include_str!("scripts/prompt.bash");
+/// cmd's file for `/k`: the UTF-8 code page (spec §5.8 item 4; only a program attached to the
+/// console can set it). CRLF, as batch files are written.
+const CMD_INIT: &str = "@chcp 65001>nul\r\n";
 
 /// How the shell names the two inherited pipe ends of the channel: what
 /// `console_pty::InheritedPipe::child_name` returns for each.
@@ -63,13 +88,15 @@ pub struct BootstrapRequest<'a> {
     pub spec: &'a LaunchSpec,
     /// The complete environment the session would get without integration (spec §6.7).
     pub base_env: &'a [(String, String)],
-    /// The channel's pipe ends as the child will name them.
-    pub channel: &'a ChannelNames,
+    /// The channel's pipe ends as the child will name them; a Full-level plan needs them, a
+    /// Prompt-level plan uses none.
+    pub channel: Option<&'a ChannelNames>,
     /// The Console-owned, versioned integration directory the plan's files go into.
     pub integration_dir: &'a Path,
     /// Whether the session runs on a Windows host. POSIX shells there are MSYS2 or Cygwin
     /// builds (Git Bash), which give a program started by a native parent no descriptor for an
-    /// inherited handle other than the standard three: they have no plan (Prompt level, K.md).
+    /// inherited handle other than the standard three: no Full level for them (K.md); bash has
+    /// a Prompt-level plan there.
     pub windows: bool,
 }
 
@@ -82,11 +109,26 @@ pub struct PlanFile {
     pub contents: String,
 }
 
-/// How to start one shell with its kernel loop.
+/// What a shell's Prompt-level integration writes ([`crate::marker`]: `A`, `B`, and maybe `C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptMarkers {
+    /// The shell writes the execute marker `C` after its echo of an accepted line (bash's
+    /// `PS0`). Without it the echo of a typed line is the first line the terminal shows after
+    /// the input marker (cmd, PowerShell).
+    pub execute: bool,
+}
+
+/// How to start one shell with its integration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapPlan {
     /// The shell.
     pub shell: ShellKind,
+    /// The level the plan starts the shell at: Full (with the kernel channel) or Prompt.
+    pub level: KernelLevel,
+    /// The shell's prompt markers at Prompt level: for a Prompt-level plan, and for a
+    /// Full-level plan whose kernel marks the prompt when it cannot run (PowerShell). `None`:
+    /// the shell has no Prompt level here.
+    pub prompt: Option<PromptMarkers>,
     /// The program, as in the launch spec.
     pub program: String,
     /// The arguments.
@@ -97,34 +139,66 @@ pub struct BootstrapPlan {
     pub files: Vec<PlanFile>,
 }
 
-/// Computes the plan that starts `request.spec` with its kernel loop.
+/// The Prompt-level markers `shell` writes on this host, if it has a Prompt level here.
+fn prompt_markers(shell: ShellKind, windows: bool) -> Option<PromptMarkers> {
+    match shell {
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell | ShellKind::Cmd => {
+            Some(PromptMarkers { execute: false })
+        }
+        ShellKind::Bash if windows => Some(PromptMarkers { execute: true }),
+        ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => None,
+    }
+}
+
+/// Whether `shell` has a Full-level kernel on this host.
+fn full_here(shell: ShellKind, windows: bool) -> bool {
+    match shell {
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => true,
+        ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => !windows,
+        ShellKind::Cmd => false,
+    }
+}
+
+/// Computes the plan that starts `request.spec` with its integration: at Full level when the
+/// spec asks for it and the shell has a Full-level kernel on this host, otherwise at Prompt
+/// level when the shell has a Prompt-level integration here (spec §4.2).
 ///
-/// Fails with [`KernelError::UnsupportedShell`] for a program that is not a shell with a
-/// Full-level kernel, [`KernelError::UnsupportedArgument`] when the launch spec's arguments
-/// would replace the loop (a command or script to run), and
+/// Fails with [`KernelError::UnsupportedShell`] for a program without either,
+/// [`KernelError::UnsupportedArgument`] when the launch spec's arguments would replace the
+/// loop or keep the shell from drawing its prompt (a command or script to run, cmd's `/q`),
 /// [`KernelError::UnsupportedEnvironment`] for WSL2 (the WSL agent starts those, spec §6.10),
-/// and [`KernelError::NotFullLevel`] when the spec asks for another level. The caller then
-/// runs the session at another level (spec §4.2).
+/// [`KernelError::RawLevel`] when the spec asks for Raw level, and [`KernelError::NoChannel`]
+/// for a Full-level plan without the channel's names. The caller then runs the session at
+/// another level (spec §4.2).
 pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError> {
-    if request.spec.level != KernelLevel::Full {
-        return Err(KernelError::NotFullLevel);
+    if request.spec.level == KernelLevel::Raw {
+        return Err(KernelError::RawLevel);
     }
     if request.spec.env != ExecEnv::Host {
         return Err(KernelError::UnsupportedEnvironment);
     }
     let shell = ShellKind::detect(&request.spec.program).ok_or(KernelError::UnsupportedShell)?;
-    let posix = matches!(shell, ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish);
-    if posix && request.windows {
+    let prompt = prompt_markers(shell, request.windows);
+    let level = if request.spec.level == KernelLevel::Full && full_here(shell, request.windows) {
+        KernelLevel::Full
+    } else if prompt.is_some() {
+        KernelLevel::Prompt
+    } else {
         return Err(KernelError::UnsupportedShell);
-    }
+    };
     let mut env: Vec<(String, String)> = request
         .base_env
         .iter()
         .filter(|(name, _)| !PLAN_VARIABLES.iter().any(|owned| name.eq_ignore_ascii_case(owned)))
         .cloned()
         .collect();
-    let channel = format!("{},{}", request.channel.from_host, request.channel.to_host);
-    env.push((CHANNEL_VARIABLE.to_owned(), channel));
+    if level == KernelLevel::Full {
+        let channel = request.channel.ok_or(KernelError::NoChannel)?;
+        env.push((
+            CHANNEL_VARIABLE.to_owned(),
+            format!("{},{}", channel.from_host, channel.to_host),
+        ));
+    }
     let dir = request.integration_dir;
     let mut files = Vec::new();
     let args = match shell {
@@ -135,6 +209,35 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
             }
             args.extend(["-NoExit".into(), "-Command".into(), powershell_text(request.windows)]);
             args
+        }
+        ShellKind::Cmd => {
+            let mut args = cmd_user_args(&request.spec.args)?;
+            let user = env
+                .iter()
+                .position(|(name, _)| name.eq_ignore_ascii_case("PROMPT"))
+                .map(|at| env.remove(at).1)
+                .filter(|prompt| !prompt.is_empty())
+                .unwrap_or_else(|| CMD_DEFAULT_PROMPT.to_owned());
+            env.push(("PROMPT".into(), cmd_prompt(&user)));
+            files.push(PlanFile {
+                relative_path: "console-init.cmd".into(),
+                contents: CMD_INIT.into(),
+            });
+            // `\` as cmd.exe names paths; the PTY adapter quotes the argument as data.
+            let init = dir.join("console-init.cmd").display().to_string().replace('/', "\\");
+            args.extend(["/k".into(), init]);
+            args
+        }
+        ShellKind::Bash if level == KernelLevel::Prompt => {
+            if posix_login_args(&request.spec.args)? {
+                env.push(("CONSOLE_KERNEL_LOGIN".into(), "1".into()));
+            }
+            files.push(PlanFile {
+                relative_path: "prompt.bash".into(),
+                contents: BASH_PROMPT.into(),
+            });
+            let rcfile = dir.join("prompt.bash").display().to_string();
+            vec!["--rcfile".into(), rcfile, "-i".into()]
         }
         ShellKind::Bash => {
             if bash_user_args(&request.spec.args)? {
@@ -192,7 +295,45 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
             args
         }
     };
-    Ok(BootstrapPlan { shell, program: request.spec.program.clone(), args, env, files })
+    Ok(BootstrapPlan {
+        shell,
+        level,
+        prompt,
+        program: request.spec.program.clone(),
+        args,
+        env,
+        files,
+    })
+}
+
+/// cmd's `PROMPT` at Prompt level: the prompt marker (no exit status: cmd cannot report one)
+/// and the directory (OSC 9;9, `$P`) before the user's prompt, the input marker after it
+/// (`crate::marker`). cmd writes `$E` as ESC.
+fn cmd_prompt(user: &str) -> String {
+    format!("$E]7711;A;;$E\\$E]9;9;$P$E\\{user}$E]7711;B$E\\")
+}
+
+/// The user's cmd.exe arguments that the bootstrap keeps: plain switches (`/d`, `/a`, `/u`,
+/// `/e:on`, `/v:on`, …). `/c`, `/k`, `/r`, and `/s` would replace or reshape the command the
+/// plan gives, and `/q` turns echo off, with which cmd draws no prompt at all.
+fn cmd_user_args(args: &[String]) -> Result<Vec<String>, KernelError> {
+    args.iter()
+        .map(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            let bytes = lower.as_bytes();
+            let switch = matches!(bytes, [b'/', letter, ..] if letter.is_ascii_alphabetic())
+                && (bytes.len() == 2
+                    || (bytes.len() > 3
+                        && bytes[2] == b':'
+                        && bytes[3..].iter().all(u8::is_ascii_alphanumeric)));
+            let refused = matches!(bytes.get(1), Some(b'c' | b'k' | b'r' | b's' | b'q'));
+            if switch && !refused {
+                Ok(arg.clone())
+            } else {
+                Err(KernelError::UnsupportedArgument(arg.clone()))
+            }
+        })
+        .collect()
 }
 
 /// The version of the integration files: the package version and a digest of every script
@@ -202,7 +343,9 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
 #[must_use]
 pub fn integration_version() -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for script in [POWERSHELL, BASH, ZSH_ENV, ZSH_PROFILE, ZSH_RC, ZSH_LOGIN, FISH] {
+    for script in
+        [POWERSHELL, BASH, ZSH_ENV, ZSH_PROFILE, ZSH_RC, ZSH_LOGIN, FISH, BASH_PROMPT, CMD_INIT]
+    {
         // A zero byte after each script keeps the boundaries between them in the digest.
         for byte in script.bytes().chain([0]) {
             hash ^= u64::from(byte);
@@ -303,10 +446,15 @@ mod tests {
         plan(&BootstrapRequest {
             spec,
             base_env: base,
-            channel: &channel,
+            channel: Some(&channel),
             integration_dir: &dir,
             windows,
         })
+    }
+
+    fn at(level: KernelLevel, mut spec: LaunchSpec) -> LaunchSpec {
+        spec.level = level;
+        spec
     }
 
     fn value<'a>(plan: &'a BootstrapPlan, name: &str) -> Option<&'a str> {
@@ -521,13 +669,41 @@ mod tests {
         }
     }
 
+    /// Spec §4.2: Raw level has no integration; PowerShell at Prompt level is started as at
+    /// Full level but without the channel, so its kernel marks the prompt instead; and a Full
+    /// plan of PowerShell says that its kernel can continue at Prompt level.
     #[test]
-    fn only_full_level_launch_specs_get_a_plan() {
-        for level in [KernelLevel::Prompt, KernelLevel::Raw] {
-            let mut prompt = spec("pwsh", &[]);
-            prompt.level = level;
-            assert!(matches!(plan_for(&prompt, &[], true), Err(KernelError::NotFullLevel)));
-        }
+    fn levels_raw_prompt_and_full() {
+        assert!(matches!(
+            plan_for(&at(KernelLevel::Raw, spec("pwsh", &[])), &[], true),
+            Err(KernelError::RawLevel)
+        ));
+        let base = vec![("CONSOLE_KERNEL_CHANNEL".to_owned(), "1,2".to_owned())];
+        let prompt =
+            plan_for(&at(KernelLevel::Prompt, spec("pwsh", &[])), &base, true).expect("plan");
+        assert_eq!(prompt.level, KernelLevel::Prompt);
+        assert_eq!(value(&prompt, CHANNEL_VARIABLE), None, "no channel, not even an inherited one");
+        assert_eq!(prompt.args.last(), Some(&powershell_text(true)));
+        assert_eq!(prompt.prompt, Some(PromptMarkers { execute: false }));
+        let full = plan_for(&spec("pwsh", &[]), &[], true).expect("plan");
+        assert_eq!((full.level, full.prompt), (KernelLevel::Full, prompt.prompt));
+        // A Full plan needs the channel's names.
+        let dir = PathBuf::from("/data");
+        let request = BootstrapRequest {
+            spec: &spec("pwsh", &[]),
+            base_env: &[],
+            channel: None,
+            integration_dir: &dir,
+            windows: true,
+        };
+        assert!(matches!(plan(&request), Err(KernelError::NoChannel)));
+        // POSIX shells on a POSIX host: Full, with no Prompt level of their own.
+        let bash = plan_for(&spec("/bin/bash", &[]), &[], false).expect("plan");
+        assert_eq!((bash.level, bash.prompt), (KernelLevel::Full, None));
+        assert!(matches!(
+            plan_for(&at(KernelLevel::Prompt, spec("/usr/bin/fish", &[])), &[], false),
+            Err(KernelError::UnsupportedShell)
+        ));
     }
 
     #[test]
@@ -538,12 +714,9 @@ mod tests {
         assert_eq!(plan.args[2], "-i");
         assert_eq!(value(&plan, "CONSOLE_KERNEL_LOGIN"), Some("1"));
         assert_eq!(plan.files[0].relative_path, "kernel.bash");
-        // On a Windows host the POSIX shells are MSYS2 or Cygwin builds: no Full-level plan.
-        for program in [
-            "C:\\Program Files\\Git\\bin\\bash.exe",
-            "C:\\msys64\\usr\\bin\\zsh.exe",
-            "C:\\msys64\\usr\\bin\\fish.exe",
-        ] {
+        // On a Windows host the POSIX shells are MSYS2 or Cygwin builds: no Full-level plan;
+        // zsh and fish have no Prompt level there either.
+        for program in ["C:\\msys64\\usr\\bin\\zsh.exe", "C:\\msys64\\usr\\bin\\fish.exe"] {
             assert!(
                 matches!(
                     plan_for(&spec(program, &[]), &[], true),
@@ -552,6 +725,69 @@ mod tests {
                 "{program}"
             );
         }
+    }
+
+    /// ADR-102: Git Bash runs at Prompt level, also when Full level is asked for: its own rc
+    /// file, no channel, and a login shell (Git Bash's own profile) loads its files through it.
+    #[test]
+    fn git_bash_runs_at_prompt_level() {
+        let base = vec![("CONSOLE_KERNEL_CHANNEL".to_owned(), "1,2".to_owned())];
+        for level in [KernelLevel::Full, KernelLevel::Prompt] {
+            let program = "C:\\Program Files\\Git\\bin\\bash.exe";
+            let plan =
+                plan_for(&at(level, spec(program, &["--login", "-i"])), &base, true).expect("plan");
+            assert_eq!(plan.level, KernelLevel::Prompt);
+            assert_eq!(plan.prompt, Some(PromptMarkers { execute: true }));
+            assert_eq!(plan.args[0], "--rcfile");
+            assert!(plan.args[1].ends_with("prompt.bash"), "{}", plan.args[1]);
+            assert_eq!(plan.args[2], "-i");
+            assert_eq!(value(&plan, "CONSOLE_KERNEL_LOGIN"), Some("1"));
+            assert_eq!(value(&plan, CHANNEL_VARIABLE), None);
+            assert_eq!(plan.files[0].relative_path, "prompt.bash");
+        }
+        assert!(matches!(
+            plan_for(&spec("C:\\Program Files\\Git\\bin\\bash.exe", &["-c", "ls"]), &[], true),
+            Err(KernelError::UnsupportedArgument(_))
+        ));
+    }
+
+    /// cmd.exe (spec §4.4 table, §13.6): Prompt level through `PROMPT`, which wraps the user's
+    /// own prompt (or cmd's default) in the markers; `/k` runs only Console's own file; switches
+    /// that run a command or turn the prompt off make no plan.
+    #[test]
+    fn cmd_marks_its_prompt_through_the_environment() {
+        let cmd = "C:\\Windows\\System32\\cmd.exe";
+        let plan = plan_for(&spec(cmd, &["/d"]), &[], true).expect("plan");
+        assert_eq!(plan.level, KernelLevel::Prompt);
+        assert_eq!(plan.prompt, Some(PromptMarkers { execute: false }));
+        assert_eq!(plan.args[..2], ["/d", "/k"]);
+        assert!(plan.args[2].ends_with("\\console-init.cmd"), "{}", plan.args[2]);
+        assert_eq!(plan.args.len(), 3);
+        assert_eq!(plan.files[0].relative_path, "console-init.cmd");
+        assert_eq!(plan.files[0].contents, "@chcp 65001>nul\r\n");
+        assert_eq!(
+            value(&plan, "PROMPT"),
+            Some("$E]7711;A;;$E\\$E]9;9;$P$E\\$P$G$E]7711;B$E\\"),
+            "cmd's default prompt"
+        );
+        let base = vec![("Prompt".to_owned(), "TEST$G$S".to_owned())];
+        let plan = plan_for(&spec(cmd, &[]), &base, true).expect("plan");
+        assert_eq!(plan.env.iter().filter(|(n, _)| n.eq_ignore_ascii_case("prompt")).count(), 1);
+        assert_eq!(
+            value(&plan, "PROMPT"),
+            Some("$E]7711;A;;$E\\$E]9;9;$P$E\\TEST$G$S$E]7711;B$E\\")
+        );
+        for refused in ["/c", "/K", "/r", "/q", "/s", "dir", "/v:on&x", "/"] {
+            assert!(
+                matches!(
+                    plan_for(&spec(cmd, &[refused]), &[], true),
+                    Err(KernelError::UnsupportedArgument(arg)) if arg == refused
+                ),
+                "{refused}"
+            );
+        }
+        let kept = plan_for(&spec(cmd, &["/e:on", "/V:ON", "/u"]), &[], true).expect("plan");
+        assert_eq!(kept.args[..3], ["/e:on", "/V:ON", "/u"]);
     }
 
     #[test]
@@ -587,7 +823,7 @@ mod tests {
     #[test]
     fn other_programs_and_wsl_have_no_plan() {
         assert!(matches!(
-            plan_for(&spec("C:\\Windows\\System32\\cmd.exe", &[]), &[], true),
+            plan_for(&spec("C:\\Python\\python.exe", &[]), &[], true),
             Err(KernelError::UnsupportedShell)
         ));
         let mut wsl = spec("/bin/bash", &[]);
@@ -605,6 +841,7 @@ mod tests {
             ("zshrc", ZSH_RC),
             ("zlogin", ZSH_LOGIN),
             ("kernel.fish", FISH),
+            ("prompt.bash", BASH_PROMPT),
         ] {
             assert!(script.is_ascii(), "{name}");
             assert!(!script.contains('\r'), "{name}");
