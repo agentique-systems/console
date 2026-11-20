@@ -42,9 +42,10 @@
 //! A chunk that cannot be read is skipped with a warning (its lines cannot be searched); every
 //! search tries it again, and the store tries to index it again at every open. A page ends when
 //! it holds its limit of matches, or once it has read [`SearchWork::bytes`] of chunk files or
-//! spent [`SearchWork::time`], checked at every row and every source, where the next page
-//! resumes: where the search of the last stream read ended ([`OutputSearch::next_position`]),
-//! or past the last line of a stream none of whose rows could hold a match.
+//! spent [`SearchWork::time`], checked before every chunk file it reads (the lines of a chunk
+//! read are searched) and before every source, where the next page resumes: where the search
+//! of the last stream read ended ([`OutputSearch::next_position`]), or past the last line of a
+//! stream none of whose rows could hold a match.
 //!
 //! # Disk (spec §10.3)
 //!
@@ -706,8 +707,8 @@ enum Flow {
 /// One page of a search (client.md "Search"; module documentation): the matches of `query` in
 /// the streams of `sources` (each with the cell its matches are in) after `after`, at most
 /// [`page_limit`]`(limit)`, in the order of [`SearchPosition`]. Sources without a stream are
-/// passed over. The page ends early, with `next`, once it has cost `work`: checked at every line
-/// read and before every source.
+/// passed over. The page ends early, with `next`, once it has cost `work`: checked before every
+/// chunk file read and before every source.
 pub(crate) fn search(
     conn: &Connection,
     output: &Path,
@@ -823,6 +824,14 @@ impl Reading<'_> {
             let mut continues = false;
             // The row's lines, then on to the end of a logical line that runs past it.
             while index < stream.lines && (index < row.end || continues) {
+                // The cost is in reading chunk files: it is checked before each one. The lines
+                // of a chunk read are searched (a page always gets something for its read).
+                if page.spent()
+                    && !lines.holds(index)
+                    && let Some(next) = page.moves_on(current.next_position().or(ended))
+                {
+                    return Ok(Flow::Stop(Some(next)));
+                }
                 let line = match lines.line(index)? {
                     Line::Read(line) => line,
                     Line::Unreadable { end } => {
@@ -844,11 +853,6 @@ impl Reading<'_> {
                 index += 1;
                 if page.take(found) {
                     return Ok(Flow::Stop(page.last()));
-                }
-                if page.spent()
-                    && let Some(next) = page.moves_on(current.next_position())
-                {
-                    return Ok(Flow::Stop(Some(next)));
                 }
             }
             searched_to = index;
@@ -1013,13 +1017,16 @@ impl<'c> Lines<'c> {
         Lines { conn, output, source, stream, chunk: None, read: 0 }
     }
 
+    /// Whether line `index` is in the chunk held, so that reading it reads no file.
+    fn holds(&self, index: u64) -> bool {
+        self.chunk
+            .as_ref()
+            .is_some_and(|(row, _)| (row.first_line..row.first_line + row.lines).contains(&index))
+    }
+
     /// Line `index`, which the stream holds.
     fn line(&mut self, index: u64) -> Result<Line, StoreError> {
-        let held = self
-            .chunk
-            .as_ref()
-            .is_some_and(|(row, _)| (row.first_line..row.first_line + row.lines).contains(&index));
-        if !held {
+        if !self.holds(index) {
             let gap =
                 || StoreError::corrupt("line index", "the chunks do not cover the kept lines");
             let row = self
