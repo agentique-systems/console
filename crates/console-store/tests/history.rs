@@ -215,7 +215,8 @@ fn a_client_page_filters_in_the_store_ignores_ascii_case_and_continues_by_compar
     })?;
     txn.commit()?;
     // Now only runs[4] (newest) and runs[2] (added again) are left; `after` names runs[3].
-    let next = page(HistoryPageQuery { after: Some(runs[3]), ..Default::default() });
+    let next =
+        store.history_page(&HistoryPageQuery { after: Some(runs[3]), ..Default::default() })?;
     assert_eq!(next.iter().map(|e| e.run).collect::<Vec<_>>(), [runs[2]]);
     Ok(())
 }
