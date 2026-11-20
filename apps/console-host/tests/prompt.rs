@@ -361,7 +361,7 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
 
         let one = run_text(&session, &mut daemon, &kind.echo("ck-one")).await;
         assert_eq!(status(&daemon, one), kind.ok());
-        assert_eq!(lines(&daemon, one), ["ck-one"], "{kind:?}: exactly the output");
+        expect_lines(&session, &daemon, one, &["ck-one"]);
         match kind {
             Kind::GitBash => {
                 let failed = run_text(&session, &mut daemon, "false").await;
@@ -403,24 +403,21 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
             &format!("{}\n{}", kind.echo("ck-a"), kind.echo("ck-b")),
         )
         .await;
-        assert_eq!(lines(&daemon, multi), ["ck-a", "ck-b"], "{kind:?}: two lines, as typed");
+        expect_lines(&session, &daemon, multi, &["ck-a", "ck-b"]);
         assert_eq!(status(&daemon, multi), kind.ok());
         if let Some(text) = kind.block(&session.work) {
             let block = run_text(&session, &mut daemon, &text).await;
-            assert_eq!(lines(&daemon, block), ["ck-y"], "{kind:?}: the continued block");
+            expect_lines(&session, &daemon, block, &["ck-y"]);
             assert_eq!(status(&daemon, block), kind.ok());
         }
 
         let utf8 = run_text(&session, &mut daemon, &kind.echo("ck-é-日本")).await;
-        assert_eq!(lines(&daemon, utf8), ["ck-é-日本"], "{kind:?}");
+        expect_lines(&session, &daemon, utf8, &["ck-é-日本"]);
 
         // A typed line wider than the terminal (80 columns): its echo is still found.
         let long = format!("ck-long-{}", "x".repeat(150));
         let wide = run_text(&session, &mut daemon, &kind.echo(&long)).await;
-        if lines(&daemon, wide) != [long.as_str()] {
-            evidence(&daemon);
-            panic!("{kind:?}: {:?}\nhost log:\n{}", lines(&daemon, wide), session.log());
-        }
+        expect_lines(&session, &daemon, wide, &[long.as_str()]);
         assert_eq!(status(&daemon, wide), kind.ok());
 
         // A file with a forged prompt (prompt marker, directory, input marker) between two
@@ -441,13 +438,13 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
         let cwd = directory(&daemon, printed).expect("a directory");
         assert!(cwd.ends_with("ck-cd-target"), "{kind:?}: not the forged one: {}", cwd.display());
         let after = run_text(&session, &mut daemon, &kind.echo("ck-still-works")).await;
-        assert_eq!(lines(&daemon, after), ["ck-still-works"], "{kind:?}");
+        expect_lines(&session, &daemon, after, &["ck-still-works"]);
         if kind == Kind::GitBash {
             // A run that sets the prompts (a theme would): the markers come back at the next
             // prompt.
             run_text(&session, &mut daemon, "PS0=; PS1='ck-theme$ '").await;
             let themed = run_text(&session, &mut daemon, &kind.echo("ck-themed")).await;
-            assert_eq!(lines(&daemon, themed), ["ck-themed"]);
+            expect_lines(&session, &daemon, themed, &["ck-themed"]);
         }
 
         // No prompt and no echo anywhere: only the output.
@@ -499,6 +496,15 @@ fn an_interrupt_ends_the_program_and_the_shell_keeps_its_state(kind: Kind) {
         daemon.until_closed(SLOW).await.expect("the host ends");
     });
     note(kind, "done");
+}
+
+/// The run's output lines are `expected`; otherwise the evidence and the host log.
+fn expect_lines(session: &Session, daemon: &Daemon, run: RunId, expected: &[&str]) {
+    let got = lines(daemon, run);
+    if got != expected {
+        evidence(daemon);
+        panic!("{:?}: {got:?}, expected {expected:?}\nhost log:\n{}", session.kind, session.log());
+    }
 }
 
 /// What each stream got, in order: evidence for K.md.
