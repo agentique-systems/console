@@ -520,7 +520,16 @@ Shot 'm-3-after'
 # command that keeps running (it waits for a line), so the live cell has the keyboard.
 Set-Clipboard -Value 'ck-sentinel'
 $liveWrite = "[Console]::Out.Write([char]27 + ']52;c;' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('ck-clip-live')) + [char]7); [void][Console]::ReadLine()"
-[void](WaitFor { EditorFocusedIn $pwsh } 10)
+# Start from a known state, whatever scenario M left: no dialog open, the PowerShell editor
+# focused (a click on it).
+if (ById 'console.dialog') {
+  Keys '{ESC}'
+  [void](WaitFor { if ($null -eq (ById 'console.dialog')) { $true } } 5)
+}
+$pwshPane = PaneById $pwsh
+$pwshEditor = if ($pwshPane) { Within $pwshPane.Element 'console.input-editor' }
+if ($pwshEditor -and -not (EditorFocusedIn $pwsh)) { ClickCenter $pwshEditor }
+Check 'C2' 'the PowerShell editor has the keyboard' ([bool](WaitFor { EditorFocusedIn $pwsh } 10))
 TypeText $liveWrite
 Keys '{ENTER}'
 $askedLive = WaitFor { if ((QuestionPart 'text') -match 'ck-clip-live') { ById 'console.clipboard-question' } } 30

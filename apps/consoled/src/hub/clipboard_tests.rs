@@ -107,8 +107,9 @@ fn context(dir: &Path) -> HostContext {
     }
 }
 
-/// A surface of a Raw-level profile, with its document.
-fn surface(notebook: &mut Notebook) -> (SurfaceId, DocumentId) {
+/// A surface of a Raw-level profile, with its document, in the notebook and in the store (a
+/// kernel session's row references its surface).
+fn surface(notebook: &mut Notebook, store: &mut Store) -> (SurfaceId, DocumentId) {
     let launch = LaunchSpec {
         env: console_domain::env::ExecEnv::Host,
         program: "kernel".into(),
@@ -120,6 +121,10 @@ fn surface(notebook: &mut Notebook) -> (SurfaceId, DocumentId) {
     let profile = Profile { id: ProfileId::new(), name: "Shell".into(), launch };
     let surface = Surface::new(SurfaceId::new(), "Shell".into(), DocumentId::new(), profile.id)
         .expect("a valid surface");
+    let mut txn = store.begin().expect("a transaction");
+    txn.put_profile(&profile).expect("the profile is stored");
+    txn.insert_surface(&surface).expect("the surface is stored");
+    txn.commit().expect("the transaction commits");
     notebook.profiles.insert(profile.id, profile);
     let (id, document) = (surface.id, surface.document);
     notebook.documents.insert(document, console_domain::document::Document::new(document, id));
@@ -134,9 +139,9 @@ fn write(text: &str) -> ClipboardWrite {
 impl Fixture {
     async fn new(policy: ClipboardPolicy) -> Fixture {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let store = Store::open(&dir.path().join("store")).expect("the store opens");
+        let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
         let mut notebook = Notebook::new(Tunables::default());
-        let (surface, document) = surface(&mut notebook);
+        let (surface, document) = surface(&mut notebook, &mut store);
         let (handle, reports, _thread) = storage::start(store).expect("the store thread starts");
         let (orders_to, orders) = mpsc::unbounded_channel();
         let core = Core::new(notebook, handle.clone(), context(dir.path()), orders_to)

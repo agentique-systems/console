@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 227,
-    "min": 31200.0,
-    "p50": 46700.0,
-    "p95": 74700.0,
-    "p99": 112300.0,
-    "max": 122300.0,
-    "mean": 50222.907488986784
+    "min": 40500.0,
+    "p50": 115400.0,
+    "p95": 157400.0,
+    "p99": 169100.0,
+    "max": 212600.0,
+    "mean": 116692.51101321586
   },
   "repeats": [
     {
       "count": 227,
-      "min": 29800.0,
-      "p50": 48200.0,
-      "p95": 80600.0,
-      "p99": 110500.0,
-      "max": 120500.0,
-      "mean": 51334.80176211454
+      "min": 40500.0,
+      "p50": 115400.0,
+      "p95": 157400.0,
+      "p99": 169100.0,
+      "max": 212600.0,
+      "mean": 116692.51101321586
     },
     {
       "count": 227,
-      "min": 31200.0,
-      "p50": 46700.0,
-      "p95": 74700.0,
-      "p99": 112300.0,
-      "max": 122300.0,
-      "mean": 50222.907488986784
+      "min": 59700.0,
+      "p50": 96300.0,
+      "p95": 150200.0,
+      "p99": 186800.0,
+      "max": 314000.0,
+      "mean": 103799.55947136563
     },
     {
       "count": 227,
-      "min": 30200.0,
-      "p50": 43400.0,
-      "p95": 74600.0,
-      "p99": 96700.0,
-      "max": 206600.0,
-      "mean": 47540.08810572687
+      "min": 59200.0,
+      "p50": 108700.0,
+      "p95": 168500.0,
+      "p99": 208400.0,
+      "max": 541700.0,
+      "mean": 114027.75330396475
     }
   ],
   "conditions": {
@@ -53,7 +53,7 @@
     "topology": "the session host's loop on a thread of this process, a test daemon on the main thread; one clock sees every hop"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795030507",
+  "run_id": "bench-1795195627",
   "machine": {
     "os": "Microsoft Windows Server 2025 Datacenter",
     "os_build": "10.0.26100.33822",
@@ -66,7 +66,7 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_commit": "f2c7b2a37021aa5422cced82715e93d4260f646f",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 1,

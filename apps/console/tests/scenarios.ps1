@@ -200,10 +200,18 @@ function StartConsole {
   } 60
   if ($null -eq $script:proc) { Log 'console.exe did not start'; return $false }
   $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
-  $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pidCondition) } 60
+  # The process may own small helper windows: look the window up again, and take its largest.
+  $script:win = WaitFor {
+    $best = $null; $area = -1
+    foreach ($w in $AE::RootElement.FindAll($Scope::Children, $pidCondition)) {
+      $r = $w.Current.BoundingRectangle
+      if (($r.Width * $r.Height) -gt $area) { $area = $r.Width * $r.Height; $best = $w }
+    }
+    if ($best -and $area -gt 0) { $best }
+  } 60
   if ($null -eq $script:win) { return $false }
   # (M2-03) The element found while the window was still being built can stay without its
-  # accessibility tree: look again once it is up, and take the process's largest window.
+  # accessibility tree: look again once it is up.
   Start-Sleep -Milliseconds 500
   $area = -1
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $pidCondition)) {

@@ -40,8 +40,13 @@ fn context(dir: &Path) -> HostContext {
     }
 }
 
-/// A surface of a profile at `level`, with its document.
-fn surface(notebook: &mut Notebook, level: KernelLevel) -> (SurfaceId, DocumentId) {
+/// A surface of a profile at `level`, with its document, in the notebook and in the store (the
+/// daemon loads both from the store).
+fn surface(
+    notebook: &mut Notebook,
+    store: &mut Store,
+    level: KernelLevel,
+) -> (SurfaceId, DocumentId) {
     let launch = LaunchSpec {
         env: console_domain::env::ExecEnv::Host,
         program: "kernel".into(),
@@ -53,6 +58,10 @@ fn surface(notebook: &mut Notebook, level: KernelLevel) -> (SurfaceId, DocumentI
     let profile = Profile { id: ProfileId::new(), name: "Shell".into(), launch };
     let surface = Surface::new(SurfaceId::new(), "Shell".into(), DocumentId::new(), profile.id)
         .expect("a valid surface");
+    let mut txn = store.begin().expect("a transaction");
+    txn.put_profile(&profile).expect("the profile is stored");
+    txn.insert_surface(&surface).expect("the surface is stored");
+    txn.commit().expect("committed");
     notebook.profiles.insert(profile.id, profile);
     let (id, document) = (surface.id, surface.document);
     notebook.documents.insert(document, console_domain::document::Document::new(document, id));
@@ -125,10 +134,10 @@ fn keystroke(request_id: u64, stream: StreamId, counter: u64, run: RunId) -> pb:
 #[tokio::test]
 async fn input_waits_only_behind_its_own_sessions_queued_requests() {
     let dir = tempfile::tempdir().expect("a temporary directory");
-    let store = Store::open(&dir.path().join("store")).expect("the store opens");
+    let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
     let mut notebook = Notebook::new(Tunables::default());
-    let (full, document) = surface(&mut notebook, KernelLevel::Full);
-    let (raw, _) = surface(&mut notebook, KernelLevel::Raw);
+    let (full, document) = surface(&mut notebook, &mut store, KernelLevel::Full);
+    let (raw, _) = surface(&mut notebook, &mut store, KernelLevel::Raw);
     let (handle, reports, _thread) = storage::start(store).expect("the store thread starts");
     let (orders_to, orders) = mpsc::unbounded_channel();
     let core = Core::new(notebook, handle.clone(), context(dir.path()), orders_to);

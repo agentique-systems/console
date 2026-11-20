@@ -376,6 +376,9 @@ fn clipboard() -> anyhow::Result<()> {
         let asked = clipboard_messages(&events, 1, STEP)?;
         ensure!(asked.iter().map(text).eq([(true, "seven".to_owned())]), "{asked:?}");
         ensure!(client.decide_clipboard(kernel, false)? == ClipboardVerdict::Deny);
+        // The asked client hears the settlement too, as after the allow.
+        let denied = clipboard_messages(&events, 1, STEP)?;
+        ensure!(denied.iter().map(text).eq([(false, "settled Deny".to_owned())]), "{denied:?}");
         end_kernel(&client, kernel)?;
         ensure!(client.decide_clipboard(kernel, true).is_err(), "an ended kernel session");
 
