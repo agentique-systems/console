@@ -293,9 +293,13 @@ impl Daemon {
         }
     }
 
-    /// The highest counter carried out on a stream the log holds.
+    /// The highest counter carried out on a stream the log holds: one it has not forgotten, or
+    /// would not forget at the next check (a stream unused for the window is new again).
     fn highest(&self, stream: StreamId) -> Option<u64> {
-        self.log.streams.get(&stream).map(|stream| stream.counter)
+        let held = |stream: &&Stream| {
+            Instant::now().saturating_duration_since(stream.used) < self.log.window
+        };
+        self.log.streams.get(&stream).filter(held).map(|stream| stream.counter)
     }
 }
 
@@ -318,7 +322,7 @@ async fn repeat(
     seed: u64,
 ) {
     let Some((counter, kind, sent)) = stream.unanswered.take() else { return };
-    if Instant::now().duration_since(sent) >= IDEMPOTENCY_WINDOW - IDEMPOTENCY_MARGIN {
+    if Instant::now().saturating_duration_since(sent) >= IDEMPOTENCY_WINDOW - IDEMPOTENCY_MARGIN {
         stream.abandoned = Some(counter);
         return;
     }
