@@ -502,13 +502,30 @@ fn commit_one(
     // Only output that grew can take a budget past its limit.
     let pruned = if publish.is_some() { txn.enforce_budgets()? } else { Vec::new() };
     if let Some((kernel, seq)) = acked {
-        txn.set_acked_seq(kernel, seq)?;
+        refuse_missing_kernel(kernel, txn.set_acked_seq(kernel, seq))?;
     }
     txn.commit()?;
     for source in close {
         writers.remove(&source);
     }
     Ok(pruned)
+}
+
+/// A write for a kernel session the store does not hold (one the daemon has not stored yet, or
+/// dropped) is a defect of the daemon, not of the store: that one write is refused, logged, and
+/// left out of the transaction (each operation of a `Txn` is atomic), and everything else goes on.
+/// It never stops the daemon.
+fn refuse_missing_kernel(
+    kernel: KernelSessionId,
+    written: Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    match written {
+        Err(StoreError::NotFound { what: "kernel session", .. }) => {
+            tracing::error!(kernel_session = %kernel, "a write for a kernel session the store does not hold was refused");
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
@@ -525,7 +542,9 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::DeleteSurface(surface, expected) => txn.delete_surface(surface, expected),
         Write::SurfaceDeleting(surface) => txn.mark_surface_deleting(surface),
         Write::InsertKernel(record) => txn.insert_kernel_session(&record),
-        Write::UpdateKernel(record) => txn.update_kernel_session(&record),
+        Write::UpdateKernel(record) => {
+            refuse_missing_kernel(record.info.id, txn.update_kernel_session(&record))
+        }
         Write::Delta(delta) => txn.apply_delta(&delta),
         Write::PaneState(view, pane) => txn.set_pane_state(view, &pane),
         Write::PaneDraft(pane, draft) => txn.set_pane_draft(pane, &draft),
@@ -758,6 +777,54 @@ mod tests {
             .unwrap();
         assert_eq!(lines, ["one", "two"]);
         assert_eq!(acked, 3);
+        drop(fx.handle);
+        fx.thread.join().unwrap();
+    }
+
+    /// A record or an acknowledgement for a kernel session the store does not hold (one not
+    /// stored yet, or dropped) is refused on its own: the rest of the commit is durable, its
+    /// effects follow, and the thread takes the next job. It never stops the daemon.
+    #[tokio::test]
+    async fn a_write_for_a_kernel_session_the_store_does_not_hold_is_refused_alone() {
+        let mut fx = fixture();
+        let stranger = KernelSession::new(
+            KernelSessionId::new(),
+            SurfaceId::new(),
+            LaunchSpec {
+                env: ExecEnv::Host,
+                program: "kernel".into(),
+                args: Vec::new(),
+                cwd: None,
+                env_overrides: Vec::new(),
+                level: KernelLevel::Full,
+            },
+            TerminalSize::new(80, 24).unwrap(),
+        )
+        .unwrap();
+        let record = KernelSessionRecord {
+            info: stranger.info(),
+            runs_started: 0,
+            started_at: Timestamp(1),
+            ended_at: None,
+        };
+        let kernel = fx.kernel;
+        let (done, durable) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Commit(Commit {
+                    writes: vec![Write::UpdateKernel(record)],
+                    acked: Some((kernel, 5)),
+                    ..Commit::default()
+                }),
+                Step::Commit(Commit { acked: Some((stranger.id(), 9)), ..Commit::default() }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ],
+        });
+        carry_out_next_effects(&mut fx.reports).await;
+        durable.await.unwrap();
+        let acked = fx.handle.read(move |store| store.acked_seq(kernel).unwrap()).await.unwrap();
+        assert_eq!(acked, 5, "the rest of the commit is durable");
         drop(fx.handle);
         fx.thread.join().unwrap();
     }
