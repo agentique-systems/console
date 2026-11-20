@@ -47,9 +47,10 @@
 //!   engine takes no terminal output, so nothing after the end marker is attributed before the
 //!   run's end is reported. If `finished` does not come within [`FINISHED_WAIT`], the run ends
 //!   with the directory last known. The status: `Interrupted` if the host sent an interrupt
-//!   for the run or wrote a Ctrl-C key into it (spec §3.5, §4.4 item 5: the host decides, not
-//!   the exit status, such as the console host's STATUS_CONTROL_C_EXIT or POSIX's 130), else
-//!   the exit status of the end marker (`Unknown` without one).
+//!   for the run (spec §4.4 item 5: the host decides, not the exit status), or wrote a Ctrl-C
+//!   key into it and a Ctrl-C ended it (`CtrlC`: its exit status is POSIX's 130 or the console
+//!   host's STATUS_CONTROL_C_EXIT), else the exit status of the end marker (`Unknown` without
+//!   one).
 //! * **The kernel exits** during a run: the run ends `Interrupted`, exit unknown (spec §4.5
 //!   rule 3), unless its end marker had arrived.
 //!
@@ -93,8 +94,8 @@ use console_protocol::host::{CompletionQuery, CompletionReply, HostEvent, Submis
 use console_terminal::VtScreen;
 
 use super::{
-    Action, Countdown, Engine, HostBody, KernelPhase, Mode, ProtocolError, Sink, WriteCredit,
-    unsequenced,
+    Action, Countdown, CtrlC, Engine, HostBody, KernelPhase, Mode, ProtocolError, Sink,
+    WriteCredit, unsequenced,
 };
 
 /// How long a Full-level kernel has to become ready before the session falls back to Raw
@@ -148,9 +149,10 @@ struct Run {
     started: bool,
     /// The first output marker arrived.
     output_marker: bool,
-    /// The host sent an interrupt for the run, or wrote a Ctrl-C key into it (spec §4.4 item
-    /// 5).
+    /// The host sent an interrupt for the run (spec §4.4 item 5).
     interrupted: bool,
+    /// The Ctrl-C keys written into it.
+    ctrl_c: CtrlC,
     /// Live input and interrupts that arrived before the start marker, in order.
     held: Vec<Held>,
     /// The end marker arrived, with the exit status it carries.
@@ -426,13 +428,10 @@ impl Full {
         }
     }
 
-    /// A Ctrl-C key was written into the run in progress: it ends `Interrupted`, as after the
-    /// host's own interrupt (spec §4.4 item 5).
-    pub(super) fn typed_interrupt(&mut self) {
-        if let Some(run) = self.run.as_mut().filter(|run| run.started && run.end.is_none()) {
-            tracing::debug!("a Ctrl-C key reached the run: it ends Interrupted");
-            run.interrupted = true;
-        }
+    /// The account of Ctrl-C keys of the run in progress, if one has started.
+    pub(super) fn ctrl_c(&mut self) -> Option<&mut CtrlC> {
+        let run = self.run.as_mut().filter(|run| run.started && run.end.is_none())?;
+        Some(&mut run.ctrl_c)
     }
 
     /// Whether the kernel answers `complete` (its `hello` capabilities).
@@ -939,6 +938,7 @@ impl<S: VtScreen> Engine<S> {
                     started: false,
                     output_marker: false,
                     interrupted: false,
+                    ctrl_c: CtrlC::default(),
                     held: Vec::new(),
                     end: None,
                     finished: None,
@@ -1028,9 +1028,10 @@ impl<S: VtScreen> Engine<S> {
 
     /// `run_finished` for the run whose end marker arrived (or that the kernel's exit ended).
     fn complete_run(&mut self) {
+        let now = self.mono;
         let Mode::Full(full) = &mut self.mode else { return };
         let Some(run) = full.run.take() else { return };
-        let status = if run.interrupted {
+        let status = if run.interrupted || run.ctrl_c.ended_the_run(run.end.flatten(), now) {
             RunStatus::Interrupted
         } else {
             match run.end.flatten() {

@@ -438,6 +438,17 @@ fn line(text: &str) -> InputEvent {
     InputEvent::Paste(PastePart { text: format!("{text}\n"), first: true, last: true })
 }
 
+/// Ctrl+C typed on a client's keyboard.
+fn ctrl_c() -> InputEvent {
+    InputEvent::Key(KeyEvent {
+        key: Key::Char('c'),
+        action: KeyAction::Press,
+        modifiers: Modifiers::CTRL_LEFT,
+        text: String::new(),
+        physical: None,
+    })
+}
+
 /// `text` typed into a live run, then Enter, as keys: a line editor with bracketed paste on
 /// (readline, ZLE) would only insert a pasted line break.
 async fn type_line(daemon: &mut Daemon, run: RunId, text: &str) {
@@ -538,9 +549,10 @@ fn runs_have_verified_boundaries_statuses_output_and_directories(kind: Kind) {
 }
 
 /// Spec §4.4 item 5, §6.7: an interrupt ends the run's foreground program; the host decides the
-/// run was `Interrupted`; the kernel takes the next run. Spec §3.5 (review round 3): so does
-/// Ctrl+C typed into the run as a key (Windows: no STATUS_CONTROL_C_EXIT failure; POSIX: no
-/// 130).
+/// run was `Interrupted`; the kernel takes the next run. Spec §3.5 (review rounds 3 and 4): so
+/// does Ctrl+C typed into the run as a key when a Ctrl-C ends the program (Windows: no
+/// STATUS_CONTROL_C_EXIT failure; POSIX: no 130); a program that takes Ctrl+C and goes on (the
+/// Python REPL, on Linux) keeps the status it ends with.
 fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
     let session = Session::new(&shell, "", SLOW);
@@ -573,14 +585,7 @@ fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Ki
         .await;
         wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
         let _ = daemon.until(Duration::from_millis(1500), |_| false).await;
-        let ctrl_c = KeyEvent {
-            key: Key::Char('c'),
-            action: KeyAction::Press,
-            modifiers: Modifiers::CTRL_LEFT,
-            text: String::new(),
-            physical: None,
-        };
-        daemon.conn.input(keyed, InputEvent::Key(ctrl_c)).await.expect("Ctrl+C");
+        daemon.conn.input(keyed, ctrl_c()).await.expect("Ctrl+C");
         wait(&session, &mut daemon, "the run ends after Ctrl+C", |daemon| {
             daemon.runs[&keyed].finished.is_some()
         })
@@ -588,6 +593,32 @@ fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Ki
         assert_eq!(status(&daemon, keyed), RunStatus::Interrupted, "{kind:?}: Ctrl+C typed");
         let after = run_text(&session, &mut daemon, &kind.echo("ck-after-key")).await;
         assert_eq!(lines(&daemon, after), ["ck-after-key"], "{kind:?}");
+
+        // Only where the REPL is the Linux one (Windows has a store alias by that name).
+        let python = || {
+            let probe = std::process::Command::new("python3").args(["-c", "pass"]).status();
+            probe.is_ok_and(|status| status.success())
+        };
+        if !windows() && matches!(kind, Kind::Bash | Kind::Zsh) && python() {
+            let repl = RunId::new();
+            daemon.submit(repl, "python3 -q").await.expect("submit");
+            wait(&session, &mut daemon, "the REPL starts", |daemon| {
+                daemon.runs.get(&repl).is_some_and(|r| r.started)
+            })
+            .await;
+            wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+            let _ = daemon.until(Duration::from_millis(1500), |_| false).await;
+            daemon.conn.input(repl, ctrl_c()).await.expect("Ctrl+C");
+            let _ = daemon.until(Duration::from_millis(1000), |_| false).await;
+            type_line(&mut daemon, repl, "exit()").await;
+            wait(&session, &mut daemon, "the REPL ends", |daemon| {
+                daemon.runs[&repl].finished.is_some()
+            })
+            .await;
+            assert_eq!(status(&daemon, repl), RunStatus::Succeeded, "{kind:?}: it took Ctrl+C");
+        } else {
+            println!("SKIP: the Python REPL case runs with bash and zsh on Linux, with python3");
+        }
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
         daemon.until_closed(SLOW).await.expect("the host ends");

@@ -11,7 +11,7 @@ use std::time::Duration;
 use console_domain::completion::{CompletionRequest, CompletionSource, KernelCompletion};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
-use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers};
+use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, PastePart};
 use console_domain::kernel::{KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::run::RunStatus;
 use console_domain::screen::ScreenUpdate;
@@ -609,40 +609,50 @@ fn ctrl_c() -> InputEvent {
     })
 }
 
-/// Spec §3.5, §4.4 item 5 (review round 3): a Ctrl-C key typed into a run reaches the program
-/// like any key (the byte 0x03, or a win32-input-mode record once the console host asked for
-/// those), and the run then ends `Interrupted`, whatever its exit status says (the console
-/// host's STATUS_CONTROL_C_EXIT, POSIX's 130); another key changes nothing.
+/// Spec §3.5, §4.4 item 5 (review rounds 3 and 4): a Ctrl-C key typed into a run reaches the
+/// program like any key (the byte 0x03, or a win32-input-mode record once the console host
+/// asked for those). The run ends `Interrupted` when its status says a Ctrl-C ended it (the
+/// console host's STATUS_CONTROL_C_EXIT, POSIX's 130); a program that took the Ctrl-C and went
+/// on (a REPL) keeps the status it ends with; a 130 without a Ctrl-C key, or after a pasted
+/// U+0003 (removed from the paste), is a plain failure.
 #[test]
-fn a_ctrl_c_key_typed_into_a_run_ends_it_interrupted() {
+fn a_ctrl_c_key_typed_into_a_run_ends_it_interrupted_when_a_ctrl_c_ended_it() {
     let mut world = full_world();
     world.start();
+    let finish = |world: &mut World, before: &[InputEvent], exit: Option<i32>| {
+        let (run, token) = world.submit("ck-run");
+        world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode());
+        for event in before {
+            world.input(run, event.clone());
+        }
+        world.pty(&Marker::End { run_id: run, token, exit }.encode());
+        world.line(&ShellMessage::Finished { run_id: run, exit, cwd: absolute("home") });
+        world.finished(run).map(|f| f.0)
+    };
     for win32 in [false, true] {
         if win32 {
             world.pty(b"\x1b[?9001h");
         }
-        let (run, token) = world.submit("ping -t localhost");
-        world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode());
-        world.pty(b"Reply\r\n");
         let before = world.written.len();
-        world.input(run, ctrl_c());
+        let status = finish(&mut world, &[ctrl_c()], Some(-1_073_741_510));
         let written = world.written[before..].to_vec();
-        let expected = if win32 { written.starts_with(b"\x1b[") } else { written == [0x03] };
-        assert!(expected, "win32 {win32}: {:?}", String::from_utf8_lossy(&written));
+        let encoded = if win32 { written.starts_with(b"\x1b[") } else { written == [0x03] };
+        assert!(encoded, "win32 {win32}: {:?}", String::from_utf8_lossy(&written));
         assert_eq!(world.interrupts, 0, "a key, not the host's interrupt");
-        let exit = Some(-1_073_741_510);
-        world.pty(&Marker::End { run_id: run, token, exit }.encode());
-        world.line(&ShellMessage::Finished { run_id: run, exit, cwd: absolute("home") });
-        assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Interrupted), "{win32}");
+        assert_eq!(status, Some(RunStatus::Interrupted), "win32 {win32}");
     }
-    let (run, token) = world.submit("cat");
-    world.pty(&Marker::Start { run_id: run, token: token.clone(), discarded: 0 }.encode());
-    world.input(run, InputEvent::Text("c".into()));
-    world.pty(&Marker::End { run_id: run, token, exit: Some(0) }.encode());
-    world.line(&ShellMessage::Finished { run_id: run, exit: Some(0), cwd: absolute("home") });
-    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
+    assert_eq!(finish(&mut world, &[ctrl_c()], Some(130)), Some(RunStatus::Interrupted));
+    // A REPL took it, and the user left with `exit()`.
+    let repl = [ctrl_c(), InputEvent::Text("exit()".into())];
+    assert_eq!(finish(&mut world, &repl, Some(0)), Some(RunStatus::Succeeded));
+    assert_eq!(finish(&mut world, &[ctrl_c()], Some(1)), Some(RunStatus::Failed(1)));
+    assert_eq!(finish(&mut world, &[], Some(130)), Some(RunStatus::Failed(130)));
+    let before = world.written.len();
+    let paste = PastePart { text: "a\u{3}b".into(), first: true, last: true };
+    let status = finish(&mut world, &[InputEvent::Paste(paste)], Some(130));
+    assert!(!world.written[before..].contains(&0x03), "U+0003 is removed from a paste");
+    assert_eq!(status, Some(RunStatus::Failed(130)));
 }
-
 #[test]
 fn input_and_interrupts_before_the_start_marker_wait_for_it_in_order() {
     let mut world = full_world();

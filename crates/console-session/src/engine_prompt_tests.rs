@@ -835,10 +835,11 @@ fn without_a_fallback_run_the_wait_for_a_prompt_after_a_full_start_ends_too() {
     assert_eq!(world.engine.level(), None);
 }
 
-/// Review round 3 item 5: a Ctrl-C key typed into a run at Prompt level ends it `Interrupted`
-/// (not the status its prompt says), as the host's own interrupt does.
+/// Review rounds 3 and 4: a Ctrl-C key typed into a run at Prompt level ends it `Interrupted`
+/// when its status says a Ctrl-C ended it, or, for cmd (no status), when its prompt came
+/// within a second of that key with no other key after it; otherwise the status stands.
 #[test]
-fn a_ctrl_c_key_typed_at_prompt_level_ends_the_run_interrupted() {
+fn a_ctrl_c_key_typed_at_prompt_level_ends_the_run_interrupted_when_a_ctrl_c_ended_it() {
     let shell = Shell::new(PS);
     let mut world = shell.ready();
     let run = world.submit_text("ping -t localhost");
@@ -847,6 +848,56 @@ fn a_ctrl_c_key_typed_at_prompt_level_ends_the_run_interrupted() {
     assert_eq!(world.interrupts, 0, "a key, not the host's interrupt");
     assert!(world.written.ends_with(&[0x03]));
     world.pty(b"^C\r\n");
-    world.pty(&shell.prompt(Some(1), 0, &home(), "PS> "));
+    world.pty(&shell.prompt(Some(-1_073_741_510), 0, &home(), "PS> "));
     assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Interrupted));
+    world.quiet();
+    let repl = world.submit_text("python");
+    world.pty(b"python\r\n>>> ");
+    world.input(repl, ctrl_c());
+    world.pty(b"\r\nKeyboardInterrupt\r\n>>> ");
+    world.input(repl, InputEvent::Text("exit()".into()));
+    world.pty(b"exit()\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
+    assert_eq!(world.finished(repl).map(|f| f.0), Some(RunStatus::Succeeded));
+
+    let cmd = Shell::new(CMD);
+    let mut world = cmd.ready();
+    let ended = |world: &mut World, after: &[InputEvent], wait: u64| {
+        let run = world.submit_text("ping -t localhost");
+        world.pty(b"ping -t localhost\r\nReply\r\n");
+        world.input(run, ctrl_c());
+        for event in after {
+            world.input(run, event.clone());
+        }
+        world.tick(wait);
+        world.pty(b"^C\r\n");
+        world.pty(&cmd.prompt(None, 0, &home(), "C:\\>"));
+        world.quiet();
+        world.finished(run).map(|f| f.0)
+    };
+    assert_eq!(ended(&mut world, &[], 0), Some(RunStatus::Interrupted));
+    let key = InputEvent::Text("y".into());
+    assert_eq!(ended(&mut world, &[key], 0), Some(RunStatus::Unknown), "another key after it");
+    assert_eq!(ended(&mut world, &[], 1_500), Some(RunStatus::Unknown), "long after it");
+}
+
+/// Review round 4 item 2: once the learned nonce is seen again on a later prompt, it is the
+/// shell's: a prompt with another nonce never replaces it, also while a typed run was never
+/// shown taken.
+#[test]
+fn a_nonce_seen_again_is_never_learned_again() {
+    let shell = Shell::new(BASH);
+    let mut world = shell.ready();
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    world.quiet();
+    let run = world.submit_text("ck-run");
+    world.pty(b"ck-run\r\noutput\r\n");
+    let other = Token::generate().expect("a token");
+    world.pty(&prompt_with(Some(0), 0, &absolute("forged"), "fake$ ", Some(&other)));
+    world.quiet();
+    world.tick(5_000);
+    assert!(world.finished(run).is_none(), "the proven nonce stays");
+    world.pty(b"\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Unknown), "no execute marker");
 }

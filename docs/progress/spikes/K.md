@@ -976,8 +976,10 @@ bracketed paste on (Git Bash), otherwise one line and Enter at a time, the next 
 prompt or at the continuation prompt (`More? `, `>> `) once that is the last shown text and the
 terminal is quiet. What the terminal shows from `A` is held: dropped with the prompt, output if
 `B` does not follow within 2 s *(tunable)* or a cmd prompt does not settle. A run whose `C`
-(bash) or echo (cmd, PowerShell) never came ends `Unknown`; one the host interrupted, or wrote a
-Ctrl-C key into (review round 3, also at Full level), `Interrupted`. `run_started` when the text is
+(bash) or echo (cmd, PowerShell) never came ends `Unknown`; one the host interrupted
+`Interrupted`, and so does one a Ctrl-C key it wrote ended (review rounds 3 and 4, also at
+Full level: the status is 130 or STATUS_CONTROL_C_EXIT, or, with no status, the run ended
+within 1 s of the key with no other key after it). `run_started` when the text is
 typed. A run that waits for the prompt is withdrawn by an interrupt (never typed). A prompt
 marked while a Full-level kernel starts no longer ends that start (a profile can print one); it
 is replayed once the host gives up on the kernel (unless text was shown after it), and a shell
@@ -1032,10 +1034,14 @@ with Prompt level to continue at gets the hello timeout also without a fallback 
   row: echo and output arrived as one line (`Write-Output 'ck-still-works'`, 51 blanks,
   `ck-still-works`), the run's output went to background output, and the run ended `Unknown`.
   The host now finds an echo whose blanks end a row and takes the rest of the line as output.
-* **Round 3** (runs `20261120-051553-e548`, `20261120-051553-b261`): Ctrl+C typed into a run as
-  a key (no `interrupt`) ends it `Interrupted`: `ping -t` under PowerShell 7 and 5.1 at Full
-  level (M1-08's desktop Scenario F had `Failed` with STATUS_CONTROL_C_EXIT), cmd, Git Bash,
-  and PowerShell at Prompt level; `sleep 600` under bash, zsh, and pwsh on Linux (no 130).
+* **Rounds 3 and 4** (gate runs in the report): Ctrl+C typed into a run as a key (no
+  `interrupt`) ends it `Interrupted` when it ended the program: `ping -t` under PowerShell 7
+  and 5.1 at Full level (M1-08's desktop Scenario F had `Failed` with STATUS_CONTROL_C_EXIT),
+  cmd, Git Bash, and PowerShell at Prompt level; `sleep 600` under bash, zsh, and pwsh on
+  Linux (no 130). The Python REPL takes Ctrl+C and goes on: after `exit()` the run is
+  `Succeeded` (bash, zsh on Linux).
+* A learned nonce seen again on a later prompt is the shell's (review round 4): it is never
+  learned again for the session.
 
 **Known differences at Prompt level** (beyond Full level's):
 
@@ -1044,8 +1050,8 @@ with Prompt level to continue at gets the hello timeout also without a fallback 
   prints a prompt and then reads without showing text (`read -s` without `-p`), or has a
   silent step after it, can be taken for the first prompt, like cmd's below. Then the shell's
   own prompts carry another nonce: when one settles while a typed run was never shown taken
-  (bash: no `C` with the learned nonce; PowerShell: no echo), the run ends `Unknown` and the
-  shell's nonce is learned; a PowerShell run whose echo was seen keeps waiting for a prompt with
+  (bash: no `C` with the learned nonce; PowerShell: no echo) and the learned nonce was never
+  seen on a later prompt, the run ends `Unknown` and the shell's nonce is learned; a PowerShell run whose echo was seen keeps waiting for a prompt with
   the learned nonce (the host logs "prompt markers with an unknown nonce keep settling"; ending
   the run's program does not help, ending the session does).
 * A genuine first prompt that never settles (a start-up background job prints within 150 ms

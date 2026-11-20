@@ -549,6 +549,58 @@ impl Shown {
     }
 }
 
+/// How long after the last Ctrl-C key a run whose status is unknown (cmd) still ends
+/// `Interrupted` by it *(tunable)*.
+const CTRL_C_WINDOW: Duration = Duration::from_secs(1);
+
+/// The exit statuses of a program that Ctrl-C ended: POSIX 128 + SIGINT, and the console host's
+/// STATUS_CONTROL_C_EXIT (0xC000013A) as a signed code.
+const CTRL_C_EXITS: [i32; 2] = [130, -1_073_741_510];
+
+/// The Ctrl-C keys written into a run (spec §3.5: Ctrl-C reaches the program like any key).
+/// Many programs take Ctrl-C and go on (a REPL, an editor, a pager, `ssh`), so a Ctrl-C key
+/// makes the run `Interrupted` (spec §4.4 item 5: the host decides, as it wrote the key) only
+/// when the run's status then says a Ctrl-C ended it, or, for a run whose status is unknown
+/// (cmd), when it ended within [`CTRL_C_WINDOW`] of the last Ctrl-C key with no other key
+/// after it. Otherwise the reported status stands.
+#[derive(Debug, Default, Clone, Copy)]
+struct CtrlC {
+    /// A Ctrl-C key was written into the run.
+    typed: bool,
+    /// When the last one was, while no other key followed it.
+    last: Option<Duration>,
+}
+
+impl CtrlC {
+    /// `event` was written as bytes that are a Ctrl-C key (`key`) or not, at `now`.
+    fn written(&mut self, event: &console_domain::input::InputEvent, key: bool, now: Duration) {
+        use console_domain::input::{InputEvent, KeyAction};
+        if key {
+            self.typed = true;
+            self.last = Some(now);
+            return;
+        }
+        // Another key, text, or paste; not a key release, a mouse, or a focus event.
+        let other = match event {
+            InputEvent::Key(key) => key.action != KeyAction::Release,
+            InputEvent::Text(_) | InputEvent::Paste(_) => true,
+            InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
+        };
+        if other {
+            self.last = None;
+        }
+    }
+
+    /// Whether a Ctrl-C key ended the run, which ended at `now` with `exit` (see [`CtrlC`]).
+    fn ended_the_run(self, exit: Option<i32>, now: Duration) -> bool {
+        self.typed
+            && match exit {
+                Some(code) => CTRL_C_EXITS.contains(&code),
+                None => self.last.is_some_and(|at| now.saturating_sub(at) <= CTRL_C_WINDOW),
+            }
+    }
+}
+
 /// Whether `bytes` hold Ctrl-C as the terminal sends it: the byte 0x03, or a win32-input-mode
 /// key-down record of it (character 3; ADR-111).
 fn ctrl_c(bytes: &[u8]) -> bool {
@@ -1102,18 +1154,19 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// Writes an input event with the terminal's modes as of the last byte fed (spec §5.5,
-    /// ADR-105); its credit returns once written, or now if it writes nothing. A Ctrl-C key
-    /// written into a run interrupts it as the host's own interrupt does: the run ends
-    /// `Interrupted` (spec §3.5: Ctrl-C reaches the program like any key; §4.4 item 5: the
-    /// host decides, as it sent it).
+    /// ADR-105); its credit returns once written, or now if it writes nothing. The run in
+    /// progress keeps account of the Ctrl-C keys written into it (see [`CtrlC`]).
     fn write_input(&mut self, event: &console_domain::input::InputEvent, credit: WriteCredit) {
         let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
         let bytes = self.encoder.encode(event, &modes);
-        if ctrl_c(&bytes) {
-            match &mut self.mode {
-                Mode::Full(full) => full.typed_interrupt(),
-                Mode::Prompt(prompt) => prompt.typed_interrupt(),
-                Mode::Unset | Mode::Raw(_) => {}
+        if !bytes.is_empty() {
+            let (key, now) = (ctrl_c(&bytes), self.mono);
+            if let Some(keys) = match &mut self.mode {
+                Mode::Full(full) => full.ctrl_c(),
+                Mode::Prompt(prompt) => prompt.ctrl_c(),
+                Mode::Unset | Mode::Raw(_) => None,
+            } {
+                keys.written(event, key, now);
             }
         }
         if bytes.is_empty() {

@@ -21,8 +21,8 @@
 //! settled); from then on their prompts count at their `B`. If the nonce learned was a forged
 //! one (start-up output that looked like the first prompt, then a silent step), the shell's own
 //! prompts carry another: when one of them settles while a typed run was never shown taken (no
-//! `C` with the learned nonce, no echo), the run ends `Unknown` and that nonce is learned
-//! instead; otherwise such a prompt changes nothing and is logged ("prompt markers with an
+//! `C` with the learned nonce, no echo) and the learned nonce was never seen on a later prompt,
+//! the run ends `Unknown` and that nonce is learned instead; otherwise such a prompt changes nothing and is logged ("prompt markers with an
 //! unknown nonce keep settling"). A forged cmd prompt that is the last thing shown before a program waits for
 //! input without a prompt of its own (`set /p x=`), or shows one only after the quiet period,
 //! does count: the gap cmd leaves.
@@ -57,9 +57,10 @@
 //!
 //! **End.** A run ends at the prompt after its last line (bash and PowerShell: at its `A`; cmd:
 //! once the prompt counts), and `run_finished` follows when that prompt counts, with its
-//! directory: `Interrupted` if the host interrupted the run or wrote a Ctrl-C key into it
-//! (spec §3.5, §4.4 item 5: the host decides); `Unknown` if the shell never showed that it took
-//! the run (no `C` from bash, no
+//! directory: `Interrupted` if the host interrupted the run (spec §4.4 item 5: the host
+//! decides), or wrote a Ctrl-C key into it and a Ctrl-C ended it (`CtrlC`: the status says so,
+//! or, unknown, the run ended within a second of that key); `Unknown` if the shell never showed
+//! that it took the run (no `C` from bash, no
 //! echo from cmd or PowerShell) or reports no status (cmd, spec §3.4); else the status of the
 //! prompt marker. A run whose echo has not come when the shell sits quiet at its prompt ends
 //! `Unknown`. A kernel that exits during a run ends it `Interrupted` (spec §4.5 rule 3).
@@ -78,7 +79,7 @@ use console_terminal::VtScreen;
 use console_terminal::input::Paste;
 
 use super::full::{InputFate, InterruptFate};
-use super::{Action, Countdown, Echo, Engine, Mode, ProtocolError, Sink, WriteCredit};
+use super::{Action, Countdown, CtrlC, Echo, Engine, Mode, ProtocolError, Sink, WriteCredit};
 
 /// How long the terminal must stay quiet after a prompt, or a continuation prompt, before the
 /// host acts at it *(tunable)*: types, or takes a cmd prompt for the shell's.
@@ -152,6 +153,8 @@ struct Run {
     started: bool,
     /// The host interrupted it.
     interrupted: bool,
+    /// The Ctrl-C keys written into it.
+    ctrl_c: CtrlC,
     /// Live input that came before it was typed, with its credit.
     held: Vec<(InputEvent, WriteCredit)>,
     /// It ended at a prompt, with the status that prompt's marker carries.
@@ -180,6 +183,9 @@ pub(super) struct Prompt {
     nonce: Option<Token>,
     /// Until then, the nonce of the last prompt marker.
     candidate: Option<Token>,
+    /// The session's nonce was seen again on a later prompt: the shell's own, never learned
+    /// again (see [`Engine::foreign_settled`]).
+    proven: bool,
     /// Once it is known, the last prompt with another nonce: that nonce and, once its input
     /// marker came, since when nothing was shown (see [`Engine::foreign_settled`]).
     foreign: Option<(Token, Option<Since>)>,
@@ -210,6 +216,7 @@ impl Prompt {
             discarded: 0,
             nonce: None,
             candidate: None,
+            proven: false,
             foreign: None,
             cwd: None,
             drawn_at: None,
@@ -284,7 +291,9 @@ impl Prompt {
         }
         let Some(given) = nonce else { return false };
         if let Some(known) = &self.nonce {
-            return known.matches(given);
+            let matches = known.matches(given);
+            self.proven |= matches && prompt;
+            return matches;
         }
         if prompt {
             self.candidate = Some(given.clone());
@@ -317,14 +326,10 @@ impl Prompt {
         }
     }
 
-    /// A Ctrl-C key was written into the typed run: it ends `Interrupted`, as after the host's
-    /// own interrupt, and no further line of it is typed.
-    pub(super) fn typed_interrupt(&mut self) {
-        if let Some(run) = self.run.as_mut().filter(|run| run.started && run.end.is_none()) {
-            tracing::debug!("a Ctrl-C key reached the run: it ends Interrupted");
-            run.interrupted = true;
-            run.lines.clear();
-        }
+    /// The account of Ctrl-C keys of the typed run.
+    pub(super) fn ctrl_c(&mut self) -> Option<&mut CtrlC> {
+        let run = self.run.as_mut().filter(|run| run.started && run.end.is_none())?;
+        Some(&mut run.ctrl_c)
     }
 
     /// What an echo padded to the margin may follow on its row: the prompt's last line, the
@@ -587,16 +592,16 @@ impl<S: VtScreen> Engine<S> {
 
     /// A prompt with another nonce than the session's settled. If the nonce learned was a
     /// forged one (start-up output that looked like the first prompt, then a silent step), the
-    /// shell's own prompts carry another: a typed run that the shell never showed it took (no
-    /// execute marker with the session's nonce, no echo) ends `Unknown` there, and that prompt's
-    /// nonce is the session's from now on. Otherwise nothing changes (a program printed it), and
-    /// it is logged.
+    /// shell's own prompts carry another: while the nonce learned has not been seen on a later
+    /// prompt, a typed run that the shell never showed it took (no execute marker with the
+    /// session's nonce, no echo) ends `Unknown` there, and that prompt's nonce is the session's
+    /// from now on. Otherwise nothing changes (a program printed it), and it is logged.
     fn foreign_settled(&mut self) {
         let sink = self.sink;
         let Mode::Prompt(prompt) = &mut self.mode else { return };
         let Some((nonce, _)) = prompt.foreign.take() else { return };
-        let execute = prompt.markers.execute;
-        let typed = prompt.run.as_mut().filter(|run| run.started && run.end.is_none());
+        let (execute, proven) = (prompt.markers.execute, prompt.proven);
+        let typed = prompt.run.as_mut().filter(|run| run.started && run.end.is_none() && !proven);
         let Some(run) =
             typed.filter(|run| !run.confirmed && (execute || sink != Sink::Run(run.id)))
         else {
@@ -608,6 +613,7 @@ impl<S: VtScreen> Engine<S> {
         );
         run.end = Some(None);
         prompt.nonce = Some(nonce);
+        prompt.proven = false;
         prompt.phase = Phase::AtPrompt;
         prompt.gate = Gate::Open;
         // The rows from its prompt marker are that prompt's.
@@ -742,6 +748,7 @@ impl<S: VtScreen> Engine<S> {
             lines: VecDeque::new(),
             started: false,
             interrupted: false,
+            ctrl_c: CtrlC::default(),
             held: Vec::new(),
             end: None,
             confirmed: false,
@@ -764,12 +771,15 @@ impl<S: VtScreen> Engine<S> {
 
     /// `run_finished` for the run that ended (see the module documentation for its status).
     fn finish_prompt_run(&mut self) {
+        let now = self.mono;
         let Mode::Prompt(prompt) = &mut self.mode else { return };
         let Some(run) = prompt.run.take() else { return };
-        let status = match (run.interrupted, run.confirmed, run.end.flatten()) {
-            (true, ..) => RunStatus::Interrupted,
-            (false, true, Some(code)) => RunStatus::from_exit_code(code),
-            (false, ..) => RunStatus::Unknown,
+        // A status only from a run the shell showed it took.
+        let exit = run.end.flatten().filter(|_| run.confirmed);
+        let status = match exit {
+            _ if run.interrupted || run.ctrl_c.ended_the_run(exit, now) => RunStatus::Interrupted,
+            Some(code) => RunStatus::from_exit_code(code),
+            None => RunStatus::Unknown,
         };
         self.echo = Echo::None;
         for (_, credit) in run.held {
