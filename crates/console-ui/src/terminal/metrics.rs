@@ -1,4 +1,4 @@
-//! Cell metrics, grid size and the default terminal font (spec §7.2 "Fonts", "DPI").
+//! Cell metrics, grid size and the default terminal font (spec §8.2 "Fonts", "DPI").
 
 use std::sync::Arc;
 
@@ -9,8 +9,8 @@ use gpui::{
 /// The size of one grid cell and where the text baseline sits in it, in logical pixels.
 ///
 /// The metrics depend on the font, the font size and the scale factor of the window, so they
-/// are measured again when any of them changes (spec §7.2: "terminal cell metrics are
-/// recomputed per scale").
+/// are measured again when any of them changes (spec §8.2 "DPI": moving a window between
+/// monitors re-lays out).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CellMetrics {
     /// Width of a cell: the advance of the font's `m`. It is not rounded: with the font's own
@@ -24,7 +24,7 @@ pub struct CellMetrics {
 }
 
 impl CellMetrics {
-    /// Measures `font` at `font_size` in `window` (spec §7.2).
+    /// Measures `font` at `font_size` in `window` (spec §8.2).
     ///
     /// If the font has no `m` glyph, the cell is 0.6 em wide.
     #[must_use]
@@ -57,8 +57,8 @@ impl CellMetrics {
     }
 }
 
-/// The grid that fits in `bounds`: `(columns, rows)` (spec §5.5 item 1: the per-block screen
-/// is sized to the pane).
+/// The grid that fits in `bounds`: `(columns, rows)` (spec §7.6: the size a pane asks
+/// for its kernel's terminal).
 ///
 /// Partial cells do not count, and the result is never zero in either direction: a region too
 /// small for one cell still reports a 1×1 grid, because a PTY cannot have a zero size.
@@ -83,26 +83,26 @@ fn cells_that_fit(extent: Pixels, cell: Pixels) -> u16 {
     count.clamp(1., f32::from(u16::MAX)) as u16
 }
 
-/// Monospace families to try for terminal regions, best first (spec §7.2: "chosen per platform
+/// Monospace families to try for terminal regions, best first (spec §8.2: "Defaults come
 /// from fonts that ship with the OS").
 #[cfg(target_os = "windows")]
 pub const DEFAULT_FONT_FAMILIES: &[&str] = &["Cascadia Mono", "Consolas"];
-/// Monospace families to try for terminal regions, best first (spec §7.2: "chosen per platform
+/// Monospace families to try for terminal regions, best first (spec §8.2: "Defaults come
 /// from fonts that ship with the OS").
 #[cfg(target_os = "macos")]
 pub const DEFAULT_FONT_FAMILIES: &[&str] = &["SF Mono", "Menlo"];
-/// Monospace families to try for terminal regions, best first (spec §7.2: the fontconfig
+/// Monospace families to try for terminal regions, best first (spec §8.2: the fontconfig
 /// `monospace` alias on Linux).
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub const DEFAULT_FONT_FAMILIES: &[&str] = &["monospace"];
 
-/// The emoji font that ships with the platform (spec §7.2).
+/// The emoji font that ships with the platform (spec §8.2).
 #[cfg(target_os = "windows")]
 pub const DEFAULT_EMOJI_FAMILY: &str = "Segoe UI Emoji";
-/// The emoji font that ships with the platform (spec §7.2).
+/// The emoji font that ships with the platform (spec §8.2).
 #[cfg(target_os = "macos")]
 pub const DEFAULT_EMOJI_FAMILY: &str = "Apple Color Emoji";
-/// The emoji font that ships with the platform (spec §7.2).
+/// The emoji font that ships with the platform (spec §8.2).
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub const DEFAULT_EMOJI_FAMILY: &str = "Noto Color Emoji";
 
@@ -120,8 +120,9 @@ pub fn pick_family<'a>(candidates: &[&'a str], available: &[String]) -> &'a str 
         .unwrap_or("monospace")
 }
 
-/// A terminal font of `family`: regular weight, ligatures off, emoji fallback (spec §7.2:
-/// "ligatures … off by default in terminal regions, fallback chain for symbols and emoji").
+/// A terminal font of `family`: regular weight, ligatures off, emoji fallback (spec §8.2:
+/// "ligatures configurable (off by default in output and live regions); fallback chain for
+/// symbols and emoji").
 ///
 /// `calt` and `liga` are both disabled; they are the features that programming fonts build
 /// their ligatures from. After the emoji font, the platform's own fallback chain applies.

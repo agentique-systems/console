@@ -4,7 +4,13 @@
 //! One [`HistoryEntry`] exists per run: running a cell again adds an entry. Entries are kept by
 //! the daemon (spec §2.2) within the store's retention (spec §10.5); the kernel adds each run's
 //! text to the shell's own history itself (spec §4.8). [`HistoryQuery::matches`] defines what a
-//! query selects, so that the daemon's store and any other reader agree.
+//! query selects, and [`comes_after`] where a page continues, so that the daemon's store and any
+//! other reader agree.
+//!
+//! History holds only commands of surfaces that exist and are not ephemeral: deleting a surface
+//! deletes its entries with it (spec §3.10 "Delete surface"), an ephemeral surface records none,
+//! and a memory-only workspace's entries live in the daemon's memory only (spec §10.5: search
+//! never returns deleted or ephemeral content).
 
 use crate::env::{EnvPath, PathError};
 use crate::ids::{RunId, SurfaceId, WorkspaceId};
@@ -142,11 +148,35 @@ impl HistoryQuery {
     }
 }
 
+/// Whether the entry of `run` belongs on a page that continues after `after` (newest first): its
+/// run ID is lower than `after` in ID order (the order of submission for UUIDv7 IDs), whether or
+/// not the entry `after` names still exists. Without `after`, every entry does.
+#[must_use]
+pub fn comes_after(run: RunId, after: Option<RunId>) -> bool {
+    after.is_none_or(|after| run < after)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn pages_continue_by_comparison_even_after_a_deletion() {
+        // UUIDv7 IDs created one after the other grow (spec §2.4).
+        let runs: Vec<RunId> = (0..5).map(|_| RunId::new()).collect();
+        assert!(runs.windows(2).all(|pair| pair[0] < pair[1]));
+        let page: Vec<RunId> =
+            runs.iter().rev().copied().filter(|run| comes_after(*run, Some(runs[3]))).collect();
+        assert_eq!(page, vec![runs[2], runs[1], runs[0]]);
+        // The entry `after` names was deleted meanwhile: the next page is the same.
+        let rest: Vec<RunId> = runs.iter().copied().filter(|run| *run != runs[3]).collect();
+        let again: Vec<RunId> =
+            rest.iter().rev().copied().filter(|run| comes_after(*run, Some(runs[3]))).collect();
+        assert_eq!(again, page);
+        assert!(runs.iter().all(|run| comes_after(*run, None)));
+    }
 
     fn entry(text: &str) -> HistoryEntry {
         HistoryEntry {

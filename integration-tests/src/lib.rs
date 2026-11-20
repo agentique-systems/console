@@ -11,11 +11,14 @@
 //!   foreign client kinds, never reading, and garbage.
 //! * [`os`] — process handles, job objects, process groups, and process statistics.
 //! * [`runner`] — the `main` of a test executable that may start the daemon.
+//! * [`notebook`] — notebooks and kernel sessions through the daemon and real session hosts:
+//!   a seeded store, requests, the store read back, and a guard that ends leftover hosts.
 //!
 //! Every process a scenario starts is one it can stop, and nothing here ever acts on a
-//! process the test did not start; [`harness`] and [`os`] say how.
+//! process the test did not start; [`harness`], [`os`], and [`notebook`] say how.
 
 pub mod harness;
+pub mod notebook;
 pub mod os;
 pub mod raw;
 pub mod runner;

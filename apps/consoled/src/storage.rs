@@ -1,0 +1,491 @@
+//! The store thread (spec §6.4: "Work that can block (store writes, fsync) runs off the I/O
+//! threads. No lock is held across an await or across I/O.").
+//!
+//! The store's API is synchronous; one thread of its own owns the [`Store`] and the output
+//! writers, and takes [`Job`]s from a bounded queue ([`JOB_QUEUE`]), strictly in order. A job is
+//! a list of [`Step`]s:
+//!
+//! * [`Step::Append`] hands a stream's lines to its writer, which holds them until the next
+//!   commit that publishes the writers of its kernel session;
+//! * [`Step::Commit`] is one transaction: it publishes every writer of the kernel session named
+//!   in it (spec §10.2: the chunk files first), then applies the metadata writes, then records
+//!   the acknowledged host sequence number, all committed together;
+//! * [`Step::Effects`] hands effects back to the daemon once everything before them is
+//!   durable: the reply to a mutating request, a `submit_run` for a queued run, the
+//!   acknowledgement of host messages;
+//! * [`Step::Read`] runs a read against the store, in order with the writes before it.
+//!
+//! Because the queue is in order, a reply never overtakes the commit of its change, and a run
+//! is committed before its `submit_run` goes out (C-2.0 host protocol). Callers reserve a place
+//! in the queue ([`StoreHandle::reserve`]) before they change the daemon's state, so a full
+//! queue holds the caller back instead of losing a change.
+//!
+//! **Failure.** A store error ends the thread: it reports [`Done::Failed`] and takes no further
+//! job. The daemon then stops (`docs/protocols/host.md` "Store failure": it never keeps a host
+//! waiting for acknowledgements or credit it cannot give).
+
+use std::collections::HashMap;
+use std::thread::JoinHandle;
+
+use console_domain::document::Delta;
+use console_domain::env::EnvPath;
+use console_domain::ids::{KernelSessionId, PaneId, RunId, ViewId};
+use console_domain::kernel::Profile;
+use console_domain::output::{LogicalLine, OutputSize, OutputSource};
+use console_domain::run::RunStatus;
+use console_domain::time::Timestamp;
+use console_domain::workspace::{Pane, Surface, View, Workspace};
+use console_store::{KernelSessionRecord, NewHistoryEntry, OutputWriter, Store, StoreError, Txn};
+use tokio::sync::mpsc;
+
+use crate::notebook::Effect;
+
+/// Jobs that may wait for the store thread *(tunable)*. A job is bounded (a request fits a
+/// frame; a kernel session's output is bounded by the credit window it was granted), so the
+/// queue is too.
+pub const JOB_QUEUE: usize = 64;
+
+/// A place in the store's queue, reserved before the daemon's state changes.
+pub type Permit = mpsc::OwnedPermit<Job>;
+
+/// One unit of work for the store thread: its steps run in order, and after the steps of every
+/// earlier job.
+#[derive(Default)]
+pub struct Job {
+    /// The steps.
+    pub steps: Vec<Step>,
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job").field("steps", &self.steps.len()).finish()
+    }
+}
+
+impl Job {
+    /// Whether the job has nothing to do.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+}
+
+/// One step of a [`Job`] (see the module documentation).
+pub enum Step {
+    /// Lines for a stream of `kernel`, the first of which is line `first_line`. Lines the
+    /// stream already holds are skipped (a host resends after a reconnect).
+    Append {
+        /// The kernel session whose host sent them.
+        kernel: KernelSessionId,
+        /// The stream.
+        source: OutputSource,
+        /// Index of the first line.
+        first_line: u64,
+        /// The lines.
+        lines: Vec<LogicalLine>,
+    },
+    /// One transaction.
+    Commit(Commit),
+    /// Effects to carry out once everything before them is durable.
+    Effects(Vec<Effect>),
+    /// A read, in order with the writes before it. It reports its own result.
+    Read(Box<dyn FnOnce(&Store) + Send>),
+}
+
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Step::Append { kernel, source, first_line, lines } => f
+                .debug_struct("Append")
+                .field("kernel", kernel)
+                .field("source", source)
+                .field("first_line", first_line)
+                .field("lines", &lines.len())
+                .finish(),
+            Step::Commit(commit) => f.debug_tuple("Commit").field(commit).finish(),
+            Step::Effects(effects) => f.debug_tuple("Effects").field(&effects.len()).finish(),
+            Step::Read(_) => f.write_str("Read"),
+        }
+    }
+}
+
+/// One transaction (spec §6.4 "revisioned transactions", §10.2).
+#[derive(Debug, Default)]
+pub struct Commit {
+    /// Publish every writer of this kernel session that holds lines, before the writes: a
+    /// run's lines are published before the delta that finishes it, and every writer of the
+    /// session before its acknowledged sequence number (C-2.0 host protocol).
+    pub publish: Option<KernelSessionId>,
+    /// The sizes the published streams have afterwards, as the daemon counted them
+    /// (`console_store::StreamSize`). A difference is a defect and fails the store.
+    pub expect: Vec<(OutputSource, OutputSize)>,
+    /// The metadata writes, in order.
+    pub writes: Vec<Write>,
+    /// The host messages of a kernel session through this sequence number are stored.
+    pub acked: Option<(KernelSessionId, u64)>,
+    /// Streams that take no more lines after this commit: their writers are dropped.
+    pub close: Vec<OutputSource>,
+}
+
+impl Commit {
+    /// Whether the commit writes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.publish.is_none() && self.writes.is_empty() && self.acked.is_none()
+    }
+}
+
+/// One metadata write of a [`Commit`]: one operation of [`Txn`].
+#[derive(Debug)]
+pub enum Write {
+    /// [`Txn::put_profile`].
+    Profile(Profile),
+    /// [`Txn::insert_workspace`].
+    InsertWorkspace(Workspace),
+    /// [`Txn::insert_view`].
+    InsertView(View),
+    /// [`Txn::update_view`] at the given expected revision.
+    UpdateView(View, u64),
+    /// [`Txn::insert_surface`].
+    InsertSurface(Surface),
+    /// [`Txn::update_surface`] at the given expected revision.
+    UpdateSurface(Surface, u64),
+    /// [`Txn::insert_kernel_session`].
+    InsertKernel(KernelSessionRecord),
+    /// [`Txn::update_kernel_session`].
+    UpdateKernel(KernelSessionRecord),
+    /// [`Txn::apply_delta`].
+    Delta(Delta),
+    /// [`Txn::set_pane_state`].
+    PaneState(ViewId, Pane),
+    /// [`Txn::set_pane_draft`].
+    PaneDraft(PaneId, String),
+    /// [`Txn::remove_output`].
+    RemoveOutput(OutputSource, u64),
+    /// [`Txn::add_history`].
+    AddHistory(NewHistoryEntry),
+    /// [`Txn::history_started`].
+    HistoryStarted(RunId, Option<EnvPath>, Timestamp),
+    /// [`Txn::history_finished`].
+    HistoryFinished(RunId, RunStatus, Timestamp),
+}
+
+/// What the store thread reports to the daemon.
+#[derive(Debug)]
+pub enum Done {
+    /// Everything before these effects is durable: carry them out.
+    Effects(Vec<Effect>),
+    /// The store failed; the thread took no further job. The text names the failure, never
+    /// stored content (spec §12.2).
+    Failed(String),
+}
+
+/// The daemon's side of the store thread: the queue's sending end.
+#[derive(Debug, Clone)]
+pub struct StoreHandle {
+    jobs: mpsc::Sender<Job>,
+}
+
+/// The store thread is gone (it failed, or the daemon is stopping).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the store thread is gone")]
+pub struct StoreGone;
+
+impl StoreHandle {
+    /// Reserves a place in the queue, waiting while it is full.
+    pub async fn reserve(&self) -> Result<Permit, StoreGone> {
+        self.jobs.clone().reserve_owned().await.map_err(|_| StoreGone)
+    }
+
+    /// Runs `read` on the store thread, after every job queued before it, and returns what it
+    /// returns (the line reads and history queries of the daemon's serving layer).
+    pub async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> Result<T, StoreGone> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let permit = self.reserve().await?;
+        permit.send(Job {
+            steps: vec![Step::Read(Box::new(move |store| {
+                let _ = reply.send(read(store));
+            }))],
+        });
+        answer.await.map_err(|_| StoreGone)
+    }
+}
+
+/// Starts the store thread with `store`. Returns the handle to queue jobs, the receiver of what
+/// it reports, and the thread, which ends once every handle is dropped and the queue is empty.
+pub fn start(
+    store: Store,
+) -> std::io::Result<(StoreHandle, mpsc::UnboundedReceiver<Done>, JoinHandle<()>)> {
+    let (jobs, queue) = mpsc::channel(JOB_QUEUE);
+    let (done, reports) = mpsc::unbounded_channel();
+    let thread = std::thread::Builder::new()
+        .name("store".to_owned())
+        .spawn(move || run(store, queue, &done))?;
+    Ok((StoreHandle { jobs }, reports, thread))
+}
+
+/// The writers of open streams, with the kernel session each belongs to.
+type Writers = HashMap<OutputSource, (KernelSessionId, OutputWriter)>;
+
+fn run(mut store: Store, mut queue: mpsc::Receiver<Job>, done: &mpsc::UnboundedSender<Done>) {
+    let mut writers = Writers::new();
+    while let Some(job) = queue.blocking_recv() {
+        for step in job.steps {
+            if let Err(error) = execute(&mut store, &mut writers, step, done) {
+                tracing::error!(%error, "the store failed; the daemon stops");
+                let _ = done.send(Done::Failed(error.to_string()));
+                return;
+            }
+        }
+    }
+}
+
+fn execute(
+    store: &mut Store,
+    writers: &mut Writers,
+    step: Step,
+    done: &mpsc::UnboundedSender<Done>,
+) -> Result<(), StoreError> {
+    match step {
+        Step::Append { kernel, source, first_line, lines } => {
+            let writer = match writers.entry(source) {
+                std::collections::hash_map::Entry::Occupied(entry) => &mut entry.into_mut().1,
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    &mut entry.insert((kernel, store.output_writer(source)?)).1
+                }
+            };
+            writer.append(first_line, &lines)?;
+        }
+        Step::Commit(commit) => commit_one(store, writers, commit)?,
+        Step::Effects(effects) => {
+            // The daemon may be gone already at shutdown; nothing waits then.
+            let _ = done.send(Done::Effects(effects));
+        }
+        Step::Read(read) => read(store),
+    }
+    Ok(())
+}
+
+fn commit_one(store: &mut Store, writers: &mut Writers, commit: Commit) -> Result<(), StoreError> {
+    let Commit { publish, expect, writes, acked, close } = commit;
+    let mut txn = store.begin()?;
+    if let Some(kernel) = publish {
+        for (source, (owner, writer)) in writers.iter_mut() {
+            if *owner != kernel || writer.pending_lines() == 0 {
+                continue;
+            }
+            let size = txn.publish(writer)?;
+            if let Some((_, counted)) = expect.iter().find(|(expected, _)| expected == source) {
+                let same = size.lines == counted.lines
+                    && size.bytes == counted.bytes
+                    && size.longest_line_cells == counted.longest_line_cells;
+                if !same {
+                    return Err(StoreError::Invalid {
+                        what: "output size",
+                        reason: format!(
+                            "{source:?}: published {size:?}, the daemon counted {counted:?}"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    for write in writes {
+        apply(&mut txn, write)?;
+    }
+    if let Some((kernel, seq)) = acked {
+        txn.set_acked_seq(kernel, seq)?;
+    }
+    txn.commit()?;
+    for source in close {
+        writers.remove(&source);
+    }
+    Ok(())
+}
+
+fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
+    match write {
+        Write::Profile(profile) => txn.put_profile(&profile),
+        Write::InsertWorkspace(workspace) => txn.insert_workspace(&workspace),
+        Write::InsertView(view) => txn.insert_view(&view),
+        Write::UpdateView(view, expected) => txn.update_view(&view, expected),
+        Write::InsertSurface(surface) => txn.insert_surface(&surface),
+        Write::UpdateSurface(surface, expected) => txn.update_surface(&surface, expected),
+        Write::InsertKernel(record) => txn.insert_kernel_session(&record),
+        Write::UpdateKernel(record) => txn.update_kernel_session(&record),
+        Write::Delta(delta) => txn.apply_delta(&delta),
+        Write::PaneState(view, pane) => txn.set_pane_state(view, &pane),
+        Write::PaneDraft(pane, draft) => txn.set_pane_draft(pane, &draft),
+        Write::RemoveOutput(source, first_line) => txn.remove_output(source, first_line).map(drop),
+        Write::AddHistory(entry) => txn.add_history(&entry),
+        Write::HistoryStarted(run, cwd, at) => txn.history_started(run, cwd.as_ref(), at),
+        Write::HistoryFinished(run, status, at) => txn.history_finished(run, status, at),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use console_domain::document::Document;
+    use console_domain::env::ExecEnv;
+    use console_domain::ids::{CellId, DocumentId, ProfileId, SurfaceId};
+    use console_domain::kernel::{
+        KernelEvent, KernelLevel, KernelSession, LaunchSpec, TerminalSize,
+    };
+    use console_domain::output::StyledText;
+    use console_domain::run::RunOrigin;
+    use console_domain::workspace::Surface;
+    use console_store::StreamSize;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        handle: StoreHandle,
+        reports: mpsc::UnboundedReceiver<Done>,
+        thread: JoinHandle<()>,
+        kernel: KernelSessionId,
+        run: RunId,
+    }
+
+    fn line(text: &str) -> LogicalLine {
+        LogicalLine::segment(
+            StyledText::plain(text).expect("plain text"),
+            text.chars().count() as u32,
+            false,
+        )
+    }
+
+    /// A store with a surface whose kernel session runs one run, behind its thread.
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+        let launch = LaunchSpec {
+            env: ExecEnv::Host,
+            program: "kernel".into(),
+            args: Vec::new(),
+            cwd: None,
+            env_overrides: Vec::new(),
+            level: KernelLevel::Full,
+        };
+        let profile = Profile { id: ProfileId::new(), name: "Shell".into(), launch };
+        let mut surface =
+            Surface::new(SurfaceId::new(), "Shell".into(), DocumentId::new(), profile.id).unwrap();
+        let mut session = KernelSession::new(
+            KernelSessionId::new(),
+            surface.id,
+            profile.launch.clone(),
+            TerminalSize::new(80, 24).unwrap(),
+        )
+        .unwrap();
+        session.apply(KernelEvent::Hello(KernelLevel::Full)).unwrap();
+        let record = |session: &KernelSession| KernelSessionRecord {
+            info: session.info(),
+            runs_started: session.runs_started(),
+            started_at: Timestamp(1),
+            ended_at: None,
+        };
+        let mut document = Document::new(surface.document, surface.id);
+        let (cell, run) = (CellId::new(), RunId::new());
+        let queued = document
+            .append_command(cell, run, session.id(), "echo".into(), RunOrigin::User)
+            .unwrap();
+        session.submit(run).unwrap();
+        session.dispatch();
+        let number = session.run_started(run).unwrap();
+        let started = document.start_run(run, number, Timestamp(2), None, true, 0).unwrap();
+        let mut txn = store.begin().unwrap();
+        txn.put_profile(&profile).unwrap();
+        txn.insert_surface(&surface).unwrap();
+        txn.insert_kernel_session(&record(&session)).unwrap();
+        let expected = surface.revision;
+        surface.kernel = Some(session.id());
+        surface.revision += 1;
+        txn.update_surface(&surface, expected).unwrap();
+        txn.apply_delta(&queued).unwrap();
+        txn.apply_delta(&started).unwrap();
+        txn.update_kernel_session(&record(&session)).unwrap();
+        txn.commit().unwrap();
+        let (handle, reports, thread) = start(store).expect("the store thread starts");
+        Fixture { _dir: dir, handle, reports, thread, kernel: session.id(), run }
+    }
+
+    /// Lines handed to a writer are published by the next commit of their kernel session,
+    /// before its writes and with its acknowledged sequence number; effects follow the commit,
+    /// and a read queued after it sees the lines.
+    #[tokio::test]
+    async fn a_commit_publishes_the_lines_before_and_effects_follow_it() {
+        let mut fx = fixture();
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let lines = vec![line("one"), line("three")];
+        let mut counted = StreamSize::default();
+        counted.append(0, &lines).unwrap();
+        let (done, durable) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Append { kernel, source, first_line: 0, lines },
+                Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, counted.size())],
+                    acked: Some((kernel, 7)),
+                    ..Commit::default()
+                }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ],
+        });
+        match fx.reports.recv().await {
+            Some(Done::Effects(effects)) => {
+                for effect in effects {
+                    if let Effect::Notify(done) = effect {
+                        done.send(()).unwrap();
+                    }
+                }
+            }
+            other => panic!("expected the effects, got {other:?}"),
+        }
+        durable.await.unwrap();
+        let (lines, acked) = fx
+            .handle
+            .read(move |store| {
+                let lines = store.read_lines(source, 0..10).unwrap();
+                (
+                    lines.lines.iter().map(|l| l.text.text().to_owned()).collect::<Vec<_>>(),
+                    store.acked_seq(kernel).unwrap(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(lines, ["one", "three"]);
+        assert_eq!(acked, 7);
+        drop(fx.handle);
+        fx.thread.join().unwrap();
+    }
+
+    /// A published size that differs from the daemon's count is a defect: the store thread
+    /// reports a failure and takes no further job.
+    #[tokio::test]
+    async fn a_size_the_daemon_counted_wrong_fails_the_store() {
+        let mut fx = fixture();
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let wrong = OutputSize { lines: 5, ..OutputSize::default() };
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Append { kernel, source, first_line: 0, lines: vec![line("x")] },
+                Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, wrong)],
+                    ..Commit::default()
+                }),
+            ],
+        });
+        assert!(matches!(fx.reports.recv().await, Some(Done::Failed(_))));
+        assert!(fx.reports.recv().await.is_none(), "the thread ended");
+        assert!(fx.handle.reserve().await.is_err());
+        fx.thread.join().unwrap();
+    }
+}

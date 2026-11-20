@@ -23,10 +23,18 @@ tracing.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
-# The cell chrome (`src/blocks`): the domain vocabulary it displays and the pure head-and-tail
-# preview ranges (spec §3.4). Both crates are GPUI-free and do no I/O.
+# The domain vocabulary the notebook shows: documents, cells, runs, output lines, live screens
+# (spec §2, §7.4). GPUI-free and without I/O.
 console-domain.workspace = true
-console-render.workspace = true
+# The pane's document model: replica, fetched-line cache, wrapping, height index, viewport,
+# collapse (spec §8.2); and the cell widths shared with the emulator (spec §8.2). GPUI-free.
+console-document-view.workspace = true
+console-text.workspace = true
+
+# The local wall-clock time of a background-output cell (spec §3.2 "background output
+# 21:04:12"), in the system's time zone on every platform. (`chrono` is unmaintained,
+# RUSTSEC-2026-0543.)
+jiff = "0.2"
 
 # The daemon connection (`src/daemon`): connect or start the daemon, handshake, the end of a
 # connection (spec §6.8, §7). It is the only way this crate reaches the daemon.
@@ -52,6 +60,22 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { workspace = true, features = ["font-kit"] }
 
+# Windows: what the key capture of live cells and the input editor need beyond GPUI's events
+# (`src/keys`, ADR-110). Neither adds a package to the build: GPUI's Windows backend depends on
+# both already.
+[target.'cfg(windows)'.dependencies]
+# The patched Windows backend (root `[patch]`, vendor/gpui_windows): `current_key_message()`,
+# the key message GPUI is dispatching (physical key, keypad, extended flag).
+gpui_windows = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false }
+# Modifier sides, AltGr, and lock states (`GetKeyState`), the layout's base characters, and the
+# hidden system caret (`CreateCaret`, `SetCaretPos`).
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 # `test-support` provides `#[gpui::test]`, `TestAppContext` and the headless test platform.
 gpui = { workspace = true, features = ["test-support"] }
@@ -65,9 +89,6 @@ serde_json.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 # Screenshots of the EC2 desktop during composition, saved as PNG.
 png = "0.18"
-# The patched Windows backend (root `[patch]`, vendor/gpui_windows): the key message GPUI is
-# dispatching, compared with what the spike's own message hook records.
-gpui_windows = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false }
 # `#[implement]` of the UI Automation event handler expands to `::windows_core` paths.
 windows-core = "0.62"
 # The driver: synthetic input, keyboard layouts and input methods, UI Automation, screenshots;

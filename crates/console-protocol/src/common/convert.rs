@@ -891,11 +891,27 @@ fn styled_text(
     StyledText::new(text, styles, links).map_err(|e| invalid(field, e))
 }
 
-enum_map!(/// [`LineKind`] on the wire.
-    line_kind_to_wire, line_kind_from_wire, LineKind, pb::LineKind, "kind", {
-    LineKind::Text => pb::LineKind::Text,
-    LineKind::Cleared => pb::LineKind::Cleared,
-});
+/// [`LineKind`] on the wire; [`LineKind::Other`] keeps its value.
+#[must_use]
+pub fn line_kind_to_wire(kind: LineKind) -> i32 {
+    match kind {
+        LineKind::Text => pb::LineKind::Text as i32,
+        LineKind::Cleared => pb::LineKind::Cleared as i32,
+        LineKind::Other(value) => value,
+    }
+}
+
+/// [`LineKind`] from the wire. A value this build does not know is a marker of a later minor
+/// ([`LineKind::Other`]): unknown kinds of lines read as markers, never as text and never as an
+/// error, so one new marker cannot make a page of lines unreadable.
+#[must_use]
+pub fn line_kind_from_wire(kind: i32) -> LineKind {
+    match pb::LineKind::try_from(kind) {
+        Ok(pb::LineKind::Text) => LineKind::Text,
+        Ok(pb::LineKind::Cleared) => LineKind::Cleared,
+        Err(_) => LineKind::Other(kind),
+    }
+}
 
 impl From<&LogicalLine> for pb::Line {
     fn from(line: &LogicalLine) -> Self {
@@ -911,16 +927,22 @@ impl From<&LogicalLine> for pb::Line {
     }
 }
 
-/// A marker line ([`LineKind::Cleared`]) must carry nothing but its kind.
+/// A known marker line ([`LineKind::Cleared`]) must carry nothing but its kind. A line of a kind
+/// this build does not know reads as that marker ([`LineKind::Other`]) without whatever else it
+/// carries.
 impl TryFrom<pb::Line> for LogicalLine {
     type Error = ConvertError;
 
     fn try_from(line: pb::Line) -> Result<Self> {
+        let kind = line_kind_from_wire(line.kind);
+        if let LineKind::Other(_) = kind {
+            return Ok(LogicalLine { kind, ..LogicalLine::default() });
+        }
         let line = LogicalLine {
             text: styled_text("line", line.text, line.styles, line.links)?,
             cells: line.cells,
             continues: line.continues,
-            kind: line_kind_from_wire(line.kind)?,
+            kind,
         };
         line.validate().map_err(|e| invalid("line", e))?;
         Ok(line)
@@ -1368,13 +1390,11 @@ pub fn completion_kind_to_wire(kind: Option<CompletionKind>) -> i32 {
     kind.map_or(pb::CompletionKind::Unspecified as i32, known_completion_kind_to_wire)
 }
 
-/// An item's kind from the wire: `UNSPECIFIED` is `None`, an unknown value an error.
-pub fn completion_kind_from_wire(kind: i32) -> Result<Option<CompletionKind>> {
-    if kind == pb::CompletionKind::Unspecified as i32 {
-        Ok(None)
-    } else {
-        known_completion_kind_from_wire(kind).map(Some)
-    }
+/// An item's kind from the wire: `UNSPECIFIED`, and a kind of a later minor this build does not
+/// know, are `None` (the kind only chooses an icon; the item stays usable).
+#[must_use]
+pub fn completion_kind_from_wire(kind: i32) -> Option<CompletionKind> {
+    known_completion_kind_from_wire(kind).ok()
 }
 
 enum_map!(/// [`CompletionSource`] on the wire.
@@ -1420,7 +1440,7 @@ impl TryFrom<pb::CompletionItem> for CompletionItem {
             replace_after: item.replace_after,
             display: item.display,
             description: item.description,
-            kind: completion_kind_from_wire(item.kind)?,
+            kind: completion_kind_from_wire(item.kind),
             source: completion_source_from_wire(item.source)?,
         };
         item.validate().map_err(|e| invalid("completion", e))?;

@@ -6,7 +6,9 @@
 //   * New fields, enum values, and oneof arms bump the minor version.
 //   * Never move an existing field into a oneof.
 //   * Receivers ignore unknown fields. An unknown enum value or oneof arm in a message a
-//     receiver must act on makes the message invalid (it is never silently defaulted).
+//     receiver must act on makes the message invalid (it is never silently defaulted), except
+//     where an enum says how an unknown value reads: `LineKind` (a marker without text) and
+//     `CompletionKind` (UNSPECIFIED), which only choose how something is shown.
 //   * Entity IDs are 16-byte UUIDv7 values (spec §2.4). An empty `bytes` ID means "none".
 //   * Times are milliseconds since the Unix epoch, UTC.
 //
@@ -345,7 +347,9 @@ message Line {
   uint32 cells = 4;
   // The next line continues this one without a line break.
   bool continues = 5;
-  // Text, or a marker that is not text (since 2.1; a 2.0 receiver sees an empty line).
+  // Text, or a marker that is not text (since 2.1; a 2.0 receiver sees an empty line). A value
+  // the receiver does not know is a marker of a later minor: the line reads as that marker,
+  // without text, and is passed on with its value.
   LineKind kind = 6;
 }
 
@@ -663,7 +667,8 @@ message InputEvent {
 // see console_domain::completion and console_domain::history
 // ---------------------------------------------------------------------------
 
-// What a completion is, for its icon. UNSPECIFIED: the source did not say (k0 kernels).
+// What a completion is, for its icon. UNSPECIFIED: the source did not say (k0 kernels). A value
+// the receiver does not know reads as UNSPECIFIED.
 enum CompletionKind {
   COMPLETION_KIND_UNSPECIFIED = 0;
   // A command, function, alias, cmdlet, or executable.

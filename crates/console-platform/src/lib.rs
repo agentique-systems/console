@@ -12,7 +12,9 @@
 //! * [`spawn`] — starting the daemon detached from its launcher (spec §6.7).
 //! * [`registry`] — where session hosts register, so a restarted daemon finds them (spec §6.3).
 //! * [`fs`] — atomic publish, user-only permissions, transient-error retries (spec §10.1).
+//! * [`boot`] — when the operating system started (spec §10.4).
 
+pub mod boot;
 pub mod control;
 pub mod dirs;
 pub mod fs;

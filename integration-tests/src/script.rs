@@ -769,10 +769,51 @@ fn leak(data_dir: Option<&String>) -> i32 {
     }
 }
 
+/// The longest a kernel role runs before it ends itself, so that a kernel a failed test left
+/// behind does not run for ever.
+pub const KERNEL_LIFETIME: Duration = Duration::from_secs(300);
+
+/// `it-client kernel <role> ...`: plays a Raw-level kernel that a session host starts (spec
+/// §4.2 "Raw: any other program used as a kernel").
+///
+/// * `print <count> <exit code>` — prints `line 0` … `line <count - 1>`, then exits with the
+///   code;
+/// * `wait` — prints `ready`, then waits until it is ended (by its terminal's end, a
+///   signal, or Ctrl-C), at most [`KERNEL_LIFETIME`].
+fn kernel(args: &[String]) -> i32 {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    match args.first().map(String::as_str) {
+        Some("print") => {
+            let count: u64 = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10);
+            let code: i32 = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
+            for n in 0..count {
+                if writeln!(out, "line {n}").is_err() {
+                    return 1;
+                }
+            }
+            let _ = out.flush();
+            code
+        }
+        Some("wait") => {
+            if writeln!(out, "ready").and_then(|()| out.flush()).is_err() {
+                return 1;
+            }
+            drop(out);
+            std::thread::sleep(KERNEL_LIFETIME);
+            0
+        }
+        _ => EXIT_USAGE,
+    }
+}
+
 /// The whole of `main` of the helper client executable. Returns the process exit code.
 #[must_use]
 pub fn helper_main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("kernel") {
+        return kernel(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("sweep") {
         let sweep = sweep_leftovers();
         println!(
