@@ -221,9 +221,9 @@ pub enum StoreError {
         reason: &'static str,
     },
 
-    /// Appending would make the writer hold more unflushed output than its budget (spec
-    /// §10.3: 1 MB per kernel session). Nothing was appended: publish first.
-    #[error("output writer holds {pending} unflushed bytes; the budget is {budget}")]
+    /// Appending would make the writer hold more output in memory than its budget (spec
+    /// §10.3: 1 MB per kernel session). Nothing was appended: write or publish first.
+    #[error("output writer holds {pending} unwritten bytes; the budget is {budget}")]
     WriterFull {
         /// Encoded bytes of the lines held now.
         pending: u64,

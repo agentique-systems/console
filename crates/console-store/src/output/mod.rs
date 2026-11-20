@@ -12,40 +12,53 @@
 //! [`read_lines`](crate::Store::read_lines) finds the chunk holding the first wanted line with
 //! one indexed query and reads only the chunks that overlap the range.
 //!
-//! # The write path (spec §10.2)
+//! # The write path (spec §10.2, ADR-114)
 //!
-//! [`OutputWriter::append`] adds lines in memory. [`Txn::publish`](crate::Txn::publish) writes
-//! them to disk and records them, in this order, inside the caller's transaction:
+//! [`OutputWriter::append`] adds lines in memory. [`Store::write_output`](crate::Store::write_output)
+//! writes them to the stream's chunk file, unflushed: from then on they are out of memory (the
+//! daemon returns their output credit, `docs/protocols/host.md` "Flow control"), but neither
+//! durable nor recorded. [`Txn::publish`](crate::Txn::publish) writes whatever is still in
+//! memory, then makes everything written durable and records it, in this order, inside the
+//! caller's transaction:
 //!
-//! 1. write a complete chunk file to `output/tmp/`;
-//! 2. publish it atomically under its final name (flush, rename, flush the rename;
+//! 1. a chunk started since the last commit was written to `output/tmp/`: it is published
+//!    atomically under its final name (flush, rename, flush the rename;
 //!    `console_platform::fs::publish_atomic`). A shard directory is created with
 //!    `create_private_dir_all`, which on POSIX flushes its parent, so its entry is durable
-//!    before any chunk inside it is referenced;
-//! 3. upsert the chunk's row and the stream's size;
-//! 4. the caller adds whatever else must be atomic with these lines (the acknowledged
+//!    before any chunk inside it is referenced. Frames appended in place to a chunk that has a
+//!    row already are flushed (one data flush);
+//! 2. the chunks' rows and the stream's size are upserted;
+//! 3. the caller adds whatever else must be atomic with these lines (the acknowledged
 //!    `through_seq`, the document change) and commits.
 //!
-//! The writer takes the published lines as durable only once the transaction commits. The
-//! last chunk of a stream stays *open* while its file is smaller than [`OPEN_CHUNK_BYTES`]:
-//! the next publish of the same writer rewrites it whole, with the new lines appended, under
-//! the same name. A rewrite only ever extends the file, so at every instant every row
-//! describes a prefix of its file:
+//! The writer takes the lines as durable only once the transaction commits. A chunk file grows
+//! by appending frames ([`chunk`]) while it is smaller than [`OPEN_CHUNK_BYTES`] and the frame
+//! fits [`MAX_CHUNK_FILE_BYTES`]; otherwise the writer starts a new chunk. A row records a
+//! prefix of whole frames of its file that was flushed before the row was committed, and
+//! bytes inside a recorded prefix are never written again, so at every instant every row
+//! describes a flushed prefix of its file:
 //!
 //! | A crash after | leaves | and [`Store::open`](crate::Store::open) |
 //! |---|---|---|
-//! | step 1 | a temporary file | removes it |
-//! | step 2, new chunk | a chunk file without a row | removes it as an orphan |
-//! | step 2, rewritten open chunk | a row describing a prefix of its file | keeps both; the extra lines are not served |
-//! | step 3 (not committed) | the same as step 2 | the same |
+//! | a write to a new chunk | a temporary file | removes it |
+//! | a write appended in place | frames after the prefix its row records | keeps both; the frames after it are never read |
+//! | step 1, new chunk | a chunk file without a row | removes it as an orphan |
+//! | step 1, appended chunk | a flushed tail its row does not record | as after a write |
+//! | step 2 (not committed) | the same as step 1 | the same |
 //!
-//! A row without its file is never produced. Deleting output runs the other way round: rows
-//! first, committed, then files ([`Txn::commit`](crate::Txn::commit)).
+//! A writer never appends to a chunk of an earlier writer: after a restart the stream goes on
+//! in a new chunk, and [`Store::open`](crate::Store::open) cuts the last chunk of every stream
+//! that may still take lines back to what its row records ([`truncate_tails`]), so the frames a
+//! writer wrote after its last commit do not stay on disk uncounted. A row without its file is never produced. Deleting output runs the other way
+//! round: rows first, committed, then files ([`Txn::commit`](crate::Txn::commit)). When
+//! retention or a clear removes the chunk a writer appends to while lines written to it are not
+//! recorded yet, the next publish reads those lines back through the handle the writer holds
+//! and records them in a new chunk: they are never lost and never served from a removed file.
 //!
-//! Chunks are bounded: a writer holds at most [`WRITER_BUDGET`] of unflushed lines, so a
-//! publish writes at most that plus an open chunk, which always fits
-//! [`MAX_CHUNK_FILE_BYTES`]. Every size decision (budget, flush policy, open chunk) counts the
-//! bytes a line takes in the file, offset entry included, so blank lines count too.
+//! Chunks are bounded: a writer holds at most [`WRITER_BUDGET`] of unwritten lines, which
+//! always fit a new chunk, and appends a frame only while it fits [`MAX_CHUNK_FILE_BYTES`].
+//! Every size decision (budget, flush policy, open chunk) counts the bytes a line takes in the
+//! file, offset entry included, so blank lines count too.
 //!
 //! # Memory and disk (spec §10.3)
 //!
@@ -66,8 +79,8 @@ pub(crate) use cache::ChunkCache;
 pub use retention::{Budgets, MAX_PRUNED_CHUNKS, Pruned};
 pub(crate) use retention::{disk_bytes, enforce, set_kept};
 
-use std::fs::File;
-use std::io::{self, Read as _};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,34 +100,39 @@ use crate::migrate::unix_millis;
 use crate::store::{Failpoint, Failpoints};
 use chunk::{Chunk, MAX_FILE_LEN, Records};
 
-/// A chunk file smaller than this stays open: the next publish rewrites it with the new lines
-/// appended instead of starting a new file *(tunable)*. It bounds both the number of files of
-/// a slowly printing stream and the bytes rewritten per publish.
-pub const OPEN_CHUNK_BYTES: usize = 64 * 1024;
+/// A chunk file smaller than this takes the next write as a frame appended in place; a larger
+/// one is closed and the writer starts a new chunk *(tunable)*. Under a flood a chunk ends
+/// between this and this plus one write, so it sets how often a new file is published (each
+/// costs a rename and a second flush, ADR-114) and how much a read of one line loads.
+pub const OPEN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
-/// Most unflushed lines one writer holds, in the bytes they will take in a chunk file (their
-/// records and offset entries).
+/// Most lines one writer holds in memory (appended, not written to a chunk file yet), in the
+/// bytes they will take in a chunk file (their records and offset entries).
 ///
 /// The daemon's real bound per kernel session is the credit window it grants the session host
-/// for output (spec §10.3 "1 MB", `DAEMON_UNFLUSHED_BUDGET`): it holds no more unflushed
-/// output messages than that. A line takes at most twice as many bytes in a chunk file as in
-/// an output message (a record plus a 4-byte offset entry against the record plus at least a
-/// tag and a length byte; the worst case is an empty line, 4 bytes against 2), so a daemon that
-/// honours its window never reaches this budget. It is a backstop against a caller that does
-/// not.
+/// for output (spec §10.3 "1 MB", `DAEMON_UNFLUSHED_BUDGET`): it holds no more output messages
+/// whose lines are not written than that. A line takes at most twice as many bytes in a chunk
+/// file as in an output message (a record plus a 4-byte offset entry against the record plus
+/// at least a tag and a length byte; the worst case is an empty line, 4 bytes against 2), so a
+/// daemon that honours its window never reaches this budget. It is a backstop against a caller
+/// that does not.
 pub const WRITER_BUDGET: u64 = 2 * DAEMON_UNFLUSHED_BUDGET;
 
 /// Flush when this many bytes are unflushed (spec §10.2 "256 KB", *tunable*). The policy is the
 /// caller's: [`OutputWriter::pending_bytes`] gives what it needs.
 pub const FLUSH_BYTES: u64 = 256 * 1024;
 
-/// Largest chunk file this store writes or reads: an open chunk plus a writer's whole budget
-/// fit in it, so no publish can produce a file the reader refuses.
+/// Largest chunk file this store writes or reads: a frame is appended only while it fits, and a
+/// writer's whole budget fits a new chunk, so no write can produce a file the reader refuses.
 pub const MAX_CHUNK_FILE_BYTES: u64 = MAX_FILE_LEN;
 
 const _: () = assert!(
-    (OPEN_CHUNK_BYTES + chunk::FIXED_LEN) as u64 + WRITER_BUDGET <= MAX_CHUNK_FILE_BYTES,
-    "a chunk file must always fit the reader's limit"
+    (chunk::HEADER_LEN + chunk::FRAME_FIXED_LEN) as u64 + WRITER_BUDGET <= MAX_CHUNK_FILE_BYTES,
+    "a writer's whole budget must fit a new chunk"
+);
+const _: () = assert!(
+    (OPEN_CHUNK_BYTES as u64) < MAX_CHUNK_FILE_BYTES,
+    "an open chunk must have room for a frame"
 );
 
 /// Flush at least this often while lines are unflushed (spec §10.2 "every 1 s", *tunable*).
@@ -219,20 +237,198 @@ impl StreamSize {
     }
 }
 
-/// The last chunk of a stream, published by this writer, still small enough to be rewritten.
-#[derive(Debug, Clone)]
-pub(crate) struct OpenChunk {
-    seq: u64,
-    first_line: u64,
-    records: Records,
+/// What a chunk file holds, or what its row records of it: lines, bytes, and the checksum
+/// chain at the end of those bytes ([`chunk`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Extent {
+    lines: u64,
+    len: u64,
+    chain: u32,
 }
 
-/// What a committed publish makes durable; applied to the writer by the commit.
+/// A chunk file a writer appends to, or wrote to since its last commit.
+#[derive(Debug)]
+struct ChunkFile {
+    seq: u64,
+    first_line: u64,
+    /// Where the file is: its temporary name until it is published, then its final name.
+    path: PathBuf,
+    /// Whether it is under its final name.
+    published: bool,
+    /// The handle frames are appended and read back through. Closed while a new chunk is
+    /// published (which opens the file itself) and once the chunk takes no more frames.
+    file: Option<File>,
+    /// What its row records as of the last commit; `None` before the commit that first
+    /// records it.
+    stored: Option<Extent>,
+    /// What the file holds: everything this writer wrote to it.
+    written: Extent,
+    /// Bytes of the file on stable storage.
+    flushed: u64,
+}
+
+impl ChunkFile {
+    /// Writes `records` as a new chunk whose first line is `first_line`, under a temporary
+    /// name in `output_temp`, unflushed. On error nothing is left but, possibly, a temporary
+    /// file, which the next open removes.
+    fn start(
+        output_temp: &Path,
+        seq: u64,
+        first_line: u64,
+        records: &Records,
+    ) -> Result<ChunkFile, StoreError> {
+        let path = temp_path(output_temp);
+        let mut file = create_private_file(&path)?;
+        let (header, chain) = chunk::header(first_line);
+        let written =
+            file.write_all(&header).and_then(|()| chunk::write_frame(&mut file, chain, records));
+        match written {
+            Ok((len, chain)) => Ok(ChunkFile {
+                seq,
+                first_line,
+                path,
+                published: false,
+                file: Some(file),
+                stored: None,
+                written: Extent {
+                    lines: records.lines() as u64,
+                    len: chunk::HEADER_LEN as u64 + len,
+                    chain,
+                },
+                flushed: 0,
+            }),
+            Err(err) => {
+                drop(file);
+                // Best effort; the next open removes what is left.
+                let _ = remove_file_retrying(&path);
+                Err(StoreError::io("write", &path, err))
+            }
+        }
+    }
+
+    /// Whether the next write may append a frame of `frame` bytes here, while chunks smaller
+    /// than `open_bytes` take frames.
+    fn takes(&self, frame: u64, open_bytes: u64) -> bool {
+        self.file.is_some()
+            && self.written.len < open_bytes
+            && self.written.len + frame <= MAX_CHUNK_FILE_BYTES
+    }
+
+    /// Whether its row records everything written to it.
+    fn is_recorded(&self) -> bool {
+        self.stored == Some(self.written)
+    }
+
+    /// A row may record what is written only once all of it is durable under the chunk's final
+    /// name (spec §10.2: the file before the row that references it); anything else is a defect
+    /// of the write path, refused before it reaches the database.
+    fn check_durable(&self) -> Result<(), StoreError> {
+        if self.published && self.flushed == self.written.len {
+            Ok(())
+        } else {
+            Err(StoreError::corrupt("output chunk", "a row for bytes that are not durable"))
+        }
+    }
+
+    /// Appends `records` as one frame after everything written, unflushed.
+    fn append(&mut self, records: &Records) -> Result<(), StoreError> {
+        let Some(file) = self.file.as_mut() else {
+            return Err(StoreError::corrupt("output chunk", "an append to a closed chunk"));
+        };
+        let (len, chain) = file
+            .seek(SeekFrom::Start(self.written.len))
+            .and_then(|_| chunk::write_frame(file, self.written.chain, records))
+            .map_err(|err| StoreError::io("write", &self.path, err))?;
+        self.written = Extent {
+            lines: self.written.lines + records.lines() as u64,
+            len: self.written.len + len,
+            chain,
+        };
+        Ok(())
+    }
+
+    /// The lines written after what `stored` records, read back through the handle.
+    fn read_back(&mut self, source: OutputSource, stored: Extent) -> Result<Records, StoreError> {
+        let Some(file) = self.file.as_mut() else {
+            return Err(StoreError::corrupt("output chunk", "lines written to a closed chunk"));
+        };
+        let len = usize::try_from(self.written.len - stored.len)
+            .map_err(|_| StoreError::corrupt("output chunk", "a tail larger than memory"))?;
+        let mut bytes = vec![0u8; len];
+        file.seek(SeekFrom::Start(stored.len))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .map_err(|err| StoreError::io("read", &self.path, err))?;
+        Records::from_frames(&bytes, stored.chain).map_err(|reason| StoreError::ChunkCorrupt {
+            stream: source,
+            seq: self.seq,
+            reason,
+        })
+    }
+
+    /// Makes everything written durable (step 1 of the write path): a new chunk is published
+    /// under its final name (and opened again to take more frames while it is smaller than
+    /// `open_bytes`), frames appended in place are flushed.
+    fn make_durable(
+        &mut self,
+        output: &Path,
+        source: OutputSource,
+        open_bytes: u64,
+        failpoints: Failpoints,
+    ) -> Result<(), StoreError> {
+        if !self.published {
+            // The publish opens the file itself, and on Windows only with no other handle that
+            // may write it.
+            self.file = None;
+            failpoints.check(Failpoint::ChunkBeforeRename)?;
+            let path = chunk_path(output, source, self.seq);
+            if let Some(shard) = path.parent() {
+                create_private_dir_all(shard)?;
+            }
+            publish_atomic(&self.path, &path)?;
+            self.path = path;
+            self.published = true;
+            self.flushed = self.written.len;
+            failpoints.check(Failpoint::ChunkAfterRename)?;
+            if self.written.len < open_bytes {
+                // Opening can meet a scanner that grabbed the file when the publish closed it.
+                // The chunk is durable either way, so that never fails the publish (spec §10.2:
+                // a scanner cannot fail a publish): a chunk that cannot be opened again stays
+                // closed, and the next write starts a new chunk.
+                let reopened = failpoints
+                    .check(Failpoint::ChunkReopenFails)
+                    .map_err(|err| io::Error::other(err.to_string()))
+                    .and_then(|()| {
+                        retry_transient(&RetryPolicy::DEFAULT, || {
+                            OpenOptions::new().read(true).write(true).open(&self.path)
+                        })
+                    });
+                match reopened {
+                    Ok(file) => self.file = Some(file),
+                    Err(error) => tracing::warn!(
+                        path = %self.path.display(),
+                        %error,
+                        "a published chunk could not be opened again; the next write starts a new chunk"
+                    ),
+                }
+            }
+        } else if self.flushed < self.written.len {
+            let Some(file) = self.file.as_ref() else {
+                return Err(StoreError::corrupt("output chunk", "lines written to a closed chunk"));
+            };
+            file.sync_data().map_err(|err| StoreError::io("flush", &self.path, err))?;
+            self.flushed = self.written.len;
+        }
+        Ok(())
+    }
+}
+
+/// What a committed publish records; applied to the writer by the commit.
 #[derive(Debug)]
 pub(crate) struct Staged {
     size: StreamSize,
     next_seq: u64,
-    open: Option<OpenChunk>,
+    /// What the rows record of each chunk of the writer, by chunk number.
+    recorded: Vec<(u64, Extent)>,
 }
 
 impl Staged {
@@ -242,30 +438,42 @@ impl Staged {
     }
 }
 
-/// Appends the lines of one output stream and holds them until a transaction publishes them
-/// (spec §10.2).
+/// Appends the lines of one output stream, writes them to its chunk files, and makes them
+/// durable when a transaction publishes them (spec §10.2; the write path in the module
+/// documentation).
 ///
 /// Create one with [`Store::output_writer`](crate::Store::output_writer) once the run or cell
-/// is stored, append with [`append`](Self::append), and publish with
-/// [`Txn::publish`](crate::Txn::publish) whenever the caller's flush policy says so
-/// ([`FLUSH_BYTES`], [`FLUSH_INTERVAL`]). One writer per stream: a second writer that publishes
-/// is refused with [`StoreError::StaleWriter`]. Dropping a writer drops its unpublished lines,
-/// which were never acknowledged (spec §6.3: the session host resends them).
+/// is stored, append with [`append`](Self::append), write with
+/// [`Store::write_output`](crate::Store::write_output) whenever the lines should leave memory,
+/// and publish with [`Txn::publish`](crate::Txn::publish) whenever the caller's flush policy
+/// says so ([`FLUSH_BYTES`], [`FLUSH_INTERVAL`]). One writer per stream: a second writer that
+/// publishes is refused with [`StoreError::StaleWriter`]. Dropping a writer drops its
+/// unpublished lines, which were never acknowledged (spec §6.3: the session host resends them).
 ///
-/// It holds at most [`WRITER_BUDGET`] bytes of unflushed lines plus the lines of an open chunk
-/// file smaller than [`OPEN_CHUNK_BYTES`], both measured as the bytes they take in a chunk
-/// file.
+/// It holds at most [`WRITER_BUDGET`] bytes of lines in memory, measured as the bytes they take
+/// in a chunk file, and an open handle of each chunk file it may still write or read back: the
+/// open chunk, and the chunks started since the last commit.
 #[derive(Debug)]
 pub struct OutputWriter {
     source: OutputSource,
     stream: i64,
-    /// What is on disk as of the last commit.
+    /// What is on disk and recorded as of the last commit.
     durable: StreamSize,
-    /// What the stream holds with the pending lines: the size the next publish makes durable.
+    /// What the stream holds with the lines written and in memory: the size the next publish
+    /// makes durable.
     projected: StreamSize,
+    /// The stream's next chunk number as recorded by the last commit.
+    stored_next_seq: u64,
+    /// The number of the next chunk this writer starts.
     next_seq: u64,
-    open: Option<OpenChunk>,
-    /// Lines appended since the last commit.
+    /// Chunks smaller than this take more frames ([`OPEN_CHUNK_BYTES`]).
+    open_chunk_bytes: u64,
+    /// Index of the line after the last one written to a chunk file.
+    written_end: u64,
+    /// The chunks that may still change, in line order: the chunk the last commit left open,
+    /// then the chunks started since.
+    chunks: Vec<ChunkFile>,
+    /// Lines appended and not written yet.
     pending: Records,
 }
 
@@ -276,7 +484,7 @@ impl OutputWriter {
         self.source
     }
 
-    /// Index of the next line to append: lines below it are durable or pending.
+    /// Index of the next line to append: lines below it are durable, written, or pending.
     #[must_use]
     pub fn next_line(&self) -> u64 {
         self.projected.next_line()
@@ -296,17 +504,24 @@ impl OutputWriter {
         self.projected
     }
 
-    /// Bytes the lines not yet published will take in a chunk file (records and offset
-    /// entries, so blank lines count too), for the flush policy.
+    /// Bytes the lines held in memory (appended, not written yet) will take in a chunk file
+    /// (records and offset entries, so blank lines count too).
     #[must_use]
     pub fn pending_bytes(&self) -> u64 {
         self.pending.file_bytes() as u64
     }
 
-    /// Number of lines not yet published.
+    /// Number of lines held in memory (appended, not written yet).
     #[must_use]
     pub fn pending_lines(&self) -> u64 {
         self.pending.lines() as u64
+    }
+
+    /// Whether it holds lines that no row records yet: appended, or written and not committed.
+    /// A publish of a writer without such lines changes nothing.
+    #[must_use]
+    pub fn unpublished(&self) -> bool {
+        !self.pending.is_empty() || self.chunks.iter().any(|chunk| !chunk.is_recorded())
     }
 
     /// Appends `lines`, the first of which is line `first_line` of the stream.
@@ -314,9 +529,9 @@ impl OutputWriter {
     /// Lines below [`next_line`](Self::next_line) are already held and are skipped: a session
     /// host resends unacknowledged output after a reconnect, and line indexes make that
     /// idempotent (C-2.0 host protocol). A gap before the lines is
-    /// [`StoreError::OutputGap`]. If the unflushed lines would exceed [`WRITER_BUDGET`],
-    /// nothing is appended and the result is [`StoreError::WriterFull`]: publish first. One
-    /// line of the largest size the domain allows always fits an empty writer.
+    /// [`StoreError::OutputGap`]. If the lines in memory would exceed [`WRITER_BUDGET`],
+    /// nothing is appended and the result is [`StoreError::WriterFull`]: write or publish
+    /// first. One line of the largest size the domain allows always fits an empty writer.
     ///
     /// Returns the number of lines appended.
     pub fn append(&mut self, first_line: u64, lines: &[LogicalLine]) -> Result<usize, StoreError> {
@@ -340,13 +555,92 @@ impl OutputWriter {
         Ok(new.len())
     }
 
+    /// Writes the lines in memory to the stream's chunk file, unflushed and unrecorded: as a
+    /// frame appended to the open chunk when it takes one, else as a new chunk under a
+    /// temporary name.
+    pub(crate) fn write(
+        &mut self,
+        output_temp: &Path,
+        failpoints: Failpoints,
+    ) -> Result<(), StoreError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let lines = self.pending.lines() as u64;
+        let frame = self.pending.frame_len() as u64;
+        let open = self.open_chunk_bytes;
+        let appends = self.chunks.last().is_some_and(|chunk| chunk.takes(frame, open));
+        if appends {
+            if let Some(chunk) = self.chunks.last_mut() {
+                chunk.append(&self.pending)?;
+            }
+        } else {
+            let chunk =
+                ChunkFile::start(output_temp, self.next_seq, self.written_end, &self.pending)?;
+            self.next_seq += 1;
+            self.chunks.push(chunk);
+        }
+        self.written_end += lines;
+        self.pending = Records::default();
+        if appends {
+            failpoints.check(Failpoint::ChunkAppended)?;
+        }
+        Ok(())
+    }
+
+    /// The chunk the last commit left open may have been removed since (retention or a clear):
+    /// then the lines written to it after that commit are recorded nowhere, so they are read
+    /// back and written to a new chunk (module documentation).
+    fn reclaim(
+        &mut self,
+        tx: &Connection,
+        output_temp: &Path,
+        failpoints: Failpoints,
+    ) -> Result<(), StoreError> {
+        let Some(open) = self.chunks.first() else { return Ok(()) };
+        let Some(stored) = open.stored else { return Ok(()) };
+        let row: Option<(u64, u64, u64)> = tx
+            .prepare_cached(
+                "SELECT first_line, lines, file_len FROM output_chunks WHERE stream = ?1 AND seq = ?2",
+            )?
+            .query_row(params![self.stream, open.seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        match row {
+            Some(row) if row == (open.first_line, stored.lines, stored.len) => return Ok(()),
+            Some(_) => return Err(StoreError::StaleWriter { stream: self.source }),
+            None => {}
+        }
+        if open.written.lines == stored.lines {
+            self.chunks.remove(0);
+            return Ok(());
+        }
+        let first_line = open.first_line + stored.lines;
+        let tail = self.chunks[0].read_back(self.source, stored)?;
+        let chunk = ChunkFile::start(output_temp, self.next_seq, first_line, &tail)?;
+        self.next_seq += 1;
+        // The removed chunk's handle closes here; its file is gone or goes at the next open.
+        self.chunks[0] = chunk;
+        failpoints.check(Failpoint::ChunkReclaimed)
+    }
+
     /// Applies a committed publish.
     pub(crate) fn commit(&mut self, staged: Staged) {
         self.durable = staged.size;
         self.projected = staged.size;
-        self.next_seq = staged.next_seq;
-        self.open = staged.open;
-        self.pending = Records::default();
+        self.stored_next_seq = staged.next_seq;
+        for (seq, extent) in staged.recorded {
+            if let Some(chunk) = self.chunks.iter_mut().find(|chunk| chunk.seq == seq) {
+                chunk.stored = Some(extent);
+            }
+        }
+        // Every chunk is recorded whole now; only the last may take more frames.
+        let open_bytes = self.open_chunk_bytes;
+        let open = self
+            .chunks
+            .pop()
+            .filter(|chunk| chunk.file.is_some() && chunk.written.len < open_bytes);
+        self.chunks.clear();
+        self.chunks.extend(open);
     }
 }
 
@@ -508,9 +802,14 @@ pub(crate) fn size(conn: &Connection, source: OutputSource) -> Result<OutputSize
     Ok(stream_row(conn, source)?.size)
 }
 
-/// A writer that continues the stream as stored. It starts a new chunk: the open chunk of an
-/// earlier writer is left as it is.
-pub(crate) fn writer(conn: &Connection, source: OutputSource) -> Result<OutputWriter, StoreError> {
+/// A writer that continues the stream as stored. It starts a new chunk: a writer never appends
+/// to a chunk of an earlier writer (module documentation).
+/// Its chunks take frames while they are smaller than `open_chunk_bytes`.
+pub(crate) fn writer(
+    conn: &Connection,
+    source: OutputSource,
+    open_chunk_bytes: u64,
+) -> Result<OutputWriter, StoreError> {
     let row = stream_row(conn, source)?;
     if row.sealed {
         return Err(StoreError::OutputClosed { stream: source });
@@ -521,8 +820,11 @@ pub(crate) fn writer(conn: &Connection, source: OutputSource) -> Result<OutputWr
         stream: row.id,
         durable: size,
         projected: size,
+        stored_next_seq: row.next_seq,
         next_seq: row.next_seq,
-        open: None,
+        open_chunk_bytes,
+        written_end: row.size.lines,
+        chunks: Vec::new(),
         pending: Records::default(),
     })
 }
@@ -577,17 +879,16 @@ pub(crate) fn burst(conn: &Connection, cell: CellId) -> Result<Option<u64>, Stor
 // Publish
 // ---------------------------------------------------------------------------------------------
 
-/// Steps 1–3 of the write path (module documentation). Returns `None` when the writer holds
-/// nothing to publish.
+/// Steps 1 and 2 of the write path (module documentation). Returns `None` when the writer holds
+/// no line that is not recorded yet.
 pub(crate) fn publish(
     tx: &Connection,
     output: &Path,
     output_temp: &Path,
     failpoints: Failpoints,
-    writer: &OutputWriter,
+    writer: &mut OutputWriter,
 ) -> Result<Option<Staged>, StoreError> {
-    let pending = &writer.pending;
-    if pending.is_empty() {
+    if !writer.unpublished() {
         return Ok(None);
     }
     let source = writer.source;
@@ -599,68 +900,60 @@ pub(crate) fn publish(
         .query_row([writer.stream], stream_row_from)
         .optional()?
         .ok_or_else(|| StoreError::not_found("output stream", format_args!("{source:?}")))?;
-    if row.size.lines != writer.durable.size().lines || row.next_seq != writer.next_seq {
+    if row.size.lines != writer.durable.size().lines || row.next_seq != writer.stored_next_seq {
         return Err(StoreError::StaleWriter { stream: source });
     }
     if row.sealed || row.run_status.is_some_and(|status| status != RUNNING) {
         return Err(StoreError::OutputClosed { stream: source });
     }
 
-    // Rewrite the open chunk if its row still describes exactly what this writer published
-    // (retention may have removed it since); otherwise start a new chunk.
-    let open = match &writer.open {
-        Some(open) => {
-            let stored: Option<(u64, u64)> = tx
-                .prepare_cached(
-                    "SELECT first_line, lines FROM output_chunks WHERE stream = ?1 AND seq = ?2",
-                )?
-                .query_row(params![writer.stream, open.seq], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            (stored == Some((open.first_line, open.records.lines() as u64))).then_some(open)
-        }
-        None => None,
-    };
-    let (seq, first_line) = match open {
-        Some(open) => (open.seq, open.first_line),
-        None => (writer.next_seq, writer.durable.size().lines),
-    };
-    let parts: Vec<&Records> =
-        open.map(|o| &o.records).into_iter().chain(std::iter::once(pending)).collect();
-    let lines_in_chunk: usize = parts.iter().map(|p| p.lines()).sum();
-    // An open chunk file is smaller than OPEN_CHUNK_BYTES and the pending lines are within the
-    // budget, so this holds by construction (the constant assertion above).
-    let expected_len = chunk::FIXED_LEN + parts.iter().map(|p| p.file_bytes()).sum::<usize>();
-    if expected_len as u64 > MAX_CHUNK_FILE_BYTES {
-        return Err(StoreError::invalid("output chunk", "larger than a chunk file may be"));
+    writer.reclaim(tx, output_temp, failpoints)?;
+    writer.write(output_temp, failpoints)?;
+    for chunk in &mut writer.chunks {
+        chunk.make_durable(output, source, writer.open_chunk_bytes, failpoints)?;
     }
-
-    let path = chunk_path(output, source, seq);
-    if let Some(shard) = path.parent() {
-        create_private_dir_all(shard)?;
-    }
-    let file_len = write_published(output_temp, &path, first_line, &parts, failpoints)?;
     failpoints.check(Failpoint::ChunkAfterPublish)?;
 
-    tx.prepare_cached(
+    let mut upsert = tx.prepare_cached(
         "INSERT INTO output_chunks (stream, seq, first_line, lines, file_len) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT (stream, seq) DO UPDATE SET lines = excluded.lines, \
          file_len = excluded.file_len",
-    )?
-    .execute(params![writer.stream, seq, first_line, lines_in_chunk as u64, file_len])?;
-    // The batch goes into the search index with its lines (`crate::search`).
-    crate::search::record(
-        tx,
-        writer.stream,
-        seq,
-        writer.durable.size().lines..writer.projected.size().lines,
-        writer.projected.open_cells().is_some(),
     )?;
+    let last_seq = writer.chunks.last().map(|chunk| chunk.seq);
+    for chunk in writer.chunks.iter().filter(|chunk| !chunk.is_recorded()) {
+        chunk.check_durable()?;
+        upsert.execute(params![
+            writer.stream,
+            chunk.seq,
+            chunk.first_line,
+            chunk.written.lines,
+            chunk.written.len
+        ])?;
+        // The chunk's new lines go into the search index with their row (`crate::search`),
+        // lines read back from a removed chunk included (`OutputWriter::reclaim`). Whether
+        // the last of them continues a logical line is known for the stream's last line;
+        // for an earlier chunk it is taken to, which a search reads until it is indexed.
+        let (recorded_lines, recorded_len) =
+            chunk.stored.map_or((0, 0), |stored| (stored.lines, stored.len));
+        let continues = if Some(chunk.seq) == last_seq {
+            writer.projected.open_cells().is_some()
+        } else {
+            true
+        };
+        crate::search::record(
+            tx,
+            writer.stream,
+            chunk.seq,
+            chunk.first_line + recorded_lines..chunk.first_line + chunk.written.lines,
+            chunk.written.len - recorded_len,
+            continues,
+        )?;
+    }
 
     // Retention may have removed lines since the writer was created.
     let stream_size = writer.projected.with_first_line(row.size.first_line);
     let size = stream_size.size();
-    let next_seq = if open.is_some() { writer.next_seq } else { writer.next_seq + 1 };
     tx.prepare_cached(
         "UPDATE output_streams SET lines = ?2, bytes = ?3, longest_cells = ?4, \
          open_cells = ?5, next_seq = ?6 WHERE id = ?1",
@@ -671,58 +964,79 @@ pub(crate) fn publish(
         size.bytes,
         size.longest_line_cells,
         stream_size.open_cells(),
-        next_seq
+        writer.next_seq
     ])?;
 
-    // The decision counts the whole file, offset table and fixed bytes included: a stream of
-    // blank lines closes its chunks too.
-    let still_open = (file_len < OPEN_CHUNK_BYTES as u64).then(|| OpenChunk {
-        seq,
-        first_line,
-        records: match open {
-            Some(open) => open.records.concat(pending),
-            None => pending.clone(),
-        },
-    });
-    Ok(Some(Staged { size: stream_size, next_seq, open: still_open }))
+    let recorded = writer.chunks.iter().map(|chunk| (chunk.seq, chunk.written)).collect();
+    Ok(Some(Staged { size: stream_size, next_seq: writer.next_seq, recorded }))
 }
 
-/// Writes the chunk to a temporary file and publishes it at `path` (steps 1 and 2). On error
-/// the temporary file is removed; `path` holds the old version or the new one, never a mixture.
-fn write_published(
-    output_temp: &Path,
-    path: &Path,
-    first_line: u64,
-    parts: &[&Records],
-    failpoints: Failpoints,
-) -> Result<u64, StoreError> {
-    let temp = temp_path(output_temp);
-    let written = create_private_file(&temp).map_err(StoreError::from).and_then(|file| {
-        chunk::write(file, first_line, parts).map_err(|err| StoreError::io("write", &temp, err))
-    });
-    let published = match written {
-        // A crash here leaves the temporary file for the next open to remove.
-        Ok(len) => failpoints
-            .check(Failpoint::ChunkBeforeRename)
-            .and_then(|()| publish_atomic(&temp, path).map(|()| len).map_err(StoreError::from)),
-        Err(err) => Err(err),
-    };
-    if matches!(&published, Err(err) if !is_failpoint(err)) {
-        // Best effort; the original error is the one worth reporting, and the sweep at the
-        // next open removes what is left.
-        let _ = remove_file_retrying(&temp);
+/// Cuts the last chunk of every stream that is not sealed back to the length its row records
+/// (part of [`Store::open`](crate::Store::open)'s recovery): the bytes after it are frames a
+/// writer of an earlier process wrote and never recorded, which no row references and nothing
+/// reads (module documentation). Only version 2 chunks: a version 1 row may record a prefix of
+/// its file's lines but not of its bytes. Safe because the store has one owner and no writer
+/// exists yet. A chunk that cannot be opened is left as it is (its tail is harmless, and the
+/// next open tries again); the cut is not flushed (a tail that comes back after a power loss is
+/// as harmless). Returns how many chunks were cut.
+pub(crate) fn truncate_tails(conn: &Connection, output: &Path) -> Result<usize, StoreError> {
+    let mut statement = conn.prepare(
+        "SELECT s.run, s.cell, c.seq, c.file_len FROM output_streams s \
+         JOIN output_chunks c ON c.stream = s.id \
+         WHERE s.sealed = 0 AND c.first_line = \
+         (SELECT max(first_line) FROM output_chunks WHERE stream = s.id)",
+    )?;
+    let rows = statement.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<[u8; 16]>>(0)?,
+            r.get::<_, Option<[u8; 16]>>(1)?,
+            r.get::<_, u64>(2)?,
+            r.get::<_, u64>(3)?,
+        ))
+    })?;
+    let mut cut = 0;
+    for row in rows {
+        let (run, cell, seq, file_len) = row?;
+        let source = match (run, cell) {
+            (Some(run), _) => OutputSource::Run(
+                RunId::from_bytes(&run).map_err(|e| StoreError::corrupt("output stream", e))?,
+            ),
+            (None, Some(cell)) => OutputSource::Cell(
+                CellId::from_bytes(&cell).map_err(|e| StoreError::corrupt("output stream", e))?,
+            ),
+            (None, None) => return Err(StoreError::corrupt("output stream", "no source")),
+        };
+        let path = chunk_path(output, source, seq);
+        match truncate_tail(&path, file_len) {
+            Ok(true) => cut += 1,
+            Ok(false) => {}
+            // A missing file is counted by the open's recovery (`chunks_missing`).
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not cut the unrecorded end of a chunk; it is harmless and tried again at the next open"
+            ),
+        }
     }
-    published
+    Ok(cut)
 }
 
-/// Whether `err` is a test's simulated crash, after which nothing may be cleaned up.
-fn is_failpoint(err: &StoreError) -> bool {
-    #[cfg(test)]
-    if matches!(err, StoreError::Failpoint(_)) {
-        return true;
+/// Cuts the version 2 chunk at `path` to `len` bytes if it is longer. Returns whether it did.
+fn truncate_tail(path: &Path, len: u64) -> io::Result<bool> {
+    let mut file = retry_transient(&RetryPolicy::DEFAULT, || {
+        OpenOptions::new().read(true).write(true).open(path)
+    })?;
+    if file.metadata()?.len() <= len {
+        return Ok(false);
     }
-    let _ = err;
-    false
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)?;
+    if magic != chunk::MAGIC {
+        return Ok(false);
+    }
+    file.set_len(len)?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -798,6 +1112,25 @@ pub(crate) fn files_where(
 // Reading
 // ---------------------------------------------------------------------------------------------
 
+/// A chunk's row in the line index.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChunkRow {
+    pub(crate) seq: u64,
+    pub(crate) first_line: u64,
+    pub(crate) lines: u64,
+    pub(crate) file_len: u64,
+}
+
+/// A [`ChunkRow`] from the columns `seq, first_line, lines, file_len` of `output_chunks`.
+pub(crate) fn chunk_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRow> {
+    Ok(ChunkRow {
+        seq: row.get(0)?,
+        first_line: row.get(1)?,
+        lines: row.get(2)?,
+        file_len: row.get(3)?,
+    })
+}
+
 /// Reads the lines of `range` that the stream holds: the range is clipped to the lines still
 /// kept. Reads only the chunks that overlap it, through `cache`.
 pub(crate) fn read_lines(
@@ -815,74 +1148,106 @@ pub(crate) fn read_lines(
         return Ok(LineRange { first: start.min(row.size.lines), lines });
     }
     let gap = || StoreError::corrupt("line index", "the chunks do not cover the kept lines");
-    let mut chunk: Option<(u64, u64, u64)> = conn
+    let mut chunk: Option<ChunkRow> = conn
         .prepare_cached(
-            "SELECT seq, first_line, lines FROM output_chunks WHERE stream = ?1 \
+            "SELECT seq, first_line, lines, file_len FROM output_chunks WHERE stream = ?1 \
              AND first_line <= ?2 ORDER BY first_line DESC LIMIT 1",
         )?
-        .query_row(params![row.id, start], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row(params![row.id, start], chunk_row_from)
         .optional()?;
     let mut next = start;
     while next < end {
-        let (seq, first, count) = chunk.ok_or_else(gap)?;
+        let found = chunk.ok_or_else(gap)?;
+        let (first, count) = (found.first_line, found.lines);
         if first > next || first + count <= next {
             return Err(gap());
         }
-        let file = cache.get_or_load(source, seq, first, count, || {
-            read_chunk(output, source, seq, first, count)
+        let file = cache.get_or_load(source, found.seq, first, count, |stale| {
+            read_chunk(output, source, found, stale)
         })?;
         let stop = end.min(first + count);
         for index in next..stop {
-            let line = file
-                .line((index - first) as usize)
-                .map_err(|reason| StoreError::ChunkCorrupt { stream: source, seq, reason })?;
+            let line = file.line((index - first) as usize).map_err(|reason| {
+                StoreError::ChunkCorrupt { stream: source, seq: found.seq, reason }
+            })?;
             lines.push(line);
         }
         next = stop;
         if next < end {
             chunk = conn
                 .prepare_cached(
-                    "SELECT seq, first_line, lines FROM output_chunks \
+                    "SELECT seq, first_line, lines, file_len FROM output_chunks \
                      WHERE stream = ?1 AND first_line = ?2",
                 )?
-                .query_row(params![row.id, next], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_row(params![row.id, next], chunk_row_from)
                 .optional()?;
         }
     }
     Ok(LineRange { first: start, lines })
 }
 
-/// Reads and verifies a whole chunk file against its row: at most [`MAX_FILE_LEN`] bytes, a
-/// valid structure and checksum, the row's first line, and at least the row's line count (a
-/// file may hold more: a rewrite published before a crash, see the module documentation).
+/// Reads and verifies a chunk file against its row ([`chunk`]): at most [`MAX_FILE_LEN`]
+/// bytes, a valid structure and checksums, the row's first line and line count.
+///
+/// A version 2 chunk is read up to the length its row records (frames after it are not
+/// recorded yet, or were cut short by a crash); `stale`, an earlier read of a shorter prefix of
+/// it, is extended by the frames appended since instead of reading the file again. A version 1
+/// chunk is read whole: its row may record fewer lines than it holds (a rewrite published
+/// before a crash).
 pub(crate) fn read_chunk(
     output: &Path,
     source: OutputSource,
-    seq: u64,
-    first_line: u64,
-    lines: u64,
+    row: ChunkRow,
+    stale: Option<Chunk>,
 ) -> Result<Chunk, StoreError> {
-    let path = chunk_path(output, source, seq);
-    let corrupt = |reason| StoreError::ChunkCorrupt { stream: source, seq, reason };
+    let path = chunk_path(output, source, row.seq);
+    let corrupt = |reason| StoreError::ChunkCorrupt { stream: source, seq: row.seq, reason };
+    let read_failed = |err| StoreError::io("read", &path, err);
     let opened = retry_transient(&RetryPolicy::DEFAULT, || {
         let file = File::open(&path)?;
         let len = file.metadata()?.len();
         Ok((file, len))
     });
-    let (file, len) = match opened {
+    let (mut file, len) = match opened {
         Ok(opened) => opened,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(StoreError::ChunkMissing { stream: source, seq });
+            return Err(StoreError::ChunkMissing { stream: source, seq: row.seq });
         }
         Err(err) => return Err(StoreError::io("open", &path, err)),
     };
     if len > MAX_FILE_LEN {
         return Err(corrupt("larger than any chunk the store writes"));
     }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(len).read_to_end(&mut bytes).map_err(|err| StoreError::io("read", &path, err))?;
-    let chunk = Chunk::parse(bytes).map_err(corrupt)?;
-    if chunk.first_line() != first_line || (chunk.lines() as u64) < lines {
+    if len < row.file_len {
+        return Err(corrupt("shorter than its row in the line index"));
+    }
+    let stale = stale.filter(|chunk| {
+        chunk.extendable()
+            && chunk.first_line() == row.first_line
+            && (chunk.bytes_len() as u64) < row.file_len
+    });
+    let chunk = match stale {
+        Some(mut chunk) => {
+            let from = chunk.bytes_len() as u64;
+            let mut more = Vec::with_capacity((row.file_len - from) as usize);
+            file.seek(SeekFrom::Start(from)).map_err(read_failed)?;
+            (&mut file).take(row.file_len - from).read_to_end(&mut more).map_err(read_failed)?;
+            chunk.extend(&more).map_err(corrupt)?;
+            chunk
+        }
+        None => {
+            let mut bytes = Vec::with_capacity(row.file_len as usize);
+            (&mut file).take(row.file_len).read_to_end(&mut bytes).map_err(read_failed)?;
+            if bytes.starts_with(&chunk::MAGIC_V1) {
+                file.take(len - row.file_len).read_to_end(&mut bytes).map_err(read_failed)?;
+                bytes.shrink_to_fit();
+            }
+            Chunk::parse(bytes).map_err(corrupt)?
+        }
+    };
+    let lines = chunk.lines() as u64;
+    let lines_match = if chunk.extendable() { lines == row.lines } else { lines >= row.lines };
+    if chunk.first_line() != row.first_line || !lines_match {
         return Err(corrupt("does not match its row in the line index"));
     }
     Ok(chunk)

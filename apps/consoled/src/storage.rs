@@ -5,16 +5,19 @@
 //! writers, and takes [`Job`]s from a bounded queue ([`JOB_QUEUE`]), strictly in order. A job is
 //! a list of [`Step`]s:
 //!
-//! * [`Step::Append`] hands a stream's lines to its writer, which holds them until the next
-//!   commit that publishes the writers of its kernel session;
+//! * [`Step::Append`] hands a stream's lines to its writer, which holds them in memory;
+//! * [`Step::Write`] writes the lines the writers of a kernel session hold to their chunk
+//!   files, neither flushed nor recorded (ADR-114): they leave the daemon's memory, and the
+//!   effect after it returns their output credit;
 //! * [`Step::Commit`] is one transaction: it publishes every writer of the kernel session named
-//!   in it (spec §10.2: the chunk files first), then applies the metadata writes, then keeps
+//!   in it (spec §10.2: the lines still in memory written, every chunk file flushed, before the
+//!   rows), then applies the metadata writes, then keeps
 //!   the disk budgets when it published output (spec §10.3: the store removes the oldest output
 //!   and the thread reports it, [`Done::Pruned`]), then records the acknowledged host sequence
 //!   number, all committed together;
 //! * [`Step::Effects`] hands effects back to the daemon once everything before them is
 //!   durable: the reply to a mutating request, a `submit_run` for a queued run, the
-//!   acknowledgement of host messages;
+//!   acknowledgement of host messages, the output credit of written lines;
 //! * [`Step::Read`] runs a read against the store, in order with the writes before it.
 //!
 //! While no job waits, the thread indexes output for search a bounded step at a time
@@ -94,6 +97,13 @@ pub enum Step {
         /// The lines.
         lines: Vec<LogicalLine>,
     },
+    /// Write the lines every writer of this kernel session holds in memory to their chunk
+    /// files, unflushed and unrecorded (`console_store::Store::write_output`); the next
+    /// commit that publishes the session's writers makes them durable.
+    Write {
+        /// The kernel session.
+        kernel: KernelSessionId,
+    },
     /// One transaction.
     Commit(Commit),
     /// Effects to carry out once everything before them is durable.
@@ -112,6 +122,7 @@ impl std::fmt::Debug for Step {
                 .field("first_line", first_line)
                 .field("lines", &lines.len())
                 .finish(),
+            Step::Write { kernel } => f.debug_struct("Write").field("kernel", kernel).finish(),
             Step::Commit(commit) => f.debug_tuple("Commit").field(commit).finish(),
             Step::Effects(effects) => f.debug_tuple("Effects").field(&effects.len()).finish(),
             Step::Read(_) => f.write_str("Read"),
@@ -122,9 +133,10 @@ impl std::fmt::Debug for Step {
 /// One transaction (spec §6.4 "revisioned transactions", §10.2).
 #[derive(Debug, Default)]
 pub struct Commit {
-    /// Publish every writer of this kernel session that holds lines, before the writes: a
-    /// run's lines are published before the delta that finishes it, and every writer of the
-    /// session before its acknowledged sequence number (C-2.0 host protocol).
+    /// Publish every writer of this kernel session that holds lines no row records yet (in
+    /// memory or written), before the writes: a run's lines are published before the delta
+    /// that finishes it, and every writer of the session before its acknowledged sequence
+    /// number (C-2.0 host protocol).
     pub publish: Option<KernelSessionId>,
     /// The sizes the published streams have afterwards, as the daemon counted them
     /// (`console_store::StreamSize`). A difference is a defect and fails the store.
@@ -310,6 +322,13 @@ fn execute(
             };
             writer.append(first_line, &lines)?;
         }
+        Step::Write { kernel } => {
+            for (owner, writer) in writers.values_mut() {
+                if *owner == kernel {
+                    store.write_output(writer)?;
+                }
+            }
+        }
         Step::Commit(commit) => {
             let pruned = commit_one(store, writers, commit)?;
             if !pruned.is_empty() {
@@ -336,7 +355,7 @@ fn commit_one(
     let mut txn = store.begin()?;
     if let Some(kernel) = publish {
         for (source, (owner, writer)) in writers.iter_mut() {
-            if *owner != kernel || writer.pending_lines() == 0 {
+            if *owner != kernel || !writer.unpublished() {
                 continue;
             }
             let size = txn.publish(writer)?;
@@ -541,6 +560,82 @@ mod tests {
             .unwrap();
         assert_eq!(lines, ["one", "three"]);
         assert_eq!(acked, 7);
+        drop(fx.handle);
+        fx.thread.join().unwrap();
+    }
+
+    /// Waits for the next effects the store thread reports and wakes whoever waits for them.
+    async fn carry_out_next_effects(reports: &mut mpsc::UnboundedReceiver<Done>) {
+        match reports.recv().await {
+            Some(Done::Effects(effects)) => {
+                for effect in effects {
+                    if let Effect::Notify(done) = effect {
+                        done.send(()).unwrap();
+                    }
+                }
+            }
+            other => panic!("expected effects, got {other:?}"),
+        }
+    }
+
+    /// ADR-114: a write takes the lines out of memory into their chunk file, and the effects
+    /// after it (the output credit) come back at once, but nothing is durable, readable, or
+    /// acknowledged until the next commit that publishes the session's writers records them.
+    #[tokio::test]
+    async fn a_write_takes_lines_out_of_memory_and_only_the_next_commit_records_them() {
+        let mut fx = fixture();
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let lines = vec![line("one"), line("two")];
+        let mut counted = StreamSize::default();
+        counted.append(0, &lines).unwrap();
+        let (written, credit) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Append { kernel, source, first_line: 0, lines },
+                Step::Write { kernel },
+                Step::Effects(vec![Effect::Notify(written)]),
+            ],
+        });
+        carry_out_next_effects(&mut fx.reports).await;
+        credit.await.unwrap();
+        let (size, acked) = fx
+            .handle
+            .read(move |store| {
+                (store.output_size(source).unwrap(), store.acked_seq(kernel).unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!((size.lines, acked), (0, 0), "written is neither durable nor acknowledged");
+
+        let (done, durable) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, counted.size())],
+                    acked: Some((kernel, 3)),
+                    ..Commit::default()
+                }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ],
+        });
+        carry_out_next_effects(&mut fx.reports).await;
+        durable.await.unwrap();
+        let (lines, acked) = fx
+            .handle
+            .read(move |store| {
+                let lines = store.read_lines(source, 0..10).unwrap();
+                (
+                    lines.lines.iter().map(|l| l.text.text().to_owned()).collect::<Vec<_>>(),
+                    store.acked_seq(kernel).unwrap(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(lines, ["one", "two"]);
+        assert_eq!(acked, 3);
         drop(fx.handle);
         fx.thread.join().unwrap();
     }

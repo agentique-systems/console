@@ -4,26 +4,29 @@
 //!
 //! # The index (`schema_v6.sql`)
 //!
-//! Every publish records its batch of lines as a row of `output_search` in the same
+//! Every publish records the lines it adds to each chunk as a row of `output_search` in the same
 //! transaction ([`record`]): the row names the lines and the chunk they are in, and goes with
 //! that chunk. Output removed by retention or a clear, and the output of a deleted run, cell, or
 //! surface, so leaves the index in the same transaction as its lines (spec §10.5); a removal
 //! that keeps some lines of a row ([`removed`]) takes the row's text out of the index at once and
 //! indexes the lines kept again later.
 //!
-//! The text of a row is put into the full-text index later, in bounded steps
-//! ([`index_step`]) that the daemon's store thread takes while no other work waits, so that
-//! indexing never slows a flood of output down (spec §1.5 M-08). One step indexes the rows of
-//! one chunk as one row, and goes on to further chunks while less than its budget of text is
-//! indexed. Rows written before schema version 6, and every row after the daemon's Unicode
-//! version changed ([`check_unicode`]), wait in the same way.
+//! The text of a row is put into the full-text index later, in bounded steps ([`index_step`])
+//! that the daemon's store thread takes while it is idle, so that indexing never slows output
+//! down (spec §1.5 M-08). A step indexes pieces of at most [`INDEX_PIECE_BYTES`] of text, newest
+//! output first, and stops after [`IndexLimits`]: a row longer than a piece is split, its rest
+//! waiting as a row of its own under the next of the IDs the row reserved. Nothing indexed is
+//! ever indexed again (a row is never merged into another). A step commits without waiting for
+//! the disk (`synchronous = NORMAL`): a crash may lose it, which leaves its rows waiting.
+//! Rows written before schema version 6, and every row after the daemon's Unicode version
+//! changed ([`check_unicode`]), wait in the same way.
 //!
 //! # Searching ([`search`])
 //!
 //! A search reads the output streams of its scope in the order of
 //! [`SearchPosition`](console_domain::search::SearchPosition). In each stream it reads the rows
 //! the index names (every trigram of the folded text is in the row's text), every row not
-//! indexed yet, and every row whose last line continues into the next row; a query shorter than
+//! indexed, and every row whose last line continues into the next row; a query shorter than
 //! three characters has no trigram and reads every row. It reads a row's lines from the chunk
 //! files and checks them with [`OutputSearch`], reading on past the row to the end of a logical
 //! line that runs on. So the index only skips lines that cannot hold a match, and what a search
@@ -34,23 +37,29 @@
 //! * reading starts at a row whose first line starts a logical line, or reads on from the row
 //!   before; so every logical line is searched from its start, or from where a page resumes.
 //!
-//! A page ends when it holds its limit of matches, or once it has read
-//! [`SearchWork::bytes`] of chunk files or spent [`SearchWork::time`], at a position where the
-//! next page resumes ([`OutputSearch::next_position`], or the end of a stream).
+//! A chunk that cannot be read is skipped with a warning (its lines cannot be searched). A page
+//! ends when it holds its limit of matches, or once it has read [`SearchWork::bytes`] of chunk
+//! files or spent [`SearchWork::time`], where the next page resumes
+//! ([`OutputSearch::next_position`]).
 //!
-//! # Disk
+//! # Disk (spec §10.3)
 //!
-//! The index is not counted against the output budgets (spec §10.3 counts chunk-file bytes). It
-//! keeps, per row and trigram, only that the row holds it (`detail = none`), and a row is a
-//! chunk's lines once indexed: for plain text output it takes a fraction of the output's own
-//! size, and it shrinks with the output it indexes, since its rows go with their chunks.
+//! Each indexed row counts an estimate of what its text takes in the index (per distinct
+//! trigram the entry that names the row, `detail = none`, plus its own records), and the sum
+//! counts against the store's total budget beside the chunk files: while the two hold more than
+//! the budget, the oldest indexed rows leave the index, and a waiting row older than every
+//! indexed one is left out (`indexed = 3`). A search reads such rows as it reads any row not
+//! indexed. [`index_disk_bytes`] measures the index page by page. A migration backup carries an
+//! empty index ([`empty_index`]); it is rebuilt afterwards like any waiting output.
 
 use std::collections::{HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use console_domain::ids::{CellId, RunId};
+use console_domain::limits::MAX_TEXT_BYTES;
 use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::search::{
     OutputSearch, SearchMatch, SearchPage, SearchPosition, SearchQuery, comes_after, fold_case,
@@ -59,7 +68,8 @@ use console_domain::search::{
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::StoreError;
-use crate::output::{chunk::Chunk, read_chunk};
+use crate::output::{self, ChunkCache, ChunkRow, chunk::Chunk, chunk_row_from, read_chunk};
+use crate::store::{Failpoint, Failpoints};
 
 /// The low bits of a row ID: the row's number within its stream.
 const ROW_NUMBER_BITS: u32 = 32;
@@ -71,9 +81,33 @@ const MAX_TRIGRAMS: usize = 12;
 /// Candidate rows fetched from the database at a time.
 const CANDIDATE_BATCH: i64 = 256;
 
-/// Bytes of text one indexing step indexes before it stops, beyond its first chunk
-/// *(tunable)*: a few milliseconds of the store thread.
-pub const INDEX_STEP_BYTES: usize = 512 * 1024;
+/// Most bytes of text one indexed row holds *(tunable)*: the indexer splits a recorded row into
+/// pieces of at most this much (a piece of one line holds the whole line, at most a segment of
+/// [`MAX_TEXT_BYTES`]).
+pub const INDEX_PIECE_BYTES: usize = 64 * 1024;
+
+/// A piece split off before the end of its row holds more than this: the line after it, at
+/// most [`MAX_TEXT_BYTES`], did not fit. So a row of `n` bytes needs at most
+/// `1 + n / PIECE_FLOOR_BYTES` IDs ([`ids_for`]).
+const PIECE_FLOOR_BYTES: u64 = (INDEX_PIECE_BYTES - MAX_TEXT_BYTES) as u64;
+
+const _: () = assert!(PIECE_FLOOR_BYTES == 49_152, "schema_v6.sql reserves IDs with this number");
+
+/// Lines read at a time while a piece is built.
+const LINE_BATCH: u64 = 256;
+
+/// The index bytes an indexed row is counted at: per distinct trigram of its text, the entry that
+/// names the row in that trigram's list (`detail = none`: a row ID delta of one to five bytes,
+/// and the trigram's share of the term pages) ...
+const INDEX_BYTES_PER_TRIGRAM: u64 = 3;
+
+/// ... plus the row's own records: its `output_search` row and index entries, and FTS5's size
+/// record of it.
+const INDEX_BYTES_PER_ROW: u64 = 96;
+
+/// Most indexed rows one step takes out of the index to keep the budget; then the waiting row is
+/// left out instead.
+const MAX_EVICTIONS: usize = 16;
 
 /// What one page of a search may cost at most (client.md "Search": the daemon may end a page
 /// early to bound the work of one request).
@@ -85,8 +119,38 @@ pub struct SearchWork {
     pub time: Duration,
 }
 
+/// What one step of indexing may cost ([`Store::index_output`](crate::Store::index_output)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexLimits {
+    /// Bytes of text: a step indexes no further piece once it has indexed this much.
+    pub text_bytes: usize,
+    /// Time: a step starts no further piece once it has spent this long. Each step indexes at
+    /// least one piece (or leaves one out): a piece is never cut short, so that the IDs its row
+    /// reserved suffice.
+    pub time: Duration,
+}
+
+impl IndexLimits {
+    /// One piece of at most [`INDEX_PIECE_BYTES`], in about 3 ms *(tunable)*.
+    pub const DEFAULT: IndexLimits =
+        IndexLimits { text_bytes: INDEX_PIECE_BYTES, time: Duration::from_millis(3) };
+}
+
+/// Why a step of indexing failed ([`Store::index_output`](crate::Store::index_output)).
+#[derive(Debug, thiserror::Error)]
+pub enum IndexError {
+    /// The step failed and was rolled back: the store is as it was. The caller stops indexing;
+    /// searches stay exact, reading what is not indexed.
+    #[error("indexing output for search failed: {0}")]
+    Step(#[source] StoreError),
+    /// The store's connection could not be set back to full durability after the step: the
+    /// store must not be written further.
+    #[error("the store could not return to full durability after indexing: {0}")]
+    Durability(#[source] StoreError),
+}
+
 /// The Unicode version the store folds text at: the one of [`fold_case`] in this build.
-fn unicode_version() -> String {
+pub(crate) fn unicode_version() -> String {
     let (major, minor, update) = char::UNICODE_VERSION;
     format!("{major}.{minor}.{update}")
 }
@@ -104,65 +168,79 @@ fn row_limit(base: i64) -> i64 {
     base | ((1i64 << ROW_NUMBER_BITS) - 1)
 }
 
+/// The IDs a row of `bytes` bytes of chunk file reserves: one per piece the indexer may split
+/// it into (its text is at most its bytes).
+fn ids_for(bytes: u64) -> i64 {
+    1 + i64::try_from(bytes / PIECE_FLOOR_BYTES).unwrap_or(i64::MAX / 2)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Writing the index
 // ---------------------------------------------------------------------------------------------
 
-/// Records a published batch (module documentation): `lines` of stream `stream`, written into
-/// chunk `seq`; `continues` when its last line continues a logical line. Its text is indexed
-/// later ([`index_step`]).
+/// Records lines a publish added to a chunk (module documentation): `lines` of stream `stream`,
+/// in chunk `seq`, taking `bytes` of the chunk file; `continues` when the last of them continues
+/// a logical line (or may: a search reads such a row whatever the index says). Their text is
+/// indexed later ([`index_step`]).
 pub(crate) fn record(
     tx: &Connection,
     stream: i64,
     seq: u64,
     lines: Range<u64>,
+    bytes: u64,
     continues: bool,
 ) -> Result<(), StoreError> {
     if lines.is_empty() {
         return Ok(());
     }
     let base = row_base(stream)?;
-    let last: Option<i64> = tx
+    let last_end: Option<i64> = tx
         .prepare_cached(
-            "SELECT id FROM output_search WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT 1",
+            "SELECT id_end FROM output_search WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT 1",
         )?
         .query_row(params![base, row_limit(base)], |row| row.get(0))
         .optional()?;
-    let id = match last {
-        None => base,
-        Some(last) if last < row_limit(base) => last + 1,
-        Some(_) => {
-            return Err(StoreError::invalid("output search", "a stream has too many batches"));
-        }
-    };
+    let id = last_end.unwrap_or(base);
+    let id_end = id
+        .checked_add(ids_for(bytes))
+        .filter(|end| end - 1 <= row_limit(base))
+        .ok_or_else(|| StoreError::invalid("output search", "a stream has too many rows"))?;
     tx.prepare_cached(
-        "INSERT INTO output_search (id, stream, seq, first_line, end_line, continues, indexed) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+        "INSERT INTO output_search \
+         (id, id_end, stream, seq, first_line, end_line, continues, indexed) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
     )?
-    .execute(params![id, stream, seq, lines.start, lines.end, continues])?;
+    .execute(params![id, id_end, stream, seq, lines.start, lines.end, continues])?;
     Ok(())
 }
 
 /// The lines of stream `stream` below `first_line` were removed (spec §3.10 "Clear output",
-/// §10.3 retention): the rows below it go with their text; a row that keeps some of its lines
-/// loses its text now and is indexed again from the lines it keeps.
+/// §10.3 retention): the rows below it go with their text; an indexed row that keeps some of its
+/// lines loses its text now and is indexed again from the lines it keeps.
 pub(crate) fn removed(tx: &Connection, stream: i64, first_line: u64) -> Result<(), StoreError> {
     tx.prepare_cached("DELETE FROM output_search WHERE stream = ?1 AND end_line <= ?2")?
         .execute(params![stream, first_line])?;
-    let cut: Option<(i64, i64)> = tx
-        .prepare_cached(
-            "SELECT id, indexed FROM output_search WHERE stream = ?1 AND end_line > ?2 \
-             AND first_line < ?2 ORDER BY end_line LIMIT 1",
-        )?
-        .query_row(params![stream, first_line], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?;
-    if let Some((id, indexed)) = cut {
-        if indexed == 1 {
-            tx.prepare_cached("DELETE FROM output_text WHERE rowid = ?1")?.execute([id])?;
-        }
-        tx.prepare_cached("UPDATE output_search SET first_line = ?2, indexed = 0 WHERE id = ?1")?
-            .execute(params![id, first_line])?;
+    tx.prepare_cached(
+        "UPDATE output_search SET first_line = ?2, \
+         indexed = CASE indexed WHEN 1 THEN 0 ELSE indexed END \
+         WHERE stream = ?1 AND end_line > ?2 AND first_line < ?2",
+    )?
+    .execute(params![stream, first_line])?;
+    Ok(())
+}
+
+/// Takes every row's text out of the index and sets the rows waiting again, in one
+/// transaction.
+fn unindex_all(conn: &mut Connection, unicode: Option<&str>) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // The triggers take each indexed row's text out; then the index is emptied for good.
+    tx.execute("UPDATE output_search SET indexed = 0 WHERE indexed <> 0", [])?;
+    tx.execute("INSERT INTO output_text (output_text) VALUES ('delete-all')", [])?;
+    tx.execute("UPDATE output_search_meta SET index_bytes = 0 WHERE one = 1", [])?;
+    if let Some(unicode) = unicode {
+        tx.execute("UPDATE output_search_meta SET unicode = ?1 WHERE one = 1", [unicode])?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -178,18 +256,29 @@ pub(crate) fn check_unicode(conn: &mut Connection) -> Result<(), StoreError> {
     if stored == current {
         return Ok(());
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute("INSERT INTO output_text (output_text) VALUES ('delete-all')", [])?;
-    tx.execute("UPDATE output_search SET indexed = 0 WHERE indexed <> 0", [])?;
-    tx.execute("UPDATE output_search_meta SET unicode = ?1 WHERE one = 1", [&current])?;
-    tx.commit()?;
+    unindex_all(conn, Some(&current))?;
     if !stored.is_empty() {
         tracing::info!(from = %stored, to = %current, "the search index is rebuilt for another Unicode version");
     }
     Ok(())
 }
 
-/// The text a row is indexed under: each character folded ([`fold_case`]), the segments of a
+/// Before a migration backup (`crate::migrate`): the index's text leaves the database, which
+/// it can be rebuilt from, so that the backup does not carry it; its rows wait to be indexed
+/// again. Nothing for a database without the index (before schema version 6).
+pub(crate) fn empty_index(conn: &mut Connection) -> Result<(), StoreError> {
+    let has_index: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'output_search_meta'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_index {
+        unindex_all(conn, None)?;
+    }
+    Ok(())
+}
+
+/// The text a piece is indexed under: each character folded ([`fold_case`]), the segments of a
 /// logical line joined, every logical line ended by a line feed (no search text holds one, so
 /// no trigram across two lines is ever looked for). A marker line ends a logical line.
 fn index_text(lines: &[LogicalLine]) -> String {
@@ -207,105 +296,211 @@ fn index_text(lines: &[LogicalLine]) -> String {
     text
 }
 
-/// One step of indexing (module documentation): indexes the rows that wait, a chunk at a
-/// time, oldest first, until `budget` bytes of text are indexed (at least one chunk's rows), in
-/// one transaction. Returns whether rows still wait.
+/// A multiplicative hash of packed trigrams, cheaper than the default for counting them.
+#[derive(Default)]
+struct TrigramHasher(u64);
+
+impl Hasher for TrigramHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+/// The index bytes a piece of `text` is counted at (module documentation, "Disk").
+fn index_estimate(text: &str) -> u64 {
+    let mut seen: HashSet<u64, BuildHasherDefault<TrigramHasher>> = HashSet::default();
+    let mut window = [0u64; 3];
+    for (n, c) in text.chars().enumerate() {
+        window = [window[1], window[2], u64::from(u32::from(c))];
+        if n >= 2 {
+            seen.insert((window[0] << 42) | (window[1] << 21) | window[2]);
+        }
+    }
+    INDEX_BYTES_PER_ROW + INDEX_BYTES_PER_TRIGRAM * seen.len() as u64
+}
+
+/// A row waiting to be indexed.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    id: i64,
+    id_end: i64,
+    stream: i64,
+    seq: u64,
+    first_line: u64,
+    end_line: u64,
+    continues: bool,
+}
+
+/// The newest row waiting to be indexed: newest output is searched most.
+fn newest_waiting(conn: &Connection) -> Result<Option<Waiting>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT id, id_end, stream, seq, first_line, end_line, continues FROM output_search \
+             WHERE indexed = 0 ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([], |row| {
+            Ok(Waiting {
+                id: row.get(0)?,
+                id_end: row.get(1)?,
+                stream: row.get(2)?,
+                seq: row.get(3)?,
+                first_line: row.get(4)?,
+                end_line: row.get(5)?,
+                continues: row.get(6)?,
+            })
+        })
+        .optional()?)
+}
+
+/// One step of indexing (module documentation): pieces of the newest waiting rows, until
+/// `limits` are spent, in one transaction, with the index kept within what the `total` budget
+/// leaves beside the chunk files. Returns whether rows still wait. The caller sets the
+/// connection's durability for it.
 pub(crate) fn index_step(
     conn: &mut Connection,
     output: &Path,
-    budget: usize,
+    cache: &mut ChunkCache,
+    limits: IndexLimits,
+    total: u64,
+    failpoints: Failpoints,
 ) -> Result<bool, StoreError> {
-    // The chunk of the oldest row that waits.
-    let oldest = |conn: &Connection| -> Result<Option<(i64, u64)>, StoreError> {
-        Ok(conn
-            .prepare_cached(
-                "SELECT stream, seq FROM output_search WHERE indexed = 0 ORDER BY id LIMIT 1",
-            )?
-            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?)
-    };
     // Nothing to do costs one indexed read and no transaction.
-    if oldest(conn)?.is_none() {
+    if newest_waiting(conn)?.is_none() {
         return Ok(false);
     }
+    let started = Instant::now();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut indexed = 0usize;
+    let mut pieces = 0usize;
     let more = loop {
-        let Some((stream, seq)) = oldest(&tx)? else { break false };
-        if indexed >= budget {
-            break true;
+        if pieces > 0 && (indexed >= limits.text_bytes || started.elapsed() >= limits.time) {
+            break newest_waiting(&tx)?.is_some();
         }
-        indexed += index_chunk(&tx, output, stream, seq)?.max(1);
+        let Some(row) = newest_waiting(&tx)? else { break false };
+        pieces += 1;
+        if !make_room(&tx, total, &row)? {
+            continue;
+        }
+        indexed += index_piece(&tx, output, cache, &row)?;
+        failpoints.check(Failpoint::IndexStep)?;
     };
     tx.commit()?;
     Ok(more)
 }
 
-/// Indexes the rows of chunk `seq` of stream `stream` as one row: the first of them, covering
-/// all their lines. Returns the bytes of text indexed. A chunk that cannot be read leaves its
-/// rows unindexed for good (`indexed = 2`), so a search reads them and reports the failure.
-fn index_chunk(tx: &Connection, output: &Path, stream: i64, seq: u64) -> Result<usize, StoreError> {
-    let rows: Vec<(i64, u64, u64, i64)> = tx
-        .prepare_cached(
-            "SELECT id, first_line, end_line, indexed FROM output_search \
-             WHERE stream = ?1 AND seq = ?2 ORDER BY id",
-        )?
-        .query_map(params![stream, seq], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    let (Some(&(keep, first, _, was_indexed)), Some(&(_, _, end, _))) = (rows.first(), rows.last())
-    else {
-        return Ok(0);
-    };
-    let (source, kept_from) = stream_source(tx, stream)?;
-    let (chunk_first, chunk_lines): (u64, u64) = tx
-        .prepare_cached(
-            "SELECT first_line, lines FROM output_chunks WHERE stream = ?1 AND seq = ?2",
-        )?
-        .query_row(params![stream, seq], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let first = first.max(kept_from).max(chunk_first);
-    let end = end.min(chunk_first + chunk_lines);
-    let lines = read_chunk(output, source, seq, chunk_first, chunk_lines).and_then(|chunk| {
-        (first..end)
-            .map(|index| {
-                chunk
-                    .line(usize::try_from(index - chunk_first).unwrap_or(usize::MAX))
-                    .map_err(|reason| StoreError::ChunkCorrupt { stream: source, seq, reason })
-            })
-            .collect::<Result<Vec<LogicalLine>, StoreError>>()
-    });
-    let lines = match lines {
-        Ok(lines) => lines,
-        Err(error @ (StoreError::ChunkMissing { .. } | StoreError::ChunkCorrupt { .. })) => {
-            tracing::warn!(%error, "output that cannot be read is not indexed; a search reads it");
-            tx.prepare_cached(
-                "UPDATE output_search SET indexed = 2 WHERE stream = ?1 AND seq = ?2 AND indexed = 0",
+/// Keeps the index within what the `total` budget leaves beside the chunk files (spec §10.3):
+/// while the two hold more, the oldest indexed rows leave the index (`indexed = 3`; at most
+/// [`MAX_EVICTIONS`]). Returns whether `waiting` may be indexed: not when the index is still
+/// over and every indexed row is newer, then it is left out itself.
+fn make_room(tx: &Connection, total: u64, waiting: &Waiting) -> Result<bool, StoreError> {
+    for _ in 0..=MAX_EVICTIONS {
+        let (chunks, index): (u64, u64) = tx
+            .prepare_cached(
+                "SELECT (SELECT bytes FROM output_usage WHERE one = 1), \
+                 (SELECT index_bytes FROM output_search_meta WHERE one = 1)",
             )?
-            .execute(params![stream, seq])?;
-            return Ok(0);
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if chunks.saturating_add(index) <= total {
+            return Ok(true);
         }
-        Err(error) => return Err(error),
-    };
+        let oldest: Option<i64> = tx
+            .prepare_cached(
+                "SELECT id FROM output_search WHERE indexed = 1 AND id < ?1 ORDER BY id LIMIT 1",
+            )?
+            .query_row([waiting.id], |row| row.get(0))
+            .optional()?;
+        let Some(oldest) = oldest else { break };
+        tx.prepare_cached("UPDATE output_search SET indexed = 3 WHERE id = ?1")?
+            .execute([oldest])?;
+    }
+    tx.prepare_cached("UPDATE output_search SET indexed = 3 WHERE id = ?1")?
+        .execute([waiting.id])?;
+    Ok(false)
+}
+
+/// Indexes the first piece of waiting row `row`: its lines from the first on while their text
+/// is within [`INDEX_PIECE_BYTES`] (at least one line). The rest of the row waits as a row of its
+/// own under the next of the row's IDs. A chunk that cannot be read leaves the row unindexed for
+/// good (`indexed = 2`): a search skips it with a warning. Returns the bytes of text indexed.
+fn index_piece(
+    tx: &Connection,
+    output: &Path,
+    cache: &mut ChunkCache,
+    row: &Waiting,
+) -> Result<usize, StoreError> {
+    let (source, kept_from) = stream_source(tx, row.stream)?;
+    let first = row.first_line.max(kept_from);
+    if first >= row.end_line {
+        tx.prepare_cached("DELETE FROM output_search WHERE id = ?1")?.execute([row.id])?;
+        return Ok(0);
+    }
+    // With no ID left for a rest, the piece takes the whole row (never with the IDs a row
+    // reserves: every piece but the last holds more than PIECE_FLOOR_BYTES).
+    let splits = row.id + 1 < row.id_end;
+    let mut lines: Vec<LogicalLine> = Vec::new();
+    let mut text_bytes = 0usize;
+    let mut next = first;
+    'read: while next < row.end_line {
+        let batch = next..(next + LINE_BATCH).min(row.end_line);
+        let read = match output::read_lines(tx, output, cache, source, batch) {
+            Ok(read) if read.first == next && !read.lines.is_empty() => read,
+            Ok(_) => return Err(StoreError::corrupt("line index", "a row's lines are not kept")),
+            Err(error @ (StoreError::ChunkMissing { .. } | StoreError::ChunkCorrupt { .. })) => {
+                tracing::warn!(%error, "output that cannot be read is not indexed; searches skip it");
+                tx.prepare_cached("UPDATE output_search SET indexed = 2 WHERE id = ?1")?
+                    .execute([row.id])?;
+                return Ok(0);
+            }
+            Err(error) => return Err(error),
+        };
+        for line in read.lines {
+            let len = line.text.text().len();
+            if splits && !lines.is_empty() && text_bytes + len > INDEX_PIECE_BYTES {
+                break 'read;
+            }
+            text_bytes += len;
+            lines.push(line);
+            next += 1;
+        }
+    }
     let text = index_text(&lines);
     let continues = lines.last().is_some_and(|line| line.continues && !line.is_marker());
-    tx.prepare_cached("DELETE FROM output_search WHERE stream = ?1 AND seq = ?2 AND id <> ?3")?
-        .execute(params![stream, seq, keep])?;
-    if was_indexed == 1 {
-        tx.prepare_cached("DELETE FROM output_text WHERE rowid = ?1")?.execute([keep])?;
-    }
-    if first >= end {
-        tx.prepare_cached("DELETE FROM output_search WHERE id = ?1")?.execute([keep])?;
-        return Ok(0);
+    let mut id_end = row.id_end;
+    if next < row.end_line {
+        id_end = row.id + 1;
+        tx.prepare_cached(
+            "INSERT INTO output_search \
+             (id, id_end, stream, seq, first_line, end_line, continues, indexed) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+        )?
+        .execute(params![
+            id_end,
+            row.id_end,
+            row.stream,
+            row.seq,
+            next,
+            row.end_line,
+            row.continues
+        ])?;
     }
     tx.prepare_cached("INSERT INTO output_text (rowid, text) VALUES (?1, ?2)")?
-        .execute(params![keep, text])?;
+        .execute(params![row.id, text])?;
     tx.prepare_cached(
-        "UPDATE output_search SET first_line = ?2, end_line = ?3, continues = ?4, indexed = 1 \
-         WHERE id = ?1",
+        "UPDATE output_search SET first_line = ?2, end_line = ?3, id_end = ?4, continues = ?5, \
+         indexed = 1, index_bytes = ?6 WHERE id = ?1",
     )?
-    .execute(params![keep, first, end, continues])?;
-    Ok(text.len())
+    .execute(params![row.id, first, next, id_end, continues, index_estimate(&text)])?;
+    Ok(text_bytes)
 }
 
 /// The source of stream `stream` and its first kept line.
@@ -320,6 +515,24 @@ fn stream_source(conn: &Connection, stream: i64) -> Result<(OutputSource, u64), 
         (None, None) => return Err(StoreError::corrupt("output stream", "no source")),
     };
     Ok((source, first))
+}
+
+/// What the search index takes in the database, page by page (`dbstat`): its full-text tables,
+/// and its rows with their indexes. It reads every page of them: for reports and tests.
+pub(crate) fn index_disk_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    Ok(conn.query_row(
+        "SELECT coalesce(sum(pgsize), 0) FROM dbstat WHERE name LIKE 'output\\_text%' ESCAPE '\\' \
+         OR name LIKE 'output\\_search%' ESCAPE '\\'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// What the index is counted at against the budget (module documentation, "Disk").
+pub(crate) fn index_estimate_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    Ok(conn.query_row("SELECT index_bytes FROM output_search_meta WHERE one = 1", [], |row| {
+        row.get(0)
+    })?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -376,6 +589,9 @@ struct Page {
     work: SearchWork,
     started: Instant,
     read: u64,
+    /// Where the searches of the streams finished so far end: a page that stops between streams
+    /// goes on from there.
+    finished: Option<SearchPosition>,
 }
 
 impl Page {
@@ -403,6 +619,11 @@ impl Page {
     /// The page's `next` when it is full: its last match.
     fn last(&self) -> Option<SearchPosition> {
         self.matches.last().map(|m| m.at)
+    }
+
+    /// The page ends here, going on from `next`.
+    fn end(self, next: Option<SearchPosition>) -> SearchPage {
+        SearchPage { matches: self.matches, next, unsearchable: false }
     }
 }
 
@@ -439,6 +660,7 @@ pub(crate) fn search(
         work,
         started: Instant::now(),
         read: 0,
+        finished: None,
     };
     for (cell, source) in ordered {
         let last = SearchPosition { source, line: u64::MAX, offset: u32::MAX };
@@ -451,25 +673,20 @@ pub(crate) fn search(
         match reading.stream(&stream, resume, &mut page)? {
             Flow::Stop(next) => {
                 let next = page.moves_on(next);
-                return Ok(SearchPage { matches: page.matches, next, unsearchable: false });
+                return Ok(page.end(next));
             }
-            Flow::Done => {
-                // Every match of the stream is answered: a page that stops here goes on after
-                // the stream's end (a line it gains later is a new line to a new search).
-                let end = SearchPosition { source, line: stream.lines, offset: 0 };
-                if page.spent()
-                    && let Some(next) = page.moves_on(Some(end))
-                {
-                    return Ok(SearchPage {
-                        matches: page.matches,
-                        next: Some(next),
-                        unsearchable: false,
-                    });
+            // Every match of the stream is answered: a page that stops here goes on from where
+            // the search of the last stream read ended, so that lines a stream gains meanwhile
+            // are searched from there (never from a line it does not hold yet).
+            Flow::Done if page.spent() => {
+                if let Some(next) = page.moves_on(page.finished) {
+                    return Ok(page.end(Some(next)));
                 }
             }
+            Flow::Done => {}
         }
     }
-    Ok(SearchPage { matches: page.matches, next: None, unsearchable: false })
+    Ok(page.end(None))
 }
 
 /// The search of one stream.
@@ -504,12 +721,19 @@ impl Reading<'_> {
             if row.end <= begin {
                 continue;
             }
+            if row.unreadable {
+                tracing::warn!(stream = ?self.source, "output that cannot be read is not searched");
+                searched_to = row.end;
+                continue;
+            }
             if begin > searched_to || search.is_none() {
                 // A row after a gap starts a logical line: the line before the gap ended.
-                if let Some(earlier) = search.as_mut()
-                    && page.take(earlier.finish())
-                {
-                    return Ok(Flow::Stop(page.last()));
+                if let Some(earlier) = search.as_mut() {
+                    let found = earlier.finish();
+                    page.finished = earlier.next_position().or(page.finished);
+                    if page.take(found) {
+                        return Ok(Flow::Stop(page.last()));
+                    }
                 }
                 search = Some(match resume.take() {
                     Some(at) if begin == at.line => OutputSearch::resume(self.query, self.cell, at),
@@ -521,7 +745,20 @@ impl Reading<'_> {
             let mut continues = false;
             // The row's lines, then on to the end of a logical line that runs past it.
             while index < stream.lines && (index < row.end || continues) {
-                let line = lines.line(index)?;
+                let line = match lines.line(index)? {
+                    Line::Read(line) => line,
+                    Line::Unreadable { end } => {
+                        // The chunk's lines cannot be searched: the logical line in progress
+                        // ends there, and the search goes on after the chunk.
+                        tracing::warn!(stream = ?self.source, "output that cannot be read is not searched");
+                        let found = current.finish();
+                        if page.take(found) {
+                            return Ok(Flow::Stop(page.last()));
+                        }
+                        index = end.max(index + 1);
+                        break;
+                    }
+                };
                 page.read = page.read.saturating_add(lines.take_read());
                 continues = line.continues && !line.is_marker();
                 let found = current.push(index, &line);
@@ -537,10 +774,12 @@ impl Reading<'_> {
             }
             searched_to = index;
         }
-        if let Some(current) = search.as_mut()
-            && page.take(current.finish())
-        {
-            return Ok(Flow::Stop(page.last()));
+        if let Some(current) = search.as_mut() {
+            let found = current.finish();
+            page.finished = current.next_position().or(page.finished);
+            if page.take(found) {
+                return Ok(Flow::Stop(page.last()));
+            }
         }
         Ok(Flow::Done)
     }
@@ -551,6 +790,8 @@ impl Reading<'_> {
 struct Row {
     start: u64,
     end: u64,
+    /// Its chunk could not be read when it was indexed (`indexed = 2`).
+    unreadable: bool,
 }
 
 /// The rows of one stream a search reads, in order: those the index names, and those it reads
@@ -648,8 +889,12 @@ impl<'c> Candidates<'c> {
         }
         let row = self
             .conn
-            .prepare_cached("SELECT first_line, end_line FROM output_search WHERE id = ?1")?
-            .query_row([id], |row| Ok(Row { start: row.get(0)?, end: row.get(1)? }))?;
+            .prepare_cached(
+                "SELECT first_line, end_line, indexed = 2 FROM output_search WHERE id = ?1",
+            )?
+            .query_row([id], |row| {
+                Ok(Row { start: row.get(0)?, end: row.get(1)?, unreadable: row.get(2)? })
+            })?;
         Ok(Some(row))
     }
 }
@@ -665,16 +910,27 @@ fn fill(cursor: &mut Cursor, ids: Vec<i64>) {
     cursor.held.extend(ids);
 }
 
-/// The lines of one stream as a search reads them: straight from the chunk files, one chunk
-/// held at a time, outside the read cache (a search of a long run would otherwise push out
-/// what clients fetched; spec §10.3).
+/// A line as a search reads it.
+enum Line {
+    /// The line.
+    Read(LogicalLine),
+    /// Its chunk cannot be read; it holds the lines before `end`.
+    Unreadable {
+        /// The line after the chunk.
+        end: u64,
+    },
+}
+
+/// The lines of one stream as a search reads them: straight from the chunk files (their
+/// recorded prefix), one chunk held at a time, outside the read cache (a search of a long run
+/// would otherwise push out what clients fetched; spec §10.3).
 struct Lines<'c> {
     conn: &'c Connection,
     output: &'c Path,
     source: OutputSource,
     stream: i64,
-    /// The chunk read last: its number, its row's first line and line count, and the file.
-    chunk: Option<(u64, u64, u64, Chunk)>,
+    /// The chunk read last, with its row.
+    chunk: Option<(ChunkRow, Chunk)>,
     /// Bytes of chunk files read and not yet counted.
     read: u64,
 }
@@ -685,38 +941,44 @@ impl<'c> Lines<'c> {
     }
 
     /// Line `index`, which the stream holds.
-    fn line(&mut self, index: u64) -> Result<LogicalLine, StoreError> {
+    fn line(&mut self, index: u64) -> Result<Line, StoreError> {
         let held = self
             .chunk
             .as_ref()
-            .is_some_and(|(_, first, lines, _)| (*first..first + lines).contains(&index));
+            .is_some_and(|(row, _)| (row.first_line..row.first_line + row.lines).contains(&index));
         if !held {
             let gap =
                 || StoreError::corrupt("line index", "the chunks do not cover the kept lines");
-            let (seq, first, lines): (u64, u64, u64) = self
+            let row = self
                 .conn
                 .prepare_cached(
-                    "SELECT seq, first_line, lines FROM output_chunks WHERE stream = ?1 \
+                    "SELECT seq, first_line, lines, file_len FROM output_chunks WHERE stream = ?1 \
                      AND first_line <= ?2 ORDER BY first_line DESC LIMIT 1",
                 )?
-                .query_row(params![self.stream, index], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })
+                .query_row(params![self.stream, index], chunk_row_from)
                 .optional()?
                 .ok_or_else(gap)?;
-            if index >= first + lines {
+            if index >= row.first_line + row.lines {
                 return Err(gap());
             }
-            let chunk = read_chunk(self.output, self.source, seq, first, lines)?;
-            self.read = self.read.saturating_add(chunk.file_len() as u64);
-            self.chunk = Some((seq, first, lines, chunk));
+            match read_chunk(self.output, self.source, row, None) {
+                Ok(chunk) => {
+                    self.read = self.read.saturating_add(chunk.bytes_len() as u64);
+                    self.chunk = Some((row, chunk));
+                }
+                Err(StoreError::ChunkMissing { .. } | StoreError::ChunkCorrupt { .. }) => {
+                    return Ok(Line::Unreadable { end: row.first_line + row.lines });
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let Some((seq, first, _, chunk)) = &self.chunk else {
+        let Some((row, chunk)) = &self.chunk else {
             return Err(StoreError::corrupt("line index", "no chunk holds the line"));
         };
-        chunk
-            .line(usize::try_from(index - first).unwrap_or(usize::MAX))
-            .map_err(|reason| StoreError::ChunkCorrupt { stream: self.source, seq: *seq, reason })
+        match chunk.line(usize::try_from(index - row.first_line).unwrap_or(usize::MAX)) {
+            Ok(line) => Ok(Line::Read(line)),
+            Err(_) => Ok(Line::Unreadable { end: row.first_line + row.lines }),
+        }
     }
 
     /// The bytes of chunk files read since the last call.

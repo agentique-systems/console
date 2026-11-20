@@ -1,8 +1,9 @@
 //! The search index against a model of what the store holds: after any interleaving of
-//! appends, publishes (some stopped by a crash), indexing steps, removals, and deletions, a
-//! search finds exactly what a search of the kept lines finds (spec §3.8, F-019), never anything
-//! removed or deleted (spec §10.5), and the index holds text only for rows that exist; plus the
-//! migration of older output, the rebuild at another Unicode version, and bounded steps.
+//! appends, writes, publishes (some stopped by a crash), indexing steps (some failing),
+//! removals, deletions, and a change of Unicode version, a search finds exactly what a search of
+//! the kept lines finds (spec §3.8, F-019), never anything removed or deleted (spec §10.5), and
+//! the index holds text only for rows that exist. Then the migration of older output, unreadable
+//! chunks, a stream that grows between pages, failed steps, bounded steps, and the budget.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 
 use super::*;
+use crate::output::Budgets;
 use crate::store::Failpoint;
 use crate::testing::{Notebook, db_path, notebook, start_run};
 use crate::{MIGRATIONS, OutputWriter, Store, StoreError};
@@ -28,22 +30,30 @@ const UNBOUNDED: SearchWork = SearchWork { bytes: u64::MAX, time: Duration::MAX 
 /// Every page ends as soon as it has moved on.
 const EAGER: SearchWork = SearchWork { bytes: 0, time: Duration::MAX };
 
-/// Line `index` of stream `stream`: a few short words of a small alphabet, so that searches
-/// find many matches, some across segments; now and then a marker line.
+/// Line `index` of stream `stream`: a few words of an alphabet most queries do not hit, so that
+/// the index skips rows, with matches of the queries here and there, some across segments; one
+/// line in four continues, and now and then a marker line.
 fn word_line(stream: usize, index: u64) -> LogicalLine {
     let mut h = (stream as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ index.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= h >> 31;
     h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 29;
-    if h.is_multiple_of(19) {
+    if h.is_multiple_of(23) {
         return LogicalLine::cleared();
     }
-    const WORDS: [&str; 8] = ["ab", "ba", "aab", "b", " ", "abab", "Ab", "é"];
-    let text: String =
-        (0..(h >> 8) % 4).map(|k| WORDS[((h >> (16 + 4 * k)) % 8) as usize]).collect();
+    const WORDS: [&str; 16] = [
+        "lorem", "ipsum", "dolor", " ", "0123", "xyz", "qq", "sit", "amet", "ab", "ba", "aab",
+        "Ab", "é", "\u{212A}", "abab",
+    ];
+    // Mostly the first nine words: the query alphabet is rarer.
+    let word = |k: u64| {
+        let pick = (h >> (16 + 5 * k)) % 32;
+        WORDS[if pick < 24 { (pick % 9) as usize } else { 9 + (pick % 7) as usize }]
+    };
+    let text: String = (0..(h >> 8) % 5).map(word).collect();
     let cells = text.chars().count() as u32;
-    LogicalLine::segment(StyledText::plain(text).unwrap(), cells, (h >> 40).is_multiple_of(3))
+    LogicalLine::segment(StyledText::plain(text).unwrap(), cells, (h >> 40).is_multiple_of(4))
 }
 
 fn queries() -> Vec<SearchQuery> {
@@ -54,10 +64,12 @@ fn queries() -> Vec<SearchQuery> {
         q("aba", false),
         q("bab", true),
         q("abab", false),
-        q("b a", false),
         q("AB", true),
         q("aab", false),
         q("éa", true),
+        q("kab", true),
+        q("xyzqq", false),
+        q("rem ip", true),
         q("zzz", false),
     ]
 }
@@ -78,13 +90,16 @@ struct Harness {
     cells: Vec<CellId>,
     writers: Vec<Option<OutputWriter>>,
     kept: [Kept; STREAMS],
+    /// Chunks smaller than this take more frames: small, so that streams span many chunks.
+    open_chunk_bytes: u64,
 }
 
 impl Harness {
-    fn new() -> Harness {
+    fn new(open_chunk_bytes: u64) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
         let mut store = Store::open(&root).unwrap();
+        store.set_open_chunk_bytes(open_chunk_bytes);
         let mut books = Vec::new();
         let mut runs = Vec::new();
         let mut cells = Vec::new();
@@ -109,6 +124,7 @@ impl Harness {
             cells,
             writers,
             kept: [Kept::default(); STREAMS],
+            open_chunk_bytes,
         }
     }
 
@@ -124,14 +140,40 @@ impl Harness {
         OutputSource::Run(self.runs[stream])
     }
 
-    fn crash(&mut self) {
+    /// The process dies: everything in memory is gone.
+    fn kill(&mut self) {
         self.writers.clear();
         self.store = None;
-        let store = Store::open(&self.root).unwrap();
+    }
+
+    /// The process starts again: the store is opened, writers are created anew.
+    fn reopen(&mut self) {
+        let mut store = Store::open(&self.root).unwrap();
+        store.set_open_chunk_bytes(self.open_chunk_bytes);
         self.writers = (0..STREAMS)
             .map(|s| (!self.kept[s].deleted).then(|| store.output_writer(self.source(s)).unwrap()))
             .collect();
         self.store = Some(store);
+    }
+
+    fn crash(&mut self) {
+        self.kill();
+        self.reopen();
+    }
+
+    /// The daemon's Unicode version changed: its index is rebuilt at the next open.
+    fn unicode_change(&mut self) {
+        self.kill();
+        let conn = Connection::open(db_path(&self.root)).unwrap();
+        conn.execute("UPDATE output_search_meta SET unicode = '1.1.0'", []).unwrap();
+        drop(conn);
+        self.reopen();
+        let conn = self.store().conn_for_tests();
+        assert!(text_ids(conn).is_empty(), "the old index is emptied");
+        let indexed: i64 = conn
+            .query_row("SELECT count(*) FROM output_search WHERE indexed <> 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(indexed, 0, "every row waits");
     }
 
     fn append(&mut self, stream: usize, count: u64) {
@@ -142,6 +184,14 @@ impl Harness {
         match writer.append(start, &lines) {
             Ok(_) | Err(StoreError::WriterFull { .. }) => {}
             Err(err) => panic!("append: {err}"),
+        }
+    }
+
+    /// Writes the lines a writer holds to its chunk files, unrecorded (ADR-114).
+    fn write(&mut self, stream: usize) {
+        let store = self.store.as_ref().unwrap();
+        if let Some(writer) = self.writers[stream].as_mut() {
+            store.write_output(writer).unwrap();
         }
     }
 
@@ -187,12 +237,49 @@ impl Harness {
         }
     }
 
-    fn index(&mut self, budget: usize) {
-        self.store_mut().index_output(budget).unwrap();
+    fn index(&mut self, limits: IndexLimits) {
+        self.store_mut().index_output(limits).unwrap();
     }
 
     fn index_all(&mut self) {
-        while self.store_mut().index_output(INDEX_STEP_BYTES).unwrap() {}
+        while self.store_mut().index_output(IndexLimits::DEFAULT).unwrap() {}
+    }
+
+    /// A step that fails after indexing a piece changes nothing.
+    fn failed_index_step(&mut self) {
+        let before = self.index_state();
+        let store = self.store_mut();
+        store.arm(Some(Failpoint::IndexStep));
+        let result = store.index_output(IndexLimits::DEFAULT);
+        store.arm(None);
+        match result {
+            Err(IndexError::Step(StoreError::Failpoint(Failpoint::IndexStep))) => {}
+            // Nothing was waiting.
+            Ok(false) => {}
+            other => panic!("a failed step: {other:?}"),
+        }
+        assert_eq!(self.index_state(), before, "a failed step is rolled back");
+        let synchronous: i64 = self
+            .store()
+            .conn_for_tests()
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2, "the connection is back to FULL");
+    }
+
+    /// The rows and the index text, to compare before and after a failed step.
+    fn index_state(&self) -> IndexState {
+        let conn = self.store().conn_for_tests();
+        let rows = conn
+            .prepare(
+                "SELECT id, id_end, first_line, end_line, indexed FROM output_search ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (rows, text_ids(conn), index_estimate_bytes(conn).unwrap())
     }
 
     fn remove(&mut self, stream: usize, first: u64) {
@@ -246,7 +333,7 @@ impl Harness {
         let sources = self.sources();
         let mut after: Option<SearchPosition> = None;
         let mut found = Vec::new();
-        for _ in 0..20_000 {
+        for _ in 0..50_000 {
             let page = self.store().search(query, &sources, after, limit, work).unwrap();
             page.validate(after.as_ref()).unwrap();
             assert!(!page.unsearchable);
@@ -266,11 +353,11 @@ impl Harness {
     }
 
     /// Checked from outside, with the store closed: the rows of every stream cover its kept
-    /// lines without gap or overlap, each within its chunk, and the full-text index holds text
-    /// for exactly the rows marked indexed (spec §10.5: nothing of removed output is left).
+    /// lines without gap or overlap, in ID order, each within its chunk and with IDs of its own;
+    /// the full-text index holds text for exactly the rows marked indexed, and the sum of their
+    /// estimates is the total (spec §10.5: nothing of removed output is left).
     fn check_rows(&mut self) {
-        self.writers.clear();
-        self.store = None;
+        self.kill();
         let conn = Connection::open(db_path(&self.root)).unwrap();
         for s in 0..STREAMS {
             let rows = rows_of(&conn, self.runs[s]);
@@ -280,9 +367,12 @@ impl Harness {
                 continue;
             }
             let mut next = first;
-            for (start, end) in &rows {
+            let mut ids = None;
+            for (id, id_end, start, end) in &rows {
                 assert_eq!(*start, next, "stream {s}: {rows:?}");
-                assert!(start < end);
+                assert!(start < end && id < id_end);
+                assert!(ids.is_none_or(|previous_end| previous_end <= *id), "{rows:?}");
+                ids = Some(*id_end);
                 next = *end;
             }
             assert_eq!(next, committed.max(first), "stream {s}: {rows:?}");
@@ -299,19 +389,28 @@ impl Harness {
             .unwrap();
         assert_eq!(outside, 0, "a row outside its chunk");
         assert_eq!(text_ids(&conn), indexed_ids(&conn), "index text without its row");
+        let (counted, sum): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT index_bytes FROM output_search_meta), \
+                 (SELECT coalesce(sum(index_bytes), 0) FROM output_search WHERE indexed = 1)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counted, sum, "the index's estimate is the sum over its rows");
         drop(conn);
-        self.crash();
+        self.reopen();
     }
 }
 
-/// The rows of a run's stream, in order: `(first line, end line)`.
-fn rows_of(conn: &Connection, run: RunId) -> Vec<(u64, u64)> {
+/// The rows of a run's stream, in order: `(id, id_end, first line, end line)`.
+fn rows_of(conn: &Connection, run: RunId) -> Vec<(i64, i64, u64, u64)> {
     conn.prepare(
-        "SELECT r.first_line, r.end_line FROM output_search r JOIN output_streams s \
-         ON s.id = r.stream WHERE s.run = ?1 ORDER BY r.id",
+        "SELECT r.id, r.id_end, r.first_line, r.end_line FROM output_search r \
+         JOIN output_streams s ON s.id = r.stream WHERE s.run = ?1 ORDER BY r.id",
     )
     .unwrap()
-    .query_map([run.to_bytes()], |row| Ok((row.get(0)?, row.get(1)?)))
+    .query_map([run.to_bytes()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
     .unwrap()
     .collect::<Result<_, _>>()
     .unwrap()
@@ -336,20 +435,30 @@ fn indexed_ids(conn: &Connection) -> BTreeSet<i64> {
         .unwrap()
 }
 
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+/// The rows (ID, IDs' end, lines, indexed), the IDs with index text, and the index's estimate.
+type IndexState = (Vec<(i64, i64, u64, u64, i64)>, BTreeSet<i64>, u64);
+
 #[derive(Debug, Clone)]
 enum Op {
     Append { stream: usize, count: u64 },
+    Write { stream: usize },
     Publish { mask: u8, fail: Option<Failpoint> },
-    Index { budget: usize },
+    Index { text_bytes: usize, zero_time: bool },
+    FailedIndex,
     Remove { stream: usize, first: u64 },
     Delete { stream: usize },
     Crash,
+    UnicodeChange,
     Check { limit: u32, eager: bool },
 }
 
 fn failpoint() -> impl Strategy<Value = Option<Failpoint>> {
     prop_oneof![
-        6 => Just(None),
+        8 => Just(None),
         1 => Just(Some(Failpoint::ChunkAfterPublish)),
         1 => Just(Some(Failpoint::BeforeCommit)),
         1 => Just(Some(Failpoint::AfterCommit)),
@@ -359,38 +468,49 @@ fn failpoint() -> impl Strategy<Value = Option<Failpoint>> {
 fn op() -> impl Strategy<Value = Op> {
     let stream = 0..STREAMS;
     prop_oneof![
-        8 => (stream.clone(), prop_oneof![3 => 1u64..20, 1 => 100u64..400])
+        8 => (stream.clone(), prop_oneof![3 => 1u64..30, 1 => 100u64..300])
             .prop_map(|(stream, count)| Op::Append { stream, count }),
+        2 => stream.clone().prop_map(|stream| Op::Write { stream }),
         6 => (1u8..8, failpoint()).prop_map(|(mask, fail)| Op::Publish { mask, fail }),
-        3 => prop_oneof![Just(1usize), Just(256), Just(INDEX_STEP_BYTES)]
-            .prop_map(|budget| Op::Index { budget }),
+        4 => (prop_oneof![Just(1usize), Just(2_000), Just(INDEX_PIECE_BYTES)], any::<bool>())
+            .prop_map(|(text_bytes, zero_time)| Op::Index { text_bytes, zero_time }),
+        1 => Just(Op::FailedIndex),
         2 => (stream.clone(), 0u64..600).prop_map(|(stream, first)| Op::Remove { stream, first }),
         1 => stream.prop_map(|stream| Op::Delete { stream }),
         1 => Just(Op::Crash),
+        1 => Just(Op::UnicodeChange),
         2 => (prop_oneof![Just(0u32), Just(1), Just(3)], any::<bool>())
             .prop_map(|(limit, eager)| Op::Check { limit, eager }),
     ]
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
 
     /// Spec §3.8, §10.5, F-019: whatever happened to the output, indexed or not yet, a search,
     /// page by page, finds exactly the matches of the kept lines, and the index holds nothing of
-    /// removed or deleted output.
+    /// removed or deleted output. Chunks are a few KiB, so streams span many of them, with
+    /// logical lines running across chunks.
     #[test]
     fn a_search_finds_exactly_the_kept_lines_matches_whatever_happened(
-        ops in proptest::collection::vec(op(), 1..36)
+        open_chunk_bytes in prop_oneof![Just(512u64), Just(2_048), Just(8_192)],
+        ops in proptest::collection::vec(op(), 1..32)
     ) {
-        let mut h = Harness::new();
+        let mut h = Harness::new(open_chunk_bytes);
         for op in ops {
             match op {
                 Op::Append { stream, count } => h.append(stream, count),
+                Op::Write { stream } => h.write(stream),
                 Op::Publish { mask, fail } => h.publish(mask, fail),
-                Op::Index { budget } => h.index(budget),
+                Op::Index { text_bytes, zero_time } => {
+                    let time = if zero_time { Duration::ZERO } else { Duration::MAX };
+                    h.index(IndexLimits { text_bytes, time });
+                }
+                Op::FailedIndex => h.failed_index_step(),
                 Op::Remove { stream, first } => h.remove(stream, first),
                 Op::Delete { stream } => h.delete(stream),
                 Op::Crash => h.crash(),
+                Op::UnicodeChange => h.unicode_change(),
                 Op::Check { limit, eager } => {
                     h.check(limit, if eager { EAGER } else { UNBOUNDED });
                 }
@@ -405,8 +525,8 @@ proptest! {
 }
 
 /// A harness whose three streams hold `lines` published lines each, indexed or not.
-fn published(lines: u64, indexed: bool) -> Harness {
-    let mut h = Harness::new();
+fn published(lines: u64, open_chunk_bytes: u64, indexed: bool) -> Harness {
+    let mut h = Harness::new(open_chunk_bytes);
     for stream in 0..STREAMS {
         h.append(stream, lines);
     }
@@ -419,7 +539,7 @@ fn published(lines: u64, indexed: bool) -> Harness {
 
 #[test]
 fn a_cleared_or_deleted_streams_text_leaves_the_index_in_the_same_transaction() {
-    let mut h = published(200, true);
+    let mut h = published(300, 2_048, true);
     h.check_rows();
     // Clear stream 0 completely, stream 1 into the middle of a row, and delete stream 2.
     let committed = h.kept[0].committed;
@@ -441,14 +561,18 @@ fn filler_line(n: u64) -> LogicalLine {
     LogicalLine::segment(StyledText::plain(text).unwrap(), cells, false)
 }
 
+fn append_filler(h: &mut Harness, stream: usize, lines: Range<u64>) {
+    let lines_vec: Vec<LogicalLine> = lines.clone().map(filler_line).collect();
+    h.writers[stream].as_mut().unwrap().append(lines.start, &lines_vec).unwrap();
+}
+
 #[test]
 fn a_search_reads_only_the_rows_the_index_names_and_finds_a_line_at_the_end() {
     // 3,000 lines of about 600 KB in many chunks; the needle is only in the last line.
-    let mut h = Harness::new();
+    let mut h = Harness::new(64 * 1024);
     let source = h.source(1);
     for batch in 0..30u64 {
-        let lines: Vec<LogicalLine> = (batch * 100..batch * 100 + 100).map(filler_line).collect();
-        h.writers[1].as_mut().unwrap().append(batch * 100, &lines).unwrap();
+        append_filler(&mut h, 1, batch * 100..batch * 100 + 100);
         h.publish(0b010, None);
     }
     let last = 3_000;
@@ -469,40 +593,70 @@ fn a_search_reads_only_the_rows_the_index_names_and_finds_a_line_at_the_end() {
     assert_eq!(page.next, None);
 }
 
+/// Lead decision 2: a step indexes pieces of at most `INDEX_PIECE_BYTES` of text, one piece when
+/// its time is spent, and never indexes anything twice.
 #[test]
-fn an_index_step_is_bounded_and_the_steps_reach_everything() {
-    let mut h = Harness::new();
-    for _ in 0..20 {
-        for stream in 0..STREAMS {
-            h.append(stream, 300);
-        }
-        h.publish(0b111, None);
-    }
-    let waiting = |h: &Harness| -> i64 {
-        let conn = &h.store().conn_for_tests();
-        conn.query_row("SELECT count(*) FROM output_search WHERE indexed = 0", [], |r| r.get(0))
-            .unwrap()
+fn a_step_indexes_bounded_pieces_and_stops_when_its_time_is_spent() {
+    let mut h = Harness::new(4 * 1024 * 1024);
+    // One publish of 1,000 lines of 191 bytes: one row of 191,000 bytes of text.
+    append_filler(&mut h, 0, 0..1_000);
+    h.publish(0b001, None);
+    let rows = |h: &Harness| -> (i64, i64) {
+        let conn = h.store().conn_for_tests();
+        (
+            count(conn, "SELECT count(*) FROM output_search WHERE indexed = 1"),
+            count(conn, "SELECT count(*) FROM output_search WHERE indexed = 0"),
+        )
     };
-    let before = waiting(&h);
-    assert!(before > 3, "{before} rows wait");
-    assert!(h.store_mut().index_output(1).unwrap(), "one small step leaves rows waiting");
-    let after_one = waiting(&h);
-    assert!(after_one < before && after_one > 0, "{before} -> {after_one}");
-    let mut steps = 1;
-    while h.store_mut().index_output(INDEX_STEP_BYTES).unwrap() {
-        steps += 1;
-        assert!(steps < 1_000);
-    }
-    assert_eq!(waiting(&h), 0);
+    assert_eq!(rows(&h), (0, 1));
+    let spent = IndexLimits { text_bytes: usize::MAX, time: Duration::ZERO };
+    assert!(h.store_mut().index_output(spent).unwrap(), "one piece, the rest waits");
+    assert_eq!(rows(&h), (1, 1));
+    h.index_all();
+    let (indexed, waiting) = rows(&h);
+    assert_eq!(waiting, 0);
+    assert_eq!(indexed, 3, "pieces of at most 64 KiB hold 343 lines of 191 bytes: 3 pieces");
+    let conn = h.store().conn_for_tests();
+    let widest: i64 =
+        count(conn, "SELECT max(end_line - first_line) FROM output_search WHERE indexed = 1");
+    assert_eq!(widest, 343, "{widest} lines of 191 bytes");
+    let reserved: i64 = count(conn, "SELECT max(id_end) - min(id) FROM output_search");
+    assert!(reserved >= 3, "the row reserved IDs for its pieces");
+    assert!(!h.store_mut().index_output(IndexLimits::DEFAULT).unwrap(), "nothing waits");
     h.check(0, UNBOUNDED);
     h.check_rows();
 }
 
+/// Lead decision 1: a step that fails is rolled back and leaves the connection durable; the
+/// store goes on, and what is not indexed is still found.
 #[test]
-fn output_stored_before_the_index_is_indexed_after_the_migration() {
-    let mut h = published(300, false);
-    h.writers.clear();
-    h.store = None;
+fn a_failed_step_changes_nothing_and_searches_stay_exact() {
+    let mut h = published(400, 2_048, false);
+    h.failed_index_step();
+    h.check(0, UNBOUNDED);
+    h.index(IndexLimits::DEFAULT);
+    h.failed_index_step();
+    h.check(1, EAGER);
+    h.index_all();
+    h.check_rows();
+}
+
+#[test]
+fn output_stored_before_the_index_is_indexed_after_the_migration_pruned_streams_included() {
+    let mut h = published(300, 2_048, false);
+    // Stream 0 pruned into the middle of a chunk, stream 1 by whole chunks.
+    h.remove(0, 101);
+    let conn = h.store().conn_for_tests();
+    let second_chunk: u64 = conn
+        .query_row(
+            "SELECT c.first_line FROM output_chunks c JOIN output_streams s ON s.id = c.stream \
+             WHERE s.run = ?1 ORDER BY c.first_line LIMIT 1 OFFSET 1",
+            [h.runs[1].to_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    h.remove(1, second_chunk);
+    h.kill();
     // Back to version 5: the index's objects dropped, as a store of the previous build.
     let version = MIGRATIONS.iter().find(|m| m.name == "output_search").unwrap().version;
     {
@@ -516,9 +670,9 @@ fn output_stored_before_the_index_is_indexed_after_the_migration() {
         conn.execute("DELETE FROM schema_meta WHERE version >= ?1", [version]).unwrap();
         conn.pragma_update(None, "user_version", version - 1).unwrap();
     }
-    h.crash();
+    h.reopen();
     assert_eq!(h.store().migration().from, version - 1);
-    // Every chunk waits; searches read it meanwhile.
+    // Every chunk waits, from the first kept line; searches read it meanwhile.
     h.check(0, UNBOUNDED);
     h.check_rows();
     h.index_all();
@@ -526,31 +680,144 @@ fn output_stored_before_the_index_is_indexed_after_the_migration() {
     h.check_rows();
 }
 
+/// Lead decision 4: a migration backup carries no index; the store rebuilds it afterwards.
+#[test]
+fn a_migration_backup_carries_an_empty_index() {
+    let mut h = published(300, 2_048, true);
+    h.kill();
+    let backups = h.root.join("backups");
+    let mut conn = Connection::open(db_path(&h.root)).unwrap();
+    let mut list = MIGRATIONS.to_vec();
+    list.push(crate::Migration {
+        version: MIGRATIONS.len() as u32 + 1,
+        name: "test_next",
+        sql: "CREATE TABLE test_next (x INTEGER);",
+    });
+    let report = crate::migrate(&mut conn, &backups, &list).unwrap();
+    let backup = Connection::open(report.backup.expect("a backup")).unwrap();
+    assert!(text_ids(&backup).is_empty(), "the backup's index is empty");
+    assert_eq!(count(&backup, "SELECT count(*) FROM output_search WHERE indexed <> 0"), 0);
+    assert!(text_ids(&conn).is_empty(), "and so is the database's, until it is rebuilt");
+}
+
 #[test]
 fn an_index_folded_at_another_unicode_version_is_built_again() {
-    let mut h = published(200, true);
-    h.writers.clear();
-    h.store = None;
-    {
-        let conn = Connection::open(db_path(&h.root)).unwrap();
-        conn.execute("UPDATE output_search_meta SET unicode = '1.1.0'", []).unwrap();
-    }
-    h.crash();
+    let mut h = published(200, 2_048, true);
+    h.unicode_change();
     {
         let conn = h.store().conn_for_tests();
-        assert!(text_ids(conn).is_empty(), "the old index is emptied");
-        let waiting: i64 = conn
-            .query_row("SELECT count(*) FROM output_search WHERE indexed <> 0", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(waiting, 0, "every row waits");
         let unicode: String =
             conn.query_row("SELECT unicode FROM output_search_meta", [], |r| r.get(0)).unwrap();
         assert_eq!(unicode, unicode_version());
+        assert_eq!(index_estimate_bytes(conn).unwrap(), 0);
     }
     h.check(0, UNBOUNDED);
     h.index_all();
     h.check(0, UNBOUNDED);
     h.check_rows();
+}
+
+/// Lead decision 7: a chunk that cannot be read is skipped with a warning, indexed or not; the
+/// rest of the output is still searched.
+#[test]
+fn a_chunk_that_cannot_be_read_is_skipped() {
+    let mut h = Harness::new(2_048);
+    for batch in 0..6u64 {
+        append_filler(&mut h, 0, batch * 20..batch * 20 + 20);
+        h.publish(0b001, None);
+    }
+    let needle =
+        |n: u64| LogicalLine::segment(StyledText::plain(format!("needle {n}")).unwrap(), 8, false);
+    let next = h.writers[0].as_ref().unwrap().next_line();
+    h.writers[0].as_mut().unwrap().append(next, &[needle(1), needle(2)]).unwrap();
+    h.publish(0b001, None);
+    h.kill();
+    // The first chunk is overwritten with something that is not a chunk.
+    let rows = crate::testing::chunk_rows(&h.root);
+    let (first_chunk, ..) = rows.iter().min_by_key(|row| row.1).unwrap().clone();
+    let len = std::fs::metadata(&first_chunk).unwrap().len() as usize;
+    std::fs::write(&first_chunk, vec![b'x'; len]).unwrap();
+    h.reopen();
+    let query = SearchQuery { text: "needle".into(), ignore_case: false };
+    let found = |h: &Harness| h.paged(&query, 0, UNBOUNDED).len();
+    assert_eq!(found(&h), 2, "not indexed yet: the unreadable chunk is skipped");
+    h.index_all();
+    let conn = h.store().conn_for_tests();
+    assert!(count(conn, "SELECT count(*) FROM output_search WHERE indexed = 2") > 0);
+    assert_eq!(found(&h), 2, "indexed: the unreadable rows are skipped");
+    let filler = SearchQuery { text: "0000000005".into(), ignore_case: false };
+    assert!(h.paged(&filler, 0, UNBOUNDED).is_empty(), "line 5 was in the unreadable chunk");
+}
+
+/// Lead decision 6: a page that ends at the end of a stream goes on from where its search
+/// ended, so that lines the stream gains before the next page are searched from their first
+/// character, after a line that ended and after one that goes on.
+#[test]
+fn a_stream_that_grows_between_pages_is_searched_from_where_the_page_ended() {
+    for continues in [false, true] {
+        let mut h = Harness::new(64 * 1024);
+        let plain = |text: &str, continues| {
+            LogicalLine::segment(StyledText::plain(text).unwrap(), text.len() as u32, continues)
+        };
+        let writer = h.writers[0].as_mut().unwrap();
+        writer.append(0, &[plain("first", false), plain("second", continues)]).unwrap();
+        h.publish(0b001, None);
+        let query = SearchQuery { text: "needle".into(), ignore_case: false };
+        let sources = h.sources();
+        // Every page ends as soon as it moved on: the last ends with the stream.
+        let mut after = None;
+        loop {
+            let page = h.store().search(&query, &sources, after, 0, EAGER).unwrap();
+            assert!(page.matches.is_empty());
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        let resume = after.expect("the pages ended with a next");
+        assert_eq!(resume.line, 1, "continues {continues}");
+        // The stream gains a line that starts with the needle.
+        let writer = h.writers[0].as_mut().unwrap();
+        writer.append(2, &[plain("needle at the start", false)]).unwrap();
+        h.publish(0b001, None);
+        let page = h.store().search(&query, &sources, Some(resume), 0, UNBOUNDED).unwrap();
+        let at: Vec<(u64, u32)> = page.matches.iter().map(|m| (m.at.line, m.at.offset)).collect();
+        assert_eq!(at, vec![(2, 0)], "continues {continues}");
+    }
+}
+
+/// Lead decision 4: the index counts against the total budget; over it, the oldest output is
+/// left out of the index and still found by reading it.
+#[test]
+fn the_index_stays_within_the_total_budget_and_leaves_the_oldest_output_out() {
+    let mut h = published(400, 2_048, false);
+    let chunks = h.store().output_disk_bytes(None).unwrap();
+    // Room beside the chunk files for about one row's estimate.
+    h.store_mut().set_budgets(Budgets { surface: u64::MAX, total: chunks + 2_000 });
+    h.index_all();
+    let conn = h.store().conn_for_tests();
+    let index = index_estimate_bytes(conn).unwrap();
+    // The budget is checked before each piece: it is passed by one piece at most.
+    let piece = INDEX_BYTES_PER_ROW + INDEX_BYTES_PER_TRIGRAM * INDEX_PIECE_BYTES as u64;
+    assert!(index <= 2_000 + piece, "{index} bytes of index");
+    assert!(count(conn, "SELECT count(*) FROM output_search WHERE indexed = 3") > 0);
+    let left_out = count(conn, "SELECT max(id) FROM output_search WHERE indexed = 3");
+    let kept_in =
+        count(conn, "SELECT coalesce(min(id), 1 << 62) FROM output_search WHERE indexed = 1");
+    assert!(left_out < kept_in, "the oldest is left out");
+    h.check(0, UNBOUNDED);
+    h.check(1, EAGER);
+    h.check_rows();
+}
+
+#[test]
+fn the_index_is_measured_page_by_page() {
+    let mut h = published(400, 2_048, false);
+    let empty = h.store().search_index_disk_bytes().unwrap();
+    h.index_all();
+    let full = h.store().search_index_disk_bytes().unwrap();
+    assert!(full > empty, "{empty} -> {full}");
+    assert!(h.store().search_index_bytes().unwrap() > 0);
 }
 
 #[test]
@@ -576,9 +843,15 @@ fn word(text: &str, continues: bool) -> LogicalLine {
 }
 
 #[test]
-fn rows_are_numbered_within_their_stream() {
+fn rows_are_numbered_within_their_stream_and_reserve_ids_for_their_pieces() {
     assert_eq!(row_base(1).unwrap(), 1 << 32);
     assert_eq!(row_limit(row_base(1).unwrap()), (2 << 32) - 1);
     assert!(row_base(-1).is_err());
     assert!(row_base(i64::from(i32::MAX) + 1).is_err());
+    assert_eq!(ids_for(0), 1);
+    assert_eq!(ids_for(PIECE_FLOOR_BYTES - 1), 1);
+    assert_eq!(ids_for(4 * 1024 * 1024), 86);
+    // The estimate counts distinct trigrams.
+    assert_eq!(index_estimate("aaaaaa"), INDEX_BYTES_PER_ROW + INDEX_BYTES_PER_TRIGRAM);
+    assert_eq!(index_estimate("abcd"), INDEX_BYTES_PER_ROW + 2 * INDEX_BYTES_PER_TRIGRAM);
 }

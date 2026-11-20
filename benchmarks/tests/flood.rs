@@ -16,8 +16,8 @@
 //! alone (ConPTY on Windows), read and thrown away; `host` — the kernel through a session host
 //! (`console-host` binary: pseudoterminal, marker scanner, emulator, line conversion, framing)
 //! to a stand-in daemon that acknowledges at once; `store` — the daemon's store work for the
-//! same lines (writer, chunk files, transactions with the flush policy of spec §10.2, the
-//! budget check) without the pipeline before it.
+//! same lines (writer, writes to the chunk file every 256 KB, transactions with the flush
+//! policy of spec §10.2, the budget check; ADR-114) without the pipeline before it.
 //!
 //! What is not measured here: the GUI's part of M-02/M-03 (keystroke to photon); the times are
 //! to the client receiving the update. Search near the end (Scenario H) waits for the search
@@ -545,12 +545,13 @@ impl Drop for ChildGuard {
 // ---------------------------------------------------------------------------------------------
 
 /// The daemon's store work for [`STAGE_BYTES`] of the same lines: lines handed to the run's
-/// writer as host messages bring them (64 KiB at a time), published with the size delta,
-/// the budget check, and the acknowledged sequence every 256 KB (spec §10.2), with a surface
-/// budget small enough that output is removed as it goes. MB/s of the kernel's bytes.
+/// writer as host messages bring them (64 KiB at a time), written to the chunk file every
+/// 256 KB (where the daemon returns their output credit, ADR-114), and published (the chunk
+/// file flushed, the rows) with the size delta, the budget check, and the acknowledged sequence
+/// whenever `commit_bytes` of written lines wait (spec §10.2), with a surface budget small
+/// enough that output is removed as it goes. MB/s of the kernel's bytes.
 ///
-/// `bytes` of lines, a commit whenever `commit_bytes` of them wait. Also returns where the time
-/// of an average commit went.
+/// `bytes` of lines. Also returns where the time of an average commit went.
 fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
     let dir = tempfile::Builder::new().prefix("m08-store").tempdir()?;
     let mut store = Store::open(&dir.path().join("store"))?;
@@ -562,10 +563,13 @@ fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
     let mut writer = store.output_writer(source)?;
     let mut next = 0u64;
     let mut seq = 0u64;
-    // Time spent appending lines, publishing chunk files, writing the rows, and committing.
-    let mut spent = [Duration::ZERO; 4];
+    // Chunk-file bytes written since the last commit.
+    let mut waiting = 0u64;
+    // Time spent appending lines, writing them to the chunk file, making the chunk files
+    // durable, writing the rows, and committing.
+    let mut spent = [Duration::ZERO; 5];
     let mut clock = Instant::now();
-    let mut lap = |slot: usize, spent: &mut [Duration; 4]| {
+    let mut lap = |slot: usize, spent: &mut [Duration; 5]| {
         let now = Instant::now();
         spent[slot] += now - clock;
         clock = now;
@@ -580,11 +584,17 @@ fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
         writer.append(next, &lines)?;
         next = end;
         lap(0, &mut spent);
-        if writer.pending_bytes() >= commit_bytes || next == total {
+        if writer.pending_bytes() >= console_store::output::FLUSH_BYTES || next == total {
+            waiting += writer.pending_bytes();
+            store.write_output(&mut writer)?;
+            lap(1, &mut spent);
+        }
+        if waiting >= commit_bytes || next == total {
             seq += 1;
+            waiting = 0;
             let mut txn = store.begin()?;
             let size = txn.publish(&mut writer)?;
-            lap(1, &mut spent);
+            lap(2, &mut spent);
             let grown = document.grow_output(source, size)?;
             txn.apply_delta(&grown)?;
             for pruned in txn.enforce_budgets()? {
@@ -592,9 +602,9 @@ fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
                 txn.apply_delta(&removed)?;
             }
             txn.set_acked_seq(kernel, seq)?;
-            lap(2, &mut spent);
-            txn.commit()?;
             lap(3, &mut spent);
+            txn.commit()?;
+            lap(4, &mut spent);
         }
     }
     let elapsed = started.elapsed();
@@ -603,13 +613,14 @@ fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
     ensure!(kept.first_line > 0, "the store stage removed no output");
     let per = |slot: usize| spent[slot].as_secs_f64() * 1e3 / seq.max(1) as f64;
     let breakdown = format!(
-        "{:.2} ms over {seq} commits: lines {:.2} ms, chunk file {:.2} ms, rows {:.2} ms, \
-         commit {:.2} ms",
+        "{:.2} ms over {seq} commits: lines {:.2} ms, writes {:.2} ms, chunk files durable \
+         {:.2} ms, rows {:.2} ms, commit {:.2} ms",
         elapsed.as_secs_f64() * 1e3 / seq.max(1) as f64,
         per(0),
         per(1),
         per(2),
-        per(3)
+        per(3),
+        per(4)
     );
     Ok((bytes as f64 / MB / elapsed.as_secs_f64(), breakdown))
 }

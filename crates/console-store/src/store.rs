@@ -29,7 +29,7 @@ use crate::output::{
     self, Budgets, CHUNK_CACHE_BYTES, ChunkCache, LineRange, OutputWriter, StreamSize,
 };
 use crate::read::{self, KernelSessionRecord};
-use crate::search::{self, SearchWork};
+use crate::search::{self, IndexError, IndexLimits, SearchWork};
 use crate::txn::Txn;
 use crate::{BlobId, Corruption, StoreError, db};
 
@@ -86,6 +86,9 @@ pub struct RecoveryReport {
     /// §10.2: "metadata never points to a missing chunk"); a non-zero count means files were
     /// removed from outside. Reading those lines returns [`StoreError::ChunkMissing`].
     pub chunks_missing: usize,
+    /// Chunk files cut back to what their rows record: lines a writer wrote after its last
+    /// commit before the process ended (never acknowledged; the session host resends them).
+    pub tails_truncated: usize,
 }
 
 /// Points at which a test can stop an operation, as if the process had died there.
@@ -100,9 +103,22 @@ pub enum Failpoint {
     AfterPublish,
     /// `delete_blob`: the row deletion is committed, the file is still there.
     AfterRowDelete,
-    /// `Txn::publish`: the chunk's temporary file is written, the rename has not happened.
+    /// `Store::write_output` or `Txn::publish`: a frame is appended in place to an open chunk,
+    /// unflushed and unrecorded.
+    ChunkAppended,
+    /// `Txn::publish`: a new chunk's temporary file is written, the rename has not happened.
     ChunkBeforeRename,
-    /// `Txn::publish`: the chunk file is published, its rows are not written.
+    /// `Txn::publish`: a new chunk is under its final name, not opened again for appends, its
+    /// rows not written.
+    ChunkAfterRename,
+    /// `Txn::publish`: opening a chunk again after its publish fails, as when a scanner holds
+    /// it past every retry. Not a stop: the publish goes on without it.
+    ChunkReopenFails,
+    /// `Txn::publish`: lines written to a chunk that was removed since are read back and
+    /// written to a new chunk under a temporary name, which is not published yet.
+    ChunkReclaimed,
+    /// `Txn::publish`: the chunk files are durable (published or flushed), their rows are not
+    /// written.
     ChunkAfterPublish,
     /// `Txn::commit`: every row is written, the commit has not happened.
     BeforeCommit,
@@ -110,6 +126,8 @@ pub enum Failpoint {
     AfterCommit,
     /// A `Txn` operation failed and rolling back its savepoint fails too.
     UndoFails,
+    /// `Store::index_output`: a piece is indexed, the step's transaction is not committed.
+    IndexStep,
 }
 
 /// The failpoint a test armed, if any; in other builds it never fires.
@@ -150,6 +168,9 @@ pub struct Store {
     temp_counter: u64,
     failpoints: Failpoints,
     budgets: Budgets,
+    /// The size below which a chunk takes more frames ([`output::OPEN_CHUNK_BYTES`]; smaller
+    /// in tests, so that they reach new chunks quickly).
+    open_chunk_bytes: u64,
     /// Recently read chunk files (spec §10.3 "shared cache"), used by [`Store::read_lines`].
     cache: RefCell<ChunkCache>,
 }
@@ -223,6 +244,7 @@ impl Store {
             temp_counter: 0,
             failpoints: Failpoints::default(),
             budgets: Budgets::default(),
+            open_chunk_bytes: output::OPEN_CHUNK_BYTES as u64,
             cache: RefCell::new(ChunkCache::new(CHUNK_CACHE_BYTES)),
         };
         store.recovery = store.recover()?;
@@ -232,6 +254,7 @@ impl Store {
                 temps_removed = recovery.temps_removed,
                 orphans_removed = recovery.orphans_removed,
                 chunk_orphans_removed = recovery.chunk_orphans_removed,
+                tails_truncated = recovery.tails_truncated,
                 leftover = recovery.leftover,
                 "store opened"
             );
@@ -298,6 +321,14 @@ impl Store {
     /// Bytes of chunk files the read cache holds now.
     pub fn chunk_cache_held(&self) -> usize {
         self.cache.borrow().held()
+    }
+
+    /// Sets the size below which the chunks of writers created from now on take more frames
+    /// ([`output::OPEN_CHUNK_BYTES`] until changed, *tunable*). For crash tests: a few KiB, so
+    /// that a few lines start new chunks and a kill can land in a rollover or a rename.
+    #[doc(hidden)]
+    pub fn set_open_chunk_bytes(&mut self, bytes: u64) {
+        self.open_chunk_bytes = bytes;
     }
 
     /// Every profile, in ID order.
@@ -407,7 +438,16 @@ impl Store {
     /// A writer that appends to the stream of a stored run or output-holding cell (spec
     /// §10.2). Refused with [`StoreError::OutputClosed`] once the stream is sealed.
     pub fn output_writer(&self, source: OutputSource) -> Result<OutputWriter, StoreError> {
-        output::writer(&self.conn, source)
+        output::writer(&self.conn, source, self.open_chunk_bytes)
+    }
+
+    /// Writes the lines `writer` holds in memory to its stream's chunk file, neither flushed
+    /// nor recorded (spec §10.2, ADR-114; the write path in [`crate::output`]): they leave
+    /// memory now and become durable with the next [`Txn::publish`] of the same writer that
+    /// commits. The daemon returns their output credit after this and acknowledges them only
+    /// after that commit. A crash before it loses nothing that was acknowledged.
+    pub fn write_output(&self, writer: &mut OutputWriter) -> Result<(), StoreError> {
+        writer.write(&self.paths.output_temp, self.failpoints)
     }
 
     /// Reads the lines of `range` that the stream still holds (spec §7.4 kind 2: fetched by
@@ -443,12 +483,47 @@ impl Store {
         search::search(&self.conn, &self.paths.output, query, sources, after, limit, work)
     }
 
-    /// Indexes output for search that is not indexed yet: the oldest first, about `budget`
-    /// bytes of text (at least one chunk's lines), in one transaction. Returns whether more
-    /// waits. The daemon calls it while no other work waits for the store; searches are exact
-    /// whether or not the output they read is indexed yet, only slower without the index.
-    pub fn index_output(&mut self, budget: usize) -> Result<bool, StoreError> {
-        search::index_step(&mut self.conn, &self.paths.output, budget)
+    /// One step of indexing output for search (`crate::search`): pieces of the newest output
+    /// that waits, within `limits`, in one transaction committed without waiting for the disk
+    /// (`synchronous = NORMAL`; a crash may lose it, which leaves its output waiting). The
+    /// index is kept within what the total budget leaves beside the chunk files: the oldest
+    /// output is left out of it. Returns whether more waits. The daemon calls it while it is
+    /// idle; searches are exact whether or not what they read is indexed, only slower without.
+    ///
+    /// A failed step is rolled back ([`IndexError::Step`]): the caller stops indexing. Only a
+    /// connection that cannot return to full durability afterwards ([`IndexError::Durability`])
+    /// is a failure of the store.
+    pub fn index_output(&mut self, limits: IndexLimits) -> Result<bool, IndexError> {
+        self.conn
+            .pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|error| IndexError::Step(error.into()))?;
+        let total = self.budgets.total;
+        let step = search::index_step(
+            &mut self.conn,
+            &self.paths.output,
+            self.cache.get_mut(),
+            limits,
+            total,
+            self.failpoints,
+        );
+        let restored = self.conn.pragma_update(None, "synchronous", "FULL");
+        match (step, restored) {
+            (_, Err(error)) => Err(IndexError::Durability(error.into())),
+            (Ok(more), Ok(())) => Ok(more),
+            (Err(error), Ok(())) => Err(IndexError::Step(error)),
+        }
+    }
+
+    /// What the search index takes in the database, measured page by page (`dbstat`). It reads
+    /// every page of the index: for reports and tests.
+    pub fn search_index_disk_bytes(&self) -> Result<u64, StoreError> {
+        search::index_disk_bytes(&self.conn)
+    }
+
+    /// What the search index is counted at against the total budget (an estimate per indexed
+    /// row, kept with the rows; `crate::search`, "Disk").
+    pub fn search_index_bytes(&self) -> Result<u64, StoreError> {
+        search::index_estimate_bytes(&self.conn)
     }
 
     /// Publishes `bytes` as a content-addressed file, then records it in the same call:
@@ -619,6 +694,7 @@ impl Store {
         }
 
         self.recover_chunks(&mut report)?;
+        report.tails_truncated = output::truncate_tails(&self.conn, &self.paths.output)?;
         self.recover_blobs(&mut report)?;
         Ok(report)
     }

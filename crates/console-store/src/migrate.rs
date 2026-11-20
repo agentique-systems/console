@@ -76,7 +76,8 @@ pub struct MigrationReport {
 /// 1. Reads the current version. A version newer than this build knows is refused with
 ///    [`StoreError::SchemaTooNew`] before anything is written: there are no reverse
 ///    migrations, the way back is [`restore_backup`].
-/// 2. If migrations are pending and the database is not empty, writes a consistent copy to
+/// 2. If migrations are pending and the database is not empty, empties its search index (which
+///    is rebuilt from the chunk files afterwards), then writes a consistent copy to
 ///    `backups/console-v<current>-<UTC time>.db` with `VACUUM INTO`, checks that the copy
 ///    opens and passes `PRAGMA quick_check`, and publishes it atomically. A raw file copy is
 ///    never used: the live database has part of its content in the write-ahead log.
@@ -103,6 +104,9 @@ pub fn migrate(
     let backup = if from == 0 && is_empty(conn)? {
         None
     } else {
+        // The search index is rebuilt from the chunk files: the backup does not carry it, and
+        // the store indexes its output again afterwards, while it is idle (`crate::search`).
+        crate::search::empty_index(conn)?;
         Some(backup_database(conn, backups, from)?)
     };
 

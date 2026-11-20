@@ -230,11 +230,35 @@ pub struct OutputSearch<'q> {
     /// The window starts at the position a search resumes after: the match there was answered,
     /// or else the character there was passed ([`SearchQuery::resume_after`]).
     skip_first: bool,
-    /// The last line fed: its index and the length of its text.
-    last_fed: Option<(u64, u32)>,
+    /// The last line fed.
+    last_fed: Option<Fed>,
     /// Where every match up to and including it has been returned, and from where a resumed
     /// search finds exactly the rest ([`OutputSearch::next_position`]).
     answered: Option<SearchPosition>,
+}
+
+/// What [`OutputSearch`] keeps of the last line fed.
+#[derive(Debug, Clone, Copy)]
+struct Fed {
+    line: u64,
+    /// The length of its text.
+    len: u32,
+    /// The length of its last character; 0 for an empty line.
+    last_char: u32,
+    /// Its logical line goes on in the next line.
+    continues: bool,
+}
+
+impl Fed {
+    fn of(index: u64, line: &LogicalLine) -> Fed {
+        let text = line.text.text();
+        Fed {
+            line: index,
+            len: saturating_u32(text.len()),
+            last_char: text.chars().next_back().map_or(0, |c| saturating_u32(c.len_utf8())),
+            continues: line.continues && !line.is_marker(),
+        }
+    }
 }
 
 impl<'q> OutputSearch<'q> {
@@ -282,7 +306,7 @@ impl<'q> OutputSearch<'q> {
                 return self.push_from(index, line, after.offset);
             }
         }
-        self.last_fed = Some((index, saturating_u32(line.text.text().len())));
+        self.last_fed = Some(Fed::of(index, line));
         if line.is_marker() {
             return self.finish();
         }
@@ -302,7 +326,7 @@ impl<'q> OutputSearch<'q> {
     fn push_from(&mut self, index: u64, line: &LogicalLine, offset: u32) -> Vec<SearchMatch> {
         let text = line.text.text();
         let from = floor_boundary(text, usize::try_from(offset).unwrap_or(usize::MAX));
-        self.last_fed = Some((index, saturating_u32(text.len())));
+        self.last_fed = Some(Fed::of(index, line));
         self.segments.push_back((index, 0));
         self.window.push_str(&text[from..]);
         self.window_start = from as u64;
@@ -320,8 +344,17 @@ impl<'q> OutputSearch<'q> {
         self.window_start = 0;
         self.line_len = 0;
         self.segments.clear();
-        if let Some((line, len)) = self.last_fed {
-            self.answered = Some(SearchPosition { source: self.source, line, offset: len });
+        // Where a later page resumes: the end of the line when it ended; when it was cut off
+        // (it may go on in lines not fed yet), its last character, so that a match starting
+        // where it goes on is not taken for one answered (`SearchQuery::resume_after`).
+        let resume = self.last_fed.and_then(|fed| match fed {
+            Fed { continues: false, .. } => Some(fed.len),
+            Fed { last_char: 0, .. } => None,
+            Fed { len, last_char, .. } => Some(len - last_char),
+        });
+        if let (Some(fed), Some(offset)) = (self.last_fed, resume) {
+            let at = SearchPosition { source: self.source, line: fed.line, offset };
+            self.answered = Some(self.answered.map_or(at, |answered| answered.max(at)));
         }
         found
     }

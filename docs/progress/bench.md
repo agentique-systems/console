@@ -67,7 +67,7 @@ candidates (collected with `--save-baseline`), and judges them when baselines of
 | `M-08.idle.live_cell` | the same with nothing else running: the reference of the "× 2" rule |
 | `M-08.stage.pty` | the kernel through the pseudoterminal alone (pinned ConPTY on Windows), read and thrown away, MB/s |
 | `M-08.stage.host` | the kernel through a `console-host` binary to a stand-in daemon that acknowledges at once (pseudoterminal, scanner, emulator, line conversion, framing), MB/s |
-| `M-08.stage.store` | the store's work for the same lines: writer, chunk files, a transaction with the size delta, budget check, and acknowledged sequence every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, MB/s |
+| `M-08.stage.store` | the store's work for the same lines: writer, the lines written to the chunk file every 256 KB (ADR-114), a transaction (chunk files flushed, rows, size delta, budget check, acknowledged sequence) every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, MB/s; a second line with 1 MiB commits |
 
 The test also fails on the functional parts of Scenario H and §10.3: the flood finishes within
 90 s with every line, its last lines are fetched back, its oldest lines were removed while it ran
@@ -117,6 +117,26 @@ The session host alone is at 47–48 MB/s (emulator, line conversion, framing).
 
 Baselines: `benchmarks/baselines/windows/M-08.*.json` are run 3's (state `quiet`); the six
 metrics are informational until three runs give their spread (`NOT_GATED`).
+
+### M2-11: credit on write, chunks appended in place (ADR-114) — measurement pending
+
+What changed after run 3 (not measured yet: AWS SSO expired during M2-11):
+
+* **Credit separate from acknowledgement.** The daemon writes a session's lines to their chunk
+  file every 256 KB of host messages and before every flush, and returns their credit then; it
+  acknowledges after the commit, as before. With one store thread a write still waits behind a
+  queued commit, so the gain expected is mostly the cheaper commit below; an I/O thread for the
+  flushes (M2-11 step 3) is the likely next lever (ADR-114 "Expected gain").
+* **Append in place.** A commit flushes the frames appended to the open chunk (one data flush)
+  and the WAL; a new chunk file (two flushes and a rename) only every 2 MiB
+  (`OPEN_CHUNK_BYTES`, was 64 KiB with a rewrite per publish).
+* **CRC slicing-by-8** for chunk checksums; `memchr3` in the session host's OSC scan.
+* `stage.store` now writes every 256 KB and prints the commit's parts as: lines, writes, chunk
+  files durable, rows, commit. Its two lines (256 KB and 1 MiB commits) stay comparable with
+  runs 1–3 in what they carry per commit, not in how.
+
+Left to run: `cargo xtask bench --os windows --metric M-08` three times on fresh reference
+instances (the numbers per stage, the spread, then `--save-baseline` for the six metrics).
 
 ## Noise and gating
 
