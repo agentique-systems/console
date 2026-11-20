@@ -696,7 +696,15 @@ mod tests {
         let (runner, outcome, text) = run_with(&[], &Args::default(), &linux_arm64());
         assert_eq!(
             runner.ran,
-            ["fmt", "hygiene", "clippy", "nextest", "check x86_64-unknown-linux-gnu", "deny"]
+            [
+                "fmt",
+                "hygiene",
+                "clippy",
+                "nextest",
+                "check x86_64-unknown-linux-gnu",
+                "check aarch64-apple-darwin",
+                "deny"
+            ]
         );
         assert_eq!(outcome.exit_code(), 0);
         assert!(
