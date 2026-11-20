@@ -10,7 +10,7 @@ Exit criteria met (report: `docs/progress/m0-exit.md`): every spike has a result
 Server 2025 machine followed the README unmodified through clone, build, `cargo xtask ci`, and a
 dev instance (M0-24). Items carried into M1 are listed in the exit report.
 
-## M1 exit evidence complete (2026-11-20), merge pending AWS
+## M1 complete (2026-11-20): merged to main
 
 M1-11 (branch `worktree-agent-a0cc8a70a9f765e10`, report and `docs/progress/m1-exit.md` there):
 Scenarios A, C, D, E, F, G pass headless (real shells through daemon and hosts) and in the
@@ -19,8 +19,10 @@ window on an EC2 Windows desktop with screenshots. M-05 submit-to-running p95: P
 62.6/62.5 ms p95 on a software-rendering desktop, floor-limited by the basic display adapter
 (~47 ms per frame) — inconclusive; GPU question open (question 5). Open: screen readers see only
 the first line of a cell's output (UIA, Scenario A check); M-05 baselines need one bench run.
-Merging M1-11 and the exit report needs the EC2 gates; **AWS SSO expired at ~10:15 on
-2026-11-20** — the human must run `aws sso login --profile agentique-lab`.
+Merged to main with M2 phase 1–2 (merge of `lead-int3` at 727508c, 4 gates green). After the store
+fix the M1 scenarios pass headless (7/7) and on the desktop (0 failed checks, including the
+former screen-reader gap in A); full Windows baselines re-saved from one commit (M-05 end to end
+p95 5.3–6.6 ms).
 
 ## M2 started (2026-11-20)
 
@@ -30,22 +32,25 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 
 | M2 WP | State |
 |---|---|
-| M2-01 contract C-2.2 (search, KeyEvent, clipboard) | reviews CHANGES_REQUIRED (clipboard authority) → APPROVE_WITH_FOLLOWUPS; round 2 done; in `lead-int2`, gates pending (AWS) |
-| M2-02 daemon workbench | reviews CHANGES_REQUIRED ×2 → APPROVE_WITH_FOLLOWUPS; in `lead-int2`, gates pending (AWS) |
-| M2-03 GUI workbench | PARTIAL: built, gates passed before AWS expiry; UIA round 1 (fetch retry, cache drawn after the window is up); desktop run pending; in `lead-int2` |
-| M2-06 budgets, flood | review APPROVE_WITH_FOLLOWUPS; round 2 done; schema v5; M-08 29 MB/s (50 → M2-11); in `lead-int2`, gates pending |
-| M2-07 upgrade survival | reviews CHANGES_REQUIRED (never kill on release) → APPROVE_WITH_FOLLOWUPS; round 2 (discovery per registration) lead-checked; in `lead-int2`, gates pending |
-| M2-08 untrusted output, SSH | review APPROVE_WITH_FOLLOWUPS; round 2 done; in `lead-int2`, gates pending |
+| M2-01 contract C-2.2 (search, KeyEvent, clipboard) | reviews CHANGES_REQUIRED (clipboard authority) → APPROVE_WITH_FOLLOWUPS; round 2 done; **merged** |
+| M2-02 daemon workbench | reviews CHANGES_REQUIRED ×2 → APPROVE_WITH_FOLLOWUPS; **merged** |
+| M2-03 GUI workbench | DONE: sidebar, split views, several notebooks, lifecycle dialogs; desktop A, C, D, E, F, S, C, R, M, C2, L, P pass; **merged** |
+| M2-06 budgets, flood | review APPROVE_WITH_FOLLOWUPS; round 2 done; schema v5; M-08 29 MB/s (50 → M2-11); **merged** |
+| M2-07 upgrade survival | reviews CHANGES_REQUIRED (never kill on release) → APPROVE_WITH_FOLLOWUPS; round 2 (discovery per registration) lead-checked; **merged** |
+| M2-08 untrusted output, SSH | review APPROVE_WITH_FOLLOWUPS; round 2 done; **merged** |
 | M2-09 M1 carry-overs | **merged** (834f743): deterministic serving test, §12.4 elevated peers refused, Apple cross-check scope, DECBKM |
-| M2-05 search | reviews CHANGES_REQUIRED ×2 (indexing budget, robustness, page bound, index share) → accepted round 2; built on M2-11; in `lead-int3` |
-| M2-11 flood speed (credit on write, chunk v2 append in place) | review APPROVE_WITH_FOLLOWUPS → round 1 accepted; M-08 not measured yet; in `lead-int3` |
-| M2-12 clipboard and keys end to end | reviews CHANGES_REQUIRED ×3 (type-ahead allow, click hijack, activation click) → accepted round 3; in `lead-int3` |
-| M2-04 palette | briefed; dispatch when AWS is back (all GUI) |
+| M2-05 search | reviews CHANGES_REQUIRED ×2 (indexing budget, robustness, page bound, index share) → accepted round 2; built on M2-11; **merged** |
+| M2-11 flood speed (credit on write, chunk v2 append in place) | review APPROVE_WITH_FOLLOWUPS → round 1 accepted; M-08 38.5 MB/s (was 29; target 50); **merged** |
+| M2-12 clipboard and keys end to end | reviews CHANGES_REQUIRED ×3 (type-ahead allow, click hijack, activation click) → accepted round 3; **merged** |
+| M2-04 palette | briefed; dispatch after trial build 3 (memory: ≤ 2 local watchers) |
+| M2-13 Git Bash Prompt-level fixes | working |
 
-Integration branch `lead-int3` (worktree `.claude/worktrees/lead-int`; `lead-int2` plus M2-05, M2-11, M2-12)
-holds every finished package above merged together with the integration fixes; non-GUI clippy `-D warnings` and hygiene pass
-locally. **AWS SSO expired at ~10:15 on 2026-11-20**: the 4-run gate, the M2-03 desktop run and
-the M2-07 upgrade summaries wait for `aws sso login --profile agentique-lab`.
+**Main (2026-11-20 evening):** `lead-int3` at 727508c merged after all four gates passed
+(windows ci 2718, windows ci --gui 493, linux ci 2510, linux ci --gui 488). First runs after the AWS
+outage found a store-thread panic (Tokio timeout made outside its runtime) and test bugs, all
+fixed. Since then on `lead-int3`: M2-02's restart fix (a second restart or a resize during a
+restart stopped the daemon). In progress: M2-13 Git Bash fixes (`[200~` in commands when a resize
+meets a paste; the redrawn prompt became an output cell). Trial build 3 after M2-13.
 
 ## Trial build (current): 2 (2026-11-20)
 
