@@ -1,0 +1,437 @@
+# The M2-03 desktop driver (spec §3.1, §3.9, §3.10, §10.4; Scenarios L and M): the real
+# console.exe with the real daemon, PowerShell 7 and Git Bash kernels, driven like a person would,
+# read through UI Automation.
+#
+# Started by apps/console/tests/workbench.rs on an EC2 desktop builder only (it opens windows,
+# takes the focus, types, clicks and captures the window). It never runs on a developer's PC.
+#
+# What it does, in one window session and one reopened one:
+#   S  side by side: Ctrl+Shift+N, "Git Bash": a second notebook to the right of PowerShell; a
+#      command runs in each; Alt+Left / Alt+Right move the focus between them.
+#   R  resize by keyboard: Alt+Shift+Right widens the focused pane.
+#   M  Scenario M: `exit` in PowerShell, then Restart kernel (the notebook's menu): a "Kernel
+#      restarted" cell, execution numbers from 1, the last working directory, earlier cells kept.
+#   L  Scenario L: a second view shows the Git Bash notebook too; closing the first view lists
+#      PowerShell as exclusive (Keep running / End) and Git Bash as unaffected; Keep running
+#      leaves PowerShell detached.
+#   P  persistence: the closed view is reopened, the Git Bash pane focused, the window closed and
+#      opened again: the same view, panes, widths, and focused pane come back.
+#
+# Output: one line per check (CHECK <tab> scenario <tab> ok|FAIL <tab> what <tab> detail), and
+# in -Out: results.json and shots/<name>.json (the window as PNG, base64). Exit code: 0 = every
+# check passed, 1 = a check failed, 2 = no window.
+#
+# Runs under whatever execution policy the machine has; works in Windows PowerShell 5.1.
+param(
+  [Parameter(Mandatory = $true)] [string] $Exe,
+  [Parameter(Mandatory = $true)] [string] $Channel,
+  [Parameter(Mandatory = $true)] [string] $DataDir,
+  [Parameter(Mandatory = $true)] [string] $Repo,
+  [Parameter(Mandatory = $true)] [string] $Out
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -Namespace M203 -Name Native -MemberDefinition @'
+[DllImport("user32.dll")]
+public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+[DllImport("user32.dll")]
+public static extern bool PostMessage(System.IntPtr hWnd, uint msg, System.IntPtr wParam, System.IntPtr lParam);
+[DllImport("user32.dll")]
+public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")]
+public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra);
+'@
+
+$AE = [System.Windows.Automation.AutomationElement]
+$Scope = [System.Windows.Automation.TreeScope]
+$Any = [System.Windows.Automation.Condition]::TrueCondition
+$ShotDir = Join-Path $Out 'shots'
+New-Item -ItemType Directory -Force -Path $ShotDir | Out-Null
+$script:checks = New-Object System.Collections.ArrayList
+$script:proc = $null
+$script:win = $null
+$script:started = Get-Date
+
+function Log([string] $text) {
+  $at = [int]((Get-Date) - $script:started).TotalSeconds
+  [Console]::Out.WriteLine("[$at s] $text")
+}
+
+function Check([string] $scenario, [string] $what, [bool] $ok, [string] $detail = '') {
+  $flat = ($detail -replace "[`r`n`t]+", ' ')
+  if ($flat.Length -gt 400) { $flat = $flat.Substring(0, 400) + '…' }
+  [void]$script:checks.Add([pscustomobject]@{ scenario = $scenario; what = $what; ok = $ok; detail = $flat })
+  $mark = if ($ok) { 'ok' } else { 'FAIL' }
+  [Console]::Out.WriteLine("CHECK`t$scenario`t$mark`t$what`t$flat")
+}
+
+function WaitFor([scriptblock] $condition, [int] $seconds) {
+  $deadline = (Get-Date).AddSeconds($seconds)
+  while ((Get-Date) -lt $deadline) {
+    try {
+      $value = & $condition
+      if ($value) { return $value }
+    } catch { }
+    Start-Sleep -Milliseconds 200
+  }
+  return $null
+}
+
+function IdIs([string] $id) {
+  return New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, $id)
+}
+
+function ById([string] $id) {
+  return $script:win.FindFirst($Scope::Descendants, (IdIs $id))
+}
+
+function Within($element, [string] $id) {
+  if ($null -eq $element) { return $null }
+  return $element.FindFirst($Scope::Descendants, (IdIs $id))
+}
+
+# Every element below $root whose AutomationId matches $pattern.
+function Matching($root, [string] $pattern) {
+  $found = @()
+  foreach ($element in $root.FindAll($Scope::Descendants, $Any)) {
+    if ($element.Current.AutomationId -match $pattern) { $found += $element }
+  }
+  return $found
+}
+
+function ValueOf($element) {
+  if ($null -eq $element) { return $null }
+  try {
+    return $element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+  } catch { return $null }
+}
+
+# The panes of the shown view, left to right then top to bottom: id, element, header, rectangle.
+function Panes {
+  $panes = @()
+  foreach ($element in (Matching $script:win '^console\.pane\.([0-9a-f]{8}-[0-9a-f-]{27})$')) {
+    $id = $element.Current.AutomationId.Substring('console.pane.'.Length)
+    $header = Within $element 'console.pane.header'
+    $panes += [pscustomobject]@{
+      Id = $id; Element = $element; Rect = $element.Current.BoundingRectangle
+      Header = if ($header) { $header.Current.Name } else { '' }
+    }
+  }
+  return @($panes | Sort-Object { $_.Rect.X }, { $_.Rect.Y })
+}
+
+function PaneById([string] $id) {
+  return Panes | Where-Object { $_.Id -eq $id } | Select-Object -First 1
+}
+
+function EditorFocusedIn([string] $pane) {
+  $p = PaneById $pane
+  if ($null -eq $p) { return $false }
+  $editor = Within $p.Element 'console.input-editor'
+  return ($null -ne $editor) -and $editor.Current.HasKeyboardFocus
+}
+
+# The cell headers of a pane: cell ID and accessible label (spec §8.5).
+function HeadersIn([string] $pane) {
+  $p = PaneById $pane
+  if ($null -eq $p) { return @() }
+  $found = @()
+  foreach ($element in (Matching $p.Element '^console\.cell\.([0-9a-f-]+)\.header$')) {
+    [void]($element.Current.AutomationId -match '^console\.cell\.([0-9a-f-]+)\.header$')
+    $found += [pscustomobject]@{ Cell = $Matches[1]; Label = $element.Current.Name }
+  }
+  return $found
+}
+
+function HeaderIn([string] $pane, [string] $command) {
+  $quoted = 'command: "' + $command + '"'
+  return HeadersIn $pane | Where-Object { $_.Label.Contains($quoted) } | Select-Object -Last 1
+}
+
+function NoticesIn([string] $pane) {
+  $p = PaneById $pane
+  if ($null -eq $p) { return @() }
+  return @(Matching $p.Element '^console\.cell\.[0-9a-f-]+\.notice$' | ForEach-Object { $_.Current.Name })
+}
+
+function OutputIn([string] $pane, [string] $cell) {
+  $p = PaneById $pane
+  return ValueOf (Within $p.Element "console.cell.$cell.output.0")
+}
+
+function Front {
+  [void][M203.Native]::SetForegroundWindow([System.IntPtr]$script:win.Current.NativeWindowHandle)
+  Start-Sleep -Milliseconds 100
+}
+
+# SendKeys treats + ^ % ~ ( ) { } [ ] as syntax; each is sent as itself.
+function TypeText([string] $text) {
+  Front
+  $escaped = [regex]::Replace($text, '[+^%~(){}\[\]]', { param($m) '{' + $m.Value + '}' })
+  [System.Windows.Forms.SendKeys]::SendWait($escaped)
+  Start-Sleep -Milliseconds 150
+}
+
+function Keys([string] $keys) {
+  Front
+  [System.Windows.Forms.SendKeys]::SendWait($keys)
+  Start-Sleep -Milliseconds 250
+}
+
+function ClickCenter($element) {
+  $r = $element.Current.BoundingRectangle
+  [void][M203.Native]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + [Math]::Min($r.Height / 2, 20)))
+  Start-Sleep -Milliseconds 100
+  [M203.Native]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+  [M203.Native]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 400
+}
+
+function ClickId([string] $id, [int] $seconds = 10) {
+  $element = WaitFor { ById $id } $seconds
+  if ($null -eq $element) { Log "no element $id"; return $false }
+  ClickCenter $element
+  return $true
+}
+
+function Shot([string] $name) {
+  try {
+    $r = $script:win.Current.BoundingRectangle
+    $w = [int]$r.Width; $h = [int]$r.Height
+    $bitmap = New-Object System.Drawing.Bitmap $w, $h
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $graphics.CopyFromScreen([int]$r.X, [int]$r.Y, 0, 0, $bitmap.Size)
+    $stream = New-Object System.IO.MemoryStream
+    $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+    $graphics.Dispose(); $bitmap.Dispose()
+    $json = @{ name = $name; width = $w; height = $h; png_base64 = [Convert]::ToBase64String($stream.ToArray()) } |
+      ConvertTo-Json -Compress
+    [IO.File]::WriteAllText((Join-Path $ShotDir "$name.json"), $json)
+    Log "shot $name"
+  } catch { Log "shot $name failed: $_" }
+}
+
+# console.exe is started through the desktop's shell, as a person starts it (see
+# tests/scenarios.ps1: a daemon started from inside this script's job would be refused).
+$script:launches = 0
+function StartConsole {
+  $script:launches += 1
+  $launcher = Join-Path $Out "launch-$($script:launches).cmd"
+  $line = 'start "" "' + $Exe + '" --channel ' + $Channel + ' --data-dir "' + $DataDir + '"'
+  $cache = if ($env:CONSOLE_DEV_CACHE) { 'set "CONSOLE_DEV_CACHE=' + $env:CONSOLE_DEV_CACHE + '"' + "`r`n" } else { '' }
+  [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$line`r`n")
+  $before = @(Get-Process -Name console -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+  Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
+  $script:proc = WaitFor {
+    Get-Process -Name console -ErrorAction SilentlyContinue |
+      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Exe } | Select-Object -First 1
+  } 60
+  if ($null -eq $script:proc) { Log 'console.exe did not start'; return $false }
+  $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
+  $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pidCondition) } 60
+  return $null -ne $script:win
+}
+
+function CloseConsole {
+  if ($null -eq $script:proc -or $script:proc.HasExited) { return $true }
+  [void][M203.Native]::PostMessage([System.IntPtr]$script:win.Current.NativeWindowHandle, 0x0010, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
+  if ($script:proc.WaitForExit(20000)) { return $true }
+  # Only the process this script started.
+  Stop-Process -Id $script:proc.Id -Force
+  return $false
+}
+
+# Runs a command in a pane's editor and waits until its cell is finished; returns its header.
+function RunIn([string] $pane, [string] $command, [int] $seconds = 60) {
+  [void](WaitFor { EditorFocusedIn $pane } 15)
+  TypeText $command
+  Keys '{ENTER}'
+  return WaitFor {
+    $header = HeaderIn $pane $command
+    if ($header -and -not ($header.Label -match '(^|, )(running|queued)(,|$)')) { $header }
+  } $seconds
+}
+
+function DumpLogs {
+  try {
+    if ($script:win) { [Console]::Out.WriteLine("daemon status: " + (ById 'console.status-bar.daemon').Current.Name) }
+  } catch { }
+  $files = @()
+  $files += Get-ChildItem -Path (Join-Path $Out 'logs') -File -ErrorAction SilentlyContinue
+  $files += Get-ChildItem -Path $DataDir -Recurse -File -Include '*.log', '*.txt' -ErrorAction SilentlyContinue
+  foreach ($file in $files) {
+    [Console]::Out.WriteLine("---- $($file.FullName) ($($file.Length) bytes)")
+    Get-Content -Path $file.FullName -Tail 60 -ErrorAction SilentlyContinue | ForEach-Object { [Console]::Out.WriteLine($_) }
+  }
+}
+
+function Finish([int] $code) {
+  $failed = @($script:checks | Where-Object { -not $_.ok }).Count
+  if ($code -ne 0 -or $failed -gt 0) { DumpLogs }
+  $summary = [pscustomobject]@{ checks = $script:checks; failed = $failed }
+  [IO.File]::WriteAllText((Join-Path $Out 'results.json'), ($summary | ConvertTo-Json -Depth 4))
+  if ($code -eq 0 -and $failed -gt 0) { $code = 1 }
+  Log "done: $failed failed check(s)"
+  exit $code
+}
+
+function KernelsText {
+  $kernels = ById 'console.status-bar.kernels'
+  if ($kernels) { return $kernels.Current.Name } else { return '' }
+}
+
+# The sidebar entry of a view by its name: its view ID.
+function ViewIdNamed([string] $name) {
+  foreach ($element in (Matching $script:win '^console\.sidebar\.view\.([0-9a-f-]+)$')) {
+    $label = $element.Current.Name
+    if ($label -eq $name -or $label -eq "$name, shown") {
+      return $element.Current.AutomationId.Substring('console.sidebar.view.'.Length)
+    }
+  }
+  return $null
+}
+
+& git init -q $Repo
+if ($LASTEXITCODE -ne 0) { Log "git init failed"; Finish 1 }
+
+# ---- the first window ------------------------------------------------------------------------------
+if (-not (StartConsole)) { Log 'no window'; Finish 2 }
+Log "window of process $($script:proc.Id)"
+$first = WaitFor {
+  $p = @(Panes)
+  if ($p.Count -eq 1 -and $p[0].Header -match 'pwsh|powershell' -and $p[0].Header -notmatch 'starting|failed|ending|ended|lost') { $p[0] }
+} 180
+Check 'S' 'the default view shows one PowerShell notebook' ($null -ne $first) "$(@(Panes) | ForEach-Object { $_.Header })"
+if ($null -eq $first) { [void](CloseConsole); Finish 1 }
+$pwsh = $first.Id
+Check 'S' 'a one-pane view shows no split UI' (($null -eq (ById "console.pane.$pwsh.close")) -and @(Matching $script:win '^console\.split\.').Count -eq 0)
+$main = ViewIdNamed 'Main'
+Check 'S' 'the sidebar lists the workspace and its view' (($null -ne $main) -and ($null -ne (Matching $script:win '^console\.sidebar\.workspace\.')))
+Shot 'w-0-open'
+
+# ---- S: two notebooks side by side ----------------------------------------------------------------
+[void](WaitFor { EditorFocusedIn $pwsh } 15)
+$cd = RunIn $pwsh "Set-Location '$Repo'"
+Check 'S' 'PowerShell runs a command' ($cd -and $cd.Label -match 'succeeded') "$($cd.Label)"
+Keys '^+n'
+$dialog = WaitFor { ById 'console.dialog' } 10
+Check 'S' 'Ctrl+Shift+N asks for the profile' ($null -ne $dialog)
+$bashButton = WaitFor {
+  Matching $script:win '^console\.dialog\.profile\.' | Where-Object { $_.Current.Name -eq 'Git Bash' } | Select-Object -First 1
+} 10
+Check 'S' 'Git Bash is offered' ($null -ne $bashButton) "$(@(Matching $script:win '^console\.dialog\.profile\.') | ForEach-Object { $_.Current.Name })"
+if ($bashButton) { ClickCenter $bashButton }
+$two = WaitFor {
+  $p = @(Panes)
+  if ($p.Count -eq 2 -and $p[1].Header -match 'bash' -and $p[1].Header -notmatch 'starting') { $p }
+} 120
+Check 'S' 'a Git Bash notebook opens to the right' ($null -ne $two) "$(@(Panes) | ForEach-Object { $_.Header })"
+if ($null -eq $two) { Shot 'w-1-failed'; [void](CloseConsole); Finish 1 }
+$bash = $two[1].Id
+Check 'S' 'the two panes are side by side' ($two[1].Rect.X -ge ($two[0].Rect.X + $two[0].Rect.Width - 2)) "$($two[0].Rect) | $($two[1].Rect)"
+Check 'S' 'the new notebook has the focus' ([bool](WaitFor { EditorFocusedIn $bash } 15))
+$echo = RunIn $bash 'echo hello-from-bash'
+$echoed = if ($echo) { WaitFor { $o = OutputIn $bash $echo.Cell; if ($o -match 'hello-from-bash') { $o } } 15 }
+Check 'S' 'Git Bash runs a command' ($null -ne $echoed) "$($echo.Label)"
+Keys '%{LEFT}'
+Check 'S' 'Alt+Left moves the focus to PowerShell' ([bool](WaitFor { EditorFocusedIn $pwsh } 10))
+$major = RunIn $pwsh '$PSVersionTable.PSVersion.Major'
+$seven = if ($major) { WaitFor { $o = OutputIn $pwsh $major.Cell; if ($o -match '7') { $o } } 15 }
+Check 'S' 'PowerShell runs a command beside it' ($null -ne $seven) "$($major.Label)"
+Keys '%{RIGHT}'
+Check 'S' 'Alt+Right moves the focus back' ([bool](WaitFor { EditorFocusedIn $bash } 10))
+Shot 'w-1-side-by-side'
+
+# ---- R: resize by keyboard ------------------------------------------------------------------------
+Keys '%{LEFT}'
+[void](WaitFor { EditorFocusedIn $pwsh } 10)
+$before = (PaneById $pwsh).Rect.Width
+Keys '%+{RIGHT}'
+Keys '%+{RIGHT}'
+Keys '%+{RIGHT}'
+$wider = WaitFor { $w = (PaneById $pwsh).Rect.Width; if ($w -gt $before + 30) { $w } } 10
+Check 'R' 'Alt+Shift+Right widens the focused pane' ($null -ne $wider) "$before -> $((PaneById $pwsh).Rect.Width)"
+Shot 'w-2-resized'
+
+# ---- M: restart kernel ----------------------------------------------------------------------------
+[void](WaitFor { EditorFocusedIn $pwsh } 10)
+TypeText 'exit'
+Keys '{ENTER}'
+$endedHeader = WaitFor { $p = PaneById $pwsh; if ($p.Header -match 'ended') { $p.Header } } 60
+Check 'M' 'exit ends the kernel; the notebook stays' ($null -ne $endedHeader) "$((PaneById $pwsh).Header)"
+Shot 'm-1-ended'
+[void](ClickId "console.pane.$pwsh.menu")
+$menu = WaitFor { ById 'console.dialog' } 10
+Check 'M' 'the notebook menu opens' ($null -ne $menu)
+[void](ClickId 'console.dialog.action.restart-kernel')
+$restarted = WaitFor { if (@(NoticesIn $pwsh) -contains 'Kernel restarted') { $true } } 60
+Check 'M' 'a "Kernel restarted" cell appears' ([bool]$restarted) "$(@(NoticesIn $pwsh) -join '; ')"
+$live = WaitFor { $p = PaneById $pwsh; if ($p.Header -match 'pwsh|powershell' -and $p.Header -notmatch 'starting|ended') { $p.Header } } 120
+Check 'M' 'a new kernel session serves the notebook' ($null -ne $live) "$((PaneById $pwsh).Header)"
+Shot 'm-2-restarted'
+$where = RunIn $pwsh '(Get-Location).Path'
+Check 'M' 'execution numbers start again at 1' ($where -and $where.Label -match '^run 1,') "$($where.Label)"
+$dir = if ($where) { WaitFor { $o = OutputIn $pwsh $where.Cell; if ($o -and $o.Contains((Split-Path $Repo -Leaf))) { $o } } 15 }
+Check 'M' 'the new kernel starts in the last working directory' ($null -ne $dir) "$(if ($where) { OutputIn $pwsh $where.Cell })"
+Check 'M' 'earlier cells and runs remain' ($null -ne (HeaderIn $pwsh '$PSVersionTable.PSVersion.Major'))
+Shot 'm-3-after'
+
+# ---- L: close a view ------------------------------------------------------------------------------
+$workspaceItem = Matching $script:win '^console\.sidebar\.workspace\.[0-9a-f-]+$' | Select-Object -First 1
+$workspace = $workspaceItem.Current.AutomationId.Substring('console.sidebar.workspace.'.Length)
+[void](ClickId "console.sidebar.workspace.$workspace.new-view")
+[void](WaitFor { ById 'console.dialog.name' } 10)
+Keys '{ENTER}'
+$other = WaitFor { ViewIdNamed 'View 2' } 15
+Check 'L' 'a second view is created' ($null -ne $other)
+[void](WaitFor { ById 'console.content.empty' } 10)
+[void](ClickId "console.sidebar.view.$main")
+[void](WaitFor { @(Panes).Count -eq 2 } 15)
+[void](ClickId "console.pane.$bash.menu")
+[void](ClickId 'console.dialog.action.show-in-view')
+[void](ClickId "console.dialog.view.$other")
+Start-Sleep -Seconds 1
+[void](ClickId "console.sidebar.view.$main.close")
+$closeDialog = WaitFor { ById 'console.dialog' } 10
+$pwshKernelRow = Matching $script:win '^console\.dialog\.kernel\.[0-9a-f-]+$' | Select-Object -First 1
+$unaffected = ById 'console.dialog.unaffected'
+$rowText = if ($pwshKernelRow) { $pwshKernelRow.Current.Name } else { '' }
+$unaffectedText = if ($unaffected) { $unaffected.Current.Name } else { '' }
+Check 'L' 'the dialog lists the exclusive kernel with Keep running and End' (($null -ne $closeDialog) -and $rowText -match 'PowerShell' -and @(Matching $script:win '^console\.dialog\.kernel\.[0-9a-f-]+\.(keep|end)$').Count -eq 2) "$rowText"
+Check 'L' 'the shared kernel is listed as unaffected' ($unaffectedText -match 'Git Bash') "$unaffectedText"
+Shot 'l-1-dialog'
+[void](ClickId 'console.dialog.confirm')
+$detached = WaitFor { $k = KernelsText; if ($k -match '1 detached') { $k } } 20
+Check 'L' 'Keep running leaves the exclusive kernel detached' ($null -ne $detached) "$(KernelsText)"
+$shownOther = WaitFor { $p = @(Panes); if ($p.Count -eq 1 -and $p[0].Header -match 'bash') { $p } } 15
+Check 'L' 'the window shows the other view' ($null -ne $shownOther) "$(@(Panes) | ForEach-Object { $_.Header })"
+Shot 'l-2-closed'
+
+# ---- P: the layout survives a GUI restart ---------------------------------------------------------
+[void](ClickId "console.sidebar.closed.$workspace")
+[void](ClickId "console.sidebar.closed-view.$main.reopen")
+$reopened = WaitFor { $p = @(Panes); if ($p.Count -eq 2) { $p } } 20
+Check 'P' 'the closed view is reopened with its panes' ($null -ne $reopened) "$(@(Panes) | ForEach-Object { $_.Header })"
+Keys '%{RIGHT}'
+[void](WaitFor { EditorFocusedIn $bash } 10)
+$layout = @(Panes)
+Start-Sleep -Seconds 2
+Shot 'p-1-before-close'
+Check 'P' 'the window closes by itself' (CloseConsole)
+Start-Sleep -Seconds 3
+if (-not (StartConsole)) { Check 'P' 'the window opens again' $false; Finish 2 }
+$again = WaitFor { $p = @(Panes); if ($p.Count -eq 2) { $p } } 60
+$same = ($null -ne $again) -and $again[0].Id -eq $layout[0].Id -and $again[1].Id -eq $layout[1].Id
+Check 'P' 'the same view and panes come back' $same "$(@(Panes) | ForEach-Object { $_.Id })"
+$widths = ($null -ne $again) -and [Math]::Abs($again[0].Rect.Width - $layout[0].Rect.Width) -le 12
+Check 'P' 'with the same widths' $widths "$($layout[0].Rect.Width) -> $(if ($again) { $again[0].Rect.Width })"
+Check 'P' 'and the same focused pane' ([bool](WaitFor { EditorFocusedIn $bash } 20))
+$alive = WaitFor { $p = PaneById $pwsh; if ($p -and $p.Header -match 'pwsh|powershell' -and $p.Header -notmatch 'ended|lost') { $p.Header } } 30
+Check 'P' 'the kernels kept running while no window was open' ($null -ne $alive) "$((PaneById $pwsh).Header)"
+Shot 'p-2-restored'
+
+[void](CloseConsole)
+Finish 0

@@ -840,6 +840,46 @@ impl Workbench {
         (requests, Some(ClosedPane { view, surface, title, detached }))
     }
 
+    /// Shows the surface of `pane` of `view` in `target` as well (spec §3.9 "move a surface to
+    /// another … view": closing the pane here afterwards completes the move, and the pane's
+    /// draft stays with the pane it belongs to). The new pane goes to the right of the target's
+    /// last pane, or fills an empty view. The surface's kernel is not touched.
+    pub fn show_in_view(
+        &mut self,
+        view: ViewId,
+        pane: PaneId,
+        target: ViewId,
+        area: (f32, f32),
+        min: (f32, f32),
+    ) -> Vec<DaemonRequest> {
+        let Some(surface) = self.layout(view).and_then(|l| l.pane(pane).map(|p| p.surface)) else {
+            return Vec::new();
+        };
+        if target == view || self.view(target).is_none_or(|v| v.archived_at.is_some()) {
+            return Vec::new();
+        }
+        let new = Pane::new(surface);
+        let layout = self.layout(target);
+        let op = match layout.as_ref().and_then(|l| l.panes().last().map(|p| p.id)) {
+            Some(last) => {
+                if layout
+                    .as_ref()
+                    .is_some_and(|l| !layout::can_split(l, last, Edge::Right, area, min))
+                {
+                    self.notices.push(
+                        "There is no room for another pane in that view: a pane needs at least \
+                         20 columns and 4 rows."
+                            .to_owned(),
+                    );
+                    return Vec::new();
+                }
+                LayoutOp::Split { target: last, edge: Edge::Right, pane: new }
+            }
+            None => LayoutOp::Restore(Some(LayoutNode::single(new))),
+        };
+        self.change(target, op, true)
+    }
+
     /// Swaps the focused pane of `view` with its neighbour in `direction` (spec §3.9 "swap";
     /// "move a surface to another pane"). The focus stays with the moved surface.
     pub fn swap_towards(&mut self, view: ViewId, direction: Direction) -> Vec<DaemonRequest> {

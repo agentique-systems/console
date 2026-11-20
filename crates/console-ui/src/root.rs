@@ -30,7 +30,7 @@ use console_domain::ids::{PaneId, SurfaceId, ViewId};
 use console_domain::workspace::{Axis, Edge, LayoutNode};
 use console_protocol::Channel;
 use gpui::{
-    AnyElement, App, Bounds, Div, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
+    AnyElement, App, Bounds, Div, Entity, FocusHandle, Focusable, Font, FontWeight, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, SharedString, Size, Stateful,
     Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
@@ -223,6 +223,8 @@ pub struct RootView {
     split_bounds: Rc<RefCell<HashMap<Vec<usize>, Bounds<Pixels>>>>,
     /// The size of the content region in the last frame.
     content_size: Rc<StdCell<Option<Size<Pixels>>>>,
+    /// The terminal font, for the minimum pane size (spec §3.9: in cells).
+    font: Font,
     /// The terminal font's cell size in the last frame (width, height).
     cell: (f32, f32),
     cache_dir: Option<PathBuf>,
@@ -294,6 +296,7 @@ impl RootView {
             drag: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             content_size: Rc::new(StdCell::new(None)),
+            font: default_terminal_font(cx),
             cell: (8., 16.),
             cache_dir,
             cached,
@@ -608,8 +611,7 @@ impl RootView {
         let maximized = self.workbench.maximized_pane(view);
         for (pane, slot) in &self.panes {
             let placement = self.workbench.placement(view, *pane);
-            let surface = placement.as_ref().map(|p| p.surface.id);
-            let chrome = self.chrome(*pane, surface, several, focused, maximized);
+            let chrome = chrome(*pane, several, focused, maximized);
             slot.entity.update(cx, |notebook, cx| {
                 notebook.place(placement, window, cx);
                 notebook.set_chrome(chrome, cx);
@@ -634,34 +636,6 @@ impl RootView {
             .map(|(pane, _)| *pane);
         if holder != Some(target) {
             self.focus_pane(view, window, cx);
-        }
-    }
-
-    /// The header buttons and marks of a pane (spec §3.1: a one-pane view shows no split UI).
-    fn chrome(
-        &self,
-        pane: PaneId,
-        surface: Option<SurfaceId>,
-        several: bool,
-        focused: Option<PaneId>,
-        maximized: Option<PaneId>,
-    ) -> PaneChrome {
-        let mut actions = vec![PaneAction::SplitRight, PaneAction::SplitDown];
-        if several {
-            actions.push(PaneAction::ToggleMaximize);
-        }
-        actions.push(PaneAction::RestartKernel);
-        if surface.is_some_and(|surface| self.workbench.live_kernel(surface).is_some()) {
-            actions.push(PaneAction::EndKernel);
-        }
-        if several {
-            actions.push(PaneAction::Close);
-        }
-        actions.push(PaneAction::Delete);
-        PaneChrome {
-            actions,
-            focused: several && focused == Some(pane),
-            maximized: maximized == Some(pane),
         }
     }
 
@@ -863,6 +837,37 @@ impl RootView {
                     self.delete_surface(surface, window, cx);
                 }
             }
+            PaneAction::ShowInView => {
+                let workspace = self.workbench.active_workspace();
+                let targets: Vec<(ViewId, String)> = workspace
+                    .map(|workspace| self.workbench.open_views(workspace))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|other| other.id != view)
+                    .map(|other| (other.id, other.name.clone()))
+                    .collect();
+                if targets.is_empty() {
+                    let text = "There is no other open view in this workspace: create one in the \
+                                sidebar first."
+                        .to_owned();
+                    self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+                } else {
+                    self.open_dialog(Dialog::show_in_view(view, pane, &targets), window, cx);
+                }
+            }
+            PaneAction::Menu => {
+                let title = self
+                    .workbench
+                    .placement(view, pane)
+                    .map(|placement| placement.surface.title)
+                    .unwrap_or_default();
+                let mut actions = vec![PaneAction::RestartKernel];
+                if surface.is_some_and(|surface| self.workbench.live_kernel(surface).is_some()) {
+                    actions.push(PaneAction::EndKernel);
+                }
+                actions.extend([PaneAction::ShowInView, PaneAction::Delete]);
+                self.open_dialog(Dialog::pane_menu(pane, &title, &actions), window, cx);
+            }
         }
     }
 
@@ -1034,7 +1039,29 @@ impl RootView {
                 let (area, min) = self.area_and_min();
                 self.workbench.new_notebook(view, profile, edge, area, min)
             }
-            (Answer::Profile(_), _) | (Answer::Confirm, Purpose::NewNotebook { .. }) => Vec::new(),
+            (Answer::Pane(action), Purpose::PaneMenu(pane)) => {
+                self.pane_action(pane, action, window, cx);
+                Vec::new()
+            }
+            (Answer::View(target), Purpose::ShowInView { view, pane }) => {
+                let (area, min) = self.area_and_min();
+                let requests = self.workbench.show_in_view(view, pane, target, area, min);
+                if !requests.is_empty() {
+                    let name = self
+                        .workbench
+                        .view(target)
+                        .map(|v| display_line(&v.name, 60))
+                        .unwrap_or_default();
+                    let text = format!("Also shown in \u{201c}{name}\u{201d}.");
+                    self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+                }
+                requests
+            }
+            (Answer::Profile(_) | Answer::Pane(_) | Answer::View(_), _)
+            | (
+                Answer::Confirm,
+                Purpose::NewNotebook { .. } | Purpose::PaneMenu(_) | Purpose::ShowInView { .. },
+            ) => Vec::new(),
             (Answer::Confirm, Purpose::CloseView(view)) => {
                 self.workbench.close_view(view, dialog.ended())
             }
@@ -1897,7 +1924,7 @@ impl RootView {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
-        let metrics = CellMetrics::measure(&default_terminal_font(cx), px(13.), window);
+        let metrics = CellMetrics::measure(&self.font, px(13.), window);
         self.cell = (f32::from(metrics.cell_width), f32::from(metrics.line_height));
         let mut shown = ShellText::of(&self.daemon_status(cx));
         let (live, detached) = self.workbench.kernel_counts();
@@ -1957,6 +1984,27 @@ impl Render for RootView {
             .children(toast)
             .children(dialog);
         self.register_actions(root, cx)
+    }
+}
+
+/// The header buttons and marks of a pane (spec §3.1: a one-pane view shows no split UI). The
+/// notebook's other actions are in its menu.
+fn chrome(
+    pane: PaneId,
+    several: bool,
+    focused: Option<PaneId>,
+    maximized: Option<PaneId>,
+) -> PaneChrome {
+    let mut actions = vec![PaneAction::SplitRight, PaneAction::SplitDown];
+    if several {
+        actions.push(PaneAction::ToggleMaximize);
+        actions.push(PaneAction::Close);
+    }
+    actions.push(PaneAction::Menu);
+    PaneChrome {
+        actions,
+        focused: several && focused == Some(pane),
+        maximized: maximized == Some(pane),
     }
 }
 

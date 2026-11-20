@@ -153,6 +153,11 @@ pub enum PaneAction {
     EndKernel,
     /// Delete the notebook with its document and history (spec §3.10 "Delete surface").
     Delete,
+    /// Show the notebook in another view of the workspace as well (spec §3.9 "move a surface
+    /// to another … view"; closing it here afterwards moves it).
+    ShowInView,
+    /// The notebook's other actions, in a menu.
+    Menu,
 }
 
 impl PaneAction {
@@ -168,6 +173,8 @@ impl PaneAction {
             Self::RestartKernel => "Restart kernel",
             Self::EndKernel => "End kernel",
             Self::Delete => "Delete notebook",
+            Self::ShowInView => "Show in another view",
+            Self::Menu => "Notebook actions",
         }
     }
 
@@ -183,6 +190,8 @@ impl PaneAction {
             Self::RestartKernel => "Restart",
             Self::EndKernel => "End",
             Self::Delete => "Delete",
+            Self::ShowInView => "Show in…",
+            Self::Menu => "⋯",
         }
     }
 
@@ -197,6 +206,8 @@ impl PaneAction {
             Self::RestartKernel => "restart-kernel",
             Self::EndKernel => "end-kernel",
             Self::Delete => "delete",
+            Self::ShowInView => "show-in-view",
+            Self::Menu => "menu",
         }
     }
 }

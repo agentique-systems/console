@@ -32,6 +32,7 @@ use console_ui::daemon::{
     LinkFuture, RequestError, WorkbenchOp, WorkbenchReply, WorkbenchState,
 };
 use console_ui::notebook::{NotebookPane, PaneAction, pane_action_id, pane_id, pane_node_id};
+use console_ui::workbench::dialog::{action_button_id, view_button_id};
 use console_ui::workbench::{dialog_id, toast_id};
 use console_ui::{
     AppOptions, CACHE_DELAY, RootView, ShellText, a11y_id, divider_id, open_main_window,
@@ -722,12 +723,14 @@ fn restart_kernel_on_a_surface_whose_shell_exited(cx: &mut TestAppContext) {
     daemon.say(DaemonEvent::Kernel(info));
     settle(&mut cx, &daemon);
     assert_eq!(header_of(window, &cx, pane), "PowerShell 7 · pwsh · ended");
-    assert_eq!(
-        cx.debug_bounds(Box::leak(pane_action_id(pane, PaneAction::EndKernel).into_boxed_str())),
-        None
-    );
 
-    click(&mut cx, pane_action_id(pane, PaneAction::RestartKernel));
+    // The notebook's menu offers Restart kernel, and no End kernel for a kernel that ended.
+    click(&mut cx, pane_action_id(pane, PaneAction::Menu));
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("Notebook \u{201c}PowerShell 7\u{201d}"));
+    let end = action_button_id(PaneAction::EndKernel);
+    assert_eq!(cx.debug_bounds(Box::leak(end.into_boxed_str())), None);
+    click(&mut cx, action_button_id(PaneAction::RestartKernel));
     settle(&mut cx, &daemon);
     assert!(
         daemon
@@ -754,8 +757,7 @@ fn restarting_a_busy_kernel_asks_first(cx: &mut TestAppContext) {
     daemon.say(DaemonEvent::Kernel(info));
     settle(&mut cx, &daemon);
 
-    click(&mut cx, pane_action_id(pane, PaneAction::RestartKernel));
-    settle(&mut cx, &daemon);
+    restart_from_menu(&mut cx, &daemon, pane);
     assert_eq!(shown(window, &cx).dialog.as_deref(), Some("Restart the kernel?"));
     assert!(daemon.workbench_ops().is_empty(), "nothing before the answer");
     cx.simulate_keystrokes("escape");
@@ -768,10 +770,42 @@ fn restarting_a_busy_kernel_asks_first(cx: &mut TestAppContext) {
         "the focus comes back to where it was"
     );
 
-    click(&mut cx, pane_action_id(pane, PaneAction::RestartKernel));
+    restart_from_menu(&mut cx, &daemon, pane);
     cx.simulate_keystrokes("enter");
     settle(&mut cx, &daemon);
     assert_eq!(daemon.workbench_ops().len(), 1);
+}
+
+fn restart_from_menu(cx: &mut VisualTestContext, daemon: &Daemon, pane: PaneId) {
+    click(cx, pane_action_id(pane, PaneAction::Menu));
+    settle(cx, daemon);
+    click(cx, action_button_id(PaneAction::RestartKernel));
+    settle(cx, daemon);
+}
+
+/// A notebook is shown in another view as well (spec §3.9); its kernel is untouched, and it is
+/// then shared between the two views (Scenario L's set-up).
+#[gpui::test]
+fn a_notebook_is_shown_in_another_view(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let workspace = daemon.lock().workbench.workspaces[0].id;
+    let other = daemon.view(workspace, "Other", &[]);
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = shown(window, &cx).panes[0];
+    let surface = daemon.lock().workbench.surfaces[0].id;
+
+    click(&mut cx, pane_action_id(pane, PaneAction::Menu));
+    settle(&mut cx, &daemon);
+    click(&mut cx, action_button_id(PaneAction::ShowInView));
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("Show in another view"));
+    click(&mut cx, view_button_id(other));
+    settle(&mut cx, &daemon);
+    let shown_in = daemon.view_of(other).layout.expect("a pane in the other view");
+    assert_eq!(shown_in.panes()[0].surface, surface);
+    assert!(shown(window, &cx).toast.is_some_and(|t| t.contains("Other")));
+    assert_eq!(shown(window, &cx).panes, [pane], "the shown view is unchanged");
+    assert!(!daemon.workbench_ops().iter().any(|op| matches!(op, WorkbenchOp::EndKernel { .. })));
 }
 
 /// Spec §10.4, F-015: the window shows the last layout from its own cache before the daemon

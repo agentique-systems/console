@@ -518,3 +518,41 @@ fn a_failed_operation_becomes_a_bounded_notice() {
     assert!(!notices[0].chars().any(char::is_control));
     assert!(notices[0].chars().count() < 250);
 }
+
+#[test]
+fn a_notebook_shown_in_another_view_is_shared_and_its_kernel_untouched() {
+    let mut daemon = Daemon::new();
+    let workspace = daemon.state.workspaces[0].id;
+    let empty = daemon.view(workspace, "Empty", &[]);
+    let (a, b) = (daemon.surface("A", true), daemon.surface("B", true));
+    let busy = daemon.view(workspace, "Busy", &[a, b]);
+    let mut workbench = connected(&daemon);
+    let main = workbench.active_view().unwrap();
+    let pane = workbench.focused_pane(main).unwrap();
+    let surface = workbench.layout(main).unwrap().panes()[0].surface;
+
+    // An empty view gets the notebook alone; one with panes gets it on the right.
+    let requests = workbench.show_in_view(main, pane, empty, AREA, MIN);
+    assert_eq!(layouts(&requests).len(), 1);
+    assert_eq!(workbench.layout(empty).unwrap().panes()[0].surface, surface);
+    let (id, result) = daemon.apply_layout(&requests[0]);
+    workbench.answered(id, result);
+    let requests = workbench.show_in_view(main, pane, busy, AREA, MIN);
+    assert_eq!(layouts(&requests).len(), 1);
+    let (id, result) = daemon.apply_layout(&requests[0]);
+    workbench.answered(id, result);
+    let panes = workbench.layout(busy).unwrap();
+    assert_eq!(panes.panes().iter().map(|p| p.surface).collect::<Vec<_>>(), [a, b, surface]);
+    assert!(
+        requests.iter().all(|r| !matches!(
+            r,
+            DaemonRequest::Workbench { op: WorkbenchOp::EndKernel { .. }, .. }
+        ))
+    );
+    // Now shared: closing the first view would not list it as exclusive.
+    assert!(workbench.close_view_impact(main).exclusive.is_empty());
+    // Not into the view it is in, nor into a view without room.
+    assert_eq!(workbench.show_in_view(main, pane, main, AREA, MIN), Vec::new());
+    assert_eq!(workbench.show_in_view(main, pane, busy, (500., 800.), MIN), Vec::new());
+    assert_eq!(workbench.take_notices().len(), 1);
+}

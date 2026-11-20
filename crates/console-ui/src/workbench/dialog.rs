@@ -10,7 +10,7 @@
 //! gives it back when it closes. Its element ids are stable for assistive technology and tests
 //! ([`dialog_id`]).
 
-use console_domain::ids::{KernelSessionId, ProfileId, SurfaceId, ViewId, WorkspaceId};
+use console_domain::ids::{KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::Profile;
 use console_domain::workspace::Edge;
 use gpui::{
@@ -21,6 +21,7 @@ use gpui::{
 use super::model::{Impact, KernelRow};
 use crate::daemon::display_line;
 use crate::editor::InputEditor;
+use crate::notebook::PaneAction;
 
 /// Stable ids of a dialog's elements: GPUI element id, accessibility id, and debug selector.
 pub mod dialog_id {
@@ -56,6 +57,18 @@ pub fn profile_button_id(profile: ProfileId) -> String {
     format!("console.dialog.profile.{profile}")
 }
 
+/// The id of an action's button in a notebook's menu.
+#[must_use]
+pub fn action_button_id(action: PaneAction) -> String {
+    format!("console.dialog.action.{}", action.slug())
+}
+
+/// The id of a view's button in the "Show in another view" dialog.
+#[must_use]
+pub fn view_button_id(view: ViewId) -> String {
+    format!("console.dialog.view.{view}")
+}
+
 /// What a dialog is for: what the window does with its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -84,6 +97,15 @@ pub enum Purpose {
     RenameWorkspace(WorkspaceId),
     /// Rename a view.
     RenameView(ViewId),
+    /// The menu of a notebook's pane.
+    PaneMenu(PaneId),
+    /// Show the notebook of `pane` of `view` in another view.
+    ShowInView {
+        /// The view the pane is in.
+        view: ViewId,
+        /// The pane.
+        pane: PaneId,
+    },
 }
 
 /// What a button answers.
@@ -95,6 +117,10 @@ pub enum Answer {
     Cancel,
     /// A new notebook from this profile.
     Profile(ProfileId),
+    /// This action of a notebook's menu.
+    Pane(PaneAction),
+    /// This view.
+    View(ViewId),
 }
 
 /// A button of a dialog.
@@ -297,6 +323,52 @@ impl Dialog {
         };
         buttons.push(cancel());
         Self::new(Purpose::NewNotebook { view, edge }, "New notebook".to_owned(), body, buttons)
+    }
+
+    /// The menu of the notebook `title` in `pane`: a button per action.
+    #[must_use]
+    pub fn pane_menu(pane: PaneId, title: &str, actions: &[PaneAction]) -> Self {
+        let mut buttons: Vec<Button> = actions
+            .iter()
+            .map(|action| Button {
+                id: action_button_id(*action),
+                label: action.label(false).to_owned(),
+                answer: Answer::Pane(*action),
+            })
+            .collect();
+        buttons.push(cancel());
+        let title = display_line(title, 60);
+        Self::new(
+            Purpose::PaneMenu(pane),
+            format!("Notebook \u{201c}{title}\u{201d}"),
+            Vec::new(),
+            buttons,
+        )
+    }
+
+    /// The views the notebook of `pane` can also be shown in: a button per view, by name.
+    #[must_use]
+    pub fn show_in_view(view: ViewId, pane: PaneId, targets: &[(ViewId, String)]) -> Self {
+        let mut buttons: Vec<Button> = targets
+            .iter()
+            .map(|(target, name)| Button {
+                id: view_button_id(*target),
+                label: display_line(name, 60),
+                answer: Answer::View(*target),
+            })
+            .collect();
+        buttons.push(cancel());
+        let body = vec![
+            "The notebook is shown in the chosen view as well; its kernel keeps running. Close \
+             its pane here to move it."
+                .to_owned(),
+        ];
+        Self::new(
+            Purpose::ShowInView { view, pane },
+            "Show in another view".to_owned(),
+            body,
+            buttons,
+        )
     }
 
     /// A dialog that asks for a name, starting with `initial`.
