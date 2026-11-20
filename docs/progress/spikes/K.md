@@ -999,15 +999,26 @@ gets the hello timeout also without a fallback run.
   same clear happens at every Full-level boundary (spec §5.3). Not fixed here; a follow-up in
   the M1-10 report.
 * Type-ahead through the host: Git Bash drops and counts all of it (22 bytes: `echo
-  'ck-typed-ahead'` and Enter); cmd runs a typed-ahead line as a command of its own, whose
-  echo and output are background output.
+  'ck-typed-ahead'` and Enter); PowerShell's Prompt-level prompt too (30 bytes:
+  `Write-Output 'ck-typed-ahead'` and Enter).
+* **Round 1** (runs `20261120-041753-ca04`, `20261120-042456-b839`, and the gate in the report):
+  markers as in the table, the nonce in `A` and `B` (bash and PowerShell, also in `C`); first
+  prompt cmd 37 ms, Git Bash 749 ms, pwsh 943 ms, Windows PowerShell 2.4 s. cmd read a line
+  typed ahead into `ping` only after its prompt had been quiet for 150 ms (both runs), so the
+  prompt settled, the line ran as background output between the two runs, and the next run had
+  exactly its own output. A cooked read's echo (`[Console]::ReadLine`, `set /p`, `read`) is
+  drawn with an absolute cursor position at the answered position, and the program's output
+  after it comes before the shell's next prompt marker (probe "read after a forged prompt").
+  Interrupt to `run_finished` through the host: cmd 160 ms (the 150 ms quiet included), Git
+  Bash 227 ms, pwsh 27 ms.
 
 **Known differences at Prompt level** (beyond Full level's):
 
 * Boundaries and status are unverified. bash and PowerShell: a program cannot forge a boundary
   (the nonce), but anything that reads the shell's variables can. cmd: a prompt printed by a
   program counts if it is the last thing shown before the program reads the terminal without
-  showing anything (`set /p x=` without a question): the next run is typed into that program.
+  showing anything (`set /p x=` without a question) or shows its question only after the quiet
+  period: the next run is typed into that program.
   A cmd started inside a run inherits `PROMPT`, and its settled prompt ends the run.
 * cmd: shown text at an idle prompt (a `start /b` program's output) holds the next run until
   the next prompt, which only typing brings (an interrupt withdraws the waiting run); a partial

@@ -229,8 +229,9 @@ changes; what the host does:
 - **Trust.** The markers carry no per-run token, so the boundaries are unverified: the daemon
   shows every run of a Prompt-level session as unverified (`KernelLevel::verifies_runs`). The
   nonce keeps a program from ending a bash or PowerShell run; a cmd prompt printed by a program
-  that then reads the terminal without showing anything (`set /p x=` with no question) does
-  settle, and the next run is typed into that program: the gap cmd leaves.
+  that then reads the terminal without showing anything (`set /p x=` with no question), or
+  shows its question only after the quiet period, does settle, and the next run is typed into
+  that program: the gap cmd leaves.
 ## Interrupt and input
 
 `interrupt` is **not ordered with input**. Input is written to the pseudoterminal in order, as

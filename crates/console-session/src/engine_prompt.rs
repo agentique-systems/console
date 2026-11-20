@@ -16,7 +16,8 @@
 //! cursor-position query, are not shown text). A cmd prompt followed by shown text is no
 //! prompt: a batch file's echoed command lines, a printed file, a program's output; its rows
 //! stay output. A forged cmd prompt that is the last thing shown before a program waits for
-//! input without a prompt of its own (`set /p x=`) does count: the gap cmd leaves.
+//! input without a prompt of its own (`set /p x=`), or shows one only after the quiet period,
+//! does count: the gap cmd leaves.
 //!
 //! **Start.** Everything before the first prompt is start-up output (spec §4.4 item 7). When
 //! the first prompt counts, the host sends `kernel_hello` at Prompt level with its directory. A
