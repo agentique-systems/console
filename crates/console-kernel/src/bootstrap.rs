@@ -28,6 +28,16 @@ use crate::shell::ShellKind;
 /// The environment variable that names the channel's pipe ends.
 pub const CHANNEL_VARIABLE: &str = "CONSOLE_KERNEL_CHANNEL";
 
+/// The variables a plan sets for the integration: an inherited value of any of them is
+/// replaced, never kept. Console's other variables (`CONSOLE_KERNEL_SESSION_ID`, spec §6.7)
+/// pass through.
+const PLAN_VARIABLES: &[&str] = &[
+    CHANNEL_VARIABLE,
+    "CONSOLE_KERNEL_LOGIN",
+    "CONSOLE_KERNEL_ZDOTDIR",
+    "CONSOLE_KERNEL_XDG_DATA_DIRS",
+];
+
 const POWERSHELL: &str = include_str!("scripts/kernel.ps1");
 const BASH: &str = include_str!("scripts/kernel.bash");
 const ZSH_ENV: &str = include_str!("scripts/zsh/zshenv.zsh");
@@ -110,7 +120,7 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
     let mut env: Vec<(String, String)> = request
         .base_env
         .iter()
-        .filter(|(name, _)| !name.to_ascii_uppercase().starts_with("CONSOLE_KERNEL_"))
+        .filter(|(name, _)| !PLAN_VARIABLES.iter().any(|owned| name.eq_ignore_ascii_case(owned)))
         .cloned()
         .collect();
     let channel = format!("{},{}", request.channel.from_host, request.channel.to_host);
@@ -183,6 +193,23 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
         }
     };
     Ok(BootstrapPlan { shell, program: request.spec.program.clone(), args, env, files })
+}
+
+/// The version of the integration files: the package version and a digest of every script
+/// (FNV-1a, 64 bits). It names the versioned directory the files are written to
+/// (`console_platform::dirs::Dirs::integration_dir`), so that a build whose scripts differ never
+/// rewrites a file that a running shell may still read (spec §6.8).
+#[must_use]
+pub fn integration_version() -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for script in [POWERSHELL, BASH, ZSH_ENV, ZSH_PROFILE, ZSH_RC, ZSH_LOGIN, FISH] {
+        // A zero byte after each script keeps the boundaries between them in the digest.
+        for byte in script.bytes().chain([0]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{}-{hash:016x}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The PowerShell kernel as the inline `-Command` text for Windows (`windows`) or POSIX: the
@@ -533,6 +560,8 @@ mod tests {
             ("ZDOTDIR".to_owned(), "/home/u/.config/zsh".to_owned()),
             ("XDG_DATA_DIRS".to_owned(), "/usr/share".to_owned()),
             ("CONSOLE_KERNEL_CHANNEL".to_owned(), "1,2".to_owned()),
+            ("console_kernel_login".to_owned(), "1".to_owned()),
+            ("CONSOLE_KERNEL_SESSION_ID".to_owned(), "0193".to_owned()),
         ];
         let zsh = plan_for(&spec("/usr/bin/zsh", &[]), &base, false).expect("plan");
         assert_eq!(value(&zsh, "CONSOLE_KERNEL_ZDOTDIR"), Some("/home/u/.config/zsh"));
@@ -544,6 +573,9 @@ mod tests {
             "an inherited value is replaced, never kept"
         );
         assert_eq!(value(&zsh, CHANNEL_VARIABLE), Some("612,616"));
+        assert_eq!(value(&zsh, "console_kernel_login"), None, "the plan's own variables go");
+        // Spec §6.7: Console's own variables reach the kernel.
+        assert_eq!(value(&zsh, "CONSOLE_KERNEL_SESSION_ID"), Some("0193"));
 
         let fish = plan_for(&spec("/usr/bin/fish", &["-l"]), &base, false).expect("plan");
         let dirs = value(&fish, "XDG_DATA_DIRS").expect("set");

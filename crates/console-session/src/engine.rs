@@ -1,31 +1,52 @@
-//! The session engine, sans I/O (spec §5.2, §6.3, §6.5, §6.8, §10.3).
+//! The session engine, sans I/O (spec §4.2–§4.5, §5.2, §5.3, §6.3, §6.5, §6.8, §10.3).
 //!
 //! One [`Engine`] is the live machinery of one kernel session inside its session host. It owns
-//! the emulator and the host's half of host protocol 1.0, and nothing that does I/O: its driver
-//! (`apps/console-host`) feeds it pseudoterminal bytes, daemon messages, and the outcome of
-//! what it asked for, and carries out the [`Action`]s it returns and writes the frames it
-//! yields ([`Engine::poll_message`]).
+//! the marker scanner, the emulator, the host's side of the kernel channel, and the host's half
+//! of host protocol 1.0, and nothing that does I/O: its driver (`apps/console-host`) feeds it
+//! pseudoterminal bytes, kernel-channel lines, daemon messages, and the outcome of what it
+//! asked for, and carries out the [`Action`]s it returns and writes the frames it yields
+//! ([`Engine::poll_message`]).
 //!
 //! **Two clocks.** Events carry wall-clock [`Timestamp`]s (the driver passes them with what it
-//! feeds). Live-screen timing runs on the driver's monotonic clock ([`Engine::tick`],
-//! [`Engine::next_deadline`]), so that a change of the wall clock neither holds a screen
-//! update nor ends a synchronized update early (spec §5.3).
+//! feeds). Timers run on the driver's monotonic clock ([`Engine::tick`],
+//! [`Engine::next_deadline`]), so that a change of the wall clock neither holds a screen update
+//! nor ends a synchronized update, a burst of background output, or the wait for a kernel early
+//! (spec §5.3).
 //!
 //! ```text
-//! PTY bytes ──pty_output──▶ emulator ──▶ output lines ──▶ reliable `output` (sequenced, held
-//!                               │                          until acknowledged, within credit)
-//!                               ├─▶ replies ──▶ Action::Write
-//!                               └─▶ screen changes ──tick──▶ `screen` (only while watched)
-//! daemon `input` ──▶ text / paste encoding ──▶ Action::Write (credit returns once written)
+//! PTY bytes ──pty_output──▶ marker scanner ──▶ pieces, in order
+//!     pieces ──▶ emulator ──▶ output lines of the current stream ──▶ reliable `output`
+//!        │          ├─▶ replies ──▶ Action::Write
+//!        │          └─▶ screen changes ──tick──▶ `screen` (the live run, only while watched)
+//!        └─▶ markers at their byte position: run boundaries (OSC 7711), title and directory
+//!            (OSC 0/2/7/9;9)
+//! channel lines ──channel_line──▶ hello, ready, finished ──▶ run events
+//! daemon `submit_run` ──▶ Action::Channel(`run …`); `input` ──▶ Action::Write
 //! ```
 //!
-//! Invariants (tested in `engine_tests.rs`):
+//! **Levels (spec §4.2).** A Raw-level kernel is one run for its whole life, handed over at
+//! `launch`; its end is the kernel's exit. A Full-level kernel gets runs over its kernel channel
+//! (`engine_full.rs`): the host starts it with the channel, finds the end of its start-up output
+//! at the hello marker, and from then on attributes every byte by the in-band markers of runs
+//! that carry their single-use tokens. If the integration does not start, the session falls
+//! back to Raw level by itself: the kernel becomes the fallback run the launch named (host 1.1;
+//! host.md "Fallback to Raw level"). Prompt level is not served yet; a Prompt-level launch falls
+//! back the same way.
+//!
+//! **Attribution (spec §4.5).** Every line the emulator produces belongs to exactly one stream:
+//! the start-up output until the hello marker; a run between its start (or output) marker and
+//! its end marker; background output between runs, in numbered bursts that end after
+//! [`BACKGROUND_GAP`] of silence. At each boundary the rows still on the screen are the last
+//! lines of the stream that ends, and the next stream starts on a cleared screen with the
+//! terminal's modes kept (spec §5.3, `console_terminal::Emulator::finish_run`).
+//!
+//! Invariants (tested in `engine_tests.rs` and `engine_full_tests.rs`):
 //!
 //! * **Order, no loss, no duplicate.** Every line the emulator produces is put into exactly one
-//!   reliable `output` message with consecutive line indexes, and every reliable message keeps
-//!   its sequence number for the host's lifetime. After a reconnect the engine sends nothing
-//!   reliable before the daemon's `ack`, then resends everything after it, in order
-//!   (`docs/protocols/host.md` "Reliability").
+//!   reliable `output` message with consecutive line indexes within its stream, and every
+//!   reliable message keeps its sequence number for the host's lifetime. After a reconnect the
+//!   engine sends nothing reliable before the daemon's `ack`, then resends everything after it,
+//!   in order (`docs/protocols/host.md` "Reliability").
 //! * **Credit.** `output` and `screen` are sent only within the daemon's window; `input` is
 //!   accepted only within the window the engine opened, and its credit returns when its bytes
 //!   are written or when it is dropped. A new connection's input window opens only once no
@@ -33,17 +54,15 @@
 //! * **Budget.** The engine takes pseudoterminal bytes only while nothing reliable waits to be
 //!   sent and unacknowledged messages leave room for one emulator feed
 //!   ([`console_terminal::MAX_PENDING_BYTES`]) within [`HOST_UNACKED_BUDGET`] (spec §10.3: 8
-//!   MB). One feed adds at most that bound plus the output of one library piece
+//!   MB). The bytes of one driver read wait, scanned, until the emulator has taken them; one
+//!   feed adds at most that bound plus the output of one library piece
 //!   (`console_terminal::VtScreen::feed`), so held output stays at 8 MB except for that piece.
 //!   Otherwise the driver stops reading and the program blocks in the OS (spec §6.5). The
 //!   budget counts encoded bytes, and unacknowledged messages are held as the encoded frames
 //!   that are sent (and resent), so the memory they take is what the budget counts.
 //! * **Screens only while watched.** After a (re)connection no `screen` is sent until
-//!   `watch_screen`; the first one after it is a reset carrying the whole screen.
-//!
-//! Only Raw-level kernels are served (spec §4.2): the whole kernel session is one run, handed
-//! over at `launch`; its end is the kernel's exit. Full and Prompt levels (kernel channel,
-//! markers) join in M1.
+//!   `watch_screen`; the first one after it is a reset carrying the whole screen. Screens are
+//!   of the live run only: a Raw run, or a Full run between its start and end markers.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -52,6 +71,7 @@ use bytes::{Bytes, BytesMut};
 use console_domain::env::EnvPath;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
+use console_domain::output::LogicalLine;
 use console_domain::time::Timestamp;
 use console_protocol::Channel;
 use console_protocol::common::error::RemoteError;
@@ -60,16 +80,25 @@ use console_protocol::common::{ConvertError, STREAM_TARGET_LEN, WireId, codec, p
 use console_protocol::frame::HEADER_LEN;
 use console_protocol::host::{
     self, Consumption, CreditError, HOST_UNACKED_BUDGET, HandedRun, HostCommand, HostEvent,
-    HostStatus, InputSequence, ScreenWatch, Submission, Window, pb,
+    HostStatus, InputSequence, OutputStream, ScreenWatch, Submission, Window, pb,
 };
-use console_terminal::{self as vt, Emulator, MAX_PENDING_BYTES, OutputEvent, VtScreen};
+use console_terminal::{
+    self as vt, CONSOLE_OSC, Chunk, Emulator, MAX_PENDING_BYTES, MarkerScanner, OutputEvent,
+    VtScreen,
+};
 use prost::Message;
 
 use crate::convert;
 use crate::input::InputEncoder;
+use crate::osc::{self, Report};
 
 use pb::daemon_message::Body as DaemonBody;
 use pb::host_message::Body as HostBody;
+
+#[path = "engine_full.rs"]
+mod full;
+
+pub use full::KernelChannel;
 
 /// Shortest time between two live-screen updates, in milliseconds *(tunable)*: under heavy
 /// output the screen is sent at most this often (coalesced, spec §5.2, §6.5); a single change
@@ -80,7 +109,12 @@ pub const SCREEN_INTERVAL_MS: u64 = 4;
 /// 150 ms *(tunable)*).
 pub const SYNC_TIMEOUT_MS: u64 = 150;
 
-/// One message for the daemon as a frame of the host protocol, ready to be written as it is: a
+/// Silence after which background output starts a new burst (spec §4.5 rule 2: 2 s
+/// *(tunable)*). It counts only while the engine takes output, so output that waits for a
+/// daemon is never split.
+pub const BACKGROUND_GAP: Duration = Duration::from_secs(2);
+
+/// A message for the daemon as a frame of the host protocol, ready to be written as it is: a
 /// 4-byte length and the protobuf payload (`console_protocol::common::codec`).
 pub type Frame = Bytes;
 
@@ -127,7 +161,8 @@ pub struct WriteCredit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Start the kernel in a pseudoterminal of `size`, contained (spec §6.3), then report
-    /// [`Engine::spawned`] or [`Engine::spawn_failed`].
+    /// [`Engine::spawned`] or [`Engine::spawn_failed`]. A Full-level launch is started with a
+    /// kernel channel when the driver can prepare one (spec §4.3, `console_kernel::plan`).
     Spawn {
         /// What to start.
         launch: LaunchSpec,
@@ -150,6 +185,25 @@ pub enum Action {
     Terminate,
     /// End the kernel forcibly (spec §6.7).
     Kill,
+    /// Write one line (LF included) to the kernel channel (spec §4.3, K-0). Lines are written
+    /// in order; a line for a channel that is gone is dropped.
+    Channel(Vec<u8>),
+    /// K-0 `rebind` (Windows): create a second channel, hand the shell's ends of it to process
+    /// `pid` of the session's containment, not inheritable (`console_pty::Pty::hand_over`),
+    /// read it, and report the names with [`Engine::rebind_ready`] or the failure with
+    /// [`Engine::rebind_failed`]. Later [`Action::Channel`] lines still go to the first channel
+    /// until [`Action::SwitchChannel`].
+    Rebind {
+        /// The kernel's process (from its `hello`).
+        pid: u32,
+    },
+    /// The kernel uses the channel of the last [`Action::Rebind`]: write further lines there
+    /// and close the host's ends of the first one.
+    SwitchChannel,
+    /// Close the host's ends of the kernel channel: the integration did not start in time and
+    /// the session continues at Raw level (spec §4.2). A kernel that starts later finds the
+    /// channel closed.
+    CloseChannel,
 }
 
 /// The daemon broke host protocol 1.0, or refused this host. The driver closes the connection;
@@ -270,6 +324,89 @@ impl Conn {
     }
 }
 
+/// A span of time that passes only while it counts (on the driver's monotonic clock): the
+/// wait for a kernel's hello counts only while the engine takes output, so that a kernel whose
+/// hello waits in the pseudoterminal for a daemon is not given up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Countdown {
+    /// What is left, as of `since` or of the last pause.
+    left: Duration,
+    /// Since when it counts, while it does.
+    since: Option<Duration>,
+}
+
+impl Countdown {
+    fn new(length: Duration) -> Self {
+        Self { left: length, since: None }
+    }
+
+    /// Lets time pass up to `now`: it counts from now on while `counting`, and keeps what is
+    /// left when it stops.
+    fn update(&mut self, now: Duration, counting: bool) {
+        match (self.since, counting) {
+            (None, true) => self.since = Some(now),
+            (Some(since), false) => {
+                self.left = self.left.saturating_sub(now.saturating_sub(since));
+                self.since = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// When it runs out, while it counts.
+    fn deadline(&self) -> Option<Duration> {
+        self.since.map(|since| since + self.left)
+    }
+
+    fn expired(&self, now: Duration) -> bool {
+        self.deadline().is_some_and(|deadline| now >= deadline)
+    }
+}
+
+/// One piece of the scanned pseudoterminal stream, waiting for the emulator (spec §5.2: every
+/// marker takes effect at its exact byte position).
+#[derive(Debug)]
+enum Piece {
+    /// Bytes for the emulator.
+    Vt(Vec<u8>),
+    /// A sequence the scanner took out of the stream here.
+    Marker(vt::Marker),
+}
+
+/// The stream the emulator's lines go to now (spec §4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sink {
+    /// The kernel's start-up output (spec §4.4 item 7).
+    Startup,
+    /// A run's output.
+    Run(RunId),
+    /// Output while no run is in progress: background bursts (spec §4.5 rule 2).
+    Background,
+}
+
+/// How the kernel session runs (spec §4.2).
+enum Mode {
+    /// Not launched, or a Full-level launch whose kernel has not been spawned yet.
+    Unset,
+    /// Raw level: the session is one run, `None` for a kernel whose integration did not come
+    /// up and that has no fallback run (it stays without a level).
+    Raw(Option<RunId>),
+    /// Full level: the kernel channel.
+    Full(Box<full::Full>),
+}
+
+/// What the live run's programs reported for display (spec §5.6): kept per run, sent with the
+/// screen updates when it changed.
+#[derive(Debug, Default)]
+struct Live {
+    title: Option<String>,
+    cwd: Option<EnvPath>,
+    title_changed: bool,
+    cwd_changed: bool,
+    /// The run used the alternate screen (spec §3.5, §5.4).
+    alternate: bool,
+}
+
 /// The live machinery of one kernel session (see the module documentation).
 pub struct Engine<S: VtScreen> {
     kernel_session: KernelSessionId,
@@ -279,19 +416,49 @@ pub struct Engine<S: VtScreen> {
     host_version: String,
     /// The wall clock, as of the last call that passed it: for timestamps only.
     now: Timestamp,
+    /// The driver's monotonic clock as of the last [`Engine::tick`]: for measurements only.
+    mono: Duration,
     // --- the kernel ---------------------------------------------------------------------
     kernel: KernelPhase,
     launched: bool,
-    raw_run: Option<RunId>,
+    /// The level the launch asked for.
+    requested: KernelLevel,
+    /// The run a Full or Prompt kernel becomes if its integration does not come up (the
+    /// launch's `raw_run`, host 1.1); without one it never falls back to Raw level.
+    fallback_run: Option<RunId>,
+    mode: Mode,
+    /// The kernel's working directory as last known: the launch's, then what the kernel
+    /// reported over its channel (validated).
     cwd: Option<EnvPath>,
     size: TerminalSize,
     emulator: Option<Emulator<S>>,
     exit: Option<KernelExit>,
     eof: bool,
-    next_line: u64,
     handed: HandedRun,
     input_order: InputSequence,
     encoder: InputEncoder,
+    hello_timeout: Duration,
+    // --- the pseudoterminal stream ----------------------------------------------------------
+    scanner: MarkerScanner,
+    pending: VecDeque<Piece>,
+    /// Bytes of the first pending piece the emulator has taken.
+    pending_taken: usize,
+    // --- attribution -------------------------------------------------------------------------
+    sink: Sink,
+    /// The index of the next line of the current stream.
+    next_line: u64,
+    /// A clear here marks nothing new (spec §5.3): the last line of the current stream is a
+    /// "cleared here" marker, or a background burst has no line yet.
+    after_marker: bool,
+    /// Background bursts numbered so far.
+    bursts: u64,
+    /// The number of the current burst, once it has a line.
+    burst: Option<u64>,
+    /// Background bytes arrived since the last boundary.
+    burst_open: bool,
+    /// Background bytes arrived since the last tick.
+    background_fed: bool,
+    silence: Countdown,
     // --- reliable messages ----------------------------------------------------------------
     next_seq: u64,
     unacked: VecDeque<Reliable>,
@@ -305,6 +472,7 @@ pub struct Engine<S: VtScreen> {
     /// Input credit of earlier connections whose bytes are not written yet.
     old_input_held: u64,
     // --- live screen (the driver's monotonic clock) -----------------------------------------
+    live: Live,
     screen_dirty: bool,
     last_screen: Option<Duration>,
     sync_since: Option<Duration>,
@@ -338,18 +506,32 @@ impl<S: VtScreen> Engine<S> {
             channel,
             host_version: host_version.into(),
             now: Timestamp(0),
+            mono: Duration::ZERO,
             kernel: KernelPhase::NotLaunched,
             launched: false,
-            raw_run: None,
+            requested: KernelLevel::Raw,
+            fallback_run: None,
+            mode: Mode::Unset,
             cwd: None,
             size: TerminalSize::clamped(80, 24),
             emulator: None,
             exit: None,
             eof: false,
-            next_line: 0,
             handed: HandedRun::new(),
             input_order: InputSequence::default(),
             encoder: InputEncoder::new(),
+            hello_timeout: full::HELLO_TIMEOUT,
+            scanner: MarkerScanner::default().with_extra_osc(osc::EXTRA_OSC),
+            pending: VecDeque::new(),
+            pending_taken: 0,
+            sink: Sink::Startup,
+            next_line: 0,
+            after_marker: false,
+            bursts: 0,
+            burst: None,
+            burst_open: false,
+            background_fed: false,
+            silence: Countdown::new(BACKGROUND_GAP),
             next_seq: 1,
             unacked: VecDeque::new(),
             unacked_bytes: 0,
@@ -358,11 +540,19 @@ impl<S: VtScreen> Engine<S> {
             epoch: 0,
             conn: None,
             old_input_held: 0,
+            live: Live::default(),
             screen_dirty: false,
             last_screen: None,
             sync_since: None,
             actions: VecDeque::new(),
         }
+    }
+
+    /// How long a Full-level kernel has to say hello before the session falls back to Raw level
+    /// (spec §4.2); [`full::HELLO_TIMEOUT`] unless set. It counts only while the engine takes
+    /// output.
+    pub fn set_hello_timeout(&mut self, timeout: Duration) {
+        self.hello_timeout = timeout;
     }
 
     // --- queries ----------------------------------------------------------------------------
@@ -386,6 +576,18 @@ impl<S: VtScreen> Engine<S> {
         self.kernel
     }
 
+    /// The level the session runs at once it is known: the requested one, or Raw after a
+    /// fallback (spec §4.2). `None` before the launch, while a Full-level kernel starts, and for
+    /// one whose integration did not come up without a fallback run.
+    #[must_use]
+    pub fn level(&self) -> Option<KernelLevel> {
+        match &self.mode {
+            Mode::Unset => None,
+            Mode::Raw(run) => run.map(|_| KernelLevel::Raw),
+            Mode::Full(full) => full.is_ready().then_some(KernelLevel::Full),
+        }
+    }
+
     /// Encoded bytes of reliable messages not yet acknowledged (spec §10.3 budget).
     #[must_use]
     pub fn unacked_bytes(&self) -> u64 {
@@ -398,15 +600,22 @@ impl<S: VtScreen> Engine<S> {
         self.emulator.as_ref()
     }
 
+    /// Whether the emulator may take the next piece now: the budget allows it, and no run's
+    /// end waits for the kernel's `finished` (nothing after an end marker is attributed before
+    /// the run's end is reported).
+    fn may_feed(&self) -> bool {
+        self.kernel == KernelPhase::Running
+            && self.emulator.is_some()
+            && self.unsent_bytes == 0
+            && self.unacked_bytes + MAX_PENDING_BYTES as u64 <= HOST_UNACKED_BUDGET
+            && !self.awaiting_finished()
+    }
+
     /// Whether the engine takes pseudoterminal bytes now (see "Budget" in the module
     /// documentation). While it does not, the driver stops reading the pseudoterminal.
     #[must_use]
     pub fn wants_pty_output(&self) -> bool {
-        self.kernel == KernelPhase::Running
-            && !self.eof
-            && self.emulator.is_some()
-            && self.unsent_bytes == 0
-            && self.unacked_bytes + MAX_PENDING_BYTES as u64 <= HOST_UNACKED_BUDGET
+        self.may_feed() && self.pending.is_empty() && !self.eof
     }
 
     /// The session is over: the kernel ended (or was never launched and the daemon ended the
@@ -416,14 +625,37 @@ impl<S: VtScreen> Engine<S> {
         self.kernel == KernelPhase::Ended && self.unacked.is_empty()
     }
 
+    /// The run whose screen is live: a Raw run once named, or a Full run between its start and
+    /// end markers.
+    fn live_run(&self) -> Option<RunId> {
+        match &self.mode {
+            Mode::Unset => None,
+            Mode::Raw(run) => *run,
+            Mode::Full(full) => full.live_run(),
+        }
+    }
+
     /// When [`Engine::tick`] has something to do next, if anything, on the driver's monotonic
     /// clock (see [`Engine::tick`]): a live-screen update that the coalescing interval or a
-    /// synchronized update holds back. A time that has passed (zero, when no screen was sent
-    /// yet) means at once.
+    /// synchronized update holds back, the end of a background burst, or the end of a wait for
+    /// the kernel. A time that has passed (zero, when no screen was sent yet) means at once.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration> {
+        let mut deadlines = vec![self.screen_deadline()];
+        if self.kernel == KernelPhase::Running {
+            if self.burst_open {
+                deadlines.push(self.silence.deadline());
+            }
+            if let Mode::Full(full) = &self.mode {
+                deadlines.extend(full.deadlines());
+            }
+        }
+        deadlines.into_iter().flatten().min()
+    }
+
+    fn screen_deadline(&self) -> Option<Duration> {
         let conn = self.conn.as_ref()?;
-        let run = self.raw_run?;
+        let run = self.live_run()?;
         let pending = self.screen_dirty || conn.needs_full;
         if self.kernel != KernelPhase::Running
             || conn.phase != Phase::Ready
@@ -513,7 +745,7 @@ impl<S: VtScreen> Engine<S> {
             .map(|conn| conn.phase)
             .ok_or(ProtocolError::Unexpected("a message without a connection"))?;
         let body = message.body.ok_or(ProtocolError::Unexpected("a message without a body"))?;
-        match (phase, body) {
+        let result = match (phase, body) {
             (_, DaemonBody::Error(error)) => Err(ProtocolError::Remote(error.into())),
             (Phase::Ack | Phase::Ready, DaemonBody::Credit(credit)) => {
                 if let Some(conn) = self.conn.as_mut() {
@@ -525,13 +757,7 @@ impl<S: VtScreen> Engine<S> {
             (Phase::Ready, DaemonBody::Ack(ack)) => self.later_ack(ack.through_seq),
             (Phase::Ready, DaemonBody::Input(input)) => self.input(input, len),
             (Phase::Ready, DaemonBody::Complete(complete)) => {
-                // This engine runs Raw-level kernels only, which complete nothing (spec §4.2,
-                // §4.8): every question is answered at once.
-                let query = host::CompletionQuery::try_from(complete)?;
-                let reply = host::CompletionReply::unavailable(query.req);
-                if let Some(conn) = self.conn.as_mut() {
-                    conn.control.push_back(unsequenced(HostBody::Completions((&reply).into())));
-                }
+                self.complete(host::CompletionQuery::try_from(complete)?);
                 Ok(())
             }
             (
@@ -545,7 +771,10 @@ impl<S: VtScreen> Engine<S> {
                 | DaemonBody::WatchScreen(_)),
             ) => self.command(HostCommand::try_from(body)?),
             _ => Err(ProtocolError::Unexpected("a daemon message out of turn")),
-        }
+        };
+        // An acknowledgement may have made room in the budget.
+        self.drain();
+        result
     }
 
     fn acked_through(&self) -> u64 {
@@ -589,6 +818,7 @@ impl<S: VtScreen> Engine<S> {
 
     fn input(&mut self, input: pb::Input, len: u64) -> Result<(), ProtocolError> {
         let Some(conn) = self.conn.as_mut() else { return Ok(()) };
+        let epoch = conn.epoch;
         let window = conn
             .input
             .as_mut()
@@ -600,43 +830,60 @@ impl<S: VtScreen> Engine<S> {
             return Err(ProtocolError::Unexpected("input"));
         };
         event.validate().map_err(|_| ProtocolError::Unexpected("an invalid input event"))?;
+        let credit = WriteCredit { epoch, bytes: len };
         match host::input_consumption(&mut self.input_order, &self.handed, run, seq) {
             Consumption::WhenWritten if self.kernel == KernelPhase::Running => {
-                // The modes as of the last byte fed (spec §5.5, ADR-105).
-                let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
-                let bytes = self.encoder.encode(&event, &modes);
-                if bytes.is_empty() {
-                    conn.credit_to_return += window.consumed(len);
-                } else {
-                    let credit = Some(WriteCredit { epoch: conn.epoch, bytes: len });
-                    self.actions.push_back(Action::Write { bytes, credit });
+                let fate = match &mut self.mode {
+                    // Spec §4.4 item 4, K-0: a Full run's live input is written only after its
+                    // start marker; until then it waits here, not as type-ahead.
+                    Mode::Full(kernel) => kernel.input_for(run, event, credit),
+                    _ => full::InputFate::Write(event),
+                };
+                match fate {
+                    full::InputFate::Write(event) => self.write_input(&event, credit),
+                    full::InputFate::Held => {}
+                    full::InputFate::Dropped => self.written(credit),
                 }
             }
-            _ => conn.credit_to_return += window.consumed(len),
+            _ => self.written(credit),
         }
         Ok(())
+    }
+
+    /// Writes an input event with the terminal's modes as of the last byte fed (spec §5.5,
+    /// ADR-105); its credit returns once written, or now if it writes nothing.
+    fn write_input(&mut self, event: &console_domain::input::InputEvent, credit: WriteCredit) {
+        let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
+        let bytes = self.encoder.encode(event, &modes);
+        if bytes.is_empty() {
+            self.written(credit);
+        } else {
+            self.actions.push_back(Action::Write { bytes, credit: Some(credit) });
+        }
     }
 
     fn command(&mut self, command: HostCommand) -> Result<(), ProtocolError> {
         match command {
             HostCommand::Launch { launch, size, raw_run } => self.launch(launch, size, raw_run),
-            HostCommand::SubmitRun { run, .. } => {
-                // A repetition of the run handed over last is ignored (spec §3.6 "No hidden
-                // replay"); a Raw-level kernel takes no other run.
-                let mut probe = self.handed;
-                match probe.submit(run) {
-                    Ok(Submission::AlreadyHandedOver) => Ok(()),
-                    _ => Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel")),
-                }
-            }
+            HostCommand::SubmitRun { run, text } => self.submit_run(run, &text),
             HostCommand::Input { .. } => Err(ProtocolError::Unexpected("input")),
             HostCommand::Resize(size) => {
                 self.resize(size);
                 Ok(())
             }
             HostCommand::Interrupt(run) => {
-                if self.kernel == KernelPhase::Running && self.handed.in_progress() == Some(run) {
-                    self.actions.push_back(Action::Interrupt);
+                if self.kernel == KernelPhase::Running {
+                    match &mut self.mode {
+                        Mode::Raw(Some(raw)) if *raw == run => {
+                            self.actions.push_back(Action::Interrupt);
+                        }
+                        Mode::Full(full) => match full.interrupt(run) {
+                            full::InterruptFate::Write => self.actions.push_back(Action::Interrupt),
+                            full::InterruptFate::Withdraw => self.withdraw(),
+                            full::InterruptFate::Held | full::InterruptFate::Ignored => {}
+                        },
+                        _ => {}
+                    }
                 }
                 Ok(())
             }
@@ -649,10 +896,11 @@ impl<S: VtScreen> Engine<S> {
                 Ok(())
             }
             HostCommand::WatchScreen { run, watch } => {
+                let live = self.live_run();
                 if let Some(conn) = self.conn.as_mut() {
                     conn.watch.watch(run, watch);
-                    let watched = self.raw_run.is_some_and(|raw| conn.watch.may_send(raw));
-                    if !watched || (watch && self.raw_run == Some(run)) {
+                    let watched = live.is_some_and(|live| conn.watch.may_send(live));
+                    if !watched || (watch && live == Some(run)) {
                         // Parts of an earlier update are superseded: by nothing, or by the
                         // reset that a new watch starts with (spec §7.4 kind 3).
                         conn.screen_parts.clear();
@@ -662,6 +910,41 @@ impl<S: VtScreen> Engine<S> {
                 Ok(())
             }
         }
+    }
+
+    /// `submit_run` (spec §3.6, §4.4; host.md "Resume after a daemon restart"): a repetition of
+    /// the run handed over last is ignored (also the fallback run, which the host started
+    /// itself); a Full kernel gets it over its channel; a Raw-level kernel takes none.
+    fn submit_run(&mut self, run: RunId, text: &str) -> Result<(), ProtocolError> {
+        let mut probe = self.handed;
+        if probe.submit(run) == Ok(Submission::AlreadyHandedOver) {
+            return Ok(());
+        }
+        if self.kernel == KernelPhase::Ended {
+            tracing::debug!(%run, "submit_run after the kernel ended; ignored");
+            return Ok(());
+        }
+        match &self.mode {
+            Mode::Raw(_) => Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel")),
+            Mode::Unset => Err(ProtocolError::Unexpected("submit_run before the kernel is ready")),
+            Mode::Full(_) => self.submit_full(run, text),
+        }
+    }
+
+    /// The kernel fell back to Raw level (spec §4.2; host.md "Fallback to Raw level"): it is its
+    /// fallback run from now on, which starts at once, with the screen as it is (it shows what
+    /// the shell waits for); everything from here on is its output.
+    fn start_fallback_run(&mut self, run: RunId) {
+        // Nothing was handed over before (the kernel never was ready), so this executes.
+        let _ = self.handed.submit(run);
+        self.mode = Mode::Raw(Some(run));
+        self.set_sink(Sink::Run(run));
+        self.screen_starts();
+        self.screen_dirty = true;
+        let cwd = self.cwd.clone();
+        // Nothing was typed ahead of it that a kernel discarded.
+        let at = self.now;
+        self.push_event(&HostEvent::RunStarted { run, at, cwd, type_ahead_discarded: 0 });
     }
 
     fn launch(
@@ -675,24 +958,32 @@ impl<S: VtScreen> Engine<S> {
         }
         self.launched = true;
         self.size = size;
-        let run = match (launch.level, raw_run) {
-            (KernelLevel::Raw, Some(run)) => run,
-            (level, _) => {
-                tracing::warn!(?level, "only Raw-level kernels are served by this host");
-                self.kernel = KernelPhase::Ended;
-                self.push_event(&HostEvent::SpawnFailed(FailureReason::Other));
-                return Ok(());
+        self.requested = launch.level;
+        match (launch.level, raw_run) {
+            (KernelLevel::Raw, Some(run)) => {
+                // Nothing was handed over before the first launch, so this executes.
+                let _ = self.handed.submit(run);
+                self.mode = Mode::Raw(Some(run));
+                self.sink = Sink::Run(run);
             }
-        };
-        // Nothing was handed over before the first launch, so this executes.
-        let _ = self.handed.submit(run);
-        self.raw_run = Some(run);
+            // The conversion of `launch` guarantees a run for a Raw-level kernel.
+            (KernelLevel::Raw, None) => {
+                return Err(ProtocolError::Unexpected("a Raw-level launch without its run"));
+            }
+            (KernelLevel::Full | KernelLevel::Prompt, fallback_run) => {
+                self.fallback_run = fallback_run;
+                self.mode = Mode::Unset;
+                self.sink = Sink::Startup;
+            }
+        }
         match Emulator::new(size.cols(), size.rows(), vt::ScreenOptions::default()) {
             Ok(emulator) => self.emulator = Some(emulator),
             Err(error) => {
                 tracing::warn!(%error, "the emulator could not be created");
                 self.kernel = KernelPhase::Ended;
-                self.handed.finished(run);
+                if let Mode::Raw(Some(run)) = self.mode {
+                    self.handed.finished(run);
+                }
                 self.push_event(&HostEvent::SpawnFailed(FailureReason::Other));
                 return Ok(());
             }
@@ -825,17 +1116,31 @@ impl<S: VtScreen> Engine<S> {
 
     // --- the kernel -------------------------------------------------------------------------
 
-    /// The kernel of [`Action::Spawn`] runs: its run started (spec §6.6).
-    pub fn spawned(&mut self, now: Timestamp) {
+    /// The kernel of [`Action::Spawn`] runs (spec §6.6). `channel` says how its kernel channel
+    /// was set up: `None` for a Raw-level launch, and for a Full-level one the driver could not
+    /// give a channel (no bootstrap plan for the program, spec §4.2: the session then falls back
+    /// to Raw level).
+    pub fn spawned(&mut self, now: Timestamp, channel: Option<KernelChannel>) {
         self.now = now;
         if self.kernel != KernelPhase::Spawning {
             return;
         }
         self.kernel = KernelPhase::Running;
-        if let Some(run) = self.raw_run {
-            let cwd = self.cwd.clone();
-            // A Raw-level kernel's one run follows no other: nothing was typed ahead of it.
-            self.push_event(&HostEvent::RunStarted { run, at: now, cwd, type_ahead_discarded: 0 });
+        match self.mode {
+            Mode::Raw(Some(run)) => {
+                let cwd = self.cwd.clone();
+                // A Raw-level kernel's one run follows no other: nothing was typed ahead of it.
+                self.push_event(&HostEvent::RunStarted {
+                    run,
+                    at: now,
+                    cwd,
+                    type_ahead_discarded: 0,
+                });
+            }
+            _ => match (self.requested, channel) {
+                (KernelLevel::Full, Some(channel)) => self.start_full(channel),
+                _ => self.fall_back("the kernel was started without its integration"),
+            },
         }
     }
 
@@ -847,41 +1152,66 @@ impl<S: VtScreen> Engine<S> {
         }
         self.kernel = KernelPhase::Ended;
         self.emulator = None;
-        if let Some(run) = self.raw_run {
+        if let Mode::Raw(Some(run)) = self.mode {
             self.handed.finished(run);
         }
         self.push_event(&HostEvent::SpawnFailed(reason));
     }
 
-    /// Feeds the next pseudoterminal bytes, in order, and returns how many were taken; the
-    /// driver offers the rest again once [`Engine::wants_pty_output`] allows. Takes nothing
-    /// while that is false.
+    /// The pseudoterminal transport's own start-up sequences, which came before the program's
+    /// first byte (`console_pty::PtyReader::take_startup_noise`; ConPTY's `CSI 1 t`, `CSI c`,
+    /// `CSI ? 1004 h`, `CSI ? 9001 h`). They reach the emulator first, so that the modes they set
+    /// are in effect (focus reports, win32-input-mode: ADR-105, ADR-111) and their device
+    /// attributes query is answered at once (ADR-111: unanswered, the console host takes the
+    /// program's first answer for its own); they never become output of any stream (spec §5.8
+    /// item 3).
+    pub fn transport_start(&mut self, bytes: &[u8]) {
+        let Some(emulator) = self.emulator.as_mut() else { return };
+        emulator.feed_all(bytes);
+        let replies = emulator.take_replies();
+        drop(emulator.take_output());
+        if !replies.is_empty() && self.kernel == KernelPhase::Running {
+            self.actions.push_back(Action::Write { bytes: replies, credit: None });
+        }
+    }
+
+    /// Feeds the next pseudoterminal bytes, in order, and returns how many were taken: all of
+    /// them, or none while [`Engine::wants_pty_output`] is false. Taken bytes are scanned at
+    /// once and reach the emulator as the budget allows.
     pub fn pty_output(&mut self, bytes: &[u8], now: Timestamp) -> usize {
         self.now = now;
         if bytes.is_empty() || !self.wants_pty_output() {
             return 0;
         }
-        let Some(emulator) = self.emulator.as_mut() else { return 0 };
-        let used = emulator.feed(bytes);
-        self.collect();
-        self.screen_dirty = true;
-        used
+        let (scanner, pending) = (&mut self.scanner, &mut self.pending);
+        for chunk in scanner.feed(bytes) {
+            match chunk {
+                Chunk::Vt(vt) => match pending.back_mut() {
+                    Some(Piece::Vt(last)) => last.extend_from_slice(vt),
+                    _ => pending.push_back(Piece::Vt(vt.to_vec())),
+                },
+                Chunk::Marker(marker) => pending.push_back(Piece::Marker(marker)),
+            }
+        }
+        self.drain();
+        bytes.len()
     }
 
-    /// The pseudoterminal's output ended: the lines still on the screen become output (spec
-    /// §5.3 "When the run ends").
+    /// The pseudoterminal's output ended: what is still pending reaches the emulator, and the
+    /// lines still on the screen become output of the current stream once the kernel's exit is
+    /// known too (spec §5.3 "When the run ends").
     pub fn pty_closed(&mut self, now: Timestamp) {
         self.now = now;
         if self.eof {
             return;
         }
         self.eof = true;
-        if let Some(emulator) = self.emulator.as_mut() {
-            let events = emulator.finish_run();
-            drop(emulator.take_replies());
-            self.push_lines(events);
+        // An unterminated sequence at the very end is terminal data (no byte is lost).
+        let tail = self.scanner.finish();
+        if !tail.vt.is_empty() {
+            self.pending.push_back(Piece::Vt(tail.vt));
         }
-        self.maybe_end();
+        self.drain();
     }
 
     /// The kernel process ended with `exit` (spec §6.6 `Ended`). The session ends once its
@@ -892,18 +1222,109 @@ impl<S: VtScreen> Engine<S> {
         self.maybe_end();
     }
 
+    /// Ends the session once the kernel exited, its output ended, and every piece of it was
+    /// taken: the rows on the screen are the last lines of the current stream, a run without its
+    /// end marker ends Interrupted (spec §4.5 rule 3), then `kernel_exited`.
     fn maybe_end(&mut self) {
-        if self.kernel != KernelPhase::Running || !self.eof {
+        if self.kernel != KernelPhase::Running || !self.eof || !self.pending.is_empty() {
             return;
         }
         let Some(exit) = self.exit else { return };
+        if let Some(emulator) = self.emulator.as_mut() {
+            if matches!(self.sink, Sink::Run(_)) && emulator.modes().alt_screen {
+                self.live.alternate = true;
+            }
+            let events = emulator.finish_run();
+            drop(emulator.take_replies());
+            self.push_lines(events);
+        }
         self.kernel = KernelPhase::Ended;
-        if let Some(run) = self.raw_run {
-            self.handed.finished(run);
+        match &mut self.mode {
+            Mode::Raw(Some(run)) => {
+                let run = *run;
+                self.handed.finished(run);
+            }
+            Mode::Full(_) => self.end_full_run_at_exit(),
+            Mode::Raw(None) | Mode::Unset => {}
         }
         self.emulator = None;
         let at = self.now;
         self.push_event(&HostEvent::KernelExited { exit, at });
+    }
+
+    /// Takes the pending pieces as far as the budget allows: bytes into the emulator, markers
+    /// at their position.
+    fn drain(&mut self) {
+        while self.may_feed() {
+            let Some(front) = self.pending.front() else { break };
+            if let Piece::Vt(bytes) = front {
+                let len = bytes.len();
+                let Some(emulator) = self.emulator.as_mut() else { break };
+                let used = emulator.feed(&bytes[self.pending_taken..]);
+                self.pending_taken += used;
+                if self.pending_taken >= len {
+                    self.pending.pop_front();
+                    self.pending_taken = 0;
+                }
+                match self.sink {
+                    Sink::Run(_) if emulator.modes().alt_screen => self.live.alternate = true,
+                    Sink::Background => {
+                        self.burst_open = true;
+                        self.background_fed = true;
+                    }
+                    _ => {}
+                }
+                self.collect();
+                self.screen_dirty = true;
+            } else if let Some(Piece::Marker(marker)) = self.pending.pop_front() {
+                self.marker(marker);
+            }
+        }
+        self.maybe_end();
+    }
+
+    /// A sequence the scanner took out, at its position (spec §5.6).
+    fn marker(&mut self, marker: vt::Marker) {
+        match marker {
+            vt::Marker::Osc { number: CONSOLE_OSC, payload } => self.kernel_marker(&payload),
+            vt::Marker::Osc7 { uri } => {
+                if let Some(cwd) = osc::osc7_cwd(&uri) {
+                    self.report(Report::Cwd(cwd));
+                }
+            }
+            vt::Marker::Osc { number, payload } => {
+                if let Some(report) = osc::report(number, &payload) {
+                    self.report(report);
+                }
+            }
+            // OSC 133 never makes boundaries of a session's runs (spec §4.3, §4.10); kitty
+            // graphics are P1 (§9.4).
+            vt::Marker::Osc133 { .. } | vt::Marker::Apc { .. } => {
+                tracing::trace!("a sequence Console does not use yet was removed");
+            }
+            vt::Marker::Oversized { dropped, .. } => {
+                tracing::debug!(dropped, "an oversized sequence was removed");
+            }
+        }
+    }
+
+    /// A title or directory a program reported: it belongs to the live run's display (spec
+    /// §4.10, §5.6); outside a run nobody shows it.
+    fn report(&mut self, report: Report) {
+        if self.live_run().is_none() {
+            return;
+        }
+        match report {
+            Report::Title(title) => {
+                self.live.title = Some(title);
+                self.live.title_changed = true;
+            }
+            Report::Cwd(cwd) => {
+                self.live.cwd = Some(cwd);
+                self.live.cwd_changed = true;
+            }
+        }
+        self.screen_dirty = true;
     }
 
     /// Takes what the emulator produced: lines into reliable messages, replies into a write.
@@ -917,55 +1338,144 @@ impl<S: VtScreen> Engine<S> {
         self.push_lines(events);
     }
 
+    /// A boundary in the stream (spec §5.3): the rows still on the screen are the last lines
+    /// of the current stream, and the screen is cleared for the next one, modes kept.
+    fn boundary(&mut self, next: Sink) {
+        let events = self.finish_screen();
+        self.push_lines(events);
+        self.set_sink(next);
+    }
+
+    /// The rest of the screen as output, the screen cleared (`Emulator::finish_run`).
+    fn finish_screen(&mut self) -> Vec<OutputEvent> {
+        let Some(emulator) = self.emulator.as_mut() else { return Vec::new() };
+        let events = emulator.finish_run();
+        let replies = emulator.take_replies();
+        if !replies.is_empty() && self.kernel == KernelPhase::Running {
+            self.actions.push_back(Action::Write { bytes: replies, credit: None });
+        }
+        events
+    }
+
+    /// Lines from now on go to `sink`, from its first line; a background burst ends.
+    fn set_sink(&mut self, sink: Sink) {
+        self.sink = sink;
+        self.next_line = 0;
+        self.after_marker = matches!(sink, Sink::Background);
+        self.burst = None;
+        self.burst_open = false;
+        self.background_fed = false;
+    }
+
     /// Puts lines into `output` messages of about [`STREAM_TARGET_LEN`] bytes, with consecutive
-    /// line indexes (spec §7.2, §7.4 kind 2).
+    /// line indexes, in the current stream (spec §4.5, §7.2, §7.4 kind 2). A background burst
+    /// gets its number with its first line.
+    ///
+    /// A clear of the display or the scrollback (spec §5.3) becomes a "cleared here" marker
+    /// line at its position; consecutive clears with no line between them are one marker. At
+    /// the start of a run or of the start-up output it says that rows were erased before they
+    /// became output; before the first line of a background burst it marks nothing (a burst of
+    /// a clear alone would be noise).
     fn push_lines(&mut self, events: Vec<OutputEvent>) {
-        let Some(run) = self.raw_run else { return };
+        let mut lines = Vec::new();
+        for event in events {
+            match event {
+                OutputEvent::Line(line) => {
+                    lines.extend(convert::segments(&line));
+                    self.after_marker = false;
+                }
+                OutputEvent::Cleared if !self.after_marker => {
+                    lines.push(LogicalLine::cleared());
+                    self.after_marker = true;
+                }
+                OutputEvent::Cleared => {}
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let stream = match self.sink {
+            Sink::Startup => OutputStream::Startup,
+            Sink::Run(run) => OutputStream::Run(run),
+            Sink::Background => {
+                let burst = match self.burst {
+                    Some(burst) => burst,
+                    None => {
+                        self.bursts += 1;
+                        self.burst = Some(self.bursts);
+                        self.bursts
+                    }
+                };
+                OutputStream::Background(burst)
+            }
+        };
         let mut batch: Vec<common_pb::Line> = Vec::new();
         let mut batch_len = 0usize;
         let mut first = self.next_line;
-        for event in events {
-            let OutputEvent::Line(line) = event else {
-                // Host protocol 1.0 has no "cleared here" marker yet (spec §5.3).
-                tracing::trace!("a clear of the screen is not carried by host protocol 1.0");
-                continue;
-            };
-            for segment in convert::segments(&line) {
-                let wire = common_pb::Line::from(&segment);
-                // The line, its field tag, and its length prefix.
-                let len = wire.encoded_len() + 4;
-                if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
-                    self.push_output(run, first, std::mem::take(&mut batch));
-                    first = self.next_line;
-                    batch_len = 0;
-                }
-                batch.push(wire);
-                batch_len += len;
-                self.next_line += 1;
+        for line in &lines {
+            let wire = common_pb::Line::from(line);
+            // The line, its field tag, and its length prefix.
+            let len = wire.encoded_len() + 4;
+            if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
+                self.push_output(stream, first, std::mem::take(&mut batch));
+                first = self.next_line;
+                batch_len = 0;
             }
+            batch.push(wire);
+            batch_len += len;
+            self.next_line += 1;
         }
         if !batch.is_empty() {
-            self.push_output(run, first, batch);
+            self.push_output(stream, first, batch);
         }
     }
 
-    fn push_output(&mut self, run: RunId, first_line: u64, lines: Vec<common_pb::Line>) {
+    fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: Vec<common_pb::Line>) {
         use pb::output_stream::Stream;
-        let stream = Some(pb::OutputStream { stream: Some(Stream::Run(run.to_wire())) });
+        let stream = match stream {
+            OutputStream::Run(run) => Stream::Run(run.to_wire()),
+            OutputStream::Startup => Stream::Startup(true),
+            OutputStream::Background(burst) => Stream::BackgroundBurst(burst),
+        };
+        let stream = Some(pb::OutputStream { stream: Some(stream) });
         let at_ms = self.now.0;
         self.push_reliable(HostBody::Output(pb::OutputLines { stream, first_line, lines, at_ms }));
     }
 
-    // --- the live screen --------------------------------------------------------------------
+    // --- timers and the live screen -----------------------------------------------------------
 
-    /// Lets time pass: produces the next live-screen update when one is due (see
+    /// Lets time pass: takes pending output the budget now allows, ends a background burst
+    /// after [`BACKGROUND_GAP`] of silence, gives up on a kernel that did not start in time,
+    /// and produces the next live-screen update when one is due (see
     /// [`Engine::next_deadline`]).
     ///
     /// `now` is the driver's monotonic clock: the time since an origin of its choice, which it
     /// keeps for the engine's life (the session host: its start). It is not the wall clock, so
-    /// that a change of the wall clock neither holds nor hurries a screen update (spec §5.3).
+    /// that a change of the wall clock neither holds nor hurries anything (spec §5.3).
     pub fn tick(&mut self, now: Duration) {
-        let Some(run) = self.raw_run else { return };
+        self.mono = now;
+        self.drain();
+        if self.kernel == KernelPhase::Running {
+            let taking = self.wants_pty_output();
+            if self.background_fed {
+                self.background_fed = false;
+                self.silence = Countdown::new(BACKGROUND_GAP);
+            }
+            if self.burst_open {
+                self.silence.update(now, taking);
+                if self.silence.expired(now) {
+                    // The burst ends; the next background byte starts a new one.
+                    self.boundary(Sink::Background);
+                }
+            }
+            self.full_timers(now, taking);
+            self.drain();
+        }
+        self.screen_tick(now);
+    }
+
+    fn screen_tick(&mut self, now: Duration) {
+        let Some(run) = self.live_run() else { return };
         if self.kernel != KernelPhase::Running {
             return;
         }
@@ -992,6 +1502,7 @@ impl<S: VtScreen> Engine<S> {
             emulator.end_synchronized_update();
         }
         self.sync_since = None;
+        let live = &mut self.live;
         let update = if conn.needs_full {
             let (cols, rows) = emulator.size();
             let full = vt::ScreenUpdate {
@@ -1008,13 +1519,24 @@ impl<S: VtScreen> Engine<S> {
         } else {
             match emulator.take_screen_update() {
                 Some(update) => update,
+                // Only the title or the directory changed.
+                None if live.title_changed || live.cwd_changed => vt::ScreenUpdate {
+                    size: emulator.size(),
+                    full: false,
+                    rows: Vec::new(),
+                    cursor: emulator.cursor(),
+                    modes: emulator.modes(),
+                },
                 None => {
                     self.screen_dirty = false;
                     return;
                 }
             }
         };
-        let domain = convert::screen_update(run, self.size, &update);
+        let title = (update.full || live.title_changed).then(|| live.title.clone()).flatten();
+        let cwd = (update.full || live.cwd_changed).then(|| live.cwd.clone()).flatten();
+        (live.title_changed, live.cwd_changed) = (false, false);
+        let domain = convert::screen_update(run, self.size, &update, title, cwd);
         for part in convert::screen_parts(&domain) {
             conn.screen_parts.push_back(frame(&host_message(HostBody::Screen(part))));
         }
@@ -1022,8 +1544,31 @@ impl<S: VtScreen> Engine<S> {
         self.screen_dirty = false;
         self.last_screen = Some(now);
     }
+
+    /// A run's screen is no longer live: parts of an update not sent yet are dropped (the run's
+    /// output is what counts now).
+    fn screen_ends(&mut self) {
+        if let Some(conn) = self.conn.as_mut() {
+            conn.screen_parts.clear();
+        }
+        self.screen_dirty = false;
+        self.sync_since = None;
+    }
+
+    /// A new run's screen is live: the first update for it is a reset.
+    fn screen_starts(&mut self) {
+        self.live = Live::default();
+        if let Some(conn) = self.conn.as_mut() {
+            conn.screen_parts.clear();
+            conn.needs_full = true;
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine_full_tests.rs"]
+mod full_tests;

@@ -8,14 +8,20 @@
 # never read from the terminal for it. The widget writes the start marker just before it
 # accepts the line (ZLE's display of that line is the first output of the run); the last
 # precmd function writes the end marker with the status. The prompt is kept empty. Ctrl-C ends
-# the command; zsh goes back to its read loop, and the widget waits for the next Run.
+# the command; zsh goes back to its read loop, and the widget waits for the next Run. When the
+# channel ends (the host gave up on the kernel and runs the session at Raw level, spec 4.2),
+# the widget puts the user's prompt, hooks, widgets, and options back and returns: from then
+# on zsh is an ordinary interactive zsh (__ck_release).
 
 __ck_chain .zshrc
 
 if [[ -n $__ck_hello_token ]]; then
-  # One line to the host.
+  # One line to the host. A channel the host has closed takes nothing (SIGPIPE is ignored
+  # here); the read that follows finds its end.
   __ck_send() {
-    print -r -u $__ck_out -- "$1"
+    setopt localoptions localtraps
+    trap '' PIPE
+    print -r -u $__ck_out -- "$1" 2>/dev/null
   }
 
   # REPLY: $1 as a text field, with the bytes percent-encoded that the framing needs encoded.
@@ -160,8 +166,46 @@ if [[ -n $__ck_hello_token ]]; then
           ;;
       esac
     done
-    # The channel has ended: the host is gone.
-    exit 0
+    # The channel has ended: the host gave up on the kernel, or is gone.
+    __ck_release
+  }
+
+  # Makes zsh an ordinary interactive zsh again, from within the zle-line-init widget: the
+  # channel's descriptors close, the user's prompts, hooks, widgets, and parameters come back,
+  # and the prompt is drawn; ZLE then reads the line from the terminal. Options changed here
+  # would be undone when the widget returns (localoptions): the first precmd puts them back.
+  __ck_release() {
+    exec {__ck_in}<&- {__ck_out}>&-
+    precmd_functions=(__ck_options_back ${precmd_functions:#(__ck_precmd|__ck_histverify_back)})
+    preexec_functions=(${preexec_functions:#__ck_preexec})
+    PS1=$__ck_user_ps1 PS2=$__ck_user_ps2 RPS1=$__ck_user_rps1
+    if (( ${+__ck_user_eol_mark} )); then PROMPT_EOL_MARK=$__ck_user_eol_mark; else unset PROMPT_EOL_MARK; fi
+    if (( ${+__ck_user_bracketed_paste} )); then zle_bracketed_paste=("${__ck_user_bracketed_paste[@]}"); fi
+    if [[ -n $__ck_user_line_finish ]]; then
+      zle -A $__ck_user_line_finish zle-line-finish
+    else
+      zle -N zle-line-finish __ck_released_widget
+    fi
+    if [[ -n ${widgets[__ck_user_zle_line_init]-} ]]; then
+      zle -A __ck_user_zle_line_init zle-line-init
+      zle __ck_user_zle_line_init
+    else
+      zle -N zle-line-init __ck_released_widget
+    fi
+    zle reset-prompt
+  }
+
+  # What a widget the user did not have does once the kernel has let go: nothing.
+  __ck_released_widget() {
+    :
+  }
+
+  # The first precmd after __ck_release: the options the kernel changed, as the user had them.
+  __ck_options_back() {
+    precmd_functions=(${precmd_functions:#__ck_options_back})
+    __ck_histverify_back
+    if [[ -n $__ck_user_promptsp ]]; then setopt PROMPT_SP; fi
+    if [[ -n $__ck_user_promptcr ]]; then setopt PROMPT_CR; fi
   }
 
   # The run's own output starts here, after ZLE's display of the accepted line (k0 output
@@ -211,6 +255,14 @@ if [[ -n $__ck_hello_token ]]; then
   zmodload zsh/zleparameter 2>/dev/null
   precmd_functions=(__ck_histverify_back ${precmd_functions:#(__ck_precmd|__ck_histverify_back)} __ck_precmd)
   preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
+  # What the kernel changes, as the user's files left it, for __ck_release.
+  __ck_user_ps1=$PS1 __ck_user_ps2=$PS2 __ck_user_rps1=${RPS1-}
+  __ck_user_promptsp= __ck_user_promptcr=
+  if [[ -o PROMPT_SP ]]; then __ck_user_promptsp=1; fi
+  if [[ -o PROMPT_CR ]]; then __ck_user_promptcr=1; fi
+  if (( ${+PROMPT_EOL_MARK} )); then __ck_user_eol_mark=$PROMPT_EOL_MARK; fi
+  if (( ${+zle_bracketed_paste} )); then __ck_user_bracketed_paste=("${zle_bracketed_paste[@]}"); fi
+  if [[ -n ${widgets[zle-line-init]-} ]]; then zle -A zle-line-init __ck_user_zle_line_init; fi
   zle -N zle-line-init __ck_line_init
   __ck_histverify=
   __ck_take_line_finish

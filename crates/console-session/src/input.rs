@@ -318,7 +318,7 @@ mod tests {
                 }
                 while let Some(action) = self.engine.poll_action() {
                     match action {
-                        Action::Spawn { .. } => self.engine.spawned(AT),
+                        Action::Spawn { .. } => self.engine.spawned(AT, None),
                         Action::Write { bytes, credit } => {
                             self.written.extend_from_slice(&bytes);
                             if let Some(credit) = credit {
