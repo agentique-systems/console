@@ -12,27 +12,37 @@
 //! `console-kernel`: the client's request, the daemon's store thread and kernel manager, the host
 //! hop, and the delta back to the subscriber.
 //!
-//! ```text
-//! cargo xtask bench --os windows --metric M-05.e2e
-//! ```
-// The harness has more than this benchmark uses.
-#![allow(missing_docs)]
+//! # Why a test target
+//!
+//! Session hosts are started detached from the daemon's job (spec §6.3). Inside `cargo bench`'s
+//! job object Windows refuses that, so this measurement runs as a test of `cargo nextest`
+//! (`remote run --direct-nextest`), which `cargo xtask bench` starts after the `cargo bench`
+//! targets. The driver is `console_benchmarks::suite`'s, so results, baselines, and the
+//! 10 % gate are those of every other metric; its arguments come from `CONSOLE_BENCH_ARGS`
+//! (`;`-separated, set by `cargo xtask bench`). Without it the scenarios only say that they were not run.
 
 use std::collections::BTreeMap;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, ensure};
 use console_benchmarks::suite::{self, Ctx, Group, slowdown, spin};
 use console_benchmarks::{BenchResult, Direction, Statistic, Summary};
-use console_domain::kernel::{KernelLevel, KernelState};
+use console_domain::kernel::{KernelLevel, KernelState, LaunchSpec};
+use console_domain::run::RunStatus;
 use console_integration_tests::follower::Follower;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
-use console_integration_tests::notebook::{HostsGuard, kernel_sessions, seed, start_kernel};
+use console_integration_tests::notebook::{
+    HostsGuard, Request, kernel_sessions, seed, start_kernel,
+};
+use console_integration_tests::runner::{self, Scenario};
+use console_protocol::client::pb;
+use console_protocol::common::WireId;
 use console_protocol::common::handshake::ClientKind;
 
 /// Untimed runs, timed runs per repeat, and repeats: fixed, never calibrated.
 const WARMUP: usize = 10;
-const SAMPLES: usize = 60;
+const SAMPLES: usize = 40;
 const REPEATS: usize = 3;
 
 /// A shell: the metric, its profile, its name, and the command that prints one word.
@@ -65,38 +75,18 @@ const SHELLS: [Shell; 3] = [
 ];
 
 /// The launch the first run gives the detected profile `id`, when this machine has it.
-fn launch_of(id: &str) -> Option<console_domain::kernel::LaunchSpec> {
+fn launch_of(id: &str) -> Option<LaunchSpec> {
     let detection = console_platform::profiles::detect();
     let detected = detection.profiles.iter().find(|p| p.id == id)?;
     let profile = consoled::notebook::first_run::profile_of(detected)?;
     (profile.launch.level != KernelLevel::Raw).then_some(profile.launch)
 }
 
-fn metrics() -> Vec<&'static str> {
-    if !cfg!(windows) {
-        return Vec::new();
-    }
-    SHELLS.iter().filter(|s| launch_of(s.profile).is_some()).map(|s| s.metric).collect()
-}
-
-/// Builds the daemon and the session host beside this binary when they are not there: a bench
-/// target does not build the binaries of other packages.
-fn ensure_binaries() -> Result<(), String> {
-    if console_integration_tests::harness::consoled_program().is_ok()
-        && std::env::current_exe().is_ok_and(|exe| {
-            exe.parent().and_then(|dir| dir.parent()).is_some_and(|dir| {
-                dir.join(format!("console-host{}", std::env::consts::EXE_SUFFIX)).is_file()
-            })
-        })
-    {
-        return Ok(());
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = Command::new(cargo)
-        .args(["build", "--profile", "bench", "-p", "consoled", "-p", "console-host"])
-        .status()
-        .map_err(|e| format!("building the daemon and the session host: {e}"))?;
-    if status.success() { Ok(()) } else { Err("building the daemon and the host failed".into()) }
+fn idle(follower: &Follower, kernel: console_domain::ids::KernelSessionId) -> bool {
+    wait_until(STEP, || {
+        kernel_sessions(follower.client())
+            .is_ok_and(|all| all.iter().any(|k| k.id == kernel && k.state == KernelState::Idle))
+    })
 }
 
 fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
@@ -106,33 +96,27 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
     let slow = slowdown(shell.metric);
     let mut harness = DaemonHarness::without_daemon("m05e2e").map_err(|e| format!("{e:#}"))?;
     let hosts = HostsGuard::new(&harness);
-    let seeded = seed(&harness, launch).map_err(|e| format!("{e:#}"))?;
     let outcome = (|| -> anyhow::Result<Vec<Summary>> {
+        let seeded = seed(&harness, launch)?;
         let client = harness.restart()?;
         let info = start_kernel(&client, seeded.surface)?;
-        let ready = wait_until(Duration::from_secs(120), || {
+        let mut follower = Follower::new(harness.client(ClientKind::Gui)?);
+        let ready = wait_until(Duration::from_secs(90), || {
             kernel_sessions(&client).is_ok_and(|all| {
                 all.iter().any(|k| k.id == info.id && k.state == KernelState::Idle)
             })
         });
-        anyhow::ensure!(ready, "the kernel did not become idle");
-        let gui = harness.client(ClientKind::Gui)?;
-        let mut follower = Follower::new(gui);
+        ensure!(ready, "the kernel did not become idle");
         follower.subscribe(seeded.document)?;
         let mut one = |timed: bool| -> anyhow::Result<f64> {
             let began = Instant::now();
             let run = follower.client().submit_command(seeded.document, shell.command)?.id;
             follower.until("the run to start", STEP, |f| {
-                f.status(run).is_some_and(|s| s != console_domain::run::RunStatus::Queued)
+                f.status(run).is_some_and(|s| s != RunStatus::Queued)
             })?;
             let mut elapsed = began.elapsed();
             follower.finished(run, STEP)?;
-            let idle = wait_until(STEP, || {
-                kernel_sessions(follower.client()).is_ok_and(|all| {
-                    all.iter().any(|k| k.id == info.id && k.state == KernelState::Idle)
-                })
-            });
-            anyhow::ensure!(idle, "the kernel did not return to idle");
+            ensure!(idle(&follower, info.id), "the kernel did not return to idle");
             if timed && let Some(extra) = slow {
                 spin(extra);
                 elapsed += Duration::from_nanos(extra);
@@ -150,10 +134,8 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             }
             repeats.push(Summary::from_values(&ns));
         }
-        let end = console_protocol::client::pb::EndKernel {
-            kernel_session: console_protocol::common::WireId::to_wire(info.id),
-        };
-        let _ = client.request(console_integration_tests::notebook::Request::EndKernel(end));
+        let end = pb::EndKernel { kernel_session: info.id.to_wire() };
+        let _ = client.request(Request::EndKernel(end));
         Ok(repeats)
     })();
     if harness.daemon_running() {
@@ -196,16 +178,69 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
     ))
 }
 
-fn run(ctx: &Ctx<'_>) -> Result<Vec<BenchResult>, String> {
-    ensure_binaries()?;
-    let wanted = metrics();
-    let mut results = Vec::new();
-    for shell in SHELLS.iter().filter(|s| wanted.contains(&s.metric)) {
-        results.push(measure(ctx, shell)?);
-    }
-    Ok(results)
+/// A group for shell `N`: the metric is listed when this machine has the shell.
+macro_rules! group {
+    ($metrics:ident, $run:ident, $n:expr) => {
+        fn $metrics() -> Vec<&'static str> {
+            if launch_of(SHELLS[$n].profile).is_some() {
+                vec![SHELLS[$n].metric]
+            } else {
+                Vec::new()
+            }
+        }
+        fn $run(ctx: &Ctx<'_>) -> Result<Vec<BenchResult>, String> {
+            Ok(vec![measure(ctx, &SHELLS[$n])?])
+        }
+    };
+}
+group!(metrics_pwsh, run_pwsh, 0);
+group!(metrics_winps, run_winps, 1);
+group!(metrics_gitbash, run_gitbash, 2);
+
+/// Runs the group of shell `n` under the suite's driver with the arguments of
+/// `CONSOLE_BENCH_ARGS`.
+fn scenario(n: usize) -> anyhow::Result<()> {
+    let Some(raw) = std::env::var_os("CONSOLE_BENCH_ARGS") else {
+        println!("SKIP: M-05 end to end is measured by `cargo xtask bench`");
+        return Ok(());
+    };
+    ensure!(cfg!(windows), "the Windows shells are measured on Windows");
+    let raw = raw.to_str().context("CONSOLE_BENCH_ARGS is not text")?;
+    let args: Vec<String> = raw.split(';').map(str::to_owned).collect();
+    let group = match n {
+        0 => Group {
+            name: "submit to running, end to end (PowerShell 7)",
+            metrics: metrics_pwsh,
+            run: run_pwsh,
+        },
+        1 => Group {
+            name: "submit to running, end to end (Windows PowerShell)",
+            metrics: metrics_winps,
+            run: run_winps,
+        },
+        _ => Group {
+            name: "submit to running, end to end (Git Bash)",
+            metrics: metrics_gitbash,
+            run: run_gitbash,
+        },
+    };
+    let code = suite::run("m05e2e", &[group], args);
+    ensure!(format!("{code:?}") == format!("{:?}", ExitCode::SUCCESS), "the gate failed: {code:?}");
+    Ok(())
 }
 
-fn main() -> ExitCode {
-    suite::main("m05e2e", &[Group { name: "submit to running, end to end", metrics, run }])
+fn pwsh() -> anyhow::Result<()> {
+    scenario(0)
+}
+fn winps() -> anyhow::Result<()> {
+    scenario(1)
+}
+fn gitbash() -> anyhow::Result<()> {
+    scenario(2)
+}
+
+fn main() {
+    let scenarios: &[Scenario] =
+        &[("m05_e2e_pwsh", pwsh), ("m05_e2e_winps", winps), ("m05_e2e_gitbash", gitbash)];
+    runner::main(scenarios)
 }

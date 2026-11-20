@@ -285,7 +285,13 @@ impl Args {
 /// measured or compared, 2 a usage error.
 #[must_use]
 pub fn main(tool: &str, groups: &[Group]) -> ExitCode {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    run(tool, groups, std::env::args().skip(1).collect())
+}
+
+/// [`main`] for a driver that has its arguments from elsewhere (a test target, which a test
+/// runner starts with arguments of its own), `raw` being what follows the program name.
+#[must_use]
+pub fn run(tool: &str, groups: &[Group], raw: Vec<String>) -> ExitCode {
     if raw.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
