@@ -18,7 +18,12 @@
 //! program's output; its rows stay output. The host learns the nonce from the first bash or
 //! PowerShell prompt that settles the same way (start-up output can look like a prompt: one
 //! followed by a question teaches nothing, and a later prompt marker replaces one that has not
-//! settled); from then on their prompts count at their `B`. A forged cmd prompt that is the last thing shown before a program waits for
+//! settled); from then on their prompts count at their `B`. If the nonce learned was a forged
+//! one (start-up output that looked like the first prompt, then a silent step), the shell's own
+//! prompts carry another: when one of them settles while a typed run was never shown taken (no
+//! `C` with the learned nonce, no echo), the run ends `Unknown` and that nonce is learned
+//! instead; otherwise such a prompt changes nothing and is logged ("prompt markers with an
+//! unknown nonce keep settling"). A forged cmd prompt that is the last thing shown before a program waits for
 //! input without a prompt of its own (`set /p x=`), or shows one only after the quiet period,
 //! does count: the gap cmd leaves.
 //!
@@ -52,8 +57,9 @@
 //!
 //! **End.** A run ends at the prompt after its last line (bash and PowerShell: at its `A`; cmd:
 //! once the prompt counts), and `run_finished` follows when that prompt counts, with its
-//! directory: `Interrupted` if the host interrupted the run (spec §4.4 item 5: the host
-//! decides); `Unknown` if the shell never showed that it took the run (no `C` from bash, no
+//! directory: `Interrupted` if the host interrupted the run or wrote a Ctrl-C key into it
+//! (spec §3.5, §4.4 item 5: the host decides); `Unknown` if the shell never showed that it took
+//! the run (no `C` from bash, no
 //! echo from cmd or PowerShell) or reports no status (cmd, spec §3.4); else the status of the
 //! prompt marker. A run whose echo has not come when the shell sits quiet at its prompt ends
 //! `Unknown`. A kernel that exits during a run ends it `Interrupted` (spec §4.5 rule 3).
@@ -174,6 +180,9 @@ pub(super) struct Prompt {
     nonce: Option<Token>,
     /// Until then, the nonce of the last prompt marker.
     candidate: Option<Token>,
+    /// Once it is known, the last prompt with another nonce: that nonce and, once its input
+    /// marker came, since when nothing was shown (see [`Engine::foreign_settled`]).
+    foreign: Option<(Token, Option<Since>)>,
     /// The directory the prompt being drawn reported.
     cwd: Option<EnvPath>,
     /// Since when the prompt is drawn, while its lines are held.
@@ -201,6 +210,7 @@ impl Prompt {
             discarded: 0,
             nonce: None,
             candidate: None,
+            foreign: None,
             cwd: None,
             drawn_at: None,
             drawn_from: 0,
@@ -238,7 +248,29 @@ impl Prompt {
             Gate::Closed | Gate::Open => None,
         };
         let drawn = self.drawn_at.map(|since| since.deadline(PROMPT_DRAW_LIMIT));
-        vec![start.and_then(Countdown::deadline), gate, drawn]
+        let foreign = self.foreign.as_ref().and_then(|(_, since)| *since);
+        let foreign = foreign.map(|since| since.deadline(PROMPT_QUIET));
+        vec![start.and_then(Countdown::deadline), gate, drawn, foreign]
+    }
+
+    /// A marker of a prompt with another nonce than the session's: kept (see
+    /// [`Engine::foreign_settled`]); whether it was one.
+    fn foreign_marker(&mut self, marker: Option<&Marker>) -> bool {
+        let Some(known) = self.nonce.as_ref() else { return false };
+        match marker {
+            Some(Marker::Prompt { nonce: Some(given), .. }) if !known.matches(given) => {
+                self.foreign = Some((given.clone(), None));
+                true
+            }
+            Some(Marker::Input { nonce: Some(given) }) => match &mut self.foreign {
+                Some((foreign, since @ None)) if foreign.matches(given) => {
+                    *since = Some(Since::NextTick);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// Whether a marker with `nonce` is the shell's: always for a shell without a nonce (cmd);
@@ -283,6 +315,26 @@ impl Prompt {
         } else {
             InterruptFate::Withdraw
         }
+    }
+
+    /// A Ctrl-C key was written into the typed run: it ends `Interrupted`, as after the host's
+    /// own interrupt, and no further line of it is typed.
+    pub(super) fn typed_interrupt(&mut self) {
+        if let Some(run) = self.run.as_mut().filter(|run| run.started && run.end.is_none()) {
+            tracing::debug!("a Ctrl-C key reached the run: it ends Interrupted");
+            run.interrupted = true;
+            run.lines.clear();
+        }
+    }
+
+    /// What an echo padded to the margin may follow on its row: the prompt's last line, the
+    /// continuation prompt.
+    pub(super) fn echo_anchors(&self) -> Vec<Vec<u8>> {
+        let mut anchors = vec![self.text.clone()];
+        if let Some(continuation) = self.markers.continuation {
+            anchors.push(continuation.trim_end().as_bytes().to_vec());
+        }
+        anchors
     }
 
     /// Live input for `run` (the run in progress, checked by the caller).
@@ -334,9 +386,13 @@ fn typed(text: &str, modes: &console_terminal::Modes) -> Vec<u8> {
 
 impl<S: VtScreen> Engine<S> {
     /// The kernel was started from a Prompt-level plan (or its Full-level kernel did not start
-    /// and its shell marks the prompt): the session waits for the shell's first prompt.
-    pub(super) fn start_prompt(&mut self, markers: PromptMarkers) {
-        let start = self.fallback_run.is_some().then_some(self.hello_timeout);
+    /// and its shell marks the prompt: `after_full`): the session waits for the shell's first
+    /// prompt, for the hello timeout when the launch has a fallback run or the Full-level start
+    /// was given up (without a fallback run the session then stays without a level, as the
+    /// Full-level fallback does).
+    pub(super) fn start_prompt(&mut self, markers: PromptMarkers, after_full: bool) {
+        let wait = self.fallback_run.is_some() || after_full;
+        let start = wait.then_some(self.hello_timeout);
         self.mode = Mode::Prompt(Box::new(Prompt::new(markers, start)));
     }
 
@@ -351,6 +407,15 @@ impl<S: VtScreen> Engine<S> {
             }
             _ => false,
         };
+        if !accepted && prompt.foreign_marker(marker.as_ref()) {
+            tracing::debug!("a prompt marker with another nonce than the session's");
+            if matches!(marker, Some(Marker::Prompt { .. })) {
+                // What the screen shows is output; the rows from here may be that prompt's.
+                let events = self.finish_screen();
+                self.push_lines(events);
+            }
+            return;
+        }
         match marker {
             Some(Marker::Prompt { exit, discarded, .. }) if accepted => {
                 self.prompt_starts(exit, discarded);
@@ -493,6 +558,10 @@ impl<S: VtScreen> Engine<S> {
             }
             Mode::Unset | Mode::Raw(_) => return,
         };
+        if prompt.foreign.as_ref().is_some_and(|(_, since)| since.is_some()) {
+            // Text after it: that prompt was no prompt.
+            prompt.foreign = None;
+        }
         // The prompt's own text shown again (the console host repainting it) leaves it the
         // last thing shown.
         let repaint = !prompt.text.is_empty() && self.shown.ends_with_bytes(&prompt.text);
@@ -514,6 +583,38 @@ impl<S: VtScreen> Engine<S> {
             }
             Phase::Starting | Phase::Drawing => {}
         }
+    }
+
+    /// A prompt with another nonce than the session's settled. If the nonce learned was a
+    /// forged one (start-up output that looked like the first prompt, then a silent step), the
+    /// shell's own prompts carry another: a typed run that the shell never showed it took (no
+    /// execute marker with the session's nonce, no echo) ends `Unknown` there, and that prompt's
+    /// nonce is the session's from now on. Otherwise nothing changes (a program printed it), and
+    /// it is logged.
+    fn foreign_settled(&mut self) {
+        let sink = self.sink;
+        let Mode::Prompt(prompt) = &mut self.mode else { return };
+        let Some((nonce, _)) = prompt.foreign.take() else { return };
+        let execute = prompt.markers.execute;
+        let typed = prompt.run.as_mut().filter(|run| run.started && run.end.is_none());
+        let Some(run) =
+            typed.filter(|run| !run.confirmed && (execute || sink != Sink::Run(run.id)))
+        else {
+            tracing::warn!("prompt markers with an unknown nonce keep settling");
+            return;
+        };
+        tracing::warn!(
+            "the shell's prompts carry another nonce than the one learned: learned again"
+        );
+        run.end = Some(None);
+        prompt.nonce = Some(nonce);
+        prompt.phase = Phase::AtPrompt;
+        prompt.gate = Gate::Open;
+        // The rows from its prompt marker are that prompt's.
+        drop(self.finish_screen());
+        self.run_output_ends();
+        self.set_sink(Sink::Background);
+        self.finish_prompt_run();
     }
 
     /// The execute marker (bash's `PS0`): the shell took the run; everything it showed since the
@@ -714,6 +815,17 @@ impl<S: VtScreen> Engine<S> {
         if let Gate::Opening(since) = &mut prompt.gate {
             since.fix(now);
         }
+        if let Some((_, Some(since))) = prompt.foreign.as_mut() {
+            since.fix(now);
+        }
+        if prompt
+            .foreign
+            .as_ref()
+            .is_some_and(|(_, since)| since.is_some_and(|s| now >= s.deadline(PROMPT_QUIET)))
+        {
+            self.foreign_settled();
+        }
+        let Mode::Prompt(prompt) = &mut self.mode else { return };
         if prompt.drawn_at.is_some_and(|since| now >= since.deadline(PROMPT_DRAW_LIMIT)) {
             // No input marker in time: what the terminal showed since the prompt marker (the
             // lines held and the rows on the screen) is output after all; a late input marker

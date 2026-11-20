@@ -222,7 +222,8 @@ changes; what the host does:
   output starts at its echo (a line typed ahead that ran first belongs to the stream before).
   What the terminal shows while the shell sits at its prompt is background output.
 - **`run_finished`** follows the prompt after the run's last line, once it counts, with its
-  directory: `INTERRUPTED` if the host interrupted the run; `UNKNOWN` if the shell never showed
+  directory: `INTERRUPTED` if the host interrupted the run or wrote a Ctrl-C key into it;
+  `UNKNOWN` if the shell never showed
   that it took the run (no `C` from bash, no echo from cmd or PowerShell by the time it sits
   quiet at a prompt) or reports no status (cmd, spec §3.4); else the status the prompt marker
   carries.
@@ -245,6 +246,12 @@ before an `interrupt` may therefore reach the terminal after the Ctrl-C. A daemo
 earlier input written first waits until that input's credit has returned (credit returns when
 the bytes are written). An `interrupt` while another one still waits to be written is merged
 into it.
+
+A **Ctrl-C key in `input`** (the C key with Control, which the host writes as the byte 0x03 or
+as a win32-input-mode record of character 3) reaches the run's program like any key (spec
+§3.5) and counts as an interrupt: a run the host wrote one into ends `INTERRUPTED`, at any
+level, whatever exit status it ends with (spec §4.4 item 5; on Windows a program ended by
+Ctrl-C exits with STATUS_CONTROL_C_EXIT, on POSIX with 130).
 
 ## End of a session
 

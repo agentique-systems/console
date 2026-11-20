@@ -976,7 +976,8 @@ bracketed paste on (Git Bash), otherwise one line and Enter at a time, the next 
 prompt or at the continuation prompt (`More? `, `>> `) once that is the last shown text and the
 terminal is quiet. What the terminal shows from `A` is held: dropped with the prompt, output if
 `B` does not follow within 2 s *(tunable)* or a cmd prompt does not settle. A run whose `C`
-(bash) or echo (cmd, PowerShell) never came ends `Unknown`. `run_started` when the text is
+(bash) or echo (cmd, PowerShell) never came ends `Unknown`; one the host interrupted, or wrote a
+Ctrl-C key into (review round 3, also at Full level), `Interrupted`. `run_started` when the text is
 typed. A run that waits for the prompt is withdrawn by an interrupt (never typed). A prompt
 marked while a Full-level kernel starts no longer ends that start (a profile can print one); it
 is replayed once the host gives up on the kernel (unless text was shown after it), and a shell
@@ -1036,8 +1037,18 @@ with Prompt level to continue at gets the hello timeout also without a fallback 
 
 * Boundaries and status are unverified. bash and PowerShell: a program cannot forge a boundary
   (the nonce), but anything that reads the shell's variables can, and start-up output that
-  prints a prompt and then reads without showing text (`read -s` without `-p`) can be taken for
-  the first prompt, like cmd's below. cmd: a prompt printed by a
+  prints a prompt and then reads without showing text (`read -s` without `-p`), or has a
+  silent step after it, can be taken for the first prompt, like cmd's below. Then the shell's
+  own prompts carry another nonce: when one settles while a typed run was never shown taken
+  (bash: no `C` with the learned nonce; PowerShell: no echo), the run ends `Unknown` and the
+  shell's nonce is learned; a PowerShell run whose echo was seen keeps waiting for a prompt with
+  the learned nonce (the host logs "prompt markers with an unknown nonce keep settling"; ending
+  the run's program does not help, ending the session does).
+* A genuine first prompt that never settles (a start-up background job prints within 150 ms
+  after it, every time) is never taken: with a fallback run the session falls back to Raw level
+  after the hello timeout; without one it waits (after a Full-level start that was given up,
+  for the hello timeout too, then without a level).
+* cmd: a prompt printed by a
   program counts if it is the last thing shown before the program reads the terminal without
   showing anything (`set /p x=` without a question) or shows its question only after the quiet
   period: the next run is typed into that program.

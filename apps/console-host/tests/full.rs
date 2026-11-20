@@ -538,7 +538,9 @@ fn runs_have_verified_boundaries_statuses_output_and_directories(kind: Kind) {
 }
 
 /// Spec §4.4 item 5, §6.7: an interrupt ends the run's foreground program; the host decides the
-/// run was `Interrupted`; the kernel takes the next run.
+/// run was `Interrupted`; the kernel takes the next run. Spec §3.5 (review round 3): so does
+/// Ctrl+C typed into the run as a key (Windows: no STATUS_CONTROL_C_EXIT failure; POSIX: no
+/// 130).
 fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
     let session = Session::new(&shell, "", SLOW);
@@ -562,6 +564,30 @@ fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Ki
         assert_eq!(status(&daemon, endless), RunStatus::Interrupted, "{kind:?}");
         let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
         assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
+
+        let keyed = RunId::new();
+        daemon.submit(keyed, &kind.endless()).await.expect("submit");
+        wait(&session, &mut daemon, "the second endless run starts", |daemon| {
+            daemon.runs.get(&keyed).is_some_and(|r| r.started)
+        })
+        .await;
+        wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+        let _ = daemon.until(Duration::from_millis(1500), |_| false).await;
+        let ctrl_c = KeyEvent {
+            key: Key::Char('c'),
+            action: KeyAction::Press,
+            modifiers: Modifiers::CTRL_LEFT,
+            text: String::new(),
+            physical: None,
+        };
+        daemon.conn.input(keyed, InputEvent::Key(ctrl_c)).await.expect("Ctrl+C");
+        wait(&session, &mut daemon, "the run ends after Ctrl+C", |daemon| {
+            daemon.runs[&keyed].finished.is_some()
+        })
+        .await;
+        assert_eq!(status(&daemon, keyed), RunStatus::Interrupted, "{kind:?}: Ctrl+C typed");
+        let after = run_text(&session, &mut daemon, &kind.echo("ck-after-key")).await;
+        assert_eq!(lines(&daemon, after), ["ck-after-key"], "{kind:?}");
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
         daemon.until_closed(SLOW).await.expect("the host ends");

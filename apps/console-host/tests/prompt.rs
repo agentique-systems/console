@@ -491,6 +491,29 @@ fn an_interrupt_ends_the_program_and_the_shell_keeps_its_state(kind: Kind) {
         assert_eq!(status(&daemon, ping), RunStatus::Interrupted, "{kind:?}");
         let var = run_text(&session, &mut daemon, &kind.print_var()).await;
         assert_eq!(lines(&daemon, var), ["ckvar=ck-kept"], "{kind:?}: state intact");
+
+        // Review round 3: Ctrl+C typed into the run as a key ends it `Interrupted` too.
+        let keyed = RunId::new();
+        daemon.submit(keyed, "ping -t localhost").await.expect("submit");
+        wait(&session, &mut daemon, "ping starts again", |daemon| {
+            daemon.runs.get(&keyed).is_some_and(|r| r.started)
+        })
+        .await;
+        wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+        pause(&mut daemon, Duration::from_millis(2000)).await;
+        let ctrl_c = KeyEvent {
+            key: Key::Char('c'),
+            action: KeyAction::Press,
+            modifiers: Modifiers::CTRL_LEFT,
+            text: String::new(),
+            physical: None,
+        };
+        daemon.conn.input(keyed, InputEvent::Key(ctrl_c)).await.expect("Ctrl+C");
+        wait(&session, &mut daemon, "the run ends after Ctrl+C", |daemon| {
+            daemon.runs[&keyed].finished.is_some()
+        })
+        .await;
+        assert_eq!(status(&daemon, keyed), RunStatus::Interrupted, "{kind:?}: Ctrl+C typed");
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
         daemon.until_closed(SLOW).await.expect("the host ends");

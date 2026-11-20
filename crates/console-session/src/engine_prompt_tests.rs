@@ -723,13 +723,26 @@ fn an_echo_padded_to_the_margin_is_split_from_the_output() {
     let shell = Shell::new(PS);
     let mut world = shell.ready();
     let run = world.submit_text("Write-Output 'ck-x'");
-    let echo = "PS> Write-Output 'ck-x'";
+    // The row: the prompt's last line (`$ `, see `Shell::ready`), the echo, blanks.
+    let echo = "$ Write-Output 'ck-x'";
     let pad = " ".repeat(80 - echo.len());
     world.pty(format!("{echo}{pad}ck-x\r\n").as_bytes());
     world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
     assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
     assert_eq!(world.run_lines(run), ["ck-x"]);
     assert!(world.background().is_empty(), "{:?}", world.background());
+
+    // Review round 3 item 2: only an echo at the start of its row or right after the prompt
+    // counts; other text before it is not the shell's echo.
+    let other = world.submit_text("Write-Output 'ck-z'");
+    world.quiet();
+    let row = "xx Write-Output 'ck-z'";
+    let pad = " ".repeat(80 - row.len());
+    world.pty(format!("{row}{pad}ck-z\r\n").as_bytes());
+    world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
+    world.quiet();
+    assert_eq!(world.finished(other).map(|f| f.0), Some(RunStatus::Unknown));
+    assert!(world.run_lines(other).is_empty());
 
     // A long typed line, wrapped by the terminal, is one line: its echo is found too.
     let long = format!("Write-Output 'ck-{}'", "y".repeat(120));
@@ -738,4 +751,102 @@ fn an_echo_padded_to_the_margin_is_split_from_the_output() {
     world.pty(format!("PS> {long}\r\nck-{}\r\n", "y".repeat(120)).as_bytes());
     world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
     assert_eq!(world.run_lines(wide), [format!("ck-{}", "y".repeat(120))]);
+}
+
+/// Review round 3 item 1: a nonce learned from a forged first prompt (start-up output that
+/// looked like a prompt, then a silent step) is learned again from the shell's own prompt when
+/// a typed run is never shown taken (no execute marker with the learned nonce) and a prompt
+/// with another nonce settles; the run ends `Unknown`, and the session goes on with the shell's
+/// nonce. A run the shell took is not ended by such a prompt (a program can print one).
+#[test]
+fn a_forged_first_prompt_is_unlearned_at_the_shells_own() {
+    let shell = Shell::new(BASH);
+    let forged = Token::generate().expect("a token");
+    let mut world = prompt_world(BASH);
+    world.launch(KernelLevel::Prompt);
+    world.pty(&prompt_with(Some(0), 0, &absolute("forged"), "fake$ ", Some(&forged)));
+    world.quiet();
+    assert_eq!(world.hellos().len(), 1, "a silent step after it: it settled");
+    // The shell's own prompt, while idle: another nonce, no boundary.
+    world.pty(b"\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    world.quiet();
+    let run = world.submit_text("echo hi");
+    assert_eq!(world.typed.len(), 1);
+    world.pty(b"echo hi\r\n");
+    world.pty(&shell.execute());
+    world.pty(b"hi\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert!(world.finished(run).is_none(), "not before it settled");
+    world.quiet();
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Unknown));
+    assert_eq!(world.run_lines(run), ["hi"]);
+
+    let next = world.submit_text("true");
+    assert!(world.started(next), "typed at once: that prompt settled");
+    world.pty(b"true\r\n");
+    world.pty(&shell.execute());
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert_eq!(world.finished(next).map(|f| f.0), Some(RunStatus::Succeeded));
+
+    let taken = world.submit_text("cat forged.txt");
+    world.quiet();
+    world.pty(b"cat forged.txt\r\n");
+    world.pty(&shell.execute());
+    world.pty(&prompt_with(Some(0), 0, &absolute("forged"), "fake$ ", Some(&forged)));
+    world.quiet();
+    world.tick(5_000);
+    assert!(world.finished(taken).is_none(), "a run the shell took goes on");
+    world.pty(b"\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert_eq!(world.finished(taken).map(|f| f.0), Some(RunStatus::Succeeded));
+}
+
+/// Review round 3 item 4: a launch without a fallback run (a 1.0 daemon) whose Full-level
+/// kernel did not start waits for the shell's prompt only for the hello timeout too; then the
+/// session stays without a level, as a Full-level start without a fallback does.
+#[test]
+fn without_a_fallback_run_the_wait_for_a_prompt_after_a_full_start_ends_too() {
+    let driver = Driver { channel: true, rebind: false, prompt: Some(PS) };
+    let shell = Shell::new(PS);
+    let mut world = World::new(driver);
+    world.engine.set_hello_timeout(Duration::from_secs(1));
+    let launch = LaunchSpec {
+        env: ExecEnv::Host,
+        program: absolute("pwsh"),
+        args: Vec::new(),
+        cwd: Some(EnvPath::Host(absolute("start").into())),
+        env_overrides: Vec::new(),
+        level: KernelLevel::Full,
+    };
+    let size = TerminalSize::new(80, 24).unwrap();
+    world.send(&HostCommand::Launch { launch, size, raw_run: None });
+    world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
+    world.pty(b"ck-pass: ");
+    world.tick(0);
+    world.tick(1_100);
+    assert!(world.closed, "the Full-level start was given up");
+    world.tick(0);
+    world.tick(1_100);
+    assert!(world.hellos().is_empty());
+    world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
+    world.quiet();
+    assert!(world.hellos().is_empty(), "no level: a later prompt makes nothing");
+    assert_eq!(world.engine.level(), None);
+}
+
+/// Review round 3 item 5: a Ctrl-C key typed into a run at Prompt level ends it `Interrupted`
+/// (not the status its prompt says), as the host's own interrupt does.
+#[test]
+fn a_ctrl_c_key_typed_at_prompt_level_ends_the_run_interrupted() {
+    let shell = Shell::new(PS);
+    let mut world = shell.ready();
+    let run = world.submit_text("ping -t localhost");
+    world.pty(b"ping -t localhost\r\nReply\r\n");
+    world.input(run, ctrl_c());
+    assert_eq!(world.interrupts, 0, "a key, not the host's interrupt");
+    assert!(world.written.ends_with(&[0x03]));
+    world.pty(b"^C\r\n");
+    world.pty(&shell.prompt(Some(1), 0, &home(), "PS> "));
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Interrupted));
 }

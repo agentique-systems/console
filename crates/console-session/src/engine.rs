@@ -549,17 +549,38 @@ impl Shown {
     }
 }
 
+/// Whether `bytes` hold Ctrl-C as the terminal sends it: the byte 0x03, or a win32-input-mode
+/// key-down record of it (character 3; ADR-111).
+fn ctrl_c(bytes: &[u8]) -> bool {
+    bytes.contains(&0x03)
+        || bytes.split(|&byte| byte == 0x1b).any(|sequence| {
+            let Some(record) = sequence.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"_"))
+            else {
+                return false;
+            };
+            let fields: Vec<&[u8]> = record.split(|&byte| byte == b';').collect();
+            fields.len() >= 4 && fields[2] == b"3" && fields[3] == b"1"
+        })
+}
+
 /// `line` starts with the echo of `typed`, padded with blanks to the end of a row, and the
 /// next row's text is part of it as one wrapped line (PSReadLine pads a redrawn line with blanks
 /// to the margin, and the console host then continues in a wrapped row): the text after the
-/// echo, as a line of its own. `None` when the blanks after the echo do not end a row of
-/// `cols` cells.
+/// echo, as a line of its own. The echo must start the line, or follow one of `anchors` (the
+/// prompt's last line, the continuation prompt) and nothing else. `None` otherwise, and when
+/// the blanks after the echo do not end a row of `cols` cells.
 fn after_padded_echo(
     line: &console_terminal::OutputLine,
     typed: &str,
     cols: u16,
+    anchors: &[Vec<u8>],
 ) -> Option<console_terminal::OutputLine> {
-    let end = line.text.find(typed)? + typed.len();
+    let at = line.text.find(typed)?;
+    let before = line.text[..at].trim_end().as_bytes();
+    if !before.is_empty() && !anchors.iter().any(|anchor| !anchor.is_empty() && anchor == before) {
+        return None;
+    }
+    let end = at + typed.len();
     let rest = &line.text[end..];
     let start = end + (rest.len() - rest.trim_start_matches(' ').len());
     if start == end || start == line.text.len() || cols == 0 {
@@ -1081,10 +1102,20 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// Writes an input event with the terminal's modes as of the last byte fed (spec §5.5,
-    /// ADR-105); its credit returns once written, or now if it writes nothing.
+    /// ADR-105); its credit returns once written, or now if it writes nothing. A Ctrl-C key
+    /// written into a run interrupts it as the host's own interrupt does: the run ends
+    /// `Interrupted` (spec §3.5: Ctrl-C reaches the program like any key; §4.4 item 5: the
+    /// host decides, as it sent it).
     fn write_input(&mut self, event: &console_domain::input::InputEvent, credit: WriteCredit) {
         let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
         let bytes = self.encoder.encode(event, &modes);
+        if ctrl_c(&bytes) {
+            match &mut self.mode {
+                Mode::Full(full) => full.typed_interrupt(),
+                Mode::Prompt(prompt) => prompt.typed_interrupt(),
+                Mode::Unset | Mode::Raw(_) => {}
+            }
+        }
         if bytes.is_empty() {
             self.written(credit);
         } else {
@@ -1379,7 +1410,7 @@ impl<S: VtScreen> Engine<S> {
             _ => match (self.requested, integration) {
                 (KernelLevel::Full, Some(Integration::Full(channel))) => self.start_full(channel),
                 (KernelLevel::Full | KernelLevel::Prompt, Some(Integration::Prompt(markers))) => {
-                    self.start_prompt(markers);
+                    self.start_prompt(markers, false);
                 }
                 _ => self.fall_back("the kernel was started without its integration"),
             },
@@ -1766,7 +1797,11 @@ impl<S: VtScreen> Engine<S> {
         let split = if echo {
             None
         } else {
-            expected.front().and_then(|typed| after_padded_echo(line, typed, cols))
+            let anchors = match &self.mode {
+                Mode::Prompt(prompt) => prompt.echo_anchors(),
+                _ => Vec::new(),
+            };
+            expected.front().and_then(|typed| after_padded_echo(line, typed, cols, &anchors))
         };
         if let Some(rest) = split {
             expected.pop_front();

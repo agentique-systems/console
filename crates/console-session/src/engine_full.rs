@@ -47,8 +47,9 @@
 //!   engine takes no terminal output, so nothing after the end marker is attributed before the
 //!   run's end is reported. If `finished` does not come within [`FINISHED_WAIT`], the run ends
 //!   with the directory last known. The status: `Interrupted` if the host sent an interrupt
-//!   for the run (spec §4.4 item 5: the host decides, not the exit status), else the exit
-//!   status of the end marker (`Unknown` without one).
+//!   for the run or wrote a Ctrl-C key into it (spec §3.5, §4.4 item 5: the host decides, not
+//!   the exit status, such as the console host's STATUS_CONTROL_C_EXIT or POSIX's 130), else
+//!   the exit status of the end marker (`Unknown` without one).
 //! * **The kernel exits** during a run: the run ends `Interrupted`, exit unknown (spec §4.5
 //!   rule 3), unless its end marker had arrived.
 //!
@@ -147,7 +148,8 @@ struct Run {
     started: bool,
     /// The first output marker arrived.
     output_marker: bool,
-    /// The host sent an interrupt for the run (spec §4.4 item 5).
+    /// The host sent an interrupt for the run, or wrote a Ctrl-C key into it (spec §4.4 item
+    /// 5).
     interrupted: bool,
     /// Live input and interrupts that arrived before the start marker, in order.
     held: Vec<Held>,
@@ -424,6 +426,15 @@ impl Full {
         }
     }
 
+    /// A Ctrl-C key was written into the run in progress: it ends `Interrupted`, as after the
+    /// host's own interrupt (spec §4.4 item 5).
+    pub(super) fn typed_interrupt(&mut self) {
+        if let Some(run) = self.run.as_mut().filter(|run| run.started && run.end.is_none()) {
+            tracing::debug!("a Ctrl-C key reached the run: it ends Interrupted");
+            run.interrupted = true;
+        }
+    }
+
     /// Whether the kernel answers `complete` (its `hello` capabilities).
     fn completes(&self) -> bool {
         self.capabilities.iter().any(|capability| capability == "complete")
@@ -583,7 +594,7 @@ impl<S: VtScreen> Engine<S> {
                 "the kernel's integration did not start; the session waits for the shell's prompt"
             );
             let seen = std::mem::take(&mut full.prompt_seen);
-            self.start_prompt(markers);
+            self.start_prompt(markers, true);
             for marker in seen {
                 self.prompt_marker(Some(marker));
             }
