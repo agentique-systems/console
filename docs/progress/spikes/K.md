@@ -929,6 +929,17 @@ for the kernels themselves.
   the Unix session (PSReadLine's lock does not exclude another terminal either); the kernel
   takes the same lock as PSReadLine there.
 
+* **A late Ctrl-C (M1-10 review round 4).** Contract test `interrupt_at_the_end_of_a_run`
+  failed now and then (Windows PowerShell 5.1, a Ctrl-C 15 ms after a 300 ms run's end): the
+  next run ended at once with no output. The console host had made the Ctrl-C a signal (the
+  run had Ctrl-C as a signal, `TreatControlCAsInput` off), and PowerShell's break handler,
+  which stops the pipeline running at that moment, ran only after the next run had been read:
+  it stopped the read step (the run was started and ended empty) or the next run itself. The
+  kernel now takes Ctrl-C as a key from the moment the run's pipeline ends (the first thing its
+  prompt does) and says `ready` only 100 ms *(tunable)* after that: a late stop lands in that
+  wait, where it only starts the read step again; the next run is read after it. A Ctrl-C
+  typed in that wait is a key, discarded at the next run like other type-ahead.
+
 ## Prompt level (M1-10)
 
 cmd.exe and Git Bash (any MSYS2 or Cygwin bash on a Windows host) run at **Prompt** level

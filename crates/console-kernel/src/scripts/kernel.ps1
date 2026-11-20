@@ -168,6 +168,8 @@
         MaxLine     = 1048576
         LastSaved   = $null
         ToPrompt    = $toPrompt
+        EndedAt     = $null
+        SettleMs    = 100
     }
 
     # Spec 5.8 item 4: the console's input and output code pages are UTF-8. The page belongs to
@@ -512,6 +514,9 @@
     # run removed or replaced them (a module that defines PSConsoleHostReadLine, a reset).
     $k.OurPrompt = {
         $ok = $?
+        # Ctrl-C is a key again from here (see the read step).
+        try { [Console]::TreatControlCAsInput = $true } catch { }
+        $k.EndedAt = [DateTime]::UtcNow
         $global:__ConsoleKernel = $k
         if ([string]$function:PSConsoleHostReadLine -cne [string]$k.OurReadLine) {
             Microsoft.PowerShell.Management\Set-Item -Path function:global:PSConsoleHostReadLine -Value $k.OurReadLine
@@ -524,7 +529,18 @@
     $k.OurReadLine = {
         $global:__ConsoleKernel = $k
         if ($k.Run) {
+            try { [Console]::TreatControlCAsInput = $true } catch { }
+            $k.EndedAt = [DateTime]::UtcNow
             [Console]::Write([string](& $k.Finish $null $null))
+        }
+        # A Ctrl-C that the console host made a signal just before the run ended can reach
+        # PowerShell's break handler later, and that stops whatever pipeline runs then: the next
+        # run would end at once with no output. So the kernel says ready only a moment after the
+        # end; a late stop lands in this wait, where it only starts the read step again.
+        if ($k.EndedAt) {
+            while (([DateTime]::UtcNow - $k.EndedAt).TotalMilliseconds -lt $k.SettleMs) {
+                [System.Threading.Thread]::Sleep(5)
+            }
         }
         if ([string]$function:prompt -cne [string]$k.OurPrompt) {
             $k.UserPrompt = $function:prompt

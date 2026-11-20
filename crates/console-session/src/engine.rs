@@ -567,17 +567,20 @@ const CTRL_C_EXITS: [i32; 2] = [130, -1_073_741_510];
 struct CtrlC {
     /// A Ctrl-C key was written into the run.
     typed: bool,
-    /// When the last one was, while no other key followed it.
+    /// When the last one was, while no other key followed it: the time of the engine's next
+    /// tick after it (input carries no time of the driver's monotonic clock), `pending` until
+    /// then.
     last: Option<Duration>,
+    pending: bool,
 }
 
 impl CtrlC {
-    /// `event` was written as bytes that are a Ctrl-C key (`key`) or not, at `now`.
-    fn written(&mut self, event: &console_domain::input::InputEvent, key: bool, now: Duration) {
+    /// `event` was written as bytes that are a Ctrl-C key (`key`) or not.
+    fn written(&mut self, event: &console_domain::input::InputEvent, key: bool) {
         use console_domain::input::{InputEvent, KeyAction};
         if key {
             self.typed = true;
-            self.last = Some(now);
+            self.pending = true;
             return;
         }
         // Another key, text, or paste; not a key release, a mouse, or a focus event.
@@ -588,6 +591,15 @@ impl CtrlC {
         };
         if other {
             self.last = None;
+            self.pending = false;
+        }
+    }
+
+    /// The engine ticked at `now`: the time of a Ctrl-C key written since the last tick.
+    fn tick(&mut self, now: Duration) {
+        if self.pending {
+            self.pending = false;
+            self.last = Some(now);
         }
     }
 
@@ -596,7 +608,10 @@ impl CtrlC {
         self.typed
             && match exit {
                 Some(code) => CTRL_C_EXITS.contains(&code),
-                None => self.last.is_some_and(|at| now.saturating_sub(at) <= CTRL_C_WINDOW),
+                None => {
+                    self.pending
+                        || self.last.is_some_and(|at| now.saturating_sub(at) <= CTRL_C_WINDOW)
+                }
             }
     }
 }
@@ -1160,19 +1175,24 @@ impl<S: VtScreen> Engine<S> {
         let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
         let bytes = self.encoder.encode(event, &modes);
         if !bytes.is_empty() {
-            let (key, now) = (ctrl_c(&bytes), self.mono);
-            if let Some(keys) = match &mut self.mode {
-                Mode::Full(full) => full.ctrl_c(),
-                Mode::Prompt(prompt) => prompt.ctrl_c(),
-                Mode::Unset | Mode::Raw(_) => None,
-            } {
-                keys.written(event, key, now);
+            let key = ctrl_c(&bytes);
+            if let Some(keys) = self.run_ctrl_c() {
+                keys.written(event, key);
             }
         }
         if bytes.is_empty() {
             self.written(credit);
         } else {
             self.actions.push_back(Action::Write { bytes, credit: Some(credit) });
+        }
+    }
+
+    /// The account of Ctrl-C keys of the run in progress, if one has started.
+    fn run_ctrl_c(&mut self) -> Option<&mut CtrlC> {
+        match &mut self.mode {
+            Mode::Full(full) => full.ctrl_c(),
+            Mode::Prompt(prompt) => prompt.ctrl_c(),
+            Mode::Unset | Mode::Raw(_) => None,
         }
     }
 
@@ -1909,6 +1929,9 @@ impl<S: VtScreen> Engine<S> {
     /// that a change of the wall clock neither holds nor hurries anything (spec §5.3).
     pub fn tick(&mut self, now: Duration) {
         self.mono = now;
+        if let Some(keys) = self.run_ctrl_c() {
+            keys.tick(now);
+        }
         self.drain();
         if self.kernel == KernelPhase::Running {
             let taking = self.wants_pty_output();
