@@ -916,7 +916,7 @@ impl Watch {
                         continue;
                     }
                     let now = Instant::now();
-                    if self.progress.last().is_none_or(|(_, lines)| run.output.lines > *lines) {
+                    if run.output.lines > self.progress.last().map_or(0, |(_, lines)| *lines) {
                         self.progress.push((now, run.output.lines));
                     }
                     if run.status.is_finished() && self.finished.is_none() {

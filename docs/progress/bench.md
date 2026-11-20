@@ -31,8 +31,8 @@ Optimised (`cargo bench` profile, never `--release`).
 | `M-05.pwsh`, `M-05.bash` (Linux only) | submit to running (Spike K method), ns |
 | `vt.throughput.{plain,sgr,tui}` | emulator throughput through the adapter, MiB/s |
 
-Not registered yet: M-01, M-02, M-03, M-06, M-08 (flood), M-09, M-10 (they need the GUI, the
-daemon, or long runs).
+Not registered yet: M-01, M-02, M-03, M-06, M-09, M-10 (they need the GUI, the daemon, or long
+runs). M-08 runs on its own; see "M-08: the output flood" below.
 
 ## Noise and gating
 
