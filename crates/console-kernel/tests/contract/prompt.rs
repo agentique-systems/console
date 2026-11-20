@@ -511,3 +511,97 @@ fn powershell_marks_its_prompt_without_a_channel() {
         drop(session);
     }
 }
+
+/// Waits until `session` has written nothing for `period` (at most 10 s).
+fn quiet(session: &Session, period: Duration) {
+    let mut len = session.bytes().len();
+    let mut since = Instant::now();
+    let limit = Instant::now() + Duration::from_secs(10);
+    while since.elapsed() < period && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(5));
+        let now = session.bytes().len();
+        if now != len {
+            len = now;
+            since = Instant::now();
+        }
+    }
+}
+
+/// `text` as one bracketed paste and Enter.
+fn paste(text: &str) -> Vec<u8> {
+    format!("\x1b[200~{text}\x1b[201~\r").into_bytes()
+}
+
+/// What wakes readline before a paste after a resize (the session host's `WAKE`): a space and
+/// a backspace, which leave the line as it was.
+const WAKE: &[u8] = b" \x7f";
+
+/// Spec §4.2, §5.5 (M2-13): under MSYS2 readline handles SIGWINCH only once it reads typed
+/// text. A paste typed after a resize, even once the terminal has been quiet for 150 ms, can
+/// reach readline with its prompt's redraw between the paste's `ESC` and `[200~`: readline takes
+/// the `ESC` alone and runs `[200~…` (measured and printed, not asserted: it is a race). Woken
+/// first with a space and a backspace, readline redraws its prompt then (its input marker once
+/// more) and takes every paste whole.
+#[test]
+fn git_bash_takes_a_paste_after_a_resize_once_woken() {
+    if !windows() {
+        eprintln!("SKIP: Git Bash is Windows only");
+        return;
+    }
+    let bash = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
+    if !bash.is_file() {
+        eprintln!("SKIP: Git Bash is not installed on this machine");
+        return;
+    }
+    let Some((session, first)) = Session::start(&bash, &["--login", "-i"], &|_| {}) else {
+        return;
+    };
+    let (_, version) = session.run(&first, &paste("uname -r; echo \"$BASH_VERSION\""));
+    eprintln!("EVIDENCE msys runtime and bash: {}", visible(&version));
+    let mut prompt = session.prompt(first.input, TIMEOUT);
+    let mut n = 0u32;
+    for woken in [false, true] {
+        let runs = if woken { 24 } else { 12 };
+        let (mut failed, mut redrawn) = (0u32, 0u32);
+        for _ in 0..runs {
+            n += 1;
+            let cols = if n.is_multiple_of(2) { 100 } else { 60 };
+            session.pty.resize(PtySize::new(cols, 30)).expect("resize");
+            quiet(&session, Duration::from_millis(150));
+            if woken {
+                let from = session.bytes().len();
+                session.type_bytes(WAKE);
+                quiet(&session, Duration::from_millis(150));
+                let markers = scan(&session.bytes(), from);
+                redrawn += u32::from(
+                    markers.iter().any(|(_, _, m)| matches!(m, Some(Marker::Input { .. }))),
+                );
+            }
+            session.type_bytes(&paste(&format!("echo ck-{n}")));
+            let next = session.prompt(prompt.input, TIMEOUT);
+            let bytes = session.bytes();
+            let text = visible(&bytes[prompt.input..next.at]);
+            let ok = next.exit == Some(0)
+                && !text.contains("[200~")
+                && text.lines().any(|line| line.trim() == format!("ck-{n}"));
+            if !ok {
+                failed += 1;
+                if failed == 1 {
+                    eprintln!(
+                        "EVIDENCE a paste after a resize, woken {woken}, failed (exit {:?}): {}",
+                        next.exit,
+                        printable(&bytes[prompt.input..next.input])
+                    );
+                }
+            }
+            prompt = next;
+        }
+        eprintln!(
+            "MEASURE pastes_after_a_resize woken {woken}: failed {failed}/{runs}, prompt drawn \
+             again on the wake {redrawn}"
+        );
+        if woken {
+            assert_eq!(failed, 0, "a woken readline takes every paste whole");
+        }
+    }
+}

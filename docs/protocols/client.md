@@ -296,6 +296,13 @@ title (`BUSY`). The surface is still listed until its kernel has ended; then it 
 document, runs, output, kernel session records, and history, also after a daemon restart.
 Nothing ends a kernel because a connection closed.
 
+**Restart** (spec §3.10, §6.6): `restart_kernel` answers the new kernel session at once; it is
+stored and started once the old one has ended. Meanwhile a second `restart_kernel` of the
+surface is `BUSY`; the new session may be resized (the size applies when it starts) and named in
+`end_kernel`, `end_kernels`, and `delete_surface`'s `end_kernel`, where it stands for the
+surface's kernel: the old kernel ends and the restart is called off. An `end_kernel` of the old
+kernel calls the restart off too.
+
 **Daemon control.** `daemon_status` answers the daemon version, channel, instance ID, uptime,
 connected clients, and live kernel sessions. `stop_daemon` is refused with `BUSY` while kernel
 sessions are live unless `force` is set; with `force` the reply lists the kernel sessions that

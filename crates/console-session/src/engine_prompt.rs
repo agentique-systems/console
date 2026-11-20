@@ -42,7 +42,14 @@
 //! Enter; otherwise one line and Enter at a time, the next one at the shell's next prompt that
 //! counts, or at its continuation prompt (cmd's `More? `, PowerShell's `>> `) once that is the
 //! last thing shown and the terminal is quiet. Live input that came before is written right
-//! after.
+//! after. A resize is kept apart from bash's pastes: readline under MSYS2 handles SIGWINCH only
+//! once it reads typed text, and when it handles it between the paste's `ESC` and `[200~`, it
+//! takes the `ESC` alone and types `[200~` into the line. So after a resize the next paste waits
+//! for the terminal to be quiet, and readline is first woken with a space and a backspace
+//! ([`WAKE`], which leave the line as it was; readline redraws its prompt then); a resize while
+//! bash has not taken a pasted run (no execute marker yet) is held until it has (its execute
+//! marker, or the next prompt), at most [`RESIZE_HOLD_LIMIT`]. cmd and PowerShell are resized at
+//! once.
 //!
 //! **What is output.** The prompt (from `A` to `B`) is not output of any stream: what the
 //! terminal shows meanwhile is held, and dropped with the prompt when it counts; held lines are
@@ -53,7 +60,9 @@
 //! (PSReadLine's redraw, which the next row's output wraps into); with `C` everything up to it. For cmd and PowerShell the run's own output starts at its
 //! echo: lines before it are output of the stream before (a line typed ahead into the last
 //! program that ran first). bash keeps every other line as the run's output (a syntax error).
-//! Bytes while the shell sits at its prompt are background output (spec §4.5 rule 2).
+//! Bytes while the shell sits at its prompt are background output (spec §4.5 rule 2), except
+//! the prompt's last line drawn again: bash's input marker with the session's nonce while it
+//! sits at its prompt says that readline redrew it (on a resize), and that row is dropped.
 //!
 //! **End.** A run ends at the prompt after its last line (bash and PowerShell: at its `A`; cmd:
 //! once the prompt counts), and `run_finished` follows when that prompt counts, with its
@@ -71,12 +80,12 @@ use std::time::Duration;
 use console_domain::env::EnvPath;
 use console_domain::ids::RunId;
 use console_domain::input::{InputEvent, PastePart};
-use console_domain::kernel::KernelLevel;
+use console_domain::kernel::{KernelLevel, TerminalSize};
 use console_domain::run::RunStatus;
 use console_kernel::{Marker, PromptMarkers, Token};
 use console_protocol::host::{HostEvent, Submission};
-use console_terminal::VtScreen;
 use console_terminal::input::Paste;
+use console_terminal::{OutputEvent, VtScreen};
 
 use super::full::{InputFate, InterruptFate};
 use super::{Action, Countdown, CtrlC, Echo, Engine, Mode, ProtocolError, Sink, WriteCredit};
@@ -89,6 +98,16 @@ pub const PROMPT_QUIET: Duration = Duration::from_millis(150);
 /// marker *(tunable)*. Then it is output after all (spec §4.5: nothing is lost), and the rest
 /// of the prompt, when its input marker comes, is dropped.
 pub const PROMPT_DRAW_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long a resize waits for bash to take a pasted run *(tunable)*: then it is applied
+/// anyway (a line bash continues, `PS2`, shows no marker until it is complete).
+pub const RESIZE_HOLD_LIMIT: Duration = Duration::from_secs(2);
+
+/// What wakes readline after a resize before a paste: a space and a backspace (Delete), which
+/// leave the line as it was. readline handles SIGWINCH only once it reads typed text, and when
+/// that text is the paste's `ESC`, the redraw between it and `[200~` makes readline take the
+/// `ESC` alone and `[200~` as typed text.
+const WAKE: &[u8] = b" \x7f";
 
 /// Where a Prompt-level shell is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +218,11 @@ pub(super) struct Prompt {
     /// cancel a cmd prompt.
     text: Vec<u8>,
     gate: Gate,
+    /// A resize held while bash has not taken the pasted run, and since when.
+    held_size: Option<(TerminalSize, Since)>,
+    /// bash was resized since it last read typed text: readline is woken before the next
+    /// paste ([`WAKE`]).
+    wake: bool,
 }
 
 impl Prompt {
@@ -223,6 +247,8 @@ impl Prompt {
             drawn_from: 0,
             text: Vec::new(),
             gate: Gate::Closed,
+            held_size: None,
+            wake: false,
         }
     }
 
@@ -257,7 +283,18 @@ impl Prompt {
         let drawn = self.drawn_at.map(|since| since.deadline(PROMPT_DRAW_LIMIT));
         let foreign = self.foreign.as_ref().and_then(|(_, since)| *since);
         let foreign = foreign.map(|since| since.deadline(PROMPT_QUIET));
-        vec![start.and_then(Countdown::deadline), gate, drawn, foreign]
+        let held = self.held_size.map(|(_, since)| since.deadline(RESIZE_HOLD_LIMIT));
+        vec![start.and_then(Countdown::deadline), gate, drawn, foreign, held]
+    }
+
+    /// bash has not taken the pasted run yet: it was typed and no execute marker came.
+    fn paste_untaken(&self) -> bool {
+        self.markers.execute
+            && self.phase == Phase::Typed
+            && self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.started && !run.confirmed && run.end.is_none())
     }
 
     /// A marker of a prompt with another nonce than the session's: kept (see
@@ -401,6 +438,43 @@ impl<S: VtScreen> Engine<S> {
         self.mode = Mode::Prompt(Box::new(Prompt::new(markers, start)));
     }
 
+    /// A resize to `size` while bash has not taken a pasted run is held (see the module
+    /// documentation); whether it was. A later resize replaces a held one.
+    pub(super) fn prompt_holds_resize(&mut self, size: TerminalSize) -> bool {
+        let Mode::Prompt(prompt) = &mut self.mode else { return false };
+        if !prompt.paste_untaken() {
+            return false;
+        }
+        let since = prompt.held_size.map_or(Since::NextTick, |(_, since)| since);
+        prompt.held_size = Some((size, since));
+        tracing::debug!("a resize waits until bash took the pasted run");
+        true
+    }
+
+    /// The terminal was resized: bash's next paste comes after [`WAKE`], and bash at its prompt
+    /// gets nothing typed until the terminal has been quiet for [`PROMPT_QUIET`] since.
+    pub(super) fn prompt_resized(&mut self) {
+        let Mode::Prompt(prompt) = &mut self.mode else { return };
+        if !prompt.markers.execute {
+            return;
+        }
+        prompt.wake = true;
+        if prompt.phase == Phase::AtPrompt && prompt.gate != Gate::Closed {
+            prompt.gate = Gate::Opening(Since::NextTick);
+        }
+    }
+
+    /// Applies a held resize once bash took the run, or (`anyway`) once the wait for it ended.
+    fn release_resize(&mut self, anyway: bool) {
+        let Mode::Prompt(prompt) = &mut self.mode else { return };
+        if prompt.paste_untaken() && !anyway {
+            return;
+        }
+        if let Some((size, _)) = prompt.held_size.take() {
+            self.apply_resize(size);
+        }
+    }
+
     /// A Prompt-level marker at its position (see the module documentation). A marker of
     /// another form, or without the session's nonce, is removed and does nothing.
     pub(super) fn prompt_marker(&mut self, marker: Option<Marker>) {
@@ -455,6 +529,8 @@ impl<S: VtScreen> Engine<S> {
         if trusted {
             self.run_at_prompt();
         }
+        // bash is done with the typed text (it ran it or refused it): a held resize goes now.
+        self.release_resize(false);
         self.held = Some(Vec::new());
     }
 
@@ -483,6 +559,10 @@ impl<S: VtScreen> Engine<S> {
     /// cmd's, and the first prompt of any shell, once they have settled.
     fn prompt_drawn(&mut self) {
         let Mode::Prompt(prompt) = &mut self.mode else { return };
+        if prompt.phase == Phase::AtPrompt && prompt.trusted() {
+            self.prompt_redrawn();
+            return;
+        }
         if prompt.phase != Phase::Drawing {
             tracing::debug!(phase = ?prompt.phase, "an input marker outside a prompt");
             return;
@@ -495,6 +575,26 @@ impl<S: VtScreen> Engine<S> {
             prompt.phase = Phase::Drawn;
             prompt.gate = Gate::Opening(Since::NextTick);
         }
+    }
+
+    /// The input marker with the session's nonce while the shell sits at its prompt: the shell
+    /// drew its prompt's last line again (readline does on a resize, after SIGWINCH). That row
+    /// is the prompt's and no output; the rows above it (background output shown since the
+    /// prompt) stay output.
+    fn prompt_redrawn(&mut self) {
+        let Mode::Prompt(prompt) = &self.mode else { return };
+        let text = prompt.text.clone();
+        let mut events = self.finish_screen();
+        let last = events.iter().rposition(|event| matches!(event, OutputEvent::Line(_)));
+        if let Some(at) = last
+            && let OutputEvent::Line(line) = &events[at]
+            && !text.is_empty()
+            && line.text.trim_end().as_bytes().ends_with(&text)
+        {
+            tracing::debug!("the shell drew its prompt again");
+            events.remove(at);
+        }
+        self.push_lines(events);
     }
 
     /// The prompt drawn is the shell's own: its rows are no output, its directory is the
@@ -636,6 +736,7 @@ impl<S: VtScreen> Engine<S> {
         run.confirmed = true;
         drop(self.finish_screen());
         self.echo = Echo::None;
+        self.release_resize(false);
     }
 
     /// The run's screen is no longer live (its prompt came).
@@ -678,6 +779,16 @@ impl<S: VtScreen> Engine<S> {
         let execute = prompt.markers.execute;
         let Some(run) = prompt.run.as_mut() else { return };
         let first = !run.started;
+        if first && prompt.wake && modes.bracketed_paste {
+            // readline handles a resize only once it reads typed text: first text without an
+            // escape sequence, then the paste once the terminal is quiet again.
+            prompt.wake = false;
+            prompt.gate = Gate::Opening(Since::NextTick);
+            tracing::debug!("readline is woken before the paste");
+            self.actions.push_back(Action::Type(WAKE.to_vec()));
+            return;
+        }
+        prompt.wake = false;
         // The type-ahead this prompt dropped came before the run (spec §4.4 item 4).
         let discarded = if first { std::mem::take(&mut prompt.discarded) } else { 0 };
         let line = match run.text.take() {
@@ -789,6 +900,7 @@ impl<S: VtScreen> Engine<S> {
         let interactive = self.live.alternate;
         let (cwd, at) = (self.cwd.clone(), self.now);
         self.push_event(&HostEvent::RunFinished { run: run.id, at, status, cwd, interactive });
+        self.release_resize(false);
     }
 
     /// The kernel exited: a run whose prompt has not come ends `Interrupted`, exit unknown
@@ -828,6 +940,15 @@ impl<S: VtScreen> Engine<S> {
         if let Some((_, Some(since))) = prompt.foreign.as_mut() {
             since.fix(now);
         }
+        let held_too_long = prompt.held_size.as_mut().is_some_and(|(_, since)| {
+            since.fix(now);
+            now >= since.deadline(RESIZE_HOLD_LIMIT)
+        });
+        if held_too_long {
+            tracing::debug!("bash took no pasted run in time: the resize goes anyway");
+            self.release_resize(true);
+        }
+        let Mode::Prompt(prompt) = &mut self.mode else { return };
         if prompt
             .foreign
             .as_ref()
