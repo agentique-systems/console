@@ -1419,18 +1419,23 @@ fn a_restored_session_lost_before_its_host_connected_interrupts_its_first_queued
     assert!(doc.run(b).is_none(), "withdrawn");
 }
 
-/// Review M1-04 round 1, item 3: a restored session waits while the registry cannot be read;
-/// nothing is done to it until its host is looked for.
+/// A restored session waits while its registration cannot be read. It is not restarted, but
+/// it can be ended: the end is recorded at once, and the host is told when it is found, as for
+/// a host that is reconnecting.
 #[test]
-fn a_session_waiting_for_its_host_is_neither_ended_nor_restarted() {
+fn a_session_waiting_for_its_host_can_be_ended_but_not_restarted() {
     let (mut notebook, kernel, _document, _a, _b) = restored_idle();
     let surface = notebook.live(kernel).session().surface();
     notebook.await_host(kernel);
-    assert_eq!(notebook.end_kernel(kernel, at(5)).unwrap_err().code, ErrorCode::Busy);
     let restart = notebook.restart_kernel(surface, size(), at(5));
     assert_eq!(restart.map(|_| ()).unwrap_err().code, ErrorCode::Busy);
+    let plan = notebook.end_kernel(kernel, at(5)).expect("ended while waiting");
+    assert!(matches!(notebook.live(kernel).session().state(), KernelState::Ending(_)));
+    assert!(commands(&plan).is_empty(), "nothing reaches a host that is not found yet");
     notebook.reconnecting(kernel);
-    notebook.end_kernel(kernel, at(6)).expect("ended once looked for");
+    let found = HostStatus { launched: true, next_seq: 2, ..fresh(kernel) };
+    let plan = notebook.host_connected(kernel, &found, console_protocol::host::V1_1, at(6));
+    assert_eq!(commands(&plan), [HostCommand::Terminate], "the end reaches the host once found");
 }
 
 fn background(burst: u64, first_line: u64, texts: &[&str]) -> HostEvent {

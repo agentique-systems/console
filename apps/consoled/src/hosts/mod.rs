@@ -26,8 +26,8 @@ pub mod release;
 pub mod supervisor;
 
 pub use connection::{
-    ConnectionError, HostCommandLine, HostConnection, connect, connect_when_listening, discover,
-    spawn_host,
+    ConnectionError, Discovered, HostCommandLine, HostConnection, connect, connect_when_listening,
+    discover, spawn_host,
 };
 pub use link::{DaemonIdentity, FromHost, Link, LinkError};
 pub use supervisor::{HostContext, Start};

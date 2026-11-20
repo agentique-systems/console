@@ -281,7 +281,7 @@ fn end_registered(channel: &Channel, registry: &Path) -> usize {
         return 0;
     };
     runtime.block_on(async {
-        let found = consoled::hosts::discover(registry).await.unwrap_or_default();
+        let found = consoled::hosts::discover(registry).await.map(|d| d.found).unwrap_or_default();
         let identity = DaemonIdentity::new("it-cleanup", channel.clone());
         for registration in &found {
             let ended =

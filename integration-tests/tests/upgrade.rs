@@ -41,7 +41,7 @@ use console_integration_tests::notebook::{
 use console_integration_tests::os;
 use console_integration_tests::runner::{self, Scenario};
 use console_platform::builds::{self, Build};
-use console_platform::registry::registration_path;
+use console_platform::registry::{Registration, register, registration_path};
 use console_protocol::Channel;
 use console_protocol::client::pb;
 use console_protocol::common::handshake::ClientKind;
@@ -52,6 +52,7 @@ fn main() {
         ("scenario_r_kernels_survive_a_daemon_crash_and_an_upgrade", scenario_r),
         ("a_newer_daemon_adopts_the_hosts_of_the_previous_host_protocol", previous_protocol),
         ("a_newer_daemon_leaves_the_running_host_of_a_session_its_store_ended", ended_host),
+        ("a_registration_that_cannot_be_read_never_makes_its_session_lost", unknown_registrations),
     ];
     runner::main(scenarios)
 }
@@ -652,6 +653,102 @@ fn ended_host() -> anyhow::Result<()> {
         let kept = store.kernel_sessions()?.into_iter().find(|record| record.info.id == info.id);
         ensure!(kept.as_ref().map(|record| record.info.state) == Some(lost), "{kept:?}");
         println!("ended host: left alone while its kernel ran ({left})");
+        Ok(())
+    })
+}
+
+/// Spec §6.8, §10.4: a registration that cannot be read never makes a session lost, and holds
+/// back no other session.
+///
+/// A daemon starts three Full-level kernels on the 1.0 test host and is killed. The
+/// registration of the second host is made unreadable (a directory under its name), that of
+/// the third malformed (a format this build does not read). The next daemon reconnects to the
+/// first at once; the other two wait, live, not lost. The second is ended meanwhile: the end
+/// is recorded at once. When the registrations are readable again, the daemon finds both
+/// hosts on its next look: the end reaches the second, which ends, and the third reconnects.
+fn unknown_registrations() -> anyhow::Result<()> {
+    const SCENARIO: &str = "a_registration_that_cannot_be_read_never_makes_its_session_lost";
+    let install_root = tempfile::tempdir()?;
+    let root = install_root.path().join("builds");
+    let launch = LaunchSpec { level: KernelLevel::Full, args: Vec::new(), ..tick_kernel()? };
+    with_harness("unknown", |harness| {
+        let channel = harness.channel().clone();
+        let build = install(&root, &channel, "w-build", 1, &program("it-upgrade")?)?;
+        let seeded: Vec<Seeded> =
+            (0..3).map(|_| seed(harness, launch.clone())).collect::<Result<_, _>>()?;
+        let (mut daemon, client) = ChildDaemon::start(harness, &build)?;
+        let mut kernels = Vec::new();
+        for surface in &seeded {
+            kernels.push(start_kernel(&client, surface.surface)?.id);
+        }
+        for kernel in &kernels {
+            let ready =
+                wait_kernel(&client, *kernel, "ready", |s| s == KernelState::Idle || s.is_final())?;
+            if host_refused(harness, &ready, SCENARIO)? {
+                drop(client);
+                daemon.kill()?;
+                return Ok(());
+            }
+            ensure!(ready.state == KernelState::Idle, "{ready:?}");
+        }
+        drop(client);
+        daemon.kill()?;
+
+        let registry = registry_dir(harness);
+        let [healthy, unreadable, malformed] = [kernels[0], kernels[1], kernels[2]];
+        let unreadable_path = registration_path(&registry, unreadable);
+        std::fs::remove_file(&unreadable_path)?;
+        std::fs::create_dir(&unreadable_path)?;
+        let malformed_path = registration_path(&registry, malformed);
+        std::fs::write(&malformed_path, "console-host-registration 99\nfrom a newer build\n")?;
+
+        let (_daemon, client) = ChildDaemon::start(harness, &build)?;
+        let (listening, _) = serving(harness, &client)?;
+        eventually("the healthy host is reconnected at once", || {
+            connections_at(harness, listening, healthy, "1.0") >= 1
+        })?;
+        let waits = |kernel: KernelSessionId| {
+            let kernel = kernel.to_string();
+            harness.log().lines().skip(listening + 1).any(|line| {
+                line.contains("cannot be read; the session")
+                    && field(line, "kernel_session") == Some(kernel.as_str())
+            })
+        };
+        eventually("the other two wait", || waits(unreadable) && waits(malformed))?;
+        let all = kernel_sessions(&client)?;
+        for kernel in [unreadable, malformed] {
+            let state = all.iter().find(|info| info.id == kernel).map(|info| info.state);
+            ensure!(state == Some(KernelState::Idle), "{kernel} waits, live: {state:?}");
+            ensure!(connections_at(harness, listening, kernel, "1.0") == 0, "not reconnected");
+        }
+
+        // The user ends a waiting session: recorded at once, told to its host once found.
+        let end = Request::EndKernel(pb::EndKernel { kernel_session: unreadable.to_wire() });
+        ensure!(matches!(call(&client, end)?, Answer::Done(_)), "end_kernel was not done");
+        wait_kernel(&client, unreadable, "ending", |s| matches!(s, KernelState::Ending(_)))?;
+
+        std::fs::remove_dir(&unreadable_path)?;
+        for kernel in [unreadable, malformed] {
+            register(&registry, &Registration { kernel_session: kernel, pid: 0 })?;
+        }
+        let ended = wait_kernel(&client, unreadable, "ended", KernelState::is_final)?;
+        ensure!(ended.state == KernelState::Ended(KernelExit::Code(0)), "{:?}", ended.state);
+        eventually("the third host is reconnected", || {
+            connections_at(harness, listening, malformed, "1.0") >= 1
+        })?;
+        for kernel in [healthy, malformed] {
+            let ended = end_kernel(&client, kernel)?;
+            ensure!(ended.state == KernelState::Ended(KernelExit::Code(0)), "{:?}", ended.state);
+        }
+        drop(client);
+        harness.stop()?;
+        for surface in &seeded {
+            none_lost(&stored_document(harness, surface.document)?)?;
+        }
+        println!(
+            "unknown registrations: the healthy host reconnected at once; the unreadable and the \
+             malformed one waited, live, and were found later (one ended while it waited)"
+        );
         Ok(())
     })
 }
