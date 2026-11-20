@@ -104,6 +104,17 @@ function StartConsole {
   $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pidCondition) } 60
   return $null -ne $script:win
 }
+# The largest top-level window of the process (it may own small helper windows).
+function ResolveWindow {
+  if ($null -eq $script:proc) { return }
+  $c = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
+  $best = $null; $area = -1
+  foreach ($w in $AE::RootElement.FindAll($Scope::Children, $c)) {
+    $r = $w.Current.BoundingRectangle
+    if (($r.Width * $r.Height) -gt $area) { $area = $r.Width * $r.Height; $best = $w }
+  }
+  if ($best) { $script:win = $best }
+}
 function CloseConsole {
   if ($null -eq $script:proc -or $script:proc.HasExited) { return }
   [void][M111.Native]::PostMessage([System.IntPtr]$script:win.Current.NativeWindowHandle, 0x0010, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
@@ -124,6 +135,7 @@ if (-not (StartConsole)) { [Console]::Out.WriteLine('no window'); Finish 2 }
 $kernel = WaitFor { Test-Path (Join-Path $Out 'kernel.flag') } 150
 Check 'the test started the kernel' ([bool]$kernel)
 $header = WaitFor {
+  ResolveWindow
   $h = ById 'console.pane.header'
   if ($h -and $h.Current.Name -match 'bash' -and $h.Current.Name -notmatch 'starting|failed|ending|ended|lost') { $h.Current.Name }
 } 120

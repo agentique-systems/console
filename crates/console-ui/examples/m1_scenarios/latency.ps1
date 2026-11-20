@@ -147,6 +147,17 @@ function StartConsole {
   $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pid_) } 60
   return $null -ne $script:win
 }
+# The largest top-level window of the process (it may own small helper windows).
+function ResolveWindow {
+  if ($null -eq $script:proc) { return }
+  $c = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
+  $best = $null; $area = -1
+  foreach ($w in $AE::RootElement.FindAll($Scope::Children, $c)) {
+    $r = $w.Current.BoundingRectangle
+    if (($r.Width * $r.Height) -gt $area) { $area = $r.Width * $r.Height; $best = $w }
+  }
+  if ($best) { $script:win = $best }
+}
 function CloseConsole {
   if ($null -eq $script:proc -or $script:proc.HasExited) { return }
   [void][Probe]::PostMessage([IntPtr]$script:win.Current.NativeWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
@@ -212,12 +223,15 @@ function MeasureKey([string] $name, [int] $cx, [int] $cy, [int] $cw, [int] $ch, 
 $code = 0
 if (-not (StartConsole)) { Log 'no window'; exit 2 }
 $header = WaitFor {
+  ResolveWindow
   $h = ById 'console.pane.header'
   if ($h -and $h.Current.Name -match 'pwsh|powershell' -and $h.Current.Name -notmatch 'starting|failed|ending|ended|lost') { $h.Current.Name }
 } 420
 if ($null -eq $header) {
   Log 'no kernel'
   Log ("pane header: " + (ById 'console.pane.header').Current.Name)
+  foreach ($w in $AE::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)))) { Log ("window: $($w.Current.Name) $($w.Current.BoundingRectangle)") }
+  foreach ($e in $script:win.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 25) { Log ("element: $($e.Current.AutomationId) | $($e.Current.Name)") }
   Get-ChildItem -Path $DataDir -Recurse -File -Include '*.log' -ErrorAction SilentlyContinue | ForEach-Object {
     Log "---- $($_.FullName)"; Get-Content -Path $_.FullName -Tail 40 | ForEach-Object { Log $_ }
   }
