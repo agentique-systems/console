@@ -125,10 +125,10 @@ pub(crate) const RULES: &[DepRule] = &[
         why: "daemon-side crates never depend on GPUI",
     },
     DepRule {
-        // Pure crates: models and encoders that are tested without a window, a daemon, or a
+        // Pure crates: the text and document models, tested without a window, a daemon, or a
         // runtime. `console-ui` may depend on them (spec §14.2: only `console-ui` and the app
         // depend on GPUI).
-        subjects: Subjects::Named(&["console-input", "console-text", "console-document-view"]),
+        subjects: Subjects::Named(&["console-text", "console-document-view"]),
         reach: Reach::Transitive,
         forbidden: &[GPUI, Forbid::Crate("tokio")],
         dev_deps: DevDeps::Count,
@@ -445,7 +445,6 @@ mod tests {
         "console-ui",
         "console",
         "consoled",
-        "console-input",
         "console-document-view",
         "console-text",
         "console-kernel",
@@ -470,7 +469,7 @@ mod tests {
                 &[
                     "console-protocol",
                     "console-client",
-                    "console-input",
+                    "console-text",
                     "console-document-view",
                     "gpui",
                     "gpui_platform",
@@ -478,7 +477,7 @@ mod tests {
             ),
             ("gpui", &["gpui_macros", "smol"]),
             ("console", &["console-ui", "console-client", "gpui"]),
-            ("console-input", &["thiserror"]),
+            ("console-text", &["console-domain", "unicode-width"]),
             (
                 "console-document-view",
                 &["console-domain", "console-protocol", "console-text", "thiserror"],
@@ -489,7 +488,6 @@ mod tests {
                 &["console-domain", "console-pty", "console-terminal", "console-kernel"],
             ),
             ("benchmarks", &["console-terminal", "console-document-view"]),
-            ("console-text", &["console-domain", "unicode-width"]),
         ]
     }
 
@@ -613,12 +611,10 @@ mod tests {
     fn pure_crates_must_not_depend_on_gpui_or_tokio() {
         let mut edges = healthy();
         edges[13] = ("console-document-view", &["console-domain", "gpui"]);
-        edges[12] = ("console-input", &["thiserror", "tokio"]);
-        edges[17] = ("console-text", &["console-domain", "tokio"]);
+        edges[12] = ("console-text", &["console-domain", "tokio"]);
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         for expected in [
             "console-document-view must not depend on gpui (console-document-view -> gpui): pure crates",
-            "console-input must not depend on tokio (console-input -> tokio): pure crates",
             "console-text must not depend on tokio (console-text -> tokio): pure crates",
         ] {
             assert!(
@@ -780,12 +776,12 @@ mod tests {
         let mut edges = healthy();
         edges[6] = ("console-store", &["console-domain", "rusqlite", "dev:gpui"]);
         edges[1] = ("console-protocol", &["console-domain", "prost", "bytes", "dev:tokio"]);
-        edges[12] = ("console-input", &["thiserror", "dev:tokio"]);
+        edges[12] = ("console-text", &["console-domain", "dev:tokio"]);
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         for expected in [
             "console-store must not depend on gpui (console-store -> gpui, a dev-dependency): daemon-side",
             "console-protocol must not depend on tokio (console-protocol -> tokio, a dev-dependency): domain",
-            "console-input must not depend on tokio (console-input -> tokio, a dev-dependency): pure",
+            "console-text must not depend on tokio (console-text -> tokio, a dev-dependency): pure",
         ] {
             assert!(
                 found.iter().any(|v| v.contains(expected)),

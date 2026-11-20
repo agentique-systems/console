@@ -1084,13 +1084,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console-input"
-version = "0.1.0"
-dependencies = [
- "proptest",
-]
-
-[[package]]
 name = "console-integration-tests"
 version = "0.1.0"
 dependencies = [
@@ -1236,7 +1229,6 @@ dependencies = [
  "console-client",
  "console-document-view",
  "console-domain",
- "console-input",
  "console-protocol",
  "console-text",
  "gpui",
@@ -1244,7 +1236,6 @@ dependencies = [
  "gpui_windows",
  "jiff",
  "png 0.18.1",
- "proptest",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

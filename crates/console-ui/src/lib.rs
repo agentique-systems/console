@@ -12,7 +12,8 @@
 //!
 //! One window shows one pane with one notebook surface ([`notebook`], spec §3.1, §3.2): its
 //! cells with their chrome ([`cell`]), finished output and live screens on the terminal grid
-//! ([`terminal`]).
+//! ([`terminal`]), the input editor below them ([`editor`], spec §3.3), and the key capture of the
+//! live cell ([`keys`], spec §3.5, §8.3). [`init`] binds their keys.
 //!
 //! # The daemon
 //!
@@ -50,7 +51,6 @@
 pub mod cell;
 pub mod daemon;
 pub mod editor;
-pub mod input;
 pub mod keys;
 pub mod notebook;
 mod root;
@@ -62,7 +62,7 @@ use std::rc::Rc;
 
 use console_protocol::Channel;
 use gpui::{
-    App, AppContext as _, Bounds, DisplayId, TitlebarOptions, WindowBounds, WindowHandle,
+    App, AppContext as _, Bounds, DisplayId, Global, TitlebarOptions, WindowBounds, WindowHandle,
     WindowOptions, px, size,
 };
 
@@ -246,6 +246,20 @@ pub fn main_window_options(cx: &App, options: &AppOptions) -> Result<WindowOptio
     })
 }
 
+/// Binds the keys of the input editor and of live cells (spec §3.3, §8.3) for the whole
+/// application. [`open_main_window`] calls it; calling it again does nothing.
+pub fn init(cx: &mut App) {
+    /// Marks an application whose keys are bound.
+    struct KeysBound;
+    impl Global for KeysBound {}
+    if cx.has_global::<KeysBound>() {
+        return;
+    }
+    cx.set_global(KeysBound);
+    editor::init(cx);
+    keys::init(cx);
+}
+
 /// Opens the main window with a [`RootView`] for the channel in `options` (spec §3.1), with
 /// the daemon reached through `connector`; `None` opens it offline.
 ///
@@ -264,13 +278,14 @@ pub fn open_main_window(
 ) -> Result<WindowHandle<RootView>, RunError> {
     let channel = options.channel.clone();
     let window_options = main_window_options(cx, options)?;
+    init(cx);
     cx.open_window(window_options, |window, cx| {
         // The platform has the title from the window options already. Setting it here as well
         // gives it to the accessibility tree, and to the test platform, which keeps no other.
         window.set_window_title(WINDOW_TITLE);
         let connection =
             connector.map(|connector| cx.new(|cx| DaemonConnection::new(connector, cx)));
-        cx.new(|cx| RootView::new(channel, connection, cx))
+        cx.new(|cx| RootView::new(channel, connection, window, cx))
     })
     .map_err(|error| RunError::OpenWindow(error.into()))
 }

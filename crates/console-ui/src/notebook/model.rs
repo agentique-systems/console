@@ -198,6 +198,8 @@ pub struct NotebookModel {
     failed: HashMap<OutputSource, OutputSize>,
     /// `None` while there is no connection.
     asked: Option<Asked>,
+    /// Runs that started since [`Self::take_started`] was last called, in order.
+    started: Vec<RunId>,
 }
 
 impl Default for NotebookModel {
@@ -225,6 +227,7 @@ impl NotebookModel {
             live_cells: BTreeSet::new(),
             failed: HashMap::new(),
             asked: None,
+            started: Vec::new(),
         }
     }
 
@@ -273,11 +276,18 @@ impl NotebookModel {
             }
             DaemonEvent::Delta(delta) => {
                 let ours = self.view.document().map(Document::id);
-                if ours == Some(delta.document)
-                    && let Err(error) = self.view.apply_delta(&delta)
-                {
-                    tracing::debug!(%error, "a document delta does not apply; subscribing again");
-                    self.resubscribe();
+                if ours == Some(delta.document) {
+                    let before = self.running();
+                    match self.view.apply_delta(&delta) {
+                        Ok(_) => {
+                            let after = self.running();
+                            self.started.extend(after.difference(&before));
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "a document delta does not apply; subscribing again");
+                            self.resubscribe();
+                        }
+                    }
                 }
             }
             DaemonEvent::DocumentEnded(document) => {
@@ -294,6 +304,8 @@ impl NotebookModel {
                 self.screens.remove(&run);
             }
             DaemonEvent::Lines(lines) => self.store_lines(lines),
+            // The input editor's answers: the pane passes them on.
+            DaemonEvent::Completions { .. } | DaemonEvent::History { .. } => {}
             DaemonEvent::Failed { request, error } => {
                 // The daemon's messages carry no terminal output and no command text
                 // (`docs/protocols/client.md` "Errors"); still, debug level only.
@@ -329,6 +341,7 @@ impl NotebookModel {
             self.expanded.clear();
             self.live_cells.clear();
             self.failed.clear();
+            self.started.clear();
         }
         self.placement = placement;
     }
@@ -488,6 +501,41 @@ impl NotebookModel {
     #[must_use]
     pub fn screen(&self, run: RunId) -> Option<&LiveScreen> {
         self.screens.get(&run)
+    }
+
+    /// The runs that started while this pane watched, since the last call: a starting run
+    /// takes the keyboard focus (spec §3.5). A run found running in a snapshot did not start
+    /// now and is not listed.
+    pub fn take_started(&mut self) -> Vec<RunId> {
+        std::mem::take(&mut self.started)
+    }
+
+    /// Whether `run` is running.
+    #[must_use]
+    pub fn is_running(&self, run: RunId) -> bool {
+        self.view
+            .document()
+            .and_then(|document| document.run(run))
+            .is_some_and(|run| run.status == RunStatus::Running)
+    }
+
+    /// The run that is running, the most recent one if several are (one per kernel session,
+    /// spec §3.6): what Ctrl+C in an empty input editor interrupts (spec §3.5).
+    #[must_use]
+    pub fn running_run(&self) -> Option<RunId> {
+        // Run IDs are UUIDv7: a later run has a larger ID.
+        self.running().into_iter().next_back()
+    }
+
+    /// Whether the input editor may submit a command now: the document is here, and its kernel
+    /// is not a Raw-level session, which is one live cell (spec §4.2). A busy kernel queues the
+    /// command (spec §3.6); a surface without a live kernel gets one.
+    #[must_use]
+    pub fn takes_submissions(&self) -> bool {
+        self.view.document().is_some()
+            && !self
+                .kernel()
+                .is_some_and(|info| info.state.is_live() && info.level == KernelLevel::Raw)
     }
 
     /// The running run whose program uses the alternate screen: its cell fills the pane
