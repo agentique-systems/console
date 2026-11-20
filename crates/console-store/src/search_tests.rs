@@ -296,16 +296,24 @@ impl Harness {
         self.kept[stream].first = self.kept[stream].first.max(first);
     }
 
-    /// Deletes the cell of a stream's run, with its run and output (spec §3.10).
+    /// Ends a stream's run and deletes its cell, with the run and its output (spec §3.10: a
+    /// cell whose run is running is not deleted).
     fn delete(&mut self, stream: usize) {
         if self.kept[stream].deleted {
             return;
         }
-        let cell = self.cells[stream];
+        let (cell, run) = (self.cells[stream], self.runs[stream]);
         let book = &mut self.books[stream];
+        book.kernel.run_finished(run).unwrap();
+        let finished = book
+            .document
+            .finish_run(run, RunStatus::Succeeded, Timestamp(20), None, false)
+            .unwrap();
         let revision = book.document.cell(cell).unwrap().revision;
         let delta = book.document.delete_cell(cell, revision).unwrap();
         let mut txn = self.store.as_mut().unwrap().begin().unwrap();
+        txn.apply_delta(&finished).unwrap();
+        txn.update_kernel_session(&record(&book.kernel)).unwrap();
         txn.apply_delta(&delta).unwrap();
         txn.commit().unwrap();
         self.kept[stream].deleted = true;
@@ -526,13 +534,20 @@ proptest! {
     }
 }
 
-/// A harness whose three streams hold `lines` published lines each, indexed or not.
+/// A harness whose three streams hold `lines` published lines each, indexed or not, published
+/// 25 lines at a time: each publish appends a frame, and a chunk takes frames until it holds
+/// `open_chunk_bytes`, so a stream spans several chunks and every chunk several rows.
 fn published(lines: u64, open_chunk_bytes: u64, indexed: bool) -> Harness {
     let mut h = Harness::new(open_chunk_bytes);
-    for stream in 0..STREAMS {
-        h.append(stream, lines);
+    let mut left = lines;
+    while left > 0 {
+        let batch = left.min(25);
+        for stream in 0..STREAMS {
+            h.append(stream, batch);
+        }
+        h.publish(0b111, None);
+        left -= batch;
     }
-    h.publish(0b111, None);
     if indexed {
         h.index_all();
     }
@@ -625,7 +640,14 @@ fn a_step_indexes_bounded_pieces_and_stops_when_its_time_is_spent() {
     let reserved: i64 = count(conn, "SELECT max(id_end) - min(id) FROM output_search");
     assert!(reserved >= 3, "the row reserved IDs for its pieces");
     assert!(!h.store_mut().index_output(IndexLimits::DEFAULT).unwrap(), "nothing waits");
-    h.check(0, UNBOUNDED);
+    // Every line is found once, in whichever piece it is (the harness's model knows other
+    // lines than these).
+    for n in [0u64, 342, 343, 685, 686, 999] {
+        let query = SearchQuery { text: format!("{n:010} "), ignore_case: false };
+        let found = h.paged(&query, 0, UNBOUNDED);
+        let at: Vec<(u64, u32)> = found.iter().map(|m| (m.at.line, m.at.offset)).collect();
+        assert_eq!(at, vec![(n, 0)], "line {n}");
+    }
     h.check_rows();
 }
 
@@ -772,12 +794,17 @@ fn a_stream_that_grows_between_pages_is_searched_from_where_the_page_ended() {
         let plain = |text: &str, continues| {
             LogicalLine::segment(StyledText::plain(text).unwrap(), text.len() as u32, continues)
         };
-        let writer = h.writers[0].as_mut().unwrap();
+        // The stream searched first: a page with no work left stops after it, before the next
+        // source.
+        let s = (0..STREAMS)
+            .min_by_key(|s| SearchPosition { source: h.source(*s), line: 0, offset: 0 })
+            .unwrap();
+        let writer = h.writers[s].as_mut().unwrap();
         writer.append(0, &[plain("first", false), plain("second", continues)]).unwrap();
-        h.publish(0b001, None);
+        h.publish(1 << s, None);
         let query = SearchQuery { text: "needle".into(), ignore_case: false };
         let sources = h.sources();
-        // Every page ends as soon as it moved on: the last ends with the stream.
+        // Every page ends as soon as it moved on: the last ends with the sources.
         let mut after = None;
         loop {
             let page = h.store().search(&query, &sources, after, 0, EAGER).unwrap();
@@ -790,9 +817,9 @@ fn a_stream_that_grows_between_pages_is_searched_from_where_the_page_ended() {
         let resume = after.expect("the pages ended with a next");
         assert_eq!(resume.line, 1, "continues {continues}");
         // The stream gains a line that starts with the needle.
-        let writer = h.writers[0].as_mut().unwrap();
+        let writer = h.writers[s].as_mut().unwrap();
         writer.append(2, &[plain("needle at the start", false)]).unwrap();
-        h.publish(0b001, None);
+        h.publish(1 << s, None);
         let page = h.store().search(&query, &sources, Some(resume), 0, UNBOUNDED).unwrap();
         let at: Vec<(u64, u32)> = page.matches.iter().map(|m| (m.at.line, m.at.offset)).collect();
         assert_eq!(at, vec![(2, 0)], "continues {continues}");
@@ -804,9 +831,12 @@ fn a_stream_that_grows_between_pages_is_searched_from_where_the_page_ended() {
 /// room again, what was left out is indexed again.
 #[test]
 fn the_index_keeps_within_its_share_and_takes_the_oldest_back_when_there_is_room() {
-    let mut h = published(400, 2_048, false);
-    // A share of about four rows' estimates.
-    let share = 16_000;
+    // What the whole index is counted at; then it is emptied, its rows waiting again.
+    let mut h = published(400, 2_048, true);
+    let full = h.store().search_index_bytes().unwrap();
+    h.unicode_change();
+    // A share of about a third of it.
+    let share = full / 3 / 20 * 20;
     let total = share * 100 / INDEX_SHARE_PERCENT;
     assert_eq!(index_share(total), share);
     h.store_mut().set_budgets(Budgets { surface: u64::MAX, total });
