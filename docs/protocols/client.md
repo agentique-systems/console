@@ -126,6 +126,51 @@ ignoring the case of ASCII letters (`console_domain::history::HistoryQuery::matc
 mutating. The kernel adds each run's text to the shell's own history itself; the host protocol
 has no `add_history`.
 
+**Paging.** A list request carries `after` (the ID of the last item already received; empty
+from the start) and `limit` (0: the daemon's choice). Items come in ID order; the daemon ends
+a page early so that it fits a frame, never with no item while items remain, and sets `more`
+when items remain (`client::take_page`).
+
+**Revisions.** Edits carry the revision they were based on: a cell's revision for document
+edits, the view's for layout transactions (`apply_layout` replaces the whole tree, in
+canonical form), the workspace's or surface's for renames and deletes. A stale one is
+`STALE_REVISION`. Before `apply_layout` a client checks the layout with
+`client::apply_layout_request` (canonical form, at most 256 panes, splits nested at most 24
+deep): a deeper tree would not even decode. **Pane state** is outside the view's revision:
+`set_pane_state` (last writer wins, reply `done`) records the scroll anchor and follow mode
+and, when given, the pane's input draft, and never makes a layout transaction stale. Views
+carry only scroll anchors and follow modes; a pane's draft is a separate record of up to
+256 KiB, keyed by pane ID and read with `get_pane_draft`. A layout transaction keeps the
+scroll anchor and follow mode of every pane whose ID and surface survive. A draft is deleted
+only when no view, open or closed, holds its pane any more (`workspace::orphaned_panes`): to
+move a pane to another view with its draft, add it to the target view first, then remove it
+from the source. `close_view` keeps its panes and drafts, and `reopen_view` (the undo of a
+close) finds them as they were.
+
+**Runs per cell.** A command cell lists at most 10,000 runs; running a full cell again is
+answered `QUOTA_EXCEEDED` (spec §3.6 sets no maximum; the bound keeps a cell within a frame).
+
+**Lifecycle rules** (spec §3.10): `close_view` and `delete_workspace` end only the kernels
+listed in `end_kernels`, and only those of surfaces shown nowhere else (`PERMISSION_DENIED`
+otherwise); `delete_surface` needs its kernel ended or named. Nothing ends a kernel because a
+connection closed.
+
+**Daemon control.** `daemon_status` answers the daemon version, channel, instance ID, uptime,
+connected clients, and live kernel sessions. `stop_daemon` is refused with `BUSY` while kernel
+sessions are live unless `force` is set; with `force` the reply lists the kernel sessions that
+end, and the daemon then ends them and exits. The daemon never ends a kernel without that
+explicit choice.
+
+**Paste.** A paste larger than one frame is sent as several `paste` parts in order, the first
+with `first`, the last with `last` (a paste that fits is one part with both). The daemon keeps
+one paste open per kernel session (`console_domain::input::PasteOrder`): while it is open,
+other input to the session is answered `BUSY`; a part that does not continue it (another
+client, `first` while open, a later part while none is open) is answered `UNSUPPORTED`; when
+the pasting client disconnects, the run ends, or the paste has seen no part for 5 s
+*(tunable)*, the daemon sends the empty `last` part itself.
+The session host sanitizes the parts as one text and writes one bracketed-paste start and end
+around the whole paste (spec §4.6, §12.2).
+
 **Versions.** The negotiated version applies to the whole connection. On a 2.0 connection
 `complete`, `query_history`, and sequenced IDs are answered `UNSUPPORTED`, and a 2.1 client does
 not send them there (a 2.0 daemon would close the connection for an unknown request). Fields
