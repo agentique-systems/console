@@ -660,8 +660,13 @@ fn g_fifty_runs_back_to_back() -> anyhow::Result<()> {
             cells = background_cells(follower)?;
         }
         follower.pump(Duration::from_millis(1500));
+        // bash reports the ended job before its next prompt: in the next run (K.md).
         let after = run_to_end_in(follower, notebook.document, "echo ck-after")?;
-        ensure!(after == ["ck-after"], "{after:?}");
+        ensure!(
+            after.first().is_some_and(|line| line == "ck-after")
+                && after[1..].iter().all(|line| line.starts_with("[1]+  Done")),
+            "{after:?}"
+        );
         let cells: Vec<Vec<String>> =
             background_cells(follower)?.iter().map(|lines| trimmed(&lines.join("\n"))).collect();
         ensure!(cells == [vec!["done".to_owned()]], "one background cell with \"done\": {cells:?}");

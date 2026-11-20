@@ -42,12 +42,14 @@
 //! Enter; otherwise one line and Enter at a time, the next one at the shell's next prompt that
 //! counts, or at its continuation prompt (cmd's `More? `, PowerShell's `>> `) once that is the
 //! last thing shown and the terminal is quiet. Live input that came before is written right
-//! after. A resize keeps bash's typing and its signal apart: readline that is waiting for the
-//! rest of an escape sequence (the paste's start, `ESC [ 200 ~`) when SIGWINCH arrives takes the
-//! ESC alone and the rest as typed text. So a resize while bash sits at its prompt starts the
-//! quiet wait again, and one while bash has not taken a pasted run (no execute marker yet) is
-//! held until it has (its execute marker, or the next prompt), at most [`RESIZE_HOLD_LIMIT`].
-//! cmd and PowerShell are resized at once.
+//! after. A resize is kept apart from bash's pastes: readline under MSYS2 handles SIGWINCH only
+//! once it reads typed text, and when it handles it between the paste's `ESC` and `[200~`, it
+//! takes the `ESC` alone and types `[200~` into the line. So after a resize the next paste waits
+//! for the terminal to be quiet, and readline is first woken with a space and a backspace
+//! ([`WAKE`], which leave the line as it was; readline redraws its prompt then); a resize while
+//! bash has not taken a pasted run (no execute marker yet) is held until it has (its execute
+//! marker, or the next prompt), at most [`RESIZE_HOLD_LIMIT`]. cmd and PowerShell are resized at
+//! once.
 //!
 //! **What is output.** The prompt (from `A` to `B`) is not output of any stream: what the
 //! terminal shows meanwhile is held, and dropped with the prompt when it counts; held lines are
@@ -100,6 +102,12 @@ pub const PROMPT_DRAW_LIMIT: Duration = Duration::from_secs(2);
 /// How long a resize waits for bash to take a pasted run *(tunable)*: then it is applied
 /// anyway (a line bash continues, `PS2`, shows no marker until it is complete).
 pub const RESIZE_HOLD_LIMIT: Duration = Duration::from_secs(2);
+
+/// What wakes readline after a resize before a paste: a space and a backspace (Delete), which
+/// leave the line as it was. readline handles SIGWINCH only once it reads typed text, and when
+/// that text is the paste's `ESC`, the redraw between it and `[200~` makes readline take the
+/// `ESC` alone and `[200~` as typed text.
+const WAKE: &[u8] = b" \x7f";
 
 /// Where a Prompt-level shell is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +220,9 @@ pub(super) struct Prompt {
     gate: Gate,
     /// A resize held while bash has not taken the pasted run, and since when.
     held_size: Option<(TerminalSize, Since)>,
+    /// bash was resized since it last read typed text: readline is woken before the next
+    /// paste ([`WAKE`]).
+    wake: bool,
 }
 
 impl Prompt {
@@ -237,6 +248,7 @@ impl Prompt {
             text: Vec::new(),
             gate: Gate::Closed,
             held_size: None,
+            wake: false,
         }
     }
 
@@ -439,12 +451,15 @@ impl<S: VtScreen> Engine<S> {
         true
     }
 
-    /// The terminal was resized: bash at its prompt gets nothing typed until the terminal has
-    /// been quiet for [`PROMPT_QUIET`] since (readline redraws its prompt on the resize).
+    /// The terminal was resized: bash's next paste comes after [`WAKE`], and bash at its prompt
+    /// gets nothing typed until the terminal has been quiet for [`PROMPT_QUIET`] since.
     pub(super) fn prompt_resized(&mut self) {
         let Mode::Prompt(prompt) = &mut self.mode else { return };
-        if prompt.markers.execute && prompt.phase == Phase::AtPrompt && prompt.gate != Gate::Closed
-        {
+        if !prompt.markers.execute {
+            return;
+        }
+        prompt.wake = true;
+        if prompt.phase == Phase::AtPrompt && prompt.gate != Gate::Closed {
             prompt.gate = Gate::Opening(Since::NextTick);
         }
     }
@@ -764,6 +779,16 @@ impl<S: VtScreen> Engine<S> {
         let execute = prompt.markers.execute;
         let Some(run) = prompt.run.as_mut() else { return };
         let first = !run.started;
+        if first && prompt.wake && modes.bracketed_paste {
+            // readline handles a resize only once it reads typed text: first text without an
+            // escape sequence, then the paste once the terminal is quiet again.
+            prompt.wake = false;
+            prompt.gate = Gate::Opening(Since::NextTick);
+            tracing::debug!("readline is woken before the paste");
+            self.actions.push_back(Action::Type(WAKE.to_vec()));
+            return;
+        }
+        prompt.wake = false;
         // The type-ahead this prompt dropped came before the run (spec §4.4 item 4).
         let discarded = if first { std::mem::take(&mut prompt.discarded) } else { 0 };
         let line = match run.text.take() {

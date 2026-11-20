@@ -948,11 +948,11 @@ fn a_prompt_bash_draws_again_is_no_background_output() {
     assert!(!world.everywhere().iter().any(|line| line.trim() == "$"), "{:?}", world.lines);
 }
 
-/// readline that is waiting for the rest of an escape sequence (the paste's `ESC [ 200 ~`)
-/// when SIGWINCH arrives takes the ESC alone and types `[200~` into the line. So a resize
-/// while bash has not taken a pasted run (no execute marker yet) waits until it has, or until
-/// [`RESIZE_HOLD_LIMIT`]; a resize at the prompt starts the quiet wait before typing again. cmd
-/// and PowerShell resize at once.
+/// readline that handles SIGWINCH between the paste's `ESC` and `[200~` takes the `ESC` alone
+/// and types `[200~` into the line (K.md "Prompt level", M2-13). So a resize while bash has not
+/// taken a pasted run (no execute marker yet) waits until it has, or until
+/// [`RESIZE_HOLD_LIMIT`]; after a resize at the prompt the next paste waits for quiet and comes
+/// after a wake. cmd and PowerShell resize at once.
 #[test]
 fn a_resize_never_meets_a_paste_bash_has_not_taken() {
     let shell = Shell::new(BASH);
@@ -992,6 +992,39 @@ fn a_resize_never_meets_a_paste_bash_has_not_taken() {
     assert_eq!(world.resizes.len(), 2);
     world.tick(1);
     assert_eq!(world.resizes.last(), Some(&terminal(80, 24)));
+
+    // readline handles a resize only once it reads typed text: after a resize it is woken with
+    // a space and a backspace first (it redraws its prompt then, which is no output), and the
+    // paste follows once the terminal is quiet. Without a resize since, a paste goes at once.
+    let shell = Shell::new(BASH);
+    let mut world = prompt_world(BASH);
+    world.launch(KernelLevel::Prompt);
+    world.pty(b"\x1b[?2004h");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    world.quiet();
+    world.send(&HostCommand::Resize(terminal(60, 20)));
+    let run = world.submit_text("echo c");
+    world.tick(0);
+    world.quiet();
+    assert_eq!(world.typed, [" \x7f"], "the wake, not the paste");
+    assert!(!world.started(run));
+    let mut woken = b" \x08 \x08".to_vec();
+    woken.extend(redraw(&shell, "$ "));
+    world.pty(&woken);
+    world.tick(millis(PROMPT_QUIET) - 1);
+    assert_eq!(world.typed.len(), 1);
+    world.tick(1);
+    assert_eq!(world.typed, [" \x7f", "\x1b[200~echo c\x1b[201~\r"]);
+    world.pty(b"\x1b[?2004l\r\necho c\r\n");
+    world.pty(&shell.execute());
+    world.pty(b"c\r\n\x1b[?2004h");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert_eq!(world.run_lines(run), ["c"]);
+    world.tick(2_100);
+    assert!(world.background().is_empty(), "{:?}", world.background());
+    world.submit_text("echo d");
+    assert_eq!(world.typed.len(), 3);
+    assert!(world.typed[2].starts_with("\x1b[200~"), "{:?}", world.typed);
 
     for markers in [CMD, PS] {
         let shell = Shell::new(markers);

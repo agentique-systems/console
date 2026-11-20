@@ -53,17 +53,15 @@ impl Session {
     /// Starts `program` with `args` from its Prompt-level plan, in a hermetic home that `setup`
     /// fills, and waits for its first prompt.
     fn start(program: &Path, args: &[&str], setup: &dyn Fn(&Path)) -> Option<(Session, Prompt)> {
-        Session::start_with(program, args, &[], setup, &|_| {})
+        Session::start_with(program, args, &[], setup)
     }
 
-    /// [`Session::start`] with `env` added to the environment, and `starting` done to the
-    /// pseudoterminal while the shell starts (before its first prompt).
+    /// [`Session::start`] with `env` added to the environment.
     fn start_with(
         program: &Path,
         args: &[&str],
         env: &[(&str, &str)],
         setup: &dyn Fn(&Path),
-        starting: &dyn Fn(&Pty),
     ) -> Option<(Session, Prompt)> {
         let backend = backend()?;
         let home = tempfile::Builder::new().prefix("ck-home-").tempdir().expect("home");
@@ -117,7 +115,6 @@ impl Session {
             work: work.path().to_path_buf(),
             _dirs: vec![home, work, integration],
         };
-        starting(&session.pty);
         let first = session.prompt(0, FIRST_PROMPT);
         eprintln!(
             "MEASURE first_prompt_ms_{} {}",
@@ -439,8 +436,7 @@ fn git_bash_keeps_its_nonce_out_of_exports_and_traces() {
         return;
     }
     let env = [("SHELLOPTS", "allexport:xtrace")];
-    let Some((session, first)) =
-        Session::start_with(&bash, &["--login", "-i"], &env, &|_| {}, &|_| {})
+    let Some((session, first)) = Session::start_with(&bash, &["--login", "-i"], &env, &|_| {})
     else {
         return;
     };
@@ -536,66 +532,18 @@ fn paste(text: &str) -> Vec<u8> {
     format!("\x1b[200~{text}\x1b[201~\r").into_bytes()
 }
 
-/// What one way of typing did, over its runs.
-#[derive(Default)]
-struct Tally {
-    runs: u32,
-    failed: u32,
-    shown_after_b: u32,
-    input_marker_again: u32,
-}
+/// What wakes readline before a paste after a resize (the session host's `WAKE`): a space and
+/// a backspace, which leave the line as it was.
+const WAKE: &[u8] = b" \x7f";
 
-impl Tally {
-    /// Checks the run of `typed` (whose output is `ck-<n>`) from `prompt` to `next`, and what
-    /// the terminal showed after `next` once it was quiet for 300 ms.
-    fn check(&mut self, mode: &str, session: &Session, prompt: &Prompt, next: &Prompt, n: u32) {
-        quiet(session, Duration::from_millis(300));
-        let bytes = session.bytes();
-        self.runs += 1;
-        let text = visible(&bytes[prompt.input..next.at]);
-        let ok = next.exit == Some(0)
-            && !text.contains("[200~")
-            && !text.contains("not found")
-            && text.lines().any(|line| line.trim() == format!("ck-{n}"));
-        if !ok {
-            self.failed += 1;
-            if self.failed <= 2 {
-                eprintln!(
-                    "EVIDENCE {mode} run {n} failed (exit {:?}): {}",
-                    next.exit,
-                    printable(&bytes[prompt.input..next.input])
-                );
-            }
-        }
-        let after = &bytes[next.input..];
-        let again = scan(after, 0).iter().any(|(_, _, m)| matches!(m, Some(Marker::Input { .. })));
-        self.input_marker_again += u32::from(again);
-        if !visible(after).trim().is_empty() {
-            self.shown_after_b += 1;
-            if self.shown_after_b <= 2 {
-                eprintln!(
-                    "EVIDENCE {mode} run {n} shown after B: {} (the run: {})",
-                    printable(after),
-                    printable(&bytes[prompt.input..next.input])
-                );
-            }
-        }
-    }
-
-    fn print(&self, mode: &str) {
-        eprintln!(
-            "MEASURE pastes_{mode} failed {}/{}, text shown after B {}, B drawn again {}",
-            self.failed, self.runs, self.shown_after_b, self.input_marker_again
-        );
-    }
-}
-
-/// Diagnostics: Git Bash takes back-to-back pastes typed the way the session host types them
-/// (after `B` and 150 ms without output), and the same with a resize of the terminal around the
-/// typing, while a run runs, or while the shell starts (a window that lays itself out). Prints
-/// what each way of typing did, and what the terminal shows after each prompt.
+/// Spec §4.2, §5.5 (M2-13): under MSYS2 readline handles SIGWINCH only once it reads typed
+/// text. A paste typed after a resize, even once the terminal has been quiet for 150 ms, can
+/// reach readline with its prompt's redraw between the paste's `ESC` and `[200~`: readline takes
+/// the `ESC` alone and runs `[200~…` (measured and printed, not asserted: it is a race). Woken
+/// first with a space and a backspace, readline redraws its prompt then (its input marker once
+/// more) and takes every paste whole.
 #[test]
-fn git_bash_takes_back_to_back_pastes() {
+fn git_bash_takes_a_paste_after_a_resize_once_woken() {
     if !windows() {
         eprintln!("SKIP: Git Bash is Windows only");
         return;
@@ -612,85 +560,48 @@ fn git_bash_takes_back_to_back_pastes() {
     eprintln!("EVIDENCE msys runtime and bash: {}", visible(&version));
     let mut prompt = session.prompt(first.input, TIMEOUT);
     let mut n = 0u32;
-    let wide = std::cell::Cell::new(true);
-    let resize = || {
-        wide.set(!wide.get());
-        let cols = if wide.get() { 100 } else { 60 };
-        session.pty.resize(PtySize::new(cols, 30)).expect("resize");
-    };
-    for mode in [
-        "quiet",
-        "resize-then-quiet",
-        "resize-then-type",
-        "idle-resize-then-1s",
-        "type-then-resize",
-        "resize-during-run",
-    ] {
-        let mut tally = Tally::default();
-        for i in 0..12u32 {
+    for woken in [false, true] {
+        let runs = if woken { 24 } else { 12 };
+        let (mut failed, mut redrawn) = (0u32, 0u32);
+        for _ in 0..runs {
             n += 1;
-            let mut text = format!("echo ck-{n}");
-            match mode {
-                "resize-then-quiet" => {
-                    resize();
-                    quiet(&session, Duration::from_millis(150));
-                }
-                "resize-then-type" => {
-                    resize();
-                    std::thread::sleep(Duration::from_millis(u64::from(i % 4) * 10));
-                }
-                "idle-resize-then-1s" => {
-                    resize();
-                    std::thread::sleep(Duration::from_millis(1000));
-                }
-                "resize-during-run" => text = format!("sleep 0.3; echo ck-{n}"),
-                _ => quiet(&session, Duration::from_millis(150)),
+            let cols = if n % 2 == 0 { 100 } else { 60 };
+            session.pty.resize(PtySize::new(cols, 30)).expect("resize");
+            quiet(&session, Duration::from_millis(150));
+            if woken {
+                let from = session.bytes().len();
+                session.type_bytes(WAKE);
+                quiet(&session, Duration::from_millis(150));
+                let markers = scan(&session.bytes(), from);
+                redrawn += u32::from(
+                    markers.iter().any(|(_, _, m)| matches!(m, Some(Marker::Input { .. }))),
+                );
             }
-            session.type_bytes(&paste(&text));
-            match mode {
-                "type-then-resize" => {
-                    std::thread::sleep(Duration::from_millis(u64::from(i % 4) * 2));
-                    resize();
-                }
-                "resize-during-run" => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    resize();
-                }
-                _ => {}
-            }
+            session.type_bytes(&paste(&format!("echo ck-{n}")));
             let next = session.prompt(prompt.input, TIMEOUT);
-            tally.check(mode, &session, &prompt, &next, n);
+            let bytes = session.bytes();
+            let text = visible(&bytes[prompt.input..next.at]);
+            let ok = next.exit == Some(0)
+                && !text.contains("[200~")
+                && text.lines().any(|line| line.trim() == format!("ck-{n}"));
+            if !ok {
+                failed += 1;
+                if failed == 1 {
+                    eprintln!(
+                        "EVIDENCE a paste after a resize, woken {woken}, failed (exit {:?}): {}",
+                        next.exit,
+                        printable(&bytes[prompt.input..next.input])
+                    );
+                }
+            }
             prompt = next;
         }
-        tally.print(mode);
-    }
-
-    // A resize while the shell starts, then the first paste once its prompt is quiet (a new
-    // notebook whose window gives it its size).
-    let mut tally = Tally::default();
-    for i in 0..8u32 {
-        let delay = Duration::from_millis(u64::from(i) * 120);
-        let starting = |pty: &Pty| {
-            std::thread::sleep(delay);
-            pty.resize(PtySize::new(60, 20)).expect("resize");
-        };
-        let Some((fresh, first)) =
-            Session::start_with(&bash, &["--login", "-i"], &[], &|_| {}, &starting)
-        else {
-            return;
-        };
-        quiet(&fresh, Duration::from_millis(150));
-        n += 1;
-        fresh.type_bytes(&paste(&format!("echo ck-{n}")));
-        let next = fresh.prompt(first.input, TIMEOUT);
-        tally.check("resize-while-starting", &fresh, &first, &next, n);
-        if i == 0 {
-            let start = fresh.bytes();
-            eprintln!(
-                "EVIDENCE resize-while-starting first prompt: {}",
-                printable(&start[..first.input])
-            );
+        eprintln!(
+            "MEASURE pastes_after_a_resize woken {woken}: failed {failed}/{runs}, prompt drawn \
+             again on the wake {redrawn}"
+        );
+        if woken {
+            assert_eq!(failed, 0, "a woken readline takes every paste whole");
         }
     }
-    tally.print("resize-while-starting");
 }

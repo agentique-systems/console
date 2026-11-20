@@ -228,8 +228,10 @@ changes; what the host does:
   output starts at its echo (a line typed ahead that ran first belongs to the stream before).
   What the terminal shows while the shell sits at its prompt is background output, except the
   prompt's last line drawn again (its `B` with the session's nonce once more, as readline does
-  on a resize). A resize restarts bash's 150 ms wait, and one that comes while bash has not
-  taken a pasted run (no `C` yet) waits until it has, at most 2 s *(tunable)*.
+  on a resize). After a resize bash's next paste waits for the 150 ms quiet again and comes after
+  a space and a backspace (readline under MSYS2 handles the resize only once it reads typed
+  text); a resize that comes while bash has not taken a pasted run (no `C` yet) waits until it
+  has, at most 2 s *(tunable)*.
 - **`run_finished`** follows the prompt after the run's last line, once it counts, with its
   directory: `INTERRUPTED` if the host interrupted the run, or a Ctrl-C key it wrote ended it
   (see "Interrupt and input"); `UNKNOWN` if the shell never showed
