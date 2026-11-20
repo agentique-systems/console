@@ -1,8 +1,6 @@
 //! The client requests the notebook serves (spec §3.6, §3.10, §7.3): the queries, document
 //! operations, kernel operations, and the workspace, view, layout, and surface operations
-//! (`super::workbench`). `delete_surface`, whose answer may wait for a kernel's end, is served by
-//! the hub through [`Notebook::delete_surface`]; every other request is answered by the hub, or
-//! `UNSUPPORTED`.
+//! (`super::workbench`). Every other request is answered by the hub, or `UNSUPPORTED`.
 //!
 //! Every handler checks before it changes anything, so a refused request changes nothing.
 
@@ -94,6 +92,7 @@ impl Notebook {
             Request::ApplyLayout(apply) => self.apply_layout(apply),
             Request::CreateSurface(create) => self.create_surface(create),
             Request::RenameSurface(rename) => self.rename_surface(rename),
+            Request::DeleteSurface(delete) => self.delete_surface(delete, now),
             Request::SetPaneState(state) => self.set_pane_state(state),
             Request::InsertCell(insert) => self.insert_cell(insert),
             Request::EditCell(edit) => self.edit_cell(edit),

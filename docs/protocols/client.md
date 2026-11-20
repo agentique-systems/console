@@ -162,9 +162,17 @@ close) finds them as they were.
 answered `QUOTA_EXCEEDED` (spec §3.6 sets no maximum; the bound keeps a cell within a frame).
 
 **Lifecycle rules** (spec §3.10): `close_view` and `delete_workspace` end only the kernels
-listed in `end_kernels`, and only those of surfaces shown nowhere else (`PERMISSION_DENIED`
-otherwise); `delete_surface` needs its kernel ended or named. Nothing ends a kernel because a
-connection closed.
+listed in `end_kernels`, and only those of surfaces shown in no open view the action leaves
+(`PERMISSION_DENIED` otherwise, and nothing changes). A client lists them for its dialog with
+`console_domain::workspace::lifecycle::close_impact` over the views of `list_views`, the
+surfaces of `list_surfaces`, and `list_kernel_sessions`, as the daemon does. The kernels' ends
+and the action's own change are one transaction; the kernels are told to end after it.
+`delete_surface` needs its kernel ended or named in `end_kernel`; it is answered `done` once the
+deletion is durable: the named kernel is ending, every pane that showed the surface has left its
+view (open or closed, each at a new revision), and the surface takes no new kernel, pane, or
+title (`BUSY`). The surface is still listed until its kernel has ended; then it goes with its
+document, runs, output, kernel session records, and history, also after a daemon restart.
+Nothing ends a kernel because a connection closed.
 
 **Daemon control.** `daemon_status` answers the daemon version, channel, instance ID, uptime,
 connected clients, and live kernel sessions. `stop_daemon` is refused with `BUSY` while kernel

@@ -9,7 +9,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use console_domain::document::Document;
-use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId, WorkspaceId};
+use console_domain::ids::{
+    CellId, DocumentId, KernelSessionId, PaneId, RunId, SurfaceId, WorkspaceId,
+};
 use console_domain::kernel::Profile;
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::workspace::{Surface, View, Workspace};
@@ -278,6 +280,22 @@ impl Store {
     /// Every surface, in ID order (spec §2.2: surfaces are not owned by workspaces).
     pub fn surfaces(&self) -> Result<Vec<Surface>, StoreError> {
         read::surfaces(&self.conn)
+    }
+
+    /// The surfaces being deleted, in ID order: each goes once its kernels have ended
+    /// ([`Txn::mark_surface_deleting`](crate::Txn::mark_surface_deleting), spec §3.10).
+    pub fn deleting_surfaces(&self) -> Result<Vec<SurfaceId>, StoreError> {
+        let mut statement =
+            self.conn.prepare_cached("SELECT surface FROM surface_deletions ORDER BY surface")?;
+        let rows = statement.query_map([], |row| row.get::<_, [u8; 16]>(0))?;
+        let mut surfaces = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            let id = SurfaceId::from_bytes(&bytes)
+                .map_err(|err| StoreError::invalid("surface deletion", err))?;
+            surfaces.push(id);
+        }
+        Ok(surfaces)
     }
 
     /// Every kernel session record, in creation order.

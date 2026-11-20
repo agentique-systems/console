@@ -11,6 +11,9 @@
 //! * **No layout operation starts, suspends, or ends a kernel session** (spec §3.9). Closing a
 //!   pane is a layout transaction: a surface whose last pane goes is unplaced, its kernel
 //!   detached, and nothing ends (spec §2.2).
+//! * **One commit per action.** An action that ends kernels writes every kernel's end and its own
+//!   change in one transaction (the operation ID joins it, ADR-112); the hosts are told after
+//!   it. Every check comes first: once something changes, nothing is refused.
 //! * **Close view, delete workspace** (spec §3.10): the action ends exactly the kernels listed in
 //!   `end_kernels`, each of which must be the live kernel of a surface that the action leaves
 //!   shown in no open view (`PERMISSION_DENIED` otherwise, and nothing changes). Which kernels
@@ -21,10 +24,12 @@
 //!   is archived for [`super::Tunables::view_archive`] (7 days), reopenable until then, and then
 //!   deleted ([`Notebook::prune_archived`]).
 //! * **Delete surface** (spec §3.10): its kernel must have ended, or be named, and is then ended.
-//!   The surface goes once every kernel session of it has ended and its host task is over
-//!   ([`Notebook::ready_deletions`]): with its document, runs, output, and history, and with every
-//!   pane that shows it, in any view, open or closed (a pane always shows a surface that exists,
-//!   spec §2.2). Until then the surface takes no new kernel, no new pane, and no new title.
+//!   Every pane that shows the surface leaves its view at once, in any view, open or closed (a
+//!   pane always shows a surface that exists, spec §2.2), and the surface is marked as being
+//!   deleted in the store, so that the deletion is durable when it is answered. The surface goes
+//!   once every kernel session of it has ended and its host task is over
+//!   ([`Notebook::ready_deletions`]; after a daemon restart too): with its document, runs,
+//!   output, and history. Until then it takes no new kernel, no pane, and no new title.
 
 use std::collections::BTreeSet;
 
@@ -36,9 +41,9 @@ use console_protocol::client::pb;
 use console_protocol::common::convert::{ConvertError, id, optional_id};
 use console_protocol::common::{ErrorCode, RemoteError, pb as common_pb};
 
-use super::kernels::HostPhase;
+use super::kernels::PreparedEnd;
 use super::requests::Served;
-use super::{KernelEntry, Notebook, Now, Plan};
+use super::{Effect, KernelEntry, Notebook, Now, Plan};
 use crate::storage::Write;
 
 type Answer = pb::server_message::Body;
@@ -124,16 +129,12 @@ fn remove_surface(layout: &mut Option<LayoutNode>, surface: SurfaceId) -> Result
     Ok(())
 }
 
-/// What a `delete_surface` request comes to ([`Notebook::delete_surface`]).
-#[derive(Debug)]
-pub struct SurfaceDeletion {
-    /// The surface.
-    pub surface: SurfaceId,
-    /// The end of its kernel and, when [`SurfaceDeletion::done`], the deletion itself.
-    pub plan: Plan,
-    /// Whether the plan deletes the surface. Otherwise the deletion waits until its kernels
-    /// have ended ([`Notebook::ready_deletions`]).
-    pub done: bool,
+/// `plan` with `effects` after everything planned in it.
+fn with_effects(mut plan: Plan, effects: Vec<Effect>) -> Plan {
+    for effect in effects {
+        plan.effect(effect);
+    }
+    plan
 }
 
 impl Notebook {
@@ -183,16 +184,18 @@ impl Notebook {
         let impact =
             console_domain::workspace::lifecycle::close_impact(&closing, self.views.values());
         let ends = self.lifecycle_ends(&impact, &delete.end_kernels)?;
-        // Checked: nothing below is refused.
-        let mut plan = self.end_all(&ends, now);
+        // Checked: nothing below is refused. One commit holds every kernel's end and the
+        // workspace's deletion (the operation ID joins it); the hosts are told after it.
+        let mut plan = Plan::default();
+        let mut effects = Vec::new();
+        self.carry_out_ends(ends, &mut plan, &mut effects, now);
         if let Some(workspace) = self.workspaces.remove(&id) {
             for view in &workspace.views {
                 self.views.remove(view);
             }
-            // The action's own change comes last, in one commit with its operation ID.
-            plan.write_with_last_commit(Write::DeleteWorkspace(id, workspace.revision));
+            plan.write(Write::DeleteWorkspace(id, workspace.revision));
         }
-        Ok((Answer::Done(pb::Done {}), plan))
+        Ok((Answer::Done(pb::Done {}), with_effects(plan, effects)))
     }
 
     // --- views ----------------------------------------------------------------------------------
@@ -205,7 +208,7 @@ impl Notebook {
         let current = self.workspaces.get(&workspace_id).ok_or_else(|| not_found("workspace"))?;
         let view = View::new(ViewId::new(), workspace_id, create.name.clone(), layout)
             .map_err(|e| edit_error(&e))?;
-        self.check_panes(view.layout.as_ref(), None)?;
+        self.check_panes(view.layout.as_ref())?;
         let mut workspace = current.clone();
         let expected = workspace.revision;
         workspace.add_view(view.id).map_err(|e| edit_error(&e))?;
@@ -242,10 +245,13 @@ impl Notebook {
         let mut view = view.clone();
         let expected = view.revision;
         view.archive(expected, now.wall).map_err(|e| edit_error(&e))?;
-        // Checked: nothing below is refused. The view's change comes last, in one commit with
-        // the operation ID.
-        let plan = self.end_all(&ends, now);
-        Ok(self.store_view(view, expected, plan))
+        // Checked: nothing below is refused. One commit holds every kernel's end and the view's
+        // change (the operation ID joins it); the hosts are told after it.
+        let mut plan = Plan::default();
+        let mut effects = Vec::new();
+        self.carry_out_ends(ends, &mut plan, &mut effects, now);
+        let (answer, plan) = self.store_view(view, expected, plan);
+        Ok((answer, with_effects(plan, effects)))
     }
 
     /// `reopen_view` (spec §3.10: the undo of a close): the view, its panes, and their drafts
@@ -273,7 +279,7 @@ impl Notebook {
         if let Some(layout) = &layout {
             layout.validate().map_err(|e| edit_error(&EditError::Layout(e)))?;
         }
-        self.check_panes(layout.as_ref(), view.layout.as_ref())?;
+        self.check_panes(layout.as_ref())?;
         let expected = view.revision;
         view.apply_layout(expected, layout).map_err(|e| edit_error(&e))?;
         Ok(self.store_view(view, expected, Plan::default()))
@@ -287,20 +293,14 @@ impl Notebook {
         (answer, plan)
     }
 
-    /// Every pane of `layout` shows a surface that exists, and no surface that is being deleted
-    /// gets a place it does not have in `current` already (it goes with its panes soon).
-    fn check_panes(
-        &self,
-        layout: Option<&LayoutNode>,
-        current: Option<&LayoutNode>,
-    ) -> Result<(), RemoteError> {
+    /// Every pane of `layout` shows a surface that exists and is not being deleted (a surface
+    /// being deleted is placed nowhere any more).
+    fn check_panes(&self, layout: Option<&LayoutNode>) -> Result<(), RemoteError> {
         for pane in layout.map(LayoutNode::panes).unwrap_or_default() {
             if !self.surfaces.contains_key(&pane.surface) {
                 return Err(not_found("surface"));
             }
-            if self.deleting.contains(&pane.surface)
-                && !current.is_some_and(|current| current.contains_surface(pane.surface))
-            {
+            if self.deleting.contains(&pane.surface) {
                 return Err(busy("a pane shows a surface that is being deleted"));
             }
         }
@@ -316,14 +316,15 @@ impl Notebook {
         self.kernels.get(&kernel).is_some_and(KernelEntry::is_live).then_some(kernel)
     }
 
-    /// The kernels a close or a deletion of views ends: each listed one must be the live kernel
-    /// of a surface `impact` leaves shown nowhere (`PERMISSION_DENIED`), and must be one this
-    /// daemon can end now (`BUSY`: its host is not reconnected since the daemon's start).
+    /// The ends of the kernels a close or a deletion of views ends, prepared: each listed one
+    /// must be the live kernel of a surface `impact` leaves shown nowhere (`PERMISSION_DENIED`),
+    /// and one this daemon can end now (`BUSY`: its host is not reconnected since the daemon's
+    /// start). Nothing changes here; carrying the ends out cannot fail.
     fn lifecycle_ends(
         &self,
         impact: &CloseImpact,
         listed: &[Vec<u8>],
-    ) -> Result<Vec<KernelSessionId>, RemoteError> {
+    ) -> Result<Vec<PreparedEnd>, RemoteError> {
         let mut ends = BTreeSet::new();
         for bytes in listed {
             ends.insert(parse::<KernelSessionId>("end_kernels", bytes)?);
@@ -332,36 +333,7 @@ impl Notebook {
         impact
             .check_end(&ends, |surface| self.live_kernel_of_surface(surface))
             .map_err(lifecycle_error)?;
-        for kernel in &ends {
-            self.check_endable(*kernel)?;
-        }
-        Ok(ends)
-    }
-
-    /// Whether this daemon can end `kernel` now: `BUSY` for a kernel session whose host was not
-    /// reconnected since the daemon's start (`crate::seam::resume_at_start`).
-    fn check_endable(&self, kernel: KernelSessionId) -> Result<(), RemoteError> {
-        match self.kernel(kernel) {
-            Some(live) if live.phase() != HostPhase::Waiting => Ok(()),
-            _ => Err(busy(
-                "the kernel session's host is from before the daemon's start and is not \
-                 reconnected yet",
-            )),
-        }
-    }
-
-    /// Plans the end of `kernels` (spec §6.7), checked with [`Notebook::check_endable`].
-    fn end_all(&mut self, kernels: &[KernelSessionId], now: Now) -> Plan {
-        let mut plan = Plan::default();
-        for kernel in kernels {
-            match self.end_for_good(*kernel, now) {
-                Ok(ended) => plan.extend(ended),
-                Err(error) => {
-                    tracing::warn!(kernel_session = %kernel, %error, "a kernel was not ended")
-                }
-            }
-        }
-        plan
+        self.prepare_ends(&ends)
     }
 
     /// The surface a kernel session belongs to.
@@ -382,18 +354,14 @@ impl Notebook {
 
     /// `delete_surface` (spec §3.10 "Delete surface"). Its kernel must have ended, or be named in
     /// `end_kernel` (`BUSY` otherwise; `PERMISSION_DENIED` for a kernel session of another
-    /// surface); a named live kernel is ended. The deletion is in the plan when nothing of the
-    /// surface is live any more; otherwise it waits ([`Notebook::ready_deletions`]). A surface
-    /// that is being deleted already is answered with an empty plan that waits too.
-    ///
-    /// # Errors
-    ///
-    /// The refusal; nothing changed then.
-    pub fn delete_surface(
-        &mut self,
-        delete: &pb::DeleteSurface,
-        now: Now,
-    ) -> Result<SurfaceDeletion, RemoteError> {
+    /// surface); a named live kernel is ended. In one commit: the kernel's end, every pane that
+    /// shows the surface leaving its view (open or closed, each at a new revision), and the
+    /// surface's deletion, or, while a kernel of it is still live, its mark as being deleted
+    /// ([`Notebook::ready_deletions`] carries it out later, also after a daemon restart). The
+    /// answer, `done`, follows that commit. A surface that is being deleted already is answered
+    /// `done` at once.
+    pub(super) fn delete_surface(&mut self, delete: &pb::DeleteSurface, now: Now) -> Served {
+        let done = Answer::Done(pb::Done {});
         let id: SurfaceId = parse("surface", &delete.surface)?;
         let end: Option<KernelSessionId> =
             optional_id("end_kernel", &delete.end_kernel).map_err(malformed)?;
@@ -408,26 +376,42 @@ impl Notebook {
             ));
         }
         if self.deleting.contains(&id) {
-            return Ok(SurfaceDeletion { surface: id, plan: Plan::default(), done: false });
+            return Ok((done, Plan::default()));
         }
         let live = self.live_kernel_of_surface(id);
         // A kernel of this surface that has ended already needs no end.
         let ending = end.filter(|end| Some(*end) == live);
         check_surface_deletion(surface, live, ending).map_err(lifecycle_error)?;
-        if let Some(kernel) = ending {
-            self.check_endable(kernel)?;
-        }
+        let ends = self.prepare_ends(ending.as_slice())?;
         // Checked: nothing below is refused.
-        let mut plan = match ending {
-            Some(kernel) => self.end_all(&[kernel], now),
-            None => Plan::default(),
-        };
+        let mut plan = Plan::default();
+        let mut effects = Vec::new();
+        self.carry_out_ends(ends, &mut plan, &mut effects, now);
+        self.remove_panes(id, &mut plan);
         self.deleting.insert(id);
-        let done = self.deletable(id);
-        if done {
+        if self.deletable(id) {
             self.finish_deletion(id, &mut plan);
+        } else {
+            plan.write(Write::SurfaceDeleting(id));
         }
-        Ok(SurfaceDeletion { surface: id, plan, done })
+        Ok((done, with_effects(plan, effects)))
+    }
+
+    /// Every pane that shows `surface` leaves its view, open or closed: one layout transaction
+    /// per view, at a new revision (a pane always shows a surface that exists, spec §2.2).
+    fn remove_panes(&mut self, surface: SurfaceId, plan: &mut Plan) {
+        for view in self.views.values_mut() {
+            if !view.layout.as_ref().is_some_and(|layout| layout.contains_surface(surface)) {
+                continue;
+            }
+            let expected = view.revision;
+            match view.edit_layout(expected, |layout| remove_surface(layout, surface)) {
+                Ok(()) => plan.write(Write::UpdateView(view.clone(), expected)),
+                // Removing panes from a canonical tree leaves a canonical tree; should it not,
+                // the store refuses the deletion and says why.
+                Err(error) => tracing::error!(%error, "the panes of a deleted surface stay"),
+            }
+        }
     }
 
     /// Whether nothing of `surface` is live: every kernel session of it has ended and its host
@@ -448,24 +432,13 @@ impl Notebook {
         self.deleting.iter().copied().filter(|surface| self.deletable(*surface)).collect()
     }
 
-    /// Deletes a surface whose kernels have ended (spec §3.10 "Delete surface"): every pane that
-    /// shows it leaves its view (each such view's layout transaction, at a new revision), then
-    /// the surface goes with its document, runs, output, kernel session records, and history.
-    /// Its document's subscribers are told (`unsubscribed`, `DELETED`).
+    /// Deletes a surface whose kernels have ended and that no pane shows any more (spec §3.10
+    /// "Delete surface"): with its document, runs, output, kernel session records, history, and
+    /// its mark as being deleted. Its document's subscribers are told (`unsubscribed`,
+    /// `DELETED`).
     pub fn finish_deletion(&mut self, id: SurfaceId, plan: &mut Plan) {
         self.deleting.remove(&id);
         let Some(surface) = self.surfaces.remove(&id) else { return };
-        for view in self.views.values_mut() {
-            if !view.layout.as_ref().is_some_and(|layout| layout.contains_surface(id)) {
-                continue;
-            }
-            let expected = view.revision;
-            match view.edit_layout(expected, |layout| remove_surface(layout, id)) {
-                Ok(()) => plan.write(Write::UpdateView(view.clone(), expected)),
-                // The panes are what makes the deletion refused: the store says so.
-                Err(error) => tracing::error!(%error, "the panes of a deleted surface stay"),
-            }
-        }
         plan.write(Write::DeleteSurface(id, surface.revision));
         self.documents.remove(&surface.document);
         self.kernels.retain(|_, entry| match entry {
@@ -474,7 +447,6 @@ impl Notebook {
         });
         self.changes.deleted_documents.push(surface.document);
     }
-
     // --- archived views (spec §3.10: 7 days *(tunable)*) ----------------------------------------
 
     fn archive_ms(&self) -> u64 {

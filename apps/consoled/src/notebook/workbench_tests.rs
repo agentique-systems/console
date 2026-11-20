@@ -413,10 +413,12 @@ fn deleting_a_workspace_ends_only_the_listed_kernels_and_keeps_its_surfaces() {
     assert!(!notebook.needs_first_run());
 }
 
-/// Spec §3.10 "Delete surface": its kernel must have ended or be named; the surface goes once
-/// its kernel has ended and its host task is over, with every pane that shows it.
+/// Spec §3.10 "Delete surface": its kernel must have ended or be named. With it named, one
+/// commit holds the kernel's end, every pane that shows the surface leaving its view, and the
+/// surface's mark; the host is told after it. The surface goes once its kernel has ended and its
+/// host task is over.
 #[test]
-fn deleting_a_surface_waits_for_its_kernel_and_takes_its_panes_along() {
+fn deleting_a_surface_is_durable_at_once_and_waits_for_its_kernel() {
     let (mut notebook, profile) = notebook();
     let (a, b) = (surface(&mut notebook, profile, "A"), surface(&mut notebook, profile, "B"));
     let (ka, kb) = (running(&mut notebook, a), running(&mut notebook, b));
@@ -426,29 +428,43 @@ fn deleting_a_surface_waits_for_its_kernel_and_takes_its_panes_along() {
     let alone_view = notebook.views.get(&alone).unwrap().clone();
     serve(&mut notebook, close(&alone_view, &[]), at(40)).unwrap();
     let document = notebook.surfaces.get(&a).unwrap().document;
-    let delete = |revision, end: Option<KernelSessionId>| pb::DeleteSurface {
-        surface: a.to_wire(),
-        expected_revision: revision,
-        end_kernel: end.map(|k| k.to_wire()).unwrap_or_default(),
+    let delete = |revision, end: Option<KernelSessionId>| {
+        Request::DeleteSurface(pb::DeleteSurface {
+            surface: a.to_wire(),
+            expected_revision: revision,
+            end_kernel: end.map(|k| k.to_wire()).unwrap_or_default(),
+        })
     };
     let revision = notebook.surfaces.get(&a).unwrap().revision;
-    let code = |result: Result<SurfaceDeletion, RemoteError>| result.unwrap_err().code;
-    assert_eq!(code(notebook.delete_surface(&delete(revision, None), at(41))), ErrorCode::Busy);
-    assert_eq!(
-        code(notebook.delete_surface(&delete(revision, Some(kb)), at(41))),
-        ErrorCode::PermissionDenied
-    );
-    assert_eq!(
-        code(notebook.delete_surface(&delete(revision + 1, Some(ka)), at(41))),
-        ErrorCode::StaleRevision
-    );
+    let views_before: Vec<View> = notebook.views.values().cloned().collect();
+    for (request, code) in [
+        (delete(revision, None), ErrorCode::Busy),
+        (delete(revision, Some(kb)), ErrorCode::PermissionDenied),
+        (delete(revision + 1, Some(ka)), ErrorCode::StaleRevision),
+    ] {
+        assert_eq!(serve(&mut notebook, request, at(41)).unwrap_err(), code);
+    }
     assert!(!notebook.is_deleting(a));
+    assert_eq!(notebook.views.values().cloned().collect::<Vec<_>>(), views_before);
 
-    let deletion = notebook.delete_surface(&delete(revision, Some(ka)), at(42)).unwrap();
-    assert!(!deletion.done, "it waits for the kernel's end");
-    assert_eq!(commands(&deletion.plan), vec![(ka, HostCommand::Terminate)]);
-    assert!(notebook.is_deleting(a));
-    // Meanwhile it takes no kernel, no title, and no pane; a second deletion waits too.
+    let (answer, plan) = serve(&mut notebook, delete(revision, Some(ka)), at(42)).unwrap();
+    assert_eq!(answer, Answer::Done(pb::Done {}));
+    assert_eq!(commands(&plan), vec![(ka, HostCommand::Terminate)]);
+    assert_one_commit_before_every_effect(&plan);
+    let written = writes(&plan);
+    assert!(matches!(written[0], Write::UpdateKernel(r) if r.info.id == ka));
+    // Both views lose A's pane at a new revision; the closed one has no pane left.
+    assert!(
+        written.iter().any(
+            |w| matches!(w, Write::UpdateView(v, _) if v.id == shared && v.panes().len() == 1)
+        )
+    );
+    assert!(written.iter().any(|w| matches!(w, Write::UpdateView(v, _) if v.id == alone && v.layout.is_none() && v.archived_at.is_some())));
+    assert!(matches!(written.last(), Some(Write::SurfaceDeleting(s)) if *s == a));
+    assert!(notebook.is_deleting(a) && notebook.surfaces.contains_key(&a));
+    assert!(!placements(notebook.views.values()).contains_key(&a));
+
+    // Meanwhile it takes no kernel, no title, and no pane; a second deletion is done already.
     let start =
         Request::StartKernel(pb::StartKernel { surface: a.to_wire(), size: None, cwd: None });
     assert_eq!(serve(&mut notebook, start, at(43)).unwrap_err(), ErrorCode::Busy);
@@ -458,23 +474,14 @@ fn deleting_a_surface_waits_for_its_kernel_and_takes_its_panes_along() {
         title: "x".into(),
     });
     assert_eq!(serve(&mut notebook, rename, at(43)).unwrap_err(), ErrorCode::Busy);
-    let again = notebook.delete_surface(&delete(revision, Some(ka)), at(43)).unwrap();
-    assert!(!again.done && again.plan.is_empty());
-    // A layout transaction may keep the panes it has (a resize, say); none gets a new one.
-    let current = notebook.views.get(&shared).unwrap().clone();
-    let keep = Request::ApplyLayout(pb::ApplyLayout {
-        view: shared.to_wire(),
-        expected_revision: current.revision,
-        layout: current.layout.as_ref().map(Into::into),
-    });
-    serve(&mut notebook, keep, at(43)).unwrap();
-    let elsewhere = create_view(&mut notebook, workspace, LayoutNode::single(pane(b)));
     let add = Request::ApplyLayout(pb::ApplyLayout {
-        view: elsewhere.to_wire(),
-        expected_revision: 1,
+        view: shared.to_wire(),
+        expected_revision: notebook.views.get(&shared).unwrap().revision,
         layout: Some((&row(vec![pane(b), pane(a)])).into()),
     });
     assert_eq!(serve(&mut notebook, add, at(43)).unwrap_err(), ErrorCode::Busy);
+    let (answer, plan) = serve(&mut notebook, delete(revision, Some(ka)), at(43)).unwrap();
+    assert!(answer == Answer::Done(pb::Done {}) && plan.is_empty());
 
     // The kernel ends; its host task is not over yet: nothing can go.
     let exit = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(44) };
@@ -487,17 +494,7 @@ fn deleting_a_surface_waits_for_its_kernel_and_takes_its_panes_along() {
     let _ = notebook.take_changes();
     let mut plan = Plan::default();
     notebook.finish_deletion(a, &mut plan);
-    let written = writes(&plan);
-    // Both views lose A's pane at a new revision; the empty one has no pane left.
-    assert!(
-        written.iter().any(
-            |w| matches!(w, Write::UpdateView(v, _) if v.id == shared && v.panes().len() == 1)
-        )
-    );
-    assert!(written.iter().any(|w| matches!(w, Write::UpdateView(v, _) if v.id == alone && v.layout.is_none() && v.archived_at.is_some())));
-    assert!(
-        matches!(written.last(), Some(Write::DeleteSurface(s, r)) if *s == a && *r == revision)
-    );
+    assert!(matches!(writes(&plan)[..], [Write::DeleteSurface(s, r)] if *s == a && *r == revision));
     assert!(!notebook.surfaces.contains_key(&a) && notebook.document(document).is_none());
     assert!(notebook.kernels.values().all(|entry| entry.info().surface != a));
     assert_eq!(notebook.take_changes().deleted_documents, [document]);
@@ -505,18 +502,19 @@ fn deleting_a_surface_waits_for_its_kernel_and_takes_its_panes_along() {
     // B and its kernel are untouched.
     assert_eq!(notebook.live(kb).session().state(), KernelState::Idle);
 
-    // A surface whose kernel has ended goes at once.
+    // A surface whose kernel has ended goes at once, with its panes, in one commit.
     exited(&mut notebook, kb, 2);
     let revision = notebook.surfaces.get(&b).unwrap().revision;
-    let request = pb::DeleteSurface {
+    let request = Request::DeleteSurface(pb::DeleteSurface {
         surface: b.to_wire(),
         expected_revision: revision,
         end_kernel: kb.to_wire(),
-    };
-    let deletion = notebook.delete_surface(&request, at(60)).unwrap();
-    assert!(deletion.done, "an ended kernel named is no obstacle");
-    assert!(matches!(writes(&deletion.plan).last(), Some(Write::DeleteSurface(s, _)) if *s == b));
-    assert!(notebook.surfaces.is_empty());
+    });
+    let (_, plan) = serve(&mut notebook, request, at(60)).unwrap();
+    assert!(
+        matches!(writes(&plan)[..], [Write::UpdateView(..), Write::DeleteSurface(s, _)] if *s == b)
+    );
+    assert!(notebook.surfaces.is_empty() && !notebook.is_deleting(b));
 }
 
 /// A restart waiting for the kernel the user ends is called off: no kernel starts on a surface
@@ -528,13 +526,12 @@ fn a_restart_waiting_for_a_kernel_ended_for_a_deletion_never_starts() {
     let old = running(&mut notebook, a);
     let (successor, _) = notebook.restart_kernel(a, size(), at(70)).unwrap();
     assert!(notebook.is_deferred(successor.id));
-    let request = pb::DeleteSurface {
+    let request = Request::DeleteSurface(pb::DeleteSurface {
         surface: a.to_wire(),
         expected_revision: notebook.surfaces.get(&a).unwrap().revision,
         end_kernel: old.to_wire(),
-    };
-    let deletion = notebook.delete_surface(&request, at(71)).unwrap();
-    assert!(!deletion.done);
+    });
+    serve(&mut notebook, request, at(71)).unwrap();
     assert!(notebook.kernel(successor.id).is_none(), "the successor was dropped");
     let exit = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(72) };
     let plan = notebook.host_event(old, 2, exit, 0, at(72));
@@ -547,6 +544,69 @@ fn a_restart_waiting_for_a_kernel_ended_for_a_deletion_never_starts() {
     assert_eq!(notebook.ready_deletions(), [a]);
 }
 
+/// Every step of `plan` is one commit, then effects: nothing is told before everything the action
+/// changed is durable together (ADR-112).
+fn assert_one_commit_before_every_effect(plan: &Plan) {
+    let kinds: Vec<&str> = plan
+        .steps()
+        .iter()
+        .map(|step| match step {
+            Step::Commit(_) => "commit",
+            Step::Effects(_) => "effects",
+            Step::Append { .. } => "append",
+            Step::Read(_) => "read",
+        })
+        .collect();
+    assert!(matches!(kinds[..], ["commit"] | ["commit", "effects"]), "{kinds:?}");
+}
+
+/// ADR-112, spec §3.10: closing a view that ends two kernels is one commit (both ends and the
+/// view's change, which the operation ID joins), and both hosts are told after it.
+#[test]
+fn closing_a_view_that_ends_two_kernels_is_one_commit_before_every_terminate() {
+    let (mut notebook, profile) = notebook();
+    let (a, b) = (surface(&mut notebook, profile, "A"), surface(&mut notebook, profile, "B"));
+    let (ka, kb) = (running(&mut notebook, a), running(&mut notebook, b));
+    let workspace = create_workspace(&mut notebook, "W");
+    let closing = create_view(&mut notebook, workspace, row(vec![pane(a), pane(b)]));
+    let view = notebook.views.get(&closing).unwrap().clone();
+    let (_, plan) = serve(&mut notebook, close(&view, &[ka, kb]), at(80)).unwrap();
+    assert_one_commit_before_every_effect(&plan);
+    let mut told = commands(&plan);
+    told.sort_by_key(|(kernel, _)| *kernel);
+    let mut expected = vec![(ka, HostCommand::Terminate), (kb, HostCommand::Terminate)];
+    expected.sort_by_key(|(kernel, _)| *kernel);
+    assert_eq!(told, expected);
+    let written = writes(&plan);
+    assert_eq!(written.len(), 3, "{written:?}");
+    assert!(matches!(written.last(), Some(Write::UpdateView(v, 1)) if v.id == closing));
+    for kernel in [ka, kb] {
+        assert!(written.iter().any(|w| matches!(w, Write::UpdateKernel(r) if r.info.id == kernel)));
+        assert!(matches!(notebook.live(kernel).session().state(), KernelState::Ending(_)));
+    }
+}
+
+/// The same for deleting a workspace that ends two kernels.
+#[test]
+fn deleting_a_workspace_that_ends_two_kernels_is_one_commit_before_every_terminate() {
+    let (mut notebook, profile) = notebook();
+    let (a, b) = (surface(&mut notebook, profile, "A"), surface(&mut notebook, profile, "B"));
+    let (ka, kb) = (running(&mut notebook, a), running(&mut notebook, b));
+    let workspace = create_workspace(&mut notebook, "W");
+    create_view(&mut notebook, workspace, LayoutNode::single(pane(a)));
+    create_view(&mut notebook, workspace, LayoutNode::single(pane(b)));
+    let request = Request::DeleteWorkspace(pb::DeleteWorkspace {
+        workspace: workspace.to_wire(),
+        expected_revision: notebook.workspaces.get(&workspace).unwrap().revision,
+        end_kernels: vec![ka.to_wire(), kb.to_wire()],
+    });
+    let (_, plan) = serve(&mut notebook, request, at(81)).unwrap();
+    assert_one_commit_before_every_effect(&plan);
+    assert_eq!(commands(&plan).len(), 2);
+    let written = writes(&plan);
+    assert_eq!(written.len(), 3, "{written:?}");
+    assert!(matches!(written.last(), Some(Write::DeleteWorkspace(w, _)) if *w == workspace));
+}
 /// Spec §3.10: a closed view is archived for 7 days *(tunable)*, then deleted with its panes.
 #[test]
 fn views_archived_for_their_time_are_deleted() {
@@ -575,4 +635,127 @@ fn views_archived_for_their_time_are_deleted() {
     let reopen =
         Request::ReopenView(pb::ReopenView { view: first.to_wire(), expected_revision: 2 });
     assert_eq!(serve(&mut notebook, reopen, at(6_001)).unwrap_err(), ErrorCode::NotFound);
+}
+
+/// A layout of `surfaces` side by side; none for no surface.
+fn layout_of(surfaces: &[SurfaceId]) -> Option<LayoutNode> {
+    match surfaces {
+        [] => None,
+        [one] => Some(LayoutNode::single(pane(*one))),
+        many => Some(row(many.iter().map(|s| pane(*s)).collect())),
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(96))]
+
+    /// Spec §3.10 for any views, surfaces, kernels, and lists: closing a view or deleting a
+    /// workspace is carried out exactly when every listed kernel is the live kernel of a surface
+    /// it leaves in no open view; then it ends exactly the listed kernels, none of them shown in
+    /// an open view afterwards; a refused request changes nothing.
+    #[test]
+    fn lifecycle_actions_end_only_listed_kernels_of_surfaces_shown_nowhere_else(
+        with_kernel in proptest::collection::vec(proptest::bool::ANY, 1..5),
+        views in proptest::collection::vec(
+            (0usize..2, proptest::collection::vec(proptest::bool::ANY, 5), proptest::bool::ANY),
+            1..5,
+        ),
+        target in proptest::prelude::any::<proptest::sample::Index>(),
+        delete_workspace in proptest::bool::ANY,
+        listed in proptest::collection::vec(proptest::bool::ANY, 5),
+        stranger in proptest::bool::ANY,
+    ) {
+        let (mut notebook, profile) = notebook();
+        let surfaces: Vec<SurfaceId> =
+            (0..with_kernel.len()).map(|i| surface(&mut notebook, profile, &format!("S{i}"))).collect();
+        let kernels: Vec<Option<KernelSessionId>> = with_kernel
+            .iter()
+            .zip(&surfaces)
+            .map(|(has, s)| has.then(|| running(&mut notebook, *s)))
+            .collect();
+        let workspaces = [create_workspace(&mut notebook, "W0"), create_workspace(&mut notebook, "W1")];
+        let mut created = Vec::new();
+        for (workspace, members, archived) in &views {
+            let shown: Vec<SurfaceId> =
+                surfaces.iter().zip(members).filter(|(_, m)| **m).map(|(s, _)| *s).collect();
+            let request = Request::CreateView(pb::CreateView {
+                workspace: workspaces[*workspace].to_wire(),
+                name: "V".into(),
+                layout: layout_of(&shown).as_ref().map(Into::into),
+            });
+            let (Answer::View(view), _) = serve(&mut notebook, request, at(1)).unwrap() else {
+                panic!("a view")
+            };
+            let id = ViewId::from_wire(&view.id).unwrap();
+            if *archived {
+                let view = notebook.views.get(&id).unwrap().clone();
+                serve(&mut notebook, close(&view, &[]), at(2)).unwrap();
+            }
+            created.push(id);
+        }
+        let mut end: Vec<KernelSessionId> = kernels
+            .iter()
+            .zip(&listed)
+            .filter_map(|(kernel, listed)| kernel.filter(|_| *listed))
+            .collect();
+        if stranger {
+            end.push(KernelSessionId::new());
+        }
+
+        // The views the action closes, and what may be ended, worked out independently.
+        let (request, closing): (Request, Vec<ViewId>) = if delete_workspace {
+            let workspace = workspaces[target.index(2)];
+            let revision = notebook.workspaces.get(&workspace).unwrap().revision;
+            let request = Request::DeleteWorkspace(pb::DeleteWorkspace {
+                workspace: workspace.to_wire(),
+                expected_revision: revision,
+                end_kernels: end.iter().map(|k| k.to_wire()).collect(),
+            });
+            (request, notebook.views_of(workspace).iter().map(|v| v.id).collect())
+        } else {
+            let view = notebook.views.get(&created[target.index(created.len())]).unwrap().clone();
+            (close(&view, &end), vec![view.id])
+        };
+        let open = |id: &ViewId, views: &std::collections::BTreeMap<ViewId, View>| {
+            views.get(id).is_some_and(|v| v.archived_at.is_none())
+        };
+        let shown_in = |ids: &mut dyn Iterator<Item = &ViewId>| -> std::collections::BTreeSet<SurfaceId> {
+            ids.filter(|id| open(id, &notebook.views))
+                .flat_map(|id| notebook.views[id].panes().into_iter().map(|p| p.surface))
+                .collect()
+        };
+        let closed_now = shown_in(&mut closing.iter());
+        let kept_open: Vec<ViewId> =
+            notebook.views.keys().filter(|id| !closing.contains(id)).copied().collect();
+        let elsewhere = shown_in(&mut kept_open.iter());
+        let endable: Vec<KernelSessionId> = surfaces
+            .iter()
+            .zip(&kernels)
+            .filter(|(s, _)| closed_now.contains(s) && !elsewhere.contains(s))
+            .filter_map(|(_, k)| *k)
+            .collect();
+        let closable = delete_workspace || closing.iter().all(|id| open(id, &notebook.views));
+        let expected = closable && end.iter().all(|k| endable.contains(k));
+
+        let state = |notebook: &Notebook| -> Vec<KernelState> {
+            kernels.iter().flatten().map(|k| notebook.live(*k).session().state()).collect()
+        };
+        let before = (notebook.workspaces.clone(), notebook.views.clone(), notebook.surfaces.clone(), state(&notebook));
+        let served = serve(&mut notebook, request, at(3));
+        proptest::prop_assert_eq!(served.is_ok(), expected, "{:?}", served.as_ref().err());
+        if served.is_err() {
+            let after = (notebook.workspaces.clone(), notebook.views.clone(), notebook.surfaces.clone(), state(&notebook));
+            proptest::prop_assert!(after == before, "a refused request changed something");
+            return Ok(());
+        }
+        let placed = placements(notebook.views.values());
+        for (surface, kernel) in surfaces.iter().zip(&kernels) {
+            let Some(kernel) = kernel else { continue };
+            let ended = matches!(notebook.live(*kernel).session().state(), KernelState::Ending(_));
+            proptest::prop_assert_eq!(ended, end.contains(kernel), "{}", kernel);
+            if ended {
+                proptest::prop_assert!(!placed.contains_key(surface), "an ended kernel is shown");
+            }
+        }
+    }
 }

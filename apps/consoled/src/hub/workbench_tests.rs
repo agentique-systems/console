@@ -1,33 +1,34 @@
 //! The hub with a notebook and a store thread, without hosts or transports: a surface deletion
-//! that waits for its kernel is answered once it is durable, with its operation ID (spec §3.10,
-//! §7.5, ADR-112).
+//! is answered once it is durably pending, goes once its kernel has ended, also after a daemon
+//! restart, and a `BUSY` answer is not remembered under its operation ID (spec §3.10, §7.5,
+//! ADR-112).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
 use console_domain::env::ExecEnv;
-use console_domain::ids::{KernelSessionId, ProfileId, SurfaceId};
+use console_domain::ids::{KernelSessionId, ProfileId, SurfaceId, WorkspaceId};
 use console_domain::kernel::{KernelExit, KernelLevel, LaunchSpec, Profile, TerminalSize};
 use console_domain::time::Timestamp;
 use console_domain::workspace::LayoutNode;
-use console_protocol::client::{self, OperationId};
+use console_protocol::client::{self, OperationId, pb};
 use console_protocol::common::handshake::DaemonInstanceId;
-use console_protocol::common::{WireId, pb as common_pb};
+use console_protocol::common::{ErrorCode, RemoteError, WireId, pb as common_pb};
 use console_protocol::host::{self, HostCommand, HostEvent, HostStatus};
 use console_protocol::{Channel, ProtocolVersion};
-use console_store::Store;
+use console_store::{KernelSessionRecord, Store};
 use tokio::sync::mpsc;
 
-use super::super::{ClientLink, Core, Identity, Limits};
+use super::super::{ClientLink, ConnId, Core, Identity, Limits, Next};
 use super::*;
 use crate::hosts::{DaemonIdentity, HostContext};
 use crate::notebook::{HostRequest, Notebook, Tunables};
+use crate::ops::{Answer, Request};
 use crate::storage::{self, Done, StoreHandle};
 
 const HOST: ProtocolVersion = host::CURRENT;
 
 struct Fixture {
-    _dir: tempfile::TempDir,
     hub: Hub,
     store: StoreHandle,
     reports: mpsc::UnboundedReceiver<Done>,
@@ -36,36 +37,42 @@ struct Fixture {
     conn: ConnId,
     link: ClientLink,
     next_request: u64,
-    profile: ProfileId,
+    /// Kernel sessions the store records as live when the hub started.
+    live: Vec<KernelSessionRecord>,
+}
+
+/// A store that holds one Raw-level profile.
+fn seeded() -> (tempfile::TempDir, ProfileId) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+    let launch = LaunchSpec {
+        env: ExecEnv::Host,
+        program: "kernel".into(),
+        args: Vec::new(),
+        cwd: None,
+        env_overrides: Vec::new(),
+        level: KernelLevel::Raw,
+    };
+    let profile = Profile { id: ProfileId::new(), name: "Shell".into(), launch };
+    let mut txn = store.begin().unwrap();
+    txn.put_profile(&profile).unwrap();
+    txn.commit().unwrap();
+    (dir, profile.id)
 }
 
 impl Fixture {
-    /// A hub over a store that holds one Raw-level profile, and one connected client.
-    fn new() -> Fixture {
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
-        let launch = LaunchSpec {
-            env: ExecEnv::Host,
-            program: "kernel".into(),
-            args: Vec::new(),
-            cwd: None,
-            env_overrides: Vec::new(),
-            level: KernelLevel::Raw,
-        };
-        let profile = Profile { id: ProfileId::new(), name: "Shell".into(), launch };
-        let mut txn = store.begin().unwrap();
-        txn.put_profile(&profile).unwrap();
-        txn.commit().unwrap();
+    /// A hub over the store in `dir`, as a daemon starts (spec §10.4), and one connected client.
+    fn open(dir: &Path) -> Fixture {
+        let store = Store::open(&dir.join("store")).expect("the store opens");
         let (notebook, live) = Notebook::load(&store, Tunables::default()).unwrap();
-        assert!(live.is_empty());
         let (handle, reports, thread) = storage::start(store).unwrap();
         let (sender, orders) = mpsc::unbounded_channel();
         let context = HostContext {
             identity: DaemonIdentity::new("9.9.9", Channel::dev()),
             program: PathBuf::from("console-host"),
             channel: Channel::dev(),
-            registry_dir: dir.path().join("registry"),
-            log_dir: dir.path().join("logs"),
+            registry_dir: dir.join("registry"),
+            log_dir: dir.join("logs"),
         };
         let core = Core::new(notebook, handle.clone(), context, sender);
         let identity = Identity {
@@ -77,18 +84,7 @@ impl Fixture {
         let (mut hub, _signals) = Hub::with_core(identity, Limits::default(), None, core);
         let conn = hub.connection_opened().unwrap();
         let link = hub.client_joined(conn, client::CURRENT);
-        Fixture {
-            _dir: dir,
-            hub,
-            store: handle,
-            reports,
-            orders,
-            thread,
-            conn,
-            link,
-            next_request: 1,
-            profile: profile.id,
-        }
+        Fixture { hub, store: handle, reports, orders, thread, conn, link, next_request: 1, live }
     }
 
     /// Carries out everything the store thread has done: after a read queued behind it, every
@@ -129,6 +125,32 @@ impl Fixture {
         let request_id = self.send(body, None).await;
         self.answer(request_id)
     }
+
+    async fn call_with(&mut self, body: Request, operation: OperationId) -> Answer {
+        let request_id = self.send(body, Some(operation)).await;
+        self.answer(request_id)
+    }
+
+    /// The tick the workbench asked for, now (`Hub::serving_tick`, as the executor runs it).
+    async fn tick(&mut self) {
+        let permit = self.store.reserve().await.unwrap();
+        self.hub.serving_tick(Some(permit));
+        self.settle().await;
+    }
+
+    /// Whether a tick was asked for by now.
+    fn woken(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        std::iter::from_fn(|| self.orders.try_recv().ok())
+            .any(|order| matches!(order, Order::Wake(at) if at <= now))
+    }
+
+    /// Stops the store thread, as a daemon that ends.
+    fn close(self) {
+        drop(self.hub);
+        drop(self.store);
+        self.thread.join().unwrap();
+    }
 }
 
 /// The host task the hub ordered for a new kernel session: its request channel.
@@ -153,8 +175,7 @@ fn commands(requests: &mut mpsc::UnboundedReceiver<HostRequest>) -> Vec<HostComm
     commands
 }
 
-/// What [`shown_and_running`] made: a surface shown in a view of a workspace, with a running
-/// kernel whose host is connected.
+/// A surface shown in a view of a workspace, with a running kernel whose host is connected.
 struct Running {
     surface: common_pb::Surface,
     workspace: common_pb::Workspace,
@@ -163,11 +184,9 @@ struct Running {
     requests: mpsc::UnboundedReceiver<HostRequest>,
 }
 
-async fn shown_and_running(fx: &mut Fixture) -> Running {
-    let create = Request::CreateSurface(pb::CreateSurface {
-        profile: fx.profile.to_wire(),
-        title: "Shell".into(),
-    });
+async fn shown_and_running(fx: &mut Fixture, profile: ProfileId) -> Running {
+    let create =
+        Request::CreateSurface(pb::CreateSurface { profile: profile.to_wire(), title: "S".into() });
     let Answer::Surface(surface) = fx.call(create).await else { panic!("a surface") };
     let surface_id = SurfaceId::from_wire(&surface.id).unwrap();
     let workspace =
@@ -200,130 +219,118 @@ async fn shown_and_running(fx: &mut Fixture) -> Running {
     fx.hub.host_connected(kernel, &status, HOST, permit);
     fx.settle().await;
     assert!(matches!(commands(&mut requests)[..], [HostCommand::Launch { .. }]));
+    // Started and bound: the surface is at its next revision.
+    let surface = common_pb::Surface { revision: surface.revision + 1, ..surface };
     Running { surface, workspace, view, kernel, requests }
 }
 
-/// Spec §3.10 "Delete surface", §7.5: the deletion of a surface whose kernel is named waits for
-/// the kernel's end and its host task; then it is answered `done`, in one transaction with its
-/// operation ID, and a repeat of it gets the same answer.
-#[tokio::test]
-async fn a_deletion_that_waits_for_its_kernel_is_answered_once_it_is_durable() {
-    let mut fx = Fixture::new();
-    let Running { surface, workspace, view, kernel, mut requests } =
-        shown_and_running(&mut fx).await;
+fn delete(running: &Running, end: Option<KernelSessionId>) -> Request {
+    Request::DeleteSurface(pb::DeleteSurface {
+        surface: running.surface.id.clone(),
+        expected_revision: running.surface.revision,
+        end_kernel: end.map(|kernel| kernel.to_wire()).unwrap_or_default(),
+    })
+}
 
-    // Named: the kernel is ended; the answer waits.
-    let operation = OperationId::new();
-    let delete = Request::DeleteSurface(pb::DeleteSurface {
-        surface: surface.id.clone(),
-        expected_revision: surface.revision + 1,
-        end_kernel: kernel.to_wire(),
-    });
-    let first = fx.send(delete.clone(), Some(operation)).await;
-    assert!(fx.link.frames.try_recv().is_err(), "no answer while the kernel lives");
-    assert_eq!(commands(&mut requests), [HostCommand::Terminate]);
-    // The kernel ends; its host task is not over yet.
-    let exit = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(5) };
-    let permit = fx.store.reserve().await.unwrap();
-    fx.hub.host_event(kernel, 1, exit, 0, permit);
-    fx.settle().await;
-    assert!(fx.link.frames.try_recv().is_err(), "no answer while the host task runs");
-    // A repeat while it waits waits too.
-    let repeat = fx.send(delete.clone(), Some(operation)).await;
-    assert!(fx.link.frames.try_recv().is_err());
+/// What the store holds of the surfaces, the marks, the views of `workspace`, and the operation
+/// IDs.
+type Stored = (Vec<SurfaceId>, Vec<SurfaceId>, Vec<console_domain::workspace::View>, Vec<[u8; 16]>);
 
-    // The host task ends: the serving tick is asked for at once, and deletes the surface.
-    fx.hub.host_closed(kernel);
-    fx.hub.host_task_ended(kernel);
-    let woken = std::iter::from_fn(|| fx.orders.try_recv().ok())
-        .any(|order| matches!(order, Order::Wake(at) if at <= tokio::time::Instant::now()));
-    assert!(woken, "the tick is asked for now");
-    let permit = fx.store.reserve().await.unwrap();
-    fx.hub.serving_tick(Some(permit));
-    fx.settle().await;
-    let mut answered = Vec::new();
-    while let Ok(queued) = fx.link.frames.try_recv() {
-        answered.push((queued.frame.request_id, queued.frame.body.unwrap()));
-    }
-    let done = Answer::Done(pb::Done {});
-    assert_eq!(answered, [(first, done.clone()), (repeat, done.clone())]);
-
-    // A repeat afterwards gets the first answer; the surface, its view's pane, and its kernel
-    // record are gone from the store, and the operation ID is recorded there.
-    let again = fx.send(delete, Some(operation)).await;
-    assert_eq!(fx.answer(again), done);
-    let list = Request::ListSurfaces(pb::ListSurfaces::default());
-    assert!(matches!(fx.call(list).await, Answer::Surfaces(s) if s.surfaces.is_empty()));
-    let workspace_id = workspace.id.clone();
-    let (surfaces, kernels, views, operations) = fx
-        .store
+async fn stored(fx: &Fixture, workspace: &[u8]) -> Stored {
+    let workspace = WorkspaceId::from_wire(workspace).unwrap();
+    fx.store
         .read(move |store| {
-            let workspace = console_domain::ids::WorkspaceId::from_wire(&workspace_id).unwrap();
             (
-                store.surfaces().unwrap(),
-                store.kernel_sessions().unwrap(),
+                store.surfaces().unwrap().into_iter().map(|s| s.id).collect(),
+                store.deleting_surfaces().unwrap(),
                 store.views(workspace).unwrap(),
-                store.operations(Timestamp(0)).unwrap(),
+                store.operations(Timestamp(0)).unwrap().into_iter().map(|r| r.id).collect(),
             )
         })
         .await
-        .unwrap();
-    assert!(surfaces.is_empty() && kernels.is_empty());
-    assert_eq!(views.len(), 1);
-    assert!(views[0].layout.is_none(), "the view lost the surface's pane");
-    assert_eq!(views[0].revision, view.revision + 1);
-    assert!(operations.iter().any(|record| record.id == operation.to_bytes()));
-
-    drop(fx.hub);
-    drop(fx.store);
-    fx.thread.join().unwrap();
+        .unwrap()
 }
 
-/// Spec §7.5 "Every request gets exactly one answer": a deletion whose kernel does not end within
-/// `DELETION_WAIT` is answered `BUSY`; the deletion stays pending and is carried out once the
-/// kernel has ended, with nobody left to answer.
-#[tokio::test]
-async fn a_deletion_whose_kernel_does_not_end_is_answered_busy_and_stays_pending() {
-    let mut fx = Fixture::new();
-    let Running { surface, kernel, .. } = shown_and_running(&mut fx).await;
-    let surface_id = SurfaceId::from_wire(&surface.id).unwrap();
-    let delete = Request::DeleteSurface(pb::DeleteSurface {
-        surface: surface.id.clone(),
-        expected_revision: surface.revision + 1,
-        end_kernel: kernel.to_wire(),
-    });
-    let before = Now::current();
-    let request_id = fx.send(delete, None).await;
-    let after = Now::current();
-    assert!(fx.link.frames.try_recv().is_err());
-
-    // Before the limit nothing is due; at it the request is answered BUSY.
-    let mut plan = Plan::default();
-    let early = Now { mono: before.mono + DELETION_WAIT - Duration::from_millis(1), ..before };
-    assert!(!fx.hub.workbench_due(&mut plan, early));
-    let late = Now { mono: after.mono + DELETION_WAIT, ..after };
-    assert!(fx.hub.workbench_due(&mut plan, late));
-    let permit = fx.store.reserve().await.unwrap();
-    fx.hub.submit(plan, Some(permit));
-    fx.settle().await;
-    let Answer::Error(error) = fx.answer(request_id) else { panic!("an error") };
-    assert_eq!(console_protocol::common::RemoteError::from(error).code, ErrorCode::Busy);
-    assert!(fx.hub.core().unwrap().notebook().is_deleting(surface_id), "still pending");
-
-    // The kernel ends and its host task is over: the surface goes, and nobody is answered.
+/// The kernel exits; its host closes the connection and its task ends.
+async fn exits(fx: &mut Fixture, kernel: KernelSessionId) {
     let exit = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(5) };
     let permit = fx.store.reserve().await.unwrap();
     fx.hub.host_event(kernel, 1, exit, 0, permit);
+    fx.settle().await;
     fx.hub.host_closed(kernel);
     fx.hub.host_task_ended(kernel);
-    let permit = fx.store.reserve().await.unwrap();
-    fx.hub.serving_tick(Some(permit));
-    fx.settle().await;
-    assert!(fx.link.frames.try_recv().is_err(), "the BUSY was the answer");
-    let list = Request::ListSurfaces(pb::ListSurfaces::default());
-    assert!(matches!(fx.call(list).await, Answer::Surfaces(s) if s.surfaces.is_empty()));
+}
 
-    drop(fx.hub);
-    drop(fx.store);
-    fx.thread.join().unwrap();
+/// Spec §3.10 "Delete surface", §7.5: with its live kernel named, the deletion is answered
+/// `done` once it is durably pending (the kernel's end, the surface's panes gone, its mark, and
+/// the operation ID in one commit); the surface goes at the tick after its kernel has ended and
+/// its host task is over; a repeat gets the first answer.
+#[tokio::test]
+async fn a_deletion_is_answered_once_durably_pending_and_carried_out_after_the_kernel() {
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let mut running = shown_and_running(&mut fx, profile).await;
+    let surface = SurfaceId::from_wire(&running.surface.id).unwrap();
+    let operation = OperationId::new();
+    let request = delete(&running, Some(running.kernel));
+    assert_eq!(fx.call_with(request.clone(), operation).await, Answer::Done(pb::Done {}));
+    assert_eq!(commands(&mut running.requests), [HostCommand::Terminate]);
+    let (surfaces, marks, views, operations) = stored(&fx, &running.workspace.id).await;
+    assert_eq!((surfaces, marks), (vec![surface], vec![surface]), "durably pending");
+    assert!(views[0].layout.is_none() && views[0].revision == running.view.revision + 1);
+    assert!(operations.contains(&operation.to_bytes()));
+    // Repeated: the first answer.
+    assert_eq!(fx.call_with(request, operation).await, Answer::Done(pb::Done {}));
+
+    exits(&mut fx, running.kernel).await;
+    assert!(fx.woken(), "the tick is asked for now");
+    fx.tick().await;
+    let (surfaces, marks, ..) = stored(&fx, &running.workspace.id).await;
+    assert!(surfaces.is_empty() && marks.is_empty());
+    assert!(fx.link.frames.try_recv().is_err(), "nobody waits for an answer");
+    fx.close();
+}
+
+/// A deletion pending when the daemon stops (its kernel still ending) is carried out by the next
+/// daemon once that kernel is over: here its host is gone, so it is lost at the start.
+#[tokio::test]
+async fn a_pending_deletion_survives_a_daemon_restart() {
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let running = shown_and_running(&mut fx, profile).await;
+    let surface = SurfaceId::from_wire(&running.surface.id).unwrap();
+    let request = delete(&running, Some(running.kernel));
+    assert_eq!(fx.call(request).await, Answer::Done(pb::Done {}));
+    fx.close();
+
+    let mut fx = Fixture::open(dir.path());
+    assert!(fx.hub.core().unwrap().notebook().is_deleting(surface), "resumed from the store");
+    let record = fx.live.pop().expect("the kernel is recorded as ending");
+    assert_eq!(record.info.id, running.kernel);
+    assert!(fx.hub.core().unwrap().notebook().ready_deletions().is_empty(), "it waits");
+    let permit = fx.store.reserve().await.unwrap();
+    fx.hub.lost_at_start(record, None, permit);
+    fx.settle().await;
+    assert!(fx.woken());
+    fx.tick().await;
+    let (surfaces, marks, ..) = stored(&fx, &running.workspace.id).await;
+    assert!(surfaces.is_empty() && marks.is_empty(), "{surfaces:?} {marks:?}");
+    fx.close();
+}
+
+/// Spec §7.5: a `BUSY` answer says only that the state did not allow the request then; a repeat
+/// with the same operation ID is carried out once it does (here, with the kernel named).
+#[tokio::test]
+async fn a_busy_answer_is_not_remembered_under_its_operation_id() {
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let running = shown_and_running(&mut fx, profile).await;
+    let operation = OperationId::new();
+    let Answer::Error(error) = fx.call_with(delete(&running, None), operation).await else {
+        panic!("refused while its kernel is live")
+    };
+    assert_eq!(RemoteError::from(error).code, ErrorCode::Busy);
+    let named = delete(&running, Some(running.kernel));
+    assert_eq!(fx.call_with(named, operation).await, Answer::Done(pb::Done {}));
+    fx.close();
 }

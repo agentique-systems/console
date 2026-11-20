@@ -144,6 +144,8 @@ impl Hub {
         permit: Permit,
     ) {
         self.plan_with(permit, |notebook, now| notebook.lost_at_start(record, boot, now));
+        // A surface deletion that waited for this session goes at the next tick.
+        self.arm_workbench();
     }
 
     /// Starts the host task that reconnects to the running host of a kernel session restored

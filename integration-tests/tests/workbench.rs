@@ -30,7 +30,7 @@ use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
 use console_domain::workspace::lifecycle::close_impact;
 use console_domain::workspace::{Axis, LayoutNode, Pane, Surface, View, Workspace};
-use console_integration_tests::harness::{DaemonHarness, STEP};
+use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
     Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, raw_kernel, refused,
     seed, start_kernel, store_root, stored_document, stored_lines, wait_kernel,
@@ -44,6 +44,8 @@ fn main() {
         ("surfaces_with_kernels_in_two_views_survive_a_daemon_restart", two_views),
         ("closing_a_view_ends_only_the_kernels_the_user_chose", close_view),
         ("a_deleted_surface_goes_with_its_kernel_and_its_panes", delete_surface),
+        ("deleting_a_workspace_ends_only_the_kernels_the_user_chose", delete_workspace),
+        ("a_view_archived_for_its_time_is_deleted", archive_expiry),
         ("a_kernel_restarted_after_exit_starts_in_the_last_directory", restart_after_exit),
     ];
     runner::main(scenarios)
@@ -416,8 +418,9 @@ fn close_view() -> anyhow::Result<()> {
 // --- Delete surface ---------------------------------------------------------------------------------
 
 /// Spec §3.10 "Delete surface": refused while its kernel is live and not named; with its kernel
-/// named, the kernel is ended and the surface goes with its document and kernel records, and
-/// every pane that showed it leaves its view, open or closed. Another surface's kernel runs on.
+/// named, the answer comes once the deletion is durable: every pane that showed the surface has
+/// left its view, open or closed, and its kernel ends; then the surface goes with its document
+/// and kernel records. Another surface's kernel runs on.
 fn delete_surface() -> anyhow::Result<()> {
     let scenario = "a_deleted_surface_goes_with_its_kernel_and_its_panes";
     with_notebook("wbdelete", raw_kernel(&["wait"])?, |harness, seeded| {
@@ -457,12 +460,9 @@ fn delete_surface() -> anyhow::Result<()> {
         ensure!(refused(&client, delete(None))? == ErrorCode::Busy, "its kernel is live");
         ensure!(refused(&client, delete(Some(kb.id)))? == ErrorCode::PermissionDenied);
 
-        // Answered once the surface has gone.
-        let started = Instant::now();
+        // Answered once the deletion is durable: its panes are gone at once.
         ensure!(matches!(call(&client, delete(Some(ka.id)))?, Answer::Done(_)));
-        let took = started.elapsed();
-        ensure!(!surfaces(&client)?.iter().any(|s| s.id == doomed.id), "the surface is gone");
-        ensure!(state_of(&client, ka.id)?.is_none(), "its kernel records went with it");
+        let started = Instant::now();
         let views = all_views(&client)?;
         let both_now = views.iter().find(|v| v.id == both.id).context("both")?;
         ensure!(
@@ -472,9 +472,15 @@ fn delete_surface() -> anyhow::Result<()> {
         );
         let alone_now = views.iter().find(|v| v.id == alone.id).context("alone")?;
         ensure!(alone_now.layout.is_none() && alone_now.archived_at.is_some(), "{alone_now:?}");
+        // Once its kernel has ended, the surface goes with its kernel records.
+        let gone = wait_until(STEP, || {
+            surfaces(&client).is_ok_and(|all| all.iter().all(|s| s.id != doomed.id))
+        });
+        ensure!(gone, "the surface is gone");
+        println!("the surface went {:?} after the answer", started.elapsed());
+        ensure!(state_of(&client, ka.id)?.is_none(), "its kernel records went with it");
         let state = state_of(&client, kb.id)?;
         ensure!(matches!(state, Some(KernelState::Busy(_))), "the other kernel runs: {state:?}");
-        println!("the deletion was answered after {took:?}");
         drop(client);
         harness.stop()?;
 
@@ -482,6 +488,131 @@ fn delete_surface() -> anyhow::Result<()> {
         ensure!(store.document(doomed.document).is_err(), "its document is gone");
         ensure!(store.kernel_sessions()?.iter().all(|k| k.info.surface != doomed.id));
         Ok(())
+    })
+}
+
+// --- Delete workspace, archived views ---------------------------------------------------------------
+
+/// Spec §3.10 "Delete workspace": as closing all its views. The dialog lists the kernel of a
+/// surface shown only there and, as unaffected, one also shown in another workspace; the latter
+/// cannot be ended by the deletion. The workspace and its views go for good (a daemon restart
+/// keeps them gone), its surfaces stay, and only the chosen kernel ends.
+fn delete_workspace() -> anyhow::Result<()> {
+    let scenario = "deleting_a_workspace_ends_only_the_kernels_the_user_chose";
+    with_notebook("wbdelws", raw_kernel(&["wait"])?, |harness, seeded| {
+        let client = harness.restart()?;
+        let body = Request::CreateWorkspace(pb::CreateWorkspace {
+            name: "Backend".into(),
+            roots: Vec::new(),
+        });
+        let Answer::Workspace(doomed) = call(&client, body)? else { bail!("expected a workspace") };
+        let doomed = Workspace::try_from(doomed)?;
+        let exclusive = create_surface(&client, seeded.profile, "API server")?;
+        let shared = create_surface(&client, seeded.profile, "Tests")?;
+        let Some(ka) = running(harness, &client, exclusive.id, scenario)? else {
+            drop(client);
+            return harness.stop();
+        };
+        let Some(kb) = running(harness, &client, shared.id, scenario)? else {
+            drop(client);
+            return harness.stop();
+        };
+        let both = split(Axis::Horizontal, &[exclusive.id, shared.id]);
+        let development = create_view(&client, doomed.id, "Development", &both)?;
+        let monitoring = create_view(
+            &client,
+            doomed.id,
+            "Monitoring",
+            &LayoutNode::single(Pane::new(exclusive.id)),
+        )?;
+        create_view(&client, seeded.workspace, "Tests", &LayoutNode::single(Pane::new(shared.id)))?;
+        let doomed = workspaces(&client)?
+            .into_iter()
+            .find(|w| w.id == doomed.id)
+            .context("the workspace is listed")?;
+
+        let (detached, unaffected) = dialog(&client, &doomed.views)?;
+        ensure!(detached == [ka.id] && unaffected == [kb.id], "{detached:?} {unaffected:?}");
+        let delete = |end: &[KernelSessionId]| {
+            Request::DeleteWorkspace(pb::DeleteWorkspace {
+                workspace: doomed.id.to_wire(),
+                expected_revision: doomed.revision,
+                end_kernels: end.iter().map(|k| k.to_wire()).collect(),
+            })
+        };
+        ensure!(refused(&client, delete(&[ka.id, kb.id]))? == ErrorCode::PermissionDenied);
+        ensure!(workspaces(&client)?.iter().any(|w| w.id == doomed.id), "nothing changed");
+        ensure!(matches!(call(&client, delete(&[ka.id]))?, Answer::Done(_)));
+        let ended = wait_kernel(&client, ka.id, "ended", KernelState::is_final)?;
+        ensure!(matches!(ended.state, KernelState::Ended(_)), "{:?}", ended.state);
+        let state = state_of(&client, kb.id)?;
+        ensure!(matches!(state, Some(KernelState::Busy(_))), "the shared kernel runs: {state:?}");
+
+        // Gone for good: also for the next daemon.
+        drop(client);
+        harness.kill_daemon()?;
+        let client = harness.restart()?;
+        ensure!(!workspaces(&client)?.iter().any(|w| w.id == doomed.id));
+        let views = all_views(&client)?;
+        ensure!(!views.iter().any(|v| v.id == development.id || v.id == monitoring.id));
+        let listed: Vec<SurfaceId> = surfaces(&client)?.iter().map(|s| s.id).collect();
+        ensure!(listed.contains(&exclusive.id) && listed.contains(&shared.id), "surfaces stay");
+        let back = wait_kernel(&client, kb.id, "busy", |s| matches!(s, KernelState::Busy(_)))?;
+        ensure!(matches!(back.state, KernelState::Busy(_)));
+        drop(client);
+        harness.stop()
+    })
+}
+
+/// Spec §3.10 "Close view": a closed view is archived for 7 days *(tunable)* and reopenable
+/// until then. A daemon that starts deletes the views closed longer ago than that, with their
+/// panes, and keeps the others.
+fn archive_expiry() -> anyhow::Result<()> {
+    with_notebook("wbarchiv", raw_kernel(&["wait"])?, |harness, seeded| {
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let now = u64::try_from(now.as_millis())?;
+        let archived = |name: &str, days: u64| -> anyhow::Result<View> {
+            let layout = LayoutNode::single(Pane::new(seeded.surface));
+            let mut view = View::new(ViewId::new(), seeded.workspace, name.into(), Some(layout))?;
+            view.archive(1, console_domain::time::Timestamp(now - days * DAY_MS))?;
+            Ok(view)
+        };
+        let (old, recent) = (archived("Old", 8)?, archived("Recent", 1)?);
+        {
+            let mut store = console_store::Store::open(&store_root(harness))?;
+            let mut txn = store.begin()?;
+            txn.insert_view(&old)?;
+            txn.insert_view(&recent)?;
+            txn.commit()?;
+        }
+
+        let client = harness.restart()?;
+        let pruned = wait_until(STEP, || {
+            all_views(&client).is_ok_and(|views| views.iter().all(|v| v.id != old.id))
+        });
+        ensure!(pruned, "the view archived 8 days ago is deleted");
+        let kept = view(&client, recent.id)?;
+        ensure!(kept.archived_at == recent.archived_at, "{kept:?}");
+        let workspace = workspaces(&client)?
+            .into_iter()
+            .find(|w| w.id == seeded.workspace)
+            .context("the workspace is listed")?;
+        ensure!(workspace.views == [seeded.view, recent.id], "{:?}", workspace.views);
+        // The one archived a day ago reopens.
+        let reopen = Request::ReopenView(pb::ReopenView {
+            view: recent.id.to_wire(),
+            expected_revision: kept.revision,
+        });
+        ensure!(matches!(call(&client, reopen)?, Answer::View(_)));
+        drop(client);
+        harness.kill_daemon()?;
+        let client = harness.restart()?;
+        let views = all_views(&client)?;
+        ensure!(views.iter().all(|v| v.id != old.id), "deleted for good");
+        ensure!(views.iter().any(|v| v.id == recent.id && v.archived_at.is_none()));
+        drop(client);
+        harness.stop()
     })
 }
 

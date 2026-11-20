@@ -362,6 +362,8 @@ impl Notebook {
             notebook.documents.insert(document.id(), document);
             notebook.surfaces.insert(surface.id, surface);
         }
+        // Deletions that wait for their kernels' end go on (`workbench`, spec §3.10).
+        notebook.deleting = store.deleting_surfaces()?.into_iter().collect();
         let mut live = Vec::new();
         for record in store.kernel_sessions()? {
             if record.info.state.is_live() {

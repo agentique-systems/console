@@ -158,6 +158,8 @@ pub enum Write {
     UpdateSurface(Surface, u64),
     /// [`Txn::delete_surface`] at the given expected revision.
     DeleteSurface(SurfaceId, u64),
+    /// [`Txn::mark_surface_deleting`]: the surface goes once its kernels have ended.
+    SurfaceDeleting(SurfaceId),
     /// [`Txn::insert_kernel_session`].
     InsertKernel(KernelSessionRecord),
     /// [`Txn::update_kernel_session`].
@@ -332,6 +334,7 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::InsertSurface(surface) => txn.insert_surface(&surface),
         Write::UpdateSurface(surface, expected) => txn.update_surface(&surface, expected),
         Write::DeleteSurface(surface, expected) => txn.delete_surface(surface, expected),
+        Write::SurfaceDeleting(surface) => txn.mark_surface_deleting(surface),
         Write::InsertKernel(record) => txn.insert_kernel_session(&record),
         Write::UpdateKernel(record) => txn.update_kernel_session(&record),
         Write::Delta(delta) => txn.apply_delta(&delta),
