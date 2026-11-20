@@ -1,7 +1,8 @@
 //! The daemon's executor task: what the hub cannot do under its lock (spec §6.4).
 //!
 //! It carries out the effects the store thread hands back once their preconditions are durable
-//! (`crate::storage::Done`), stops the daemon when the store fails, starts host tasks
+//! (`crate::storage::Done`), has the documents show output the store removed to keep its disk
+//! budgets (spec §10.3), stops the daemon when the store fails, starts host tasks
 //! (`crate::hosts::supervisor`), stops the daemon when a forced stop's kernels do not end in
 //! time (`crate::hub::FORCED_STOP_LIMIT`), and wakes the serving layer when something of it is
 //! due (`crate::hub::Hub::serving_tick`: a debounced resize, the end of a paste).
@@ -33,6 +34,17 @@ pub async fn run(
         tokio::select! {
             report = done.recv(), if done_open => match report {
                 Some(Done::Effects(effects)) => lock(&hub).execute(effects),
+                Some(Done::Pruned(pruned)) => {
+                    // A place in the store's queue first, outside the lock and outside this
+                    // loop, which carries out the effects that free such places.
+                    let hub = hub.clone();
+                    tokio::spawn(async move {
+                        let store = lock(&hub).store();
+                        let Some(store) = store else { return };
+                        let Ok(permit) = store.reserve().await else { return };
+                        lock(&hub).output_pruned(&pruned, permit);
+                    });
+                }
                 Some(Done::Failed(why)) => lock(&hub).store_failed(&why),
                 None => {
                     done_open = false;

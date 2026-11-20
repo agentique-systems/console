@@ -46,9 +46,25 @@
 //! publish writes at most that plus an open chunk, which always fits
 //! [`MAX_CHUNK_FILE_BYTES`]. Every size decision (budget, flush policy, open chunk) counts the
 //! bytes a line takes in the file, offset entry included, so blank lines count too.
+//!
+//! # Memory and disk (spec §10.3)
+//!
+//! Reads go through a cache of recently read chunk files bounded in bytes
+//! ([`CHUNK_CACHE_BYTES`]); nothing else is held. Disk is bounded by [`Budgets`]: per surface
+//! and in total, counted in chunk-file bytes by the database itself (`schema_v4.sql`), and
+//! enforced by [`Txn::enforce_budgets`](crate::Txn::enforce_budgets), which removes the oldest
+//! output first, kept (pinned or bookmarked) output last, and the oldest lines of a running run
+//! while it runs ([`Pruned`]).
 
+mod cache;
 pub(crate) mod chunk;
 mod crc;
+mod retention;
+
+pub use cache::CHUNK_CACHE_BYTES;
+pub(crate) use cache::ChunkCache;
+pub use retention::{Budgets, Pruned};
+pub(crate) use retention::{disk_bytes, enforce, set_kept};
 
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -57,7 +73,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use console_domain::ids::{CellId, RunId};
+use console_domain::ids::{CellId, DocumentId, RunId};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_platform::fs::{
     RetryPolicy, create_private_dir_all, create_private_file, publish_atomic, remove_file_retrying,
@@ -194,8 +210,11 @@ impl StreamSize {
         }
     }
 
-    /// The same size with lines below `first_line` removed (retention or a clear).
-    fn with_first_line(self, first_line: u64) -> Self {
+    /// The same size with lines below `first_line` removed (retention or a clear): what a
+    /// stream counts once [`Txn::enforce_budgets`](crate::Txn::enforce_budgets) or
+    /// [`Txn::remove_output`](crate::Txn::remove_output) raised its first kept line.
+    #[must_use]
+    pub fn with_first_line(self, first_line: u64) -> Self {
         Self { size: OutputSize { first_line, ..self.size }, ..self }
     }
 }
@@ -459,15 +478,18 @@ fn stream_row(conn: &Connection, source: OutputSource) -> Result<StreamRow, Stor
         .ok_or_else(|| StoreError::not_found("output stream", format_args!("{source:?}")))
 }
 
-/// Creates the (empty) stream of a run or an output-holding cell.
+/// Creates the (empty) stream of a run or an output-holding cell of `document`.
 pub(crate) fn create_stream(
     tx: &Connection,
     source: OutputSource,
+    document: DocumentId,
     sealed: bool,
 ) -> Result<(), StoreError> {
-    let sql =
-        format!("INSERT INTO output_streams ({}, sealed) VALUES (?1, ?2)", source_column(source));
-    tx.prepare_cached(&sql)?.execute(params![source_key(source), sealed])?;
+    let sql = format!(
+        "INSERT INTO output_streams ({}, document, sealed) VALUES (?1, ?2, ?3)",
+        source_column(source)
+    );
+    tx.prepare_cached(&sql)?.execute(params![source_key(source), document.to_bytes(), sealed])?;
     Ok(())
 }
 
@@ -767,10 +789,11 @@ pub(crate) fn files_where(
 // ---------------------------------------------------------------------------------------------
 
 /// Reads the lines of `range` that the stream holds: the range is clipped to the lines still
-/// kept. Reads only the chunks that overlap it.
+/// kept. Reads only the chunks that overlap it, through `cache`.
 pub(crate) fn read_lines(
     conn: &Connection,
     output: &Path,
+    cache: &mut ChunkCache,
     source: OutputSource,
     range: Range<u64>,
 ) -> Result<LineRange, StoreError> {
@@ -795,7 +818,9 @@ pub(crate) fn read_lines(
         if first > next || first + count <= next {
             return Err(gap());
         }
-        let file = read_chunk(output, source, seq, first, count)?;
+        let file = cache.get_or_load(source, seq, first, count, || {
+            read_chunk(output, source, seq, first, count)
+        })?;
         let stop = end.min(first + count);
         for index in next..stop {
             let line = file

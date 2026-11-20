@@ -1518,6 +1518,26 @@ impl Notebook {
         })
     }
 
+    /// Retention removed the lines of `source` below `first_line` (spec §10.3): a stream that
+    /// still takes lines counts from there, so that the sizes its next flush puts in the
+    /// document keep the removed lines removed.
+    pub(super) fn stream_pruned(&mut self, source: OutputSource, first_line: u64) {
+        for entry in self.kernels.values_mut() {
+            if let KernelEntry::Live(kernel) = entry
+                && let Some(size) = kernel.output.streams.get_mut(&source)
+            {
+                let first_line = first_line.max(size.size().first_line);
+                *size = size.with_first_line(first_line);
+            }
+        }
+    }
+
+    /// The size a kernel session counts for a stream that takes lines, for tests.
+    #[cfg(test)]
+    pub(crate) fn counted(&self, id: KernelSessionId, source: OutputSource) -> Option<StreamSize> {
+        self.kernel(id)?.output.streams.get(&source).copied()
+    }
+
     /// Shares a kernel session's state for tests.
     #[cfg(test)]
     pub(crate) fn live(&self, id: KernelSessionId) -> &Kernel {

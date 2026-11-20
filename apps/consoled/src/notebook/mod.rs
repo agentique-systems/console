@@ -25,6 +25,7 @@
 pub mod first_run;
 pub mod kernels;
 pub mod requests;
+mod retention;
 pub mod serving;
 
 use std::collections::BTreeMap;

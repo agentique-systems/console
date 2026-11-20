@@ -1,6 +1,7 @@
 //! The store: one SQLite database, output chunk files, and a content-addressed blob directory
 //! (spec §10.1).
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -21,7 +22,9 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::history::{self, HistoryEntry, HistoryQuery};
 use crate::migrate::{MIGRATIONS, MigrationReport, migrate, unix_millis};
-use crate::output::{self, LineRange, OutputWriter, StreamSize};
+use crate::output::{
+    self, Budgets, CHUNK_CACHE_BYTES, ChunkCache, LineRange, OutputWriter, StreamSize,
+};
 use crate::read::{self, KernelSessionRecord};
 use crate::txn::Txn;
 use crate::{BlobId, Corruption, StoreError, db};
@@ -142,6 +145,9 @@ pub struct Store {
     recovery: RecoveryReport,
     temp_counter: u64,
     failpoints: Failpoints,
+    budgets: Budgets,
+    /// Recently read chunk files (spec §10.3 "shared cache"), used by [`Store::read_lines`].
+    cache: RefCell<ChunkCache>,
 }
 
 impl Store {
@@ -211,6 +217,8 @@ impl Store {
             recovery: RecoveryReport::default(),
             temp_counter: 0,
             failpoints: Failpoints::default(),
+            budgets: Budgets::default(),
+            cache: RefCell::new(ChunkCache::new(CHUNK_CACHE_BYTES)),
         };
         store.recovery = store.recover()?;
         let recovery = &store.recovery;
@@ -256,7 +264,35 @@ impl Store {
     /// [`Txn::commit`] rolls it back.
     pub fn begin(&mut self) -> Result<Txn<'_>, StoreError> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Ok(Txn::new(tx, &self.paths, self.failpoints))
+        Ok(Txn::new(tx, &self.paths, self.failpoints, self.budgets))
+    }
+
+    /// The disk budgets that [`Txn::enforce_budgets`] keeps (spec §10.3); [`Budgets::DEFAULT`]
+    /// until changed.
+    pub fn budgets(&self) -> Budgets {
+        self.budgets
+    }
+
+    /// Changes the disk budgets for transactions begun from now on (spec §10.3 *tunable*).
+    pub fn set_budgets(&mut self, budgets: Budgets) {
+        self.budgets = budgets;
+    }
+
+    /// The bytes of chunk files that the output of `document` holds, or the output of the
+    /// whole store when `None`: what the budgets count (spec §10.3).
+    pub fn output_disk_bytes(&self, document: Option<DocumentId>) -> Result<u64, StoreError> {
+        output::disk_bytes(&self.conn, document)
+    }
+
+    /// Changes how many bytes of chunk files [`Store::read_lines`] keeps cached
+    /// ([`CHUNK_CACHE_BYTES`] until changed; spec §10.3 *tunable*).
+    pub fn set_chunk_cache_bytes(&mut self, bytes: usize) {
+        self.cache.get_mut().set_budget(bytes);
+    }
+
+    /// Bytes of chunk files the read cache holds now.
+    pub fn chunk_cache_held(&self) -> usize {
+        self.cache.borrow().held()
     }
 
     /// Every profile, in ID order.
@@ -355,13 +391,16 @@ impl Store {
 
     /// Reads the lines of `range` that the stream still holds (spec §7.4 kind 2: fetched by
     /// range, never pushed). The range is clipped to the kept lines; only the chunks that
-    /// overlap it are read. The caller bounds the range: the result holds every line of it.
+    /// overlap it are read, through a cache of recently read chunk files bounded in bytes
+    /// (spec §10.3, [`Store::set_chunk_cache_bytes`]). The caller bounds the range: the result
+    /// holds every line of it.
     pub fn read_lines(
         &self,
         source: OutputSource,
         range: Range<u64>,
     ) -> Result<LineRange, StoreError> {
-        output::read_lines(&self.conn, &self.paths.output, source, range)
+        let mut cache = self.cache.borrow_mut();
+        output::read_lines(&self.conn, &self.paths.output, &mut cache, source, range)
     }
 
     /// Publishes `bytes` as a content-addressed file, then records it in the same call:

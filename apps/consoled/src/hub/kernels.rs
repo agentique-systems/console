@@ -75,6 +75,11 @@ impl Hub {
         });
     }
 
+    /// The store removed output to keep its disk budgets (spec §10.3): the documents say so.
+    pub fn output_pruned(&mut self, pruned: &[console_store::Pruned], permit: Permit) {
+        self.plan_with(permit, |notebook, _| notebook.output_pruned(pruned));
+    }
+
     /// When the host task of `kernel` has to call [`Hub::host_tick`] next.
     #[must_use]
     pub fn host_deadline(&self, kernel: KernelSessionId) -> Option<Instant> {

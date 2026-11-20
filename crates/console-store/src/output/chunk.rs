@@ -206,6 +206,11 @@ impl Chunk {
         self.lines
     }
 
+    /// Length of the file, which is what the parsed chunk holds in memory.
+    pub(crate) fn file_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Decodes line `i` of the chunk (0-based within the chunk) and checks it as the domain
     /// does for any line from outside (spec §12.1).
     pub(crate) fn line(&self, i: usize) -> Result<LogicalLine, &'static str> {
