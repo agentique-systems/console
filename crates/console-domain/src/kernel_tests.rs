@@ -212,7 +212,7 @@ fn ending_keeps_the_executing_run_until_the_kernel_exits() {
     k.apply(KernelEvent::EndRequested).unwrap();
     assert_eq!(k.state(), KernelState::Ending(Some(a)));
     assert_eq!(k.submit(RunId::new()), Err(KernelError::WrongState(KernelState::Ending(Some(a)))));
-    assert_eq!(k.dispatch());
+    assert_eq!(k.dispatch(), None);
     let ended = ended_with(k.apply(KernelEvent::Exited(KernelExit::Signal(1))));
     assert_eq!(ended, Termination { run_in_progress: Some(a), never_started: vec![b] });
 }
