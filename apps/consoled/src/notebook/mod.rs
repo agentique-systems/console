@@ -1,0 +1,474 @@
+//! The daemon's authority over structure and history (spec §2.2, §6.2, §6.4): the registries
+//! of workspaces, views, surfaces, documents, profiles, and kernel sessions, the kernel manager's
+//! state machines (spec §6.6), and the document service that turns client requests and host
+//! events into document changes (spec §3.6, §4.5).
+//!
+//! **Sans I/O.** A [`Notebook`] changes in memory and says what must become durable and what
+//! must happen afterwards as a [`Plan`]: store writes, lines for output writers, and
+//! [`Effect`]s. The caller queues the plan on the store thread (`crate::storage`) with a place
+//! it reserved first; the effects run once everything before them is committed. So the memory
+//! is ahead of the store by at most the queued jobs, and a store failure stops the daemon
+//! (`docs/protocols/host.md` "Store failure").
+//!
+//! **Order rules** (C-2.0 host protocol, the store's documentation):
+//!
+//! * a queued run is committed before its `submit_run` goes out (the `submit_run` is an effect
+//!   after the commit);
+//! * a run's lines are published before the delta that finishes it, and every writer of a
+//!   kernel session before its acknowledged sequence number (every commit for a kernel session
+//!   publishes all its writers first, then its writes, then the sequence number);
+//! * host messages are acknowledged and their output credit returned only after that commit.
+//!
+//! The kernel manager is in [`kernels`], the client requests in [`requests`], and the first-run
+//! workspace in [`first_run`]. What the serving layer (M1-07) builds on is in `crate::seam`.
+
+pub mod first_run;
+pub mod kernels;
+pub mod requests;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use console_domain::document::{Delta, Document, DocumentError};
+use console_domain::ids::{DocumentId, KernelSessionId, ProfileId, SurfaceId, ViewId, WorkspaceId};
+use console_domain::input::InputEvent;
+use console_domain::kernel::{KernelSessionInfo, Profile, TerminalSize};
+use console_domain::time::Timestamp;
+use console_domain::workspace::{Surface, View, Workspace, placements};
+use console_protocol::client::pb;
+use console_protocol::common::{ErrorCode, RemoteError};
+use console_protocol::host::HostCommand;
+use console_store::{KernelSessionRecord, Store, StoreError};
+use tokio::sync::oneshot;
+
+use crate::outlet::Outlet;
+use crate::storage::{Commit, Job, Step, Write};
+
+pub use kernels::{HostFailure, Kernel, KernelEntry};
+
+/// The daemon's tunables of the kernel manager and the document service (spec *(tunable)*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tunables {
+    /// Each step of ending a kernel waits this long before the next (spec §6.7: 5 s).
+    pub end_step: Duration,
+    /// Unflushed output is published at least this often (spec §10.2: 1 s).
+    pub flush_interval: Duration,
+    /// Unflushed output of a kernel session is published once it reaches this many bytes of
+    /// host messages (spec §10.2: 256 KB).
+    pub flush_bytes: u64,
+    /// The terminal size of a kernel started without a client's size (first run, spec
+    /// Scenario A); the client's pane resizes it.
+    pub default_size: TerminalSize,
+}
+
+impl Default for Tunables {
+    fn default() -> Self {
+        Self {
+            end_step: Duration::from_secs(5),
+            flush_interval: console_store::output::FLUSH_INTERVAL,
+            flush_bytes: console_store::output::FLUSH_BYTES,
+            default_size: TerminalSize::clamped(80, 24),
+        }
+    }
+}
+
+/// The two clocks of the daemon: wall-clock time stamps what the document records, the
+/// monotonic clock times flushes and escalation steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    /// Wall-clock time.
+    pub wall: Timestamp,
+    /// Monotonic time.
+    pub mono: tokio::time::Instant,
+}
+
+impl Now {
+    /// The current time on both clocks.
+    #[must_use]
+    pub fn current() -> Self {
+        let since =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        Self {
+            wall: Timestamp(u64::try_from(since.as_millis()).unwrap_or(u64::MAX)),
+            mono: tokio::time::Instant::now(),
+        }
+    }
+}
+
+/// A request to the task that serves a kernel session's host connection
+/// (`crate::hosts::supervisor`).
+#[derive(Debug)]
+pub enum HostRequest {
+    /// A command for the host.
+    Command(HostCommand),
+    /// The host's reliable messages through `seq` are durable: acknowledge them and return
+    /// `credit` bytes of output credit (spec §10.2: acknowledge after flush).
+    Durable {
+        /// The last durable sequence number.
+        seq: u64,
+        /// Output credit to return.
+        credit: u64,
+    },
+    /// An input event for `run`; the reply is its place in the session's input order (spec
+    /// §4.6), or why it was not sent. For the serving layer (`crate::seam`).
+    Input {
+        /// The run the event is meant for.
+        run: console_domain::ids::RunId,
+        /// The event.
+        event: InputEvent,
+        /// Where the outcome goes.
+        reply: oneshot::Sender<Result<u64, InputRefused>>,
+    },
+}
+
+/// Why an input event was not sent to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InputRefused {
+    /// The kernel session has no connected host.
+    #[error("the kernel session has no connected host")]
+    NoHost,
+    /// The host's input window is full; the serving layer waits for credit and tries again.
+    #[error("no input credit")]
+    NoCredit,
+}
+
+/// Something to do once everything planned before it is durable.
+#[derive(Debug)]
+pub enum Effect {
+    /// Send this answer to a client.
+    Reply {
+        /// The client's queue.
+        outlet: Arc<Outlet>,
+        /// The answer.
+        frame: pb::ServerMessage,
+    },
+    /// A request for the host task of a kernel session.
+    Host {
+        /// The kernel session.
+        kernel: KernelSessionId,
+        /// The request.
+        request: HostRequest,
+    },
+    /// Start the host task of a new kernel session: start its session host and connect.
+    StartHost(KernelSessionId),
+    /// Wake whoever waits for everything queued before this to be durable.
+    Notify(oneshot::Sender<()>),
+}
+
+/// What an operation of the [`Notebook`] needs done: store steps in order, effects after them
+/// (see the module documentation).
+#[derive(Debug, Default)]
+pub struct Plan {
+    steps: Vec<Step>,
+}
+
+impl Plan {
+    /// A plan whose effects follow everything queued on the store thread before it: a request
+    /// for a host that must not overtake an earlier one still waiting for its commit (an
+    /// interrupt behind the `submit_run` of its run).
+    #[must_use]
+    pub fn after_queued_work() -> Self {
+        let mut plan = Plan::default();
+        plan.step(Step::Read(Box::new(|_| {})));
+        plan
+    }
+
+    /// Whether the plan holds nothing at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    /// Whether the plan writes or reads the store (otherwise its effects need not wait for it).
+    #[must_use]
+    pub fn needs_store(&self) -> bool {
+        self.steps.iter().any(|step| !matches!(step, Step::Effects(_)))
+    }
+
+    /// The commit that writes go into: the last step when it is a commit, else a new one.
+    pub fn commit(&mut self) -> &mut Commit {
+        if !matches!(self.steps.last(), Some(Step::Commit(_))) {
+            self.steps.push(Step::Commit(Commit::default()));
+        }
+        match self.steps.last_mut() {
+            Some(Step::Commit(commit)) => commit,
+            // Pushed just above.
+            _ => unreachable!("the last step is a commit"),
+        }
+    }
+
+    /// Adds a write to the current commit.
+    pub fn write(&mut self, write: Write) {
+        self.commit().writes.push(write);
+    }
+
+    /// Adds a step after everything planned so far.
+    pub fn step(&mut self, step: Step) {
+        self.steps.push(step);
+    }
+
+    /// Adds an effect after everything planned so far.
+    pub fn effect(&mut self, effect: Effect) {
+        if let Some(Step::Effects(effects)) = self.steps.last_mut() {
+            effects.push(effect);
+        } else {
+            self.steps.push(Step::Effects(vec![effect]));
+        }
+    }
+
+    /// Appends another plan.
+    pub fn extend(&mut self, other: Plan) {
+        for step in other.steps {
+            match step {
+                Step::Effects(effects) => {
+                    for effect in effects {
+                        self.effect(effect);
+                    }
+                }
+                step => self.steps.push(step),
+            }
+        }
+    }
+
+    /// The effects of a plan that does not need the store, to be carried out at once.
+    #[must_use]
+    pub fn into_effects(self) -> Vec<Effect> {
+        self.steps
+            .into_iter()
+            .flat_map(|step| match step {
+                Step::Effects(effects) => effects,
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// The plan as one job for the store thread.
+    #[must_use]
+    pub fn into_job(self) -> Job {
+        Job { steps: self.steps.into_iter().filter(|s| !is_empty_commit(s)).collect() }
+    }
+
+    /// The steps, for tests.
+    #[must_use]
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+}
+
+fn is_empty_commit(step: &Step) -> bool {
+    matches!(step, Step::Commit(commit) if commit.is_empty())
+}
+
+/// What changed since the hub last took it ([`Notebook::take_changes`]): every document delta
+/// in the order it was applied (per document, sequence numbers increase by exactly 1), and
+/// every new record of a kernel session. The serving layer publishes them (`crate::seam`).
+#[derive(Debug, Default)]
+pub struct Changes {
+    /// The document deltas, in order.
+    pub deltas: Vec<Arc<Delta>>,
+    /// The kernel session records, in order.
+    pub kernels: Vec<KernelSessionInfo>,
+}
+
+impl Changes {
+    /// Whether nothing changed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.deltas.is_empty() && self.kernels.is_empty()
+    }
+}
+/// The daemon's registries and documents (see the module documentation).
+#[derive(Debug)]
+pub struct Notebook {
+    pub(crate) tunables: Tunables,
+    pub(crate) profiles: BTreeMap<ProfileId, Profile>,
+    pub(crate) workspaces: BTreeMap<WorkspaceId, Workspace>,
+    pub(crate) views: BTreeMap<ViewId, View>,
+    pub(crate) surfaces: BTreeMap<SurfaceId, Surface>,
+    pub(crate) documents: BTreeMap<DocumentId, Document>,
+    pub(crate) kernels: BTreeMap<KernelSessionId, KernelEntry>,
+    /// Changes not yet taken by the hub.
+    changes: Changes,
+}
+
+/// A store failure while loading (spec §10.4: the daemon reads the store at start).
+pub type LoadError = StoreError;
+
+impl Notebook {
+    /// An empty notebook.
+    #[must_use]
+    pub fn new(tunables: Tunables) -> Self {
+        Self {
+            tunables,
+            profiles: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            views: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
+            documents: BTreeMap::new(),
+            kernels: BTreeMap::new(),
+            changes: Changes::default(),
+        }
+    }
+
+    /// Everything the store holds (spec §10.4 "the new daemon reads the store"). Kernel sessions
+    /// that the store records as live are returned too: the caller finds their hosts and
+    /// reconnects, or records them as lost ([`Notebook::adopt_live`],
+    /// [`Notebook::lost_at_start`]).
+    pub fn load(
+        store: &Store,
+        tunables: Tunables,
+    ) -> Result<(Notebook, Vec<KernelSessionRecord>), LoadError> {
+        let mut notebook = Notebook::new(tunables);
+        for profile in store.profiles()? {
+            notebook.profiles.insert(profile.id, profile);
+        }
+        for workspace in store.workspaces()? {
+            for view in store.views(workspace.id)? {
+                notebook.views.insert(view.id, view);
+            }
+            notebook.workspaces.insert(workspace.id, workspace);
+        }
+        for surface in store.surfaces()? {
+            let document = store.document(surface.document)?;
+            notebook.documents.insert(document.id(), document);
+            notebook.surfaces.insert(surface.id, surface);
+        }
+        let mut live = Vec::new();
+        for record in store.kernel_sessions()? {
+            if record.info.state.is_live() {
+                live.push(record);
+            } else {
+                notebook.kernels.insert(record.info.id, KernelEntry::Stored(Box::new(record)));
+            }
+        }
+        Ok((notebook, live))
+    }
+
+    /// The tunables.
+    #[must_use]
+    pub fn tunables(&self) -> &Tunables {
+        &self.tunables
+    }
+
+    /// Takes the changes since the last call, in order. The hub takes them after every
+    /// operation, under the same lock, so a document seen through [`Notebook::document`] is
+    /// always at the sequence number of the last delta taken.
+    pub fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// A document, for snapshots.
+    #[must_use]
+    pub fn document(&self, id: DocumentId) -> Option<&Document> {
+        self.documents.get(&id)
+    }
+
+    /// Every workspace, in ID order.
+    pub fn workspaces(&self) -> impl Iterator<Item = &Workspace> {
+        self.workspaces.values()
+    }
+
+    /// A view.
+    #[must_use]
+    pub fn view(&self, id: ViewId) -> Option<&View> {
+        self.views.get(&id)
+    }
+
+    /// The views of a workspace in sidebar order.
+    #[must_use]
+    pub fn views_of(&self, workspace: WorkspaceId) -> Vec<&View> {
+        let Some(workspace) = self.workspaces.get(&workspace) else { return Vec::new() };
+        workspace.views.iter().filter_map(|id| self.views.get(id)).collect()
+    }
+
+    /// Every surface, in ID order.
+    pub fn surfaces(&self) -> impl Iterator<Item = &Surface> {
+        self.surfaces.values()
+    }
+
+    /// Every profile, in ID order.
+    pub fn profiles(&self) -> impl Iterator<Item = &Profile> {
+        self.profiles.values()
+    }
+
+    /// Every kernel session the daemon holds, in ID order (which is creation order).
+    pub fn kernel_infos(&self) -> impl Iterator<Item = KernelSessionInfo> + '_ {
+        self.kernels.values().map(KernelEntry::info)
+    }
+
+    /// The number of kernel sessions that are live (or about to start, for a restart).
+    #[must_use]
+    pub fn live_kernels(&self) -> usize {
+        self.kernels.values().filter(|entry| entry.is_live()).count()
+    }
+
+    /// The live kernel sessions this daemon serves: started by it or reconnected, not those
+    /// kept as the store records them (`Notebook::keep_stored`).
+    #[must_use]
+    pub fn served_kernels(&self) -> usize {
+        self.kernels
+            .values()
+            .filter(|entry| matches!(entry, KernelEntry::Live(kernel) if kernel.session().state().is_live()))
+            .count()
+    }
+
+    /// The IDs of the live kernel sessions.
+    #[must_use]
+    pub fn live_kernel_ids(&self) -> Vec<KernelSessionId> {
+        self.kernels.iter().filter(|(_, entry)| entry.is_live()).map(|(id, _)| *id).collect()
+    }
+
+    /// The workspace whose open view shows `surface`, if one does: the workspace a command
+    /// submitted there is recorded under in the history (spec §3.3).
+    #[must_use]
+    pub fn workspace_of(&self, surface: SurfaceId) -> Option<WorkspaceId> {
+        let placed = placements(self.views.values());
+        let (view, _) = placed.get(&surface)?.first()?;
+        self.views.get(view).map(|view| view.workspace)
+    }
+
+    /// Applies a document operation in memory, publishes its delta, and plans its write.
+    fn change_document(
+        &mut self,
+        plan: &mut Plan,
+        document: DocumentId,
+        op: impl FnOnce(&mut Document) -> Result<Delta, DocumentError>,
+    ) -> Result<(), DocumentError> {
+        let doc = self.documents.get_mut(&document).ok_or(DocumentError::WrongDocument)?;
+        let delta = op(doc)?;
+        self.changes.deltas.push(Arc::new(delta.clone()));
+        plan.write(Write::Delta(delta));
+        Ok(())
+    }
+
+    /// Publishes a kernel session's record to the feed.
+    fn publish_kernel(&mut self, info: KernelSessionInfo) {
+        self.changes.kernels.push(info);
+    }
+}
+
+/// The typed error of a document operation that was refused (spec §7.3).
+#[must_use]
+pub fn document_error(error: &DocumentError) -> RemoteError {
+    let code = match error {
+        DocumentError::StaleRevision { .. } => ErrorCode::StaleRevision,
+        DocumentError::CellNotFound(_) | DocumentError::RunNotFound(_) => ErrorCode::NotFound,
+        DocumentError::WrongRunStatus { .. } | DocumentError::OutputChange(_) => ErrorCode::Busy,
+        DocumentError::TooManyRuns(_) => ErrorCode::QuotaExceeded,
+        DocumentError::WrongCellKind(_)
+        | DocumentError::InvalidCell { .. }
+        | DocumentError::InvalidRun { .. } => ErrorCode::Unsupported,
+        DocumentError::DuplicateCell(_)
+        | DocumentError::DuplicateRun(_)
+        | DocumentError::ExecutionOrder(_)
+        | DocumentError::FinishedRun(_)
+        | DocumentError::WrongDocument
+        | DocumentError::OutOfSequence { .. }
+        | DocumentError::Inconsistent(_) => ErrorCode::Internal,
+    };
+    RemoteError::new(code, error.to_string())
+}
+
+#[cfg(test)]
+mod tests;

@@ -18,23 +18,38 @@
 //! * **A fast client is never disconnected for being fast.** Replies are not dropped: while a
 //!   client's queue is above [`Limits::reply_pause_mark`] its connection task stops reading
 //!   requests, so the requests wait in the transport (spec §6.5).
+//! * **A change is durable before it is answered.** With a [`Core`] the hub serves the
+//!   notebook (`crate::notebook`): a request that changes something is answered after its
+//!   change is committed by the store thread (`crate::storage`), in order with everything
+//!   before it. Queries are answered at once.
 //!
-//! This daemon holds no kernel sessions yet (they come with the kernel manager): it is idle
-//! whenever no connection is open, and a stop ends nothing but itself.
+//! The daemon is idle when no connection is open, no kernel session is live, and no host task
+//! runs. A stop requested by a client with `force` ends the live kernel sessions first (spec
+//! §6.7) and stops once their hosts have exited.
+
+mod kernels;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use console_domain::document::Delta;
+use console_domain::ids::{KernelSessionId, PaneId, ViewId};
+use console_domain::kernel::KernelSessionInfo;
+use console_domain::screen::ScreenUpdate;
 use console_protocol::client::{self, OperationKey, pb};
+use console_protocol::common::convert::id;
 use console_protocol::common::handshake::DaemonInstanceId;
-use console_protocol::common::{ErrorCode, RemoteError};
+use console_protocol::common::{ErrorCode, RemoteError, WireId};
 use console_protocol::{Channel, ProtocolVersion};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 
+use crate::hosts::{HostContext, Start};
+use crate::notebook::{Effect, HostRequest, Notebook, Now, Plan};
 use crate::ops::{Answer, Check, OperationLog, Request};
 use crate::outlet::{Outlet, OutletLimits, Queued};
+use crate::storage::{Permit, Step, StoreHandle};
 
 /// Identifies one accepted connection for the lifetime of the daemon. Never reused.
 pub type ConnId = u64;
@@ -58,7 +73,119 @@ pub enum StopReason {
     Requested,
     /// A console control event or a termination signal arrived (see `control`).
     ControlEvent,
+    /// The store failed: the daemon reports it and exits (`docs/protocols/host.md` "Store
+    /// failure").
+    StoreFailed,
 }
+
+/// How long `stop_daemon { force }` waits for the kernels it ends before the daemon stops
+/// anyway *(tunable)*: the two steps of spec §6.7 and a margin for the hosts to exit.
+pub const FORCED_STOP_LIMIT: Duration = Duration::from_secs(15);
+
+/// What the hub asks of the daemon's executor task (`crate::executor`), which holds what the
+/// hub cannot: the shared hub itself, and the runtime.
+#[derive(Debug)]
+pub enum Order {
+    /// Start the host task of a kernel session (`crate::hosts::supervisor`).
+    Host {
+        /// The kernel session.
+        kernel: KernelSessionId,
+        /// Start a new host, or reconnect to a running one.
+        start: Start,
+        /// The notebook's requests for the host, in order.
+        requests: mpsc::UnboundedReceiver<HostRequest>,
+    },
+    /// Stop the daemon at this instant if it has not stopped by then (a forced stop whose
+    /// kernels do not end, [`FORCED_STOP_LIMIT`]).
+    StopAt(Instant),
+}
+
+/// One live-screen update of a session host, for the serving layer (`crate::seam`).
+#[derive(Debug, Clone)]
+pub struct ScreenItem {
+    /// The kernel session whose host sent it.
+    pub kernel: KernelSessionId,
+    /// The update.
+    pub update: Arc<ScreenUpdate>,
+}
+
+/// What a hub with a notebook has: the notebook, the store thread's queue, and the host tasks.
+#[derive(Debug)]
+pub struct Core {
+    notebook: Notebook,
+    store: StoreHandle,
+    /// The request channel of every host task that runs or is about to.
+    hosts: HashMap<KernelSessionId, mpsc::UnboundedSender<HostRequest>>,
+    /// Where host tasks to start go (the daemon's executor task starts them).
+    orders: mpsc::UnboundedSender<Order>,
+    context: Arc<HostContext>,
+    screens: broadcast::Sender<ScreenItem>,
+    /// Every document delta and kernel session record the notebook applied, in order
+    /// ([`Hub::publish_changes`]).
+    deltas: broadcast::Sender<Arc<Delta>>,
+    kernels: broadcast::Sender<KernelSessionInfo>,
+    /// `stop_daemon { force }` was accepted: the daemon stops once no kernel session is live
+    /// and no host task runs.
+    stop_when_ended: bool,
+}
+
+impl Core {
+    /// A core over `notebook` and the store thread behind `store`. What only the executor task
+    /// can do is sent to `orders`.
+    #[must_use]
+    pub fn new(
+        notebook: Notebook,
+        store: StoreHandle,
+        context: HostContext,
+        orders: mpsc::UnboundedSender<Order>,
+    ) -> Self {
+        Self {
+            notebook,
+            store,
+            hosts: HashMap::new(),
+            orders,
+            context: Arc::new(context),
+            screens: broadcast::channel(FEED_CAPACITY).0,
+            deltas: broadcast::channel(FEED_CAPACITY).0,
+            kernels: broadcast::channel(FEED_CAPACITY).0,
+            stop_when_ended: false,
+        }
+    }
+
+    /// The notebook.
+    #[must_use]
+    pub fn notebook(&self) -> &Notebook {
+        &self.notebook
+    }
+
+    /// The live screens the hosts send while watched (`crate::seam`).
+    #[must_use]
+    pub fn screens(&self) -> &broadcast::Sender<ScreenItem> {
+        &self.screens
+    }
+
+    /// What the host tasks share.
+    #[must_use]
+    pub fn context(&self) -> Arc<HostContext> {
+        Arc::clone(&self.context)
+    }
+
+    /// Every document delta, in the order it was applied (`crate::seam`).
+    #[must_use]
+    pub fn deltas(&self) -> &broadcast::Sender<Arc<Delta>> {
+        &self.deltas
+    }
+
+    /// Every new kernel session record, in order (`crate::seam`).
+    #[must_use]
+    pub fn kernels(&self) -> &broadcast::Sender<KernelSessionInfo> {
+        &self.kernels
+    }
+}
+
+/// How many published changes a listener of a broadcast may fall behind before it misses some
+/// and starts over from a snapshot *(tunable)*.
+pub const FEED_CAPACITY: usize = 4096;
 
 /// Limits and timeouts of one daemon. Everything here is *(tunable)*.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +332,9 @@ pub struct Hub {
     /// The instant the daemon exits unless something connects before it.
     idle_deadline: watch::Sender<Option<Instant>>,
     stop: watch::Sender<Option<StopReason>>,
+    /// The notebook and what serves it; `None` for a hub that only answers the daemon's own
+    /// requests (its unit tests).
+    core: Option<Core>,
 }
 
 /// The two conditions the serving loop waits for.
@@ -226,13 +356,46 @@ pub fn error_frame(request_id: u64, error: RemoteError) -> pb::ServerMessage {
     message(request_id, Answer::Error(error.into()))
 }
 
+/// What a request comes to.
+enum Outcome {
+    /// Answer now; then the connection goes on or closes.
+    Now(Answer, Next),
+    /// Answer once the plan's store steps are done; its effects follow the answer.
+    Planned(Answer, Plan),
+    /// A read that sends the answer itself.
+    Read(Plan),
+    /// Answer now and close the connection; then carry out the plan (a forced stop).
+    Stopping(Answer, Plan),
+}
+
 impl Hub {
-    /// A hub with no clients. The idle deadline starts running at once.
+    /// A hub with no clients that serves only the daemon's own requests. The idle deadline
+    /// starts running at once.
     #[must_use]
     pub fn new(
         identity: Identity,
         limits: Limits,
         idle_exit: Option<Duration>,
+    ) -> (Hub, HubSignals) {
+        Self::build(identity, limits, idle_exit, None)
+    }
+
+    /// A hub that serves the notebook of `core`.
+    #[must_use]
+    pub fn with_core(
+        identity: Identity,
+        limits: Limits,
+        idle_exit: Option<Duration>,
+        core: Core,
+    ) -> (Hub, HubSignals) {
+        Self::build(identity, limits, idle_exit, Some(core))
+    }
+
+    fn build(
+        identity: Identity,
+        limits: Limits,
+        idle_exit: Option<Duration>,
+        core: Option<Core>,
     ) -> (Hub, HubSignals) {
         let (idle_deadline, idle_rx) = watch::channel(None);
         let (stop, stop_rx) = watch::channel(None);
@@ -248,9 +411,23 @@ impl Hub {
             operations: OperationLog::default(),
             idle_deadline,
             stop,
+            core,
         };
         hub.update_idle();
         (hub, HubSignals { idle_deadline: idle_rx, stop: stop_rx })
+    }
+
+    /// The core, when the hub serves a notebook.
+    #[must_use]
+    pub fn core(&self) -> Option<&Core> {
+        self.core.as_ref()
+    }
+
+    /// The store thread's queue, to reserve a place in before handing the hub a request or a
+    /// host event (`crate::storage`). `None` without a notebook.
+    #[must_use]
+    pub fn store(&self) -> Option<StoreHandle> {
+        self.core.as_ref().map(|core| core.store.clone())
     }
 
     /// Who this daemon is.
@@ -357,9 +534,13 @@ impl Hub {
 
     // --- idle and stop -------------------------------------------------------------------
 
-    /// Idle: no connection, and no kernel session (this daemon holds none yet).
+    /// Idle: no connection, no live kernel session, and no host task (spec §6.1).
     fn is_idle(&self) -> bool {
         self.connections.is_empty()
+            && self
+                .core
+                .as_ref()
+                .is_none_or(|core| core.notebook.live_kernels() == 0 && core.hosts.is_empty())
     }
 
     /// Arms the idle deadline when the daemon becomes idle and disarms it on activity (spec
@@ -419,7 +600,16 @@ impl Hub {
     ///
     /// The caller must not hand over further requests of a connection while [`Hub::backlog`]
     /// is at or above [`Limits::reply_pause_mark`]: that is what keeps room for replies.
-    pub fn handle(&mut self, conn: ConnId, frame: pb::ClientMessage) -> Next {
+    ///
+    /// `permit` is the place in the store's queue the caller reserved for the request
+    /// ([`Hub::store`]); a hub with a notebook needs one for every request that changes
+    /// something.
+    pub fn handle(
+        &mut self,
+        conn: ConnId,
+        frame: pb::ClientMessage,
+        permit: Option<Permit>,
+    ) -> Next {
         let request_id = frame.request_id;
         if request_id == 0 || frame.body.is_none() {
             // ID 0 marks stream messages, so a reply could not be told from one; a body this
@@ -439,65 +629,293 @@ impl Hub {
             }
         };
         let Some(request) = frame.body else { return Next::Close };
-        let (answer, next) = match operation {
-            None => self.answer(&request),
-            Some(key) => self.answer_once(conn, key, &request),
+        let outcome = match operation {
+            None => self.answer(conn, request_id, &request),
+            Some(key) => self.answer_once(conn, request_id, key, &request),
         };
-        self.send_reply(conn, message(request_id, answer));
+        let next = match outcome {
+            Outcome::Now(answer, next) => {
+                self.send_reply(conn, message(request_id, answer));
+                next
+            }
+            Outcome::Planned(answer, mut plan) => {
+                if let Some(outlet) = self.clients.get(&conn).cloned() {
+                    plan.effect(Effect::Reply { outlet, frame: message(request_id, answer) });
+                }
+                self.submit(plan, permit);
+                Next::Continue
+            }
+            Outcome::Read(plan) => {
+                self.submit(plan, permit);
+                Next::Continue
+            }
+            Outcome::Stopping(answer, plan) => {
+                self.send_reply(conn, message(request_id, answer));
+                self.submit(plan, permit);
+                Next::Close
+            }
+        };
+        self.after_kernel_change();
         next
     }
 
-    /// Carries out a mutating request at most once per operation key (spec §7.5).
+    /// Carries out a mutating request at most once per operation key (spec §7.5). A repeated
+    /// one is answered after everything queued before it is durable, so the repeat never
+    /// overtakes the change it reports.
     fn answer_once(
         &mut self,
         conn: ConnId,
+        request_id: u64,
         key: OperationKey,
         request: &Request,
-    ) -> (Answer, Next) {
+    ) -> Outcome {
         match self.operations.check(conn, key, request) {
-            Ok(Check::Repeat(answer)) => (*answer, Next::Continue),
-            Ok(Check::New) => {
-                let (answer, next) = self.answer(request);
-                self.operations.remember(conn, key, request, &answer);
-                (answer, next)
+            Ok(Check::Repeat(answer)) if self.core.is_some() => {
+                Outcome::Planned(*answer, Plan::after_queued_work())
             }
-            Err(error) => (Answer::Error(error.into()), Next::Continue),
+            Ok(Check::Repeat(answer)) => Outcome::Now(*answer, Next::Continue),
+            Ok(Check::New) => {
+                let outcome = self.answer(conn, request_id, request);
+                if let Outcome::Now(answer, _)
+                | Outcome::Planned(answer, _)
+                | Outcome::Stopping(answer, _) = &outcome
+                {
+                    self.operations.remember(conn, key, request, answer);
+                }
+                outcome
+            }
+            Err(error) => Outcome::Now(Answer::Error(error.into()), Next::Continue),
         }
     }
 
     /// The answer to one well-formed request.
-    fn answer(&mut self, request: &Request) -> (Answer, Next) {
+    fn answer(&mut self, conn: ConnId, request_id: u64, request: &Request) -> Outcome {
         match request {
-            Request::DaemonStatus(_) => (self.status(), Next::Continue),
-            Request::StopDaemon(stop) => self.stop_daemon(stop),
+            Request::DaemonStatus(_) => return Outcome::Now(self.status(), Next::Continue),
+            Request::StopDaemon(stop) => {
+                let (answer, next, plan) = self.stop_daemon(stop);
+                return if plan.is_empty() {
+                    Outcome::Now(answer, next)
+                } else {
+                    Outcome::Stopping(answer, plan)
+                };
+            }
+            Request::GetPaneDraft(get) => return self.pane_draft(conn, request_id, get),
+            _ => {}
+        }
+        let served =
+            self.core.as_mut().and_then(|core| core.notebook.serve(request, Now::current()));
+        match served {
+            Some(Ok((answer, plan))) if plan.is_empty() => Outcome::Now(answer, Next::Continue),
+            Some(Ok((answer, plan))) => Outcome::Planned(answer, plan),
+            Some(Err(error)) => Outcome::Now(Answer::Error(error.into()), Next::Continue),
             // `check_request` refuses a `hello` after the handshake; everything else is not
-            // served by this daemon yet.
-            _ => {
+            // served by this daemon (yet).
+            None => {
                 let error = unsupported("this daemon does not serve the request yet");
-                (Answer::Error(error.into()), Next::Continue)
+                Outcome::Now(Answer::Error(error.into()), Next::Continue)
             }
         }
     }
 
+    /// `get_pane_draft` (spec §3.3): a read of the store, answered by the read itself.
+    fn pane_draft(&self, conn: ConnId, request_id: u64, get: &pb::GetPaneDraft) -> Outcome {
+        let refuse = |error: RemoteError| Outcome::Now(Answer::Error(error.into()), Next::Continue);
+        let Some(core) = &self.core else {
+            return refuse(unsupported("this daemon does not serve the request yet"));
+        };
+        let (view, pane) = match (id::<ViewId>("view", &get.view), id::<PaneId>("pane", &get.pane))
+        {
+            (Ok(view), Ok(pane)) => (view, pane),
+            (Err(error), _) | (_, Err(error)) => return refuse(unsupported(&error.to_string())),
+        };
+        let held = core.notebook.view(view).is_some_and(|view| {
+            view.layout.as_ref().is_some_and(|layout| layout.pane(pane).is_some())
+        });
+        if !held {
+            return refuse(RemoteError::new(ErrorCode::NotFound, "no such pane"));
+        }
+        let Some(outlet) = self.clients.get(&conn).cloned() else {
+            return Outcome::Read(Plan::default());
+        };
+        let mut plan = Plan::default();
+        plan.step(Step::Read(Box::new(move |store| {
+            let body = match store.pane_draft(pane) {
+                Ok(draft) => Answer::PaneDraft(pb::PaneDraft { draft: draft.unwrap_or_default() }),
+                Err(error) => {
+                    Answer::Error(RemoteError::new(ErrorCode::Internal, error.to_string()).into())
+                }
+            };
+            let _ = outlet.reply(message(request_id, body));
+        })));
+        Outcome::Read(plan)
+    }
+
+    /// Queues a plan on the store thread with `permit`, or carries out its effects at once when
+    /// it needs no store.
+    pub(crate) fn submit(&mut self, plan: Plan, permit: Option<Permit>) {
+        if plan.needs_store() {
+            match permit {
+                Some(permit) => {
+                    permit.send(plan.into_job());
+                }
+                None => {
+                    tracing::error!("a change without a place in the store's queue was dropped")
+                }
+            }
+        } else {
+            self.execute(plan.into_effects());
+        }
+    }
+
+    /// Carries out effects (`crate::notebook::Effect`) whose preconditions are durable.
+    pub fn execute(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Reply { outlet, frame } => {
+                    // A client that left gets nothing; its queue is closed.
+                    let _ = outlet.reply(frame);
+                }
+                Effect::Host { kernel, request } => {
+                    let sent = self
+                        .core
+                        .as_ref()
+                        .and_then(|core| core.hosts.get(&kernel))
+                        .is_some_and(|host| host.send(request).is_ok());
+                    if !sent {
+                        tracing::debug!(kernel_session = %kernel, "a request for a host that has no task");
+                    }
+                }
+                Effect::StartHost(kernel) => self.start_host(kernel, Start::Spawn),
+                Effect::Notify(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+        self.after_kernel_change();
+    }
+
+    /// Starts the host task of `kernel`: its request channel exists from now on, so requests
+    /// planned before the task runs wait for it.
+    pub(crate) fn start_host(&mut self, kernel: KernelSessionId, start: Start) {
+        let Some(core) = self.core.as_mut() else { return };
+        let (sender, requests) = mpsc::unbounded_channel();
+        core.hosts.insert(kernel, sender);
+        if core.orders.send(Order::Host { kernel, start, requests }).is_err() {
+            core.hosts.remove(&kernel);
+        }
+    }
+
+    /// Publishes the notebook's changes: every document delta and kernel session record it
+    /// applied since the last call, in order. Called at the end of every operation on the
+    /// notebook, under the hub's lock, so a document seen through the notebook is always at the
+    /// sequence number of the last delta published. This is the one place where the serving
+    /// layer takes the changes (`crate::seam`).
+    fn publish_changes(&mut self) {
+        let Some(core) = self.core.as_mut() else { return };
+        let changes = core.notebook.take_changes();
+        for delta in changes.deltas {
+            let _ = core.deltas.send(delta);
+        }
+        for info in changes.kernels {
+            let _ = core.kernels.send(info);
+        }
+    }
+
+    /// Publishes the notebook's changes, re-arms the idle deadline, and finishes a forced stop
+    /// once its kernels have ended.
+    fn after_kernel_change(&mut self) {
+        self.publish_changes();
+        self.update_idle();
+        let done = self.core.as_ref().is_some_and(|core| {
+            core.stop_when_ended && core.notebook.served_kernels() == 0 && core.hosts.is_empty()
+        });
+        if done {
+            tracing::info!("the kernels of a forced stop have ended");
+            self.request_stop(StopReason::Requested);
+        }
+    }
+
+    /// The store failed: the daemon stops (`docs/protocols/host.md` "Store failure").
+    pub fn store_failed(&mut self, why: &str) {
+        tracing::error!(why, "the store failed; stopping");
+        self.request_stop(StopReason::StoreFailed);
+    }
+
     fn status(&self) -> Answer {
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let kernels = self.core.as_ref().map_or(0, |core| core.notebook.live_kernels());
         Answer::DaemonStatus(pb::DaemonStatusReply {
             daemon_version: self.identity.version.clone(),
             channel: self.identity.channel.as_str().to_owned(),
             instance_id: self.identity.instance.to_bytes().to_vec(),
             uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             clients: count(self.client_count()),
-            kernel_sessions: 0,
+            kernel_sessions: count(kernels),
         })
     }
 
-    /// `stop_daemon` (spec §6.1 `console daemon stop`): with no kernel session live, the stop
-    /// needs no `force` and ends no kernel; the reply lists none, and the requester's
-    /// connection is closed after it.
-    fn stop_daemon(&mut self, stop: &pb::StopDaemon) -> (Answer, Next) {
+    /// `stop_daemon` (spec §6.1 `console daemon stop`, §3.10): refused with `BUSY` while kernel
+    /// sessions are live unless `force` is set. With `force` the reply lists the kernel
+    /// sessions that end; the daemon ends them (spec §6.7, the returned plan) and stops once
+    /// their hosts have exited, or after [`FORCED_STOP_LIMIT`]. The requester's connection is
+    /// closed after the reply.
+    fn stop_daemon(&mut self, stop: &pb::StopDaemon) -> (Answer, Next, Plan) {
         tracing::info!(force = stop.force, "stop requested by a client");
-        self.request_stop(StopReason::Requested);
-        (Answer::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() }), Next::Close)
+        let live =
+            self.core.as_ref().map(|core| core.notebook.live_kernel_ids()).unwrap_or_default();
+        if live.is_empty() {
+            let stopping =
+                Answer::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() });
+            match self.core.as_mut().filter(|core| !core.hosts.is_empty()) {
+                // Hosts whose sessions have ended still wait for their last acknowledgement:
+                // the daemon stops once they have exited (else they would wait for the next
+                // daemon).
+                Some(core) => {
+                    core.stop_when_ended = true;
+                    let at = tokio::time::Instant::now() + FORCED_STOP_LIMIT;
+                    let _ = core.orders.send(Order::StopAt(at));
+                    self.after_kernel_change();
+                }
+                None => self.request_stop(StopReason::Requested),
+            }
+            return (stopping, Next::Close, Plan::default());
+        }
+        if !stop.force {
+            let error = RemoteError::new(
+                ErrorCode::Busy,
+                format!("{} kernel sessions are live; stop with force to end them", live.len()),
+            );
+            return (Answer::Error(error.into()), Next::Continue, Plan::default());
+        }
+        let (plan, ending) = self.end_for_stop(&live);
+        let ending_kernels = ending.iter().map(|id| id.to_wire()).collect();
+        (Answer::DaemonStopping(pb::DaemonStopping { ending_kernels }), Next::Close, plan)
+    }
+
+    /// Ends `kernels` for a forced stop, and orders the stop after [`FORCED_STOP_LIMIT`] in
+    /// case they do not end. Returns the kernels being ended: a session whose host was not
+    /// reconnected since the daemon's start cannot be (its host keeps running, and the next
+    /// daemon finds it).
+    fn end_for_stop(&mut self, kernels: &[KernelSessionId]) -> (Plan, Vec<KernelSessionId>) {
+        let mut plan = Plan::default();
+        let mut ending = Vec::new();
+        let Some(core) = self.core.as_mut() else { return (plan, ending) };
+        core.stop_when_ended = true;
+        let now = Now::current();
+        for kernel in kernels {
+            match core.notebook.end_kernel(*kernel, now) {
+                Ok(ended) => {
+                    plan.extend(ended);
+                    ending.push(*kernel);
+                }
+                Err(error) => {
+                    tracing::warn!(kernel_session = %kernel, %error, "a kernel could not be ended");
+                }
+            }
+        }
+        let _ = core.orders.send(Order::StopAt(now.mono + FORCED_STOP_LIMIT));
+        (plan, ending)
     }
 }
 

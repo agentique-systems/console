@@ -33,12 +33,14 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use console_domain::document::{Delta, DocumentChange};
+use console_domain::env::EnvPath;
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
 use console_domain::kernel::Profile;
 use console_domain::output::{OutputSize, OutputSource};
-use console_domain::run::Run;
+use console_domain::run::{Run, RunStatus};
+use console_domain::time::Timestamp;
 use console_domain::workspace::{Pane, Surface, View, Workspace, validate_draft};
 use console_platform::fs::remove_file_retrying;
 use console_protocol::common::pb;
@@ -46,6 +48,7 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 
 use crate::StoreError;
 use crate::codec::{cell_body, cell_kind, encode, run_body, run_status};
+use crate::history::{self, NewHistoryEntry};
 use crate::output::{self, OutputWriter, Staged};
 use crate::read::KernelSessionRecord;
 use crate::store::{Failpoint, Failpoints, Paths};
@@ -993,6 +996,63 @@ impl<'s> Txn<'s> {
         let (size, files) = output::remove(&self.tx, &self.paths.output, source, first_line)?;
         self.removals.extend(files);
         Ok(size)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Console history (spec §3.3)
+    // -----------------------------------------------------------------------------------------
+
+    /// Adds a submitted command to Console's history (spec §3.3, §4.8), with the status
+    /// `Queued`, then removes the oldest entries beyond the history's bounds
+    /// ([`crate::history::MAX_HISTORY_ENTRIES`], [`crate::history::MAX_HISTORY_BYTES`]). Its
+    /// surface must be stored.
+    pub fn add_history(&mut self, entry: &NewHistoryEntry) -> Result<(), StoreError> {
+        self.atomically(|txn| history::add(&txn.tx, entry))
+    }
+
+    /// Records that a run started at `at`, in `cwd` when the kernel reported one. Changes
+    /// nothing when the history no longer holds the run.
+    pub fn history_started(
+        &mut self,
+        run: RunId,
+        cwd: Option<&EnvPath>,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| history::started(&txn.tx, run, cwd, at))
+    }
+
+    /// Removes the oldest history entries while there are more than `max_entries` of them or
+    /// more than `max_bytes` of command text (a retention setting, spec §10.5).
+    /// [`Txn::add_history`] keeps the store's own bounds by itself.
+    pub fn prune_history(&mut self, max_entries: u64, max_bytes: u64) -> Result<(), StoreError> {
+        self.atomically(|txn| history::prune(&txn.tx, max_entries, max_bytes))
+    }
+
+    /// Records the operation ID of a mutating request with its answer, in the transaction
+    /// that makes the request's change durable (spec §7.5, [`crate::operations`]). An ID that
+    /// is recorded already is refused.
+    pub fn remember_operation(
+        &mut self,
+        record: &crate::OperationRecord,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| crate::operations::remember(&txn.tx, record))
+    }
+
+    /// Forgets the operations answered before `before` (the end of the idempotency window).
+    /// Returns how many.
+    pub fn prune_operations(&mut self, before: Timestamp) -> Result<u64, StoreError> {
+        self.atomically(|txn| crate::operations::prune(&txn.tx, before))
+    }
+
+    /// Records a run's final status at `at`. Changes nothing when the history no longer holds
+    /// the run.
+    pub fn history_finished(
+        &mut self,
+        run: RunId,
+        status: RunStatus,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| history::finished(&txn.tx, run, status, at))
     }
 }
 

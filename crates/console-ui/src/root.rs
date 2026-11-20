@@ -1,8 +1,8 @@
 //! The root view of the main window: the application shell (spec §3.1) and what the window
 //! knows about its daemon (spec §2.2, §3.1 "Daemon: connected").
 //!
-//! The content region holds the panes of the active view once surfaces exist (spec §3.1,
-//! §3.9); until then it is empty.
+//! The content region holds the one pane of the view: a notebook surface
+//! ([`NotebookPane`], spec §3.2). A one-pane view shows no split UI (spec §3.1).
 
 use console_protocol::Channel;
 use gpui::{
@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::daemon::{DaemonConnection, DaemonStatus};
+use crate::notebook::NotebookPane;
 
 /// Stable identifiers of the shell elements.
 ///
@@ -74,6 +75,8 @@ pub struct RootView {
     channel: Channel,
     /// `None`: the window was started without a daemon connection.
     connection: Option<Entity<DaemonConnection>>,
+    /// The pane of the view.
+    pane: Entity<NotebookPane>,
     shown: ShellText,
     renders: u64,
     /// Redraws the window when the connection has something new to show.
@@ -84,7 +87,8 @@ impl RootView {
     /// Creates the root view for the daemon of `channel`.
     ///
     /// With a `connection` the view shows what that entity knows and is redrawn when it
-    /// changes, and only then (spec §1.5 M-09). Without one the window is offline.
+    /// changes, and only then (spec §1.5 M-09); its pane shows the notebook the daemon
+    /// places there. Without one the window is offline and the pane empty.
     #[must_use]
     pub fn new(
         channel: Channel,
@@ -93,9 +97,11 @@ impl RootView {
     ) -> Self {
         let connection_changed =
             connection.as_ref().map(|connection| cx.observe(connection, |_, _, cx| cx.notify()));
+        let pane = cx.new(|cx| NotebookPane::new(connection.clone(), cx));
         Self {
             channel,
             connection,
+            pane,
             shown: ShellText::default(),
             renders: 0,
             _connection_changed: connection_changed,
@@ -112,6 +118,12 @@ impl RootView {
     #[must_use]
     pub fn connection(&self) -> Option<&Entity<DaemonConnection>> {
         self.connection.as_ref()
+    }
+
+    /// The pane of the view.
+    #[must_use]
+    pub fn pane(&self) -> &Entity<NotebookPane> {
+        &self.pane
     }
 
     /// The daemon connection status shown in the status bar.
@@ -151,7 +163,14 @@ impl Render for RootView {
             .bg(rgb(color::SURFACE))
             .text_color(rgb(color::TEXT))
             .text_sm()
-            .child(div().flex().flex_1().min_h_0().child(sidebar()).child(content()))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sidebar())
+                    .child(content().child(self.pane.clone())),
+            )
             .child(status_bar(&self.shown))
     }
 }
@@ -216,9 +235,9 @@ fn sidebar_heading() -> Stateful<Div> {
         .child(TEXT)
 }
 
-/// The content region: the panes of the active view (spec §3.1, §3.9).
+/// The content region: the pane of the view (spec §3.1, §3.9).
 fn content() -> Stateful<Div> {
-    labelled(a11y_id::CONTENT, Role::Main, "Content").flex_1().min_w_0().p_2().flex().flex_col()
+    labelled(a11y_id::CONTENT, Role::Main, "Content").flex_1().min_w_0().min_h_0().flex().flex_col()
 }
 
 /// The status bar across the bottom of the window (spec §3.1): the connection status. The bar

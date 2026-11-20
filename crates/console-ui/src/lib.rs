@@ -8,10 +8,17 @@
 //! GPUI is pinned to one upstream Zed revision (ADR-016, spec §8.1) and all GPUI-specific code
 //! stays in this crate: `apps/console` only calls [`run`].
 //!
+//! # The window
+//!
+//! One window shows one pane with one notebook surface ([`notebook`], spec §3.1, §3.2): its
+//! cells with their chrome ([`cell`]), finished output and live screens on the terminal grid
+//! ([`terminal`]).
+//!
 //! # The daemon
 //!
 //! The window is a client of the per-user daemon (spec §6.1): [`daemon`] connects, starting the
-//! daemon if it is absent, shows the state of the connection, and reconnects by itself.
+//! daemon if it is absent, shows the state of the connection, reconnects by itself, and passes
+//! what the daemon says to the notebook.
 //!
 //! **Nothing in this crate reaches a real daemon by default.** A real connection touches the
 //! person's own environment: it creates the per-user directories of the channel, connects to
@@ -40,9 +47,10 @@
 //! `tests/root_view.rs` documents the headless test pattern for this crate; `tests/daemon.rs`
 //! drives the window with a scripted daemon.
 
-pub mod blocks;
+pub mod cell;
 pub mod daemon;
 pub mod input;
+pub mod notebook;
 mod root;
 pub mod terminal;
 

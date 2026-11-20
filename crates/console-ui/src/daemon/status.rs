@@ -10,7 +10,7 @@
 //! one line, bounded in columns and bytes, with control characters, bidirectional controls and
 //! other invisible characters replaced by visible marks. Nothing in them is interpreted.
 
-use crate::blocks::{TRUNCATION_MARK, display_command};
+use crate::cell::{TRUNCATION_MARK, display_command};
 
 /// Columns of the daemon's version string that are shown.
 pub const VERSION_MAX_COLS: usize = 40;

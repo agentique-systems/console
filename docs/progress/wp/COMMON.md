@@ -102,7 +102,9 @@ The local Windows PC is the human's working machine. These rules come from four 
 
 ## Definition of done (gates)
 
-1. `cargo fmt --all --check` passes.
+1. `cargo fmt --all --check` passes, and `& "$env:LOCALAPPDATA\console-dev\bin\xtask.exe" hygiene`
+   run from your worktree reports 0 violations (it is part of `cargo xtask ci`; a package's own
+   nextest runs do not cover it).
 2. Clippy with `-D warnings` passes for your crates and their direct dependents, on Windows and
    Linux (EC2).
 3. `cargo nextest run` passes for your crates and their direct dependents on Windows (EC2, plus

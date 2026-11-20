@@ -1,19 +1,26 @@
-//! The seam between the connection worker and the IPC client (spec §7.1, §7.2).
+//! The seam between the connection worker and the IPC client (spec §7.1–§7.4).
 //!
-//! The worker in [`super::worker`] only knows these traits. In the application they are
+//! The worker in [`super::worker`] only knows these types. In the application they are
 //! implemented over `console-client` ([`super::ClientConnector`]); in headless tests a scripted
-//! fake plays the daemon, so connecting, reconnecting, and backing off are tested without a
-//! daemon, a pipe or a window.
+//! fake plays the daemon, so connecting, reconnecting, backing off, and the notebook's
+//! document, output, and live screens are tested without a daemon, a pipe or a window.
 //!
-//! A connection is handed over as [`Connected`]: who the daemon is, and the [`Link`] that
-//! tells when the connection has ended. Requests and stream messages join the link when a view
-//! needs them.
+//! What crosses the seam is domain values, not wire messages: [`DaemonEvent`]s from the daemon
+//! and [`DaemonRequest`]s to it. The link translates both to and from the client protocol
+//! (`console-protocol`), so the notebook never sees an encoding.
 //!
-//! There is deliberately no request here that stops the daemon or ends anything in it: the GUI
-//! owns nothing (spec §2.2 "Clients own no state that matters", §3.10).
+//! There is deliberately no request here that stops the daemon or ends a kernel: the GUI owns
+//! nothing (spec §2.2 "Clients own no state that matters", §3.10).
 
 use std::future::Future;
 use std::pin::Pin;
+
+use console_domain::document::{Delta, Snapshot};
+use console_domain::ids::{CellId, DocumentId, PaneId, RunId, ViewId};
+use console_domain::kernel::KernelSessionInfo;
+use console_domain::output::{LogicalLine, OutputSize, OutputSource};
+use console_domain::screen::ScreenUpdate;
+use console_domain::workspace::Surface;
 
 /// A boxed future, as an object-safe trait method returns it.
 pub type LinkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -35,15 +42,18 @@ pub trait Connector: Send + 'static {
 pub struct Connected {
     /// The daemon at the other end, as it described itself in the handshake.
     pub daemon: DaemonIdentity,
-    /// The connection.
+    /// What the daemon says on this connection.
     pub link: Box<dyn Link>,
+    /// Where requests for this connection go. Their outcomes come back as [`DaemonEvent`]s on
+    /// `link`. The connection ignores what is still queued when it ends.
+    pub requests: async_channel::Sender<DaemonRequest>,
 }
 
 /// An open connection.
 pub trait Link: Send {
-    /// Completes when the connection has ended, with the reason as text. Waits without
-    /// polling.
-    fn closed(&mut self) -> LinkFuture<'_, String>;
+    /// The next thing the daemon said, in the order it said it; `Err` with the reason as text
+    /// once the connection has ended. Waits without polling.
+    fn next(&mut self) -> LinkFuture<'_, Result<DaemonEvent, String>>;
 }
 
 /// The daemon a [`Link`] is connected to.
@@ -53,7 +63,8 @@ pub struct DaemonIdentity {
     /// [`display_line`](super::display_line).
     pub version: String,
     /// The value the daemon process chose when it started (spec §7.2). Another value than on
-    /// the previous connection is another daemon process.
+    /// the previous connection is another daemon process: every sequence number the window
+    /// held is void.
     pub instance: [u8; 16],
 }
 
@@ -71,4 +82,121 @@ pub enum ConnectError {
     /// another attempt.
     #[error("{0}")]
     Failed(String),
+}
+
+/// Where the surface this window shows is placed (spec §2.2: workspace → view → pane →
+/// surface). The link finds it after each connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// The view the pane belongs to.
+    pub view: ViewId,
+    /// The pane.
+    pub pane: PaneId,
+    /// The surface the pane shows.
+    pub surface: Surface,
+}
+
+/// Lines of one output stream, as a fetch returned them (spec §7.4 kind 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputLines {
+    /// The stream.
+    pub source: OutputSource,
+    /// The index of `lines[0]`.
+    pub first_line: u64,
+    /// The lines, in order; immutable once appended.
+    pub lines: Vec<LogicalLine>,
+    /// The stream's size when the daemon answered.
+    pub size: OutputSize,
+}
+
+/// What a failed request was for, as a [`DaemonEvent::Failed`] names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    /// The subscription to this document.
+    SubscribeDocument(DocumentId),
+    /// The subscription to this run's live screen.
+    SubscribeScreen(RunId),
+    /// A fetch of a stream's lines.
+    Fetch {
+        /// The stream.
+        source: OutputSource,
+        /// The first line that was asked for.
+        first_line: u64,
+    },
+    /// A document operation (run again, interrupt).
+    Document,
+}
+
+/// What the daemon said, as domain values (spec §7.3, §7.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonEvent {
+    /// Where the surface this window shows is placed; `None` when the daemon has no view with
+    /// a pane yet. The first event of every connection.
+    Placement(Option<Placement>),
+    /// A kernel session the daemon holds, or a change of one (spec §6.6).
+    Kernel(KernelSessionInfo),
+    /// A whole document: after subscribing, or when the deltas since `resume_after` were not
+    /// kept (spec §7.4 kind 1).
+    Snapshot(Snapshot),
+    /// The next document delta.
+    Delta(Delta),
+    /// The daemon ended the document subscription; the window subscribes again
+    /// (`client.md`: deleted, or the client fell behind its bounded queue).
+    DocumentEnded(DocumentId),
+    /// A change of a live screen (spec §7.4 kind 3).
+    Screen(ScreenUpdate),
+    /// The daemon ended a live-screen subscription: the run finished, or this window fell
+    /// behind (then it subscribes again while the run runs).
+    ScreenEnded(RunId),
+    /// Lines that were fetched.
+    Lines(OutputLines),
+    /// A request failed; `error` is the daemon's text (untrusted, shown only bounded).
+    Failed {
+        /// What was asked for.
+        request: RequestKind,
+        /// Why it failed.
+        error: String,
+    },
+}
+
+/// What the window asks of the daemon (spec §7.3). Every request names its target by ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonRequest {
+    /// Subscribe to a document's metadata; with `resume_after`, only the deltas after that
+    /// sequence number (same daemon instance only, spec §7.2).
+    SubscribeDocument {
+        /// The document.
+        document: DocumentId,
+        /// The last sequence number applied, from the same daemon instance.
+        resume_after: Option<u64>,
+    },
+    /// Subscribe to a running run's live screen.
+    SubscribeScreen(RunId),
+    /// End a live-screen subscription.
+    UnsubscribeScreen(RunId),
+    /// Fetch lines `[first_line, first_line + max_lines)` of an output stream, or fewer.
+    Fetch {
+        /// The stream.
+        source: OutputSource,
+        /// The first line wanted.
+        first_line: u64,
+        /// At most this many lines.
+        max_lines: u32,
+    },
+    /// Run a command cell again, in the kernel's current state (spec §3.6).
+    RunAgain {
+        /// The document.
+        document: DocumentId,
+        /// The cell.
+        cell: CellId,
+        /// The cell's revision the request is based on.
+        revision: u64,
+    },
+    /// Interrupt a running run (spec §3.10 "Interrupt").
+    Interrupt {
+        /// The document.
+        document: DocumentId,
+        /// The run.
+        run: RunId,
+    },
 }
