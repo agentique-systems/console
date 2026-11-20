@@ -936,9 +936,16 @@ for the kernels themselves.
   which stops the pipeline running at that moment, ran only after the next run had been read:
   it stopped the read step (the run was started and ended empty) or the next run itself. The
   kernel now takes Ctrl-C as a key from the moment the run's pipeline ends (the first thing its
-  prompt does) and says `ready` only 100 ms *(tunable)* after that: a late stop lands in that
-  wait, where it only starts the read step again; the next run is read after it. A Ctrl-C
-  typed in that wait is a key, discarded at the next run like other type-ahead.
+  prompt does), and after a run that failed (`$?` false) or that no prompt of the kernel's
+  ended (a stopped pipeline), where a late signal comes from, it says `ready` only 100 ms
+  *(tunable)* after the end: a late stop lands in that wait, where it only starts the read
+  step again; the next run is read after it. After a run that succeeded it says `ready` at
+  once (queued runs, Run all, and a Tab right after a run pay nothing; M-05's 15 ms). A
+  Ctrl-C typed in that wait is a key, discarded at the next run like other type-ahead.
+  **Narrowed, not closed:** a stop that comes more than 100 ms late, or after a run that
+  succeeded although the Ctrl-C reached it, can still land inside `Serve` after a `run` line
+  was read; that run then ends at once without running. Contract test
+  `interrupt_at_the_end_of_a_run` covers it (Ctrl-C from 240 to 345 ms into a 300 ms run).
 
 ## Prompt level (M1-10)
 
@@ -989,8 +996,8 @@ terminal is quiet. What the terminal shows from `A` is held: dropped with the pr
 `B` does not follow within 2 s *(tunable)* or a cmd prompt does not settle. A run whose `C`
 (bash) or echo (cmd, PowerShell) never came ends `Unknown`; one the host interrupted
 `Interrupted`, and so does one a Ctrl-C key it wrote ended (review rounds 3 and 4, also at
-Full level: the status is 130 or STATUS_CONTROL_C_EXIT, or, with no status, the run ended
-within 1 s of the key with no other key after it). `run_started` when the text is
+Full level: the status is 130 or STATUS_CONTROL_C_EXIT, or the run ended within 1 s of the key
+with no other key after it, whatever its status). `run_started` when the text is
 typed. A run that waits for the prompt is withdrawn by an interrupt (never typed). A prompt
 marked while a Full-level kernel starts no longer ends that start (a profile can print one); it
 is replayed once the host gives up on the kernel (unless text was shown after it), and a shell
@@ -1045,8 +1052,10 @@ with Prompt level to continue at gets the hello timeout also without a fallback 
   row: echo and output arrived as one line (`Write-Output 'ck-still-works'`, 51 blanks,
   `ck-still-works`), the run's output went to background output, and the run ended `Unknown`.
   The host now finds an echo whose blanks end a row and takes the rest of the line as output.
-* **Rounds 3 and 4** (gate runs in the report): Ctrl+C typed into a run as a key (no
-  `interrupt`) ends it `Interrupted` when it ended the program: `ping -t` under PowerShell 7
+* **Rounds 3 to 5** (gate runs in the report): Ctrl+C typed into a run as a key (no
+  `interrupt`) ends it `Interrupted` when it ended the program (its status says so, or the run
+  ends within 1 s of the key with no key after it, whatever its status: Linux `ping`, which
+  prints its summary and exits 0; PowerShell's `Start-Sleep`, `$?` false): `ping -t` under PowerShell 7
   and 5.1 at Full level (M1-08's desktop Scenario F had `Failed` with STATUS_CONTROL_C_EXIT),
   cmd, Git Bash, and PowerShell at Prompt level; `sleep 600` under bash, zsh, and pwsh on
   Linux (no 130). The Python REPL takes Ctrl+C and goes on: after `exit()` the run is

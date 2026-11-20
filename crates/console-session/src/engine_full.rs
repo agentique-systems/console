@@ -49,7 +49,7 @@
 //!   with the directory last known. The status: `Interrupted` if the host sent an interrupt
 //!   for the run (spec §4.4 item 5: the host decides, not the exit status), or wrote a Ctrl-C
 //!   key into it and a Ctrl-C ended it (`CtrlC`: its exit status is POSIX's 130 or the console
-//!   host's STATUS_CONTROL_C_EXIT), else the exit status of the end marker (`Unknown` without
+//!   host's STATUS_CONTROL_C_EXIT, or it ended within a second of the key), else the exit status of the end marker (`Unknown` without
 //!   one).
 //! * **The kernel exits** during a run: the run ends `Interrupted`, exit unknown (spec §4.5
 //!   rule 3), unless its end marker had arrived.

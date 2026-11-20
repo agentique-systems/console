@@ -514,9 +514,11 @@
     # run removed or replaced them (a module that defines PSConsoleHostReadLine, a reset).
     $k.OurPrompt = {
         $ok = $?
-        # Ctrl-C is a key again from here (see the read step).
+        # Ctrl-C is a key again from here. A run that failed may have been stopped by a Ctrl-C,
+        # whose signal can still be on its way (see the read step).
         try { [Console]::TreatControlCAsInput = $true } catch { }
-        $k.EndedAt = [DateTime]::UtcNow
+        $k.EndedAt = $null
+        if (-not $ok) { $k.EndedAt = [DateTime]::UtcNow }
         $global:__ConsoleKernel = $k
         if ([string]$function:PSConsoleHostReadLine -cne [string]$k.OurReadLine) {
             Microsoft.PowerShell.Management\Set-Item -Path function:global:PSConsoleHostReadLine -Value $k.OurReadLine
@@ -535,8 +537,10 @@
         }
         # A Ctrl-C that the console host made a signal just before the run ended can reach
         # PowerShell's break handler later, and that stops whatever pipeline runs then: the next
-        # run would end at once with no output. So the kernel says ready only a moment after the
-        # end; a late stop lands in this wait, where it only starts the read step again.
+        # run would end at once with no output. So after a run that failed or that a stop ended
+        # (no prompt of the kernel's ended it), the kernel says ready only a moment after the
+        # end; a late stop lands in this wait, where it only starts the read step again. After
+        # a run that succeeded it says ready at once.
         if ($k.EndedAt) {
             while (([DateTime]::UtcNow - $k.EndedAt).TotalMilliseconds -lt $k.SettleMs) {
                 [System.Threading.Thread]::Sleep(5)

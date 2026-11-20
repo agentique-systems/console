@@ -549,8 +549,8 @@ impl Shown {
     }
 }
 
-/// How long after the last Ctrl-C key a run whose status is unknown (cmd) still ends
-/// `Interrupted` by it *(tunable)*.
+/// How long after the last Ctrl-C key a run that ends still ends `Interrupted` by it, whatever
+/// its status *(tunable)*.
 const CTRL_C_WINDOW: Duration = Duration::from_secs(1);
 
 /// The exit statuses of a program that Ctrl-C ended: POSIX 128 + SIGINT, and the console host's
@@ -560,9 +560,10 @@ const CTRL_C_EXITS: [i32; 2] = [130, -1_073_741_510];
 /// The Ctrl-C keys written into a run (spec §3.5: Ctrl-C reaches the program like any key).
 /// Many programs take Ctrl-C and go on (a REPL, an editor, a pager, `ssh`), so a Ctrl-C key
 /// makes the run `Interrupted` (spec §4.4 item 5: the host decides, as it wrote the key) only
-/// when the run's status then says a Ctrl-C ended it, or, for a run whose status is unknown
-/// (cmd), when it ended within [`CTRL_C_WINDOW`] of the last Ctrl-C key with no other key
-/// after it. Otherwise the reported status stands.
+/// when the run's status says a Ctrl-C ended it, or when the run ended within
+/// [`CTRL_C_WINDOW`] of the last Ctrl-C key with no other key after it, whatever its status (a
+/// program that catches SIGINT, prints a summary, and exits 0 or 1, such as Linux `ping`; cmd,
+/// which reports none). Otherwise the reported status stands.
 #[derive(Debug, Default, Clone, Copy)]
 struct CtrlC {
     /// A Ctrl-C key was written into the run.
@@ -605,14 +606,10 @@ impl CtrlC {
 
     /// Whether a Ctrl-C key ended the run, which ended at `now` with `exit` (see [`CtrlC`]).
     fn ended_the_run(self, exit: Option<i32>, now: Duration) -> bool {
-        self.typed
-            && match exit {
-                Some(code) => CTRL_C_EXITS.contains(&code),
-                None => {
-                    self.pending
-                        || self.last.is_some_and(|at| now.saturating_sub(at) <= CTRL_C_WINDOW)
-                }
-            }
+        let status = exit.is_some_and(|code| CTRL_C_EXITS.contains(&code));
+        let soon =
+            self.pending || self.last.is_some_and(|at| now.saturating_sub(at) <= CTRL_C_WINDOW);
+        self.typed && (status || soon)
     }
 }
 

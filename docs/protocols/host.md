@@ -251,9 +251,10 @@ A **Ctrl-C key in `input`** (the C key with Control, which the host writes as th
 as a win32-input-mode record of character 3; a pasted U+0003 is removed and is none) reaches
 the run's program like any key (spec §3.5). Many programs take it and go on (a REPL, an
 editor, a pager, `ssh`), so it makes the run `INTERRUPTED` (spec §4.4 item 5), at Full and
-Prompt level, only when the run's status then says a Ctrl-C ended it (130, or Windows'
-STATUS_CONTROL_C_EXIT, -1073741510), or, for a run without a status (cmd), when the run ended
-within 1 s *(tunable)* of the last Ctrl-C key with no other key after it. Otherwise the status
+Prompt level, only when the run's status says a Ctrl-C ended it (130, or Windows'
+STATUS_CONTROL_C_EXIT, -1073741510), or when the run ended within 1 s *(tunable)* of the last
+Ctrl-C key with no other key after it, whatever its status (a program that catches the
+interrupt, prints a summary, and exits 0 or 1; cmd, which reports none). Otherwise the status
 the run ends with stands.
 
 ## End of a session

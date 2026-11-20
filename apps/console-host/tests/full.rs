@@ -549,10 +549,11 @@ fn runs_have_verified_boundaries_statuses_output_and_directories(kind: Kind) {
 }
 
 /// Spec §4.4 item 5, §6.7: an interrupt ends the run's foreground program; the host decides the
-/// run was `Interrupted`; the kernel takes the next run. Spec §3.5 (review rounds 3 and 4): so
+/// run was `Interrupted`; the kernel takes the next run. Spec §3.5 (review rounds 3 to 5): so
 /// does Ctrl+C typed into the run as a key when a Ctrl-C ends the program (Windows: no
-/// STATUS_CONTROL_C_EXIT failure; POSIX: no 130); a program that takes Ctrl+C and goes on (the
-/// Python REPL, on Linux) keeps the status it ends with.
+/// STATUS_CONTROL_C_EXIT failure; POSIX: no 130; a program that catches it and exits at once
+/// with a status of its own); a program that takes Ctrl+C and goes on (the Python REPL, on
+/// Linux) keeps the status it ends with.
 fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
     let session = Session::new(&shell, "", SLOW);
@@ -593,6 +594,25 @@ fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Ki
         assert_eq!(status(&daemon, keyed), RunStatus::Interrupted, "{kind:?}: Ctrl+C typed");
         let after = run_text(&session, &mut daemon, &kind.echo("ck-after-key")).await;
         assert_eq!(lines(&daemon, after), ["ck-after-key"], "{kind:?}");
+
+        // A program that catches the interrupt and exits with a status of its own (Linux
+        // `ping` prints its summary and exits 0; PowerShell's `Start-Sleep` fails, `$?` false):
+        // it ended within a second of the key, so it was interrupted (review round 5).
+        let catcher = if kind.powershell() { "Start-Sleep -Seconds 30" } else { "ping localhost" };
+        let caught = RunId::new();
+        daemon.submit(caught, catcher).await.expect("submit");
+        wait(&session, &mut daemon, "the catching program starts", |daemon| {
+            daemon.runs.get(&caught).is_some_and(|r| r.started)
+        })
+        .await;
+        wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+        let _ = daemon.until(Duration::from_millis(1500), |_| false).await;
+        daemon.conn.input(caught, ctrl_c()).await.expect("Ctrl+C");
+        wait(&session, &mut daemon, "the catching program ends", |daemon| {
+            daemon.runs[&caught].finished.is_some()
+        })
+        .await;
+        assert_eq!(status(&daemon, caught), RunStatus::Interrupted, "{kind:?}: {catcher}");
 
         // Only where the REPL is the Linux one (Windows has a store alias by that name).
         let python = || {
