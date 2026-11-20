@@ -381,10 +381,12 @@ Credit bounds data, never control, and is a **bounded window** per connection.
   longer holds the lines in memory; `ack` alone says they are durable, and it follows the store
   commit that holds them (see "Reliability", spec §10.2). The host keeps every unacknowledged
   message within its 8 MB whatever credit it has, and resends after a reconnect what was not
-  acknowledged. So under a flood the host runs a window ahead of the daemon's last write, not of
-  its last commit, and stops reading the pseudoterminal when either its credit or its 8 MB
-  runs out. The daemon writes the lines of every 256 KB of `output` (the flush size, spec
-  §10.2) and before every flush, and returns their credit once they are written.
+  acknowledged. So under a flood the host runs a window ahead of the daemon's last write (which
+  may itself wait behind a store commit), not of its last commit, and stops reading the
+  pseudoterminal when either its credit or its 8 MB runs out. The daemon writes the lines of every 256 KB of `output` (the flush size, spec
+  §10.2) and before every flush, and returns their credit once they are written, at the latest
+  with the acknowledgement of the flush that publishes them (a commit for a new output cell or
+  a run event returns the credit of lines not written yet with its `ack`).
 - **Bounded and live.** Outstanding credit never exceeds the window, so the receiver never
   holds more than its budget; and a blocked sender always gets its whole window back, which
   fits any frame, so it never stalls forever (property test

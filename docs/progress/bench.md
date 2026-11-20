@@ -124,8 +124,9 @@ What changed after run 3 (not measured yet: AWS SSO expired during M2-11):
 
 * **Credit separate from acknowledgement.** The daemon writes a session's lines to their chunk
   file every 256 KB of host messages and before every flush, and returns their credit then; it
-  acknowledges after the commit, as before. The host now runs a credit window ahead of the
-  last write, not of the last commit, and commits carry everything written meanwhile.
+  acknowledges after the commit, as before. With one store thread a write still waits behind a
+  queued commit, so the gain expected is mostly the cheaper commit below; an I/O thread for the
+  flushes (M2-11 step 3) is the likely next lever (ADR-114 "Expected gain").
 * **Append in place.** A commit flushes the frames appended to the open chunk (one data flush)
   and the WAL; a new chunk file (two flushes and a rename) only every 2 MiB
   (`OPEN_CHUNK_BYTES`, was 64 KiB with a rewrite per publish).
