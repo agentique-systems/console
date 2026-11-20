@@ -46,7 +46,9 @@ use console_platform::ipc::AbortHandle;
 use console_protocol::FrameCodec;
 use console_protocol::FrameError;
 use console_protocol::client::{self, pb};
-use console_protocol::common::handshake::{AcceptedHello, accept_hello, hello_ack, refusal};
+use console_protocol::common::handshake::{
+    AcceptedHello, ClientKind, accept_hello, hello_ack, refusal,
+};
 use console_protocol::common::{ErrorCode, RemoteError, codec};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
@@ -417,6 +419,12 @@ pub async fn serve_connection<S>(
     let ClientLink { frames, outlet } = lock(&hub).client_joined(conn, accepted.negotiated);
     let mut writer_task =
         WriterTask(tokio::spawn(write_frames(outbound, frames, Arc::clone(&outlet), conn)));
+    if accepted.client_kind == ClientKind::Gui {
+        tokio::select! {
+            () = first_run(&hub) => {}
+            () = stopping(&mut stop) => {}
+        }
+    }
 
     /// How the request loop ended.
     enum End {
@@ -452,7 +460,21 @@ pub async fn serve_connection<S>(
             () = outlet.drained(), if paused => {}
             next = inbound.next(limits.frame_stall_timeout), if !paused => match next {
                 Ok(Some(frame)) => {
-                    let next = lock(&hub).handle(conn, frame);
+                    // A place in the store's queue first, outside the lock: a change is
+                    // planned only once it can be queued (`crate::storage`).
+                    let store = lock(&hub).store();
+                    let permit = match store {
+                        Some(store) => tokio::select! {
+                            permit = store.reserve() => match permit {
+                                Ok(permit) => Some(permit),
+                                Err(_) => break End::Flush,
+                            },
+                            () = outlet.kicked() => break End::Abort,
+                            () = stopping(&mut stop) => break End::Flush,
+                        },
+                        None => None,
+                    };
+                    let next = lock(&hub).handle(conn, frame, permit);
                     match next {
                         Next::Continue => {}
                         Next::Close => break End::Flush,
@@ -502,6 +524,31 @@ pub async fn serve_connection<S>(
     tracing::info!(conn, "client disconnected");
     drop(slot);
     drop(abort);
+}
+
+/// The first run (spec Scenario A): when a GUI connects to a daemon whose store holds no
+/// workspace, the profiles of this machine are detected (off the runtime thread: detection
+/// reads files and the registry) and the default workspace is created
+/// (`crate::notebook::first_run`).
+async fn first_run(hub: &SharedHub) {
+    if !lock(hub).needs_first_run() {
+        return;
+    }
+    let Ok(detection) = tokio::task::spawn_blocking(console_platform::profiles::detect).await
+    else {
+        return;
+    };
+    let Some(store) = lock(hub).store() else { return };
+    let Ok(permit) = store.reserve().await else { return };
+    let mut hub = lock(hub);
+    // Another GUI may have been first meanwhile; the notebook checks again.
+    if hub.needs_first_run() {
+        tracing::info!(
+            profiles = detection.profiles.len(),
+            "first run: creating the default workspace"
+        );
+        hub.first_run(&detection, permit);
+    }
 }
 
 /// Refuses a connection that arrived while the daemon is at its connection limit: one

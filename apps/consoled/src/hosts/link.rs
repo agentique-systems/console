@@ -212,6 +212,12 @@ impl Link {
         self.receiver.last()
     }
 
+    /// The last reliable sequence number acknowledged on this connection.
+    #[must_use]
+    pub fn acked(&self) -> u64 {
+        self.acked
+    }
+
     /// Bytes of input credit available now.
     #[must_use]
     pub fn input_credit(&self) -> u64 {

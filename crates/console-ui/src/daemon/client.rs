@@ -33,7 +33,9 @@ use console_protocol::common::handshake::{ClientKind, HandshakeError};
 use console_protocol::{Channel, ProtocolVersion};
 
 use super::autostart::{AutostartBudget, START_WAIT};
-use super::link::{ConnectError, Connected, Connector, DaemonIdentity, Link, LinkFuture};
+use super::link::{
+    ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, Link, LinkFuture,
+};
 
 /// Whether a [`ClientConnector`] may start the daemon (spec §6.8 "Start and discovery").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +231,10 @@ fn open(existing: &ClientOptions, start: Option<&ClientOptions>, abandoned: &Ato
 }
 
 /// One connection made by [`ClientConnector`].
+///
+/// It reports the end of the connection. It forwards no request and no stream message: the
+/// request queue it hands out is closed, so a request sent to it fails at once
+/// (`async_channel::TrySendError::Closed`).
 struct ClientLink {
     /// Held for as long as the connection is wanted; dropping it closes the connection.
     _client: Client,
@@ -248,17 +254,19 @@ impl ClientLink {
             .name("console-ui-events".to_owned())
             .spawn(move || pump(&source, &sender))
             .map_err(|error| OpenError::Other(format!("cannot start the event thread: {error}")))?;
-        Ok(Connected { daemon, link: Box::new(ClientLink { _client: client, closed }) })
+        let (requests, unserved) = async_channel::bounded(1);
+        drop(unserved);
+        Ok(Connected { daemon, link: Box::new(ClientLink { _client: client, closed }), requests })
     }
 }
 
 impl Link for ClientLink {
-    fn closed(&mut self) -> LinkFuture<'_, String> {
+    fn next(&mut self) -> LinkFuture<'_, Result<DaemonEvent, String>> {
         Box::pin(async move {
             match self.closed.recv().await {
-                Ok(reason) => reason,
+                Ok(reason) => Err(reason),
                 // The pump sends the reason before it ends; this is the pump itself gone.
-                Err(_) => "the event thread ended".to_owned(),
+                Err(_) => Err("the event thread ended".to_owned()),
             }
         })
     }

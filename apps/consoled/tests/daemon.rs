@@ -193,9 +193,17 @@ fn garbage_and_oversized_frames_close_only_their_own_connection() {
 fn every_request_gets_exactly_one_answer_and_unserved_ones_are_unsupported() {
     let daemon = TestDaemon::start("unsup");
     let client = daemon.client();
-    let unserved = [
+    // Served: the queries answer from an empty store.
+    for body in [
         Request::ListWorkspaces(pb::ListWorkspaces::default()),
         Request::ListKernelSessions(pb::ListKernelSessions::default()),
+    ] {
+        let what = format!("{body:?}");
+        assert!(client.request(body).is_ok(), "{what}");
+    }
+    let unserved = [
+        Request::CreateWorkspace(pb::CreateWorkspace { name: "w".into(), roots: Vec::new() }),
+        // A malformed ID is UNSUPPORTED too (spec §7.3).
         Request::CreateSurface(pb::CreateSurface { profile: vec![1; 16], title: "t".into() }),
         Request::SubscribeKernelSessions(pb::SubscribeKernelSessions {}),
         Request::FetchOutput(pb::FetchOutput::default()),
