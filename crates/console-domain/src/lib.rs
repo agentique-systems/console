@@ -18,40 +18,27 @@
 //! * [`workspace`] — workspaces, views, layouts, surfaces, lifecycle rules (§2.2, §3.9, §3.10).
 //! * [`limits`] — size limits (§12.2, §10.3).
 //! * [`time`] — timestamps.
+//! * [`exit`] — how a child process ended, as a pseudo-terminal reports it (§6.3, §6.6).
 //!
-//! The modules `block`, `layout`, `model`, and `session`, `env::LaunchSpec`, and the crate-root
-//! re-exports are not part of the spec §2 model; new code does not use them.
+//! `env::LaunchSpec` and the crate-root re-exports are not part of the spec §2 model; new code
+//! does not use them.
 
-pub mod block;
 pub mod completion;
 pub mod document;
 pub mod env;
+pub mod exit;
 pub mod history;
 pub mod ids;
 pub mod input;
 pub mod kernel;
-pub mod layout;
 pub mod limits;
-pub mod model;
 pub mod output;
 pub mod run;
 pub mod screen;
-pub mod session;
 pub mod time;
 pub mod workspace;
 
-pub use block::{
-    BlockEnvelope, BlockKind, BlockLifecycle, CommandMeta, CommandStatus, ContentOrigin, ExitInfo,
-    Timestamp, Trust,
-};
 pub use env::{EnvPath, ExecEnv, LaunchSpec};
-pub use ids::{
-    BlockId, DocumentId, IdError, PaneId, ResourceId, SurfaceId, TerminalSessionId, ViewId,
-    WorkspaceId,
-};
-pub use layout::{Axis, Edge, LayoutError, LayoutNode, Pane, Rect, ScrollAnchor};
-pub use model::{
-    CloseViewImpact, ResourceBinding, ResourceKind, Surface, SurfaceKind, View, ViewEditError,
-    Workspace, close_view_impact, placements,
-};
-pub use session::{ExitStatus, SessionEvent, SessionState, TransitionError};
+pub use exit::ExitStatus;
+pub use ids::{DocumentId, IdError, PaneId, SurfaceId, ViewId, WorkspaceId};
+pub use time::Timestamp;

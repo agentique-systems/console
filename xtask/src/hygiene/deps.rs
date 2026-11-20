@@ -126,15 +126,16 @@ pub(crate) const RULES: &[DepRule] = &[
     },
     DepRule {
         // Pure crates: models and encoders that are tested without a window, a daemon, or a
-        // runtime. `console-ui` may depend on `console-input` and `console-render`.
-        subjects: Subjects::Named(&["console-input", "console-render"]),
+        // runtime. `console-ui` may depend on them (spec §14.2: only `console-ui` and the app
+        // depend on GPUI).
+        subjects: Subjects::Named(&["console-input", "console-text", "console-document-view"]),
         reach: Reach::Transitive,
         forbidden: &[GPUI, Forbid::Crate("tokio")],
         dev_deps: DevDeps::Count,
         why: "pure crates have no GPUI and no I/O runtime",
     },
     DepRule {
-        subjects: Subjects::Named(&["console-ui", "console-render", "console"]),
+        subjects: Subjects::Named(&["console-ui", "console-document-view", "console"]),
         reach: Reach::Transitive,
         forbidden: &[
             Forbid::Crate("console-pty"),
@@ -445,7 +446,8 @@ mod tests {
         "console",
         "consoled",
         "console-input",
-        "console-render",
+        "console-document-view",
+        "console-text",
         "console-kernel",
         "console-session",
         "benchmarks",
@@ -469,7 +471,7 @@ mod tests {
                     "console-protocol",
                     "console-client",
                     "console-input",
-                    "console-render",
+                    "console-document-view",
                     "gpui",
                     "gpui_platform",
                 ],
@@ -477,13 +479,17 @@ mod tests {
             ("gpui", &["gpui_macros", "smol"]),
             ("console", &["console-ui", "console-client", "gpui"]),
             ("console-input", &["thiserror"]),
-            ("console-render", &["console-domain", "thiserror"]),
+            (
+                "console-document-view",
+                &["console-domain", "console-protocol", "console-text", "thiserror"],
+            ),
             ("console-kernel", &["console-domain", "thiserror"]),
             (
                 "console-session",
                 &["console-domain", "console-pty", "console-terminal", "console-kernel"],
             ),
-            ("benchmarks", &["console-terminal", "console-render"]),
+            ("benchmarks", &["console-terminal", "console-document-view"]),
+            ("console-text", &["console-domain", "unicode-width"]),
         ]
     }
 
@@ -499,7 +505,7 @@ mod tests {
         edges.push(("some-helper", &["tokio"]));
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         // The pure crates above console-domain are affected as well.
-        let expected = "console-render must not depend on tokio (console-render -> console-domain";
+        let expected = "console-document-view must not depend on tokio (console-document-view -> console-domain";
         assert!(found.iter().any(|v| v.contains(expected)), "missing {expected:?} in {found:#?}");
         // console-protocol depends on console-domain, so it reaches tokio as well.
         let contract: Vec<&String> =
@@ -597,19 +603,21 @@ mod tests {
     #[test]
     fn pure_crates_must_not_depend_on_gpui_or_tokio() {
         let mut edges = healthy();
-        edges[13] = ("console-render", &["console-domain", "gpui"]);
+        edges[13] = ("console-document-view", &["console-domain", "gpui"]);
         edges[12] = ("console-input", &["thiserror", "tokio"]);
+        edges[17] = ("console-text", &["console-domain", "tokio"]);
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         for expected in [
-            "console-render must not depend on gpui (console-render -> gpui): pure crates",
+            "console-document-view must not depend on gpui (console-document-view -> gpui): pure crates",
             "console-input must not depend on tokio (console-input -> tokio): pure crates",
+            "console-text must not depend on tokio (console-text -> tokio): pure crates",
         ] {
             assert!(
                 found.iter().any(|v| v.contains(expected)),
                 "missing {expected:?} in {found:#?}"
             );
         }
-        // console-ui may use console-input and console-render, and GPUI itself.
+        // console-ui may use the pure crates, and GPUI itself.
         assert!(!found.iter().any(|v| v.starts_with("crates/console-ui/")), "{found:#?}");
     }
 
@@ -667,11 +675,11 @@ mod tests {
         for library in ["vte", "ghostty-vt", "libghostty-vt-sys"] {
             let mut edges = healthy();
             let deps = ["console-domain", library];
-            edges[13] = ("console-render", &deps);
+            edges[13] = ("console-document-view", &deps);
             let found = run(&Graph::from_edges(MEMBERS, &edges));
             assert!(
-                found.iter().any(|v| v.starts_with("crates/console-render/")
-                    && v.contains(&format!("console-render must not depend on {library} "))
+                found.iter().any(|v| v.starts_with("crates/console-document-view/")
+                    && v.contains(&format!("console-document-view must not depend on {library} "))
                     && v.contains("only console-terminal may depend on the emulator libraries")),
                 "{library}: {found:#?}"
             );

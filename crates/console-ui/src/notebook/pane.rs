@@ -614,6 +614,7 @@ impl Painter<'_> {
                 OutputRow::Text { line, span } => stretch.push(wrapped_row(&line.row(&span))),
                 OutputRow::Pending => stretch.push(GridRow::default()),
                 OutputRow::Removed => stretch.push(removed_row()),
+                OutputRow::Cleared => stretch.push(cleared_row()),
                 OutputRow::Hidden { lines } => {
                     let rows = std::mem::take(&mut stretch);
                     if let Some(element) = self.stretch(frame, stretch_start, rows, part) {
@@ -778,6 +779,19 @@ fn removed_row() -> GridRow {
     GridRow {
         text: TEXT.to_owned(),
         runs: vec![StyleRun { cells: TEXT.len() as u16, attrs: dim, ..StyleRun::default() }],
+        soft_wrapped: false,
+    }
+}
+
+/// The separator row of a "cleared here" marker (spec §5.3): the program erased the display or
+/// the scrollback at this point of its output.
+fn cleared_row() -> GridRow {
+    const TEXT: &str = "── cleared here ──";
+    let dim = CellAttrs { dim: true, ..CellAttrs::default() };
+    let cells = u16::try_from(TEXT.chars().count()).unwrap_or(u16::MAX);
+    GridRow {
+        text: TEXT.to_owned(),
+        runs: vec![StyleRun { cells, attrs: dim, ..StyleRun::default() }],
         soft_wrapped: false,
     }
 }

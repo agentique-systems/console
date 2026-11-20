@@ -480,7 +480,7 @@ fn f() {}
         assert_eq!(scope_of("crates/console-pty-extra/src/lib.rs"), None);
         assert_eq!(scope_of("crates/console-domain/src/lib.rs"), None);
         // The pure crates and the client get no exception either.
-        for name in ["console-input", "console-render", "console-client", "console-kernel"] {
+        for name in ["console-input", "console-document-view", "console-client", "console-kernel"] {
             assert_eq!(scope_of(&format!("crates/{name}/src/lib.rs")), None, "{name}");
         }
     }

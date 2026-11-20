@@ -5,15 +5,62 @@
 //! all of its rows and each further segment carries none, so a stream of segments maps to rows
 //! the same way a stream of plain lines does. Only lines whose row count differs from 1 are
 //! stored; every counted line not in `extras` took exactly one row.
+//!
+//! A "cleared here" marker ([`LineKind::Cleared`](console_domain::output::LineKind::Cleared),
+//! spec §5.3) is a logical line of one row, and it ends the logical line in progress even when
+//! the segment before it has `continues` ([`join`]).
 
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 
 use console_domain::output::{LogicalLine, OutputSource};
 use console_text::{Line, row_count};
 
 use crate::cache::LineCache;
 use crate::ranges::RangeSet;
+
+/// One logical line of a stream, read from its first segment ([`join`]).
+#[derive(Debug)]
+pub(crate) enum Joined<T> {
+    /// A segment it needs is not cached.
+    Incomplete,
+    /// A "cleared here" marker: one row of its own.
+    Marker,
+    /// Text: `segments`, which end before segment `end`.
+    Text {
+        /// The segments, in order.
+        segments: Vec<T>,
+        /// The segment after the line.
+        end: u64,
+    },
+}
+
+/// Reads the logical line that starts at segment `start`, with `segment_at` returning a
+/// cached segment. Segments with `continues` are joined; a marker is a line of its own and
+/// ends a line in progress, so it is never joined into one (spec §5.3, §7.4).
+pub(crate) fn join<T: Deref<Target = LogicalLine>>(
+    start: u64,
+    mut segment_at: impl FnMut(u64) -> Option<T>,
+) -> Joined<T> {
+    let mut segments = Vec::new();
+    let mut at = start;
+    loop {
+        let Some(segment) = segment_at(at) else { return Joined::Incomplete };
+        if segment.is_marker() {
+            return if segments.is_empty() {
+                Joined::Marker
+            } else {
+                Joined::Text { segments, end: at }
+            };
+        }
+        let continues = segment.continues;
+        segments.push(segment);
+        at += 1;
+        if !continues {
+            return Joined::Text { segments, end: at };
+        }
+    }
+}
 
 /// Counted lines of one stream at one width.
 #[derive(Debug, Default)]
@@ -70,13 +117,20 @@ impl RowMap {
     ) {
         let mut at = lines.start;
         if at > first_kept {
-            // A range that starts inside a logical line starts counting at the next one.
+            // A range that starts inside a logical line starts counting at the next one. A
+            // marker ends the line in progress, so it starts a line itself.
             match cache.peek(source, at - 1) {
                 Some(previous) if previous.continues => {
-                    while at < lines.end && cache.peek(source, at).is_some_and(|l| l.continues) {
-                        at += 1;
+                    while at < lines.end {
+                        match cache.peek(source, at) {
+                            Some(segment) if segment.is_marker() => break,
+                            Some(segment) if segment.continues => at += 1,
+                            Some(_) | None => {
+                                at += 1;
+                                break;
+                            }
+                        }
                     }
-                    at += 1;
                 }
                 // A window that starts at an uncached segment is taken to start a logical
                 // line. That is wrong only when a line longer than one segment (16 KiB) is cut
@@ -85,22 +139,19 @@ impl RowMap {
             }
         }
         while at < lines.end {
-            let mut end = at;
-            let mut joined: Vec<&LogicalLine> = Vec::new();
-            loop {
-                let Some(segment) = cache.peek(source, end) else { return };
-                joined.push(segment);
-                if !segment.continues {
-                    break;
+            let (end, rows) = match join(at, |index| cache.peek(source, index).map(|l| &**l)) {
+                Joined::Incomplete => return,
+                Joined::Marker => (at + 1, 1),
+                Joined::Text { segments, end } => {
+                    let rows = match segments.as_slice() {
+                        [only] => row_count(only.text.text(), cols),
+                        segments => Line::from_segments(segments.iter().copied()).row_count(cols),
+                    };
+                    (end, rows)
                 }
-                end += 1;
-            }
-            let rows = match joined.as_slice() {
-                [only] => row_count(only.text.text(), cols),
-                segments => Line::from_segments(segments.iter().copied()).row_count(cols),
             };
-            self.record(at, end + 1, rows);
-            at = end + 1;
+            self.record(at, end, rows);
+            at = end;
         }
     }
 
@@ -216,6 +267,35 @@ mod tests {
         let mut map = RowMap::default();
         map.count(&cache, source, 0, 1..2, 4);
         assert_eq!(map.rows(&(1..2)), Some(1));
+    }
+
+    #[test]
+    fn a_cleared_marker_is_never_joined_into_a_continued_line() {
+        let marker = LogicalLine::cleared;
+        let (cache, source) =
+            filled(vec![seg("aaaa", true), marker(), seg("bbbbbb", true), marker(), marker()]);
+        let mut map = RowMap::default();
+        map.count(&cache, source, 0, 0..5, 4);
+        // "aaaa" (1 row), the marker, "bbbbbb" (2 rows), two markers.
+        assert_eq!(map.rows(&(0..5)), Some(1 + 1 + 2 + 1 + 1));
+        assert_eq!(map.at_row(0, 1), RowAt { line: 1, row_in_line: 0 });
+        assert_eq!(map.at_row(0, 3), RowAt { line: 2, row_in_line: 1 });
+        assert_eq!(map.at_row(0, 4), RowAt { line: 3, row_in_line: 0 });
+        assert!(matches!(join(1, |i| cache.peek(source, i).map(|l| &**l)), Joined::Marker));
+        let Joined::Text { segments, end } = join(0, |i| cache.peek(source, i).map(|l| &**l))
+        else {
+            panic!("expected text");
+        };
+        assert_eq!((segments.len(), end), (1, 1));
+    }
+
+    #[test]
+    fn a_window_that_starts_at_a_marker_after_a_continued_segment_counts_it() {
+        let (cache, source) =
+            filled(vec![seg("aaaa", true), LogicalLine::cleared(), seg("c", false)]);
+        let mut map = RowMap::default();
+        map.count(&cache, source, 0, 1..3, 4);
+        assert_eq!(map.rows(&(1..3)), Some(2));
     }
 
     #[test]
