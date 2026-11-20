@@ -180,7 +180,7 @@ fn e2e_remote_args(args: &Args, run_id: &str) -> Vec<String> {
     for package in ["console-benchmarks", "consoled", "console-host"] {
         push(&["-p", package]);
     }
-    push(&["-E", "binary(m05e2e)", "--no-fail-fast"]);
+    // Optimised like the `cargo bench` targets, one scenario at a time (`--no-capture`).\n    push(&["--cargo-profile", "bench", "--no-capture", "-E", "binary(m05e2e)", "--no-fail-fast"]);
     let mut bench = format!("--bench;--run-id;{run_id}");
     for metric in &args.metrics {
         bench.push_str(&format!(";--metric;{metric}"));
@@ -457,7 +457,7 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.contains("-E binary(m05e2e)"), "{line}");
+        assert!(line.contains("--cargo-profile bench --no-capture -E binary(m05e2e)"), "{line}");
         assert!(line.contains("--config env.CONSOLE_BENCH_ARGS='--bench;--run-id;bench-3'"));
         assert!(!line.contains("--release"));
         let only = args(&["--os", "windows", "--metric", "M-05.e2e.pwsh", "--save-baseline"]);
