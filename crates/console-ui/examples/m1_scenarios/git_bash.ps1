@@ -118,6 +118,11 @@ function Finish([int] $code) {
 }
 
 if (-not (StartConsole)) { [Console]::Out.WriteLine('no window'); Finish 2 }
+# The window opens the seeded surface without a kernel (the first run is the only thing that
+# starts one itself): the test starts the kernel through the daemon, as a click on it would.
+[IO.File]::WriteAllText((Join-Path $Out 'window.flag'), 'up')
+$kernel = WaitFor { Test-Path (Join-Path $Out 'kernel.flag') } 150
+Check 'the test started the kernel' ([bool]$kernel)
 $header = WaitFor {
   $h = ById 'console.pane.header'
   if ($h -and $h.Current.Name -match 'bash' -and $h.Current.Name -notmatch 'starting|failed|ending|ended|lost') { $h.Current.Name }

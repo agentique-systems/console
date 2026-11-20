@@ -34,9 +34,6 @@ fn the_git_bash_notebook_on_a_desktop() {
 
 #[cfg(not(windows))]
 mod real {
-    pub(super) fn run() {
-        eprintln!("SKIP: the desktop measurements run on Windows only");
-    }
     pub(super) fn run(_: &str, _: &str, _: bool) {
         eprintln!("SKIP: the desktop scenarios run on Windows only");
     }
@@ -103,6 +100,29 @@ mod real {
         .expect("the seeded store");
     }
 
+    /// Starts the kernel of the seeded surface once the script says the window is up, and says so.
+    fn start_kernel_when_window_is_up(out: &Path, channel: &Channel) {
+        use console_integration_tests::notebook::{Answer, Request, call, start_kernel};
+        let flag = out.join("window.flag");
+        let deadline = std::time::Instant::now() + Duration::from_secs(150);
+        while !flag.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let options = ClientOptions::new(channel.clone(), ClientKind::Cli);
+        let client = Client::connect(&options).expect("the window's daemon");
+        let list = Request::ListSurfaces(console_protocol::client::pb::ListSurfaces {
+            after: Vec::new(),
+            limit: 0,
+        });
+        let Ok(Answer::Surfaces(page)) = call(&client, list) else { panic!("surfaces") };
+        let surface = console_domain::workspace::Surface::try_from(
+            page.surfaces.into_iter().next().expect("the seeded surface"),
+        )
+        .expect("a surface");
+        start_kernel(&client, surface.id).expect("the kernel starts");
+        std::fs::write(out.join("kernel.flag"), "up").expect("the flag");
+    }
+
     pub(super) fn run(script_name: &str, results_name: &str, git_bash: bool) {
         let user = std::env::var("USERNAME").unwrap_or_default();
         assert!(
@@ -146,7 +166,9 @@ mod real {
             seed_git_bash(&data_dir, &channel);
         }
         let daemon = StopDaemon(channel.clone());
-        let status = Command::new("powershell.exe")
+        let _ = std::fs::remove_file(out.join("window.flag"));
+        let _ = std::fs::remove_file(out.join("kernel.flag"));
+        let child = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(&script)
             .env("M111_EXE", &console)
@@ -154,9 +176,14 @@ mod real {
             .env("M111_DATA_DIR", &data_dir)
             .env("M111_OUT", &out)
             .env("M111_PROFILE", profile)
-            .status();
+            .spawn()
+            .expect("powershell.exe starts");
+        let mut child = child;
+        if git_bash {
+            start_kernel_when_window_is_up(&out, &channel);
+        }
+        let status = child.wait().expect("the script ends");
         drop(daemon);
-        let status = status.expect("powershell.exe starts");
         let results = std::fs::read_to_string(out.join(results_name)).unwrap_or_default();
         println!("results ({}):\n{results}", out.display());
         assert!(status.success(), "the measurement failed: {status}");

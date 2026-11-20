@@ -125,6 +125,10 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             let mut elapsed = began.elapsed();
             follower.finished(run, STEP)?;
             ensure!(idle(&follower, info.id), "the kernel did not return to idle");
+            // A PowerShell kernel says "ready" 100 ms after a run ended (late Ctrl-C, kernel.ps1
+            // `SettleMs`): a command submitted sooner waits for the rest. M-05 is for an idle
+            // kernel, so the next sample starts after that.
+            std::thread::sleep(Duration::from_millis(250));
             if timed && let Some(extra) = slow {
                 spin(extra);
                 elapsed += Duration::from_nanos(extra);

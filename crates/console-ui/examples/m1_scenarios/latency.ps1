@@ -48,11 +48,11 @@ public static class Probe {
   [StructLayout(LayoutKind.Sequential)] struct BIH { public int size; public int w; public int h; public short planes; public short bits; public int comp; public int img; public int xp; public int yp; public int used; public int imp; }
   [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr dc, IntPtr bmp, uint start, uint lines, byte[] bits, ref BIH bi, uint usage);
 
-  static long freq; static IntPtr screen, mem, bmp; static int cw, ch; static byte[] buf;
+  static long freq; static IntPtr screen, mem, bmp, old; static int cw, ch; static byte[] buf;
   public static void Open(int w, int h) {
     QueryPerformanceFrequency(out freq);
     screen = GetDC(IntPtr.Zero); mem = CreateCompatibleDC(screen);
-    bmp = CreateCompatibleBitmap(screen, w, h); SelectObject(mem, bmp);
+    bmp = CreateCompatibleBitmap(screen, w, h); old = SelectObject(mem, bmp);
     cw = w; ch = h; buf = new byte[w * h * 4];
   }
   public static void Close() { DeleteObject(bmp); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screen); }
@@ -60,7 +60,10 @@ public static class Probe {
     BitBlt(mem, 0, 0, cw, ch, screen, x, y, 0x00CC0020);
     BIH bi = new BIH(); bi.size = 40; bi.w = cw; bi.h = -ch; bi.planes = 1; bi.bits = 32;
     byte[] data = new byte[cw * ch * 4];
+    // GetDIBits needs the bitmap out of every device context.
+    SelectObject(mem, old);
     GetDIBits(mem, bmp, 0, (uint)ch, data, ref bi, 0);
+    SelectObject(mem, bmp);
     return data;
   }
   public static int Diff(byte[] a, byte[] b) {
@@ -153,6 +156,7 @@ $W = 120; $H = 40   # the probe rectangle, in pixels
 # Calibrates and measures one metric. `$rect` is where the character appears (left, top of the
 # probe rectangle); `$vk` the key (0x4D = M, a wide glyph); `$settle` waits between samples.
 function MeasureKey([string] $name, [int] $x, [int] $y, [int] $vk) {
+  Front
   [Probe]::Open($W, $H)
   $empty = [Probe]::Grab($x, $y)
   # Calibration: how many pixels does the character change (the median of five tries)?
