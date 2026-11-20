@@ -404,9 +404,16 @@ fn wait_for_file(path: &Path, what: &str) {
 /// `GetHistorySaveFileMutexName`) is the kernel's; while another process of the session holds
 /// it, the kernel skips the line instead of writing beside PSReadLine, and the file stays
 /// whole. The append is only for PSReadLine 2.0 and 2.4, the versions checked here; with
-/// another one the file gets nothing.
+/// another one the file gets nothing. Builder only: the reflection over non-public members is
+/// on script-block logging's suspicious list, so it never runs on a developer's machine.
 pub fn psreadline_history_lock_is_psreadlines_own(shell: &Shell, backend: &PtyBackend) {
     if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
+        return;
+    }
+    if !crate::tools::builder() {
+        eprintln!(
+            "SKIP: PSReadLine's private lock name is read only on a builder (CK_REMOTE_BUILDER=1)"
+        );
         return;
     }
     let kind = shell.kind;
