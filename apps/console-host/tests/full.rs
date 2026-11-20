@@ -541,12 +541,6 @@ fn runs_have_verified_boundaries_statuses_output_and_directories(kind: Kind) {
         );
 
         let one = run_text(&session, &mut daemon, &kind.echo("ck-one")).await;
-        // What the warm-up completion cost (it holds the first run, spec §4.8).
-        if let Some(line) = session.log().lines().find(|l| l.contains("completion system is warm"))
-        {
-            let ms = line.split("ms=").nth(1).and_then(|rest| rest.split_whitespace().next());
-            measure(&format!("completion_warm_up_ms_{kind:?}"), ms.unwrap_or("?"));
-        }
         assert_eq!(status(&daemon, one), RunStatus::Succeeded, "{kind:?}");
         assert_eq!(lines(&daemon, one), ["ck-one"], "{kind:?}");
 
@@ -632,8 +626,17 @@ fn background_output_between_runs_is_a_burst_of_its_own(kind: Kind) {
         })
         .await;
         assert!(!lines(&daemon, starter).iter().any(|l| l.contains("ck-background")));
+        // The kernel has been idle for more than a second: the warm-up went out (spec §4.8),
+        // and a run submitted now starts after it.
+        let submitted = std::time::Instant::now();
         let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
+        measure(&format!("run_after_idle_ms_{kind:?}"), submitted.elapsed().as_millis());
         assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
+        if let Some(line) = session.log().lines().find(|l| l.contains("completion system is warm"))
+        {
+            let ms = line.split("ms=").nth(1).and_then(|rest| rest.split_whitespace().next());
+            measure(&format!("completion_warm_up_ms_{kind:?}"), ms.unwrap_or("?"));
+        }
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
         daemon.until_closed(SLOW).await.expect("the host ends");
