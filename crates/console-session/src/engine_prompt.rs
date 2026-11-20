@@ -44,7 +44,8 @@
 //! output after all if `B` does not follow within [`PROMPT_DRAW_LIMIT`], or the cmd prompt does
 //! not count. The shell's echo of the typed text is not output either: lines that end with a
 //! typed line are dropped (the echo, also with the prompt or a continuation prompt before it),
-//! and with `C` everything up to it. For cmd and PowerShell the run's own output starts at its
+//! and so is the start of a line that begins with one padded with blanks to the end of a row
+//! (PSReadLine's redraw, which the next row's output wraps into); with `C` everything up to it. For cmd and PowerShell the run's own output starts at its
 //! echo: lines before it are output of the stream before (a line typed ahead into the last
 //! program that ran first). bash keeps every other line as the run's output (a syntax error).
 //! Bytes while the shell sits at its prompt are background output (spec §4.5 rule 2).

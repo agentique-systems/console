@@ -580,7 +580,7 @@ fn after_padded_echo(
             }
         })
         .sum();
-    if cells % usize::from(cols) != 0 {
+    if !cells.is_multiple_of(usize::from(cols)) {
         return None;
     }
     let runs = line

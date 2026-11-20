@@ -1022,6 +1022,15 @@ with Prompt level to continue at gets the hello timeout also without a fallback 
   after it comes before the shell's next prompt marker (probe "read after a forged prompt").
   Interrupt to `run_finished` through the host: cmd 160 ms (the 150 ms quiet included), Git
   Bash 227 ms, pwsh 27 ms.
+* **Round 2** (gate runs in the report): a profile that prints a prompt with a nonce and then
+  asks (`read -r -s -p`, `Read-Host -AsSecureString -Prompt`) leaves the session waiting for a
+  prompt that settles; with a 4 s hello timeout it fell back to Raw level, the question in the
+  fallback run, nothing typed. A typed line of 158 characters: cmd's echo and PSReadLine's both
+  wrap as one line and are found. After such a line PSReadLine pads its next redrawn line with
+  blanks to the margin, and the console host continues the run's first output in that wrapped
+  row: echo and output arrived as one line (`Write-Output 'ck-still-works'`, 51 blanks,
+  `ck-still-works`), the run's output went to background output, and the run ended `Unknown`.
+  The host now finds an echo whose blanks end a row and takes the rest of the line as output.
 
 **Known differences at Prompt level** (beyond Full level's):
 
