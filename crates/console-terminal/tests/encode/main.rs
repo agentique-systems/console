@@ -19,6 +19,7 @@
 #![allow(missing_docs)]
 
 mod altgr;
+mod backarrow;
 mod kitty;
 mod legacy;
 mod mok;

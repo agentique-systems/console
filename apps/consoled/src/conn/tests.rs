@@ -629,6 +629,32 @@ async fn a_connection_beyond_the_limit_is_refused_with_a_typed_error() {
     first.status().await;
 }
 
+#[test]
+fn only_an_elevated_peer_of_a_non_elevated_daemon_is_refused() {
+    use Elevation::{Elevated, Standard};
+    let refused = elevation_refusal(Standard, Some(Elevated)).expect("refused");
+    assert_eq!(refused.code, ErrorCode::PermissionDenied);
+    assert!(refused.message.contains("not elevated"), "{}", refused.message);
+    assert_eq!(elevation_refusal(Standard, Some(Standard)), None);
+    assert_eq!(elevation_refusal(Standard, None), None);
+    assert_eq!(elevation_refusal(Elevated, Some(Elevated)), None);
+    assert_eq!(elevation_refusal(Elevated, Some(Standard)), None);
+}
+
+/// An elevated peer's `Hello` is answered with the typed refusal under its own request ID, and
+/// the connection is closed (spec §12.4).
+#[tokio::test(start_paused = true)]
+async fn an_elevated_peer_is_answered_with_a_typed_refusal_and_closed() {
+    let limits = Limits::default();
+    let refusal = elevation_refusal(Elevation::Standard, Some(Elevation::Elevated)).unwrap();
+    let (client, server) = tokio::io::duplex(4096);
+    tokio::spawn(refuse_elevated(server, limits, refusal));
+    let mut wire = Wire::new(client);
+    let hello = hello(ClientKind::Gui, "0.0.1", CLIENT_SUPPORTED, &[]);
+    let request_id = wire.send(Request::Hello(hello)).await;
+    wire.expect_error_then_close(request_id, ErrorCode::PermissionDenied).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_connection_task_still_leaves_the_books_clean() {
     let rig = Rig::new(Limits::default());

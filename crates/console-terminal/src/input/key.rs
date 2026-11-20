@@ -34,7 +34,7 @@ pub fn encode_key(event: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(text.as_bytes());
         return true;
     }
-    if let Some(done) = kitty::encode(&resolved, flags, out) {
+    if let Some(done) = kitty::encode(&resolved, flags, modes, out) {
         return done;
     }
     if resolved.kind == KeyAction::Release {
