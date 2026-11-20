@@ -46,7 +46,7 @@ mod real {
     use std::process::Command;
     use std::time::Duration;
 
-    use console_client::{Client, ClientOptions};
+    use console_client::{Autostart, Client, ClientOptions};
     use console_protocol::Channel;
     use console_protocol::common::handshake::ClientKind;
 
@@ -87,6 +87,20 @@ mod real {
         std::fs::create_dir_all(out.join("logs")).expect("the results directory");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("scenarios.ps1");
         let daemon = StopDaemon(channel.clone());
+        // The daemon is started the way the window starts it (`console-client`'s autostart,
+        // detached, spec §6.8), here so that a refusal is reported in full; the window then
+        // finds it running.
+        let mut options = ClientOptions::new(channel.clone(), ClientKind::Gui);
+        options.autostart = Autostart::IfAbsent {
+            daemon_program: console.with_file_name("consoled.exe"),
+            data_dir: Some(data_dir.clone()),
+            daemon_args: Vec::new(),
+        };
+        options.connect_timeout = Duration::from_secs(60);
+        match Client::connect(&options) {
+            Ok(client) => println!("the daemon is running: {}", client.daemon().version),
+            Err(error) => panic!("the daemon could not be started: {error}"),
+        }
 
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-File"])
