@@ -136,7 +136,7 @@ impl Hub {
             Request::SubscribeScreen(subscribe) => self.subscribe_screen(conn, subscribe),
             Request::UnsubscribeScreen(unsubscribe) => self.unsubscribe_screen(conn, unsubscribe),
             Request::SubscribeKernelSessions(_) => {
-                let Some(core) = self.core.as_mut() else { return None };
+                let core = self.core.as_mut()?;
                 let infos: Vec<KernelSessionInfo> = core.notebook.kernel_infos().collect();
                 match core.serving.sync.subscribe_kernel_sessions(conn, &infos) {
                     Ok(()) => done(),
