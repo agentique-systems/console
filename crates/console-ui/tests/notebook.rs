@@ -42,8 +42,8 @@ use console_ui::daemon::{
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
-    DRAFT_SAVE_DELAY, FIND_DEBOUNCE, NotebookPane, PaneText, find_id, live_screen_id, local_time,
-    output_id, pane_id,
+    DRAFT_SAVE_DELAY, FIND_DEBOUNCE, FIND_RETRY, NotebookPane, PaneText, find_id, live_screen_id,
+    local_time, output_id, pane_id,
 };
 use console_ui::terminal::{CellMetrics, default_terminal_font};
 use console_ui::{AppOptions, RootView, open_main_window};
@@ -80,6 +80,9 @@ struct State {
     /// How many of the next fetches are answered with no lines (the daemon has not flushed
     /// them yet).
     empty_fetches: usize,
+    /// How many of the next searches are answered with `BUSY` (a newer search of the same
+    /// scope on the connection replaced them).
+    busy_searches: usize,
 }
 
 #[derive(Clone)]
@@ -129,6 +132,7 @@ impl Daemon {
             draft: String::new(),
             history: Vec::new(),
             empty_fetches: 0,
+            busy_searches: 0,
         })))
     }
 
@@ -235,6 +239,10 @@ impl Daemon {
                             })
                             .collect();
                         answers.push(DaemonEvent::History { id: *id, entries, more: false });
+                    }
+                    DaemonRequest::Search { id, .. } if state.busy_searches > 0 => {
+                        state.busy_searches -= 1;
+                        answers.push(DaemonEvent::SearchBusy { id: *id });
                     }
                     // Every match in the lines held, in one page.
                     DaemonRequest::Search { id, request } => {
@@ -940,6 +948,40 @@ fn find_goes_to_a_match_in_output_not_loaded(cx: &mut TestAppContext) {
     settle(&mut cx, &daemon);
     assert_eq!(cx.update(|_, cx| pane.read(cx).find_status(cx)), None);
     assert_eq!(focus(&pane, &mut cx), (true, false), "the editor has the keyboard again");
+}
+
+/// M2-05 round 2, decision 3: a find whose page the daemon answers with `BUSY` (a newer search
+/// of the same scope on the connection, from another pane) is not a failure: the bar keeps
+/// searching and asks for the page again after a moment.
+#[gpui::test]
+fn a_find_answered_busy_asks_again_and_never_fails(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_cell, run) = daemon.command("cat small.log", &["one", "the NEEDLE", "three"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    daemon.lock().busy_searches = 2;
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let searches = |daemon: &Daemon| {
+        daemon.received().iter().filter(|r| matches!(r, DaemonRequest::Search { .. })).count()
+    };
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("needle");
+    cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(searches(&daemon), 1);
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "Searching…", "BUSY is not a failure");
+    for asked in 2..=3 {
+        cx.executor().advance_clock(FIND_RETRY + Duration::from_millis(20));
+        settle(&mut cx, &daemon);
+        assert_eq!(searches(&daemon), asked, "the same page again after a moment");
+    }
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "1 of 1: the NEEDLE");
 }
 
 /// Spec §8.5, Scenario A: the daemon announced the lines of a finished run a moment before it

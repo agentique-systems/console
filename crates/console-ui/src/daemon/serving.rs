@@ -364,6 +364,9 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
         }
         DaemonRequest::Search { id, request } => match client.search(&request) {
             Ok(page) => Some(DaemonEvent::SearchResults { id, page }),
+            Err(error) if error.code() == Some(ErrorCode::Busy) => {
+                Some(DaemonEvent::SearchBusy { id })
+            }
             Err(error) => failed(RequestKind::Search(id), error),
         },
     }

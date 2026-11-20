@@ -20,6 +20,10 @@
 //!   its work. After [`MAX_EMPTY_PAGES`] such pages in a row a find stops asking
 //!   ([`FindStatus::Paused`]) until its user asks it to go on ([`Find::keep_searching`]): a text
 //!   that is rare in a lot of output that is not indexed yet does not keep the daemon reading.
+//! * **BUSY is not a failure.** The daemon answers a page that waited while a newer search of
+//!   the same scope came on the same connection with `BUSY` (client.md "Search"), for instance
+//!   from another pane of the same window. The find asks for the same page again
+//!   ([`Find::busy`]); the caller waits a moment first.
 
 use console_domain::ids::CellId;
 use console_domain::search::{
@@ -158,6 +162,12 @@ impl Find {
         }
     }
 
+    /// The daemon answered the last request with `BUSY` (module documentation): the same page
+    /// is due again ([`Find::next_request`]), and the find stays where it stands.
+    pub fn busy(&mut self) {
+        self.asked = false;
+    }
+
     /// The last request failed: `why` says how.
     pub fn failed(&mut self, why: impl Into<String>) {
         self.asked = false;
@@ -280,6 +290,24 @@ mod tests {
         assert_eq!(find.status(), &FindStatus::Done);
         assert_eq!(find.next_request(), None);
         assert_eq!(find.count(), 1);
+    }
+
+    /// M2-05 round 2, decision 3: BUSY is not a failure; the same page is asked for again.
+    #[test]
+    fn a_busy_page_is_asked_for_again() {
+        let mut find = Find::new(SearchScope::Surface(SurfaceId::new()), query());
+        let source = OutputSource::Run(RunId::new());
+        let first = find.next_request().unwrap();
+        find.answer(
+            SearchPage { matches: Vec::new(), next: Some(at(source, 4)), unsearchable: false },
+            |_| Some(0),
+        );
+        let second = find.next_request().unwrap();
+        assert_ne!(second, first);
+        find.busy();
+        assert_eq!(find.status(), &FindStatus::Searching, "not a failure");
+        assert_eq!(find.next_request(), Some(second), "the same page again");
+        assert_eq!(find.next_request(), None, "one page at a time");
     }
 
     #[test]

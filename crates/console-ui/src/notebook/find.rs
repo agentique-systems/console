@@ -11,7 +11,9 @@
 //!   [`console_client::find::Find`]), output no client has loaded included, and are visited in
 //!   document order. Going to one scrolls the pane there (`NotebookModel::reveal`); the lines
 //!   there are fetched like any others. After a few pages without a match the find pauses and
-//!   the bar offers "Keep searching" (F3 and Enter go on too).
+//!   the bar offers "Keep searching" (F3 and Enter go on too). A page the daemon answers with
+//!   `BUSY` (a newer search of the same scope on this connection, from another pane) is asked
+//!   for again after [`FIND_RETRY`], never shown as a failure.
 //! * **Highlights.** The rows on screen mark every match of the text in them in inverse video
 //!   ([`highlight`]), found again in the whole logical line each row belongs to with the
 //!   daemon's rule ([`SearchQuery::find`]), once per line and frame ([`line_matches`]); the
@@ -51,6 +53,11 @@ pub const FIELD_KEYS: &str = "FindBar > InputEditor";
 
 /// How long the find text rests before it is searched *(tunable)*: typing a word asks once.
 pub const FIND_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// How long a find waits before it asks again for a page the daemon answered with `BUSY`
+/// *(tunable)*: two panes of a window that find in the same surface take turns rather than
+/// replacing each other's page at once.
+pub const FIND_RETRY: Duration = Duration::from_millis(100);
 
 /// Logical lines up to this long are searched whole for the highlights of their rows
 /// *(tunable)*; a longer one only around each row.
@@ -129,6 +136,8 @@ pub struct FindBar {
     pub generation: u32,
     /// The search of a changed text, once it has rested for [`FIND_DEBOUNCE`].
     pub debounce: Option<Task<()>>,
+    /// A page the daemon answered with `BUSY`, asked for again after [`FIND_RETRY`].
+    pub retry: Option<Task<()>>,
     /// Keeps the field's events coming to the pane.
     pub _subscription: Subscription,
 }

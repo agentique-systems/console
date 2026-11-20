@@ -386,6 +386,7 @@ impl NotebookModel {
             DaemonEvent::Completions { .. }
             | DaemonEvent::History { .. }
             | DaemonEvent::SearchResults { .. }
+            | DaemonEvent::SearchBusy { .. }
             | DaemonEvent::Workbench(_)
             | DaemonEvent::Answered { .. }
             | DaemonEvent::PaneDraft { .. } => {}

@@ -649,6 +649,7 @@ impl NotebookPane {
                 });
             }
             DaemonEvent::SearchResults { id, page } => self.find_answered(own(id), Ok(page), cx),
+            DaemonEvent::SearchBusy { id } => self.find_busy(own(id), cx),
             DaemonEvent::Failed { request: RequestKind::Search(id), error } => {
                 self.find_answered(own(id), Err(error), cx);
             }
@@ -1009,6 +1010,7 @@ impl NotebookPane {
                 find: None,
                 generation: 0,
                 debounce: None,
+                retry: None,
                 _subscription: subscription,
             });
         }
@@ -1111,6 +1113,31 @@ impl NotebookPane {
             self.find_step(true, cx);
         }
         self.ask_find();
+        cx.notify();
+    }
+
+    /// The daemon answered the find of `generation` with `BUSY`: a newer search of the same
+    /// scope on this connection replaced the page, from another pane or an answer that crossed
+    /// a restart. Not a failure: the current find asks for the same page again after
+    /// [`FIND_RETRY`](super::find::FIND_RETRY); an earlier one is forgotten.
+    fn find_busy(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let Some(bar) = self.find.as_mut().filter(|bar| u64::from(bar.generation) == generation)
+        else {
+            return;
+        };
+        let Some(find) = bar.find.as_mut() else { return };
+        find.busy();
+        bar.retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(find::FIND_RETRY).await;
+            this.update(cx, |pane, cx| {
+                if let Some(bar) = pane.find.as_mut() {
+                    bar.retry = None;
+                }
+                pane.ask_find();
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 

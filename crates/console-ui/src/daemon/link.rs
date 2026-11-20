@@ -389,6 +389,13 @@ pub enum DaemonEvent {
         /// The page.
         page: SearchPage,
     },
+    /// The daemon answered [`DaemonRequest::Search`] with `BUSY`: a newer search of the same
+    /// scope came on this connection while the page waited (client.md "Search"). Not a failure:
+    /// the page may be asked for again.
+    SearchBusy {
+        /// The request's id.
+        id: u64,
+    },
     /// A request failed; `error` is the daemon's text (untrusted, shown only bounded).
     Failed {
         /// What was asked for.
