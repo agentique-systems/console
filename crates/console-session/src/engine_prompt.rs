@@ -8,22 +8,25 @@
 //! accepted a line. They carry no per-run token, so every boundary they make is unverified (the
 //! daemon labels the runs, spec §4.9).
 //!
-//! **Whose prompt.** bash's and PowerShell's markers carry the session's nonce, which the host
-//! learns from the first prompt; a marker without it (a program printed it, a file held it) is
-//! no boundary. cmd can keep no nonce (`PROMPT` is in the environment of every program), so a
-//! cmd prompt counts only once it has *settled*: its `B` is the last thing shown and the
-//! terminal stays quiet for [`PROMPT_QUIET`] (the console host's own sequences, such as its
-//! cursor-position query, are not shown text). A cmd prompt followed by shown text is no
-//! prompt: a batch file's echoed command lines, a printed file, a program's output; its rows
-//! stay output. A forged cmd prompt that is the last thing shown before a program waits for
+//! **Whose prompt.** bash's and PowerShell's markers carry the session's nonce; a marker without
+//! it (a program printed it, a file held it) is no boundary. cmd can keep no nonce (`PROMPT` is
+//! in the environment of every program), so a cmd prompt counts only once it has *settled*: its
+//! `B` is the last thing shown and the terminal stays quiet for [`PROMPT_QUIET`] (the console
+//! host's own sequences, such as its cursor-position query, are not shown text, and the prompt's
+//! own text shown again, a repaint, leaves it the last thing shown). A cmd prompt followed by
+//! other shown text is no prompt: a batch file's echoed command lines, a printed file, a
+//! program's output; its rows stay output. The host learns the nonce from the first bash or
+//! PowerShell prompt that settles the same way (start-up output can look like a prompt: one
+//! followed by a question teaches nothing, and a later prompt marker replaces one that has not
+//! settled); from then on their prompts count at their `B`. A forged cmd prompt that is the last thing shown before a program waits for
 //! input without a prompt of its own (`set /p x=`), or shows one only after the quiet period,
 //! does count: the gap cmd leaves.
 //!
 //! **Start.** Everything before the first prompt is start-up output (spec §4.4 item 7). When
 //! the first prompt counts, the host sends `kernel_hello` at Prompt level with its directory. A
-//! launch with a fallback run that shows no prompt within the hello timeout (counted only while
-//! the engine takes output) continues at Raw level as that run (host.md "Fallback to Raw
-//! level"); without one, the host waits for the prompt.
+//! launch with a fallback run whose shell shows no prompt that counts within the hello timeout
+//! (counted only while the engine takes output) continues at Raw level as that run (host.md
+//! "Fallback to Raw level"); without one, the host waits for the prompt.
 //!
 //! **Typing a run** (spec §4.2 table): only at a prompt that counts, once the terminal has been
 //! quiet for [`PROMPT_QUIET`] after it (shown text after a bash or PowerShell prompt starts the
@@ -166,12 +169,19 @@ pub(super) struct Prompt {
     exit: Option<i32>,
     /// The type-ahead the last prompt dropped, for the next run's start.
     discarded: u64,
-    /// The session's nonce, learned from the first prompt.
+    /// The session's nonce, learned from the first prompt that settled.
     nonce: Option<Token>,
+    /// Until then, the nonce of the last prompt marker.
+    candidate: Option<Token>,
     /// The directory the prompt being drawn reported.
     cwd: Option<EnvPath>,
     /// Since when the prompt is drawn, while its lines are held.
     drawn_at: Option<Since>,
+    /// The shown-byte count at the prompt marker.
+    drawn_from: u64,
+    /// The last line of the last prompt's shown text: shown again (a repaint), it does not
+    /// cancel a cmd prompt.
+    text: Vec<u8>,
     gate: Gate,
 }
 
@@ -189,8 +199,11 @@ impl Prompt {
             exit: None,
             discarded: 0,
             nonce: None,
+            candidate: None,
             cwd: None,
             drawn_at: None,
+            drawn_from: 0,
+            text: Vec::new(),
             gate: Gate::Closed,
         }
     }
@@ -215,10 +228,10 @@ impl Prompt {
         self.run.as_ref().filter(|run| run.started && run.end.is_none()).map(|run| run.id)
     }
 
-    /// When the waits end, while they count: the first prompt, the quiet gate, the prompt's
-    /// held lines.
+    /// When the waits end, while they count: the first prompt (until `kernel_hello`), the
+    /// quiet gate, the prompt's held lines.
     pub(super) fn deadlines(&self) -> Vec<Option<Duration>> {
-        let start = self.start.as_ref().filter(|_| self.phase == Phase::Starting);
+        let start = self.start.as_ref().filter(|_| !self.ready);
         let gate = match self.gate {
             Gate::Opening(since) => Some(since.deadline(PROMPT_QUIET)),
             Gate::Closed | Gate::Open => None,
@@ -228,8 +241,11 @@ impl Prompt {
     }
 
     /// Whether a marker with `nonce` is the shell's: always for a shell without a nonce (cmd);
-    /// otherwise when it carries the session's, which the first prompt marker (`learn`) gives.
-    fn accepts(&mut self, nonce: Option<&Token>, learn: bool) -> bool {
+    /// otherwise when it carries the session's nonce. Until that is known, a prompt marker
+    /// (`prompt`) with a nonce makes it the candidate, replacing the one before, and an input
+    /// marker must carry the candidate; the candidate becomes the session's nonce only when its
+    /// prompt settles (see the module documentation).
+    fn accepts(&mut self, nonce: Option<&Token>, prompt: bool) -> bool {
         if !self.markers.nonce {
             return true;
         }
@@ -237,10 +253,17 @@ impl Prompt {
         if let Some(known) = &self.nonce {
             return known.matches(given);
         }
-        if learn {
-            self.nonce = Some(given.clone());
+        if prompt {
+            self.candidate = Some(given.clone());
+            return true;
         }
-        learn
+        self.candidate.as_ref().is_some_and(|candidate| candidate.matches(given))
+    }
+
+    /// The prompt drawn counts at its input marker: the shell's nonce shows it is the shell's.
+    /// Otherwise (cmd; any shell's first prompt) it counts once it has settled.
+    fn trusted(&self) -> bool {
+        self.markers.nonce && self.nonce.is_some()
     }
 
     /// An interrupt for `run` (spec §4.4 item 5, §6.7).
@@ -320,9 +343,8 @@ impl<S: VtScreen> Engine<S> {
     /// another form, or without the session's nonce, is removed and does nothing.
     pub(super) fn prompt_marker(&mut self, marker: Option<Marker>) {
         let Mode::Prompt(prompt) = &mut self.mode else { return };
-        let learn = prompt.phase == Phase::Starting;
         let accepted = match &marker {
-            Some(Marker::Prompt { nonce, .. }) => prompt.accepts(nonce.as_ref(), learn),
+            Some(Marker::Prompt { nonce, .. }) => prompt.accepts(nonce.as_ref(), true),
             Some(Marker::Input { nonce } | Marker::Execute { nonce }) => {
                 prompt.accepts(nonce.as_ref(), false)
             }
@@ -337,6 +359,7 @@ impl<S: VtScreen> Engine<S> {
             _ => tracing::debug!("a kernel marker that is no boundary was removed"),
         }
     }
+
     /// A prompt marker: the shell starts drawing its prompt.
     fn prompt_starts(&mut self, exit: Option<i32>, discarded: u64) {
         // A prompt drawn before that did not end with its input marker, or a cmd prompt that
@@ -351,8 +374,9 @@ impl<S: VtScreen> Engine<S> {
         prompt.cwd = None;
         prompt.phase = Phase::Drawing;
         prompt.drawn_at = Some(Since::NextTick);
+        prompt.drawn_from = self.shown.count;
         prompt.gate = Gate::Closed;
-        let trusted = prompt.markers.nonce;
+        let trusted = prompt.trusted();
         // What the screen shows is output of the stream before the prompt (a run's echo is
         // found here at the latest).
         let events = self.finish_screen();
@@ -384,8 +408,8 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// The input marker: the prompt is drawn. bash's and PowerShell's count at once; cmd's once
-    /// they have settled.
+    /// The input marker: the prompt is drawn. A prompt with the session's nonce counts at once;
+    /// cmd's, and the first prompt of any shell, once they have settled.
     fn prompt_drawn(&mut self) {
         let Mode::Prompt(prompt) = &mut self.mode else { return };
         if prompt.phase != Phase::Drawing {
@@ -393,7 +417,8 @@ impl<S: VtScreen> Engine<S> {
             return;
         }
         prompt.drawn_at = None;
-        if prompt.markers.nonce {
+        prompt.text = self.shown.line_since(prompt.drawn_from);
+        if prompt.trusted() {
             self.prompt_counts();
         } else {
             prompt.phase = Phase::Drawn;
@@ -411,7 +436,11 @@ impl<S: VtScreen> Engine<S> {
         if let Some(cwd) = prompt.cwd.take() {
             self.cwd = Some(cwd);
         }
-        let trusted = prompt.markers.nonce;
+        if prompt.markers.nonce && prompt.nonce.is_none() {
+            // The first prompt that settled gives the session's nonce.
+            prompt.nonce = prompt.candidate.take();
+        }
+        let trusted = prompt.trusted();
         prompt.phase = Phase::AtPrompt;
         prompt.gate = Gate::Opening(Since::NextTick);
         if !prompt.ready {
@@ -455,12 +484,23 @@ impl<S: VtScreen> Engine<S> {
     /// Shown text arrived (`Engine::drain`): what it means for the prompt (see the module
     /// documentation).
     pub(super) fn prompt_shown(&mut self) {
-        let Mode::Prompt(prompt) = &mut self.mode else { return };
+        let prompt = match &mut self.mode {
+            Mode::Prompt(prompt) => prompt,
+            Mode::Full(full) => {
+                full.text_shown();
+                return;
+            }
+            Mode::Unset | Mode::Raw(_) => return,
+        };
+        // The prompt's own text shown again (the console host repainting it) leaves it the
+        // last thing shown.
+        let repaint = !prompt.text.is_empty() && self.shown.ends_with_bytes(&prompt.text);
         match prompt.phase {
+            Phase::Drawn if repaint => prompt.gate = Gate::Opening(Since::NextTick),
             Phase::Drawn => self.prompt_cancelled(),
             // The nonce shows that the prompt is the shell's own: text after it (a background
             // job's output) restarts the wait. A cmd prompt with text after it may be anyone's.
-            Phase::AtPrompt if prompt.markers.nonce => {
+            Phase::AtPrompt if prompt.trusted() || repaint => {
                 prompt.gate = Gate::Opening(Since::NextTick);
             }
             Phase::AtPrompt => prompt.gate = Gate::Closed,
@@ -658,7 +698,7 @@ impl<S: VtScreen> Engine<S> {
     /// level, spec §4.2), the lines held while a prompt is drawn, and the quiet gate.
     pub(super) fn prompt_timers(&mut self, now: Duration, taking: bool) {
         let Mode::Prompt(prompt) = &mut self.mode else { return };
-        if prompt.phase == Phase::Starting
+        if !prompt.ready
             && let Some(start) = prompt.start.as_mut()
         {
             start.update(now, taking);

@@ -159,7 +159,8 @@ broken profile), the session continues at Raw level: the whole session is one li
   at once: once the host gives up on the kernel (the hello timeout, a channel that ends) it
   closes the channel and waits for the shell's first prompt (another hello timeout). A prompt
   the shell marked while the kernel was still starting never ends the kernel's start by itself
-  (a profile can print one); it counts as that first prompt once the host has given up. At that
+  (a profile can print one); if nothing was shown after it, it is taken as that first prompt
+  once the host has given up (and counts once it settles, see "Prompt level"). At that
   prompt the session continues at Prompt level (`kernel_hello` PROMPT, see "Prompt level"); if
   no prompt comes either, at Raw level as above. A Prompt-level launch whose shell shows no
   prompt in time falls back to Raw level the same way.
@@ -191,18 +192,21 @@ OSC 9;9, `B` at the end of the prompt; Git Bash also `C` after an accepted line)
 changes; what the host does:
 
 - **Whose prompt.** bash's and PowerShell's markers carry the session's nonce (a random value
-  the integration keeps in a shell variable no program sees; the host learns it from the first
-  prompt); a marker without it is no boundary. cmd can keep no nonce (its `PROMPT` is in the
-  environment of every program it starts), so a cmd prompt counts only once it has settled: its
-  `B` is the last thing the terminal showed, and the terminal then shows nothing for 150 ms
-  *(tunable)* (the console host's own sequences, such as its cursor-position query, are not
-  shown text). A cmd prompt with shown text after it (a batch file's echoed commands, a printed
-  file, a program's question) is no prompt; its rows are output.
+  the integration keeps where no program sees it); a marker without it is no boundary. cmd can
+  keep no nonce (its `PROMPT` is in the environment of every program it starts), so a cmd
+  prompt counts only once it has settled: its `B` is the last thing the terminal showed, and
+  the terminal then shows nothing for 150 ms *(tunable)* (the console host's own sequences,
+  such as its cursor-position query, are not shown text; the prompt's own text shown again, a
+  repaint, is no other text). A cmd prompt with other shown text after it (a batch file's
+  echoed commands, a printed file, a program's question) is no prompt; its rows are output.
+  The host learns the nonce from the first bash or PowerShell prompt that settles the same way
+  (start-up output that looks like a prompt and is followed by a question teaches nothing);
+  later prompts with it count at their `B`.
 - **Start.** Everything before the first prompt is startup output. When the first prompt
-  counts (bash, PowerShell: at its `B`; cmd: once settled) the host sends `kernel_hello` PROMPT
-  with the prompt's directory. A launch spec that asks for Full level of a shell that has only
-  Prompt level on this host (cmd.exe, Git Bash) runs at Prompt level: `kernel_hello` names the
-  level achieved.
+  counts (once settled) the host sends `kernel_hello` PROMPT with the prompt's directory; the
+  wait for it (with a fallback run: the hello timeout, then Raw level) goes on until then. A
+  launch spec that asks for Full level of a shell that has only Prompt level on this host
+  (cmd.exe, Git Bash) runs at Prompt level: `kernel_hello` names the level achieved.
 - **`submit_run`.** The host types the run only at a prompt that counts, once the terminal has
   shown nothing for 150 ms after it (shown text after a bash or PowerShell prompt starts the
   wait again; after a cmd prompt, only the next prompt does): one bracketed paste and Enter when

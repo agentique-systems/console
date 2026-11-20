@@ -37,6 +37,10 @@ if \builtin shopt -q expand_aliases; then __ck_aliases=1; else __ck_aliases=; fi
 
 __ck_login=${CONSOLE_KERNEL_LOGIN-}
 \builtin unset CONSOLE_KERNEL_LOGIN
+# Neither exported (allexport, also from an inherited SHELLOPTS) nor traced (xtrace) while the
+# nonce and the markers are made; both come back before the user's files run.
+__ck_set=$-
+\builtin set +a +x
 # 128 bits: SRANDOM (bash 5.1 and later) comes from the system's random source.
 if [[ -n ${SRANDOM-} ]]; then
   \builtin printf -v __ck_nonce '%08x%08x%08x%08x' "$SRANDOM" "$SRANDOM" "$SRANDOM" "$SRANDOM"
@@ -68,8 +72,9 @@ __ck_first() {
 # directory (A, written by PS1), and puts the markers into PS1 and PS0.
 __ck_last() {
   \builtin local - LC_ALL=C junk discarded=0 ps
-  # Not under nounset; and not under allexport, which would export A (`local -` restores both).
-  \builtin set +u +a
+  # Not under nounset; not under allexport, which would export A; not under xtrace, which would
+  # show the nonce in a run's output (`local -` restores all three).
+  \builtin set +u +a +x
   # Under MSYS2 a read with a timeout returns what came before the timeout (often one byte, as
   # the console is read a byte at a time), so this reads on while a read gets anything.
   while :; do
@@ -96,6 +101,9 @@ __ck_last() {
 
 if [[ -n $__ck_aliases ]]; then \builtin shopt -s expand_aliases; fi
 \builtin unset __ck_aliases
+if [[ $__ck_set == *a* ]]; then \builtin set -a; fi
+if [[ $__ck_set == *x* ]]; then \builtin set -x; fi
+\builtin unset __ck_set
 
 if [[ -n $__ck_login ]]; then
   if [[ -r /etc/profile ]]; then \builtin source /etc/profile; fi

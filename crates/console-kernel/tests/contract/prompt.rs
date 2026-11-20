@@ -53,6 +53,16 @@ impl Session {
     /// Starts `program` with `args` from its Prompt-level plan, in a hermetic home that `setup`
     /// fills, and waits for its first prompt.
     fn start(program: &Path, args: &[&str], setup: &dyn Fn(&Path)) -> Option<(Session, Prompt)> {
+        Session::start_with(program, args, &[], setup)
+    }
+
+    /// [`Session::start`] with `env` added to the environment.
+    fn start_with(
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        setup: &dyn Fn(&Path),
+    ) -> Option<(Session, Prompt)> {
         let backend = backend()?;
         let home = tempfile::Builder::new().prefix("ck-home-").tempdir().expect("home");
         let work = tempfile::Builder::new().prefix("ck-work-").tempdir().expect("work");
@@ -69,7 +79,8 @@ impl Session {
             env_overrides: Vec::new(),
             level: KernelLevel::Prompt,
         };
-        let base = environment(Some(home.path()));
+        let mut base = environment(Some(home.path()));
+        base.extend(env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
         let plan = plan(&BootstrapRequest {
             spec: &spec,
             base_env: &base,
@@ -409,6 +420,35 @@ fn git_bash_marks_its_prompt() {
     assert_eq!(session.directory(&root).as_deref(), Some("C:\\"));
     session.type_bytes(&paste("exit 3"));
     assert!(matches!(session.pty.wait(TIMEOUT), Ok(Some(ExitStatus::Code(3)))));
+}
+
+/// Review round 2 item 3: bash's nonce is in no program's environment and in no trace, also in
+/// a shell that starts with allexport and xtrace on (an inherited `SHELLOPTS`).
+#[test]
+fn git_bash_keeps_its_nonce_out_of_exports_and_traces() {
+    if !windows() {
+        eprintln!("SKIP: Git Bash is Windows only");
+        return;
+    }
+    let bash = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
+    if !bash.is_file() {
+        eprintln!("SKIP: Git Bash is not installed on this machine");
+        return;
+    }
+    let env = [("SHELLOPTS", "allexport:xtrace")];
+    let Some((session, first)) = Session::start_with(&bash, &["--login", "-i"], &env, &|_| {})
+    else {
+        return;
+    };
+    let nonce = first.nonce.clone().expect("bash's prompt carries the session's nonce");
+    let check = "{ set +x; } 2>/dev/null; if [[ $(env) == *\"$__ck_nonce\"* ]]; then echo ck-leak; \
+                 else echo ck-clean; fi; set -x";
+    let (next, between) = session.run(&first, format!("\x1b[200~{check}\x1b[201~\r").as_bytes());
+    assert!(visible(&between).contains("ck-clean"), "{}", visible(&between));
+    let (_, traced) = session.run(&next, b"\x1b[200~echo ck-traced\x1b[201~\r");
+    assert!(visible(&traced).contains("+ echo ck-traced"), "xtrace is on: {}", visible(&traced));
+    let all = session.bytes();
+    assert!(!visible(&all).contains(&nonce), "the nonce is never shown as text");
 }
 
 /// PowerShell started from its Prompt-level plan (no channel): the kernel marks the user's

@@ -462,6 +462,8 @@ enum EchoFate {
 struct Shown {
     state: Escape,
     tail: VecDeque<u8>,
+    /// Shown bytes so far.
+    count: u64,
 }
 
 /// Where [`Shown`] is in an escape sequence.
@@ -494,6 +496,7 @@ impl Shown {
                 (Escape::Ground, 0x1b) => Escape::Esc,
                 (Escape::Ground, 0x08..=0x0a | 0x0d | 0x20..=0x7e | 0x80..=0xff) => {
                     shown = true;
+                    self.count += 1;
                     self.tail.push_back(byte);
                     if self.tail.len() > SHOWN_TAIL {
                         self.tail.pop_front();
@@ -520,10 +523,26 @@ impl Shown {
     /// Whether the last shown bytes are `text`, blanks at the end of either aside (the console
     /// host may move the cursor over trailing blanks instead of writing them).
     fn ends_with(&self, text: &str) -> bool {
-        let text = text.trim_end_matches(' ').as_bytes();
+        self.ends_with_bytes(text.as_bytes())
+    }
+
+    /// [`Shown::ends_with`] for bytes.
+    fn ends_with_bytes(&self, text: &[u8]) -> bool {
+        let text = text.trim_ascii_end();
         let blanks = self.tail.iter().rev().take_while(|&&byte| byte == b' ').count();
         let shown = self.tail.len() - blanks;
         shown >= text.len() && self.tail.iter().take(shown).skip(shown - text.len()).eq(text)
+    }
+
+    /// The last line of what was shown since the count was `since` (at most the bytes kept),
+    /// without blanks at its end.
+    fn line_since(&self, since: u64) -> Vec<u8> {
+        let n = usize::try_from(self.count.saturating_sub(since)).unwrap_or(usize::MAX);
+        let shown: Vec<u8> =
+            self.tail.iter().skip(self.tail.len().saturating_sub(n)).copied().collect();
+        let start =
+            shown.iter().rposition(|&byte| byte == b'\r' || byte == b'\n').map_or(0, |at| at + 1);
+        shown[start..].trim_ascii_end().to_vec()
     }
 }
 

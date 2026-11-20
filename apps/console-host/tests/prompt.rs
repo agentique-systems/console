@@ -50,6 +50,7 @@ tests!(
     an_interrupt_ends_the_program_and_the_shell_keeps_its_state,
     background_output_and_type_ahead,
     a_program_that_reads_after_a_forged_prompt_gets_nothing_typed,
+    forged_start_up_prompts_teach_nothing,
 );
 
 fn main() {
@@ -220,22 +221,32 @@ struct Session {
 
 impl Session {
     fn new(kind: Kind) -> Option<Session> {
+        Session::with(kind, SLOW, "echo ck-startup-output\n")
+    }
+
+    /// A session whose shell's start-up file (Git Bash: `.bash_profile`; PowerShell: its
+    /// profile) holds `startup`, and whose host waits `hello_timeout` for the first prompt.
+    fn with(kind: Kind, hello_timeout: Duration, startup: &str) -> Option<Session> {
         let (program, args) = kind.program()?;
         let dir = private_dir();
         let home = dir.path().join("home");
         let work = dir.path().join("work");
-        for sub in ["AppData\\Roaming", "AppData\\Local", "Documents"] {
+        for sub in ["AppData\\Roaming", "AppData\\Local", "Documents\\PowerShell"] {
             std::fs::create_dir_all(home.join(sub)).expect("home layout");
         }
         std::fs::create_dir_all(&work).expect("work directory");
-        std::fs::write(home.join(".bash_profile"), "echo ck-startup-output\n").expect("profile");
+        let file = match kind {
+            Kind::Pwsh => home.join("Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1"),
+            Kind::Cmd | Kind::GitBash => home.join(".bash_profile"),
+        };
+        std::fs::write(file, startup).expect("start-up file");
         let channel = unique_channel("prompt");
         let kernel_session = KernelSessionId::new();
         let more: Vec<OsString> = vec![
             "--integration-dir".into(),
             dir.path().join("integration").into_os_string(),
             "--hello-timeout-ms".into(),
-            SLOW.as_millis().to_string().into(),
+            hello_timeout.as_millis().to_string().into(),
         ];
         let host = start_host_child_with(
             &dir.path().join("hosts"),
@@ -268,15 +279,21 @@ impl Session {
         }
     }
 
-    /// Connects, launches, and waits for `kernel_hello`.
+    /// Connects, launches, and waits for `kernel_hello` at Prompt level.
     async fn daemon(&self) -> Daemon {
+        let daemon = self.launched().await;
+        assert_eq!(daemon.hello, Some(KernelLevel::Prompt), "{:?}\n{}", self.kind, self.log());
+        daemon
+    }
+
+    /// Connects, launches, and waits for `kernel_hello`, at any level.
+    async fn launched(&self) -> Daemon {
         let identity = common::identity(&self.channel);
         let mut daemon = Daemon::connect(self.kernel_session, &identity, 0, Vec::new())
             .await
             .expect("the daemon connects");
         daemon.launch_level(self.launch()).await.expect("launch");
         wait(self, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
-        assert_eq!(daemon.hello, Some(KernelLevel::Prompt), "{:?}\n{}", self.kind, self.log());
         daemon
     }
 
@@ -396,6 +413,15 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
 
         let utf8 = run_text(&session, &mut daemon, &kind.echo("ck-é-日本")).await;
         assert_eq!(lines(&daemon, utf8), ["ck-é-日本"], "{kind:?}");
+
+        // A typed line wider than the terminal (80 columns): its echo is still found.
+        let long = format!("ck-long-{}", "x".repeat(150));
+        let wide = run_text(&session, &mut daemon, &kind.echo(&long)).await;
+        if lines(&daemon, wide) != [long.as_str()] {
+            evidence(&daemon);
+            panic!("{kind:?}: {:?}\nhost log:\n{}", lines(&daemon, wide), session.log());
+        }
+        assert_eq!(status(&daemon, wide), kind.ok());
 
         // A file with a forged prompt (prompt marker, directory, input marker) between two
         // lines: output like the rest of the file (bash, PowerShell: no nonce; cmd: text
@@ -648,6 +674,64 @@ fn a_program_that_reads_after_a_forged_prompt_gets_nothing_typed(kind: Kind) {
             let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
             assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
         }
+        daemon.conn.send(&HostCommand::Kill).await.expect("kill");
+        wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    note(kind, "done");
+}
+
+/// Review round 2 item 1: start-up output that looks like the shell's prompt (a profile that
+/// prints one, with a nonce) makes the session ready only if it settles. A forged prompt
+/// followed by a question (`read -s -p`, `Read-Host -AsSecureString`) does not: the session
+/// waits for the shell's prompt and, as the question holds it, falls back to Raw level, where
+/// the user answers; nothing is typed into the question. A forged prompt marker alone is
+/// replaced by the shell's own prompt, which counts.
+fn forged_start_up_prompts_teach_nothing(kind: Kind) {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let (then_read, alone) = match kind {
+        Kind::Cmd => {
+            println!("SKIP: cmd /d runs no start-up file");
+            return;
+        }
+        Kind::GitBash => (
+            format!(
+                "printf '\\033]7711;A;0;0;{nonce}\\033\\\\ck-fake$ \\033]7711;B;{nonce}\\033\\\\'\nread -r -s -p 'ck-pass: ' ck_secret\necho\necho ck-answered\n"
+            ),
+            format!("printf '\\033]7711;A;0;0;{nonce}\\033\\\\'\necho ck-after-forged\n"),
+        ),
+        Kind::Pwsh => (
+            format!(
+                "$e = [char]27\n[Console]::Write(\"$e]7711;A;0;0;{nonce}$e\\ck-fake> $e]7711;B;{nonce}$e\\\")\n$null = Read-Host -AsSecureString -Prompt 'ck-pass'\nWrite-Output 'ck-answered'\n"
+            ),
+            format!(
+                "$e = [char]27\n[Console]::Write(\"$e]7711;A;0;0;{nonce}$e\\\")\nWrite-Output 'ck-after-forged'\n"
+            ),
+        ),
+    };
+    let Some(session) = Session::with(kind, Duration::from_secs(4), &then_read) else { return };
+    runtime().block_on(async {
+        let mut daemon = session.launched().await;
+        assert_eq!(daemon.hello, Some(KernelLevel::Raw), "{kind:?}\n{}", session.log());
+        let live = daemon.fallback.expect("a fallback run");
+        wait(&session, &mut daemon, "the fallback run starts", |daemon| {
+            daemon.runs.get(&live).is_some_and(|r| r.started)
+        })
+        .await;
+        let started = daemon.events.iter().filter(|e| matches!(e, HostEvent::RunStarted { .. }));
+        assert_eq!(started.count(), 1, "{kind:?}: only the fallback run");
+        daemon.conn.send(&HostCommand::Kill).await.expect("kill");
+        wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    let Some(session) = Session::with(kind, SLOW, &alone) else { return };
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        let startup = daemon.stream(OutputStream::Startup);
+        assert!(startup.iter().any(|l| l.contains("ck-after-forged")), "{kind:?}: {startup:?}");
+        let one = run_text(&session, &mut daemon, &kind.echo("ck-one")).await;
+        assert_eq!(lines(&daemon, one), ["ck-one"], "{kind:?}");
+        assert_eq!(status(&daemon, one), kind.ok());
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
         daemon.until_closed(SLOW).await.expect("the host ends");

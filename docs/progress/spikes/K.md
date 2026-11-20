@@ -945,9 +945,15 @@ first in every prompt (the status of the line before, empty for cmd; type-ahead 
 dropped), the directory as OSC 9;9, `B;NONCE` last in the prompt, and (Git Bash) `C;NONCE`
 first in `PS0`. NONCE (32 hex digits) is made by the integration for the session and kept where
 no program the shell starts can read it (bash: variables never exported, which `PS1`/`PS0` only
-name, and `A` is made with allexport off; PowerShell: the global state); the host learns it
-from the first prompt and takes no marker without it as a boundary. cmd has none: its `PROMPT`
-is in every program's environment.
+name, made with allexport and xtrace off, also when `SHELLOPTS` turned them on, and `A` made
+the same way; PowerShell: the global state); the host learns it from the first prompt that
+settles and takes no marker without it as a boundary. cmd has none: its `PROMPT` is in every
+program's environment. A PowerShell transcript (often on by Group Policy) records the prompt
+text with `B;NONCE` in it (the prompt function returns it); `A` is written with
+`[Console]::Write` and is not in the transcript, so printing a transcript forges no prompt
+today (a `B` alone is no boundary); a later change that moves `A` into the returned text would
+change that. A program that reads the transcript file learns the nonce, like one that reads the
+shell's variables.
 
 | Shell | How the prompt is marked | Status | Echo of the typed line | Type-ahead |
 |---|---|---|---|---|
@@ -955,10 +961,15 @@ is in every program's environment.
 | Git Bash | `--rcfile prompt.bash`: loads the user's files (login files when asked), `PROMPT_COMMAND` first keeps `$?`, last drops type-ahead and makes `A` and the directory (`cygpath -w`, only after a `cd`); `PS1` starts with `A` and ends with `B`; `PS0` starts with `C`; bracketed paste on; `chcp.com 65001` once | `$?` | everything up to `C`; without `C` (a line bash did not run) only lines that end with the typed text | dropped and counted at the next prompt |
 | PowerShell (kernel did not start) | the kernel wraps the user's `prompt` (no channel, a closed one, or a language mode that forbids the kernel); the prompt text is made before `A` | `$?` and a native program's `$LASTEXITCODE`, as for an end marker | as cmd (PSReadLine draws the line) | dropped and counted, except after a kernel let go of a channel that ended (the session may be at Raw level) |
 
-**Whose prompt, and when to type** (review round 1). A bash or PowerShell prompt counts at its
-`B` with the nonce. A cmd prompt counts once it has *settled*: `B` is the last shown text and
-the terminal shows nothing for 150 ms *(tunable)*; escape sequences (the console host's
-`CSI 6 n`, cursor moves) are not shown text. A run is typed only at a prompt that counts, after
+**Whose prompt, and when to type** (review rounds 1 and 2). A cmd prompt counts once it has
+*settled*: `B` is the last shown text and the terminal shows nothing for 150 ms *(tunable)*;
+escape sequences (the console host's `CSI 6 n`, cursor moves) are not shown text, and the
+prompt's own last line shown again (an in-box ConPTY repaints it on resize) is no other text.
+The first bash or PowerShell prompt counts the same way, and its nonce becomes the session's
+(start-up output that looks like a prompt and is followed by a question teaches nothing; a
+later prompt marker replaces one that has not settled; the wait for the first prompt, with its
+fallback to Raw level, goes on until one counts); later prompts with the nonce count at their
+`B`. A run is typed only at a prompt that counts, after
 150 ms without shown text (after a bash or PowerShell prompt shown text restarts the wait; after
 a cmd prompt only the next prompt does): one bracketed paste and Enter when the shell has
 bracketed paste on (Git Bash), otherwise one line and Enter at a time, the next at the next
@@ -968,8 +979,8 @@ terminal is quiet. What the terminal shows from `A` is held: dropped with the pr
 (bash) or echo (cmd, PowerShell) never came ends `Unknown`. `run_started` when the text is
 typed. A run that waits for the prompt is withdrawn by an interrupt (never typed). A prompt
 marked while a Full-level kernel starts no longer ends that start (a profile can print one); it
-is replayed once the host gives up on the kernel, and a shell with Prompt level to continue at
-gets the hello timeout also without a fallback run.
+is replayed once the host gives up on the kernel (unless text was shown after it), and a shell
+with Prompt level to continue at gets the hello timeout also without a fallback run.
 **Evidence** (EC2 Windows Server 2025, pinned ConPTY, runs `20261120-024009-5dc0`,
 `20261120-025357-9fe9`):
 
@@ -1015,7 +1026,9 @@ gets the hello timeout also without a fallback run.
 **Known differences at Prompt level** (beyond Full level's):
 
 * Boundaries and status are unverified. bash and PowerShell: a program cannot forge a boundary
-  (the nonce), but anything that reads the shell's variables can. cmd: a prompt printed by a
+  (the nonce), but anything that reads the shell's variables can, and start-up output that
+  prints a prompt and then reads without showing text (`read -s` without `-p`) can be taken for
+  the first prompt, like cmd's below. cmd: a prompt printed by a
   program counts if it is the last thing shown before the program reads the terminal without
   showing anything (`set /p x=` without a question) or shows its question only after the quiet
   period: the next run is typed into that program.

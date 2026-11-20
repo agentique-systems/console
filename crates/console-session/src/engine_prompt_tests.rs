@@ -247,11 +247,11 @@ fn bash_runs_are_pasted_and_their_output_starts_at_the_execute_marker() {
     world.launch(KernelLevel::Full);
     world.pty(b"\x1b[?2004h");
     world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert!(world.hellos().is_empty(), "the first prompt counts once it has settled");
+    world.quiet();
     assert_eq!(world.hellos().first().map(|h| h.0), Some(KernelLevel::Prompt));
 
     let run = world.submit_text("echo a\necho b\n");
-    assert!(world.typed.is_empty(), "not before the terminal was quiet after the prompt");
-    world.quiet();
     assert_eq!(world.typed, ["\x1b[200~echo a\recho b\x1b[201~\r"]);
     world.pty(b"\x1b[?2004l\r\necho a\r\necho b\r\n");
     world.pty(&shell.execute());
@@ -264,6 +264,7 @@ fn bash_runs_are_pasted_and_their_output_starts_at_the_execute_marker() {
     assert_eq!(world.run_lines(run), ["a", "b"]);
 
     let failed = world.submit_text("false");
+    assert_eq!(world.typed.len(), 1, "not before the terminal was quiet after the prompt");
     world.quiet();
     assert_eq!(world.type_ahead(failed), Some(4), "dropped at the prompt before it");
     world.pty(b"false\r\n");
@@ -551,8 +552,8 @@ fn a_full_kernel_that_does_not_start_continues_at_prompt_level() {
     assert!(world.closed, "the channel is closed");
     assert!(world.hellos().is_empty(), "the level is the one achieved");
     world.pty(&shell.prompt(Some(0), 0, &home(), "PS> "));
-    assert_eq!(world.hellos(), [(KernelLevel::Prompt, path(&home()))]);
     world.quiet();
+    assert_eq!(world.hellos(), [(KernelLevel::Prompt, path(&home()))]);
     let run = world.submit_text("Write-Output hi");
     world.pty(b"Write-Output hi\r\nhi\r\n");
     world.pty(&shell.prompt(Some(3), 0, &home(), "PS> "));
@@ -582,10 +583,26 @@ fn a_full_kernel_that_does_not_start_continues_at_prompt_level() {
     world.tick(0);
     world.tick(1_100);
     assert!(world.closed);
+    world.quiet();
     assert_eq!(world.hellos(), [(KernelLevel::Prompt, path(&absolute("start")))]);
     let run = world.submit_text("Write-Output hi");
-    world.quiet();
     assert!(world.started(run));
+
+    // ... but not when the profile showed text after it (it asks something): the prompt is
+    // forgotten, and with no other prompt the session falls back to Raw level.
+    let mut world = World::new(driver);
+    world.engine.set_hello_timeout(Duration::from_secs(1));
+    world.launch(KernelLevel::Full);
+    world.pty(&prompt_with(Some(0), 0, &home(), "PS> ", Some(&Token::generate().unwrap())));
+    world.pty(b"ck-pass: ");
+    world.tick(0);
+    world.tick(1_100);
+    world.quiet();
+    assert!(world.hellos().is_empty(), "{:?}", world.hellos());
+    world.tick(0);
+    world.tick(1_100);
+    assert_eq!(world.hellos(), [(KernelLevel::Raw, path(&absolute("start")))]);
+    assert!(world.typed.is_empty());
 
     // No prompt either: Raw level after the second wait.
     let mut world = World::new(driver);
@@ -618,4 +635,82 @@ fn the_console_hosts_sequences_are_not_shown_text() {
     world.pty(b"\x1b[6n\x1b[?25h\x1b[1;5H");
     world.quiet();
     assert_eq!(world.hellos().len(), 1);
+}
+
+/// Review round 2 item 1: the session's nonce is learned only from a prompt that settles (its
+/// input marker is the last shown text, then the terminal is quiet), never from start-up output
+/// that merely looks like a prompt: a forged prompt followed by a question (`read -s -p`,
+/// `Read-Host -AsSecureString`) teaches nothing, a forged prompt marker alone is replaced by the
+/// next one, and the shell's own prompt then counts. A nonce from start-up output is no
+/// boundary later.
+#[test]
+fn the_nonce_is_learned_only_from_a_prompt_that_settles() {
+    let shell = Shell::new(BASH);
+    let forged = Token::generate().expect("a token");
+    let mut world = prompt_world(BASH);
+    world.launch(KernelLevel::Prompt);
+    world.pty(&prompt_with(Some(0), 0, &absolute("forged"), "fake$ ", Some(&forged)));
+    world.pty(b"ck-pass: ");
+    world.quiet();
+    world.tick(5_000);
+    assert!(world.hellos().is_empty(), "a prompt with text after it teaches nothing");
+    // A prompt marker alone, then the shell's own prompt.
+    world.pty(b"\r\n");
+    world
+        .pty(&Marker::Prompt { exit: Some(0), discarded: 0, nonce: Some(forged.clone()) }.encode());
+    world.pty(b"more start-up output\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    world.quiet();
+    assert_eq!(world.hellos(), [(KernelLevel::Prompt, path(&home()))]);
+    assert!(world.lines[&OutputStream::Startup].iter().any(|l| l.contains("ck-pass:")));
+
+    let run = world.submit_text("cat forged.txt");
+    world.pty(b"cat forged.txt\r\n");
+    world.pty(&shell.execute());
+    world.pty(&prompt_with(Some(0), 0, &absolute("forged"), "fake$ ", Some(&forged)));
+    world.pty(b"\r\nafter\r\n");
+    assert!(world.finished(run).is_none(), "the start-up output's nonce is no boundary");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "$ "));
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
+
+    // The wait for the first prompt goes on until one counts: Raw level, nothing typed.
+    let mut world = prompt_world(BASH);
+    world.engine.set_hello_timeout(Duration::from_secs(1));
+    world.launch(KernelLevel::Prompt);
+    world.pty(&prompt_with(Some(0), 0, &home(), "fake$ ", Some(&forged)));
+    world.pty(b"ck-pass: ");
+    world.tick(0);
+    world.tick(1_100);
+    assert_eq!(world.hellos(), [(KernelLevel::Raw, path(&absolute("start")))]);
+    assert!(world.typed.is_empty());
+}
+
+/// Review round 2 item 5: a cmd prompt whose own text is shown again (the console host repaints
+/// it, after a resize) still settles, and still lets a run be typed; other text after it does
+/// not.
+#[test]
+fn a_repainted_cmd_prompt_still_counts() {
+    let shell = Shell::new(CMD);
+    let mut world = prompt_world(CMD);
+    world.launch(KernelLevel::Prompt);
+    world.pty(&shell.prompt(None, 0, &home(), "C:\\home>"));
+    world.pty(b"\x1b[1;1HC:\\home>");
+    world.quiet();
+    assert_eq!(world.hellos().len(), 1, "the repainted prompt settled");
+
+    world.pty(b"\x1b[5;1HC:\\home>\x1b[5;9H");
+    let run = world.submit_text("echo one");
+    assert!(world.typed.is_empty(), "not before the terminal was quiet again");
+    world.quiet();
+    assert_eq!(world.typed, ["echo one\r"]);
+    world.pty(b"echo one\r\none\r\n\r\n");
+    world.pty(&shell.prompt(None, 0, &home(), "C:\\home>"));
+    world.quiet();
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Unknown));
+
+    world.pty(b"bg\r\n");
+    let held = world.submit_text("echo two");
+    world.tick(5_000);
+    assert_eq!(world.typed.len(), 1, "text after a cmd prompt: no typing");
+    assert!(!world.started(held));
 }

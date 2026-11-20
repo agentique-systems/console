@@ -192,8 +192,9 @@ pub(super) struct Full {
     rebind: bool,
     /// The shell's prompt markers when the kernel cannot run (see [`KernelChannel::prompt`]).
     prompt: Option<PromptMarkers>,
-    /// The last prompt the shell marked while the kernel was starting: its prompt marker and,
-    /// once it came, its input marker (see [`Engine::full_marker`]).
+    /// The last prompt the shell marked while the kernel was starting, while nothing was shown
+    /// after it: its prompt marker and, once it came, its input marker (see
+    /// [`Engine::full_marker`]).
     prompt_seen: Vec<Marker>,
     phase: Phase,
     /// The `hello` message, with the kernel's process id if it gave one.
@@ -378,6 +379,14 @@ impl Full {
     /// A run's end marker arrived and its `finished` has not.
     fn awaiting_finished(&self) -> bool {
         self.run.as_ref().is_some_and(|run| run.end.is_some() && run.finished.is_none())
+    }
+
+    /// Text was shown: a prompt marked while the kernel starts is no prompt once text follows
+    /// its input marker (a profile that printed one, then asks something), so it is not kept.
+    pub(super) fn text_shown(&mut self) {
+        if self.prompt_seen.len() > 1 {
+            self.prompt_seen.clear();
+        }
     }
 
     /// The shell's prompt markers, for a kernel that has not started and whose shell continues
