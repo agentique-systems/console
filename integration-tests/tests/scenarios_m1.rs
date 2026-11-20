@@ -18,7 +18,7 @@ use anyhow::{Context, anyhow, bail, ensure};
 use console_client::Client;
 use console_domain::document::CellKind;
 use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
-use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState};
+use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState, TerminalSize};
 use console_domain::run::RunStatus;
 use console_domain::workspace::Surface;
 use console_integration_tests::follower::{Follower, ctrl, type_text};
@@ -41,6 +41,7 @@ fn main() {
         ("scenario_f_interrupt_ends_the_program_and_keeps_the_kernel_state", f_interrupt),
         ("scenario_f_ctrl_c_in_the_live_cell_shows_interrupted", f_ctrl_c_key),
         ("scenario_g_background_output_lands_in_its_own_cell", g_background_output),
+        ("scenario_g_fifty_git_bash_runs_back_to_back", g_fifty_runs_back_to_back),
     ];
     runner::main(scenarios)
 }
@@ -478,18 +479,28 @@ fn git_bash_launch() -> Option<console_domain::kernel::LaunchSpec> {
     (profile.launch.level == KernelLevel::Prompt).then_some(profile.launch)
 }
 
-/// Scenario G (spec §18, F-009): in Git Bash `(sleep 2; echo done) &` finishes its cell at once,
-/// and two seconds later "done" lands in a background-output cell, not inside any command cell.
-fn g_background_output() -> anyhow::Result<()> {
+/// What a Git Bash scenario knows of its notebook.
+struct GitBash {
+    document: DocumentId,
+    kernel: KernelSessionId,
+}
+
+/// Runs `body` against a fresh daemon with a seeded Git Bash notebook whose kernel is idle at
+/// Prompt level, with a follower subscribed to its document. Afterwards the kernel and the
+/// daemon are ended and no session host may be left. `SKIP` off Windows and without Git Bash.
+fn with_git_bash(
+    tag: &str,
+    body: impl FnOnce(&mut Follower, &GitBash) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     if !cfg!(windows) {
-        println!("SKIP: scenario G: Git Bash is a Windows shell");
+        println!("SKIP: {tag}: Git Bash is a Windows shell");
         return Ok(());
     }
     let Some(launch) = git_bash_launch() else {
-        println!("SKIP: scenario G: this build has no Prompt-level Git Bash kernel");
+        println!("SKIP: {tag}: this build has no Prompt-level Git Bash kernel");
         return Ok(());
     };
-    let mut harness = DaemonHarness::without_daemon("sceng")?;
+    let mut harness = DaemonHarness::without_daemon(tag)?;
     let hosts = HostsGuard::new(&harness);
     let result = (|| -> anyhow::Result<()> {
         let seeded = seed(&harness, launch)?;
@@ -504,15 +515,59 @@ fn g_background_output() -> anyhow::Result<()> {
             ready.is_some()
         });
         let ready = ready.context("the kernel is listed")?;
-        if host_refused(&harness, &ready, "scenario_g")? {
+        if host_refused(&harness, &ready, tag)? {
             drop(client);
             return harness.stop();
         }
         ensure!(ready.state == KernelState::Idle, "the kernel is {:?}", ready.state);
+        ensure!(ready.level == KernelLevel::Prompt, "Git Bash is at {:?}", ready.level);
         let mut follower = Follower::new(harness.client(ClientKind::Gui)?);
         follower.subscribe(seeded.document)?;
+        let notebook = GitBash { document: seeded.document, kernel: info.id };
+        let outcome = body(&mut follower, &notebook);
+        let end = Request::EndKernel(pb::EndKernel { kernel_session: info.id.to_wire() });
+        let _ = client.request(end);
+        drop((client, follower));
+        let _ = harness.stop();
+        outcome
+    })();
+    let log = harness.log_tail();
+    if harness.daemon_running() {
+        let _ = harness.kill_daemon();
+    }
+    let left = hosts.end_all();
+    result.map_err(|error| anyhow!("{error:#}\n{log}"))?;
+    ensure!(left == 0, "{left} session host(s) were left running\n{log}");
+    Ok(())
+}
+
+/// The background-output (`Output`) cells of the follower's document, with their lines.
+fn background_cells(follower: &Follower) -> anyhow::Result<Vec<Vec<String>>> {
+    let cells: Vec<_> = follower
+        .document()?
+        .cells()
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Output(_)))
+        .map(|c| c.id)
+        .collect();
+    let mut all = Vec::new();
+    for cell in cells {
+        let page = follower.client().fetch_output(
+            console_domain::output::OutputSource::Cell(cell),
+            0,
+            0,
+        )?;
+        all.push(page.lines.iter().map(|l| l.text.text().to_owned()).collect());
+    }
+    Ok(all)
+}
+
+/// Scenario G (spec §18, F-009): in Git Bash `(sleep 2; echo done) &` finishes its cell at once,
+/// and two seconds later "done" lands in a background-output cell, not inside any command cell.
+fn g_background_output() -> anyhow::Result<()> {
+    with_git_bash("sceng", |follower, notebook| {
         let began = Instant::now();
-        let run = submit(&follower, seeded.document, "(sleep 2; echo done) &")?;
+        let run = submit(follower, notebook.document, "(sleep 2; echo done) &")?;
         let finished = follower.finished(run, RUN)?;
         let took = began.elapsed();
         ensure!(
@@ -534,35 +589,68 @@ fn g_background_output() -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !found && Instant::now() < deadline {
             follower.pump(Duration::from_millis(300));
-            let cells: Vec<_> = follower
-                .document()?
-                .cells()
-                .iter()
-                .filter(|c| matches!(c.kind, CellKind::Output(_)))
-                .map(|c| c.id)
-                .collect();
-            for cell in cells {
-                let page = follower.client().fetch_output(
-                    console_domain::output::OutputSource::Cell(cell),
-                    0,
-                    0,
-                )?;
-                found |= page.lines.iter().any(|l| l.text.text().contains("done"));
-            }
+            found = background_cells(follower)?.iter().flatten().any(|l| l.contains("done"));
         }
         ensure!(found, "\"done\" arrived in a background-output cell");
-        let end = Request::EndKernel(pb::EndKernel { kernel_session: info.id.to_wire() });
-        let _ = client.request(end);
-        drop((client, follower));
-        let _ = harness.stop();
         Ok(())
-    })();
-    let log = harness.log_tail();
-    if harness.daemon_running() {
-        let _ = harness.kill_daemon();
-    }
-    let left = hosts.end_all();
-    result.map_err(|error| anyhow!("{error:#}\n{log}"))?;
-    ensure!(left == 0, "{left} session host(s) were left running\n{log}");
-    Ok(())
+    })
+}
+
+/// Spec §4.2, §4.5 rule 2, §5.5: fifty Git Bash commands back to back, as a person types them
+/// one after another, some right after the window gave the terminal a new size (spec §7.6):
+/// every one reaches bash as typed (bracketed paste only into a prompt that turned it on, never
+/// a stray `[200~`), succeeds, and has exactly its own output; no prompt becomes background
+/// output; and a real background job (`(sleep 1; echo done) &`) still gets a cell of its own
+/// with exactly its line.
+fn g_fifty_runs_back_to_back() -> anyhow::Result<()> {
+    with_git_bash("scengf", |follower, notebook| {
+        let sizes = [TerminalSize::new(60, 20)?, TerminalSize::new(100, 30)?];
+        for n in 1..=50u32 {
+            if n % 5 == 0 {
+                let size = sizes[(n as usize / 5) % 2];
+                follower.client().resize(notebook.kernel, size, true)?;
+            }
+            let text = format!("echo ck-run-{n}");
+            let run = submit(follower, notebook.document, &text)?;
+            let finished = follower.finished(run, RUN)?;
+            let output = trimmed(&follower.output(run)?.join("\n"));
+            ensure!(
+                finished.status == RunStatus::Succeeded && output == [format!("ck-run-{n}")],
+                "run {n} ({text:?}): {:?} with {output:?}",
+                finished.status
+            );
+        }
+        follower.pump(Duration::from_millis(1500));
+        let stray = background_cells(follower)?;
+        ensure!(stray.is_empty(), "no prompt becomes background output: {stray:?}");
+
+        let run = submit(follower, notebook.document, "(sleep 1; echo done) &")?;
+        let finished = follower.finished(run, RUN)?;
+        ensure!(finished.status == RunStatus::Succeeded, "{:?}", finished.status);
+        let mut cells = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while cells.is_empty() && Instant::now() < deadline {
+            follower.pump(Duration::from_millis(300));
+            cells = background_cells(follower)?;
+        }
+        follower.pump(Duration::from_millis(1500));
+        let after = run_to_end_in(follower, notebook.document, "echo ck-after")?;
+        ensure!(after == ["ck-after"], "{after:?}");
+        let cells: Vec<Vec<String>> =
+            background_cells(follower)?.iter().map(|lines| trimmed(&lines.join("\n"))).collect();
+        ensure!(cells == [vec!["done".to_owned()]], "one background cell with \"done\": {cells:?}");
+        Ok(())
+    })
+}
+
+/// Submits `text` to `document`, waits for it to succeed, and returns its trimmed output.
+fn run_to_end_in(
+    follower: &mut Follower,
+    document: DocumentId,
+    text: &str,
+) -> anyhow::Result<Vec<String>> {
+    let run = submit(follower, document, text)?;
+    let finished = follower.finished(run, RUN)?;
+    ensure!(finished.status == RunStatus::Succeeded, "{text:?}: {:?}", finished.status);
+    Ok(trimmed(&follower.output(run)?.join("\n")))
 }

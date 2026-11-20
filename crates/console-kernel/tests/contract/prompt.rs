@@ -511,3 +511,113 @@ fn powershell_marks_its_prompt_without_a_channel() {
         drop(session);
     }
 }
+
+/// Diagnostics: Git Bash takes back-to-back pastes typed the way the session host types them
+/// (after `B` and 150 ms without output), and the same with a resize of the terminal around the
+/// typing (a window that lays itself out). Prints what each way of typing did.
+#[test]
+fn git_bash_takes_back_to_back_pastes() {
+    if !windows() {
+        eprintln!("SKIP: Git Bash is Windows only");
+        return;
+    }
+    let bash = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
+    if !bash.is_file() {
+        eprintln!("SKIP: Git Bash is not installed on this machine");
+        return;
+    }
+    let Some((session, first)) = Session::start(&bash, &["--login", "-i"], &|_| {}) else {
+        return;
+    };
+    let quiet = |period: Duration| {
+        let mut len = session.bytes().len();
+        let mut since = Instant::now();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while since.elapsed() < period && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+            let now = session.bytes().len();
+            if now != len {
+                len = now;
+                since = Instant::now();
+            }
+        }
+    };
+    let paste = |text: &str| format!("\x1b[200~{text}\x1b[201~\r").into_bytes();
+    let (_, version) = session.run(&first, &paste("uname -r; echo \"$BASH_VERSION\""));
+    eprintln!("EVIDENCE msys runtime and bash: {}", visible(&version));
+    let mut prompt = session.prompt(first.input, TIMEOUT);
+    let mut n = 0u32;
+    let mut wide = true;
+    for mode in ["quiet", "at-b", "resize-then-quiet", "resize-then-type", "type-then-resize"] {
+        let (mut failed, mut shown_after_b, mut no_2004) = (0, 0, 0);
+        for i in 0..20u32 {
+            n += 1;
+            let resize = |wide: &mut bool| {
+                *wide = !*wide;
+                let cols = if *wide { 100 } else { 60 };
+                session.pty.resize(PtySize::new(cols, 30)).expect("resize");
+            };
+            match mode {
+                "quiet" | "type-then-resize" => quiet(Duration::from_millis(150)),
+                "resize-then-quiet" => {
+                    resize(&mut wide);
+                    quiet(Duration::from_millis(150));
+                }
+                "resize-then-type" => {
+                    resize(&mut wide);
+                    std::thread::sleep(Duration::from_millis(u64::from(i % 5) * 5));
+                }
+                _ => {}
+            }
+            let typed_at = session.bytes().len();
+            let after_b = session.bytes()[prompt.input..typed_at].to_vec();
+            if !visible(&after_b).trim().is_empty() {
+                shown_after_b += 1;
+                if shown_after_b <= 2 {
+                    eprintln!(
+                        "EVIDENCE {mode} shown after B before typing: {}",
+                        printable(&after_b)
+                    );
+                }
+            }
+            session.type_bytes(&paste(&format!("echo ck-{n}")));
+            if mode == "type-then-resize" {
+                std::thread::sleep(Duration::from_millis(u64::from(i % 5)));
+                resize(&mut wide);
+            }
+            let next = session.prompt(prompt.input, TIMEOUT);
+            let bytes = session.bytes();
+            let text = visible(&bytes[prompt.input..next.at]);
+            let ok = next.exit == Some(0)
+                && !text.contains("[200~")
+                && !text.contains("not found")
+                && text.lines().any(|line| line.trim() == format!("ck-{n}"));
+            if find(&bytes[prompt.input..next.input], b"\x1b[?2004h").is_none() {
+                no_2004 += 1;
+            }
+            if !ok {
+                failed += 1;
+                if failed <= 2 {
+                    eprintln!(
+                        "EVIDENCE {mode} run {n} failed (exit {:?}): {}",
+                        next.exit,
+                        printable(&bytes[prompt.input..next.input])
+                    );
+                }
+            } else if i == 0 {
+                eprintln!(
+                    "EVIDENCE {mode} run {n}: {}",
+                    printable(&bytes[prompt.input..next.input])
+                );
+            }
+            prompt = next;
+        }
+        eprintln!(
+            "MEASURE pastes_{mode} failed {failed}/20, text shown after B {shown_after_b}/20, \
+             no 2004h before the next B {no_2004}/20"
+        );
+    }
+    quiet(Duration::from_millis(500));
+    let bytes = session.bytes();
+    eprintln!("EVIDENCE after the last prompt: {}", printable(&bytes[prompt.input..]));
+}
