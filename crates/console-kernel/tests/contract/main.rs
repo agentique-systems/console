@@ -38,6 +38,7 @@ macro_rules! contract {
                 completion_through_the_shells_system,
                 history,
                 psreadline_history_gets_every_run,
+                psreadline_history_lock_is_psreadlines_own,
                 background_output_belongs_to_no_run,
                 multi_line_commands,
                 nothing_secret_in_environments_or_command_lines,

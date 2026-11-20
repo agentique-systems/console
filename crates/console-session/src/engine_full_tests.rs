@@ -173,7 +173,10 @@ impl World {
         self.send(&HostCommand::Launch { launch, size, raw_run: None });
     }
 
-    fn pump(&mut self) {
+    /// Performs the engine's actions and takes its messages until there are none; whether there
+    /// were any.
+    fn pump(&mut self) -> bool {
+        let mut any = false;
         loop {
             let mut moved = false;
             while let Some(action) = self.engine.poll_action() {
@@ -185,8 +188,9 @@ impl World {
                 self.take(&frame);
             }
             if !moved {
-                return;
+                return any;
             }
+            any = true;
         }
     }
 
@@ -277,23 +281,32 @@ impl World {
     fn pty(&mut self, bytes: &[u8]) {
         assert!(self.engine.wants_pty_output(), "the engine takes no output now");
         assert_eq!(self.engine.pty_output(bytes, self.at()), bytes.len());
-        // The driver ticks right after it fed bytes.
-        self.engine.tick(Duration::from_millis(self.now));
-        self.pump();
+        self.settle();
     }
 
     /// One kernel-channel line.
     fn line(&mut self, message: &ShellMessage) {
         let line = message.encode().unwrap();
         self.engine.channel_line(Ok(line.trim_end_matches('\n').as_bytes().to_vec()));
-        self.pump();
+        self.settle();
     }
 
     fn tick(&mut self, ms: u64) {
         self.now += ms;
         self.wall += ms;
-        self.engine.tick(Duration::from_millis(self.now));
-        self.pump();
+        self.settle();
+    }
+
+    /// The driver's loop at one moment: it ticks after every event and after it sent what the
+    /// engine produced, until nothing moves (output that waited for the budget is taken now).
+    fn settle(&mut self) {
+        for _ in 0..100 {
+            self.engine.tick(Duration::from_millis(self.now));
+            if !self.pump() {
+                return;
+            }
+        }
+        panic!("the engine does not settle");
     }
 
     /// The token of `init`.

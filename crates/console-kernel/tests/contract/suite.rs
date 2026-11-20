@@ -327,10 +327,19 @@ pub fn psreadline_history_gets_every_run(shell: &Shell, backend: &PtyBackend) {
     };
     let mut kernel =
         Kernel::start(shell, backend, &Options { setup: &setup, ..Options::default() });
-    let loaded =
-        kernel.run("if (Get-Module PSReadLine) { 'ck-psrl-loaded' } else { 'ck-psrl-absent' }");
-    if loaded.text().contains("ck-psrl-absent") {
+    let loaded = kernel.run(
+        "if (Get-Module PSReadLine) { 'ck-psrl=' + (Get-Module PSReadLine).Version } else { 'ck-psrl=absent' }",
+    );
+    let version = value_after(&loaded.text(), "ck-psrl=").expect("an answer");
+    if version == "absent" {
         eprintln!("SKIP {kind:?}: PSReadLine is not loaded in this session");
+        return;
+    }
+    let file = kernel.home().join("ck-psreadline-history.txt");
+    if !psreadline_appends(&version) {
+        // Another version: the runs stay in the session history only.
+        kernel.run("Write-Output 'ck-hist-one'");
+        assert!(!file.exists(), "PSReadLine {version}: nothing appended");
         return;
     }
     // PSReadLine 2.2 and later keep a line that looks like it holds a secret in memory only
@@ -344,11 +353,10 @@ pub fn psreadline_history_gets_every_run(shell: &Shell, backend: &PtyBackend) {
     kernel.run("Write-Output 'ck-hist-two';\nWrite-Output 'ck-hist-three'");
     kernel.run("Write-Output 'ck-hist-password=x'");
     kernel.send(&HostMessage::AddHistory { text: "Write-Output 'ck-hist-added'".into() });
-    let file = kernel.home().join("ck-psreadline-history.txt");
     let content = std::fs::read_to_string(&file).unwrap_or_default().replace("\r\n", "\n");
     let lines: Vec<&str> = content.lines().collect();
     let mut expected = vec![
-        "if (Get-Module PSReadLine) { 'ck-psrl-loaded' } else { 'ck-psrl-absent' }",
+        "if (Get-Module PSReadLine) { 'ck-psrl=' + (Get-Module PSReadLine).Version } else { 'ck-psrl=absent' }",
         "if ((PSReadLine\\Get-PSReadLineOption).AddToHistoryHandler) { 'ck-handler-yes' } else { 'ck-handler-no' }",
         "Write-Output 'ck-hist-one'",
         "Write-Output 'ck-hist-two';`",
@@ -363,6 +371,130 @@ pub fn psreadline_history_gets_every_run(shell: &Shell, backend: &PtyBackend) {
     let content = std::fs::read_to_string(&file).unwrap_or_default();
     assert!(content.contains("Write-Output 'ck-hist-added'"), "{content:?}");
     assert!(content.contains("Write-Output 'ck-hist-last'"), "{content:?}");
+}
+
+/// The value after `key` in `text`, up to the first character that is not a letter, digit,
+/// dot, or underscore.
+fn value_after(text: &str, key: &str) -> Option<String> {
+    let at = text.find(key)? + key.len();
+    let value: String = text[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+        .collect();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Whether the kernel appends to the history file of this PSReadLine version (kernel.ps1:
+/// the versions whose lock this suite compares with PSReadLine's own).
+fn psreadline_appends(version: &str) -> bool {
+    ["2.0.", "2.3.", "2.4."].iter().any(|minor| version.starts_with(minor))
+}
+
+/// Waits until `path` exists.
+fn wait_for_file(path: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{what}: {} did not appear", path.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// K.md "History": the kernel appends to PSReadLine's history file only under PSReadLine's own
+/// lock. Its name as PSReadLine computes it (test-only reflection on PSReadLine's private
+/// `GetHistorySaveFileMutexName`) is the kernel's; while another process of the session holds
+/// it, the kernel skips the line instead of writing beside PSReadLine, and the file stays
+/// whole. The append is only for PSReadLine 2.0 and 2.3, the versions checked here; with
+/// another one the file gets nothing.
+pub fn psreadline_history_lock_is_psreadlines_own(shell: &Shell, backend: &PtyBackend) {
+    if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
+        return;
+    }
+    let kind = shell.kind;
+    let setup = move |home: &Path| {
+        let profile = crate::harness::powershell_profile(kind, home);
+        std::fs::create_dir_all(profile.parent().expect("a profile directory")).expect("dir");
+        let file = home.join("ck-psreadline-history.txt");
+        std::fs::write(
+            &profile,
+            format!(
+                "if (Get-Module PSReadLine) {{ Set-PSReadLineOption -HistorySavePath '{}' }}\n",
+                file.display()
+            ),
+        )
+        .expect("profile");
+        // Holds a mutex until a file appears (at most a minute).
+        let holder = [
+            "param([string]$Name, [string]$Dir)",
+            "$m = [System.Threading.Mutex]::new($false, $Name)",
+            "[void]$m.WaitOne()",
+            "[System.IO.File]::WriteAllText([System.IO.Path]::Combine($Dir, 'held'), 'held')",
+            "$release = [System.IO.Path]::Combine($Dir, 'release')",
+            "$deadline = [DateTime]::UtcNow.AddSeconds(60)",
+            "while (-not [System.IO.File]::Exists($release) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }",
+            "$m.ReleaseMutex()",
+            "$m.Dispose()",
+            "[System.IO.File]::WriteAllText([System.IO.Path]::Combine($Dir, 'released'), 'released')",
+        ];
+        std::fs::write(home.join("ck-holder.ps1"), holder.join("\n") + "\n").expect("holder");
+    };
+    let mut kernel =
+        Kernel::start(shell, backend, &Options { setup: &setup, ..Options::default() });
+    let version = kernel.run(
+        "if (Get-Module PSReadLine) { 'ck-v=' + (Get-Module PSReadLine).Version } else { 'ck-v=none' }",
+    );
+    let version = value_after(&version.text(), "ck-v=").expect("an answer");
+    if version == "none" {
+        eprintln!("SKIP {kind:?}: PSReadLine is not loaded in this session");
+        return;
+    }
+    eprintln!("MEASURE psreadline_version_{kind:?} {version}");
+    let file = kernel.home().join("ck-psreadline-history.txt");
+    let read =
+        |file: &Path| std::fs::read_to_string(file).unwrap_or_default().replace("\r\n", "\n");
+    let own = kernel.run(
+        "$t = [Microsoft.PowerShell.PSConsoleReadLine]; $s = $t.GetField('_singleton', [Reflection.BindingFlags]'NonPublic,Static').GetValue($null); 'ck-own=' + $t.GetMethod('GetHistorySaveFileMutexName', [Reflection.BindingFlags]'NonPublic,Instance').Invoke($s, $null)",
+    );
+    let own = value_after(&own.text(), "ck-own=").expect("PSReadLine's own lock name");
+    let ours = kernel.run(
+        "'ck-ours=' + (& $global:__ConsoleKernel.HistoryMutexName ([Microsoft.PowerShell.PSConsoleReadLine]::GetOptions().HistorySavePath))",
+    );
+    let ours = value_after(&ours.text(), "ck-ours=").expect("the kernel's lock name");
+    assert_eq!(ours, own, "PSReadLine {version}");
+    assert!(own.starts_with("PSReadLineHistoryFile_"), "{own}");
+    if !psreadline_appends(&version) {
+        kernel.run("Write-Output 'ck-hist-unchecked'");
+        assert!(!read(&file).contains("ck-hist-unchecked"), "PSReadLine {version}: no append");
+        return;
+    }
+
+    // Another process of the session holds the lock: the kernel skips the line.
+    let dir = kernel.home().join("ck-lock");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let holder = kernel.home().join("ck-holder.ps1");
+    kernel.run(&format!(
+        "Start-Process -NoNewWindow -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoLogo', '-NonInteractive', '-File', '\"{}\"', '{own}', '\"{}\"')",
+        holder.display(),
+        dir.display()
+    ));
+    wait_for_file(&dir.join("held"), "the lock is held");
+    kernel.run("Write-Output 'ck-hist-while-held'");
+    assert!(!read(&file).contains("ck-hist-while-held"), "skipped while held: {:?}", read(&file));
+    std::fs::write(dir.join("release"), "release").expect("release");
+    wait_for_file(&dir.join("released"), "the lock is released");
+    kernel.run("Write-Output 'ck-hist-after'");
+    let content = read(&file);
+    assert!(content.contains("Write-Output 'ck-hist-after'"), "{content:?}");
+    // Every line is a whole command the kernel ran.
+    for line in content.lines() {
+        assert!(
+            line.starts_with("if (Get-Module")
+                || line.starts_with("$t = ")
+                || line.starts_with("'ck-ours=")
+                || line.starts_with("Start-Process ")
+                || line == "Write-Output 'ck-hist-after'",
+            "{line:?} in {content:?}"
+        );
+    }
 }
 
 /// Spec §4.5 rule 2, Scenario G: output of a background program while no run is in progress

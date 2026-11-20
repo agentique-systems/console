@@ -28,7 +28,10 @@
 # its AddToHistory fails. So the kernel adds each run through AddToHistory once that works, and
 # otherwise appends it to PSReadLine's history file as PSReadLine would: its file format, its
 # file lock (a named mutex), and its settings (save style, the handler that keeps sensitive
-# lines in memory only, no duplicates).
+# lines in memory only, no duplicates). The append is only for the PSReadLine versions whose
+# lock name and format the contract tests compare with PSReadLine's own (2.0, 2.3, 2.4); with
+# another version the line stays in the session history. A session from which the user removed
+# PSReadLine is left without it.
 #
 # When the channel ends (the host gave up waiting for the kernel and the session runs at Raw
 # level, spec 4.2), the kernel gives the terminal back to PowerShell: its own read step
@@ -113,11 +116,30 @@
         try { $global:__ConsoleKernel.Writer.WriteLine($Line) } catch { }
     }
 
-    # Adds a line to PSReadLine's history (see History at the top), if PSReadLine is loaded.
+    # The name of PSReadLine's lock of the history file at Path: a mutex named after the
+    # FNV-1a hash of the path (lower case on Windows), each character hashed as its low byte,
+    # then its high byte (PSReadLine 2.0 to 2.3, GetHistorySaveFileMutexName).
+    $k.HistoryMutexName = {
+        param([string]$Path)
+        $key = $Path
+        if ([System.IO.Path]::DirectorySeparatorChar -eq [char]92) { $key = $Path.ToLower() }
+        $prime = [uint64]16777619
+        $span = [uint64]4294967296
+        $hash = [uint64]2166136261
+        foreach ($c in $key.ToCharArray()) {
+            $hash = (($hash -bxor [uint64]([int]$c -band 255)) * $prime) % $span
+            $hash = (($hash -bxor [uint64]([int]$c -shr 8)) * $prime) % $span
+        }
+        'PSReadLineHistoryFile_' + [string]$hash
+    }
+
+    # Adds a line to PSReadLine's history (see History at the top), if the session has
+    # PSReadLine loaded; a module the user removed is never loaded again.
     $k.ReadLineHistory = {
         param([string]$Text)
         $st = $global:__ConsoleKernel
-        if (-not ('Microsoft.PowerShell.PSConsoleReadLine' -as [type])) { return }
+        $module = @(Microsoft.PowerShell.Core\Get-Module -Name PSReadLine)
+        if ($module.Count -eq 0) { return }
         $lf = [string][char]10
         $line = $Text.Replace([string][char]13 + $lf, $lf)
         try {
@@ -125,8 +147,12 @@
             [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory($line)
             return
         } catch { }
+        # Only versions whose lock and file format were checked against PSReadLine itself;
+        # otherwise the line stays in the session history.
+        $v = $module[0].Version
+        if (-not ($v.Major -eq 2 -and (@(0, 3, 4) -contains $v.Minor))) { return }
         try {
-            $o = PSReadLine\Get-PSReadLineOption
+            $o = [Microsoft.PowerShell.PSConsoleReadLine]::GetOptions()
             if ([string]$o.HistorySaveStyle -cne 'SaveIncrementally') { return }
             if ([string]::IsNullOrWhiteSpace($line)) { return }
             if ($o.HistoryNoDuplicates -and $line -ceq $st.LastSaved) { return }
@@ -141,18 +167,8 @@
             }
             if ($option -cne 'MemoryAndFile') { return }
             $path = [string]$o.HistorySavePath
-            # PSReadLine's lock: a mutex named after the FNV-1a hash of the path (lower case on
-            # Windows), each character hashed as its low byte, then its high byte.
-            $key = $path
-            if ([System.IO.Path]::DirectorySeparatorChar -eq [char]92) { $key = $path.ToLower() }
-            $prime = [uint64]16777619
-            $span = [uint64]4294967296
-            $hash = [uint64]2166136261
-            foreach ($c in $key.ToCharArray()) {
-                $hash = (($hash -bxor [uint64]([int]$c -band 255)) * $prime) % $span
-                $hash = (($hash -bxor [uint64]([int]$c -shr 8)) * $prime) % $span
-            }
-            $mutex = [System.Threading.Mutex]::new($false, 'PSReadLineHistoryFile_' + [string]$hash)
+            # PSReadLine's own lock; while another process holds it, the line is skipped.
+            $mutex = [System.Threading.Mutex]::new($false, (& $st.HistoryMutexName $path))
             try {
                 $owned = $false
                 try { $owned = $mutex.WaitOne(100) } catch [System.Threading.AbandonedMutexException] { $owned = $true }

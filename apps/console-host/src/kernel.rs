@@ -30,7 +30,7 @@ use std::ffi::OsString;
 use std::io::{BufReader, PipeReader, PipeWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use console_domain::ExitStatus;
@@ -122,6 +122,8 @@ struct Channel {
     /// The number of the newest channel.
     generation: u64,
     lines: mpsc::Sender<ChannelEvent>,
+    /// The host closed the channel: its readers end.
+    closed: Arc<AtomicBool>,
 }
 
 /// A running kernel.
@@ -401,9 +403,11 @@ pub fn spawn(
             .name("channel-write".into())
             .spawn(move || channel_write_loop(Some(to_shell), &inbox));
         let limit = rebind.then_some(FIRST_CHANNEL_LINES);
-        let read = start_channel_reader(from_shell, 0, limit, lines.clone());
+        let closed = Arc::new(AtomicBool::new(false));
+        let reader = Reader { generation: 0, limit, lines: lines.clone(), closed: closed.clone() };
+        let read = start_channel_reader(from_shell, reader);
         started = started.and(write.map(drop)).and(read);
-        channel = Some(Channel { writer: jobs, next: None, generation: 0, lines });
+        channel = Some(Channel { writer: jobs, next: None, generation: 0, lines, closed });
     }
     if let Err(error) = started {
         tracing::error!(%error, "a thread of the kernel could not be started");
@@ -534,17 +538,34 @@ fn channel_write_loop(mut pipe: Option<PipeWriter>, jobs: &std::sync::mpsc::Rece
 
 /// Reads channel `generation` line by line (K-0's bounded reader) on a thread of its own, at
 /// most `limit` lines; then, or at the end of the channel, it closes the host's end.
-fn start_channel_reader(
-    pipe: PipeReader,
+/// What a channel reader thread needs besides its pipe.
+struct Reader {
+    /// The channel's number.
     generation: u64,
+    /// Read at most this many lines (the first channel of a kernel that moves to a second).
     limit: Option<usize>,
     lines: mpsc::Sender<ChannelEvent>,
-) -> std::io::Result<()> {
+    /// The host closed the channel ([`Kernel::close_channel`]).
+    closed: Arc<AtomicBool>,
+}
+
+/// Reads one kernel channel's lines on a thread of its own until the kernel closes it, the
+/// limit is reached, or the host has closed the channel: then the thread ends and the read end
+/// closes. A read blocks until the kernel writes or closes, so a channel the host closed is
+/// left at the kernel's next line (which goes nowhere) or end; a kernel that writes after that
+/// finds the channel broken, which ends it as its end would (K-0).
+fn start_channel_reader(pipe: PipeReader, reader: Reader) -> std::io::Result<()> {
+    let Reader { generation, limit, lines, closed } = reader;
     let read = move || {
         let mut reader = LineReader::new(BufReader::new(pipe));
         let mut count = 0;
         loop {
-            match reader.next_line() {
+            let line = reader.next_line();
+            if closed.load(Ordering::SeqCst) {
+                tracing::debug!("the kernel channel was closed; its reader ends");
+                return;
+            }
+            match line {
                 Ok(Some(line)) => {
                     if lines.blocking_send(ChannelEvent::Line(generation, line)).is_err() {
                         return;
@@ -659,7 +680,13 @@ impl Kernel {
         let from_host = hand_over(InheritedPipe::reader(from_host_read)?)?;
         let to_host = hand_over(InheritedPipe::writer(to_host_write)?)?;
         let generation = channel.generation + 1;
-        start_channel_reader(from_shell, generation, None, channel.lines.clone())?;
+        let reader = Reader {
+            generation,
+            limit: None,
+            lines: channel.lines.clone(),
+            closed: channel.closed.clone(),
+        };
+        start_channel_reader(from_shell, reader)?;
         channel.generation = generation;
         channel.next = Some(to_shell);
         Ok((from_host, to_host))
@@ -675,10 +702,12 @@ impl Kernel {
         }
     }
 
-    /// Closes the host's write ends of the kernel channel (spec §4.2 fallback): a kernel that
-    /// starts later finds its channel ended.
+    /// Closes the kernel channel (spec §4.2 fallback): the host's write ends at once, so that a
+    /// kernel that starts later finds its channel ended, and its read ends as soon as their
+    /// reader threads wake (see [`start_channel_reader`]); nothing read is reported any more.
     pub fn close_channel(&mut self) {
         if let Some(channel) = self.channel.as_mut() {
+            channel.closed.store(true, Ordering::SeqCst);
             channel.next = None;
             let _ = channel.writer.send(ChannelJob::Close);
         }

@@ -643,10 +643,10 @@ fn background_output_between_runs_is_a_burst_of_its_own(kind: Kind) {
 
 /// Spec §4.2: a startup file that waits for input keeps the kernel from saying hello; after
 /// the hello timeout the session continues at Raw level (`kernel_hello` says so), the daemon
-/// names the one live run, and the user answers in it. PowerShell then gives the terminal back
-/// to its own line editor (its kernel finds the channel closed) and works as an ordinary shell
-/// in the live run. bash and zsh end instead (known gap: their kernels end the shell when the
-/// channel ends).
+/// names the one live run, and the user answers in it. The kernel then finds its channel
+/// closed (the host has closed both ends: its late hello goes nowhere, and what it writes after
+/// that fails) and gives the terminal back to the shell's own line editor: the shell works as an
+/// ordinary shell in the live run, and its exit status is the session's.
 fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
     let startup = if kind.powershell() {
@@ -674,26 +674,18 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
         };
         wait(&session, &mut daemon, "the question is shown", |d| shown(d, "ck-waiting")).await;
         daemon.conn.input(live, line("")).await.expect("answer");
-        if kind.powershell() {
-            // PowerShell reads the terminal itself now.
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            daemon.conn.input(live, line(&kind.echo("ck-raw-works"))).await.expect("type");
-            wait(&session, &mut daemon, "the typed command's output", |daemon| {
-                daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| {
-                    let text = r.text.text();
-                    text.contains("ck-raw-works") && !text.contains("Write-Output")
-                }) || daemon
-                    .stream(OutputStream::Run(live))
-                    .iter()
-                    .any(|l| l.trim() == "ck-raw-works")
-            })
-            .await;
-            daemon.conn.input(live, line("exit 5")).await.expect("type");
-            wait(&session, &mut daemon, "the shell exits", |daemon| daemon.exit.is_some()).await;
-            assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
-        } else {
-            wait(&session, &mut daemon, "the shell ends", |daemon| daemon.exit.is_some()).await;
-        }
+        // The shell reads the terminal itself now.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        daemon.conn.input(live, line(&kind.echo("ck-raw-works"))).await.expect("type");
+        wait(&session, &mut daemon, "the typed command's output", |daemon| {
+            let output = |text: &str| text.trim() == "ck-raw-works";
+            daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| output(r.text.text()))
+                || daemon.stream(OutputStream::Run(live)).iter().any(|l| output(l))
+        })
+        .await;
+        daemon.conn.input(live, line("exit 5")).await.expect("type");
+        wait(&session, &mut daemon, "the shell exits", |daemon| daemon.exit.is_some()).await;
+        assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
         assert!(daemon.runs[&live].finished.is_none(), "a Raw run ends with the kernel");
         daemon.until_closed(SLOW).await.expect("the host ends");
     });
