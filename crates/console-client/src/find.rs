@@ -16,6 +16,10 @@
 //!   and says so ([`Find::is_truncated`]).
 //! * **The current match is a position**, not an index, so pages that arrive while the user
 //!   moves never make it jump.
+//! * **Paused after empty pages.** The daemon ends a page early, even with no match, to bound
+//!   its work. After [`MAX_EMPTY_PAGES`] such pages in a row a find stops asking
+//!   ([`FindStatus::Paused`]) until its user asks it to go on ([`Find::keep_searching`]): a text
+//!   that is rare in a lot of output that is not indexed yet does not keep the daemon reading.
 
 use console_domain::ids::CellId;
 use console_domain::search::{
@@ -26,6 +30,10 @@ use console_domain::search::{
 /// find shows the first ones and says there are more.
 pub const MAX_FIND_MATCHES: usize = 10_000;
 
+/// Pages without a match in a row after which a find stops asking for more until its user asks
+/// it to go on *(tunable)*.
+pub const MAX_EMPTY_PAGES: u32 = 3;
+
 /// Where a find stands with the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FindStatus {
@@ -33,6 +41,9 @@ pub enum FindStatus {
     Searching,
     /// Every match is held, or as many as a find holds.
     Done,
+    /// Pages are still to come, and [`MAX_EMPTY_PAGES`] pages in a row held no match: none is
+    /// asked for until [`Find::keep_searching`].
+    Paused,
     /// The scope is not searched (an ephemeral surface or a cell of one, spec §10.5).
     Unsearchable,
     /// The daemon refused or failed the search; the text says why (shown as the daemon's
@@ -52,6 +63,8 @@ pub struct Find {
     /// A page was asked for and has not been answered.
     asked: bool,
     truncated: bool,
+    /// Pages in a row that held no match.
+    empty_pages: u32,
 }
 
 impl Find {
@@ -65,6 +78,7 @@ impl Find {
             status: FindStatus::Searching,
             asked: false,
             truncated: false,
+            empty_pages: 0,
         }
     }
 
@@ -112,6 +126,7 @@ impl Find {
             self.status = FindStatus::Unsearchable;
             return;
         }
+        self.empty_pages = if page.matches.is_empty() { self.empty_pages + 1 } else { 0 };
         for found in page.matches {
             if self.matches.len() >= MAX_FIND_MATCHES {
                 self.truncated = true;
@@ -125,10 +140,22 @@ impl Find {
         self.status = match page.next {
             Some(next) if !self.truncated => {
                 self.request.after = Some(next);
-                FindStatus::Searching
+                if self.empty_pages >= MAX_EMPTY_PAGES {
+                    FindStatus::Paused
+                } else {
+                    FindStatus::Searching
+                }
             }
             _ => FindStatus::Done,
         };
+    }
+
+    /// Goes on asking for pages after a pause ([`FindStatus::Paused`]); otherwise nothing.
+    pub fn keep_searching(&mut self) {
+        if self.status == FindStatus::Paused {
+            self.status = FindStatus::Searching;
+            self.empty_pages = 0;
+        }
     }
 
     /// The last request failed: `why` says how.
@@ -176,12 +203,13 @@ impl Find {
     }
 
     /// Moves to the next match in document order, from the first one; after the last it goes
-    /// round to the first once every match is held. Returns the new current match.
+    /// round to the first once every match is held (while pages are to come it stays).
+    /// Returns the new current match.
     pub fn next_match(&mut self) -> Option<SearchMatch> {
         let index = match self.current.and_then(|at| self.index_of(at)) {
             None => 0,
             Some(index) if index + 1 < self.matches.len() => index + 1,
-            Some(_) if self.status == FindStatus::Searching => return self.current_match(),
+            Some(_) if self.status != FindStatus::Done => return self.current_match(),
             Some(_) => 0,
         };
         self.go(index)
@@ -321,6 +349,35 @@ mod tests {
         find.next_request();
         find.failed("no such cell");
         assert_eq!(find.status(), &FindStatus::Failed("no such cell".into()));
+    }
+
+    #[test]
+    fn a_find_pauses_after_empty_pages_until_asked_to_go_on() {
+        let source = OutputSource::Run(RunId::new());
+        let cell = CellId::new();
+        let mut find = Find::new(SearchScope::Cell(cell), query());
+        for line in 1..=MAX_EMPTY_PAGES as u64 {
+            assert!(find.next_request().is_some(), "page {line}");
+            let page = SearchPage {
+                matches: Vec::new(),
+                next: Some(at(source, line)),
+                unsearchable: false,
+            };
+            find.answer(page, |_| Some(0));
+        }
+        assert_eq!(find.status(), &FindStatus::Paused);
+        assert_eq!(find.next_request(), None, "no page while paused");
+        find.keep_searching();
+        let request = find.next_request().expect("asked again");
+        assert_eq!(request.after, Some(at(source, u64::from(MAX_EMPTY_PAGES))));
+        // A page with a match starts the count again.
+        let page = SearchPage {
+            matches: vec![found(cell, source, 10)],
+            next: Some(at(source, 11)),
+            unsearchable: false,
+        };
+        find.answer(page, |_| Some(0));
+        assert_eq!(find.status(), &FindStatus::Searching);
     }
 
     #[test]

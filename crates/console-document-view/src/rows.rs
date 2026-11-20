@@ -168,6 +168,16 @@ impl RowMap {
         self.counted.insert(first..end);
     }
 
+    /// Rows the segments `lines` take: the counted ones as counted (a wrapped line its rows, a
+    /// continuation segment none of its own), the others one row each.
+    pub(crate) fn rows_or_one_each(&self, lines: &Range<u64>) -> u64 {
+        let extra: i64 = self.extras.range(lines.clone()).map(|(_, e)| *e).sum();
+        let total = i64::try_from(lines.end.saturating_sub(lines.start))
+            .unwrap_or(i64::MAX)
+            .saturating_add(extra);
+        u64::try_from(total).unwrap_or(0)
+    }
+
     /// The row `row` (counted from the first kept segment) lies in. Segments that are not
     /// counted are assumed to take one row each.
     pub(crate) fn at_row(&self, first_kept: u64, row: u64) -> RowAt {

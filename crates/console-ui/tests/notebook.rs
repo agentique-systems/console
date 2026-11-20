@@ -42,8 +42,8 @@ use console_ui::daemon::{
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
-    DRAFT_SAVE_DELAY, NotebookPane, PaneText, find_id, live_screen_id, local_time, output_id,
-    pane_id,
+    DRAFT_SAVE_DELAY, FIND_DEBOUNCE, NotebookPane, PaneText, find_id, live_screen_id, local_time,
+    output_id, pane_id,
 };
 use console_ui::terminal::{CellMetrics, default_terminal_font};
 use console_ui::{AppOptions, RootView, open_main_window};
@@ -914,13 +914,26 @@ fn find_goes_to_a_match_in_output_not_loaded(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-f");
     cx.simulate_input("needle");
     settle(&mut cx, &daemon);
+    assert!(
+        !daemon.received().iter().any(|request| matches!(request, DaemonRequest::Search { .. })),
+        "nothing is asked before the text has rested"
+    );
+    cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    let searches = daemon
+        .received()
+        .iter()
+        .filter(|request| matches!(request, DaemonRequest::Search { .. }))
+        .count();
+    assert_eq!(searches, 1, "typing a word asks once");
     assert!(daemon.received().iter().any(|request| matches!(
         request,
         DaemonRequest::Search { request, .. }
             if request.query.text == "needle" && request.query.ignore_case
     )));
     assert!(fetched(&daemon, 2_500), "the pane went to the match and fetched its line");
-    assert_eq!(cx.update(|_, cx| pane.read(cx).find_status(cx)), Some("1 of 1".to_owned()));
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "1 of 1: 2500 the NEEDLE", "where it is, and its line");
     painted(&mut cx, find_id::BAR.to_owned());
 
     cx.simulate_keystrokes("escape");

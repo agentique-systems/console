@@ -18,13 +18,13 @@ mod pane;
 mod text;
 
 pub use find::{
-    CloseFind, FIELD_KEYS, FIND_CONTEXT, FindInCell, FindNext, FindPrevious, OpenFind,
-    PANE_CONTEXT, PANE_KEYS, ToggleFindCase, find_id, highlight, init as init_find, query_of,
-    status_text,
+    CloseFind, FIELD_KEYS, FIND_CONTEXT, FIND_DEBOUNCE, FindInCell, FindNext, FindPrevious,
+    HIGHLIGHT_SCAN_BYTES, OpenFind, PANE_CONTEXT, PANE_KEYS, ToggleFindCase, find_id, highlight,
+    init as init_find, line_matches, mark_current, query_of, status_text,
 };
 pub use model::{
-    CellView, FrameCell, Geometry, LiveScreen, MAX_FETCH_RETRIES, NotebookModel, PaneFrame,
-    UNITS_PER_PX, px_of, units,
+    CellView, FrameCell, Geometry, LiveScreen, MAX_FETCH_RETRIES, MatchPlace, NotebookModel,
+    PaneFrame, REVEAL_CONTEXT_ROWS, UNITS_PER_PX, px_of, units,
 };
 pub use pane::{
     DRAFT_SAVE_DELAY, FETCH_RETRY_DELAY, NotebookPane, PaneAction, PaneChrome, PaneEvent, PaneText,

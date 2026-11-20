@@ -41,6 +41,7 @@ use console_domain::kernel::{KernelLevel, KernelSessionInfo};
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::run::{Run, RunStatus};
 use console_domain::screen::{Screen, ScreenUpdate};
+use console_domain::search::SearchMatch;
 use console_domain::workspace::ScrollAnchor as PaneAnchor;
 
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
@@ -60,6 +61,23 @@ pub const MAX_FETCH_RETRIES: u32 = 5;
 
 /// Rows shown above a line that find scrolls to ([`NotebookModel::reveal`], *tunable*).
 pub const REVEAL_CONTEXT_ROWS: u64 = 2;
+
+/// Bytes of a match's segment before it that the find bar reads out with it *(tunable)*.
+const MATCH_EXCERPT_BEFORE: usize = 20;
+
+/// Where a match of a find is among the rows of its cell ([`NotebookModel::match_place`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchPlace {
+    /// The cell.
+    pub cell: CellId,
+    /// The output row its logical line starts at (counted as `DocumentView::output_rows`
+    /// counts them).
+    pub row: u64,
+    /// Its bytes in the text of its logical line.
+    pub bytes: Range<usize>,
+    /// The text of its segment from a little before it (untrusted output).
+    pub excerpt: String,
+}
 
 /// A stream whose last fetch failed or came back empty (spec §7.4 kind 2).
 #[derive(Debug, Clone, Copy)]
@@ -755,29 +773,68 @@ impl NotebookModel {
         self.view.index().index_of(cell)
     }
 
+    /// Where match `found` is among the rows of its cell, once the lines it is in are fetched
+    /// (spec §3.8): the row its logical line starts at, its bytes in that logical line, and the
+    /// text of its segment from a little before it, for the find bar to read out. `None` while
+    /// a segment of its logical line before it is not fetched, or the cell does not show it.
+    #[must_use]
+    pub fn match_place(&self, found: &SearchMatch) -> Option<MatchPlace> {
+        let source = found.at.source;
+        let (shown, size) = self.output_of(found.cell)?;
+        if shown != source {
+            return None;
+        }
+        let cache = self.view.cache();
+        let segment = cache.peek(source, found.at.line)?;
+        let offset = usize::try_from(found.at.offset).ok()?;
+        // The logical line's first segment: back while the segment before continues it.
+        let (mut start, mut before) = (found.at.line, 0usize);
+        while start > size.first_line {
+            let previous = cache.peek(source, start - 1)?;
+            if !previous.continues || previous.is_marker() {
+                break;
+            }
+            before += previous.text.text().len();
+            start -= 1;
+        }
+        let row = self.view.output_row_of(found.cell, source, start)?;
+        let text = segment.text.text();
+        let mut from = offset.saturating_sub(MATCH_EXCERPT_BEFORE).min(text.len());
+        while !text.is_char_boundary(from) {
+            from -= 1;
+        }
+        let at = before + offset;
+        Some(MatchPlace {
+            cell: found.cell,
+            row,
+            bytes: at..at + usize::try_from(found.len).unwrap_or(0),
+            excerpt: text[from..].to_owned(),
+        })
+    }
+
     /// Scrolls so that line `line` of `source` shows [`REVEAL_CONTEXT_ROWS`] rows below the top
     /// of the pane: a match that find goes to (spec §3.8). `source` is the output of `cell` or
-    /// of one of its runs. Output that is hidden or collapsed is shown first; the lines there
-    /// are fetched by the next frame like any others (spec §7.4 "viewport-sized IPC"). Until
-    /// the lines above it are fetched and wrapped, they are counted as one row each. A cell
-    /// shows only its latest run: a line of an earlier run scrolls to the cell. Returns
-    /// `false` when the document does not hold the cell.
+    /// of one of its runs. Output that is hidden, or collapsed with the line in its hidden
+    /// middle, is shown first; the lines there are fetched by the next frame like any others
+    /// (spec §7.4 "viewport-sized IPC"). The rows above the line are the wrapped rows the view
+    /// has counted at the pane's width, one row each for lines it has not fetched yet
+    /// (`DocumentView::output_row_of`). A cell shows only its latest run: a line of an earlier
+    /// run scrolls to the cell. Returns `false` when the document does not hold the cell.
     pub fn reveal(&mut self, cell: CellId, source: OutputSource, line: u64) -> bool {
         if self.view.index().offset_of(cell).is_none() {
             return false;
         }
         let mut rows_above = 0;
-        if let Some((_, size)) = self.output_of(cell).filter(|(shown, _)| *shown == source) {
+        if self.output_of(cell).is_some_and(|(shown, _)| shown == source) {
             if self.is_hidden(cell) {
                 self.view.set_output_hidden(cell, false);
             }
-            if self.view.is_collapsed(cell) {
+            if self.view.is_collapsed(cell) && self.view.output_row_of(cell, source, line).is_none()
+            {
                 self.expanded.insert(cell);
                 self.view.set_expanded(cell, true);
             }
-            // The "earlier output removed" row comes first (spec §10.3).
-            let removed = u64::from(size.first_line > 0);
-            rows_above = removed + line.saturating_sub(size.first_line);
+            rows_above = self.view.output_row_of(cell, source, line).unwrap_or(0);
         }
         let Some(top) = self.view.index().offset_of(cell) else { return false };
         let row = self.geometry.row_height;

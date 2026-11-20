@@ -784,6 +784,42 @@ impl DocumentView {
         out
     }
 
+    /// The row of `cell`'s output, counted as [`DocumentView::output_rows`] counts them, where
+    /// line `line` of `source` starts: the rows of the lines above it as the view counted them
+    /// at the current width where it has, one row each where it has not. `None` when the cell
+    /// does not show that line: its output is hidden, it shows another stream (an earlier run),
+    /// the line is not kept, or it is in the hidden middle of a collapsed output.
+    pub fn output_row_of(&self, cell: CellId, source: OutputSource, line: u64) -> Option<u64> {
+        let document = self.model.document()?;
+        let cell = document.cell(cell)?;
+        if self.is_output_hidden(cell.id) {
+            return None;
+        }
+        let display = display_of(document, cell);
+        if display.source != Some(source) {
+            return None;
+        }
+        let shape = self.shape(cell.id, &display);
+        if !shape.kept.contains(&line) {
+            return None;
+        }
+        let rows = |lines: Range<u64>| {
+            self.rows
+                .get(&source)
+                .map_or(lines.end - lines.start, |map| map.rows_or_one_each(&lines))
+        };
+        let above = match &shape.collapsed {
+            None => rows(shape.kept.start..line),
+            Some((head, _)) if head.contains(&line) => rows(head.start..line),
+            // The head, the "hidden lines" row, then the tail.
+            Some((head, tail)) if tail.contains(&line) => {
+                rows(head.clone()) + 1 + rows(tail.start..line)
+            }
+            Some(_) => return None,
+        };
+        Some(shape.notice + above)
+    }
+
     /// Emits rows of the segments in `lines`, skipping `skip` rows of the first logical line,
     /// until `limit` rows or the range ends.
     fn emit(
