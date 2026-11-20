@@ -10,6 +10,18 @@ Exit criteria met (report: `docs/progress/m0-exit.md`): every spike has a result
 Server 2025 machine followed the README unmodified through clone, build, `cargo xtask ci`, and a
 dev instance (M0-24). Items carried into M1 are listed in the exit report.
 
+## M1 exit evidence complete (2026-11-20), merge pending AWS
+
+M1-11 (branch `worktree-agent-a0cc8a70a9f765e10`, report and `docs/progress/m1-exit.md` there):
+Scenarios A, C, D, E, F, G pass headless (real shells through daemon and hosts) and in the
+window on an EC2 Windows desktop with screenshots. M-05 submit-to-running p95: PowerShell 7
+5.71 ms, Windows PowerShell 5.24–5.79 ms, Git Bash 5.24 ms (target 15 ms). M-02/M-03 measured
+62.6/62.5 ms p95 on a software-rendering desktop, floor-limited by the basic display adapter
+(~47 ms per frame) — inconclusive; GPU question open (question 5). Open: screen readers see only
+the first line of a cell's output (UIA, Scenario A check); M-05 baselines need one bench run.
+Merging M1-11 and the exit report needs the EC2 gates; **AWS SSO expired at ~10:15 on
+2026-11-20** — the human must run `aws sso login --profile agentique-lab`.
+
 ## M2 started (2026-11-20)
 
 Plan: `docs/progress/m2-plan.md`. Phase 1 dispatched while M1-11 finishes M1's exit evidence:
