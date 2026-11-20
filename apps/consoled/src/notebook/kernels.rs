@@ -22,7 +22,7 @@ use console_domain::document::{CellKind, OutputCell, SystemNotice};
 use console_domain::env::EnvPath;
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
 use console_domain::kernel::{
-    FailureReason, KernelEvent, KernelExit, KernelLevel, KernelSession, KernelSessionInfo,
+    Applied, FailureReason, KernelEvent, KernelExit, KernelLevel, KernelSession, KernelSessionInfo,
     KernelState, LaunchSpec, LostReason, TerminalSize, Termination,
 };
 use console_domain::output::{LogicalLine, OutputSource};
@@ -598,7 +598,7 @@ impl Notebook {
             // Ended before its kernel was launched: the host ends the session without one,
             // and so does the daemon (recorded first, then the host is told).
             let exited = kernel.session.apply(KernelEvent::Exited(KernelExit::Unknown));
-            if let Ok(Some(termination)) = exited {
+            if let Ok(Applied::Ended(termination)) = exited {
                 self.terminate(id, termination, now.wall, None, &mut plan, now);
             }
             let terminate = HostRequest::Command(HostCommand::Terminate);
@@ -705,14 +705,15 @@ impl Notebook {
             HostFailure::Lost => KernelEvent::Lost(LostReason::HostLost),
         };
         let event = match kernel.session.apply(event) {
-            Ok(termination) => termination.map(|t| (t, event)),
+            Ok(Applied::Ended(termination)) => Some((termination, event)),
+            Ok(Applied::Continued | Applied::FellBack { .. }) => None,
             // A kernel that got going cannot fail to spawn: it is lost.
-            Err(_) => kernel
-                .session
-                .apply(KernelEvent::Lost(LostReason::HostLost))
-                .ok()
-                .flatten()
-                .map(|t| (t, KernelEvent::Lost(LostReason::HostLost))),
+            Err(_) => match kernel.session.apply(KernelEvent::Lost(LostReason::HostLost)) {
+                Ok(Applied::Ended(termination)) => {
+                    Some((termination, KernelEvent::Lost(LostReason::HostLost)))
+                }
+                _ => None,
+            },
         };
         if let Some((termination, event)) = event {
             let lost = match event {
@@ -1145,8 +1146,8 @@ impl Notebook {
     ) {
         let Some(kernel) = self.kernel_mut(id) else { return };
         match kernel.session.apply(event) {
-            Ok(Some(termination)) => self.terminate(id, termination, at, None, plan, now),
-            Ok(None) => {}
+            Ok(Applied::Ended(termination)) => self.terminate(id, termination, at, None, plan, now),
+            Ok(Applied::Continued | Applied::FellBack { .. }) => {}
             Err(error) => tracing::warn!(kernel_session = %id, %error, "a final event was refused"),
         }
     }

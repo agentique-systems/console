@@ -79,6 +79,40 @@ fn reliable_messages_carry_a_sequence_number_and_others_do_not() {
 }
 
 #[test]
+fn a_fallback_run_is_named_only_to_hosts_of_1_1() {
+    // A 1.0 host's launch rule refuses a `raw_run` on a Full launch; it never falls back.
+    let full = LaunchSpec {
+        env: ExecEnv::Host,
+        program: "pwsh".into(),
+        args: Vec::new(),
+        cwd: None,
+        env_overrides: Vec::new(),
+        level: KernelLevel::Full,
+    };
+    let raw = LaunchSpec { program: "python".into(), level: KernelLevel::Raw, ..full.clone() };
+    let (size, run) = (TerminalSize::new(80, 24).unwrap(), RunId::new());
+    assert!(supports_fallback(V1_1) && !supports_fallback(V1_0));
+    let named = |launch: &LaunchSpec, version| match launch_command(
+        launch.clone(),
+        size,
+        Some(run),
+        version,
+    ) {
+        Ok(HostCommand::Launch { raw_run, .. }) => raw_run,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(named(&full, V1_1), Some(run));
+    assert_eq!(named(&full, V1_0), None);
+    assert_eq!(named(&raw, V1_0), Some(run), "a Raw launch always names its run");
+    assert_eq!(launch_command(raw, size, None, V1_1), Err(ConvertError::Missing("raw_run")));
+    // What it builds for a 1.0 host decodes under the 1.0 rule too: no run on a Full launch.
+    let for_old = launch_command(full, size, Some(run), V1_0).unwrap();
+    let body = DaemonBody::try_from(&for_old).unwrap();
+    let DaemonBody::Launch(wire) = body else { panic!("not a launch") };
+    assert!(wire.raw_run.is_empty());
+}
+
+#[test]
 fn a_kernel_that_falls_back_reports_raw_and_its_fallback_run() {
     // Spec §4.2 fallback (host 1.1): `kernel_hello` RAW, then `run_started` for the launch's
     // `raw_run`, which the host started itself.

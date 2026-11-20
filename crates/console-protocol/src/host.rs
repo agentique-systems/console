@@ -81,6 +81,37 @@ pub fn supports_completion(negotiated: ProtocolVersion) -> bool {
     negotiated >= V1_1
 }
 
+/// Whether a connection that negotiated `negotiated` carries the fallback to Raw level (host
+/// 1.1): a fallback run in `launch` and `kernel_hello` RAW. A 1.0 host's launch rule refuses a
+/// `raw_run` on a Full or Prompt launch, and a 1.0 daemon refuses `kernel_hello` RAW.
+#[must_use]
+pub fn supports_fallback(negotiated: ProtocolVersion) -> bool {
+    negotiated >= V1_1
+}
+
+/// The `launch` a daemon sends on a connection that negotiated `negotiated`. `raw_run` is the
+/// run of the kernel at Raw level: a Raw launch's one run, which it always names; or a Full or
+/// Prompt launch's fallback run, which it names only where [`supports_fallback`] (without one the
+/// kernel never falls back to Raw).
+///
+/// # Errors
+///
+/// [`ConvertError::Missing`] for a Raw launch without its run.
+pub fn launch_command(
+    launch: LaunchSpec,
+    size: TerminalSize,
+    raw_run: Option<RunId>,
+    negotiated: ProtocolVersion,
+) -> Result<HostCommand, ConvertError> {
+    let raw_run = match launch.level {
+        KernelLevel::Raw => Some(raw_run.ok_or(ConvertError::Missing("raw_run"))?),
+        KernelLevel::Full | KernelLevel::Prompt => {
+            raw_run.filter(|_| supports_fallback(negotiated))
+        }
+    };
+    Ok(HostCommand::Launch { launch, size, raw_run })
+}
+
 /// True for the host messages that carry a reliable sequence number.
 #[must_use]
 pub fn is_reliable(body: &HostBody) -> bool {

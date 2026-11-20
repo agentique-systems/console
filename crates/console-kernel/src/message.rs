@@ -93,6 +93,14 @@ pub enum HostMessage {
     },
     /// Ask for completions at the cursor (spec §4.8). The cursor is given as the text before
     /// and after it, so that each shell can count positions in its own units.
+    ///
+    /// When the host interrupts a completion (Ctrl-C to the kernel, `docs/protocols/host.md`
+    /// "Completion"), the kernel tells it that it is idle again either with a `completions`
+    /// for this `req` (an empty one) or with `ready` (bash's completion functions see the
+    /// Ctrl-C and return to the loop); the host takes either as the end of the completion.
+    /// PowerShell cannot stop a running `TabExpansion2` (its console host stops no pipeline
+    /// inside `PSConsoleHostReadLine`): there the completion runs to its end and answers late,
+    /// and one that never ends needs the kernel ended.
     Complete {
         /// Request number.
         req: u64,
