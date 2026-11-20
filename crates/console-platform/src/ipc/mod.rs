@@ -21,6 +21,12 @@
 //! * **Squatting.** A second listener cannot take a live name: first-instance pipe creation
 //!   on Windows, an exclusive lock next to the socket on Unix.
 //!
+//! * **Elevation.** The listener also reports whether an accepted peer is elevated
+//!   ([`Connection::peer_elevation`]); the daemon refuses such a peer unless it is elevated
+//!   itself (spec §12.4). On Unix a root peer is let through to be told so, though it is not
+//!   the listener's user; on Windows so is a peer of the same user whose token is closed to a
+//!   non-elevated listener.
+//!
 //! Not covered: other processes of the same user (and SYSTEM / root) are inside the trust
 //! zone (spec §13.1) and can connect, or bind a free name.
 //!
@@ -66,6 +72,27 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY_RETRY_MIN: Duration = Duration::from_millis(1);
 /// Longest delay between two attempts on a busy endpoint.
 const BUSY_RETRY_MAX: Duration = Duration::from_millis(20);
+
+/// Whether a process runs with administrator rights (spec §12.4: "elevated processes never
+/// attach to a non-elevated daemon").
+///
+/// * Windows: the token's `TokenIsElevated`; a process whose token the listener may not read
+///   although it runs as the same user is one of higher integrity, which is an elevated one.
+/// * Unix: the effective UID is 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elevation {
+    /// An ordinary process of the user.
+    Standard,
+    /// A process with administrator rights.
+    Elevated,
+}
+
+/// The elevation of this process; [`Elevation::Standard`] when the system will not say, which is
+/// the safe answer for a daemon that must refuse elevated peers.
+#[must_use]
+pub fn process_elevation() -> Elevation {
+    sys::process_elevation()
+}
 
 /// A failure of the local endpoint or of the framing on top of it (spec §6.5).
 #[derive(Debug, thiserror::Error)]
@@ -282,8 +309,8 @@ impl Listener {
     ///
     /// Cancel safe: dropping the future loses no connection.
     pub async fn accept(&mut self) -> Result<Connection, IpcError> {
-        let (inner, peer_pid) = self.inner.accept().await?;
-        Ok(Connection { inner, peer_pid })
+        let (inner, peer_pid, peer_elevation) = self.inner.accept().await?;
+        Ok(Connection { inner, peer_pid, peer_elevation: Some(peer_elevation) })
     }
 }
 
@@ -296,9 +323,19 @@ impl Listener {
 pub struct Connection {
     inner: sys::Stream,
     peer_pid: Option<u32>,
+    /// Known for connections a [`Listener`] accepted.
+    peer_elevation: Option<Elevation>,
 }
 
 impl Connection {
+    /// Whether the other side runs elevated (spec §12.4), for a connection a [`Listener`]
+    /// accepted; `None` for one made by [`connect`], where the server's elevation is not
+    /// looked at. A non-elevated daemon refuses [`Elevation::Elevated`] peers.
+    #[must_use]
+    pub fn peer_elevation(&self) -> Option<Elevation> {
+        self.peer_elevation
+    }
+
     /// Process ID of the other side, when the platform reports it. For diagnostics only: the
     /// identity check has already been made, and a PID may be reused after the peer exits.
     #[must_use]
@@ -391,14 +428,14 @@ impl AsyncWrite for Connection {
 /// * [`IpcError::Busy`] — the endpoint exists but accepted nothing for 5 seconds.
 pub async fn connect(channel: &Channel) -> Result<Connection, IpcError> {
     let (inner, peer_pid) = sys::connect(channel).await?;
-    Ok(Connection { inner, peer_pid })
+    Ok(Connection { inner, peer_pid, peer_elevation: None })
 }
 
 /// Connects to a session host's endpoint (spec §6.3), with the same checks and errors as
 /// [`connect`]: [`IpcError::NotRunning`] at once when no host serves it.
 pub async fn connect_host(endpoint: &HostEndpoint) -> Result<Connection, IpcError> {
     let (inner, peer_pid) = sys::connect(endpoint).await?;
-    Ok(Connection { inner, peer_pid })
+    Ok(Connection { inner, peer_pid, peer_elevation: None })
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use super::kitty_flags::{
     DISAMBIGUATE, REPORT_ALL_KEYS, REPORT_ALTERNATE_KEYS, REPORT_EVENT_TYPES, REPORT_TEXT,
 };
 use super::legacy::{self, ESC, Form, Ss3};
+use crate::screen::Modes;
 
 /// How the protocol treats a key once disambiguate or report-all-keys is set.
 enum Class {
@@ -106,7 +107,12 @@ fn keypad_text(code: u32, key: KeypadKey) -> Option<Class> {
 /// Returns `None` when the flags leave this event to the other modes, `Some(false)` when the
 /// protocol says the event produces nothing (`out` is untouched), and `Some(true)` after
 /// writing it.
-pub(crate) fn encode(r: &Resolved<'_>, flags: u8, out: &mut Vec<u8>) -> Option<bool> {
+pub(crate) fn encode(
+    r: &Resolved<'_>,
+    flags: u8,
+    modes: &Modes,
+    out: &mut Vec<u8>,
+) -> Option<bool> {
     let disambiguate = flags & DISAMBIGUATE != 0;
     let report_events = flags & REPORT_EVENT_TYPES != 0;
     let report_alternates = flags & REPORT_ALTERNATE_KEYS != 0;
@@ -166,7 +172,8 @@ pub(crate) fn encode(r: &Resolved<'_>, flags: u8, out: &mut Vec<u8>) -> Option<b
                 return Some(false);
             } else if held == 0 {
                 // "Enter, Tab and Backspace still generate the same bytes as in legacy mode."
-                out.push(legacy);
+                // Backspace follows the backarrow key mode like the legacy encoding.
+                out.push(if code == 127 { legacy::backspace_byte(modes, false) } else { legacy });
             } else {
                 write_csi_u(out, code, None, None, with_locks, event_type, None);
             }

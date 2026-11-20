@@ -13,7 +13,9 @@ use console_platform::ipc::Listener;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::conn::{ConnSlot, refuse_connection, serve_connection};
+use crate::conn::{
+    ConnSlot, elevation_refusal, refuse_connection, refuse_elevated, serve_connection,
+};
 use crate::control::ControlEvents;
 use crate::hub::{HubSignals, SharedHub, StopReason, lock};
 use crate::logging::sanitized;
@@ -46,6 +48,7 @@ pub async fn serve(
 ) -> StopReason {
     let HubSignals { mut idle_deadline, mut stop } = signals;
     let limits = lock(&hub).limits().clone();
+    let daemon_elevation = console_platform::ipc::process_elevation();
     let mut connections = JoinSet::new();
     // Created once and kept across iterations: a request that arrives while another branch
     // is being handled must not be lost.
@@ -82,6 +85,13 @@ pub async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok(connection) => {
                     let peer_pid = connection.peer_pid();
+                    if let Some(refusal) =
+                        elevation_refusal(daemon_elevation, connection.peer_elevation())
+                    {
+                        tracing::warn!(peer_pid, "{}", crate::log_message::ELEVATED_PEER_REFUSED);
+                        connections.spawn(refuse_elevated(connection, limits.clone(), refusal));
+                        continue;
+                    }
                     // Registered before the task first runs, so the idle exit sees it.
                     match ConnSlot::open(&hub) {
                         Some(slot) => {

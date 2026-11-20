@@ -157,6 +157,8 @@ pub struct Modes {
     pub app_cursor: bool,
     /// Application keypad (DECKPAM).
     pub app_keypad: bool,
+    /// Backarrow key mode (DECBKM, DECSET 67): Backspace sends BS instead of DEL.
+    pub backarrow_sends_bs: bool,
     /// Active kitty keyboard protocol flags (bits 1, 2, 4, 8, 16), the top of the program's
     /// flag stack; 0 means legacy encoding.
     pub kitty_keyboard: u8,

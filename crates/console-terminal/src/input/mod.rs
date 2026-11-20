@@ -43,7 +43,8 @@
 //!
 //! **Legacy**
 //! 1. Backspace is DEL (0x7f) and Control+Backspace is 0x08 (kitty "C0 controls" table);
-//!    xterm's own default is BS.
+//!    xterm's own default is BS. With the backarrow key mode set (DECBKM, DECSET 67) the two
+//!    swap: Backspace is BS and Control+Backspace is DEL.
 //! 2. Control+Shift+letter is the same C0 byte as Control+letter (xterm). kitty's own legacy
 //!    mode would send `CSI u`.
 //! 3. Super with a character key, Enter, Tab, Backspace, Escape, or Space has no legacy

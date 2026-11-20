@@ -822,11 +822,21 @@ fn full_completion() -> anyhow::Result<()> {
         );
 
         // Busy: a run in progress; the kernel is not asked.
-        let sleep = if windows { "Start-Sleep -Seconds 4" } else { "sleep 4" };
+        let sleep = if windows { "Start-Sleep -Seconds 10" } else { "sleep 10" };
         client.submit_command(seeded.document, sleep)?;
         wait_kernel(&client, info.id, "busy", |state| matches!(state, KernelState::Busy(_)))?;
-        let busy = client.complete(seeded.surface, &request("cat al"), 1_000)?;
-        ensure!(busy.kernel == KernelCompletion::Busy, "{busy:?}");
+        // The protocol caps a deadline at one second, which a builder with a cold volume can
+        // miss for the first path scan (the reply is then `truncated` and empty). The scan is
+        // asked again while the run goes on; the kernel must be reported busy every time.
+        let run_goes_on = Instant::now() + Duration::from_secs(6);
+        let busy = loop {
+            let busy = client.complete(seeded.surface, &request("cat al"), 1_000)?;
+            ensure!(busy.kernel == KernelCompletion::Busy, "{busy:?}");
+            if busy.items.iter().any(|i| i.text == "alpha.txt") || Instant::now() >= run_goes_on {
+                break busy;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
         ensure!(busy.items.iter().any(|i| i.text == "alpha.txt"), "path items: {busy:?}");
         wait_kernel(&client, info.id, "idle", |state| state == KernelState::Idle)?;
         end_kernel(&client, info.id)?;
