@@ -24,7 +24,9 @@
 //! (`console_store::Store::index_output`, `IndexLimits::DEFAULT`): a job that arrives meanwhile
 //! waits for one step at most. Indexing pauses for [`INDEX_PAUSE`] after output is written or
 //! published, so that output is never slowed by indexing it (spec §1.5 M-08), and stops for good
-//! after a step fails (searches stay exact, reading what is not indexed).
+//! after a step fails (searches stay exact, reading what is not indexed). The index counts
+//! against the total disk budget up to its share: a step that takes the store past it is
+//! followed by a transaction that removes the oldest output, reported as after a commit.
 //!
 //! Because the queue is in order, a reply never overtakes the commit of its change, and a run
 //! is committed before its `submit_run` goes out (C-2.0 host protocol). Callers reserve a place
@@ -362,7 +364,12 @@ fn run(mut store: Store, mut queue: mpsc::Receiver<Job>, done: &mpsc::UnboundedS
                 let limit = match indexing.idle(Instant::now()) {
                     Idle::Index => {
                         match store.index_output(IndexLimits::DEFAULT) {
-                            Ok(more) => indexing.waiting = more,
+                            Ok(more) => {
+                                indexing.waiting = more;
+                                if let Err(error) = make_room_for_index(&mut store, done) {
+                                    return failed(error);
+                                }
+                            }
                             Err(IndexError::Step(error)) => {
                                 tracing::warn!(
                                     %error,
@@ -434,6 +441,26 @@ fn execute(
             let _ = done.send(Done::Effects(effects));
         }
         Step::Read(read) => read(store),
+    }
+    Ok(())
+}
+
+/// After a step of indexing: the index counts against the total budget (up to its share), so
+/// a step can take the store past it; the oldest output is then removed in a transaction of
+/// its own, durable as after a publish, and the daemon is told as after a commit.
+fn make_room_for_index(
+    store: &mut Store,
+    done: &mpsc::UnboundedSender<Done>,
+) -> Result<(), StoreError> {
+    if !store.over_total_budget()? {
+        return Ok(());
+    }
+    let mut txn = store.begin()?;
+    let pruned = txn.enforce_budgets()?;
+    txn.commit()?;
+    if !pruned.is_empty() {
+        // The daemon may be gone already at shutdown; the removal is durable anyway.
+        let _ = done.send(Done::Pruned(pruned));
     }
     Ok(())
 }
@@ -818,6 +845,62 @@ mod tests {
             .unwrap();
         assert_eq!((size.first_line, size.lines), (pruned_to, counted.next_line()));
         assert!(held <= budget, "{held} bytes held");
+        drop(fx.handle);
+        fx.thread.join().unwrap();
+    }
+
+    /// M2-05 round 2, decision 2: the search index counts with the chunk files against the
+    /// total budget, up to its share. Output that fits the budget alone takes the store past it
+    /// once the idle thread indexes it: the oldest output is then removed in a transaction of
+    /// its own, and the thread says so as after a commit.
+    #[tokio::test]
+    async fn indexing_past_the_total_budget_removes_the_oldest_output_and_says_so() {
+        // 200 lines of 1,000 hexadecimal digits: about 200 KB of chunk files, within the
+        // budget; every piece of 64 KiB holds all 4,096 trigrams of hexadecimal digits, which
+        // the index counts at more than its share of 45,000 bytes.
+        let total = 225_000;
+        let mut fx = fixture_with(console_store::Budgets { surface: u64::MAX, total });
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut digit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from_digit((state % 16) as u32, 16).expect("a hexadecimal digit")
+        };
+        let lines: Vec<LogicalLine> =
+            (0..200).map(|_| line(&(0..1_000).map(|_| digit()).collect::<String>())).collect();
+        let mut counted = StreamSize::default();
+        counted.append(0, &lines).unwrap();
+        let (done, durable) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Append { kernel, source, first_line: 0, lines },
+                Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, counted.size())],
+                    ..Commit::default()
+                }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ],
+        });
+        // The commit removes nothing: the chunk files alone are within the budget.
+        carry_out_next_effects(&mut fx.reports).await;
+        durable.await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(30), fx.reports.recv())
+            .await
+            .expect("the idle thread indexes the output and removes the oldest");
+        match report {
+            Some(Done::Pruned(pruned)) => {
+                assert_eq!(pruned.len(), 1);
+                assert_eq!(pruned[0].source, source);
+                assert!(pruned[0].first_line > 0, "{pruned:?}");
+            }
+            other => panic!("expected a removal, got {other:?}"),
+        }
+        let over = fx.handle.read(|store| store.over_total_budget().unwrap()).await.unwrap();
+        assert!(!over, "within the budget again");
         drop(fx.handle);
         fx.thread.join().unwrap();
     }

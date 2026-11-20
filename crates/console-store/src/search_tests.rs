@@ -7,11 +7,13 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use console_domain::ids::{CellId, RunId};
 use console_domain::output::{LogicalLine, OutputSource, StyledText};
+use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::search::{SearchMatch, SearchPosition, SearchQuery};
+use console_domain::time::Timestamp;
 use proptest::prelude::*;
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -19,7 +21,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::output::Budgets;
 use crate::store::Failpoint;
-use crate::testing::{Notebook, db_path, notebook, start_run};
+use crate::testing::{Notebook, db_path, notebook, record, start_run};
 use crate::{MIGRATIONS, OutputWriter, Store, StoreError};
 
 const STREAMS: usize = 3;
@@ -718,9 +720,10 @@ fn an_index_folded_at_another_unicode_version_is_built_again() {
 }
 
 /// Lead decision 7: a chunk that cannot be read is skipped with a warning, indexed or not; the
-/// rest of the output is still searched.
+/// rest of the output is still searched. Round 2, decision 5: a search tries it every time, and
+/// the store indexes it once it can be read again (at the next open).
 #[test]
-fn a_chunk_that_cannot_be_read_is_skipped() {
+fn a_chunk_that_cannot_be_read_is_skipped_until_it_can_be_read_again() {
     let mut h = Harness::new(2_048);
     for batch in 0..6u64 {
         append_filler(&mut h, 0, batch * 20..batch * 20 + 20);
@@ -735,8 +738,8 @@ fn a_chunk_that_cannot_be_read_is_skipped() {
     // The first chunk is overwritten with something that is not a chunk.
     let rows = crate::testing::chunk_rows(&h.root);
     let (first_chunk, ..) = rows.iter().min_by_key(|row| row.1).unwrap().clone();
-    let len = std::fs::metadata(&first_chunk).unwrap().len() as usize;
-    std::fs::write(&first_chunk, vec![b'x'; len]).unwrap();
+    let original = std::fs::read(&first_chunk).unwrap();
+    std::fs::write(&first_chunk, vec![b'x'; original.len()]).unwrap();
     h.reopen();
     let query = SearchQuery { text: "needle".into(), ignore_case: false };
     let found = |h: &Harness| h.paged(&query, 0, UNBOUNDED).len();
@@ -747,6 +750,16 @@ fn a_chunk_that_cannot_be_read_is_skipped() {
     assert_eq!(found(&h), 2, "indexed: the unreadable rows are skipped");
     let filler = SearchQuery { text: "0000000005".into(), ignore_case: false };
     assert!(h.paged(&filler, 0, UNBOUNDED).is_empty(), "line 5 was in the unreadable chunk");
+    // The chunk can be read again: searches find its lines at once, and the next open indexes it.
+    std::fs::write(&first_chunk, &original).unwrap();
+    assert_eq!(h.paged(&filler, 0, UNBOUNDED).len(), 1, "read although not indexed");
+    h.kill();
+    h.reopen();
+    h.index_all();
+    let conn = h.store().conn_for_tests();
+    assert_eq!(count(conn, "SELECT count(*) FROM output_search WHERE indexed = 2"), 0);
+    assert_eq!(h.paged(&filler, 0, UNBOUNDED).len(), 1, "found through the index");
+    assert_eq!(found(&h), 2);
 }
 
 /// Lead decision 6: a page that ends at the end of a stream goes on from where its search
@@ -786,20 +799,24 @@ fn a_stream_that_grows_between_pages_is_searched_from_where_the_page_ended() {
     }
 }
 
-/// Lead decision 4: the index counts against the total budget; over it, the oldest output is
-/// left out of the index and still found by reading it.
+/// Lead decision 4, round 2 decision 2: the index keeps within its share of the total budget;
+/// past it, the oldest output leaves the index and is still found by reading it. Once there is
+/// room again, what was left out is indexed again.
 #[test]
-fn the_index_stays_within_the_total_budget_and_leaves_the_oldest_output_out() {
+fn the_index_keeps_within_its_share_and_takes_the_oldest_back_when_there_is_room() {
     let mut h = published(400, 2_048, false);
-    let chunks = h.store().output_disk_bytes(None).unwrap();
-    // Room beside the chunk files for about one row's estimate.
-    h.store_mut().set_budgets(Budgets { surface: u64::MAX, total: chunks + 2_000 });
+    // A share of about four rows' estimates.
+    let share = 16_000;
+    let total = share * 100 / INDEX_SHARE_PERCENT;
+    assert_eq!(index_share(total), share);
+    h.store_mut().set_budgets(Budgets { surface: u64::MAX, total });
     h.index_all();
     let conn = h.store().conn_for_tests();
     let index = index_estimate_bytes(conn).unwrap();
-    // The budget is checked before each piece: it is passed by one piece at most.
-    let piece = INDEX_BYTES_PER_ROW + INDEX_BYTES_PER_TRIGRAM * INDEX_PIECE_BYTES as u64;
-    assert!(index <= 2_000 + piece, "{index} bytes of index");
+    // The share is checked before each piece: it is passed by one piece at most.
+    let piece = INDEX_BYTES_PER_ROW + (INDEX_BYTES_PER_TRIGRAM + 12) * INDEX_PIECE_BYTES as u64;
+    assert!(index <= share + piece, "{index} bytes of index");
+    assert!(count(conn, "SELECT count(*) FROM output_search WHERE indexed = 1") > 0);
     assert!(count(conn, "SELECT count(*) FROM output_search WHERE indexed = 3") > 0);
     let left_out = count(conn, "SELECT max(id) FROM output_search WHERE indexed = 3");
     let kept_in =
@@ -807,7 +824,101 @@ fn the_index_stays_within_the_total_budget_and_leaves_the_oldest_output_out() {
     assert!(left_out < kept_in, "the oldest is left out");
     h.check(0, UNBOUNDED);
     h.check(1, EAGER);
+    // Room again: everything left out is indexed, with no new output to start it.
+    h.store_mut().set_budgets(Budgets::DEFAULT);
+    h.index_all();
+    let conn = h.store().conn_for_tests();
+    assert_eq!(count(conn, "SELECT count(*) FROM output_search WHERE indexed <> 1"), 0);
+    h.check(0, UNBOUNDED);
     h.check_rows();
+}
+
+/// Round 2, decision 2: retention counts the index, up to its share, with the chunk files
+/// against the total budget, so the oldest output is pruned to make room for it and the store
+/// as a whole stays within the budget.
+#[test]
+fn retention_counts_the_index_with_the_chunk_files_up_to_its_share() {
+    let mut h = published(400, 2_048, true);
+    let chunks = h.store().output_disk_bytes(None).unwrap();
+    let index = h.store().search_index_bytes().unwrap();
+    // A total that holds the chunk files alone, but not with the index's part of its share.
+    let room = index.min(chunks / 5) / 2;
+    let total = chunks + room;
+    assert!(room > 100 && index_share(total) > room, "{chunks} {index}");
+    h.store_mut().set_budgets(Budgets { surface: u64::MAX, total });
+    assert!(h.store().over_total_budget().unwrap(), "{chunks} + {index} against {total}");
+    let mut txn = h.store_mut().begin().unwrap();
+    let pruned = txn.enforce_budgets().unwrap();
+    txn.commit().unwrap();
+    assert!(!pruned.is_empty(), "the oldest output makes room");
+    assert!(pruned.iter().all(|p| p.first_line > 0));
+    for p in &pruned {
+        let s = (0..STREAMS).find(|s| h.source(*s) == p.source).unwrap();
+        h.kept[s].first = h.kept[s].first.max(p.first_line);
+    }
+    assert!(!h.store().over_total_budget().unwrap());
+    let held = h.store().output_disk_bytes(None).unwrap()
+        + h.store().search_index_bytes().unwrap().min(index_share(total));
+    assert!(held <= total, "{held} bytes held against {total}");
+    h.check(0, UNBOUNDED);
+    h.check_rows();
+}
+
+/// Text of `bytes` bytes in lines of `chars` characters drawn from `alphabet` by a fixed
+/// pseudo-random sequence, `cells` cells per character.
+fn text_lines(alphabet: &[char], chars: usize, cells: u32, bytes: usize) -> Vec<LogicalLine> {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut lines = Vec::new();
+    let mut total = 0;
+    while total < bytes {
+        let text: String = (0..chars)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                alphabet[(state % alphabet.len() as u64) as usize]
+            })
+            .collect();
+        total += text.len();
+        let width = cells * text.chars().count() as u32;
+        lines.push(LogicalLine::segment(StyledText::plain(text).unwrap(), width, false));
+    }
+    lines
+}
+
+/// Round 2, decision 2: what a row is counted at is never less than what its text takes in the
+/// database's pages, for ASCII words, base64, and CJK text.
+#[test]
+fn the_estimate_is_at_least_what_the_index_takes_on_disk() {
+    let words: Vec<char> = "the quick brown fox jumps over a lazy dog; error: 404 at line \
+                            0x7ff3 (retry 3/5) WARN cargo build --release"
+        .chars()
+        .collect();
+    let base64: Vec<char> =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".chars().collect();
+    let cjk: Vec<char> = (0x4E00u32..0x4E00 + 2_000).filter_map(char::from_u32).collect();
+    let kinds: [(&str, &[char], usize, u32); 3] = [
+        ("ascii", words.as_slice(), 100, 1),
+        ("base64", base64.as_slice(), 76, 1),
+        ("cjk", cjk.as_slice(), 40, 2),
+    ];
+    for (kind, alphabet, chars, cells) in kinds {
+        let mut h = Harness::new(256 * 1024);
+        let empty = h.store().search_index_disk_bytes().unwrap();
+        let lines = text_lines(alphabet, chars, cells, 640 * 1024);
+        for batch in lines.chunks(500) {
+            let writer = h.writers[0].as_mut().unwrap();
+            let next = writer.next_line();
+            writer.append(next, batch).unwrap();
+            h.publish(0b001, None);
+        }
+        h.index_all();
+        let estimate = h.store().search_index_bytes().unwrap();
+        let disk = h.store().search_index_disk_bytes().unwrap() - empty;
+        let rows = count(h.store().conn_for_tests(), "SELECT count(*) FROM output_search");
+        eprintln!("{kind}: {rows} rows, estimate {estimate} bytes, pages {disk} bytes");
+        assert!(estimate >= disk, "{kind}: estimate {estimate} < {disk} on disk");
+    }
 }
 
 #[test]
@@ -851,7 +962,143 @@ fn rows_are_numbered_within_their_stream_and_reserve_ids_for_their_pieces() {
     assert_eq!(ids_for(0), 1);
     assert_eq!(ids_for(PIECE_FLOOR_BYTES - 1), 1);
     assert_eq!(ids_for(4 * 1024 * 1024), 86);
-    // The estimate counts distinct trigrams.
-    assert_eq!(index_estimate("aaaaaa"), INDEX_BYTES_PER_ROW + INDEX_BYTES_PER_TRIGRAM);
-    assert_eq!(index_estimate("abcd"), INDEX_BYTES_PER_ROW + 2 * INDEX_BYTES_PER_TRIGRAM);
+    // The estimate counts distinct trigrams, each with its own bytes.
+    assert_eq!(index_estimate("aaaaaa"), INDEX_BYTES_PER_ROW + INDEX_BYTES_PER_TRIGRAM + 3);
+    assert_eq!(index_estimate("abcd"), INDEX_BYTES_PER_ROW + 2 * (INDEX_BYTES_PER_TRIGRAM + 3));
+    assert_eq!(index_estimate("一二三"), INDEX_BYTES_PER_ROW + INDEX_BYTES_PER_TRIGRAM + 9);
+    assert_eq!(index_share(1_000), 200);
+}
+
+/// Round 2, decision 1: a page checks what it has cost before every source, so a rare query
+/// over a surface of thousands of runs, where the index names no row of most of them, ends
+/// each page within its budget: with no time to spend, a page finishes one stream. The pages
+/// still find exactly the one match.
+#[test]
+fn a_rare_query_over_thousands_of_runs_ends_each_page_within_its_budget() {
+    const RUNS: usize = 2_000;
+    const NEEDLE_RUN: usize = 1_337;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("store")).unwrap();
+    let mut nb = notebook(&mut store);
+    let mut sources = Vec::new();
+    // One transaction a run: the previous run's output and end, and this run's start.
+    let mut previous: Option<(RunId, OutputWriter)> = None;
+    for i in 0..=RUNS {
+        // The writer outlives the transaction that publishes it.
+        let mut finishing = previous.take();
+        let mut txn = store.begin().unwrap();
+        if let Some((run, writer)) = finishing.as_mut() {
+            let run = *run;
+            let source = OutputSource::Run(run);
+            let size = txn.publish(writer).unwrap();
+            txn.apply_delta(&nb.document.grow_output(source, size).unwrap()).unwrap();
+            nb.kernel.run_finished(run).unwrap();
+            let at = Timestamp(20);
+            let finished =
+                nb.document.finish_run(run, RunStatus::Succeeded, at, None, false).unwrap();
+            txn.apply_delta(&finished).unwrap();
+        }
+        let mut started = None;
+        if i < RUNS {
+            let (cell, run) = (CellId::new(), RunId::new());
+            let kernel = nb.kernel.id();
+            let text = format!("run {i}");
+            let queued =
+                nb.document.append_command(cell, run, kernel, text, RunOrigin::User).unwrap();
+            nb.kernel.submit(run).unwrap();
+            assert_eq!(nb.kernel.dispatch(), Some(run));
+            let number = nb.kernel.run_started(run).unwrap();
+            let start = nb.document.start_run(run, number, Timestamp(10), None, true, 0).unwrap();
+            txn.apply_delta(&queued).unwrap();
+            txn.apply_delta(&start).unwrap();
+            sources.push((cell, OutputSource::Run(run)));
+            started = Some(run);
+        }
+        txn.update_kernel_session(&record(&nb.kernel)).unwrap();
+        txn.commit().unwrap();
+        if let Some(run) = started {
+            let mut writer = store.output_writer(OutputSource::Run(run)).unwrap();
+            let text = if i == NEEDLE_RUN {
+                format!("run {i} found the NEEDLE")
+            } else {
+                format!("run {i} wrote this line")
+            };
+            let cells = text.len() as u32;
+            let line = LogicalLine::segment(StyledText::plain(text).unwrap(), cells, false);
+            writer.append(0, &[line]).unwrap();
+            previous = Some((run, writer));
+        }
+    }
+    while store.index_output(IndexLimits::DEFAULT).unwrap() {}
+    let query = SearchQuery { text: "needle".into(), ignore_case: true };
+    let all = store.search(&query, &sources, None, 0, UNBOUNDED).unwrap();
+    assert_eq!(all.matches.len(), 1, "{all:?}");
+    assert_eq!(all.matches[0].cell, sources[NEEDLE_RUN].0);
+    assert_eq!(all.next, None);
+    let spent = SearchWork { bytes: u64::MAX, time: Duration::ZERO };
+    let mut after: Option<SearchPosition> = None;
+    let mut found = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = store.search(&query, &sources, after, 0, spent).unwrap();
+        page.validate(after.as_ref()).unwrap();
+        pages += 1;
+        assert!(pages <= RUNS, "every page moves on by a stream");
+        found.extend(page.matches);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(found, all.matches);
+    assert_eq!(pages, RUNS, "a page with no time to spend finishes one stream");
+}
+
+/// Round 2, decision 6: deleting a surface whose output fills its budget (500 MB: 7,629 indexed
+/// pieces of 64 KiB) takes its index out in the same transaction. How long that takes, and the
+/// part of it that keeps the index's size, is printed (`--no-capture`; bench.md "Search
+/// index").
+#[test]
+fn deleting_a_full_surface_takes_its_index_out_with_it() {
+    const ROWS: i64 = (Budgets::DEFAULT.surface / INDEX_PIECE_BYTES as u64) as i64;
+    let mut h = Harness::new(64 * 1024);
+    append_filler(&mut h, 0, 0..1);
+    h.publish(0b001, None);
+    // The rows of a full surface, each of them that one line: a deletion costs per row (the
+    // row, its index entries, its text's entry, the triggers), not per byte of text.
+    let conn = h.store().conn_for_tests();
+    conn.execute(
+        "WITH RECURSIVE k(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM k WHERE n < ?1) \
+         INSERT INTO output_search \
+         (id, id_end, stream, seq, first_line, end_line, continues, indexed) \
+         SELECT s.id + 16 + k.n, s.id + 17 + k.n, s.stream, s.seq, 0, 1, 0, 0 \
+         FROM k, (SELECT id, stream, seq FROM output_search) s",
+        [ROWS - 1],
+    )
+    .unwrap();
+    h.index_all();
+    let conn = h.store().conn_for_tests();
+    assert_eq!(count(conn, "SELECT count(*) FROM output_search WHERE indexed = 1"), ROWS);
+    // What keeping the size costs: one update of the size a row, as the triggers do.
+    conn.execute_batch("SAVEPOINT sizes").unwrap();
+    let started = Instant::now();
+    for _ in 0..ROWS {
+        conn.prepare_cached(
+            "UPDATE output_search_meta SET index_bytes = index_bytes - 0 WHERE one = 1",
+        )
+        .unwrap()
+        .execute([])
+        .unwrap();
+    }
+    let sizes = started.elapsed();
+    conn.execute_batch("ROLLBACK TO sizes; RELEASE sizes").unwrap();
+    let started = Instant::now();
+    h.delete(0);
+    let took = started.elapsed();
+    eprintln!("deleting a surface of {ROWS} indexed rows: {took:?}, of which sizes {sizes:?}");
+    let conn = h.store().conn_for_tests();
+    assert!(text_ids(conn).is_empty(), "no text of the surface is left");
+    assert_eq!(index_estimate_bytes(conn).unwrap(), 0);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    h.check_rows();
 }

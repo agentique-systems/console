@@ -77,7 +77,7 @@ mod retention;
 pub use cache::CHUNK_CACHE_BYTES;
 pub(crate) use cache::ChunkCache;
 pub use retention::{Budgets, MAX_PRUNED_CHUNKS, Pruned};
-pub(crate) use retention::{disk_bytes, enforce, set_kept};
+pub(crate) use retention::{disk_bytes, enforce, held, set_kept};
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};

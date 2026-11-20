@@ -1059,7 +1059,9 @@ impl<'s> Txn<'s> {
 
     /// Brings output within the store's [`Budgets`] (spec §10.3; see
     /// [`Store::set_budgets`](crate::Store::set_budgets)): while a surface holds more than its
-    /// budget, or the store more than the total, the oldest output is removed, a chunk at a
+    /// budget, or the store more than the total (chunk files, and the search index up to its
+    /// share: [`Store::over_total_budget`](crate::Store::over_total_budget)), the oldest output
+    /// is removed, a chunk at a
     /// time, down to 15/16 of the budget; output marked kept ([`Txn::set_output_kept`]) goes
     /// last, and a running run loses its oldest lines while it runs. Rows go now, files after
     /// the commit, as for [`Txn::remove_output`]; at most
@@ -1069,7 +1071,7 @@ impl<'s> Txn<'s> {
     /// Returns what was removed, one entry per stream: the daemon tells its clients through a
     /// document delta (`Document::remove_output`), which the store needs no part of (output
     /// sizes in deltas are ignored, [`Txn::apply_delta`]). Call it after the publishes and
-    /// writes of a transaction; it costs two indexed reads when every budget holds.
+    /// writes of a transaction; it costs three indexed reads when every budget holds.
     pub fn enforce_budgets(&mut self) -> Result<Vec<Pruned>, StoreError> {
         let budgets = self.budgets;
         self.atomically(|txn| {

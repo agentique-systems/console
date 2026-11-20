@@ -19,14 +19,17 @@
 -- candidate against the lines themselves.
 --
 -- `indexed`: 0 waiting to be indexed (a publish records the row; the store indexes it in
--- bounded steps while it is idle); 1 indexed; 2 its chunk could not be read (a search skips it
--- with a warning); 3 left out of the index by the store's budget (a search reads it).
+-- bounded steps while it is idle); 1 indexed; 2 its chunk could not be read (a search tries it
+-- and skips it with a warning; every open of the store sets it waiting again); 3 left out of
+-- the index to keep the index within its share of the budget (a search reads it; it waits
+-- again once the index has room).
 -- `continues`: the row's last line continues a logical line into the next row. A search reads
 -- every row that is not indexed or that continues, whatever the index says.
 --
 -- `index_bytes`: an estimate of what an indexed row's text takes in the index; their sum is
--- `output_search_meta.index_bytes`, kept by the triggers below and counted against the store's
--- total budget for output (spec §10.3).
+-- `output_search_meta.index_bytes`, kept by the triggers below, held within the index's share
+-- of the store's total budget for output and counted with the chunk files against that budget
+-- (spec §10.3).
 
 CREATE VIRTUAL TABLE output_text USING fts5(
     text,

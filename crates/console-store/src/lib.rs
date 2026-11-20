@@ -129,7 +129,7 @@ pub use migrate::{MIGRATIONS, Migration, MigrationReport, migrate, restore_backu
 pub use operations::OperationRecord;
 pub use output::{Budgets, CHUNK_CACHE_BYTES, LineRange, OutputWriter, Pruned, StreamSize};
 pub use read::KernelSessionRecord;
-pub use search::{INDEX_PIECE_BYTES, IndexError, IndexLimits, SearchWork};
+pub use search::{INDEX_PIECE_BYTES, INDEX_SHARE_PERCENT, IndexError, IndexLimits, SearchWork};
 pub use store::{RecoveryReport, Store};
 pub use txn::{Committed, Txn};
 

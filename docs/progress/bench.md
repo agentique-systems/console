@@ -138,6 +138,36 @@ What changed after run 3 (not measured yet: AWS SSO expired during M2-11):
 Left to run: `cargo xtask bench --os windows --metric M-08` three times on fresh reference
 instances (the numbers per stage, the spread, then `--save-baseline` for the six metrics).
 
+### M2-05: the search index — measurement pending
+
+The index of output for search (`crates/console-store/src/search.rs`, "Disk") is built while
+the store thread is idle, in steps of at most 3 ms or 64 KiB of text, and pauses for 250 ms
+after output, so M-08 does not pay for it. `stage.store` indexes everything it wrote afterwards
+and prints the index's size in pages (`dbstat`), the size it is counted at, the text indexed
+per second, and the median and slowest step.
+
+* **Counted size.** Each indexed row counts 160 bytes plus, per distinct trigram of its text,
+  10 bytes plus the trigram's own bytes (13 for ASCII, 19 for three CJK characters): what a
+  trigram new to a segment takes (its key, the row's ID, its place in the page index). Merged
+  segments hold each key once, so the count stays above the pages.
+  `search_tests::the_estimate_is_at_least_what_the_index_takes_on_disk` asserts it for ASCII
+  words, base64 and CJK text and prints both numbers.
+* **Its share of the budget.** The index may take 20 % of the total budget
+  (`INDEX_SHARE_PERCENT`, 800 MB of 4 GB). Past its share it takes its oldest rows out
+  (`indexed = 3`; searches read them as text not indexed) and indexes them again, newest first,
+  once it is below seven eighths of its share. Retention counts the chunk files plus the index,
+  up to its share, against the total: a publish prunes the oldest output to make room, and so
+  does the store thread after an index step that took the store past the total (a transaction of
+  its own, durable, reported like a commit's pruning). The per-surface budget counts chunk files
+  only.
+* **Deletion.** `search_tests::deleting_a_full_surface_takes_its_index_out_with_it` deletes the
+  output of a full surface (500 MB: 7,629 indexed rows of 64 KiB) and prints the time, and the
+  part of it that the index's size bookkeeping takes (one update per row, by trigger). Over
+  100 ms in all, the bookkeeping is to be done once per statement instead.
+
+Left to run: the console-store tests above with `--no-capture` on both builders, and the M-08
+run, to fill in the sizes, the rate, and the deletion time here.
+
 ## Noise and gating
 
 Three runs of the unchanged build on fresh reference instances. Spread = (max - min) / median of

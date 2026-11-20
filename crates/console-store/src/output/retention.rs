@@ -17,7 +17,9 @@
 //! created (a stream is created with its run or cell), and within a stream by line. "Oldest
 //! surfaces" are the surfaces created first: documents are ordered by their UUIDv7, which is
 //! time-ordered (spec §2.4). The budgets count the bytes of chunk files that rows reference,
-//! as the database counts them (`schema_v5.sql`). A budget that is exceeded is brought down to
+//! as the database counts them (`schema_v5.sql`); the total budget also counts the search index
+//! up to its share of that budget (`crate::search`, "Disk"), so that output is pruned to make
+//! room for the index of recent output. A budget that is exceeded is brought down to
 //! 15/16 of itself ([`low_water`]), so that a run that keeps printing at the budget is pruned
 //! in steps of a sixteenth of the budget rather than at every flush.
 //!
@@ -138,12 +140,21 @@ pub(crate) fn enforce(
         allowed -= chunks;
         apply(tx, output, cuts, &mut pruned, &mut files)?;
     }
-    let total = disk_bytes(tx, None)?;
+    let total = held(tx, budgets.total)?;
     if total > budgets.total {
+        // Counted in chunk files only: the index of the output removed goes with it too, which
+        // the next call counts.
         let (cuts, _) = oldest(tx, None, total - low_water(budgets.total), allowed)?;
         apply(tx, output, cuts, &mut pruned, &mut files)?;
     }
     Ok((pruned, files))
+}
+
+/// What the store holds against its `total` budget: the chunk files, and the search index up
+/// to its share of the budget (module documentation).
+pub(crate) fn held(tx: &Connection, total: u64) -> Result<u64, StoreError> {
+    let index = crate::search::index_estimate_bytes(tx)?.min(crate::search::index_share(total));
+    Ok(disk_bytes(tx, None)?.saturating_add(index))
 }
 
 /// The oldest chunks of `document` (or of the whole store) that together hold at least

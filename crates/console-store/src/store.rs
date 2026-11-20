@@ -234,7 +234,7 @@ impl Store {
         let supported = MIGRATIONS.last().map_or(0, |last| last.version);
         let mut conn = db::open_database(&db_path, supported)?;
         let migration = migrate(&mut conn, &paths.backups, MIGRATIONS)?;
-        search::check_unicode(&mut conn)?;
+        search::open_index(&mut conn)?;
 
         let mut store = Store {
             conn,
@@ -486,9 +486,12 @@ impl Store {
     /// One step of indexing output for search (`crate::search`): pieces of the newest output
     /// that waits, within `limits`, in one transaction committed without waiting for the disk
     /// (`synchronous = NORMAL`; a crash may lose it, which leaves its output waiting). The
-    /// index is kept within what the total budget leaves beside the chunk files: the oldest
-    /// output is left out of it. Returns whether more waits. The daemon calls it while it is
-    /// idle; searches are exact whether or not what they read is indexed, only slower without.
+    /// index is kept within its share of the total budget
+    /// ([`INDEX_SHARE_PERCENT`](crate::INDEX_SHARE_PERCENT)): the oldest output is left out of
+    /// it, and indexed again once there is room. Returns whether more waits. The daemon calls
+    /// it while it is idle; searches are exact whether or not what they read is indexed, only
+    /// slower without. A step may take the store past its total budget, which counts the
+    /// index: see [`Store::over_total_budget`].
     ///
     /// A failed step is rolled back ([`IndexError::Step`]): the caller stops indexing. Only a
     /// connection that cannot return to full durability afterwards ([`IndexError::Durability`])
@@ -512,6 +515,15 @@ impl Store {
             (Ok(more), Ok(())) => Ok(more),
             (Err(error), Ok(())) => Err(IndexError::Step(error)),
         }
+    }
+
+    /// Whether the store holds more than its total budget for output: its chunk files and its
+    /// search index, up to the index's share (spec §10.3; `crate::search`, "Disk"). Indexing
+    /// ([`Store::index_output`]) can take it there: the caller then removes the oldest output
+    /// with [`Txn::enforce_budgets`](crate::Txn::enforce_budgets), durably, as after a publish.
+    /// Two indexed reads.
+    pub fn over_total_budget(&self) -> Result<bool, StoreError> {
+        Ok(output::held(&self.conn, self.budgets.total)? > self.budgets.total)
     }
 
     /// What the search index takes in the database, measured page by page (`dbstat`). It reads
