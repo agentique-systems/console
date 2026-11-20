@@ -331,7 +331,9 @@ fn wait(
 ) -> Waited {
     let received = match (timer, limit) {
         (Some(timer), Some(limit)) => {
-            match timer.block_on(tokio::time::timeout(limit, queue.recv())) {
+            // The timeout is made inside the runtime: its timer needs the runtime's time driver
+            // when it is created, not only when it is polled.
+            match timer.block_on(async { tokio::time::timeout(limit, queue.recv()).await }) {
                 Ok(job) => job,
                 Err(_) => return Waited::TimedOut,
             }
