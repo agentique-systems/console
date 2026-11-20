@@ -431,43 +431,43 @@ impl RootView {
             }
             DaemonEvent::Kernel(info) => {
                 self.workbench.kernel_changed(info.clone());
-                self.to_panes(|_| true, &DaemonEvent::Kernel(info), window, cx);
+                self.hand_to_panes(|_| true, &DaemonEvent::Kernel(info), window, cx);
             }
             DaemonEvent::Snapshot(snapshot) => {
                 let document = snapshot.document;
                 let event = DaemonEvent::Snapshot(snapshot);
-                self.to_panes(|pane| pane.document_id() == Some(document), &event, window, cx);
+                self.hand_to_panes(|pane| pane.document_id() == Some(document), &event, window, cx);
             }
             DaemonEvent::Delta(delta) => {
                 let document = delta.document;
                 let event = DaemonEvent::Delta(delta);
-                self.to_panes(|pane| pane.document_id() == Some(document), &event, window, cx);
+                self.hand_to_panes(|pane| pane.document_id() == Some(document), &event, window, cx);
             }
             DaemonEvent::DocumentEnded(document) => {
                 let event = DaemonEvent::DocumentEnded(document);
-                self.to_panes(|pane| pane.document_id() == Some(document), &event, window, cx);
+                self.hand_to_panes(|pane| pane.document_id() == Some(document), &event, window, cx);
             }
             DaemonEvent::Lines(lines) => {
                 let source = lines.source;
                 let event = DaemonEvent::Lines(lines);
-                self.to_panes(|pane| pane.model().has_source(source), &event, window, cx);
+                self.hand_to_panes(|pane| pane.model().has_source(source), &event, window, cx);
             }
             event @ (DaemonEvent::Screen(_) | DaemonEvent::ScreenEnded(_)) => {
-                self.to_panes(|_| true, &event, window, cx);
+                self.hand_to_panes(|_| true, &event, window, cx);
             }
             event @ (DaemonEvent::Completions { id, .. } | DaemonEvent::History { id, .. }) => {
                 let tag = editor_request_tag(id);
-                self.to_panes(|pane| pane.tag() == tag, &event, window, cx);
+                self.hand_to_panes(|pane| pane.tag() == tag, &event, window, cx);
             }
             DaemonEvent::Failed { request, error } => {
                 let event = DaemonEvent::Failed { request, error: error.clone() };
                 match request {
                     RequestKind::Complete(id) | RequestKind::History(id) => {
                         let tag = editor_request_tag(id);
-                        self.to_panes(|pane| pane.tag() == tag, &event, window, cx);
+                        self.hand_to_panes(|pane| pane.tag() == tag, &event, window, cx);
                     }
                     RequestKind::SubscribeDocument(document) | RequestKind::Submit(document) => {
-                        self.to_panes(
+                        self.hand_to_panes(
                             |pane| pane.document_id() == Some(document),
                             &event,
                             window,
@@ -475,10 +475,15 @@ impl RootView {
                         );
                     }
                     RequestKind::Fetch { source, .. } => {
-                        self.to_panes(|pane| pane.model().has_source(source), &event, window, cx);
+                        self.hand_to_panes(
+                            |pane| pane.model().has_source(source),
+                            &event,
+                            window,
+                            cx,
+                        );
                     }
                     RequestKind::SubscribeScreen(_) | RequestKind::Input(_) => {
-                        self.to_panes(|_| true, &event, window, cx);
+                        self.hand_to_panes(|_| true, &event, window, cx);
                     }
                     RequestKind::Workbench => {
                         let why = display_line(&error, 160);
@@ -501,7 +506,7 @@ impl RootView {
     }
 
     /// Hands `event` to every pane `wanted` picks.
-    fn to_panes(
+    fn hand_to_panes(
         &mut self,
         wanted: impl Fn(&NotebookPane) -> bool,
         event: &DaemonEvent,
