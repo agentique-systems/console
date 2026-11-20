@@ -15,11 +15,12 @@
 //!    normal end once that end is acknowledged (`docs/protocols/host.md` "End of a session").
 //!
 //! A connection that ends before that is flushed (everything handled is made durable, so the
-//! host resends exactly the rest), then reconnected ([`reconnect`]): attempts of
-//! [`RECONNECT_WINDOW`] each, paused with a growing backoff, while the host stays registered
-//! and for at most [`RECONNECT_LIMIT`]. A host that unregistered (it stopped listening) or did
-//! not listen within the limit is lost (spec §6.8 "Session host crash: that kernel session is
-//! Lost"). Nothing here ends a process: the host ends its own kernel on `terminate` and `kill`.
+//! host resends exactly the rest), then reconnected ([`reconnect`]). A host whose endpoint is
+//! not served for a whole [`RECONNECT_WINDOW`] is lost (spec §6.8 "Session host crash: that
+//! kernel session is Lost"): a running host serves its endpoint all the time, so it crashed. A
+//! connection that fails otherwise (the endpoint is busy, the handshake failed) is tried again
+//! with a growing backoff while the host stays registered, for at most [`RECONNECT_LIMIT`].
+//! Nothing here ends a process: the host ends its own kernel on `terminate` and `kill`.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -44,14 +45,13 @@ use crate::notebook::{HostFailure, HostRequest, InputRefused};
 /// busy machine.
 pub const START_WINDOW: Duration = Duration::from_secs(20);
 
-/// How long one attempt to reconnect to a host waits for it to listen *(tunable)*.
+/// How long a host whose connection broke may leave its endpoint unserved before its session
+/// is lost *(tunable)*: a host serves its endpoint from before it registers until after its
+/// session ended (`crate::hosts::discover`), so one that does not for this long crashed.
 pub const RECONNECT_WINDOW: Duration = Duration::from_secs(2);
 
-/// How long a registered host whose connection broke may take to listen again before its
-/// session is lost *(tunable)*. A host binds its endpoint before it registers and unregisters
-/// only after it stopped listening (`crate::hosts::discover`), so a registered host that does
-/// not listen is slow (a busy machine) or crashed; this limit ends the wait for one that
-/// crashed.
+/// How long connections to a registered host that serves its endpoint may keep failing for
+/// other reasons before its session is lost *(tunable)*.
 pub const RECONNECT_LIMIT: Duration = Duration::from_secs(120);
 
 /// The longest pause between two attempts to reconnect *(tunable)*.
@@ -136,10 +136,16 @@ async fn open(
         return reconnect(hub, context, kernel).await;
     }
     {
-        let live: HashSet<KernelSessionId> = lock(hub)
-            .core()
-            .map(|core| core.notebook().live_kernel_ids().into_iter().collect())
-            .unwrap_or_default();
+        // Logs of live sessions and of hosts with a task are written to: left alone.
+        let live: HashSet<KernelSessionId> = {
+            let hub = lock(hub);
+            let mut live: HashSet<KernelSessionId> = hub
+                .core()
+                .map(|core| core.notebook().live_kernel_ids().into_iter().collect())
+                .unwrap_or_default();
+            live.extend(hub.host_tasks());
+            live
+        };
         let dir = context.log_dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
             super::logs::prune(&dir, &live, super::logs::Limits::DEFAULT)
@@ -203,12 +209,13 @@ async fn reconnect(
         };
         // One look at a local file: not worth a blocking task.
         let registered = registration.try_exists().unwrap_or(false);
-        let waiting = matches!(error, ConnectionError::Timeout(_));
-        if !(waiting && registered && Instant::now() < give_up) {
+        // Not served for a whole window: crashed. Anything else is tried again.
+        let unserved = matches!(error, ConnectionError::Timeout(_));
+        if unserved || !registered || Instant::now() >= give_up {
             tracing::warn!(kernel_session = %kernel, %error, registered, "the host is gone");
             return Err(Some(HostFailure::Lost));
         }
-        tracing::info!(kernel_session = %kernel, ?pause, "the host does not listen yet; trying again");
+        tracing::info!(kernel_session = %kernel, %error, ?pause, "no connection to the host; trying again");
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(RECONNECT_BACKOFF);
         let stopping = {
@@ -270,7 +277,9 @@ async fn serve(
     let status = *conn.status();
     {
         let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
-        lock(hub).host_connected(kernel, &status, permit);
+        // `negotiated` is known once the handshake is done, which `connect` waits for.
+        let negotiated = conn.link().negotiated().unwrap_or(console_protocol::host::V1_0);
+        lock(hub).host_connected(kernel, &status, negotiated, permit);
     }
     tracing::info!(kernel_session = %kernel, resumed_from = stored, next = status.next_seq, "connected to the session host");
     loop {

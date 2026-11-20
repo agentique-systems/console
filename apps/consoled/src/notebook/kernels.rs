@@ -28,8 +28,9 @@ use console_domain::kernel::{
 use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
+use console_protocol::ProtocolVersion;
 use console_protocol::common::{ErrorCode, RemoteError};
-use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
+use console_protocol::host::{self, HostCommand, HostEvent, HostStatus, OutputStream};
 use console_store::{KernelSessionRecord, StreamSize};
 use tokio::time::Instant;
 
@@ -71,6 +72,10 @@ pub enum HostPhase {
     /// A restart's successor: it starts when its predecessor has ended, and is not stored
     /// before that (a surface binds at most one live kernel session, spec §2.2).
     Deferred,
+    /// Restored from the store at the daemon's start; its host is not looked for yet (the
+    /// registry of session hosts could not be read, `crate::seam::resume_at_start`). Nothing
+    /// can be done to it until then.
+    Waiting,
     /// Its host task starts the session host and connects.
     Connecting,
     /// Connected: commands reach the host.
@@ -121,9 +126,6 @@ pub struct Kernel {
     ended_at: Option<Timestamp>,
     /// The one run of a Raw-level kernel (spec §4.2).
     raw_run: Option<RunId>,
-    /// The kernel fell back to Raw after its launch (`kernel_hello` with level Raw): its one
-    /// run is handed over with `submit_run`, not with the launch.
-    fell_back: bool,
     phase: HostPhase,
     /// The last reliable host message handled.
     routed: u64,
@@ -132,11 +134,16 @@ pub struct Kernel {
     catch_up: Option<u64>,
     /// The run the host held when it was last connected to (`HostStatus::run`).
     host_run: Option<RunId>,
+    /// Restored from the store and not connected to its host yet: the daemon before this one
+    /// may have handed the first queued run over (the store records starts, not hand-overs).
+    handed_unknown: bool,
     output: OutputBook,
     /// The `System` cell of the startup output while it takes lines (spec §4.4 item 7).
     startup: Option<CellId>,
     /// The `Output` cell of the current burst of background output (spec §4.5 rule 2).
-    burst: Option<(u64, CellId)>,
+    /// The burst number is unknown for a cell restored from the store (a daemon restart): the
+    /// next burst the host reports continues that cell.
+    burst: Option<(Option<u64>, CellId)>,
     /// The next step of an end request and when it is due.
     ending: Option<(EndStep, Instant)>,
     /// A restart: the kernel session that starts once this one has ended.
@@ -150,11 +157,11 @@ impl Kernel {
             started_at,
             ended_at: None,
             raw_run: None,
-            fell_back: false,
             phase,
             routed: 0,
             catch_up: None,
             host_run: None,
+            handed_unknown: false,
             output: OutputBook::default(),
             startup: None,
             burst: None,
@@ -217,15 +224,88 @@ fn unreconnected() -> RemoteError {
 }
 
 /// What the `launch` of a kernel session carries.
-fn launch_command(kernel: &Kernel) -> HostCommand {
-    HostCommand::Launch {
-        launch: kernel.session.launch().clone(),
-        size: kernel.session.size(),
-        raw_run: kernel.raw_run,
+/// The `launch` of a kernel on a connection that negotiated `negotiated`: a Raw launch names
+/// its one run, a Full or Prompt launch its fallback run where the host carries the fallback
+/// (`host::supports_fallback`; a 1.0 host never falls back).
+fn launch_command(kernel: &Kernel, negotiated: ProtocolVersion) -> Option<HostCommand> {
+    let session = &kernel.session;
+    let run = kernel.raw_run.or(session.fallback_run());
+    match host::launch_command(session.launch().clone(), session.size(), run, negotiated) {
+        Ok(command) => Some(command),
+        Err(error) => {
+            tracing::warn!(kernel_session = %session.id(), %error, "no launch for the kernel");
+            None
+        }
     }
 }
 
+/// The host holds `held`, which the session has queued: the daemon before this one handed it
+/// over. It executes; the rest of the queue keeps its order.
+fn adopt_held_run(kernel: &mut Kernel, held: RunId) {
+    let session = &kernel.session;
+    if session.state().run().is_some() || !session.queued().any(|run| run == held) {
+        return;
+    }
+    if session.queued().next() != Some(held) {
+        let rest: Vec<RunId> = session.queued().filter(|run| *run != held).collect();
+        let reordered = KernelSession::restore(
+            session.info(),
+            session.runs_started(),
+            false,
+            std::iter::once(held).chain(rest),
+        );
+        match reordered {
+            Ok(session) => kernel.session = session,
+            Err(error) => {
+                tracing::warn!(%held, %error, "the run the host holds cannot be put first");
+                return;
+            }
+        }
+    }
+    let _ = kernel.session.dispatch();
+}
+
 impl Notebook {
+    /// A session restored at the daemon's start whose host is not looked for yet (the
+    /// registry could not be read): nothing can be done to it until it is.
+    pub fn await_host(&mut self, id: KernelSessionId) {
+        if let Some(kernel) = self.kernel_mut(id)
+            && kernel.phase == HostPhase::Connecting
+            && kernel.handed_unknown
+        {
+            kernel.phase = HostPhase::Waiting;
+        }
+    }
+
+    /// A restored session's host task is about to look for its host.
+    pub fn reconnecting(&mut self, id: KernelSessionId) {
+        if let Some(kernel) = self.kernel_mut(id)
+            && kernel.phase == HostPhase::Waiting
+        {
+            kernel.phase = HostPhase::Connecting;
+        }
+    }
+
+    /// Whether `run` is queued in a session not reconnected since the daemon's start, with no
+    /// run in progress: the daemon before this one may have handed it over (the order of the
+    /// queue across daemon instances is not known for sure), so it cannot be withdrawn until
+    /// the host says which run it holds.
+    #[must_use]
+    pub fn may_be_handed_over(&self, kernel: KernelSessionId, run: RunId) -> bool {
+        self.kernel(kernel).is_some_and(|k| {
+            k.handed_unknown
+                && k.session.state().run().is_none()
+                && k.session.queued().any(|queued| queued == run)
+        })
+    }
+
+    /// Whether the session waits for the registry of session hosts to be read: nothing can be
+    /// done to it until then.
+    #[must_use]
+    pub fn waits_for_host(&self, kernel: KernelSessionId) -> bool {
+        self.kernel(kernel).is_some_and(|k| k.phase == HostPhase::Waiting)
+    }
+
     fn kernel_mut(&mut self, id: KernelSessionId) -> Option<&mut Kernel> {
         match self.kernels.get_mut(&id) {
             Some(KernelEntry::Live(kernel)) => Some(kernel),
@@ -321,8 +401,16 @@ impl Notebook {
         if cwd.is_some() {
             launch.cwd = cwd;
         }
-        KernelSession::new(KernelSessionId::new(), surface, launch, size)
-            .map_err(|e| RemoteError::new(ErrorCode::Unsupported, e.to_string()))
+        let level = launch.level;
+        let session = KernelSession::new(KernelSessionId::new(), surface, launch, size)
+            .map_err(|e| RemoteError::new(ErrorCode::Unsupported, e.to_string()))?;
+        // The run a Full or Prompt kernel becomes if its integration does not come up (spec
+        // §4.2): recorded with the session before its launch names it.
+        if level == KernelLevel::Raw {
+            Ok(session)
+        } else {
+            session.with_fallback_run(RunId::new()).map_err(internal)
+        }
     }
 
     /// Stores a kernel session that is to start now, binds it to its surface, and plans the
@@ -393,6 +481,7 @@ impl Notebook {
         };
         match self.kernel(current) {
             None => return Err(unreconnected()),
+            Some(kernel) if kernel.phase == HostPhase::Waiting => return Err(unreconnected()),
             Some(kernel) if kernel.successor.is_some() => {
                 return Err(busy("the kernel is already restarting"));
             }
@@ -439,6 +528,9 @@ impl Notebook {
             KernelState::Starting | KernelState::Idle | KernelState::Busy(_)
         ) {
             return Ok(plan);
+        }
+        if kernel.phase == HostPhase::Waiting {
+            return Err(unreconnected());
         }
         if kernel.phase == HostPhase::Deferred {
             // A restart's successor that never started is dropped: it was never stored.
@@ -506,12 +598,24 @@ impl Notebook {
     /// "Connection"). A fresh host gets `launch`, or the end of its session if an end was
     /// requested meanwhile; after a reconnect, runs wait until the host's resent messages are
     /// handled.
-    pub fn host_connected(&mut self, id: KernelSessionId, status: &HostStatus, now: Now) -> Plan {
+    pub fn host_connected(
+        &mut self,
+        id: KernelSessionId,
+        status: &HostStatus,
+        negotiated: ProtocolVersion,
+        now: Now,
+    ) -> Plan {
         let mut plan = Plan::default();
         let step = self.tunables.end_step;
         let Some(kernel) = self.kernel_mut(id) else { return plan };
         kernel.phase = HostPhase::Connected;
         kernel.host_run = status.run;
+        // The host says which run it holds: one the daemon before handed over executes,
+        // whatever this daemon's order of its queue.
+        if let Some(held) = status.run.filter(|_| status.launched) {
+            adopt_held_run(kernel, held);
+        }
+        kernel.handed_unknown = false;
         let resent = status.next_seq.saturating_sub(1);
         kernel.catch_up = (resent > kernel.routed).then_some(resent);
         let ending = matches!(kernel.session.state(), KernelState::Ending(_));
@@ -531,7 +635,7 @@ impl Notebook {
             if kernel.raw_run.is_some() {
                 kernel.session.dispatch();
             }
-            Some(launch_command(kernel))
+            launch_command(kernel, negotiated)
         } else if ending {
             Some(HostCommand::Terminate)
         } else {
@@ -558,9 +662,9 @@ impl Notebook {
     fn resume_runs(&mut self, id: KernelSessionId, plan: &mut Plan) {
         let Some(kernel) = self.kernel(id) else { return };
         // A kernel that is ending gets no run: its host was told to end the session. A Raw
-        // kernel's run came with the launch, unless the kernel fell back to Raw later.
+        // kernel's run, a fallback run included, is the host's own: never handed over.
         let pending = match kernel.session.state() {
-            KernelState::Busy(run) if Some(run) != kernel.raw_run || kernel.fell_back => Some(run),
+            KernelState::Busy(run) if Some(run) != kernel.raw_run => Some(run),
             KernelState::Busy(_) | KernelState::Ending(_) => return,
             _ => None,
         };
@@ -809,7 +913,7 @@ impl Notebook {
             OutputStream::Run(run) => Some(OutputSource::Run(run)),
             OutputStream::Startup => self.startup_cell(id, document, previous, at, plan),
             OutputStream::Background(burst) => {
-                self.burst_cell(id, document, previous, burst, at, plan, now)
+                self.burst_cell(id, document, previous, burst, first_line, at, plan, now)
             }
         };
         let Some(kernel) = self.kernel_mut(id) else { return };
@@ -874,14 +978,27 @@ impl Notebook {
         document: DocumentId,
         previous: u64,
         burst: u64,
+        first_line: u64,
         at: Timestamp,
         plan: &mut Plan,
         _now: Now,
     ) -> Option<OutputSource> {
         let current = self.kernel(id)?.burst;
         match current {
-            Some((n, cell)) if n == burst => return Some(OutputSource::Cell(cell)),
-            Some((n, _)) if n > burst => return None,
+            Some((Some(n), cell)) if n == burst => return Some(OutputSource::Cell(cell)),
+            Some((Some(n), _)) if n > burst => return None,
+            Some((None, cell)) => {
+                // A cell stored before burst numbers were (schema v2): lines that go on where
+                // its lines end are its burst's; anything else is another burst.
+                let kernel = self.kernel_mut(id)?;
+                let source = OutputSource::Cell(cell);
+                let lines = kernel.output.streams.get(&source).map_or(0, |s| s.size().lines);
+                if lines > 0 && first_line == lines {
+                    kernel.burst = Some((Some(burst), cell));
+                    plan.write(Write::OutputBurst(cell, burst));
+                    return Some(source);
+                }
+            }
             _ => {}
         }
         self.structural(id, previous, plan);
@@ -890,8 +1007,10 @@ impl Notebook {
         }
         let cell = CellId::new();
         self.change_document(plan, document, |doc| doc.append_output_cell(cell, id, at)).ok()?;
+        // Stored with the cell, so that a restarted daemon knows the burst it holds.
+        plan.write(Write::OutputBurst(cell, burst));
         let kernel = self.kernel_mut(id)?;
-        kernel.burst = Some((burst, cell));
+        kernel.burst = Some((Some(burst), cell));
         kernel.output.streams.insert(OutputSource::Cell(cell), StreamSize::default());
         Some(OutputSource::Cell(cell))
     }
@@ -927,45 +1046,38 @@ impl Notebook {
     }
 
     /// A Full or Prompt kernel whose integration did not come up fell back to Raw
-    /// (`kernel_hello` with level Raw; spec §4.2): runs queued meanwhile are withdrawn (spec
-    /// §3.6 "No hidden replay"), and the kernel gets its one run, a command cell without text,
-    /// which the host is told of with `submit_run { run, "" }` ([`Notebook::dispatch`], after
-    /// this event). The run gets no `run_finished`: it ends with the session.
+    /// (`kernel_hello` RAW, spec §4.2): the runs queued meanwhile end Interrupted without
+    /// starting (spec §3.6 "No hidden replay"), and the kernel is its fallback run from now on,
+    /// which the host started itself (it reports `run_started`, never `run_finished`: the run
+    /// ends with the session). Its cell is a command cell without text.
     fn fall_back_to_raw(
         &mut self,
         id: KernelSessionId,
         document: DocumentId,
+        withdrawn: Vec<RunId>,
         plan: &mut Plan,
         now: Now,
     ) {
-        let Some(kernel) = self.kernel_mut(id) else { return };
-        let queued: Vec<RunId> = kernel.session.queued().collect();
-        for run in &queued {
-            let _ = kernel.session.cancel(*run);
-        }
-        for run in queued {
-            if let Err(error) = self.change_document(plan, document, |doc| doc.remove_run(run)) {
-                tracing::warn!(kernel_session = %id, %error, "a queued run was not withdrawn");
+        for run in withdrawn {
+            let ended = self.change_document(plan, document, |doc| {
+                doc.finish_run(run, RunStatus::Interrupted, now.wall, None, false)
+            });
+            if let Err(error) = ended {
+                tracing::warn!(kernel_session = %id, %error, "a queued run of a fallback did not end");
             }
             plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
         }
-        let (cell, run) = (CellId::new(), RunId::new());
+        let Some(run) = self.kernel(id).and_then(|kernel| kernel.session.fallback_run()) else {
+            return;
+        };
         let appended = self.change_document(plan, document, |doc| {
-            doc.append_command(cell, run, id, String::new(), RunOrigin::User)
+            doc.append_command(CellId::new(), run, id, String::new(), RunOrigin::User)
         });
         if let Err(error) = appended {
-            tracing::warn!(kernel_session = %id, %error, "the Raw run of a fallback was refused");
-            return;
+            tracing::warn!(kernel_session = %id, %error, "the cell of the fallback run was refused");
         }
-        let Some(kernel) = self.kernel_mut(id) else { return };
-        match kernel.session.submit(run) {
-            Ok(()) => {
-                kernel.raw_run = Some(run);
-                kernel.fell_back = true;
-            }
-            Err(error) => {
-                tracing::warn!(kernel_session = %id, %error, "the Raw run of a fallback was refused");
-            }
+        if let Some(kernel) = self.kernel_mut(id) {
+            kernel.raw_run = Some(run);
         }
     }
 
@@ -975,24 +1087,34 @@ impl Notebook {
         match event {
             HostEvent::KernelHello { level, cwd } => {
                 let Some(kernel) = self.kernel_mut(id) else { return };
-                if let Err(error) = kernel.session.apply(KernelEvent::Hello(level)) {
-                    tracing::warn!(kernel_session = %id, %error, "a hello was refused");
-                    return;
-                }
+                let applied = match kernel.session.apply(KernelEvent::Hello(level)) {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        tracing::warn!(kernel_session = %id, %error, "a hello was refused");
+                        return;
+                    }
+                };
                 if let Some(cwd) = cwd {
                     let _ = kernel.session.set_cwd(cwd);
                 }
-                let fell_back = level == KernelLevel::Raw && kernel.raw_run.is_none();
                 if let Some(cell) = kernel.startup.take() {
                     self.seal(id, document, cell, plan);
                 }
-                if fell_back {
-                    self.fall_back_to_raw(id, document, plan, now);
+                if let Applied::FellBack { withdrawn } = applied {
+                    self.fall_back_to_raw(id, document, withdrawn, plan, now);
                 }
                 self.write_kernel(plan, id, false);
             }
             HostEvent::RunStarted { run, at, cwd, type_ahead_discarded } => {
                 let Some(kernel) = self.kernel_mut(id) else { return };
+                // A host only starts a run it was handed. The next queued run starting means
+                // it was handed over by the daemon before this one, whose hand-over the store
+                // does not record (a daemon restart, spec §10.4): it executes.
+                if kernel.session.state().run().is_none()
+                    && kernel.session.queued().next() == Some(run)
+                {
+                    let _ = kernel.session.dispatch();
+                }
                 let number = match kernel.session.run_started(run) {
                     Ok(number) => number,
                     Err(error) => {
@@ -1080,6 +1202,11 @@ impl Notebook {
         kernel.ended_at = Some(at.max(kernel.started_at));
         kernel.ending = None;
         let raw = kernel.raw_run;
+        // The first queued run of a session not reconnected since the daemon's start may have
+        // been handed over: it ends Interrupted (spec §4.5 rule 3), it is not withdrawn.
+        let handed = (kernel.handed_unknown && termination.run_in_progress.is_none())
+            .then(|| termination.never_started.first().copied())
+            .flatten();
         let open: Vec<CellId> =
             kernel.startup.take().into_iter().chain(kernel.burst.take().map(|(_, c)| c)).collect();
         let successor = kernel.successor.take();
@@ -1107,7 +1234,7 @@ impl Notebook {
         }
         for run in termination.never_started {
             // A Raw kernel's one run is the session itself: it ends with it, never started.
-            let ended = if raw == Some(run) {
+            let ended = if raw == Some(run) || handed == Some(run) {
                 self.change_document(plan, document, |doc| {
                     doc.finish_run(run, RunStatus::Interrupted, at, None, false)
                 })
@@ -1174,6 +1301,22 @@ impl Notebook {
             Some(_) => LostReason::EngineStopped,
             None => LostReason::HostLost,
         };
+        // Restored at load: it may have changed since (runs queued or withdrawn while it
+        // waited), so it ends from what it is now, not from the record read at load.
+        if let Some(kernel) = self.kernel_mut(id) {
+            kernel.phase = HostPhase::Gone;
+            match kernel.session.apply(KernelEvent::Lost(reason)) {
+                Ok(Applied::Ended(termination)) => {
+                    self.flush_writes(id, &mut plan);
+                    self.terminate(id, termination, now.wall, Some(reason), &mut plan, now);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(kernel_session = %id, %error, "a lost session was refused")
+                }
+            }
+            return plan;
+        }
         let document = self.document_of_surface(record.info.surface);
         if let Some(document) = document {
             let runs: Vec<(RunId, bool)> = self
@@ -1186,11 +1329,15 @@ impl Notebook {
                         .collect()
                 })
                 .unwrap_or_default();
-            // A Raw kernel's one run ends with it; queued runs of other kernels are withdrawn.
+            // A Raw kernel's one run ends with it; so does the run in progress, and the first
+            // queued one, which may have been handed over (the store records starts, not
+            // hand-overs; spec §4.5 rule 3). Other queued runs are withdrawn.
             let raw = record.info.level == KernelLevel::Raw;
+            let handed =
+                record.info.state.run().or_else(|| runs.iter().find(|(_, s)| !s).map(|(r, _)| *r));
             for (run, started) in runs {
                 let result = self.change_document(&mut plan, document, |doc| {
-                    if started || raw {
+                    if started || raw || handed == Some(run) {
                         doc.finish_run(run, RunStatus::Interrupted, now.wall, None, false)
                     } else {
                         doc.remove_run(run)
@@ -1233,6 +1380,81 @@ impl Notebook {
         plan.write(Write::UpdateKernel(ended.clone()));
         self.kernels.insert(id, KernelEntry::Stored(Box::new(ended)));
         plan
+    }
+
+    /// Rebuilds a live kernel session the store records, for a reconnect to its host after a
+    /// daemon restart (spec §10.4): its state machine (`KernelSession::restore`, with its
+    /// queue from the document), the last host message stored (`acked`, where the host
+    /// resumes), and the streams that still take lines at their stored sizes (`size`, read
+    /// from the store): the run in progress once started, and the startup and burst cells
+    /// that are not sealed. A restart that was waiting for the session's end is not restored:
+    /// its successor was never stored (ADR-112).
+    ///
+    /// # Errors
+    ///
+    /// When the record and the document do not agree, or a size cannot be read; the caller
+    /// keeps the session as recorded then (`Notebook::keep_stored`).
+    pub fn restore_kernel(
+        &mut self,
+        record: &KernelSessionRecord,
+        acked: u64,
+        mut size: impl FnMut(OutputSource) -> Result<StreamSize, String>,
+        mut burst: impl FnMut(CellId) -> Result<Option<u64>, String>,
+    ) -> Result<(), String> {
+        let id = record.info.id;
+        let document = self.document_of_surface(record.info.surface).ok_or("no document")?;
+        let doc = self.documents.get(&document).ok_or("no document")?;
+        let current = record.info.state.run();
+        let current_started =
+            current.and_then(|run| doc.run(run)).is_some_and(|run| run.started_at.is_some());
+        // Run IDs are time-ordered: their order is the order of submission.
+        let queued: Vec<RunId> = doc
+            .runs()
+            .filter(|run| run.kernel_session == id && run.status == RunStatus::Queued)
+            .map(|run| run.id)
+            .filter(|run| Some(*run) != current)
+            .collect();
+        // A Raw kernel's one run; for one that fell back to Raw, its fallback run.
+        let raw_run = if record.info.launch.level == KernelLevel::Raw {
+            doc.runs().find(|run| run.kernel_session == id).map(|run| run.id)
+        } else if record.info.level == KernelLevel::Raw {
+            record.info.fallback_run
+        } else {
+            None
+        };
+        let open: Vec<(CellId, bool)> = doc
+            .cells()
+            .iter()
+            .filter(|cell| cell.output().is_some_and(|o| o.kernel_session == id && !o.sealed))
+            .map(|cell| (cell.id, matches!(cell.kind, CellKind::System(_))))
+            .collect();
+        let session = KernelSession::restore(
+            record.info.clone(),
+            record.runs_started,
+            current_started,
+            queued,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut kernel = Kernel::new(session, record.started_at, HostPhase::Connecting);
+        kernel.routed = acked;
+        kernel.raw_run = raw_run;
+        kernel.handed_unknown = true;
+        if let Some(run) = current.filter(|_| current_started) {
+            let source = OutputSource::Run(run);
+            kernel.output.streams.insert(source, size(source)?);
+        }
+        for (cell, startup) in open {
+            let source = OutputSource::Cell(cell);
+            kernel.output.streams.insert(source, size(source)?);
+            if startup {
+                kernel.startup = Some(cell);
+            } else {
+                // Its burst, as stored: the next burst gets a cell of its own.
+                kernel.burst = Some((burst(cell)?, cell));
+            }
+        }
+        self.kernels.insert(id, KernelEntry::Live(Box::new(kernel)));
+        Ok(())
     }
 
     /// Keeps a kernel session as the store records it, without a state machine (a live one

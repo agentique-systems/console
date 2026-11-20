@@ -514,6 +514,43 @@ pub(crate) fn stream_size(
     Ok(StreamSize::new(row.size, row.open_cells))
 }
 
+/// Records the burst number of an output cell's stream (spec §4.5 rule 2). Setting the number
+/// it has already changes nothing; another one is refused ([`StoreError::Constraint`]).
+pub(crate) fn set_burst(tx: &Connection, cell: CellId, burst: u64) -> Result<(), StoreError> {
+    let burst = i64::try_from(burst)
+        .map_err(|_| StoreError::invalid("output stream", "burst number out of range"))?;
+    let updated = tx
+        .prepare_cached("UPDATE output_streams SET burst = ?2 WHERE cell = ?1")?
+        .execute(params![cell.to_bytes(), burst])?;
+    if updated == 0 {
+        return Err(StoreError::not_found(
+            "output stream",
+            format_args!("{:?}", OutputSource::Cell(cell)),
+        ));
+    }
+    Ok(())
+}
+
+/// The burst number of an output cell's stream; `None` when it has none (startup output, or
+/// a cell stored before schema version 3).
+pub(crate) fn burst(conn: &Connection, cell: CellId) -> Result<Option<u64>, StoreError> {
+    let burst: Option<Option<i64>> = conn
+        .prepare_cached("SELECT burst FROM output_streams WHERE cell = ?1")?
+        .query_row([cell.to_bytes()], |row| row.get(0))
+        .optional()?;
+    let Some(burst) = burst else {
+        return Err(StoreError::not_found(
+            "output stream",
+            format_args!("{:?}", OutputSource::Cell(cell)),
+        ));
+    };
+    burst
+        .map(|b| {
+            u64::try_from(b).map_err(|_| StoreError::corrupt("output stream", "a negative burst"))
+        })
+        .transpose()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Publish
 // ---------------------------------------------------------------------------------------------

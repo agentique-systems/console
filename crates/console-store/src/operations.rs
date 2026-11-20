@@ -33,8 +33,9 @@ fn sql_time(at: Timestamp) -> Result<i64, StoreError> {
     i64::try_from(at.0).map_err(|_| StoreError::invalid("operation", "time out of range"))
 }
 
-/// Records an operation. An ID that is recorded already is refused: the daemon answers a
-/// repetition from what it remembers and never records it twice.
+/// Records an operation. An ID that is recorded already is replaced: a client may reuse an ID
+/// once the daemon has forgotten it, which can be before the record is pruned here (the
+/// daemon's memory and the store prune on different clocks).
 pub(crate) fn remember(tx: &Connection, record: &OperationRecord) -> Result<(), StoreError> {
     if record.kind == 0 {
         return Err(StoreError::invalid("operation", "no request kind"));
@@ -42,14 +43,12 @@ pub(crate) fn remember(tx: &Connection, record: &OperationRecord) -> Result<(), 
     let added = tx
         .prepare_cached(
             "INSERT INTO operations (id, kind, answer, at_ms) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT (id) DO NOTHING",
+             ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, answer = excluded.answer, \
+             at_ms = excluded.at_ms",
         )?
         .execute(params![record.id.as_slice(), record.kind, record.answer, sql_time(record.at)?])?;
-    if added == 1 {
-        Ok(())
-    } else {
-        Err(StoreError::invalid("operation", "the operation ID is recorded already"))
-    }
+    debug_assert_eq!(added, 1);
+    Ok(())
 }
 
 /// Deletes the records of operations answered before `before`. Returns how many.

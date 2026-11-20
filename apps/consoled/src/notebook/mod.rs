@@ -174,6 +174,19 @@ impl Plan {
         plan
     }
 
+    /// Adds `write` to the last commit of the plan, the one with the change a request made,
+    /// or to a new commit at the end when the plan has none.
+    pub fn write_with_last_commit(&mut self, write: Write) {
+        let last = self.steps.iter_mut().rev().find_map(|step| match step {
+            Step::Commit(commit) => Some(commit),
+            _ => None,
+        });
+        match last {
+            Some(commit) => commit.writes.push(write),
+            None => self.write(write),
+        }
+    }
+
     /// Whether the plan holds nothing at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -337,6 +350,21 @@ impl Notebook {
         let mut live = Vec::new();
         for record in store.kernel_sessions()? {
             if record.info.state.is_live() {
+                // Restored for a reconnect to its host (`crate::seam::resume_at_start`), or
+                // kept as recorded when that is not possible.
+                let id = record.info.id;
+                let restored = store.acked_seq(id).map_err(|e| e.to_string()).and_then(|acked| {
+                    notebook.restore_kernel(
+                        &record,
+                        acked,
+                        |source| store.stream_size(source).map_err(|e| e.to_string()),
+                        |cell| store.output_burst(cell).map_err(|e| e.to_string()),
+                    )
+                });
+                if let Err(error) = restored {
+                    tracing::warn!(kernel_session = %id, %error, "a live kernel session cannot be restored");
+                    notebook.keep_stored(record.clone());
+                }
                 live.push(record);
             } else {
                 notebook.kernels.insert(record.info.id, KernelEntry::Stored(Box::new(record)));

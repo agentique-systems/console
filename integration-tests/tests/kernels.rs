@@ -16,14 +16,13 @@
 use anyhow::{Context, anyhow, ensure};
 use console_domain::document::{CellKind, SystemNotice};
 use console_domain::ids::SurfaceId;
-use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, KernelState, LaunchSpec};
+use console_domain::kernel::{KernelExit, KernelLevel, KernelState, LaunchSpec};
 use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
-    Answer, HostsGuard, RAW_ONLY_HOST, Request, Seeded, call, host_log, host_refused,
-    kernel_sessions, raw_kernel, refused, seed, start_kernel, stored_document, stored_lines,
-    wait_kernel,
+    Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, raw_kernel, refused,
+    seed, start_kernel, stored_document, stored_lines, wait_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_integration_tests::script::ClientScript;
@@ -39,6 +38,8 @@ fn main() {
         ("a_stop_without_force_is_refused_while_kernels_live", stop_with_kernels),
         ("an_interrupt_reaches_the_running_program", interrupt),
         ("the_first_gui_client_gets_a_default_workspace_and_kernel", first_run),
+        ("a_restarted_daemon_reconnects_to_its_hosts_and_loses_no_line", daemon_restart),
+        ("an_operation_repeated_to_the_next_daemon_gets_its_first_answer", durable_operation),
     ];
     runner::main(scenarios)
 }
@@ -337,36 +338,27 @@ fn first_run() -> anyhow::Result<()> {
         ensure!(!surface.kernel.is_empty(), "the surface's kernel was started");
         let kernels = kernel_sessions(&gui)?;
         ensure!(kernels.len() == 1 && kernels[0].id.to_wire() == surface.kernel, "{kernels:?}");
-        // Started, or still starting (a Full-level kernel waits for its integration): never
-        // failed. A host that cannot be started fails at once; a few seconds tell.
+        // The default kernel comes up: a Full or Prompt kernel says `Hello` (Idle), a Raw one
+        // runs its one run. A cold PowerShell on a busy builder may take a while.
         let mut kernel = kernels[0].clone();
-        wait_until(std::time::Duration::from_secs(5), || {
+        wait_until(std::time::Duration::from_secs(60), || {
             if let Ok(all) = kernel_sessions(&gui)
                 && let Some(now) = all.into_iter().find(|k| k.id == kernel.id)
             {
                 kernel = now;
             }
-            matches!(kernel.state, KernelState::Failed(_))
+            kernel.state != KernelState::Starting
         });
-        // Until the session engine of M1-02, hosts serve Raw-level kernels only, and the
-        // default profiles are Full: that refusal, logged by the host, is the one failure
-        // accepted here.
-        let raw_only = kernel.state == KernelState::Failed(FailureReason::Other)
-            && kernel.launch.level != KernelLevel::Raw
-            && wait_until(std::time::Duration::from_secs(5), || {
-                host_log(&harness, kernel.id).contains(RAW_ONLY_HOST)
-            });
-        if raw_only {
-            println!(
-                "NOTE: the default profile is {:?}; this host serves Raw-level kernels only",
-                kernel.launch.level
-            );
-        } else if host_refused(&harness, &kernel, "the_first_gui_client")? {
+        if host_refused(&harness, &kernel, "the_first_gui_client")? {
             drop((cli, gui));
             return harness.stop();
-        } else {
-            ensure!(!matches!(kernel.state, KernelState::Failed(_)), "{kernel:?}");
         }
+        let expected = if kernel.launch.level == KernelLevel::Raw {
+            matches!(kernel.state, KernelState::Busy(_))
+        } else {
+            kernel.state == KernelState::Idle && kernel.level == kernel.launch.level
+        };
+        ensure!(expected, "the default kernel did not come up: {kernel:?}");
         let profiles = Request::ListProfiles(pb::ListProfiles { after: Vec::new(), limit: 0 });
         let Answer::Profiles(profiles) = call(&gui, profiles)? else { anyhow::bail!("profiles") };
         ensure!(!profiles.profiles.is_empty());
@@ -384,4 +376,106 @@ fn first_run() -> anyhow::Result<()> {
     }
     hosts.end_all();
     result.map_err(|error| anyhow!("{error:#}\n{log}"))
+}
+
+/// Spec §10.4: "the new daemon reads the store, finds registered session hosts, and
+/// reconnects". The daemon is killed while its kernel prints; the kernel prints the rest and
+/// exits while no daemon runs; the next daemon reconnects to the host, which resends what the
+/// store does not hold. Every line is stored once, and the session ends as its kernel did.
+fn daemon_restart() -> anyhow::Result<()> {
+    const LINES: u64 = 400;
+    let dir = tempfile::tempdir()?;
+    let gate = dir.path().join("gate");
+    let gate_arg = gate.to_str().context("a UTF-8 temporary path")?.to_owned();
+    let launch = raw_kernel(&["print-gated", &LINES.to_string(), &gate_arg, "5"])?;
+    with_notebook("reconn", launch, |harness, seeded| {
+        let client = harness.restart()?;
+        let info = start_kernel(&client, seeded.surface)?;
+        let running = wait_kernel(&client, info.id, "busy", |s| {
+            matches!(s, KernelState::Busy(_)) || s.is_final()
+        })?;
+        if host_refused(harness, &running, "a_restarted_daemon_reconnects")? {
+            return harness.stop();
+        }
+        let KernelState::Busy(run) = running.state else {
+            anyhow::bail!("the kernel is {:?}", running.state);
+        };
+        drop(client);
+        harness.kill_daemon()?;
+        // The kernel prints the rest and exits while no daemon runs.
+        std::fs::write(&gate, b"go")?;
+        let client = harness.restart()?;
+        let ended = wait_kernel(&client, info.id, "final", KernelState::is_final)?;
+        ensure!(ended.state == KernelState::Ended(KernelExit::Code(5)), "{:?}", ended.state);
+        drop(client);
+        harness.stop()?;
+
+        let lines = printed(stored_lines(harness, OutputSource::Run(run))?);
+        let expected: Vec<String> = (0..LINES).map(|n| format!("line {n}")).collect();
+        ensure!(lines == expected, "stored lines: {} of {LINES}: {:?}", lines.len(), lines.first());
+        let doc = stored_document(harness, seeded.document)?;
+        let stored = doc.run(run).context("the run is stored")?;
+        ensure!(stored.status == RunStatus::Unknown, "{:?}", stored.status);
+        ensure!(
+            !doc.cells()
+                .iter()
+                .any(|c| matches!(c.kind, CellKind::System(SystemNotice::SessionEnded { .. }))),
+            "the session was not lost"
+        );
+        Ok(())
+    })
+}
+
+/// Spec §7.5, ADR-112: the answer to a change is recorded with it, so a repeat of its operation
+/// ID sent to the next daemon gets the same answer and is not carried out again; the same ID on
+/// another kind of request is refused.
+fn durable_operation() -> anyhow::Result<()> {
+    use console_integration_tests::raw::RawClient;
+    use console_protocol::client::CURRENT;
+    with_notebook("durop", raw_kernel(&["wait"])?, |harness, seeded| {
+        let operation = console_protocol::client::OperationId::new().to_bytes();
+        let before = stored_surface_revision(harness, seeded.surface)?;
+        let rename = Request::RenameSurface(pb::RenameSurface {
+            surface: surface_bytes(seeded.surface),
+            expected_revision: before,
+            title: "renamed once".into(),
+        });
+        let ask = |harness: &DaemonHarness, request: Request| -> anyhow::Result<Answer> {
+            let mut raw = RawClient::connect(harness.channel())?;
+            raw.handshake(&[CURRENT])?;
+            let id = raw.send_with_operation(request, &operation)?;
+            raw.reply(id, STEP)
+        };
+        drop(harness.restart()?);
+        let first = ask(harness, rename.clone())?;
+        ensure!(matches!(first, Answer::Surface(_)), "{first:?}");
+        harness.stop()?;
+
+        drop(harness.restart()?);
+        // Carried out again, it would be refused: its expected revision is stale now.
+        let again = ask(harness, rename)?;
+        ensure!(again == first, "{again:?} after {first:?}");
+        let other = Request::StopDaemon(pb::StopDaemon { force: false });
+        match ask(harness, other)? {
+            Answer::Error(error) => {
+                let error = console_protocol::common::RemoteError::from(error);
+                ensure!(error.code == ErrorCode::Unsupported, "{error:?}");
+            }
+            reply => anyhow::bail!("expected UNSUPPORTED, got {reply:?}"),
+        }
+        harness.stop()?;
+        ensure!(
+            stored_surface_revision(harness, seeded.surface)? == before + 1,
+            "renamed exactly once"
+        );
+        Ok(())
+    })
+}
+
+/// The revision of a surface as the store holds it while no daemon runs.
+fn stored_surface_revision(harness: &DaemonHarness, surface: SurfaceId) -> anyhow::Result<u64> {
+    let store =
+        console_store::Store::open(&console_integration_tests::notebook::store_root(harness))?;
+    let found = store.surfaces()?.into_iter().find(|s| s.id == surface).context("the surface")?;
+    Ok(found.revision)
 }

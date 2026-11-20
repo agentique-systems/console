@@ -63,10 +63,6 @@ pub fn host_log(harness: &DaemonHarness, kernel: KernelSessionId) -> String {
         .unwrap_or_default()
 }
 
-/// What a session host logs when it is launched above the Raw level and serves only Raw-level
-/// kernels (`console-session` before the session engine of M1-02).
-pub const RAW_ONLY_HOST: &str = "only Raw-level kernels are served by this host";
-
 /// A Raw-level launch of the helper executable playing a kernel (`it-client kernel ...`).
 pub fn raw_kernel(args: &[&str]) -> anyhow::Result<LaunchSpec> {
     let program = helper_program()?;
@@ -226,7 +222,8 @@ pub fn host_refused(
         "{scenario}: the session host could not be started, and {REQUIRE_DETACHMENT} is set"
     );
     println!(
-        "SKIP: {scenario}: the session host could not be started detached (inside a job that          forbids breakaway, run it with `remote run --direct-nextest`)"
+        "SKIP: {scenario}: the session host could not be started detached (inside a job that \
+         forbids breakaway; run it with `remote run --direct-nextest`)"
     );
     Ok(true)
 }

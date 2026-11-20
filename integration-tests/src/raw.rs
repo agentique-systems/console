@@ -116,6 +116,21 @@ impl RawClient {
         Ok(request_id)
     }
 
+    /// Sends a request with the next request ID and `operation_id` (16 bytes for an operation
+    /// ID of its own), and returns that request ID.
+    pub fn send_with_operation(
+        &mut self,
+        body: Request,
+        operation_id: &[u8],
+    ) -> anyhow::Result<u64> {
+        let request_id = self.next_request;
+        self.next_request += 1;
+        let frame =
+            pb::ClientMessage { request_id, operation_id: operation_id.to_vec(), body: Some(body) };
+        self.writer.write(&frame).context("raw frame write")?;
+        Ok(request_id)
+    }
+
     /// The request ID the next [`RawClient::send`] will use.
     #[must_use]
     pub fn next_request_id(&self) -> u64 {
