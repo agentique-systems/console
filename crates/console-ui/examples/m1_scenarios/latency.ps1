@@ -22,7 +22,7 @@ param(
   [Parameter(Mandatory = $true)] [string] $Channel,
   [Parameter(Mandatory = $true)] [string] $DataDir,
   [Parameter(Mandatory = $true)] [string] $Out,
-  [Parameter(Mandatory = $true)] [string] $Profile,
+  [Parameter(Mandatory = $true)] [string] $BuildProfile,
   [int] $Samples = 100
 )
 $ErrorActionPreference = 'Stop'
@@ -234,7 +234,7 @@ $summary = [pscustomobject]@{
   os = "$($os.Caption) $($os.Version)"
   display = "$($video.Name) $($video.CurrentHorizontalResolution)x$($video.CurrentVerticalResolution)"
   refresh_hz = $video.CurrentRefreshRate
-  build_profile = $Profile
+  build_profile = $BuildProfile
   method = 'SendInput key -> tight BitBlt loop of the composed desktop until the glyph is visible; see the script header'
   m02 = $m02
   m03 = $m03

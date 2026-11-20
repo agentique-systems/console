@@ -100,8 +100,8 @@ mod real {
         }
         install_pinned_conpty(&profile_dir);
         let profile = match profile_dir.file_name().and_then(|name| name.to_str()) {
-            Some("release") => "bench (optimised)",
-            Some("debug") => "test (unoptimised, debug assertions)",
+            Some("release") => "bench-optimised",
+            Some("debug") => "test-unoptimised",
             _ => "unknown",
         };
         let target = profile_dir.parent().expect("the target directory");
@@ -127,7 +127,7 @@ mod real {
             .arg(&data_dir)
             .arg("-Out")
             .arg(&out)
-            .args(["-Profile", profile])
+            .args(["-BuildProfile", profile])
             .status();
         drop(daemon);
         let status = status.expect("powershell.exe starts");
