@@ -62,6 +62,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use console_client::find::Find;
 use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
 use console_domain::document::{CellKind, Document, SystemNotice};
@@ -70,6 +71,7 @@ use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId};
 use console_domain::kernel::TerminalSize;
 use console_domain::run::RunStatus;
 use console_domain::screen::ScreenModes;
+use console_domain::search::{SearchPage, SearchQuery, SearchScope};
 use console_domain::time::Timestamp;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
@@ -77,6 +79,9 @@ use gpui::{
     Size, Stateful, Subscription, Task, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 
+use super::find::{
+    self, CloseFind, FindBar, FindInCell, FindNext, FindPrevious, OpenFind, ToggleFindCase,
+};
 use super::model::{CellView, FrameCell, Geometry, LiveScreen, NotebookModel, px_of, units};
 use super::text::{LIVE_TITLE_MAX_COLS, editor_prompt, local_time, pane_header};
 use crate::cell::{
@@ -84,7 +89,7 @@ use crate::cell::{
     command_header_from, display_body, display_cwd, header_content, notice_content,
 };
 use crate::daemon::{DaemonEvent, DaemonRequest, Placement, RequestKind, display_line};
-use crate::editor::{EditorEvent, HistoryPage, InputEditor};
+use crate::editor::{EditorEvent, HistoryPage, InputEditor, Prompt};
 use crate::keys::{GridGeometry, LiveInput, LiveInputEvent};
 use crate::terminal::{
     CellAttrs, CellMetrics, GridCache, GridOptions, GridRow, GridSnapshot, StyleRun, TerminalTheme,
@@ -365,6 +370,8 @@ pub struct NotebookPane {
     renders: u64,
     /// The timer that lets held output streams be asked again.
     fetch_retry: Option<Task<()>>,
+    /// The find bar, while it is open (spec §3.8, `super::find`).
+    find: Option<FindBar>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -416,6 +423,7 @@ impl NotebookPane {
             shown: PaneText::default(),
             renders: 0,
             fetch_retry: None,
+            find: None,
             _subscriptions: subscriptions,
         }
     }
@@ -481,6 +489,8 @@ impl NotebookPane {
         self.reported_size = None;
         let asked = self.model.place(self.model.placement().cloned());
         self.send(asked);
+        // Pages asked on the connection that ended are not answered: the find starts again.
+        self.restart_find(cx);
         self.after_change(window, cx);
         cx.notify();
     }
@@ -579,6 +589,14 @@ impl NotebookPane {
         &self.shown
     }
 
+    /// What the find bar says while it is open (spec §3.8): the text it shows and a screen
+    /// reader is given.
+    #[must_use]
+    pub fn find_status(&self, cx: &App) -> Option<String> {
+        let bar = self.find.as_ref()?;
+        Some(find::status_text(bar.find.as_ref(), bar.field.read(cx).text()))
+    }
+
     /// How many frames of the pane have been rendered (spec §1.5 M-09).
     #[must_use]
     pub fn render_count(&self) -> u64 {
@@ -616,6 +634,10 @@ impl NotebookPane {
                 self.editor.update(cx, |editor, cx| {
                     editor.supply_history(own(id), HistoryPage::default(), window, cx);
                 });
+            }
+            DaemonEvent::SearchResults { id, page } => self.find_answered(own(id), Ok(page), cx),
+            DaemonEvent::Failed { request: RequestKind::Search(id), error } => {
+                self.find_answered(own(id), Err(error), cx);
             }
             DaemonEvent::Failed { request: RequestKind::Submit(_), error } => {
                 // The daemon's text is untrusted and carries no output; debug level only.
@@ -944,6 +966,154 @@ impl NotebookPane {
         cx.notify();
     }
 
+    // ---- find (spec §3.8, F-019; `super::find`) -------------------------------------------
+
+    /// The pane's surface as a find's scope.
+    fn surface_scope(&self) -> Option<SearchScope> {
+        self.model.placement().map(|placement| SearchScope::Surface(placement.surface.id))
+    }
+
+    /// The cell at the top of the pane (the last one while the pane shows the end) as a find's
+    /// scope.
+    fn cell_scope(&self) -> Option<SearchScope> {
+        let top = self.model.scroll_anchor().and_then(|anchor| anchor.cell);
+        let last = || self.model.document().and_then(|d| d.cells().last()).map(|cell| cell.id);
+        top.or_else(last).map(SearchScope::Cell)
+    }
+
+    /// Opens the find bar for `scope`, or moves an open one there, and gives its field the
+    /// keyboard.
+    fn open_find(&mut self, scope: SearchScope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let field = cx.new(InputEditor::new);
+            let prompt = Prompt { kernel: "Find".to_owned(), cwd: String::new() };
+            field.update(cx, |field, cx| field.set_prompt(prompt, cx));
+            let subscription = cx.subscribe_in(&field, window, Self::on_find_field);
+            self.find = Some(FindBar {
+                field,
+                scope,
+                ignore_case: true,
+                find: None,
+                generation: 0,
+                _subscription: subscription,
+            });
+        }
+        let Some(bar) = self.find.as_mut() else { return };
+        let moved = bar.scope != scope;
+        bar.scope = scope;
+        window.focus(&bar.field.focus_handle(cx), cx);
+        if moved {
+            self.restart_find(cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the find bar; the keyboard goes back to the input editor.
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.take().is_some() {
+            self.focus_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Starts the find of the field's text afresh: the text, the case, the scope, or the
+    /// connection changed. Answers to the earlier find are ignored from now on.
+    fn restart_find(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = self.find.as_mut() else { return };
+        bar.generation = bar.generation.wrapping_add(1);
+        let text = bar.field.read(cx).text().to_owned();
+        bar.find = find::query_of(&text, bar.ignore_case).map(|query| Find::new(bar.scope, query));
+        self.ask_find();
+        cx.notify();
+    }
+
+    /// Asks for the find's next page when one is due (one page at a time).
+    fn ask_find(&mut self) {
+        let Some(sender) = self.requests.clone() else { return };
+        let tag = self.tag;
+        let Some(bar) = self.find.as_mut() else { return };
+        let id = editor_request_id(tag, u64::from(bar.generation));
+        let Some(find) = bar.find.as_mut() else { return };
+        let Some(request) = find.next_request() else { return };
+        if sender.try_send(DaemonRequest::Search { id, request }).is_err() {
+            find.failed("the search could not be sent");
+        }
+    }
+
+    /// A page of the find of `generation`, or why it failed. The first match found is gone to
+    /// at once; the next page is asked for.
+    fn find_answered(
+        &mut self,
+        generation: u64,
+        answer: Result<SearchPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let model = &self.model;
+        let Some(bar) = self.find.as_mut().filter(|bar| u64::from(bar.generation) == generation)
+        else {
+            return;
+        };
+        let Some(find) = bar.find.as_mut() else { return };
+        match answer {
+            Ok(page) => find.answer(page, |cell| model.place_of(cell)),
+            Err(error) => find.failed(error),
+        }
+        let first = find.current().is_none() && find.count() > 0;
+        if first {
+            self.find_step(true, cx);
+        }
+        self.ask_find();
+        cx.notify();
+    }
+
+    /// Goes to the next or the previous match and scrolls the pane to it.
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut().and_then(|bar| bar.find.as_mut()) else { return };
+        let found = if forward { find.next_match() } else { find.previous_match() };
+        if let Some(found) = found
+            && self.model.reveal(found.cell, found.at.source, found.at.line)
+        {
+            self.draft.scroll_dirty = true;
+            if !self.draft.pending {
+                self.schedule_draft_save(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The find field: a change of its text starts a new find. It has no completion and no
+    /// history; Enter is the bar's (`FindNext`), and should a submission get here, the text is
+    /// put back and it counts as "next".
+    fn on_find_field(
+        &mut self,
+        field: &Entity<InputEditor>,
+        event: &EditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            EditorEvent::DraftChanged => self.restart_find(cx),
+            EditorEvent::Submit(text) => {
+                let text = text.clone();
+                field.update(cx, |field, cx| field.set_text(&text, cx));
+                self.find_step(true, cx);
+            }
+            EditorEvent::CompletionRequested { id, .. } => {
+                let id = *id;
+                field.update(cx, |field, cx| {
+                    field.supply_completions(id, no_completions(), window, cx);
+                });
+            }
+            EditorEvent::HistoryRequested(request) => {
+                let id = request.id;
+                field.update(cx, |field, cx| {
+                    field.supply_history(id, HistoryPage::default(), window, cx);
+                });
+            }
+            EditorEvent::Interrupt => {}
+        }
+    }
+
     fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(self.row_px));
         // A wheel turned down gives a negative delta; the document moves up.
@@ -1036,6 +1206,7 @@ impl Render for NotebookPane {
             used_screens: HashSet::new(),
             shown: &mut shown,
             capture: self.attached.map(|run| (run, &self.live)),
+            highlight: self.find.as_ref().and_then(|bar| bar.find.as_ref()).map(Find::query),
             app: cx,
         };
         let body = match full_screen {
@@ -1103,6 +1274,10 @@ impl Render for NotebookPane {
             None => Vec::new(),
         };
         let frame = if self.chrome.focused { color::FOCUSED } else { color::BORDER };
+        let find_bar = self.find.as_ref().map(|bar| {
+            let status = find::status_text(bar.find.as_ref(), bar.field.read(cx).text());
+            find::bar_element(bar, status)
+        });
         div()
             .id(node_id.clone())
             .accessibility_id(node_id)
@@ -1110,6 +1285,26 @@ impl Render for NotebookPane {
             .role(Role::Group)
             .aria_label(header.clone())
             .track_focus(&self.focus)
+            .key_context(find::PANE_CONTEXT)
+            .on_action(cx.listener(|pane, _: &OpenFind, window, cx| {
+                if let Some(scope) = pane.surface_scope() {
+                    pane.open_find(scope, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|pane, _: &FindInCell, window, cx| {
+                if let Some(scope) = pane.cell_scope() {
+                    pane.open_find(scope, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|pane, _: &FindNext, _, cx| pane.find_step(true, cx)))
+            .on_action(cx.listener(|pane, _: &FindPrevious, _, cx| pane.find_step(false, cx)))
+            .on_action(cx.listener(|pane, _: &CloseFind, window, cx| pane.close_find(window, cx)))
+            .on_action(cx.listener(|pane, _: &ToggleFindCase, _, cx| {
+                if let Some(bar) = pane.find.as_mut() {
+                    bar.ignore_case = !bar.ignore_case;
+                }
+                pane.restart_find(cx);
+            }))
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1130,6 +1325,7 @@ impl Render for NotebookPane {
                     .child(pane_header_element(&header))
                     .children(buttons),
             )
+            .children(find_bar)
             .child(body)
             .child(
                 identified(pane_id::EDITOR)
@@ -1220,6 +1416,8 @@ struct Painter<'a> {
     shown: &'a mut PaneText,
     /// The run whose screen takes keys, and the capture that wraps it.
     capture: Option<(RunId, &'a Entity<LiveInput>)>,
+    /// What the find bar looks for: its matches are marked in the output rows.
+    highlight: Option<&'a SearchQuery>,
     app: &'a App,
 }
 
@@ -1376,7 +1574,13 @@ impl Painter<'_> {
         let first = frame.output_rows.start;
         for (index, row) in (first..).zip(rows) {
             match row {
-                OutputRow::Text { line, span } => stretch.push(wrapped_row(&line.row(&span))),
+                OutputRow::Text { line, span } => {
+                    let mut row = wrapped_row(&line.row(&span));
+                    if let Some(query) = self.highlight {
+                        find::highlight(&mut row, line.text(), &span.bytes, query);
+                    }
+                    stretch.push(row);
+                }
                 OutputRow::Pending => stretch.push(GridRow::default()),
                 OutputRow::Removed => stretch.push(removed_row()),
                 OutputRow::Cleared => stretch.push(cleared_row()),

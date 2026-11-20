@@ -6,15 +6,22 @@
 //! | [`NotebookModel`] | the pane's document view (`console-document-view`: replica, line cache, wrapping, height index, viewport, collapse), live screens, and what to ask the daemon next; no GPUI |
 //! | [`NotebookPane`] | the GPUI view: pane header with its buttons ([`PaneAction`]), the visible cells with their chrome and output rows, live screens, full-screen programs, the input editor, and where the keyboard focus goes |
 //! | [`pane_header`], [`kernel_label`], [`editor_prompt`], [`local_time`] | the words the pane shows about its surface and kernel |
+//! | [`OpenFind`], [`FindInCell`], [`FindNext`], [`FindPrevious`], [`CloseFind`], [`highlight`] | find in the pane's output (spec §3.8, F-019), output no client has loaded included |
 //!
 //! The pane is a projection (spec §2.2): it holds the document as the daemon sent it, and only
 //! the window's own state besides (which cells are collapsed, scroll position, caches).
 //! Closing it ends nothing (spec §3.10).
 
+mod find;
 mod model;
 mod pane;
 mod text;
 
+pub use find::{
+    CloseFind, FIELD_KEYS, FIND_CONTEXT, FindInCell, FindNext, FindPrevious, OpenFind,
+    PANE_CONTEXT, PANE_KEYS, ToggleFindCase, find_id, highlight, init as init_find, query_of,
+    status_text,
+};
 pub use model::{
     CellView, FrameCell, Geometry, LiveScreen, MAX_FETCH_RETRIES, NotebookModel, PaneFrame,
     UNITS_PER_PX, px_of, units,

@@ -32,6 +32,7 @@ use console_domain::kernel::{
 use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
+use console_domain::search::{SearchPage, comes_after};
 use console_domain::time::Timestamp;
 use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
 use console_ui::cell::{CellAction, action_id};
@@ -41,7 +42,8 @@ use console_ui::daemon::{
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
-    DRAFT_SAVE_DELAY, NotebookPane, PaneText, live_screen_id, local_time, output_id, pane_id,
+    DRAFT_SAVE_DELAY, NotebookPane, PaneText, find_id, live_screen_id, local_time, output_id,
+    pane_id,
 };
 use console_ui::terminal::{CellMetrics, default_terminal_font};
 use console_ui::{AppOptions, RootView, open_main_window};
@@ -233,6 +235,20 @@ impl Daemon {
                             })
                             .collect();
                         answers.push(DaemonEvent::History { id: *id, entries, more: false });
+                    }
+                    // Every match in the lines held, in one page.
+                    DaemonRequest::Search { id, request } => {
+                        let mut matches = Vec::new();
+                        for run in state.document.runs() {
+                            let source = OutputSource::Run(run.id);
+                            let lines = state.lines.get(&source).cloned().unwrap_or_default();
+                            matches
+                                .extend(request.query.find_in_output(run.cell, source, 0, &lines));
+                        }
+                        matches.sort_by_key(|found| found.at);
+                        matches.retain(|found| comes_after(&found.at, request.after.as_ref()));
+                        let page = SearchPage { matches, next: None, unsearchable: false };
+                        answers.push(DaemonEvent::SearchResults { id: *id, page });
                     }
                     _ => {}
                 }
@@ -865,6 +881,52 @@ fn completion_and_history_come_from_the_daemon(cx: &mut TestAppContext) {
     settle(&mut cx, &daemon);
     assert!(daemon.received().iter().any(|r| matches!(r, DaemonRequest::QueryHistory { .. })));
     assert_eq!(editor_text(&pane, &mut cx), "cargo build");
+}
+
+/// Spec §3.8, F-019: Ctrl+F finds in the surface, through output no client has loaded. The
+/// pane goes to the first match, in the hidden middle of a collapsed output, and fetches the
+/// lines there; the bar says where it stands; Escape closes it and gives the keyboard back to
+/// the input editor.
+#[gpui::test]
+fn find_goes_to_a_match_in_output_not_loaded(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let lines: Vec<String> = (0..3_000)
+        .map(|n| if n == 2_500 { format!("{n} the NEEDLE") } else { format!("{n} hay") })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (_cell, run) = daemon.command("cat big.log", &lines);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let source = OutputSource::Run(run);
+    let fetched = |daemon: &Daemon, line: u64| {
+        daemon.received().iter().any(|request| {
+            matches!(request, DaemonRequest::Fetch { source: s, first_line, max_lines }
+                if *s == source && (*first_line..first_line + u64::from(*max_lines)).contains(&line))
+        })
+    };
+    assert!(!fetched(&daemon, 2_500), "collapsed (spec §3.4): the middle is not loaded");
+
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("needle");
+    settle(&mut cx, &daemon);
+    assert!(daemon.received().iter().any(|request| matches!(
+        request,
+        DaemonRequest::Search { request, .. }
+            if request.query.text == "needle" && request.query.ignore_case
+    )));
+    assert!(fetched(&daemon, 2_500), "the pane went to the match and fetched its line");
+    assert_eq!(cx.update(|_, cx| pane.read(cx).find_status(cx)), Some("1 of 1".to_owned()));
+    painted(&mut cx, find_id::BAR.to_owned());
+
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert_eq!(cx.update(|_, cx| pane.read(cx).find_status(cx)), None);
+    assert_eq!(focus(&pane, &mut cx), (true, false), "the editor has the keyboard again");
 }
 
 /// Spec §8.5, Scenario A: the daemon announced the lines of a finished run a moment before it

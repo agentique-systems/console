@@ -472,14 +472,18 @@ impl RootView {
             event @ (DaemonEvent::Screen(_) | DaemonEvent::ScreenEnded(_)) => {
                 self.hand_to_panes(|_| true, &event, window, cx);
             }
-            event @ (DaemonEvent::Completions { id, .. } | DaemonEvent::History { id, .. }) => {
+            event @ (DaemonEvent::Completions { id, .. }
+            | DaemonEvent::History { id, .. }
+            | DaemonEvent::SearchResults { id, .. }) => {
                 let tag = editor_request_tag(id);
                 self.hand_to_panes(|pane| pane.tag() == tag, &event, window, cx);
             }
             DaemonEvent::Failed { request, error } => {
                 let event = DaemonEvent::Failed { request, error: error.clone() };
                 match request {
-                    RequestKind::Complete(id) | RequestKind::History(id) => {
+                    RequestKind::Complete(id)
+                    | RequestKind::History(id)
+                    | RequestKind::Search(id) => {
                         let tag = editor_request_tag(id);
                         self.hand_to_panes(|pane| pane.tag() == tag, &event, window, cx);
                     }

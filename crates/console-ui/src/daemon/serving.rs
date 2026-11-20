@@ -362,6 +362,10 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
                 Err(error) => failed(RequestKind::History(id), error),
             }
         }
+        DaemonRequest::Search { id, request } => match client.search(&request) {
+            Ok(page) => Some(DaemonEvent::SearchResults { id, page }),
+            Err(error) => failed(RequestKind::Search(id), error),
+        },
     }
 }
 

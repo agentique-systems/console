@@ -331,6 +331,40 @@ fn large_output_shows_head_and_tail_until_expanded() {
     assert!(model.is_collapsed(cell), "back to head and tail");
 }
 
+/// Spec §3.8: find goes to a match in output no client has loaded, here in the hidden middle
+/// of a collapsed output: the output is shown whole, the pane scrolls there, and the next frame
+/// fetches the lines around it.
+#[test]
+fn revealing_a_line_not_loaded_shows_it_and_fetches_it() {
+    let mut daemon = Daemon::new();
+    let (first_cell, first_run, _) = daemon.submit("cargo test");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(first_run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(first_run, 10_000)));
+    model.apply(DaemonEvent::Delta(daemon.finish(first_run, RunStatus::Succeeded)));
+    let (second_cell, _, queued) = daemon.submit("ls");
+    model.apply(DaemonEvent::Delta(queued));
+    assert_eq!(model.place_of(first_cell), Some(0));
+    assert_eq!(model.place_of(second_cell), Some(1));
+    assert_eq!(model.place_of(CellId::new()), None);
+    assert!(model.is_collapsed(first_cell));
+    let source = OutputSource::Run(first_run);
+    model.frame(0);
+
+    assert!(model.reveal(first_cell, source, 5_000));
+    assert!(!model.is_collapsed(first_cell), "shown whole");
+    assert!(!model.follows_output());
+    let asked = fetches(&model.frame(0).requests);
+    let covers = |line: u64| {
+        asked
+            .iter()
+            .any(|(s, first, n)| *s == source && (*first..first + u64::from(*n)).contains(&line))
+    };
+    assert!(covers(5_000), "{asked:?}");
+    assert!(!covers(100) && !covers(9_999), "only around the line: {asked:?}");
+    assert!(!model.reveal(CellId::new(), source, 1), "a cell the document does not hold");
+}
+
 #[test]
 fn small_output_is_hidden_and_shown_by_the_toggle() {
     let mut daemon = Daemon::new();

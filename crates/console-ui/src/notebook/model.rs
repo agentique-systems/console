@@ -58,6 +58,9 @@ pub const UNITS_PER_PX: u64 = 64;
 /// failure that were never retried would leave those rows blank for good.
 pub const MAX_FETCH_RETRIES: u32 = 5;
 
+/// Rows shown above a line that find scrolls to ([`NotebookModel::reveal`], *tunable*).
+pub const REVEAL_CONTEXT_ROWS: u64 = 2;
+
 /// A stream whose last fetch failed or came back empty (spec §7.4 kind 2).
 #[derive(Debug, Clone, Copy)]
 struct FetchFailure {
@@ -360,10 +363,11 @@ impl NotebookModel {
                     self.store_lines(lines);
                 }
             }
-            // The input editor's answers: the pane passes them on. The workbench's are the
-            // window's.
+            // The input editor's and the find bar's answers: the pane passes them on. The
+            // workbench's are the window's.
             DaemonEvent::Completions { .. }
             | DaemonEvent::History { .. }
+            | DaemonEvent::SearchResults { .. }
             | DaemonEvent::Workbench(_)
             | DaemonEvent::Answered { .. }
             | DaemonEvent::PaneDraft { .. } => {}
@@ -742,6 +746,47 @@ impl NotebookModel {
     /// Scrolls to the end and follows output again (spec §8.2).
     pub fn scroll_to_end(&mut self) {
         self.view.scroll_to_end(self.viewport);
+    }
+
+    /// The place of `cell` in the document, from 0; `None` when the document does not hold
+    /// it. Find visits matches in this order (spec §3.8).
+    #[must_use]
+    pub fn place_of(&self, cell: CellId) -> Option<usize> {
+        self.view.index().index_of(cell)
+    }
+
+    /// Scrolls so that line `line` of `source` shows [`REVEAL_CONTEXT_ROWS`] rows below the top
+    /// of the pane: a match that find goes to (spec §3.8). `source` is the output of `cell` or
+    /// of one of its runs. Output that is hidden or collapsed is shown first; the lines there
+    /// are fetched by the next frame like any others (spec §7.4 "viewport-sized IPC"). Until
+    /// the lines above it are fetched and wrapped, they are counted as one row each. A cell
+    /// shows only its latest run: a line of an earlier run scrolls to the cell. Returns
+    /// `false` when the document does not hold the cell.
+    pub fn reveal(&mut self, cell: CellId, source: OutputSource, line: u64) -> bool {
+        if self.view.index().offset_of(cell).is_none() {
+            return false;
+        }
+        let mut rows_above = 0;
+        if let Some((_, size)) = self.output_of(cell).filter(|(shown, _)| *shown == source) {
+            if self.is_hidden(cell) {
+                self.view.set_output_hidden(cell, false);
+            }
+            if self.view.is_collapsed(cell) {
+                self.expanded.insert(cell);
+                self.view.set_expanded(cell, true);
+            }
+            // The "earlier output removed" row comes first (spec §10.3).
+            let removed = u64::from(size.first_line > 0);
+            rows_above = removed + line.saturating_sub(size.first_line);
+        }
+        let Some(top) = self.view.index().offset_of(cell) else { return false };
+        let row = self.geometry.row_height;
+        let target = top
+            .saturating_add(self.chrome_of(cell))
+            .saturating_add(rows_above.saturating_mul(row))
+            .saturating_sub(REVEAL_CONTEXT_ROWS.saturating_mul(row));
+        self.view.scroll_to_offset(self.viewport, target);
+        true
     }
 
     /// Whether the pane follows new output (spec §8.2 "Follow mode").
