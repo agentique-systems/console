@@ -26,7 +26,7 @@ possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs
 | M1-05 | `console-text`, `console-document-view` | sonnet | **merged** (b57b089) |
 | M1-06 | Farm: trial builds, image tools, follow-ups | opus | **merged** (6a0ca37) after review CHANGES_REQUIRED (trial manifest forgeable through S3) → rounds 1–2 → approved; shared xtask rebuilt |
 | M1-09 | Text input layer: input editor, live-cell key capture | opus | **merged** (8c58171): desktop 19/19 (dead keys de/pl/sv, ja/zh/ko IMEs, UIA Edit, history, search, completion) |
-| M1-07 | Daemon serving and sync | opus | review CHANGES_REQUIRED (paste end ordering, stale contract, input before reconnect, read replies vs pause, UNC path completion); fix round |
+| M1-07 | Daemon serving and sync | opus | **merged** (9c2d2bf) after review CHANGES_REQUIRED → fix round → APPROVE_WITH_FOLLOWUPS; round 2 for follow-ups (localfs handle listing, automount, reply reservations, completion grace) |
 | M1-10 | Prompt level: cmd and Git Bash | opus | dispatched |
 | M1-08 | GUI notebook surface | opus | steps 1–3 **merged** (ca5e9ad; editor, key capture, focus; S11, S12 deletions); step 4 (daemon) waits for M1-07 |
 
