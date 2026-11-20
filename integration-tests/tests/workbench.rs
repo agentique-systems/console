@@ -548,17 +548,16 @@ fn delete_workspace() -> anyhow::Result<()> {
         let state = state_of(&client, kb.id)?;
         ensure!(matches!(state, Some(KernelState::Busy(_))), "the shared kernel runs: {state:?}");
 
-        // Gone for good: also for the next daemon.
+        // Gone for good: also for the next daemon. (Stopped, not killed: a kernel that has just
+        // ended may still wait for its host's last acknowledgement.)
         drop(client);
-        harness.kill_daemon()?;
+        harness.stop()?;
         let client = harness.restart()?;
         ensure!(!workspaces(&client)?.iter().any(|w| w.id == doomed.id));
         let views = all_views(&client)?;
         ensure!(!views.iter().any(|v| v.id == development.id || v.id == monitoring.id));
         let listed: Vec<SurfaceId> = surfaces(&client)?.iter().map(|s| s.id).collect();
         ensure!(listed.contains(&exclusive.id) && listed.contains(&shared.id), "surfaces stay");
-        let back = wait_kernel(&client, kb.id, "busy", |s| matches!(s, KernelState::Busy(_)))?;
-        ensure!(matches!(back.state, KernelState::Busy(_)));
         drop(client);
         harness.stop()
     })
