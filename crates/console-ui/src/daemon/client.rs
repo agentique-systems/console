@@ -6,36 +6,33 @@
 //! polls it and without polling:
 //!
 //! * a **connect** runs on a short-lived helper thread ([`run_blocking`]); the future completes
-//!   when the thread hands its result over.
-//! * the **end** of a connection is read by one thread per connection ([`pump`]), blocking in
-//!   the client's event receiver and forwarding the reason.
+//!   when the thread hands its result over. It also finds the pane the window shows and
+//!   subscribes kernel status.
+//! * the connection's **requests and stream messages** are carried by its own threads
+//!   ([`super::serving`]), blocking in their queues.
 //!
-//! When the worker drops a connection, its `Client` is dropped: the connection closes, the
-//! client's receivers end, and the pump thread ends. Nothing here ever stops the daemon or ends
-//! anything in it (spec §3.10).
+//! When the worker drops a connection, its link and its request queue are dropped: the threads
+//! end, the connection closes. Nothing here ever stops the daemon or ends anything in it (spec
+//! §3.10).
 //!
 //! Starting the daemon is rationed ([`AutostartBudget`]) and never done for a window that is
 //! gone; see [`ClientConnector`].
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use console_client::{
-    Autostart, Client, ClientError, ClientEvent, ClientOptions, DisconnectReason,
-    default_daemon_program,
-};
+use console_client::{Autostart, Client, ClientError, ClientOptions, default_daemon_program};
 use console_protocol::client::CLIENT_SUPPORTED;
 use console_protocol::common::ErrorCode;
 use console_protocol::common::handshake::{ClientKind, HandshakeError};
 use console_protocol::{Channel, ProtocolVersion};
 
 use super::autostart::{AutostartBudget, START_WAIT};
-use super::link::{
-    ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, Link, LinkFuture,
-};
+use super::link::{ConnectError, Connected, Connector, LinkFuture};
+use super::serving;
 
 /// Whether a [`ClientConnector`] may start the daemon (spec §6.8 "Start and discovery").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,77 +221,12 @@ fn open(existing: &ClientOptions, start: Option<&ClientOptions>, abandoned: &Ato
         Ok(_) if abandoned.load(Ordering::SeqCst) => {
             Err(OpenError::Other("the connection attempt was abandoned".to_owned()))
         }
-        Ok(client) => ClientLink::attach(client),
+        Ok(client) => {
+            serving::attach(client, Box::new(serving::find_placement)).map_err(OpenError::Other)
+        }
         Err(error) => Err(OpenError::Client(error)),
     };
     Opened { result, start_attempted }
-}
-
-/// One connection made by [`ClientConnector`].
-///
-/// It reports the end of the connection. It forwards no request and no stream message: the
-/// request queue it hands out is closed, so a request sent to it fails at once
-/// (`async_channel::TrySendError::Closed`).
-struct ClientLink {
-    /// Held for as long as the connection is wanted; dropping it closes the connection.
-    _client: Client,
-    closed: async_channel::Receiver<String>,
-}
-
-impl ClientLink {
-    /// Wraps a connected client and starts the thread that watches for its end.
-    fn attach(client: Client) -> Result<Connected, OpenError> {
-        let info = client.daemon();
-        let daemon =
-            DaemonIdentity { version: info.version.clone(), instance: info.instance.to_bytes() };
-        // The receiver exists before anything could end the connection unseen.
-        let source = client.events();
-        let (sender, closed) = async_channel::bounded(1);
-        std::thread::Builder::new()
-            .name("console-ui-events".to_owned())
-            .spawn(move || pump(&source, &sender))
-            .map_err(|error| OpenError::Other(format!("cannot start the event thread: {error}")))?;
-        let (requests, unserved) = async_channel::bounded(1);
-        drop(unserved);
-        Ok(Connected { daemon, link: Box::new(ClientLink { _client: client, closed }), requests })
-    }
-}
-
-impl Link for ClientLink {
-    fn next(&mut self) -> LinkFuture<'_, Result<DaemonEvent, String>> {
-        Box::pin(async move {
-            match self.closed.recv().await {
-                Ok(reason) => Err(reason),
-                // The pump sends the reason before it ends; this is the pump itself gone.
-                Err(_) => Err("the event thread ended".to_owned()),
-            }
-        })
-    }
-}
-
-/// Reads the events of one connection until it ends and forwards why. Blocks in the receiver:
-/// no polling (spec §1.5 M-09). Ends when the connection ends or the worker has dropped its
-/// link.
-fn pump(source: &mpsc::Receiver<ClientEvent>, sink: &async_channel::Sender<String>) {
-    let reason = loop {
-        match source.recv() {
-            // Stream messages this window does not subscribe to yet.
-            Ok(ClientEvent::Stream(_)) => {}
-            Ok(ClientEvent::Disconnected(reason)) => {
-                break match reason {
-                    DisconnectReason::Remote => "the daemon closed the connection".to_owned(),
-                    DisconnectReason::Local => "the connection was closed".to_owned(),
-                    DisconnectReason::Error(error) => error,
-                };
-            }
-            // The client closed this receiver because it fell too far behind.
-            Err(mpsc::RecvError) => {
-                break "the event stream fell behind and was closed".to_owned();
-            }
-        }
-    };
-    // Fails only once the worker is gone.
-    let _ = sink.send_blocking(reason);
 }
 
 /// Runs blocking `work` on a new thread named `name` and completes with its result. The
@@ -406,6 +338,7 @@ fn incompatible_detail(
 mod tests {
     use std::cell::Cell;
     use std::pin::pin;
+    use std::sync::mpsc;
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
@@ -481,59 +414,6 @@ mod tests {
         let work = run_blocking("console-ui-test", || -> u32 { panic!("deliberate test panic") });
         let error = block_on(work).expect_err("the thread has no result");
         assert_eq!(error, "the console-ui-test thread ended without a result");
-    }
-
-    // --- the event pump ------------------------------------------------------------------------
-
-    /// What the pump forwards for `events`; with `close`, the source ends after them.
-    fn pumped(events: Vec<ClientEvent>, close: bool) -> Option<String> {
-        let (source_tx, source) = mpsc::sync_channel(16);
-        for event in events {
-            source_tx.send(event).unwrap();
-        }
-        let _kept = (!close).then_some(source_tx);
-        let (sink, ends) = async_channel::bounded(1);
-        pump(&source, &sink);
-        ends.try_recv().ok()
-    }
-
-    #[test]
-    fn the_pump_says_why_the_connection_ended() {
-        let stream = || {
-            let body = console_client::Answer::Done(console_protocol::client::pb::Done {});
-            ClientEvent::Stream(Box::new(body))
-        };
-        assert_eq!(
-            pumped(vec![stream(), ClientEvent::Disconnected(DisconnectReason::Remote)], false),
-            Some("the daemon closed the connection".to_owned()),
-            "a stream message is no reason to stop"
-        );
-        assert_eq!(
-            pumped(vec![ClientEvent::Disconnected(DisconnectReason::Local)], false),
-            Some("the connection was closed".to_owned())
-        );
-        assert_eq!(
-            pumped(
-                vec![ClientEvent::Disconnected(DisconnectReason::Error("pipe broke".into()))],
-                false
-            ),
-            Some("pipe broke".to_owned())
-        );
-        // A receiver the client closed because it fell behind: no `Disconnected`.
-        assert_eq!(
-            pumped(Vec::new(), true),
-            Some("the event stream fell behind and was closed".to_owned())
-        );
-    }
-
-    #[test]
-    fn the_pump_ends_when_the_worker_is_gone() {
-        let (source_tx, source) = mpsc::sync_channel(4);
-        let (sink, ends) = async_channel::bounded(1);
-        drop(ends);
-        source_tx.send(ClientEvent::Disconnected(DisconnectReason::Remote)).unwrap();
-        // Returns although nobody takes the reason any more.
-        pump(&source, &sink);
     }
 
     // --- answers and errors --------------------------------------------------------------------

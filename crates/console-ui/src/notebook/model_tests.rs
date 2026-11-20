@@ -56,6 +56,8 @@ impl Daemon {
             pane: PaneId::new(),
             surface: self.surface.clone(),
             draft: String::new(),
+            scroll: None,
+            follow: true,
         }))
     }
 

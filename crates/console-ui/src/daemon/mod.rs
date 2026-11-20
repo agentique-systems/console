@@ -8,7 +8,7 @@
 //! |---|---|
 //! | [`reconnect_delay`] | when to try again: at once, then doubling up to a cap |
 //! | [`Connector`], [`Link`], [`DaemonEvent`], [`DaemonRequest`] | the seam to the IPC client, in domain values; a scripted fake in tests |
-//! | [`ClientConnector`] | the real connector, over `console-client`; rations daemon starts |
+//! | [`ClientConnector`] | the real connector, over `console-client`: rations daemon starts, finds the pane to show, carries requests and stream messages |
 //! | [`DaemonConnection`] | the GPUI entity views observe; it runs the connection worker and hands its [`ConnectionMessage`]s to the notebook |
 //! | [`DaemonStatus`], [`display_line`] | the status and its text; daemon strings are sanitised |
 //!
@@ -31,6 +31,7 @@ mod backoff;
 mod client;
 mod connection;
 mod link;
+mod serving;
 mod status;
 mod watch;
 mod worker;

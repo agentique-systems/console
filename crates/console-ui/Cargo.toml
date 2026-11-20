@@ -75,6 +75,8 @@ windows = { workspace = true, features = [
 [dev-dependencies]
 # `test-support` provides `#[gpui::test]`, `TestAppContext` and the headless test platform.
 gpui = { workspace = true, features = ["test-support"] }
+# The serving link's tests talk to `console-client`'s stand-in daemon (`NotebookDaemon`).
+console-client = { workspace = true, features = ["fake"] }
 # Spike I (`examples/text_input.rs`, spec §19.2): the app's event log is JSON lines.
 serde_json.workspace = true
 
