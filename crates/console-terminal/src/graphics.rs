@@ -54,9 +54,8 @@ pub fn classify(apc: &[u8]) -> Graphics {
     // earlier one, as in kitty.
     let control = command.split(|&byte| byte == b';').next().unwrap_or_default();
     let medium = control
-        .split(|&byte| byte == b',')
-        .filter_map(|pair| pair.strip_prefix(b"t="))
-        .last()
+        .rsplit(|&byte| byte == b',')
+        .find_map(|pair| pair.strip_prefix(b"t="))
         .map_or(Medium::Direct, |value| match value {
             b"d" => Medium::Direct,
             b"f" => Medium::File,
