@@ -758,7 +758,7 @@ async fn answer_completion(
     };
     let scan = Arc::new(Scan::default());
     let mut scanning = None;
-    let kernel = match asked.host {
+    let kernel = match &asked.host {
         Some(host) => {
             let (reply, mut answer) = oneshot::channel();
             if host.send(HostRequest::Complete { text: text.clone(), reply }).is_err() {
