@@ -87,12 +87,14 @@ struct Peer {
     version: Option<ProtocolVersion>,
 }
 
-/// A kernel session's OSC 52 writes: the daemon's state, and the clients its open question
-/// went to.
+/// A kernel session's OSC 52 writes: the daemon's state, the clients its open question went
+/// to, the question's write, and the one client that writes (client.md "Clipboard").
 #[derive(Default)]
 struct Clipboard {
     session: ClipboardSession,
     asked: BTreeSet<u64>,
+    question: Option<ClipboardWrite>,
+    writer: Option<u64>,
 }
 
 /// Everything the stand-in holds.
@@ -150,9 +152,13 @@ impl State {
         for watchers in self.screen_watchers.values_mut() {
             watchers.remove(&peer);
         }
-        // A question whose every asked client is gone closes (the host would be told).
+        // The writer's allow leaves with it: the session asks again. A question whose every
+        // asked client is gone closes (the host would be told).
         for clipboard in self.clipboards.values_mut() {
-            if clipboard.asked.remove(&peer) && clipboard.asked.is_empty() {
+            if clipboard.writer == Some(peer) {
+                *clipboard = Clipboard::default();
+            } else if clipboard.asked.remove(&peer) && clipboard.asked.is_empty() {
+                clipboard.question = None;
                 clipboard.session.abandon();
             }
         }
@@ -167,8 +173,9 @@ impl State {
         self.document_subscribers.iter().copied().filter(speaks).collect()
     }
 
-    /// Carries out what the daemon's clipboard state says for `kernel`: requests go to the 2.2
-    /// subscribers, a question's settlement only to the clients it asked. Nothing goes to a host
+    /// Carries out what the daemon's clipboard state says for `kernel`: questions go to the 2.2
+    /// subscribers, a question's settlement only to the clients it asked, writes only to the
+    /// one writer (under the setting Allow, the first 2.2 subscriber). Nothing goes to a host
     /// (the stand-in has none).
     fn clipboard_actions(&mut self, kernel: KernelSessionId, actions: Vec<ClipboardAction>) {
         let surface = self.document.surface();
@@ -180,16 +187,25 @@ impl State {
         for action in actions {
             match action {
                 ClipboardAction::Deliver(write) => {
-                    self.push(self.clipboard_clients(), &request(write, false));
+                    let first = self.clipboard_clients().into_iter().next();
+                    let state = self.clipboards.entry(kernel).or_default();
+                    if state.writer.is_none() {
+                        state.writer = first;
+                    }
+                    let writer = state.writer;
+                    self.push(writer, &request(write, false));
                 }
                 ClipboardAction::Ask(write) => {
                     let asked = self.clipboard_clients();
-                    self.push(asked.clone(), &request(write, true));
-                    self.clipboards.entry(kernel).or_default().asked = asked;
+                    self.push(asked.clone(), &request(write.clone(), true));
+                    let state = self.clipboards.entry(kernel).or_default();
+                    state.asked = asked;
+                    state.question = Some(write);
                 }
                 ClipboardAction::Settle(verdict) => {
-                    let asked =
-                        std::mem::take(&mut self.clipboards.entry(kernel).or_default().asked);
+                    let state = self.clipboards.entry(kernel).or_default();
+                    state.question = None;
+                    let asked = std::mem::take(&mut state.asked);
                     let settled = ClipboardSettled { kernel_session: kernel, verdict };
                     self.push(asked, &Answer::ClipboardSettled((&settled).into()));
                 }
@@ -455,8 +471,16 @@ impl State {
                 if kernel != self.kernel && !self.kernel_sessions.contains_key(&kernel) {
                     return Err(refuse(ErrorCode::NotFound, "no such kernel session"));
                 }
-                let (verdict, actions) =
-                    self.clipboards.entry(kernel).or_default().session.answer(decide.allow);
+                let state = self.clipboards.entry(kernel).or_default();
+                let (verdict, mut actions) = state.session.answer(decide.allow);
+                if verdict == ClipboardVerdict::Allow && !actions.is_empty() {
+                    // One writer per machine: the client that allowed.
+                    state.writer = Some(peer);
+                    let held = actions.iter().any(|a| matches!(a, ClipboardAction::Deliver(_)));
+                    if let Some(asked) = state.question.take().filter(|_| !held) {
+                        actions.insert(0, ClipboardAction::Deliver(asked));
+                    }
+                }
                 self.clipboard_actions(kernel, actions);
                 let settled = ClipboardSettled { kernel_session: kernel, verdict };
                 Answer::ClipboardDecided((&settled).into())

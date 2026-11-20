@@ -197,12 +197,13 @@ in output, including output no client has loaded (`console_domain::search`). Not
 the clipboard (OSC 52 with data); a read is denied in the session host and never reaches the
 daemon. The daemon is the one authority: it keeps, per kernel session and in its memory only,
 a `ClipboardSession` (the verdict Allow, Deny, or Undecided; at most one open question; at most
-one write held behind it). It decides from its own clipboard setting for the workspaces that
-show the kernel session's surface (the strictest of Deny, Ask, Allow; default Ask: "ask once per
-kernel session") and from the user's answer, never from anything the session host says. The
-setting is kept by the daemon per workspace; 2.2 has no request to change it (every workspace
-has Ask until a later minor adds workspace settings). Under Allow or Deny the setting decides
-at once; under Ask:
+one write held behind it) and the one client that writes. It decides from its own clipboard
+setting for the workspaces that show the kernel session's surface (the strictest of Deny, Ask,
+Allow; default Ask: "ask once per kernel session") and from the user's answer, never from
+anything the session host says. The setting is kept by the daemon per workspace; 2.2 has no
+request to change it: every workspace has Ask until a later minor adds workspace settings, or
+Deny when the daemon was started with `--clipboard deny` (a daemon a client starts on demand
+has Ask). Under Deny the setting decides at once; under Ask:
 
 - *One question.* The first write asks: it goes as `clipboard_request` with `ask` to every
   client of 2.2 subscribed to the surface's document. Writes that arrive while the question is
@@ -215,25 +216,31 @@ at once; under Ask:
   first one decides; a repeat, and an answer while no question is open (a stale prompt
   answered after a reconnect, or after its question closed), change nothing and are answered
   with the verdict in effect, so the request is not mutating and carries no operation ID, and a
-  stale prompt never makes a write happen. After an allow the held write goes out first, as an
-  allowed request; then every asked client gets `clipboard_settled` (the same message, as a
-  stream message) and closes its prompt; then the session host is told. `NOT_FOUND` for a
-  kernel session the daemon does not hold or that has ended. A verdict lasts for the kernel
-  session (a restarted kernel is a new one) and lives in the daemon's memory only: a daemon
-  that restarts asks again, as intended.
+  stale prompt never makes a write happen. Every asked client gets `clipboard_settled` (the
+  same message, as a stream message) and closes its prompt; then the session host is told.
+  `NOT_FOUND` for a kernel session the daemon does not hold or that has ended. A verdict lasts
+  for the kernel session (a restarted kernel is a new one) and lives in the daemon's memory
+  only: a daemon that restarts asks again, as intended.
+- *One writer per machine.* An allow makes the client that answered the kernel session's
+  writer, and only the writer ever gets a write of it: first, as an allowed request before the
+  settlement, the newest of the question's write and the write held behind it; then every
+  later write. A write the session host held while the question was open reaches the daemon,
+  and so the writer, only after the settlement. The other asked clients only close their
+  prompts. When the writer's connection ends, the kernel session is undecided again: the
+  session host is told, and its next write asks again. A deny stays when the client that
+  answered leaves.
 - *`clipboard_request`* (stream message): the kernel session, its surface, the write (the run in
   progress or none, the clipboard and/or primary selection, the text: at most 768 KiB, without
-  NUL, empty clears), and `ask`. Without `ask` the write is allowed: the client writes the text
-  to the named selections. A client keeps per kernel session only the latest request: on
-  `clipboard_settled` with Allow it writes that request's text unless it was written already,
-  never older text; with Deny it drops it. A client writes the clipboard only on an allowed
-  request or on `clipboard_settled` with Allow, never on the reply to its own
-  `decide_clipboard`; when its connection ends it drops the requests it holds and closes its
-  prompts (a later write asks again). After an allow, per client at most one undelivered write
-  of a kernel session waits, a newer one replacing it, so a program that writes in a loop never
-  floods a client. The text passes through and is never stored. These are events, not one of
-  the three kinds of synchronized data (spec §7.4): they go to the clients subscribed when they
-  happen and are never replayed.
+  NUL, empty clears), and `ask`. With `ask` the client asks the user and answers; a later
+  request with `ask` for the same kernel session replaces the earlier one. Without `ask` the
+  client is the writer: it writes the text to the named selections. A client writes the
+  clipboard only for a request without `ask`: never on `clipboard_settled`, never on the reply to
+  its own `decide_clipboard`. When its connection ends it drops the requests it holds and closes
+  its prompts (a later write asks again). Of a kernel session at most two writes are on their
+  way to the writer: one in its queue, and one waiting in the daemon behind it, a newer one
+  replacing that one; so a program that writes in a loop never floods a client. The text passes
+  through and is never stored. These are events, not one of the three kinds of synchronized
+  data (spec §7.4): they go to the clients subscribed when they happen and are never replayed.
 - *Verdicts on the wire* (`ClipboardVerdict`): `UNSPECIFIED` and a value the receiver does not
   know read as Undecided, never as an allow.
 

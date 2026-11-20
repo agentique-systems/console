@@ -261,7 +261,9 @@ on the current layout (`shifted`) and its Windows virtual-key code (`windows_vk`
   on a press or repeat and cleared on a release; media keys as `CSI number u` once the program
   set disambiguate or report-all-keys; nothing in legacy, modifyOtherKeys, or win32-input-mode
   encoding. A named key the host does not know (`NamedKey::Other`, of a later minor) decodes
-  and produces nothing. `shifted` and `windows_vk` are carried but not used by the encoder yet.
+  and produces nothing. `shifted` is the shifted alternate of the kitty keyboard protocol's
+  report-alternate-keys (rule 11), and `windows_vk` the virtual key of a character key's
+  win32-input-mode record (rule 13).
 
 ## Clipboard (1.2)
 
@@ -290,9 +292,10 @@ base64 and made valid UTF-8, at most 768 KiB, without NUL, empty to clear).
   and holds at most one more until the next verdict; on ALLOW it reports the one held and every
   later write; on DENY it drops the one held and reports none.
 - **The daemon's bounds.** At most one open question per kernel session; writes that arrive
-  while it is open replace one held write and are never asked about; after an allow at most
-  one undelivered write per kernel session per client, a newer one replacing it. A program that
-  writes in a loop floods neither the daemon nor a client.
+  while it is open replace one held write and are never asked about; after an allow only the
+  client that allowed gets writes (client.md "Clipboard": one writer per machine), at most two
+  of a kernel session on their way to it, one in its queue and one waiting, a newer one
+  replacing that one. A program that writes in a loop floods neither the daemon nor a client.
 - **Data, not control:** seq 0 (never resent after a reconnect), counted against the daemon's
   credit, consumed on receipt (`Consumption::Now`): the daemon passes it to clients or drops it
   and never stores it. A write waiting for credit is held the same way: one, the newest.

@@ -59,10 +59,12 @@
 //!   escaped and bounded by [`logging::sanitized`] (at most [`logging::MAX_LOGGED_CHARS`]
 //!   characters).
 //! * `--clipboard` — what becomes of a program's OSC 52 clipboard write (spec §12.2), for every
-//!   workspace until workspace settings exist: `ask` (default) asks the user once per kernel
-//!   session in a GUI that shows the surface, `allow` passes every write to the GUIs that show
-//!   it, `deny` drops every write. The daemon itself never touches the clipboard; a GUI writes
-//!   it. Clipboard reads are always denied ([`hub::clipboard`]).
+//!   workspace until a request for workspace settings exists: `ask` (the default, and what a
+//!   daemon started on demand by a client always uses) asks the user once per kernel session
+//!   in a GUI that shows the surface, and only the GUI that allowed it writes; `deny` drops
+//!   every write. There is no `allow`. A setting other than `ask` is logged at `warn`. The
+//!   daemon itself never touches the clipboard; clipboard reads are always denied
+//!   ([`hub::clipboard`]).
 //!
 //! The daemon never detaches itself. Whoever starts it on demand detaches it
 //! (`console_client` does, with `console_platform::spawn::spawn_detached`, spec §6.8); started
@@ -228,7 +230,7 @@ pub struct Cli {
     #[arg(long, value_name = "LEVEL", default_value = "info", value_parser = parse_level)]
     pub log_level: LevelFilter,
 
-    /// A program's clipboard write (OSC 52): ask once per kernel session, allow, or deny.
+    /// A program's clipboard write (OSC 52): ask once per kernel session, or deny.
     #[arg(long, value_name = "SETTING", default_value = "ask", value_parser = parse_clipboard)]
     pub clipboard: ClipboardPolicy,
 }
@@ -237,12 +239,13 @@ fn parse_level(text: &str) -> Result<LevelFilter, String> {
     text.parse().map_err(|_| "expected error, warn, info, debug, trace, or off".to_owned())
 }
 
+/// `ask` or `deny`. Allowing every write without asking is no setting of this daemon: client.md
+/// "Clipboard" gives every workspace Ask until a request for workspace settings exists.
 fn parse_clipboard(text: &str) -> Result<ClipboardPolicy, String> {
     match text {
         "ask" => Ok(ClipboardPolicy::Ask),
-        "allow" => Ok(ClipboardPolicy::Allow),
         "deny" => Ok(ClipboardPolicy::Deny),
-        _ => Err("expected ask, allow, or deny".to_owned()),
+        _ => Err("expected ask or deny".to_owned()),
     }
 }
 
@@ -487,6 +490,9 @@ fn serve_channel(
         let instance = hex(&identity.instance.to_bytes());
         let (orders, ordered) = tokio::sync::mpsc::unbounded_channel();
         let registry = context.registry_dir.clone();
+        if cli.clipboard != ClipboardPolicy::Ask {
+            tracing::warn!(clipboard = ?cli.clipboard, "programs' clipboard writes are not asked about");
+        }
         let core = Core::new(notebook, store, context, orders).with_clipboard_policy(cli.clipboard);
         let (mut hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
         hub.load_operations(operations);

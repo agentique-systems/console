@@ -105,9 +105,9 @@ pub enum ClipboardVerdict {
 /// What the daemon does next for a kernel session's writes, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardAction {
-    /// Send the write to every client of client protocol 2.2 subscribed to the surface's
-    /// document as allowed (`ask` false); per client at most one such write of the kernel
-    /// session waits undelivered, a newer one replacing it.
+    /// Send the write as allowed (`ask` false) to the kernel session's one writer, the client
+    /// that allowed (client.md "Clipboard": one writer per machine); of a kernel session at
+    /// most two such writes are on their way to it, a newer one replacing the one waiting.
     Deliver(ClipboardWrite),
     /// Ask: send the write with `ask` to every such client. The question is open until a client
     /// answers or every asked client is gone.

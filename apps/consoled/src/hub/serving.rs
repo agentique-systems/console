@@ -175,7 +175,7 @@ impl Hub {
             Request::Resize(resize) => self.resize(conn, resize),
             Request::Complete(complete) => self.complete(conn, request_id, complete),
             Request::QueryHistory(query) => self.query_history(conn, request_id, query),
-            Request::DecideClipboard(decide) => self.decide_clipboard(decide),
+            Request::DecideClipboard(decide) => self.decide_clipboard(conn, decide),
             _ => return None,
         })
     }

@@ -307,13 +307,26 @@ fn type_line(client: &Client, run: RunId, line: &str) -> anyhow::Result<()> {
     client.input(run, &InputEvent::Paste(paste))?;
     Ok(())
 }
+/// [`type_line`] once the daemon takes input for `run` again: after a daemon restart, input is
+/// refused until the run's session host has reconnected.
+fn type_line_when_connected(client: &Client, run: RunId, line: &str) -> anyhow::Result<()> {
+    let deadline = Instant::now() + STEP;
+    loop {
+        match type_line(client, run, line) {
+            Ok(()) => return Ok(()),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            Err(error) => return Err(error.context("the host did not reconnect")),
+        }
+    }
+}
 
 /// Spec §12.2, client.md "Clipboard", host.md "Clipboard (1.2)", through the real daemon and a
 /// real session host: a program's first OSC 52 write is asked about (the 2.2 client showing
 /// the surface gets it with `ask`); later writes wait, the newest replacing; the first answer
-/// allows: the question is settled and the newest write follows as allowed, as does the next
-/// one. A restarted kernel is a new kernel session and asks again; a deny settles it and
-/// nothing more comes.
+/// allows: the answering client gets the allowed write, the settlement, the newest held write,
+/// and the next one. After a daemon restart (through the supervisor's resume verdict) the next
+/// write asks again. A restarted kernel is a new kernel session and asks again; a deny settles
+/// it and nothing more comes.
 fn clipboard() -> anyhow::Result<()> {
     use console_domain::clipboard::ClipboardVerdict;
     with_notebook("clip", raw_kernel(&["clipboard"])?, |harness, seeded| {
@@ -339,12 +352,30 @@ fn clipboard() -> anyhow::Result<()> {
         ensure!(held.is_empty(), "nothing until the answer: {held:?}");
 
         ensure!(client.decide_clipboard(kernel, true)? == ClipboardVerdict::Allow);
-        let after = clipboard_messages(&events, 2, STEP)?;
-        let expected = [(false, "settled Allow".to_owned()), (false, "three".to_owned())];
-        ensure!(after.iter().map(text).eq(expected), "the newest held write: {after:?}");
+        // The writer gets the write it allowed, the settlement, then the newest write the
+        // host held while the question was open.
+        let after = clipboard_messages(&events, 3, STEP)?;
+        let expected = [
+            (false, "one".to_owned()),
+            (false, "settled Allow".to_owned()),
+            (false, "three".to_owned()),
+        ];
+        ensure!(after.iter().map(text).eq(expected), "{after:?}");
         type_line(&client, run, "w four")?;
         let four = clipboard_messages(&events, 1, STEP)?;
         ensure!(four.iter().map(text).eq([(false, "four".to_owned())]), "{four:?}");
+
+        // A daemon restart: the new daemon holds no verdict; through its resume the host
+        // forgets the allow, and the next write asks again.
+        drop((events, client));
+        harness.kill_daemon()?;
+        let client = harness.restart()?;
+        let events = client.events();
+        ensure!(client.subscribe_document(seeded.document, None)?.snapshot);
+        type_line_when_connected(&client, run, "w seven")?;
+        let asked = clipboard_messages(&events, 1, STEP)?;
+        ensure!(asked.iter().map(text).eq([(true, "seven".to_owned())]), "{asked:?}");
+        ensure!(client.decide_clipboard(kernel, false)? == ClipboardVerdict::Deny);
         end_kernel(&client, kernel)?;
         ensure!(client.decide_clipboard(kernel, true).is_err(), "an ended kernel session");
 

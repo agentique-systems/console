@@ -1306,6 +1306,58 @@ fn a_deny_drops_the_held_write_and_a_new_connection_forgets_the_verdict() {
     assert_eq!(world.clipboard.len(), 2, "allowed from the start: every write is reported");
 }
 
+/// Host.md "Clipboard (1.2)": the question (W1) is let through but not sent yet, a newer write
+/// (W2) is held behind it, and the connection ends: the next connection's verdict sees only
+/// W2, the newest.
+#[test]
+fn a_disconnect_keeps_only_the_newest_unsent_write() {
+    let mut world = World::new(Vec::new());
+    world.connect(true, true);
+    world.clipboard_verdict(ClipboardVerdict::Undecided);
+    world.launch();
+    world.settle_until(|world| world.store.started.is_some());
+    let two = format!("\x1b]52;c;{HELLO}\x07\x1b]52;c;c2Vjb25k\x07");
+    world.pty.extend_from_slice(two.as_bytes());
+    // Fed, not sent.
+    world.feed(64 * 1024);
+    let second = clipboard_write(&world, true, false, "second");
+    assert!(world.engine.clipboard_out.is_some(), "W1, the question, waits to be sent");
+    assert_eq!(world.engine.clipboard.held(), Some(&second));
+    world.connect(true, false);
+    assert!(world.engine.clipboard_out.is_none());
+    assert_eq!(world.engine.clipboard.held(), Some(&second), "only W2");
+    assert!(world.clipboard.is_empty());
+    world.clipboard_verdict(ClipboardVerdict::Undecided);
+    assert_eq!(world.clipboard, [second], "W2 is the question now");
+}
+
+/// A program that writes the clipboard between every two lines it prints, under allow: every
+/// line still arrives, in order (a write waiting for credit never holds output back: the engine
+/// takes no output while output waits to be sent); the daemon's window is never overrun (the
+/// test daemon's link would fail); the writes that arrive are in order and end with the last.
+#[test]
+fn a_looping_clipboard_writer_never_starves_output_or_overruns_the_window() {
+    let mut pty = Vec::new();
+    let mut lines = Vec::new();
+    for n in 0..3_000 {
+        let line = format!("line {n:06}");
+        let write = base64(format!("w{n}").as_bytes());
+        pty.extend_from_slice(format!("\x1b]52;c;{write}\x07{line}\r\n").as_bytes());
+        lines.push(line);
+    }
+    let mut world = World::new(pty);
+    world.connect(true, true);
+    world.clipboard_verdict(ClipboardVerdict::Allow);
+    world.launch();
+    world.settle_until(|world| world.store.started.is_some());
+    world.finish();
+    assert_eq!(world.store.lines, lines, "every line, in order");
+    let numbers: Vec<u32> =
+        world.clipboard.iter().map(|write| write.text[1..].parse().unwrap()).collect();
+    assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]), "{numbers:?}");
+    assert_eq!(numbers.last(), Some(&2_999), "the last write arrives");
+}
+
 /// Host.md "Clipboard (1.2)": a daemon below 1.2 gets no write (the host holds the newest one,
 /// nothing more), and a `clipboard_decision` on such a connection breaks the protocol.
 #[test]

@@ -3,26 +3,32 @@
 //!
 //! The daemon is the one authority. It keeps, per kernel session and in memory only, a
 //! [`ClipboardSession`] (the verdict, at most one open question, at most one write held behind
-//! it) and the clients its open question went to. It decides from its own setting
-//! ([`Clipboards::policy`], the daemon's `--clipboard`, default Ask: every workspace has it until
-//! workspace settings exist) and the user's answer, never from anything a session host says. A
-//! daemon that restarts holds no verdict and asks again, as does a restarted kernel (a new
-//! kernel session).
+//! it), the clients its open question went to, and the one client that writes. It decides from
+//! its own setting ([`Clipboards::policy`]: the daemon's `--clipboard`, Ask or Deny, default
+//! Ask; every workspace has it until workspace settings exist) and the user's answer, never
+//! from anything a session host says. A daemon that restarts holds no verdict and asks again,
+//! as does a restarted kernel (a new kernel session).
 //!
-//! * **Who is asked, and who gets a write:** every client of client protocol 2.2 subscribed to
-//!   the document of the kernel session's surface when it happens. A 2.0 or 2.1 client never
-//!   gets a clipboard message. With nobody to ask, a write is dropped and the session stays
-//!   undecided; when every asked client is gone without answering, the question closes the same
-//!   way. Either way the host is told undecided, so its next write may ask.
+//! * **Who is asked:** every client of client protocol 2.2 subscribed to the document of the
+//!   kernel session's surface when the question opens. A 2.0 or 2.1 client never gets a
+//!   clipboard message. With nobody to ask, a write is dropped and the session stays undecided;
+//!   when every asked client is gone without answering, the question closes the same way.
+//!   Either way the host is told undecided, so its next write may ask.
 //! * **The answer** (`decide_clipboard`): only an answer to the open question counts, the first
-//!   one; every asked client then gets `clipboard_settled` (after the held write, on an allow),
-//!   and the host hears the verdict.
+//!   one; every asked client then gets `clipboard_settled` and closes its question, and the
+//!   host hears the verdict.
+//! * **One writer per machine:** an allow makes the client that answered the writer of the
+//!   kernel session. Only it gets the session's writes (requests without `ask`): first the
+//!   newest of the question's write and the write held behind it, then every later one. The
+//!   other clients only close their questions. When the writer leaves, the session is undecided
+//!   again and its next write asks again. (Under the setting Allow, which only tests set, the
+//!   writer is the longest-connected 2.2 client that shows the surface.)
 //! * **Bounded per client:** a client's clipboard messages wait here until its queue has room
 //!   (`Hub::pump` takes them before its other stream messages). Per kernel session at most one
 //!   request and one settlement wait, a newer one replacing the one waiting in its place, and a
-//!   request waits until the client's writer has taken the one before it. So after an allow at
-//!   most one write of a kernel session is in a client's queue and at most one waits here: a
-//!   program that writes in a loop floods neither the daemon nor a client.
+//!   request waits until the client's writer task has taken the one before it. So of a kernel
+//!   session at most two writes are on their way to the writer, one in its queue and one
+//!   waiting here: a program that writes in a loop floods neither the daemon nor a client.
 //!
 //! The text passes through and is never stored or logged.
 
@@ -59,15 +65,21 @@ struct ClientMessages {
     /// place that queues stream frames).
     queued: u64,
     /// Per kernel session, the count of `queued` its last request was queued at: until the
-    /// client's writer has taken that many of them, it is in the client's queue.
+    /// client's writer task has taken that many of them, it is in the client's queue.
     in_queue: HashMap<KernelSessionId, u64>,
 }
 
-/// One kernel session's writes: the daemon's state and the clients its open question went to.
+/// One kernel session's writes (see the module documentation).
 #[derive(Debug, Default)]
 struct KernelClipboard {
     session: ClipboardSession,
+    /// The clients the open question went to.
     asked: BTreeSet<ConnId>,
+    /// The write the open question shows: the writer gets it when it allows, unless a newer
+    /// one was held behind the question.
+    question: Option<ClipboardWrite>,
+    /// The one client that gets the session's writes.
+    writer: Option<ConnId>,
 }
 
 /// The daemon's state for OSC 52 writes (see the module documentation).
@@ -106,6 +118,12 @@ impl Clipboards {
         }
     }
 
+    /// Whether the daemon keeps a state for `kernel` (tests).
+    #[cfg(test)]
+    pub(super) fn holds(&self, kernel: KernelSessionId) -> bool {
+        self.kernels.contains_key(&kernel)
+    }
+
     /// Queues `body` for `conn`; a waiting message of the same kind and kernel session is
     /// replaced in its place.
     fn push(&mut self, conn: ConnId, kernel: KernelSessionId, request: bool, body: Answer) {
@@ -119,7 +137,7 @@ impl Clipboards {
     /// The next clipboard message for `conn` whose turn it is, given the stream frames its
     /// queue holds now, and the kernel session of a request (for [`Clipboards::queued`]). A
     /// request waits while the one before it of its kernel session is in the client's queue,
-    /// and a settlement never overtakes a request of its kernel session.
+    /// and a settlement never overtakes a request of its kernel session that waits.
     fn next(
         &mut self,
         conn: ConnId,
@@ -159,6 +177,30 @@ impl Clipboards {
             }
         }
     }
+
+    /// `conn` left: its waiting messages go; what it wrote or was asked for closes. Returns
+    /// what to do for each kernel session it concerned.
+    fn client_left(&mut self, conn: ConnId) -> Vec<(KernelSessionId, Vec<ClipboardAction>)> {
+        self.clients.remove(&conn);
+        let mut closed = Vec::new();
+        for (kernel, state) in &mut self.kernels {
+            if state.writer == Some(conn) {
+                state.writer = None;
+                if self.policy == ClipboardPolicy::Ask {
+                    // The allow was this client's: the session asks again.
+                    *state = KernelClipboard::default();
+                    closed
+                        .push((*kernel, vec![ClipboardAction::TellHost(state.session.verdict())]));
+                    continue;
+                }
+            }
+            if state.asked.remove(&conn) && state.asked.is_empty() {
+                state.question = None;
+                closed.push((*kernel, state.session.abandon()));
+            }
+        }
+        closed
+    }
 }
 
 impl Hub {
@@ -172,7 +214,8 @@ impl Hub {
     }
 
     /// The host of `kernel` reported an OSC 52 write: decided by the setting, by the session's
-    /// verdict, or asked about.
+    /// verdict, or asked about. A write of a kernel session that is not live (it ended
+    /// meanwhile) is dropped, and no state is made for it.
     pub fn host_clipboard(&mut self, kernel: KernelSessionId, write: ClipboardWrite) {
         let Some((_, clients)) = self.clipboard_clients(kernel) else {
             tracing::debug!(kernel_session = %kernel, "a clipboard write of a kernel session that is not live was dropped");
@@ -185,10 +228,15 @@ impl Hub {
         self.clipboard_actions(kernel, actions);
     }
 
-    /// `decide_clipboard` (client protocol 2.2): the user's answer to the open question about
-    /// `kernel`'s writes. Answered with the verdict in effect; `NOT_FOUND` for a kernel session
-    /// that is not live.
-    pub(super) fn decide_clipboard(&mut self, decide: &pb::DecideClipboard) -> Outcome {
+    /// `decide_clipboard` (client protocol 2.2) of `conn`: the user's answer to the open
+    /// question about `kernel`'s writes. An allow that counts makes `conn` the session's
+    /// writer. Answered with the verdict in effect; `NOT_FOUND` for a kernel session that is
+    /// not live.
+    pub(super) fn decide_clipboard(
+        &mut self,
+        conn: ConnId,
+        decide: &pb::DecideClipboard,
+    ) -> Outcome {
         let refuse = |error: RemoteError| Outcome::Now(Answer::Error(error.into()), Next::Continue);
         let kernel: KernelSessionId = match id("kernel_session", &decide.kernel_session) {
             Ok(kernel) => kernel,
@@ -204,7 +252,18 @@ impl Hub {
             return refuse(RemoteError::new(ErrorCode::NotFound, "no such live kernel session"));
         }
         let actions = match core.clipboards.kernels.get_mut(&kernel) {
-            Some(state) => state.session.answer(decide.allow).1,
+            Some(state) => {
+                let (verdict, mut actions) = state.session.answer(decide.allow);
+                if verdict == ClipboardVerdict::Allow && !actions.is_empty() {
+                    state.writer = Some(conn);
+                    // The question's own write, unless a newer one was held behind it.
+                    let held = actions.iter().any(|a| matches!(a, ClipboardAction::Deliver(_)));
+                    if let Some(asked) = state.question.take().filter(|_| !held) {
+                        actions.insert(0, ClipboardAction::Deliver(asked));
+                    }
+                }
+                actions
+            }
             None => Vec::new(),
         };
         let verdict = core.clipboards.verdict(kernel);
@@ -213,33 +272,33 @@ impl Hub {
         Outcome::Now(Answer::ClipboardDecided((&settled).into()), Next::Continue)
     }
 
-    /// `conn` left: its waiting messages go, and a question whose every asked client is gone
-    /// closes (the host may ask again).
+    /// `conn` left: its waiting messages go; a session it was the writer of is undecided again
+    /// (its next write asks again), and a question whose every asked client is gone closes
+    /// (the host may ask again).
     pub(super) fn clipboard_client_left(&mut self, conn: ConnId) {
         let Some(core) = self.core.as_mut() else { return };
-        core.clipboards.clients.remove(&conn);
-        let mut closed = Vec::new();
-        for (kernel, state) in &mut core.clipboards.kernels {
-            if state.asked.remove(&conn) && state.asked.is_empty() {
-                closed.push((*kernel, state.session.abandon()));
-            }
-        }
-        for (kernel, actions) in closed {
+        for (kernel, actions) in core.clipboards.client_left(conn) {
             self.clipboard_actions(kernel, actions);
         }
     }
 
-    /// The surface of the live kernel session `kernel` and the clients a write of it goes to:
-    /// those of client protocol 2.2 subscribed to the surface's document. `None` when the
-    /// kernel session is not live.
+    /// The surface of the live kernel session `kernel` and the clients a question about it
+    /// goes to: those of client protocol 2.2 subscribed to the surface's document, in
+    /// connection order. `None` when the kernel session is not live.
     fn clipboard_clients(&self, kernel: KernelSessionId) -> Option<(SurfaceId, Vec<ConnId>)> {
         let core = self.core.as_ref()?;
-        let surface = core.notebook.kernel(kernel)?.session().surface();
+        let session = core.notebook.kernel(kernel)?.session();
+        if !session.state().is_live() {
+            return None;
+        }
+        let surface = session.surface();
         let document = core.notebook.surfaces.get(&surface).map(|surface| surface.document);
         let subscribers =
             document.map(|d| core.serving.sync.document_subscribers(d)).unwrap_or_default();
         let speaks = |conn: &ConnId| self.versions.get(conn).is_some_and(|v| *v >= client::V2_2);
-        Some((surface, subscribers.into_iter().filter(speaks).collect()))
+        let mut clients: Vec<ConnId> = subscribers.into_iter().filter(speaks).collect();
+        clients.sort_unstable();
+        Some((surface, clients))
     }
 
     /// Carries out what a kernel session's [`ClipboardSession`] says, in order (client.md
@@ -259,9 +318,15 @@ impl Hub {
             };
             match action {
                 ClipboardAction::Deliver(write) => {
-                    for conn in &clients {
-                        clipboards.push(*conn, kernel, true, request(write.clone(), false));
-                        woken.insert(*conn);
+                    let state = clipboards.kernels.entry(kernel).or_default();
+                    // The one writer: the client that allowed; under the setting Allow the
+                    // longest-connected client that shows the surface.
+                    if state.writer.is_none() {
+                        state.writer = clients.first().copied();
+                    }
+                    if let Some(writer) = state.writer {
+                        clipboards.push(writer, kernel, true, request(write, false));
+                        woken.insert(writer);
                     }
                 }
                 ClipboardAction::Ask(write) => {
@@ -269,14 +334,18 @@ impl Hub {
                         clipboards.push(*conn, kernel, true, request(write.clone(), true));
                         woken.insert(*conn);
                     }
-                    clipboards.kernels.entry(kernel).or_default().asked =
-                        clients.iter().copied().collect();
+                    let state = clipboards.kernels.entry(kernel).or_default();
+                    state.asked = clients.iter().copied().collect();
+                    state.question = Some(write);
                 }
                 ClipboardAction::Settle(verdict) => {
                     let asked = clipboards
                         .kernels
                         .get_mut(&kernel)
-                        .map(|state| std::mem::take(&mut state.asked))
+                        .map(|state| {
+                            state.question = None;
+                            std::mem::take(&mut state.asked)
+                        })
                         .unwrap_or_default();
                     let settled = ClipboardSettled { kernel_session: kernel, verdict };
                     for conn in asked {

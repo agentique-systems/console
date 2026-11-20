@@ -164,8 +164,9 @@ impl Core {
         }
     }
 
-    /// The core with `policy` as the clipboard setting of every workspace (spec §12.2; the
-    /// daemon's `--clipboard`); [`ClipboardPolicy::Ask`] unless set.
+    /// The core with `policy` as the clipboard setting of every workspace (spec §12.2): the
+    /// daemon's `--clipboard`, Ask or Deny; [`ClipboardPolicy::Ask`] unless set. Only tests set
+    /// Allow.
     ///
     /// [`ClipboardPolicy::Ask`]: console_domain::clipboard::ClipboardPolicy::Ask
     #[must_use]

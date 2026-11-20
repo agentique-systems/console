@@ -300,11 +300,11 @@ fn error_code(answer: &Answer) -> i32 {
 
 /// Spec §12.2 "ask once per kernel session": the first write asks every 2.2 client that shows
 /// the surface (a 2.1 client and a client not subscribed get nothing); later writes are held,
-/// the newest replacing; the first answer counts: the held write goes out as allowed, then every
-/// asked client is settled, then the host hears the verdict; later answers change nothing, and
-/// later writes go to the clients without asking.
+/// the newest replacing; the first answer counts. One writer per machine: the client that
+/// allowed gets the held write and then every later one; the other asked client only closes
+/// its question; the host hears the verdict. A later answer changes nothing.
 #[tokio::test]
-async fn one_question_per_kernel_session_and_the_first_answer_counts() {
+async fn one_question_per_kernel_session_and_only_the_allowing_client_writes() {
     let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
     let kernel = fx.kernel;
     let mut a = fx.client(client::V2_2, true);
@@ -324,8 +324,8 @@ async fn one_question_per_kernel_session_and_the_first_answer_counts() {
     let answer = fx.decide(&mut a, kernel, true);
     assert_eq!(decided(&answer), ClipboardVerdict::Allow);
     let after = [fx.allowed("c"), fx.settled(ClipboardVerdict::Allow)];
-    assert_eq!(a.read_all(&mut fx.hub), after, "the held write, then the settlement");
-    assert_eq!(b.read_all(&mut fx.hub), after);
+    assert_eq!(a.read_all(&mut fx.hub), after, "the newest held write, then the settlement");
+    assert_eq!(b.read_all(&mut fx.hub), [fx.settled(ClipboardVerdict::Allow)], "closes only");
     assert_eq!(fx.told(kernel), [ClipboardVerdict::Allow]);
     assert_eq!(fx.hub.clipboard_host_verdict(kernel), ClipboardVerdict::Allow);
 
@@ -334,7 +334,7 @@ async fn one_question_per_kernel_session_and_the_first_answer_counts() {
     assert!(fx.told(kernel).is_empty());
     fx.write("d");
     assert_eq!(a.read_all(&mut fx.hub), [fx.allowed("d")]);
-    assert_eq!(b.read_all(&mut fx.hub), [fx.allowed("d")]);
+    assert!(b.read_all(&mut fx.hub).is_empty(), "one writer per machine");
 
     // A 2.1 client and a client that does not show the surface never got anything.
     assert!(old.read_all(&mut fx.hub).is_empty());
@@ -342,6 +342,54 @@ async fn one_question_per_kernel_session_and_the_first_answer_counts() {
     // `decide_clipboard` is a 2.2 request.
     let refused = fx.decide(&mut old, kernel, true);
     assert_eq!(error_code(&refused), common_pb::ErrorCode::Unsupported as i32);
+}
+
+/// An allow without a held write gives the writer the question's own write. A settlement
+/// never overtakes a request of its kernel session that waits: while the question is still in
+/// the client's queue, the allowed write waits behind it, and the settlement behind that.
+#[tokio::test]
+async fn a_settlement_never_overtakes_a_waiting_request() {
+    let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
+    let kernel = fx.kernel;
+    let mut a = fx.client(client::V2_2, true);
+    fx.write("a");
+    // The client reads nothing yet: the question stays in its queue while it answers.
+    let answer = fx.decide(&mut a, kernel, true);
+    assert_eq!(decided(&answer), ClipboardVerdict::Allow);
+    assert_eq!(a.inbox, [fx.asking("a")], "nothing overtook the question in the queue");
+    let rest = a.read_all(&mut fx.hub);
+    let expected = [fx.asking("a"), fx.allowed("a"), fx.settled(ClipboardVerdict::Allow)];
+    assert_eq!(rest, expected);
+}
+
+/// Two asked clients; one leaves and comes back as a new connection (it was asked, it is not
+/// any more); the other answers and is the one writer. When the writer leaves, the kernel
+/// session is undecided again: the host hears so and the next write asks again.
+#[tokio::test]
+async fn the_writer_is_the_client_that_allowed_and_its_leaving_asks_again() {
+    let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
+    let kernel = fx.kernel;
+    let a = fx.client(client::V2_2, true);
+    let mut b = fx.client(client::V2_2, true);
+    fx.write("a");
+    assert_eq!(b.read_all(&mut fx.hub), [fx.asking("a")]);
+    fx.hub.connection_closed(a.conn);
+    assert!(fx.told(kernel).is_empty(), "b is still asked: the question stays open");
+    let mut again = fx.client(client::V2_2, true);
+    assert_eq!(decided(&fx.decide(&mut b, kernel, true)), ClipboardVerdict::Allow);
+    let after = [fx.allowed("a"), fx.settled(ClipboardVerdict::Allow)];
+    assert_eq!(b.read_all(&mut fx.hub), after);
+    assert!(again.read_all(&mut fx.hub).is_empty(), "not asked, not the writer");
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Allow]);
+    fx.write("x");
+    assert_eq!(b.read_all(&mut fx.hub), [fx.allowed("x")]);
+    assert!(again.read_all(&mut fx.hub).is_empty());
+
+    fx.hub.connection_closed(b.conn);
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Undecided], "the allow left with b");
+    assert_eq!(fx.hub.clipboard_host_verdict(kernel), ClipboardVerdict::Undecided);
+    fx.write("y");
+    assert_eq!(again.read_all(&mut fx.hub), [fx.asking("y")], "asks again");
 }
 
 /// Client.md "Clipboard": with no 2.2 client to ask the write is dropped and the session stays
@@ -377,11 +425,14 @@ async fn with_nobody_to_ask_a_write_is_dropped_and_the_session_stays_undecided()
     fx.write("e");
     assert!(stale.read_all(&mut fx.hub).is_empty(), "denied");
     assert!(fx.told(kernel).is_empty());
+    fx.hub.connection_closed(stale.conn);
+    assert!(fx.told(kernel).is_empty(), "a deny stays when the client leaves");
 }
 
 /// Client.md "Clipboard": after an allow a program that writes in a loop floods no client: of
-/// one kernel session at most one write is in a client's queue and one waits in the daemon, the
-/// newest replacing it; a client that reads gets the first and the newest.
+/// one kernel session at most two writes are on their way to the writer, one in its queue and
+/// one waiting in the daemon, the newest replacing it; a client that reads gets the first and
+/// the newest. (The setting Allow is set by tests only.)
 #[tokio::test]
 async fn a_looping_writer_after_an_allow_never_floods_a_client() {
     let mut fx = Fixture::new(ClipboardPolicy::Allow).await;
@@ -400,17 +451,19 @@ async fn a_looping_writer_after_an_allow_never_floods_a_client() {
     assert_eq!(slow.read_all(&mut fx.hub), [fx.allowed("y")]);
 }
 
-/// Spec §12.2: the daemon's setting decides without asking. Allow: every write goes to the 2.2
-/// clients that show the surface, and the host hears allow when it connects; deny: nothing goes
-/// anywhere, and the host hears deny.
+/// Spec §12.2: the daemon's setting decides without asking. Allow (tests only): every write
+/// goes to one client that shows the surface, the longest connected, and the host hears allow
+/// when it connects; deny: nothing goes anywhere, and the host hears deny.
 #[tokio::test]
 async fn the_setting_allows_or_denies_without_asking() {
     let mut fx = Fixture::new(ClipboardPolicy::Allow).await;
     let kernel = fx.kernel;
     assert_eq!(fx.hub.clipboard_host_verdict(kernel), ClipboardVerdict::Allow);
     let mut a = fx.client(client::V2_2, true);
+    let mut b = fx.client(client::V2_2, true);
     fx.write("a");
     assert_eq!(a.read_all(&mut fx.hub), [fx.allowed("a")]);
+    assert!(b.read_all(&mut fx.hub).is_empty(), "one writer");
     assert_eq!(decided(&fx.decide(&mut a, kernel, false)), ClipboardVerdict::Allow);
 
     let mut fx = Fixture::new(ClipboardPolicy::Deny).await;
@@ -424,7 +477,8 @@ async fn the_setting_allows_or_denies_without_asking() {
 }
 
 /// Spec §12.2 "once per kernel session": a verdict ends with its kernel session (a restarted
-/// kernel is a new one, which asks again); `decide_clipboard` for an ended one is `NOT_FOUND`.
+/// kernel is a new one, which asks again); `decide_clipboard` for an ended one is `NOT_FOUND`;
+/// a write that arrives after the kernel ended is dropped and makes no state again.
 #[tokio::test]
 async fn a_verdict_ends_with_its_kernel_session() {
     let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
@@ -434,6 +488,7 @@ async fn a_verdict_ends_with_its_kernel_session() {
     a.read_all(&mut fx.hub);
     assert_eq!(decided(&fx.decide(&mut a, first, true)), ClipboardVerdict::Allow);
     a.read_all(&mut fx.hub);
+    fx.told(first);
 
     let exited = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(1) };
     let permit = fx.permit().await;
@@ -441,6 +496,14 @@ async fn a_verdict_ends_with_its_kernel_session() {
     fx.settle().await;
     let gone = fx.decide(&mut a, first, true);
     assert_eq!(error_code(&gone), common_pb::ErrorCode::NotFound as i32);
+    let holds = |fx: &Fixture| fx.hub.core.as_ref().expect("a core").clipboards.holds(first);
+    assert!(!holds(&fx), "the verdict ended with the kernel session");
+    fx.write("late");
+    assert!(!holds(&fx), "a late write makes no state");
+    assert!(fx.told(first).is_empty());
+    let late: Vec<Message> =
+        a.read_all(&mut fx.hub).into_iter().filter(|m| matches!(m, Message::Request(_))).collect();
+    assert!(late.is_empty(), "a late write goes nowhere: {late:?}");
 
     fx.kernel = fx.start_kernel().await;
     assert_ne!(fx.kernel, first);

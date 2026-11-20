@@ -63,14 +63,15 @@ pub enum StreamMessage {
     /// The daemon ended a subscription.
     Unsubscribed(Unsubscribed),
     /// A program asked to write the clipboard (OSC 52, client protocol 2.2; client.md
-    /// "Clipboard"): write the text, or, with `ask`, ask the user and answer with
+    /// "Clipboard"): without `ask` this client is the kernel session's one writer and writes
+    /// the text; with `ask` it asks the user and answers with
     /// [`Client::decide_clipboard`](crate::Client::decide_clipboard). Keep per kernel session
-    /// only the latest request, and drop it when the connection ends.
+    /// only the latest question, and drop it when the connection ends. A request without `ask`
+    /// is the only time a client writes the clipboard.
     Clipboard(ClipboardRequest),
     /// A client answered the question about a kernel session's writes (`clipboard_settled`):
-    /// close the prompt; on allow write the text of the latest request held for the kernel
-    /// session unless it was written already, on deny drop it. This, and an allowed request,
-    /// are the only times a client writes the clipboard.
+    /// close the prompt. Nothing is written because of it: the writer, the client that
+    /// allowed, gets the writes as requests without `ask`.
     ClipboardSettled(ClipboardSettled),
 }
 

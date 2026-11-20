@@ -54,8 +54,6 @@ fn every_flag_is_parsed() {
     assert_eq!(cli.idle_exit_secs, 7);
     assert_eq!(cli.log_level, LevelFilter::DEBUG);
     assert_eq!(cli.clipboard, ClipboardPolicy::Deny);
-    let allow = Cli::try_parse_from(["consoled", "--clipboard", "allow"]).unwrap();
-    assert_eq!(allow.clipboard, ClipboardPolicy::Allow);
 }
 
 #[test]
@@ -65,6 +63,8 @@ fn invalid_values_are_usage_errors() {
         &["consoled", "--log-level", "loud"],
         &["consoled", "--idle-exit-secs", "soon"],
         &["consoled", "--clipboard", "sometimes"],
+        // No setting allows every write without asking (client.md "Clipboard").
+        &["consoled", "--clipboard", "allow"],
         &["consoled", "--no-such-flag"],
     ] {
         let error = Cli::try_parse_from(args).unwrap_err();
