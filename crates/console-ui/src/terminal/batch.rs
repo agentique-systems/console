@@ -1,12 +1,11 @@
 //! From a grid row to what is painted: clusters on columns, merged text runs and merged
-//! background rectangles (spec §7.2 "text runs are cached", §8.1 item 1).
+//! background rectangles (spec §8.2 "glyph shaping, cluster measurement, and text runs are cached").
 //!
 //! Everything here is a pure function of the row, so it is tested without a window.
 
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation as _;
-use unicode_width::UnicodeWidthStr as _;
 
 use super::snapshot::{CellAttrs, CellColor, GridRow, StyleRun};
 
@@ -23,16 +22,17 @@ pub struct GridCluster<'a> {
     pub text: &'a str,
 }
 
-/// Number of cells a grapheme cluster occupies: 2 if it is wide, otherwise 1 (spec §8.1
-/// item 1).
+/// Number of cells a grapheme cluster occupies: 0, 1 or 2 (spec §8.2 "one Unicode width and
+/// grapheme function shared with the emulator adapter").
 ///
-/// The width comes from the Unicode East Asian Width and emoji-presentation data
-/// (`unicode-width`), measured over the whole cluster: CJK ideographs, emoji and emoji
-/// sequences joined by ZWJ are wide; a base character with combining marks is as wide as its
-/// base. A cluster never takes zero cells, because the row text holds one cluster per cell.
+/// This is `console_text::cluster_cells`, the width the emulator and the wrapping of finished
+/// output use: CJK ideographs, emoji and emoji sequences joined by ZWJ are wide; a base
+/// character with combining marks is as wide as its base; a lone zero-width cluster takes no
+/// cell. A control character, which a row from the daemon never holds, takes one cell, so that
+/// a malformed row cannot make clusters overlap.
 #[must_use]
 pub fn cluster_cells(cluster: &str) -> u16 {
-    if cluster.width() >= 2 { 2 } else { 1 }
+    if cluster.chars().any(char::is_control) { 1 } else { console_text::cluster_cells(cluster) }
 }
 
 /// Splits a row text into extended grapheme clusters and assigns each its column.
@@ -164,7 +164,7 @@ fn is_grid_safe(cluster: &str) -> bool {
 }
 
 /// Turns a row into paint operations: merged background rectangles, then merged text runs
-/// (spec §7.2).
+/// (spec §8.2).
 ///
 /// * **Backgrounds** follow the style runs. Adjacent cells with the same background merge
 ///   into one rectangle; cells with the default background (and not `inverse`) produce none.
@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(row.mismatch(80), Some(RowMismatch::ControlCharacter { col: 1 }));
     }
 
-    // --- Unicode fixtures (spec §8.1 item 1) ------------------------------------------------------
+    // --- Unicode fixtures (spec §8.2) ------------------------------------------------------------------
 
     #[test]
     fn ascii_is_one_cell_per_character_in_one_grid_run() {

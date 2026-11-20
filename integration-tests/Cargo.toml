@@ -10,13 +10,18 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 console-client.workspace = true
+# Notebooks: kernel launch specs, documents, and the store a scenario seeds and reads back.
+console-domain.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
+console-store.workspace = true
 # The daemon's library: exit codes, the fixed log messages, and the log file name. The daemon
 # *binary* is not built by this dependency; see `harness::consoled_program`.
 consoled.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+# Ending session hosts a scenario left behind through their endpoints (`notebook::HostsGuard`).
+tokio = { workspace = true, features = ["rt", "time"] }
 
 # Process handles, job objects, and process statistics for the harness (`src/os/win.rs`).
 [target.'cfg(windows)'.dependencies]
@@ -43,6 +48,12 @@ path = "src/bin/it_client.rs"
 # earlier run left behind to stop before the first scenario, and bounds every scenario.
 [[test]]
 name = "scenarios"
+harness = false
+
+# Kernel sessions through the daemon and real session hosts. The `console-host` binary must be
+# built next to `consoled` (`nextest run -p console-integration-tests -p consoled -p console-host`).
+[[test]]
+name = "kernels"
 harness = false
 
 [lints]

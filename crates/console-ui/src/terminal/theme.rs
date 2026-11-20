@@ -1,4 +1,4 @@
-//! Terminal colours: the theme and the resolution of cell colours (spec §5.7, §8.1 item 1).
+//! Terminal colours: the theme and the resolution of cell colours (spec §5.1).
 
 use gpui::Rgba;
 
@@ -75,7 +75,7 @@ impl Default for TerminalTheme {
 /// The six intensity levels of the xterm colour cube.
 const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
-/// Resolves a cell colour to a concrete colour (spec §5.7).
+/// Resolves a cell colour to a concrete colour (spec §5.1).
 ///
 /// * [`CellColor::Default`] is the theme's foreground if `is_fg`, else its background.
 /// * `Indexed(0..=15)` are the theme's ANSI colours.
@@ -116,7 +116,7 @@ pub struct ResolvedColors {
 /// How far a `dim` foreground moves towards the background it is drawn on.
 const DIM_MIX: f32 = 0.5;
 
-/// Resolves the colours of a run of cells and applies `inverse` and `dim` (spec §5.7).
+/// Resolves the colours of a run of cells and applies `inverse` and `dim` (spec §5.1).
 ///
 /// `inverse` swaps the two colours **after** they are resolved, so inverse default-on-default
 /// cells show the theme's background on its foreground. `dim` moves the foreground half-way to
