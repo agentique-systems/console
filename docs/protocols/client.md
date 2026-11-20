@@ -53,37 +53,49 @@ are applied at most once within 5 minutes, across reconnects; the others carry n
 | Daemon control (spec §6.1, F-044) | `daemon_status`, `stop_daemon` |
 
 **Operation IDs** (spec §7.5, `client::OperationKey`). A mutating request carries a 16-byte
-`operation_id`; the daemon remembers its first answer for 5 minutes and answers a repeat with
-it. Since 2.1 the high-rate requests `input`, `resize`, and `set_pane_state` may instead carry
-a **sequenced ID** of 24 bytes: a 16-byte stream ID and a counter (big-endian) that grows by
-exactly one per request of the stream (`client::SequencedId`). The daemon remembers per stream
-only the highest counter carried out, its answer, and its kind, for 5 minutes after it was
-carried out (`consoled::ops`):
+`operation_id`; the daemon remembers its first answer and answers a repeat with it. The window
+of 5 minutes has a **margin** of 30 seconds on both sides (`client::IDEMPOTENCY_MARGIN`): the
+daemon remembers for 5 minutes and 30 seconds, and a client repeats a request only while it is
+younger than 4 minutes and 30 seconds, so a repeat sent just inside the window and delivered
+late is never carried out again. Since 2.1 the high-rate requests `input`, `resize`, and
+`set_pane_state` may instead carry a **sequenced ID** of 24 bytes: a 16-byte stream ID and a
+counter (big-endian) that grows by exactly one per request of the stream
+(`client::SequencedId`). The daemon remembers per stream only the highest counter carried out,
+its answer, and its kind, for the window after it was carried out (`consoled::ops`):
 
 | Counter of a request | The daemon |
 |---|---|
-| on a stream it does not hold (new, or unused for 5 minutes): any, from 1 | carries it out |
+| on a stream it does not hold (new, or unused for the window): any, from 1 | carries it out |
 | the next one | carries it out |
 | the last one carried out, same kind of request | answers again with the remembered answer |
 | the last one, another kind; a lower one; or one that skips a counter | `UNSUPPORTED`, nothing carried out |
 
 So a client sends the requests of a stream in counter order, and a client that repeats requests
 after a lost connection keeps at most one of a stream unanswered (it may use several streams)
-and repeats it before the next. Memory is per stream: steady typing never meets
-`QUOTA_EXCEEDED` (a new stream can, like a new operation ID: 4,096 streams, a quarter per
-connection). `console-client` numbers these requests on a stream of each connection
-(`Client::request`), or on an `OperationStream` for requests it repeats (`Client::perform`);
-to a 2.0 daemon it sends a plain ID derived from the stream and counter instead.
+and repeats it before the next. After a refused skipped counter it starts a new stream. Memory
+is per stream: steady typing never meets `QUOTA_EXCEEDED` (a new stream can, like a new
+operation ID: 4,096 streams, a quarter per connection).
+
+**A stream belongs to one daemon process** (one `daemon_instance_id`, spec §7.2): the daemon
+keeps streams in memory only and never persists them, whatever it does with plain operation
+IDs. After a reconnect to another daemon instance a client never repeats an unanswered
+sequenced request (it may or may not have been typed), and the requests that follow go on a
+new stream. `console-client` numbers these requests on a stream of each connection
+(`Client::request`), or on an `OperationStream` for requests it repeats (`Client::perform`,
+which refuses a sequenced operation for another daemon instance on its own, apart from the rule
+for plain IDs); to a 2.0 daemon it sends a plain ID derived from the stream and counter
+instead.
 
 **Completion** (spec §3.3, §4.8; 2.1). `complete(surface, before, after, deadline_ms)` answers
 `completions`: items in the order to show them, each with the text it inserts, the bytes it
 replaces before and after the cursor (so items of different sources share one list), an
 optional display text and one-line description, a kind (command, parameter, value, file,
-directory, variable, member, type, keyword, command line, or unspecified), and its source
-(kernel, history, path); `truncated` when items were left out (at most 4,096 and one frame);
-and whether the kernel contributed (`kernel`: answered, busy, timed out, unavailable). Not
-mutating. The text is given around the cursor, not as an index, because each side counts
-positions in its own units (`console_domain::completion`).
+directory, variable, member, type, keyword, command line, or unspecified; a kind of a later
+minor reads as unspecified), and its source (kernel, history, path); `truncated` when items
+were left out (at most 4,096 and one frame); and whether the kernel contributed (`kernel`:
+answered, busy, timed out, unavailable). Not mutating. The text is given around the cursor, not
+as an index, because each side counts positions in its own units
+(`console_domain::completion`).
 
 *Who waits for whom.* The daemon always answers within the deadline: 150 ms by default
 *(tunable)*, at most 1,000 ms whatever the client asks (`client::completion_deadline`). It asks
@@ -91,71 +103,34 @@ the kernel (host protocol 1.1 `complete`) only for a live Full-level kernel; the
 passes the question on only while the kernel is idle with no completion outstanding and
 otherwise answers `busy` at once (spec §4.8: never while a run is in progress). When the kernel
 has not answered by the deadline, the daemon answers with Console's own history and path
-completions (`timed_out`) and drops the late answer by its request number. The kernel cannot be
-stopped in its completion code, so a run submitted meanwhile waits in the session host until
-the kernel has answered, then runs: the UI never waits for a slow completion, and no run is
-dropped, reordered, or run twice.
+completions (`timed_out`) and drops the late answer by its request number. Console's own
+completions are bound by the same deadline: what they found when it passes is the answer
+(`truncated` when cut short), so a slow directory does not delay it either. The kernel cannot
+be stopped in its completion code by waiting, so a run submitted meanwhile waits in the session
+host until the kernel has answered, then runs: the UI never waits for a slow completion, and no
+run is dropped, reordered, or run twice. **`interrupt_run` on such a held run** is the way out
+of a completion that never ends: the host interrupts the kernel's completion (Ctrl-C), and the
+run ends `INTERRUPTED` without starting (it was never given to the kernel).
 
 **History** (spec §3.3; 2.1). `query_history(workspace?, directory?, text?, after, limit)`
-answers `history`: pages of entries, one per submitted command of any surface (run ID, exact
-text, surface, workspace it was shown in, working directory, start time, status with exit code),
-**newest first** (descending run ID: the order of submission), `after` being the run ID of the
-last entry received. Every filter given must match: the workspace; the directory, equal as an
-environment path; the text as a prefix or a substring, optionally ignoring the case of ASCII
-letters (`console_domain::history::HistoryQuery::matches`). Not mutating. The kernel adds each
-run's text to the shell's own history itself; the host protocol has no `add_history`.
+answers `history`: pages of entries, one per command submitted to a surface that exists and is
+not ephemeral (run ID, exact text, surface, workspace it was shown in, working directory, start
+time, status with exit code). Deleting a surface deletes its entries (spec §3.10); an ephemeral
+surface records none, and a memory-only workspace's entries live in the daemon's memory only
+(spec §10.5). Entries come **newest first** (descending run ID: the order of submission). With
+`after`, the run ID of the last entry received, a page holds only entries whose run ID is lower
+in that order, whether or not the entry it names still exists
+(`console_domain::history::comes_after`). Every filter given must match: the workspace; the
+directory, equal as an environment path; the text as a prefix or a substring, optionally
+ignoring the case of ASCII letters (`console_domain::history::HistoryQuery::matches`). Not
+mutating. The kernel adds each run's text to the shell's own history itself; the host protocol
+has no `add_history`.
 
 **Versions.** The negotiated version applies to the whole connection. On a 2.0 connection
 `complete`, `query_history`, and sequenced IDs are answered `UNSUPPORTED`, and a 2.1 client does
 not send them there (a 2.0 daemon would close the connection for an unknown request). Fields
 added in 2.1 (`Line.kind`, `Run.type_ahead_discarded`) are ignored by a 2.0 receiver: a marker
 line reads as an empty line.
-
-**Paging.** A list request carries `after` (the ID of the last item already received; empty
-from the start) and `limit` (0: the daemon's choice). Items come in ID order; the daemon ends
-a page early so that it fits a frame, never with no item while items remain, and sets `more`
-when items remain (`client::take_page`).
-
-**Revisions.** Edits carry the revision they were based on: a cell's revision for document
-edits, the view's for layout transactions (`apply_layout` replaces the whole tree, in
-canonical form), the workspace's or surface's for renames and deletes. A stale one is
-`STALE_REVISION`. Before `apply_layout` a client checks the layout with
-`client::apply_layout_request` (canonical form, at most 256 panes, splits nested at most 24
-deep): a deeper tree would not even decode. **Pane state** is outside the view's revision:
-`set_pane_state` (last writer wins, reply `done`) records the scroll anchor and follow mode
-and, when given, the pane's input draft, and never makes a layout transaction stale. Views
-carry only scroll anchors and follow modes; a pane's draft is a separate record of up to
-256 KiB, keyed by pane ID and read with `get_pane_draft`. A layout transaction keeps the
-scroll anchor and follow mode of every pane whose ID and surface survive. A draft is deleted
-only when no view, open or closed, holds its pane any more (`workspace::orphaned_panes`): to
-move a pane to another view with its draft, add it to the target view first, then remove it
-from the source. `close_view` keeps its panes and drafts, and `reopen_view` (the undo of a
-close) finds them as they were.
-
-**Runs per cell.** A command cell lists at most 10,000 runs; running a full cell again is
-answered `QUOTA_EXCEEDED` (spec §3.6 sets no maximum; the bound keeps a cell within a frame).
-
-**Lifecycle rules** (spec §3.10): `close_view` and `delete_workspace` end only the kernels
-listed in `end_kernels`, and only those of surfaces shown nowhere else (`PERMISSION_DENIED`
-otherwise); `delete_surface` needs its kernel ended or named. Nothing ends a kernel because a
-connection closed.
-
-**Daemon control.** `daemon_status` answers the daemon version, channel, instance ID, uptime,
-connected clients, and live kernel sessions. `stop_daemon` is refused with `BUSY` while kernel
-sessions are live unless `force` is set; with `force` the reply lists the kernel sessions that
-end, and the daemon then ends them and exits. The daemon never ends a kernel without that
-explicit choice.
-
-**Paste.** A paste larger than one frame is sent as several `paste` parts in order, the first
-with `first`, the last with `last` (a paste that fits is one part with both). The daemon keeps
-one paste open per kernel session (`console_domain::input::PasteOrder`): while it is open,
-other input to the session is answered `BUSY`; a part that does not continue it (another
-client, `first` while open, a later part while none is open) is answered `UNSUPPORTED`; when
-the pasting client disconnects, the run ends, or the paste has seen no part for 5 s
-*(tunable)*, the daemon sends the empty `last` part itself.
-The session host sanitizes the parts as one text and writes one bracketed-paste start and end
-around the whole paste (spec §4.6, §12.2).
-
 ## Errors
 
 Exactly the codes of spec §7.3: `STALE_REVISION`, `NOT_FOUND`, `PERMISSION_DENIED`,

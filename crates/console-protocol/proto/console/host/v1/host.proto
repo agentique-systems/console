@@ -67,6 +67,10 @@
 // completion code. Instead the daemon stops waiting at its deadline and drops a later answer
 // by `req`, and the host holds a `submit_run` that arrives meanwhile and hands it to the
 // kernel as soon as the kernel has answered (a run is never dropped, reordered, or run twice).
+// An `interrupt` of that held run is the way out of a completion that does not end: the host
+// interrupts the completion, and the run ends INTERRUPTED without starting (see `Interrupt`).
+// When the kernel's `replaced` text is not the end of `before`, the host answers ANSWERED with
+// no items.
 // An answer whose question came on an earlier connection is dropped. `complete` and
 // `completions` use no credit (one answer per question, each within a frame) and carry
 // `seq` 0.
@@ -158,8 +162,14 @@ message Ack {
 // Daemon -> host
 // ---------------------------------------------------------------------------
 
-// Starts the kernel (once per host). `raw_run` names the one run of a Raw-level kernel
-// (spec §6.6) and is empty otherwise.
+// Starts the kernel (once per host). `raw_run` names the run of the kernel at Raw level: for a
+// RAW launch its one run (spec §6.6; required); for a FULL or PROMPT launch (since 1.1;
+// optional) its fallback run, the run the kernel becomes if its integration does not come up
+// (spec §4.2). The host then sends `kernel_hello` RAW and `run_started` for that run itself,
+// with no message from the daemon in between (so it works while no daemon is connected): the
+// output after the fallback point belongs to that run, which gets no `run_finished` and ends
+// with the kernel, and `status.run` names it from then on. A launch without `raw_run` never
+// falls back to RAW; a daemon sends none to a 1.0 host, whose launch rule refuses it.
 message Launch {
   console.common.v1.LaunchSpec launch = 1;
   console.common.v1.TerminalSize size = 2;
@@ -173,7 +183,6 @@ message SubmitRun {
   // Exactly the text to execute (spec P-05).
   string text = 2;
 }
-
 // An input event for the running run, in the kernel session's input order (spec §4.6). The
 // host encodes it with the terminal's current modes (spec §5.5) and drops it when `run` is not
 // running any more, or when `seq` is not greater than the last one applied.
@@ -189,6 +198,9 @@ message Resize {
 }
 
 // Interrupts the foreground program of `run` (spec §6.7); ignored when `run` is not running.
+// When `run` is handed over but held behind a completion the kernel is still answering (see the
+// header), the host interrupts that completion (Ctrl-C to the kernel) and withdraws the run: it
+// is never given to the kernel and ends INTERRUPTED with `run_finished` and no `run_started`.
 message Interrupt {
   bytes run = 1;
 }
@@ -219,7 +231,10 @@ message Complete {
 // Host -> daemon (reliable)
 // ---------------------------------------------------------------------------
 
-// The kernel is ready (spec §6.6 `Hello`), at this level (spec §4.2; never RAW), in `cwd`.
+// The kernel is ready (spec §6.6 `Hello`), at this level, in `cwd`: FULL or PROMPT, or RAW when
+// integration did not come up (spec §4.2 fallback; RAW since 1.1, only after a `launch` with
+// `raw_run`). After RAW the kernel is its fallback run, which the host reports next with
+// `run_started`. A RAW `launch` sends no `kernel_hello`.
 message KernelHello {
   console.common.v1.KernelLevel level = 1;
   console.common.v1.EnvPath cwd = 2;
@@ -284,7 +299,9 @@ message SpawnFailed {
 
 // The answer to `complete` with the same `req` (since 1.1): ANSWERED with the kernel's items
 // (source KERNEL, in the shell's order, at most 4,096 and cut to fit a frame, `truncated` when
-// cut), or BUSY or UNAVAILABLE with none. Never TIMED_OUT: the deadline is the daemon's.
+// cut), or BUSY or UNAVAILABLE with none. Never TIMED_OUT: the deadline is the daemon's. When the
+// kernel's `replaced` text is not the end of `before`, its items cannot be placed: ANSWERED with
+// no items.
 message Completions {
   uint64 req = 1;
   console.common.v1.KernelCompletion kernel = 2;

@@ -315,6 +315,10 @@ pub enum LineKind {
     /// `continues`. Clients show it as a separator; copy and search skip it. Consecutive clears
     /// with no line between them are one marker.
     Cleared,
+    /// A marker of a kind a later protocol minor added, kept by its wire value so that whoever
+    /// passes the line on (the daemon, its store) passes the same kind on. Like every marker it
+    /// has no text; a client that does not know the kind shows a plain separator.
+    Other(i32),
 }
 
 /// One logical line of output (spec §7.4 kind 2): soft-wrapped rows joined, with styles and
@@ -455,6 +459,11 @@ mod tests {
             assert_eq!(broken.validate(), Err(TextError::MarkerWithContent), "{broken:?}");
         }
         assert_eq!(LogicalLine::default().kind, LineKind::Text);
+        let unknown = LogicalLine { kind: LineKind::Other(7), ..LogicalLine::default() };
+        assert!(unknown.is_marker());
+        assert_eq!(unknown.validate(), Ok(()));
+        let with_text = LogicalLine { text: StyledText::plain("x").unwrap(), ..unknown };
+        assert_eq!(with_text.validate(), Err(TextError::MarkerWithContent));
     }
 
     #[test]

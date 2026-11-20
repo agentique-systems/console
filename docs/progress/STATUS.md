@@ -24,8 +24,8 @@ possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs
 | M1-03 | Key encoder in `console-terminal` | opus | **merged** (33b0b25) |
 | M1-04 | Daemon core | opus | round 1 **merged** (d51772e) after review CHANGES_REQUIRED → fix round → APPROVE_WITH_FOLLOWUPS; round 2 (restore, operation-ID wiring, Full-level tests, fallback) after C-2.1 round 2 |
 | M1-05 | `console-text`, `console-document-view` | sonnet | **merged** (b57b089) |
-| M1-06 | Farm: trial builds, image tools, follow-ups | opus | dispatched |
-| M1-09 | Text input layer: input editor, live-cell key capture | opus | dispatched early (self-contained GUI work) |
+| M1-06 | Farm: trial builds, image tools, follow-ups | opus | DONE (`remote try`, Neovim/Python on the image, boot hydration: first pwsh start 11 s → 2 s); in review |
+| M1-09 | Text input layer: input editor, live-cell key capture | opus | **merged** (8c58171): desktop 19/19 (dead keys de/pl/sv, ja/zh/ko IMEs, UIA Edit, history, search, completion) |
 | M1-08 | GUI notebook surface | opus | steps 1–2 **merged** (0fe68a6; `console-render` deleted; `chrono` replaced by `jiff` by the lead); steps 3–6 wait for M1-09 and M1-07 |
 
 ## Milestone

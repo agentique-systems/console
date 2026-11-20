@@ -55,8 +55,17 @@ pub const CLIENT_SUPPORTED: &[ProtocolVersion] = &[CURRENT];
 /// The client kinds the daemon's client endpoint accepts (spec §7.2).
 pub const ACCEPTED_KINDS: &[ClientKind] = &[ClientKind::Gui, ClientKind::Cli, ClientKind::Crop];
 
-/// How long the daemon remembers an operation ID: 5 minutes *(tunable)* (spec §7.5).
+/// How long a mutating request stays idempotent: 5 minutes *(tunable)* (spec §7.5).
 pub const IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// The margin on both sides of [`IDEMPOTENCY_WINDOW`]: 30 seconds *(tunable)*. The daemon
+/// remembers an operation for the window plus the margin, and a client repeats one only while
+/// it is younger than the window minus the margin, so a repeat sent just inside the window and
+/// delivered late never finds its operation forgotten and is never carried out twice.
+pub const IDEMPOTENCY_MARGIN: Duration = Duration::from_secs(30);
+
+// The margin leaves a client a window to repeat in.
+const _: () = assert!(IDEMPOTENCY_MARGIN.as_secs() * 2 < IDEMPOTENCY_WINDOW.as_secs());
 
 /// The idempotency key of a mutating request (spec §7.5): 16 bytes chosen by the client. A
 /// client that repeats a request after a lost connection repeats its operation ID.
@@ -121,10 +130,16 @@ impl Default for StreamId {
 
 /// A sequenced operation ID (since 2.1; spec §7.5): the request's stream and its counter, which
 /// grows by exactly one per request of the stream. The daemon remembers, per stream, only the
-/// highest counter it carried out and that request's answer, for [`IDEMPOTENCY_WINDOW`] after
-/// the stream's last use: a repeat of that request is answered again and not carried out, and
-/// a lower counter or a skipped one is refused (`UNSUPPORTED`) and not carried out. Only the
-/// requests of [`uses_sequence`] carry one.
+/// highest counter it carried out and that request's answer, for [`IDEMPOTENCY_WINDOW`] (plus
+/// [`IDEMPOTENCY_MARGIN`]) after the stream's last use: a repeat of that request is answered
+/// again and not carried out, and a lower counter or a skipped one is refused (`UNSUPPORTED`)
+/// and not carried out. Only the requests of [`uses_sequence`] carry one.
+///
+/// A stream belongs to one daemon process (one daemon instance ID, spec §7.2): the daemon keeps
+/// streams in memory only and never persists them, whatever it does with plain operation IDs.
+/// After a reconnect to another daemon instance a client never repeats an unanswered sequenced
+/// request, and it starts a new stream for the requests that follow; it starts a new stream
+/// after a refused skipped counter too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SequencedId {
     /// The stream.

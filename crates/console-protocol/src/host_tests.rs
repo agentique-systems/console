@@ -79,12 +79,22 @@ fn reliable_messages_carry_a_sequence_number_and_others_do_not() {
 }
 
 #[test]
+fn a_kernel_that_falls_back_reports_raw_and_its_fallback_run() {
+    // Spec §4.2 fallback (host 1.1): `kernel_hello` RAW, then `run_started` for the launch's
+    // `raw_run`, which the host started itself.
+    let run = RunId::new();
+    for (seq, event) in (1u64..).zip([
+        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None },
+        HostEvent::RunStarted { run, at: Timestamp(3), cwd: None, type_ahead_discarded: 0 },
+    ]) {
+        let message = reliable(seq, HostBody::from(&event));
+        let decoded = pb::HostMessage::decode(message.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(HostEvent::try_from(decoded.body.unwrap()), Ok(event));
+    }
+}
+
+#[test]
 fn invalid_host_events_are_refused() {
-    let raw_hello = HostBody::KernelHello(pb::KernelHello {
-        level: crate::common::pb::KernelLevel::Raw as i32,
-        cwd: None,
-    });
-    assert!(HostEvent::try_from(raw_hello).is_err(), "a Raw-level kernel has no Hello (spec §6.6)");
     let running = HostBody::RunFinished(pb::RunFinished {
         run: RunId::new().to_bytes().to_vec(),
         status: crate::common::pb::RunStatus::Running as i32,
@@ -559,10 +569,12 @@ fn host_commands_round_trip() {
     // A Raw-level launch names its run, and only a Raw-level launch does (spec §6.6).
     let missing =
         DaemonBody::try_from(&HostCommand::Launch { launch: raw, size, raw_run: None }).unwrap();
-    assert!(HostCommand::try_from(missing).is_err());
-    let extra =
-        DaemonBody::try_from(&HostCommand::Launch { launch, size, raw_run: Some(run) }).unwrap();
-    assert!(HostCommand::try_from(extra).is_err());
+    assert_eq!(HostCommand::try_from(missing), Err(ConvertError::Missing("raw_run")));
+    // A Full or Prompt launch may name its fallback run (host 1.1; spec §4.2).
+    let fallback = HostCommand::Launch { launch, size, raw_run: Some(run) };
+    let message = pb::DaemonMessage { body: Some(DaemonBody::try_from(&fallback).unwrap()) };
+    let decoded = pb::DaemonMessage::decode(message.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(HostCommand::try_from(decoded.body.unwrap()), Ok(fallback));
 }
 
 #[test]
