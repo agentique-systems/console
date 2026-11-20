@@ -583,7 +583,8 @@ message DaemonStopping {
 // host until the kernel has answered (a kernel does one thing at a time), then runs: it is
 // never dropped or run twice. `interrupt_run` on that held run is the way out of a completion
 // that does not end: it interrupts the kernel's completion, and the run ends INTERRUPTED
-// without starting.
+// without starting (PowerShell cannot stop a running completion: there `end_kernel` is the way
+// out of one that never ends).
 message Complete {
   bytes surface = 1;
   string before = 2;

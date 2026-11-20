@@ -216,6 +216,10 @@ pub enum TextError {
     /// A marker line ([`LineKind::Cleared`]) carries text, a width, or `continues`.
     #[error("a marker line carries text, a width, or a continuation")]
     MarkerWithContent,
+    /// [`LineKind::Other`] holds the value of a kind this build knows (0 is text, 1 is
+    /// cleared); on the wire it would become that kind.
+    #[error("an unknown line kind holds the value of a known one")]
+    KnownKindAsOther,
 }
 
 /// Text with styles and hyperlinks: one output line segment or one live-screen row.
@@ -316,8 +320,10 @@ pub enum LineKind {
     /// with no line between them are one marker.
     Cleared,
     /// A marker of a kind a later protocol minor added, kept by its wire value so that whoever
-    /// passes the line on (the daemon, its store) passes the same kind on. Like every marker it
-    /// has no text; a client that does not know the kind shows a plain separator.
+    /// passes the line on (the daemon, its store) passes the same kind on: never the value of
+    /// [`LineKind::Text`] (0) or [`LineKind::Cleared`] (1). Every kind but text is a marker,
+    /// in this version and in every later one, so it has no text; a client that does not know
+    /// the kind shows a plain separator.
     Other(i32),
 }
 
@@ -364,6 +370,9 @@ impl LogicalLine {
         let empty = self.text == StyledText::default() && self.cells == 0 && !self.continues;
         if self.is_marker() && !empty {
             return Err(TextError::MarkerWithContent);
+        }
+        if let LineKind::Other(0 | 1) = self.kind {
+            return Err(TextError::KnownKindAsOther);
         }
         Ok(())
     }
@@ -464,6 +473,10 @@ mod tests {
         assert_eq!(unknown.validate(), Ok(()));
         let with_text = LogicalLine { text: StyledText::plain("x").unwrap(), ..unknown };
         assert_eq!(with_text.validate(), Err(TextError::MarkerWithContent));
+        for known in [0, 1] {
+            let line = LogicalLine { kind: LineKind::Other(known), ..LogicalLine::default() };
+            assert_eq!(line.validate(), Err(TextError::KnownKindAsOther));
+        }
     }
 
     #[test]

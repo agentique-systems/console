@@ -198,6 +198,9 @@ message KernelSessionInfo {
   KernelState state = 5;
   TerminalSize size = 6;
   EnvPath cwd = 7;
+  // The run a FULL or PROMPT kernel becomes if its integration does not come up, or became
+  // when it did (spec §4.2; since 2.1). Empty: none (the kernel never falls back to RAW).
+  bytes fallback_run = 8;
 }
 
 // ---------------------------------------------------------------------------
@@ -347,9 +350,10 @@ message Line {
   uint32 cells = 4;
   // The next line continues this one without a line break.
   bool continues = 5;
-  // Text, or a marker that is not text (since 2.1; a 2.0 receiver sees an empty line). A value
-  // the receiver does not know is a marker of a later minor: the line reads as that marker,
-  // without text, and is passed on with its value.
+  // Text, or a marker that is not text (since 2.1; a 2.0 receiver sees an empty line). Every
+  // kind but TEXT is a marker, in this version and in every later one: no text, styles, or
+  // links, 0 cells, no `continues`. A value the receiver does not know is a marker of a later
+  // minor: the line reads as that marker and is passed on with its value.
   LineKind kind = 6;
 }
 
