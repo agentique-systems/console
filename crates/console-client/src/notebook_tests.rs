@@ -1,6 +1,7 @@
 //! The typed notebook requests and stream messages against [`NotebookDaemon`], over the real
 //! endpoint (spec §7.4, §4.6, §4.8, §7.6).
 
+use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
@@ -377,6 +378,31 @@ fn search_pages_through_output_no_client_has_loaded() {
     let empty =
         SearchRequest { query: SearchQuery { text: String::new(), ignore_case: false }, ..exact };
     assert_eq!(client.search(&empty).map_err(|e| e.code()), Err(Some(ErrorCode::Unsupported)));
+}
+
+#[test]
+fn a_clipboard_write_is_asked_about_and_the_first_decision_counts() {
+    // Spec §12.2: OSC 52 write, by default asked once per kernel session.
+    let daemon = NotebookDaemon::start("cb");
+    let client = daemon.connect().unwrap();
+    let events = client.events();
+    let document = daemon.document();
+    client.subscribe_document(document.id(), None).unwrap();
+    receive_snapshot(&events);
+    let kernel = daemon.kernel_session();
+    let request = ClipboardRequest {
+        kernel_session: kernel,
+        surface: document.surface(),
+        write: ClipboardWrite { run: None, clipboard: true, primary: false, text: "key".into() },
+        ask: true,
+    };
+    daemon.clipboard_request(&request);
+    assert_eq!(next(&events), StreamMessage::Clipboard(request));
+    assert!(!client.decide_clipboard(kernel, false).unwrap());
+    assert!(!client.decide_clipboard(kernel, true).unwrap(), "the first decision counts");
+    assert_eq!(daemon.clipboard_decision(kernel), Some(false));
+    let unknown = client.decide_clipboard(KernelSessionId::new(), true);
+    assert_eq!(unknown.map_err(|e| e.code()), Err(Some(ErrorCode::NotFound)));
 }
 
 #[test]

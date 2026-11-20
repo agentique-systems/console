@@ -773,6 +773,20 @@ message CompletionItem {
   CompletionSource source = 7;
 }
 
+// A program's request to write the clipboard: OSC 52 with data (spec §5.6, §12.2; since client
+// 2.2 / host 1.2; console_domain::clipboard). Reads are denied in the session host and never
+// reported. The text passes through the daemon and is never stored.
+message ClipboardWrite {
+  // The run in progress when the program asked; empty: none (background output).
+  bytes run = 1;
+  // The selections to write: the clipboard (OSC 52 `c`) and the primary selection (`p`, `s`).
+  // At least one.
+  bool clipboard = 2;
+  bool primary = 3;
+  // Decoded from the program's base64, valid UTF-8, at most 768 KiB, without NUL; empty clears.
+  string text = 4;
+}
+
 // One submitted command of Console's history (spec §3.3).
 message HistoryEntry {
   bytes run = 1;

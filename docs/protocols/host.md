@@ -5,10 +5,12 @@ with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
 `console_protocol::host`. Contract version C-2.2, protocol version **1.2**: 1.0 plus, in 1.1,
 `complete` / `completions`, the discarded type-ahead in `run_started`, and the fallback to Raw
 level (a fallback run in `launch`, `kernel_hello` RAW), and in 1.2 the modifier and media keys
-and a key event's shifted character and Windows virtual key in `input` (see "Keys (1.2)"). A
-daemon of this build serves 1.0, 1.1, and 1.2 hosts (negotiation takes the lower minor), asks
-only hosts of 1.1 or later to complete (`host::supports_completion`), names a fallback run only
-to them, and sends the keys of 1.2 only to hosts of 1.2 (`host::supports_input`).
+and a key event's shifted character and Windows virtual key in `input` (see "Keys (1.2)") and
+OSC 52 clipboard writes (see "Clipboard (1.2)"). A daemon of this build serves 1.0, 1.1, and
+1.2 hosts (negotiation takes the lower minor), asks only hosts of 1.1 or later to complete
+(`host::supports_completion`), names a fallback run only to them, and sends the keys of 1.2
+and `clipboard_decision` only to hosts of 1.2 (`host::supports_input`,
+`host::supports_clipboard`).
 
 It is a subset of the client protocol's messages (the shared `console.common.v1` package:
 launch specs, input events, output lines, screen updates, kernel exits) plus credit-based
@@ -48,6 +50,7 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 | `interrupt` (run) / `terminate` / `kill` | Spec §6.7 |
 | `watch_screen` | Start or stop sending a run's live screen |
 | `complete` (1.1) | A question for the kernel's completion system: `req`, the text before and after the cursor |
+| `clipboard_decision` (1.2) | The kernel session's decision on OSC 52 writes |
 | `credit`, `ack` | Flow control and durability |
 
 | Host → daemon | Purpose |
@@ -58,6 +61,7 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 | `kernel_exited` * / `spawn_failed` * | Spec §6.6 final states |
 | `screen` | Live-screen updates while watched |
 | `completions` (1.1) | The answer to `complete` with its `req` |
+| `clipboard_write` (1.2) | A program asked to write the clipboard (OSC 52) |
 | `status`, `credit` | Connection state and flow control |
 
 \* reliable (see below).
@@ -259,6 +263,25 @@ on the current layout (`shifted`) and its Windows virtual-key code (`windows_vk`
   encoding. A named key the host does not know (`NamedKey::Other`, of a later minor) decodes
   and produces nothing. `shifted` and `windows_vk` are carried but not used by the encoder yet.
 
+## Clipboard (1.2)
+
+Spec §5.6, §12.2; the client side is in `client.md` "Clipboard". The host answers no OSC 52
+read. An OSC 52 write becomes a `clipboard_write` (`console_domain::clipboard::ClipboardWrite`:
+the run in progress or none, the clipboard and/or primary selection, the text decoded from
+base64 and made valid UTF-8, at most 768 KiB, without NUL, empty to clear).
+
+- **Only on 1.2 connections** (`host::supports_clipboard`): a daemon below 1.2 would end the
+  connection for it, so a host connected to one reports no write. A daemon of this build must
+  accept `clipboard_write` before any host of 1.2 sends one.
+- **Data, not control:** seq 0 (never resent after a reconnect), counted against the daemon's
+  credit, consumed on receipt (`Consumption::Now`): the daemon passes it to clients or drops it
+  and never stores it. A write waiting for credit is held alone: a later write replaces it.
+- **The decision.** `clipboard_decision { allow }` is the kernel session's decision, sent by the
+  daemon when the user makes it and again after a (re)connection while the daemon holds it. It
+  lasts for the kernel session. After `allow` false the host reports no further write of the
+  session, whatever the daemon's policy becomes; after `allow` true it goes on reporting them
+  (the daemon applies the policy to each).
+
 ## Interrupt and input
 
 `interrupt` is **not ordered with input**. Input is written to the pseudoterminal in order, as
@@ -313,12 +336,12 @@ never has to refuse a reliable message, and a program cannot wedge its session.
 
 Credit bounds data, never control, and is a **bounded window** per connection.
 
-- **Counted:** `output` and `screen` against the window the daemon grants the host; `input`
-  against the window the host grants the daemon. A message counts its encoded length (frame
+- **Counted:** `output`, `screen`, and (1.2) `clipboard_write` against the window the daemon
+  grants the host; `input` against the window the host grants the daemon. A message counts its encoded length (frame
   header excluded).
 - **Exempt:** everything else — `launch`, `submit_run`, `resize`, `interrupt`, `terminate`,
-  `kill`, `watch_screen`, `complete`, `completions`, `credit`, `ack`, `hello`, `hello_ack`,
-  `error`, `status`, and the reliable run events. An interrupt or kill therefore reaches a
+  `kill`, `watch_screen`, `complete`, `completions`, `clipboard_decision`, `credit`, `ack`,
+  `hello`, `hello_ack`, `error`, `status`, and the reliable run events. An interrupt or kill therefore reaches a
   program that reads no input.
 - **Window.** The first `credit` on a connection opens the window, at least the frame limit
   (`host::MIN_WINDOW`, 1 MiB): the daemon opens 1 MB for output and screens (its §10.3 budget
@@ -332,6 +355,7 @@ Credit bounds data, never control, and is a **bounded window** per connection.
   `input_consumption`):
   - `output`: flushed to the store, or discarded as a duplicate resent after a reconnect;
   - `screen`: applied to the relay's screen state, on receipt;
+  - `clipboard_write`: on receipt (passed on or dropped, never stored);
   - `input`: written to the pseudoterminal, or dropped because its run is not running or its
     sequence number is not above the last applied.
 

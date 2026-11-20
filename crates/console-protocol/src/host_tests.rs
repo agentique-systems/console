@@ -482,13 +482,18 @@ fn credit_bounds_data_and_never_blocks_control() {
         DaemonBody::Error(Default::default()),
         DaemonBody::HelloAck(Default::default()),
         DaemonBody::Complete(Default::default()),
+        DaemonBody::ClipboardDecision(Default::default()),
     ] {
         assert!(!daemon_message_uses_credit(&control), "{control:?}");
     }
-    // Host to daemon: only output and screen count; run events and status never wait for it.
+    // Host to daemon: only output, screen, and clipboard writes count; run events and status
+    // never wait for it.
     let output = HostBody::from(&events()[2]);
     assert!(host_message_uses_credit(&output));
     assert!(host_message_uses_credit(&HostBody::Screen(Default::default())));
+    let clipboard = HostBody::ClipboardWrite(Default::default());
+    assert!(host_message_uses_credit(&clipboard) && !is_reliable(&clipboard));
+    assert_eq!(host_data_consumption(&clipboard, None), Some(Consumption::Now), "never stored");
     for (i, event) in events().iter().enumerate().filter(|(i, _)| ![2, 3, 4].contains(i)) {
         let body = HostBody::from(event);
         assert!(!host_message_uses_credit(&body), "event {i}");
@@ -700,6 +705,47 @@ fn keys_of_1_2_go_only_to_hosts_of_1_2() {
         physical: Some(0x1F),
     };
     assert_eq!(old, expected);
+}
+
+#[test]
+fn clipboard_writes_and_decisions_survive_the_wire_and_fit_a_frame() {
+    use console_domain::clipboard::ClipboardWrite;
+    use console_domain::limits::MAX_CLIPBOARD_BYTES;
+    // Spec §12.2: only on 1.2 connections; a host below 1.2 never sends one.
+    assert!(supports_clipboard(V1_2) && !supports_clipboard(V1_1) && !supports_clipboard(V1_0));
+    // The largest write: the longest text, of 4-byte characters, in a host message.
+    let write = ClipboardWrite {
+        run: Some(RunId::new()),
+        clipboard: true,
+        primary: true,
+        text: "😀".repeat(MAX_CLIPBOARD_BYTES / 4),
+    };
+    let message = pb::HostMessage {
+        seq: 0,
+        body: Some(HostBody::ClipboardWrite(crate::common::pb::ClipboardWrite::from(&write))),
+    };
+    assert!(check_host_message(&message).is_ok(), "unsequenced");
+    let bytes = message.encode_to_vec();
+    assert!(bytes.len() <= crate::common::MAX_FRAME_LEN, "{} bytes", bytes.len());
+    assert!(u64::try_from(bytes.len()).unwrap() <= DAEMON_UNFLUSHED_BUDGET, "fits the window");
+    let decoded = pb::HostMessage::decode(bytes.as_slice()).unwrap();
+    let Some(HostBody::ClipboardWrite(wire)) = decoded.body else { panic!("a clipboard write") };
+    assert_eq!(ClipboardWrite::try_from(wire.clone()), Ok(write));
+    assert!(HostEvent::try_from(HostBody::ClipboardWrite(wire.clone())).is_err(), "no event");
+    // One byte more, a write with no selection, or NUL is refused.
+    let mut long = wire.clone();
+    long.text.push('x');
+    assert!(matches!(ClipboardWrite::try_from(long), Err(ConvertError::Invalid { .. })));
+    let nowhere = crate::common::pb::ClipboardWrite { clipboard: false, primary: false, ..wire };
+    assert!(matches!(ClipboardWrite::try_from(nowhere), Err(ConvertError::Invalid { .. })));
+    // The decision.
+    let decision = pb::DaemonMessage {
+        body: Some(DaemonBody::ClipboardDecision(pb::ClipboardDecision { allow: false })),
+    };
+    let decoded = pb::DaemonMessage::decode(decision.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded, decision);
+    let Some(body) = decoded.body else { unreachable!() };
+    assert!(HostCommand::try_from(body).is_err(), "handled apart, like `complete`");
 }
 
 /// `KeyEvent` of contract C-2.1, as a host of 1.1 decodes it.

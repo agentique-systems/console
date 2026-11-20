@@ -1,6 +1,7 @@
 //! Stream messages decoded into the domain's types (spec §7.4): what arrives on
 //! [`Client::events`](crate::Client::events) after a subscription.
 
+use console_domain::clipboard::ClipboardRequest;
 use console_domain::document::Delta;
 use console_domain::ids::{DocumentId, RunId};
 use console_domain::kernel::KernelSessionInfo;
@@ -61,6 +62,10 @@ pub enum StreamMessage {
     KernelSession(Box<KernelSessionInfo>),
     /// The daemon ended a subscription.
     Unsubscribed(Unsubscribed),
+    /// A program asked to write the clipboard (OSC 52, client protocol 2.2; client.md
+    /// "Clipboard"): write the text, or, with `ask`, ask the user and answer with
+    /// [`Client::decide_clipboard`](crate::Client::decide_clipboard).
+    Clipboard(ClipboardRequest),
 }
 
 impl StreamMessage {
@@ -77,6 +82,7 @@ impl StreamMessage {
                 StreamMessage::KernelSession(Box::new(info.try_into()?))
             }
             Answer::Unsubscribed(notice) => StreamMessage::Unsubscribed(unsubscribed(&notice)?),
+            Answer::ClipboardRequest(request) => StreamMessage::Clipboard(request.try_into()?),
             _ => {
                 return Err(ConvertError::Invalid {
                     field: "stream",
@@ -149,6 +155,22 @@ mod tests {
         assert_eq!(
             StreamMessage::decode(Answer::Unsubscribed(notice)),
             Ok(StreamMessage::Unsubscribed(expected))
+        );
+        let clipboard = ClipboardRequest {
+            kernel_session: console_domain::ids::KernelSessionId::new(),
+            surface: SurfaceId::new(),
+            write: console_domain::clipboard::ClipboardWrite {
+                run: Some(run),
+                clipboard: true,
+                primary: false,
+                text: "copied".into(),
+            },
+            ask: true,
+        };
+        let wire = pb::ClipboardRequest::from(&clipboard);
+        assert_eq!(
+            StreamMessage::decode(Answer::ClipboardRequest(wire)),
+            Ok(StreamMessage::Clipboard(clipboard))
         );
         let newer = pb::Unsubscribed {
             target: Some(pb::unsubscribed::Target::KernelSessions(true)),

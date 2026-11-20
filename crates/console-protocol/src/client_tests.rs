@@ -59,6 +59,7 @@ fn every_request() -> Vec<Request> {
         Request::Complete(Default::default()),
         Request::QueryHistory(Default::default()),
         Request::Search(Default::default()),
+        Request::DecideClipboard(Default::default()),
     ]
 }
 
@@ -88,6 +89,8 @@ fn every_answer() -> Vec<Answer> {
         Answer::Completions(Default::default()),
         Answer::History(Default::default()),
         Answer::SearchResults(Default::default()),
+        Answer::ClipboardDecided(Default::default()),
+        Answer::ClipboardRequest(Default::default()),
         Answer::SnapshotPage(Default::default()),
         Answer::Delta(Default::default()),
         Answer::Screen(Default::default()),
@@ -120,6 +123,7 @@ fn every_request_has_exactly_one_kind_of_reply_or_an_error() {
                 | Answer::Screen(_)
                 | Answer::KernelSessionChanged(_)
                 | Answer::Unsubscribed(_)
+                | Answer::ClipboardRequest(_)
         );
         if stream || matches!(answer, Answer::HelloAck(_) | Answer::Error(_)) {
             assert_eq!(reply_kind(answer), None);
@@ -258,7 +262,7 @@ fn requests_of_a_later_minor_are_unsupported_on_an_earlier_connection() {
         let message = checked_message(body.clone());
         let introduced = match body {
             Request::Complete(_) | Request::QueryHistory(_) => V2_1,
-            Request::Search(_) => V2_2,
+            Request::Search(_) | Request::DecideClipboard(_) => V2_2,
             _ => V2_0,
         };
         assert_eq!(introduced_in(&body), introduced, "{body:?}");
@@ -266,7 +270,7 @@ fn requests_of_a_later_minor_are_unsupported_on_an_earlier_connection() {
             let checked = check_request(&message, version);
             assert_eq!(checked.is_err(), version < introduced, "{version} {body:?}");
             if let Err(error) = checked {
-                assert!(!is_mutating(&body), "completion, history, and search change nothing");
+                assert!(!is_mutating(&body), "none of them carries an operation ID");
                 assert_eq!(error.code, ErrorCode::Unsupported);
             }
         }
@@ -274,12 +278,70 @@ fn requests_of_a_later_minor_are_unsupported_on_an_earlier_connection() {
     assert_eq!(expected_reply(&Request::Complete(Default::default())), Some(Reply::Completions));
     assert_eq!(expected_reply(&Request::QueryHistory(Default::default())), Some(Reply::History));
     assert_eq!(expected_reply(&Request::Search(Default::default())), Some(Reply::SearchResults));
+    assert_eq!(
+        expected_reply(&Request::DecideClipboard(Default::default())),
+        Some(Reply::ClipboardDecided)
+    );
     // A daemon of this build serves 2.0 and 2.1 clients.
     for version in [V2_0, V2_1] {
         let old = hello(ClientKind::Gui, "0.0.9", &[version], &[]);
         let accepted = accept_hello(&old, DAEMON_SUPPORTED, ACCEPTED_KINDS).unwrap();
         assert_eq!(accepted.negotiated, version);
     }
+}
+
+#[test]
+fn clipboard_requests_and_decisions_survive_the_wire_and_fit_a_frame() {
+    use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
+    use console_domain::limits::MAX_CLIPBOARD_BYTES;
+    // Spec §12.2: the largest write a client is told about, as a stream message.
+    let request = ClipboardRequest {
+        kernel_session: KernelSessionId::new(),
+        surface: SurfaceId::new(),
+        write: ClipboardWrite {
+            run: Some(RunId::new()),
+            clipboard: true,
+            primary: true,
+            text: "😀".repeat(MAX_CLIPBOARD_BYTES / 4),
+        },
+        ask: true,
+    };
+    let message = pb::ServerMessage {
+        request_id: 0,
+        body: Some(Answer::ClipboardRequest(pb::ClipboardRequest::from(&request))),
+    };
+    let bytes = message.encode_to_vec();
+    assert!(bytes.len() <= crate::common::MAX_FRAME_LEN, "{} bytes", bytes.len());
+    let decoded = pb::ServerMessage::decode(bytes.as_slice()).unwrap();
+    assert_eq!(decoded.request_id, 0, "a stream message");
+    let Some(Answer::ClipboardRequest(wire)) = decoded.body else { panic!("a clipboard request") };
+    assert_eq!(reply_kind(&Answer::ClipboardRequest(wire.clone())), None);
+    assert_eq!(ClipboardRequest::try_from(wire.clone()), Ok(request.clone()));
+    let allowed = ClipboardRequest {
+        ask: false,
+        write: ClipboardWrite { run: None, primary: false, text: String::new(), ..request.write },
+        ..request
+    };
+    assert_eq!(ClipboardRequest::try_from(pb::ClipboardRequest::from(&allowed)), Ok(allowed));
+    let no_write = pb::ClipboardRequest { write: None, ..wire.clone() };
+    assert_eq!(ClipboardRequest::try_from(no_write), Err(ConvertError::Missing("write")));
+    let mut nul = wire;
+    if let Some(write) = nul.write.as_mut() {
+        write.text = "a\0b".into();
+    }
+    assert!(matches!(ClipboardRequest::try_from(nul), Err(ConvertError::Invalid { .. })));
+
+    // The decision: not mutating, answered with the decision in effect.
+    let decide = Request::DecideClipboard(pb::DecideClipboard {
+        kernel_session: KernelSessionId::new().to_bytes().to_vec(),
+        allow: true,
+    });
+    assert!(!is_mutating(&decide));
+    assert_eq!(check_request(&checked_message(decide.clone()), V2_2), Ok(None));
+    let decided = Answer::ClipboardDecided(pb::ClipboardDecided { allow: false });
+    assert!(answers(&decide, &decided));
+    let reply = pb::ServerMessage { request_id: 4, body: Some(decided) };
+    assert_eq!(pb::ServerMessage::decode(reply.encode_to_vec().as_slice()).unwrap(), reply);
 }
 
 fn key_input(key: console_domain::input::Key) -> Request {

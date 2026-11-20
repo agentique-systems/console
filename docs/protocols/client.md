@@ -20,7 +20,7 @@ version **2.2** (a daemon of this build also serves 2.0 and 2.1 clients; see "Ve
   roots and 256 views per workspace, paths 32 KiB, launch specs 128 KiB, line segments 16 KiB,
   completion items 4 KiB of text and of display text and 1 KiB of description (a reply is cut
   to three quarters of a frame), history entries one command and one path, search texts 4 KiB,
-  search pages 4,096 matches of under 100 bytes each.
+  search pages 4,096 matches of under 100 bytes each, OSC 52 clipboard texts 768 KiB.
 
 ## Handshake
 
@@ -49,6 +49,7 @@ are applied at most once within 5 minutes, across reconnects; the others carry n
 | Kernel | `start_kernel`, `restart_kernel`, `end_kernel`, `resize` (with `claim_authority`) |
 | Input | `input`: key, text, paste part, mouse, focus events for one running run (2.2: modifier and media keys) |
 | Input editor (spec §3.3, §4.8; 2.1) | `complete`, `query_history` (paged) |
+| Clipboard (spec §12.2; 2.2) | `decide_clipboard`; the stream message `clipboard_request` |
 | Subscriptions | `subscribe/unsubscribe_document`, `_screen`, `_kernel_sessions` |
 | Fetches | `fetch_output` |
 | Daemon control (spec §6.1, F-044) | `daemon_status`, `stop_daemon` |
@@ -178,6 +179,32 @@ in output, including output no client has loaded (`console_domain::search`). Not
   search state between requests, and every page fits a frame (4,096 matches are under
   400 KiB).
 
+**Clipboard** (spec §5.6, §12.2; 2.2; `console_domain::clipboard`). A program may ask to write
+the clipboard (OSC 52 with data); a read is denied in the session host and never reaches the
+daemon. The daemon decides each write from the clipboard policy of the workspaces that show the
+kernel session's surface (the strictest of Deny, Ask, Allow; default Ask: "ask once per kernel
+session") and the kernel session's decision (`clipboard_fate`): Deny drops it, Allow passes it
+on as allowed, Ask passes it on with `ask` until the user has decided, then follows the
+decision. The policy is kept by the daemon per workspace; 2.2 has no request to change it (every
+workspace has Ask until a later minor adds workspace settings).
+
+- *`clipboard_request`* (stream message): the kernel session, its surface, the write (the run
+  in progress or none, the clipboard and/or primary selection, the text: at most 768 KiB,
+  without NUL, empty clears), and `ask`. It goes to every client of 2.2 subscribed to the
+  surface's document; with none the write is dropped and the session stays undecided (a 2.0
+  or 2.1 client never sees one). Without `ask` the client writes the text to the named
+  selections. With `ask` it asks the user once for the kernel session and answers with
+  `decide_clipboard`; later writes come with `ask` until a decision is made, and an allowed
+  client writes the latest text it holds. The text passes through and is never stored. It is
+  an event, not one of the three kinds of synchronized data (spec §7.4): it goes to the clients
+  subscribed when it happens and is never replayed.
+- *`decide_clipboard(kernel_session, allow)`* answers `clipboard_decided(allow)`: the decision
+  in effect. The first decision made for a kernel session counts and a repeat changes nothing,
+  so the request is not mutating and carries no operation ID. A decision lasts for the kernel
+  session (a restarted kernel is a new one, asked again) and lives in the daemon's memory
+  only; the daemon tells the session host (host 1.2 `clipboard_decision`). `NOT_FOUND` for a
+  kernel session the daemon does not hold or that has ended.
+
 **Keys** (spec §5.5; 2.2). A key event may carry the character the key produces with Shift on
 the current layout (`shifted`, character keys only) and its Windows virtual-key code
 (`windows_vk`, 1 to 254), where the platform provides them. The modifier keys (left and right
@@ -236,10 +263,11 @@ around the whole paste (spec §4.6, §12.2).
 `complete`, `query_history`, and sequenced IDs are answered `UNSUPPORTED`, and a 2.1 client does
 not send them there (a 2.0 daemon would close the connection for an unknown request). Fields
 added in 2.1 (`Line.kind`, `Run.type_ahead_discarded`) are ignored by a 2.0 receiver: a marker
-line reads as an empty line. On a 2.0 or 2.1 connection `search`, and an `input` whose key is a
-named key of 2.2 or later (`client::introduced_in`), are answered `UNSUPPORTED`, and a 2.2
-client does not send them there (`console-client` refuses them without sending). The fields
-added to a key event in 2.2 (`shifted`, `windows_vk`) are ignored by an earlier receiver.
+line reads as an empty line. On a 2.0 or 2.1 connection `search`, `decide_clipboard`, and an
+`input` whose key is a named key of 2.2 or later (`client::introduced_in`) are answered
+`UNSUPPORTED`, and a 2.2 client does not send them there (`console-client` refuses them
+without sending); the daemon sends no `clipboard_request` there. The fields added to a key
+event in 2.2 (`shifted`, `windows_vk`) are ignored by an earlier receiver.
 ## Errors
 
 Exactly the codes of spec §7.3: `STALE_REVISION`, `NOT_FOUND`, `PERMISSION_DENIED`,

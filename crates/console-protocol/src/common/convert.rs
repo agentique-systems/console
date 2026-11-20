@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+use console_domain::clipboard::ClipboardWrite;
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionSource, KernelCompletion,
 };
@@ -1581,5 +1582,36 @@ impl TryFrom<pb::HistoryEntry> for HistoryEntry {
         };
         entry.validate().map_err(|e| invalid("history entry", e))?;
         Ok(entry)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// OSC 52 clipboard writes (spec §5.6, §12.2)
+// ---------------------------------------------------------------------------------------------
+
+impl From<&ClipboardWrite> for pb::ClipboardWrite {
+    fn from(write: &ClipboardWrite) -> Self {
+        pb::ClipboardWrite {
+            run: optional_id_bytes(write.run),
+            clipboard: write.clipboard,
+            primary: write.primary,
+            text: write.text.clone(),
+        }
+    }
+}
+
+/// A write from the wire, checked ([`ClipboardWrite::validate`]).
+impl TryFrom<pb::ClipboardWrite> for ClipboardWrite {
+    type Error = ConvertError;
+
+    fn try_from(write: pb::ClipboardWrite) -> Result<Self> {
+        let write = ClipboardWrite {
+            run: optional_id("run", &write.run)?,
+            clipboard: write.clipboard,
+            primary: write.primary,
+            text: write.text,
+        };
+        write.validate().map_err(|e| invalid("clipboard_write", e))?;
+        Ok(write)
     }
 }

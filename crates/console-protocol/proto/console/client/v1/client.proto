@@ -37,9 +37,10 @@
 // Versions. 2.1 adds `complete`, `query_history`, sequenced operation IDs, marker lines
 // (`Line.kind`), and `Run.type_ahead_discarded`. On a connection that negotiated 2.0 the daemon
 // answers 2.1 requests and sequenced IDs with UNSUPPORTED. 2.2 adds `search`, the modifier and
-// media keys (`NamedKey` 50 to 70), and `KeyEvent.shifted` and `KeyEvent.windows_vk`. On a
-// connection that negotiated 2.0 or 2.1 the daemon answers `search`, and `input` with a key of
-// 2.2 or later, with UNSUPPORTED; a client does not send them there.
+// media keys (`NamedKey` 50 to 70), `KeyEvent.shifted` and `KeyEvent.windows_vk`, and OSC 52
+// clipboard writes (`clipboard_request`, `decide_clipboard`). On a connection that negotiated
+// 2.0 or 2.1 the daemon answers `search`, `decide_clipboard`, and `input` with a key of 2.2 or
+// later with UNSUPPORTED, and sends no `clipboard_request`; a client does not send them there.
 //
 // Evolution rules: see console/common/v1/common.proto.
 syntax = "proto3";
@@ -119,6 +120,9 @@ message ClientMessage {
     // The input editor (spec §3.3, §4.8; since 2.1).
     Complete complete = 120;                         // -> completions
     QueryHistory query_history = 121;                // -> history
+
+    // OSC 52 clipboard writes (spec §12.2; since 2.2).
+    DecideClipboard decide_clipboard = 122;          // -> clipboard_decided
   }
 }
 
@@ -153,6 +157,7 @@ message ServerMessage {
     Completions completions = 39;
     History history = 40;
     SearchResults search_results = 41;
+    ClipboardDecided clipboard_decided = 42;
 
     // Streams (request_id 0).
     DocumentSnapshotPage snapshot_page = 100;
@@ -160,6 +165,8 @@ message ServerMessage {
     console.common.v1.ScreenUpdate screen = 102;
     KernelSessionChanged kernel_session_changed = 103;
     Unsubscribed unsubscribed = 104;
+    // Since 2.2.
+    ClipboardRequest clipboard_request = 105;
   }
 }
 
@@ -711,6 +718,41 @@ message History {
 
 message KernelSessionChanged {
   console.common.v1.KernelSessionInfo kernel_session = 1;
+}
+
+// ---------------------------------------------------------------------------
+// OSC 52 clipboard writes (spec §5.6, §12.2; since 2.2)
+// ---------------------------------------------------------------------------
+
+// A program asked to write the clipboard (stream message). The daemon decides from the clipboard
+// policy of the workspaces that show the surface (the strictest; default: ask once per kernel
+// session; console_domain::clipboard) and the kernel session's decision, and sends the write to
+// every client of 2.2 subscribed to the surface's document, or drops it. Without `ask` the write
+// is allowed: a client writes `text` to the named selections. With `ask` a client asks the user,
+// once per kernel session, and answers with `decide_clipboard`; while no decision is made later
+// writes come with `ask` too, and an allowed client writes the latest text it holds. With no
+// such client subscribed the write is dropped and the session stays undecided (a 2.1 client
+// never sees one). The text is never stored.
+message ClipboardRequest {
+  bytes kernel_session = 1;
+  bytes surface = 2;
+  console.common.v1.ClipboardWrite write = 3;
+  bool ask = 4;
+}
+
+// The user's answer for a kernel session's OSC 52 writes. Not mutating: the first decision made
+// for the kernel session counts, and every answer reports the decision in effect, so a repeat
+// changes nothing. It lasts for the kernel session (a restarted kernel is a new one) and lives
+// in the daemon's memory only; the daemon passes it to the session host (host 1.2). NOT_FOUND
+// for a kernel session the daemon does not hold or that has ended.
+message DecideClipboard {
+  bytes kernel_session = 1;
+  bool allow = 2;
+}
+
+message ClipboardDecided {
+  // The decision in effect.
+  bool allow = 1;
 }
 
 enum UnsubscribedReason {

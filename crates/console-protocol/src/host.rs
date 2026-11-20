@@ -42,7 +42,8 @@ pub const V1_0: ProtocolVersion = ProtocolVersion::new(1, 0);
 pub const V1_1: ProtocolVersion = ProtocolVersion::new(1, 1);
 
 /// Host protocol 1.2 (contract C-2.2): the modifier and media keys, and a key's shifted
-/// character and Windows virtual key, in `input`.
+/// character and Windows virtual key, in `input`; OSC 52 clipboard writes (`clipboard_write`,
+/// `clipboard_decision`).
 pub const V1_2: ProtocolVersion = ProtocolVersion::new(1, 2);
 
 /// The host protocol version this build implements.
@@ -104,6 +105,14 @@ pub fn supports_input(negotiated: ProtocolVersion, event: &InputEvent) -> bool {
     negotiated >= V1_2 || !needs_c2_2_keys(event)
 }
 
+/// Whether a connection that negotiated `negotiated` carries OSC 52 clipboard writes (host
+/// 1.2): the host sends `clipboard_write` and the daemon `clipboard_decision` only there. A
+/// daemon below 1.2 would end the connection for a `clipboard_write`.
+#[must_use]
+pub fn supports_clipboard(negotiated: ProtocolVersion) -> bool {
+    negotiated >= V1_2
+}
+
 /// The `launch` a daemon sends on a connection that negotiated `negotiated`. `raw_run` is the
 /// run of the kernel at Raw level: a Raw launch's one run, which it always names; or a Full or
 /// Prompt launch's fallback run, which it names only where [`supports_fallback`] (without one the
@@ -141,11 +150,11 @@ pub fn is_reliable(body: &HostBody) -> bool {
     )
 }
 
-/// True when a host message counts against the credit the daemon granted: only data, `output`
-/// and `screen`. Control never waits for credit (spec §6.5).
+/// True when a host message counts against the credit the daemon granted: only data, `output`,
+/// `screen`, and (1.2) `clipboard_write`. Control never waits for credit (spec §6.5).
 #[must_use]
 pub fn host_message_uses_credit(body: &HostBody) -> bool {
-    matches!(body, HostBody::Output(_) | HostBody::Screen(_))
+    matches!(body, HostBody::Output(_) | HostBody::Screen(_) | HostBody::ClipboardWrite(_))
 }
 
 /// True when a daemon message counts against the credit the host granted: only `input`.
@@ -359,7 +368,8 @@ impl Window {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consumption {
     /// At once, on receipt: a `screen` update applied to the relay's screen state, an `output`
-    /// the daemon already has (resent after a reconnect), an `input` the host drops.
+    /// the daemon already has (resent after a reconnect), a `clipboard_write` (passed on or
+    /// dropped, never stored), an `input` the host drops.
     Now,
     /// Once the daemon has flushed the lines of an `output` to its store (spec §10.2).
     WhenFlushed,
@@ -374,7 +384,7 @@ pub fn host_data_consumption(body: &HostBody, delivery: Option<Delivery>) -> Opt
     match body {
         HostBody::Output(_) if delivery == Some(Delivery::Duplicate) => Some(Consumption::Now),
         HostBody::Output(_) => Some(Consumption::WhenFlushed),
-        HostBody::Screen(_) => Some(Consumption::Now),
+        HostBody::Screen(_) | HostBody::ClipboardWrite(_) => Some(Consumption::Now),
         _ => None,
     }
 }
@@ -818,7 +828,8 @@ impl TryFrom<HostBody> for HostEvent {
             | HostBody::Status(_)
             | HostBody::Credit(_)
             | HostBody::Screen(_)
-            | HostBody::Completions(_) => {
+            | HostBody::Completions(_)
+            | HostBody::ClipboardWrite(_) => {
                 return Err(ConvertError::Invalid {
                     field: "body",
                     reason: "not a reliable host event".into(),
@@ -900,7 +911,8 @@ impl TryFrom<DaemonBody> for HostCommand {
             | DaemonBody::HelloAck(_)
             | DaemonBody::Credit(_)
             | DaemonBody::Ack(_)
-            | DaemonBody::Complete(_) => {
+            | DaemonBody::Complete(_)
+            | DaemonBody::ClipboardDecision(_) => {
                 return Err(ConvertError::Invalid {
                     field: "body",
                     reason: "not a host command".into(),

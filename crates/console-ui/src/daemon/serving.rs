@@ -351,6 +351,9 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
                 Translated::End("the daemon ended the kernel status subscription".to_owned())
             }
         },
+        // OSC 52 writes need the GUI's prompt (spec §12.2): until it exists nothing is written,
+        // and an asking write stays unanswered, so the kernel session stays undecided.
+        StreamMessage::Clipboard(_) => Translated::Nothing,
     }
 }
 

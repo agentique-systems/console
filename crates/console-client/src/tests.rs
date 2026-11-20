@@ -884,10 +884,10 @@ fn a_daemon_of_2_0_gets_plain_ids_and_no_request_of_2_1() {
     assert_eq!(seen[1].0, operation.id().to_bytes(), "the plain ID derived from the sequence");
 }
 
-/// Spec §7.2: a 2.2 client keeps working with a 2.1 daemon, which knows neither `search` nor the
-/// modifier and media keys: neither is sent there.
+/// Spec §7.2: a 2.2 client keeps working with a 2.1 daemon, which knows neither `search`, nor
+/// `decide_clipboard`, nor the modifier and media keys: none of them is sent there.
 #[test]
-fn a_daemon_of_2_1_gets_no_search_and_no_key_of_2_2() {
+fn a_daemon_of_2_1_gets_no_request_and_no_key_of_2_2() {
     use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey};
     let channel = unique_channel("old21");
     let seen = Arc::default();
@@ -898,6 +898,11 @@ fn a_daemon_of_2_1_gets_no_search_and_no_key_of_2_2() {
     assert!(
         matches!(&search, Err(ClientError::Remote(e)) if e.code == ErrorCode::Unsupported),
         "{search:?}"
+    );
+    let decide = client.request(Request::DecideClipboard(pb::DecideClipboard::default()));
+    assert!(
+        matches!(&decide, Err(ClientError::Remote(e)) if e.code == ErrorCode::Unsupported),
+        "{decide:?}"
     );
     let key = |key: Key| {
         let event = InputEvent::Key(KeyEvent {

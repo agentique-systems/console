@@ -1,6 +1,6 @@
 //! The client ↔ daemon protocol (spec §7): versions, the rules every request follows, and the
 //! wire forms of document synchronization (spec §7.4), of the input editor's requests
-//! (spec §3.3, §4.8), and of search (spec §3.8).
+//! (spec §3.3, §4.8), of search (spec §3.8), and of OSC 52 clipboard writes (spec §12.2).
 //!
 //! The schema is `proto/console/client/v1/client.proto` ([`pb`]); its comments name the reply
 //! of every request. Every request gets exactly one answer: that reply or an error (spec §7.5).
@@ -11,6 +11,7 @@
 
 use std::time::Duration;
 
+use console_domain::clipboard::ClipboardRequest;
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, Snapshot};
 use console_domain::history::{HistoryQuery, TextFilter, TextMatch};
@@ -43,8 +44,8 @@ pub const V2_0: ProtocolVersion = ProtocolVersion::new(2, 0);
 /// IDs, marker lines, and the discarded type-ahead of a run.
 pub const V2_1: ProtocolVersion = ProtocolVersion::new(2, 1);
 
-/// Client protocol 2.2 (contract C-2.2): search within output, the modifier and media keys,
-/// and a key's shifted character and Windows virtual key.
+/// Client protocol 2.2 (contract C-2.2): search within output, the modifier and media keys, a
+/// key's shifted character and Windows virtual key, and OSC 52 clipboard writes.
 pub const V2_2: ProtocolVersion = ProtocolVersion::new(2, 2);
 
 /// The client protocol version this build implements. Major 2 follows the earlier `console.v1`
@@ -251,6 +252,7 @@ pub enum Reply {
     Completions,
     History,
     SearchResults,
+    ClipboardDecided,
 }
 
 /// The reply a request gets when it succeeds; `None` for `hello`, which is answered by the
@@ -284,6 +286,7 @@ pub fn expected_reply(request: &Request) -> Option<Reply> {
         Request::StopDaemon(_) => Reply::DaemonStopping,
         Request::Complete(_) => Reply::Completions,
         Request::QueryHistory(_) => Reply::History,
+        Request::DecideClipboard(_) => Reply::ClipboardDecided,
         Request::SetPaneState(_)
         | Request::SubscribeKernelSessions(_)
         | Request::DeleteWorkspace(_)
@@ -328,13 +331,15 @@ pub fn reply_kind(answer: &Answer) -> Option<Reply> {
         Answer::Completions(_) => Reply::Completions,
         Answer::History(_) => Reply::History,
         Answer::SearchResults(_) => Reply::SearchResults,
+        Answer::ClipboardDecided(_) => Reply::ClipboardDecided,
         Answer::Error(_)
         | Answer::HelloAck(_)
         | Answer::SnapshotPage(_)
         | Answer::Delta(_)
         | Answer::Screen(_)
         | Answer::KernelSessionChanged(_)
-        | Answer::Unsubscribed(_) => return None,
+        | Answer::Unsubscribed(_)
+        | Answer::ClipboardRequest(_) => return None,
     })
 }
 
@@ -346,7 +351,9 @@ pub fn answers(request: &Request, answer: &Answer) -> bool {
 }
 
 /// True for requests that change daemon state and therefore carry an operation ID (spec
-/// §7.5): everything except the handshake, queries, subscriptions, and fetches.
+/// §7.5): everything except the handshake, queries, subscriptions, fetches, and
+/// `decide_clipboard`, which is idempotent by its own rule (the first decision for a kernel
+/// session counts; a repeat changes nothing).
 #[must_use]
 pub fn is_mutating(request: &Request) -> bool {
     !matches!(
@@ -369,6 +376,7 @@ pub fn is_mutating(request: &Request) -> bool {
             | Request::DaemonStatus(_)
             | Request::Complete(_)
             | Request::QueryHistory(_)
+            | Request::DecideClipboard(_)
     )
 }
 
@@ -387,7 +395,7 @@ pub fn uses_sequence(request: &Request) -> bool {
 pub fn introduced_in(request: &Request) -> ProtocolVersion {
     match request {
         Request::Complete(_) | Request::QueryHistory(_) => V2_1,
-        Request::Search(_) => V2_2,
+        Request::Search(_) | Request::DecideClipboard(_) => V2_2,
         Request::Input(pb::Input { event: Some(event), .. }) if wire_needs_c2_2_keys(event) => V2_2,
         _ => V2_0,
     }
@@ -724,6 +732,36 @@ impl TryFrom<pb::SearchResults> for SearchPage {
             reason: e.to_string(),
         })?;
         Ok(page)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// OSC 52 clipboard writes (spec §5.6, §12.2; since 2.2)
+// ---------------------------------------------------------------------------------------------
+
+/// A `clipboard_request` stream message as the daemon sends it.
+impl From<&ClipboardRequest> for pb::ClipboardRequest {
+    fn from(request: &ClipboardRequest) -> Self {
+        pb::ClipboardRequest {
+            kernel_session: request.kernel_session.to_wire(),
+            surface: request.surface.to_wire(),
+            write: Some((&request.write).into()),
+            ask: request.ask,
+        }
+    }
+}
+
+/// A `clipboard_request` from the wire, checked (`ClipboardWrite::validate`).
+impl TryFrom<pb::ClipboardRequest> for ClipboardRequest {
+    type Error = ConvertError;
+
+    fn try_from(request: pb::ClipboardRequest) -> Result<Self, ConvertError> {
+        Ok(ClipboardRequest {
+            kernel_session: id("kernel_session", &request.kernel_session)?,
+            surface: id("surface", &request.surface)?,
+            write: request.write.ok_or(ConvertError::Missing("write"))?.try_into()?,
+            ask: request.ask,
+        })
     }
 }
 

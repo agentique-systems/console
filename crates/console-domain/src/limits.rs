@@ -96,6 +96,11 @@ pub const MAX_SEARCH_TEXT_BYTES: usize = 4 * 1024;
 /// wire, so a full page stays far within one frame (spec §7.2).
 pub const MAX_SEARCH_MATCHES: usize = 4_096;
 
+/// Longest text of an OSC 52 clipboard write, in bytes *(tunable)*: the base64 of an OSC string
+/// of 1 MiB (spec §12.2 "OSC strings 1 MiB") decodes to 768 KiB, which fits one frame with room
+/// for the rest of a message (spec §7.2).
+pub const MAX_CLIPBOARD_BYTES: usize = 768 * 1024;
+
 /// Smallest terminal width a kernel session is given, in columns (spec §3.9 "minimum of
 /// 20 columns × 4 rows", §7.6 "clamped to the minimum pane size").
 pub const MIN_TERMINAL_COLS: u16 = 20;

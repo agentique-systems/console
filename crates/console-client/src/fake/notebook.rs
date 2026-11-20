@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use console_domain::clipboard::ClipboardRequest;
 use console_domain::completion::{CompletionRequest, Completions, KernelCompletion};
 use console_domain::document::{Cell, CellKind, Delta, Document, DocumentChange, DocumentError};
 use console_domain::history::{HistoryEntry, HistoryQuery};
@@ -99,6 +100,8 @@ struct State {
     document_subscribers: BTreeSet<u64>,
     screen_watchers: BTreeMap<RunId, BTreeSet<u64>>,
     kernel_subscribers: BTreeSet<u64>,
+    /// The OSC 52 decision of each kernel session: the first one made.
+    clipboard_decisions: BTreeMap<KernelSessionId, bool>,
 }
 
 impl State {
@@ -373,6 +376,15 @@ impl State {
                     .map_err(malformed)?;
                 Answer::History(pb::History { entries, more: rest.next().is_some() })
             }
+            Request::DecideClipboard(decide) => {
+                let kernel: KernelSessionId =
+                    id("kernel_session", &decide.kernel_session).map_err(malformed)?;
+                if kernel != self.kernel && !self.kernel_sessions.contains_key(&kernel) {
+                    return Err(refuse(ErrorCode::NotFound, "no such kernel session"));
+                }
+                let allow = *self.clipboard_decisions.entry(kernel).or_insert(decide.allow);
+                Answer::ClipboardDecided(pb::ClipboardDecided { allow })
+            }
             Request::Search(search) => {
                 let request = SearchRequest::try_from(&search).map_err(malformed)?;
                 Answer::SearchResults((&self.search(&request)?).into())
@@ -463,6 +475,7 @@ impl NotebookDaemon {
             document_subscribers: BTreeSet::new(),
             screen_watchers: BTreeMap::new(),
             kernel_subscribers: BTreeSet::new(),
+            clipboard_decisions: BTreeMap::new(),
         }));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (ready, bound) = std::sync::mpsc::channel();
@@ -604,6 +617,20 @@ impl NotebookDaemon {
     /// accepted again.
     pub fn busy_inputs(&self, answers: &[bool]) {
         lock(&self.state).busy_inputs.extend(answers.iter().copied());
+    }
+
+    /// Sends a `clipboard_request` to every subscriber of the document, as the daemon does for
+    /// an OSC 52 write it passes on (client.md "Clipboard").
+    pub fn clipboard_request(&self, request: &ClipboardRequest) {
+        let state = lock(&self.state);
+        let body = Answer::ClipboardRequest(request.into());
+        state.push(state.document_subscribers.clone(), &body);
+    }
+
+    /// The OSC 52 decision recorded for `kernel_session`, if one was made.
+    #[must_use]
+    pub fn clipboard_decision(&self, kernel_session: KernelSessionId) -> Option<bool> {
+        lock(&self.state).clipboard_decisions.get(&kernel_session).copied()
     }
 
     /// Adds an entry to the history that `query_history` answers from.

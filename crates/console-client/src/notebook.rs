@@ -317,6 +317,26 @@ impl Client {
         Ok(HistoryPage { entries, more: reply.more })
     }
 
+    // --- OSC 52 clipboard writes (spec §12.2; client protocol 2.2) ------------------------------
+
+    /// Answers a [`crate::StreamMessage::Clipboard`] that asked: the user's decision on the OSC
+    /// 52 writes of `kernel_session` (client.md "Clipboard"). The first decision made for the
+    /// kernel session counts; returns the decision in effect, which a client follows (it writes
+    /// the latest text it holds only when that is `true`). `NOT_FOUND` for a kernel session the
+    /// daemon does not hold or that has ended; `UNSUPPORTED` without sending on a 2.0 or 2.1
+    /// connection.
+    pub fn decide_clipboard(
+        &self,
+        kernel_session: KernelSessionId,
+        allow: bool,
+    ) -> Result<bool, ClientError> {
+        let request = pb::DecideClipboard { kernel_session: kernel_session.to_wire(), allow };
+        match self.request(Request::DecideClipboard(request))? {
+            Answer::ClipboardDecided(decided) => Ok(decided.allow),
+            _ => Err(unexpected(Reply::ClipboardDecided)),
+        }
+    }
+
     // --- search (spec §3.4, §3.8, F-019; client protocol 2.2) -----------------------------------
 
     /// One page of a search of output (client.md "Search"): the matches of `request` after its
