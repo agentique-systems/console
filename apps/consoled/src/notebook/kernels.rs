@@ -587,12 +587,14 @@ impl Notebook {
     /// `end_kernel` (spec §3.10, §6.7): asks the kernel to end gracefully, then forcibly after
     /// [`super::Tunables::end_step`]. Ending a kernel that has ended already changes nothing.
     /// The end is recorded before the host is told; a host that is not connected (it is
-    /// reconnecting, or waits to be found after the daemon's start) is told once it is.
+    /// reconnecting, or waits to be found after the daemon's start) is told once it is. A
+    /// restart that waits for this kernel's end is called off; ending a restart's successor
+    /// that waits so drops it (it was never stored), and the restart with it.
     pub fn end_kernel(&mut self, id: KernelSessionId, now: Now) -> Result<Plan, RemoteError> {
-        let end = self.prepare_end(id)?;
+        let ends = self.prepare_ends(&[id])?;
         let mut plan = Plan::default();
         let mut effects = Vec::new();
-        self.carry_out_ends(vec![end], &mut plan, &mut effects, now);
+        self.carry_out_ends(ends, &mut plan, &mut effects, now);
         for effect in effects {
             plan.effect(effect);
         }
@@ -688,6 +690,17 @@ impl Notebook {
             }
         }
     }
+    /// The live kernel session a restart replaces with `kernel`, while `kernel` waits for its
+    /// end (it is not bound to its surface yet): a lifecycle action that names `kernel` names the
+    /// surface's kernel, and ends it with its restart called off.
+    #[must_use]
+    pub fn restarting_from(&self, kernel: KernelSessionId) -> Option<KernelSessionId> {
+        self.kernels.iter().find_map(|(id, entry)| match entry {
+            KernelEntry::Live(live) if live.successor == Some(kernel) => Some(*id),
+            _ => None,
+        })
+    }
+
     /// Forgets a deferred successor in its predecessor.
     fn unlink_successor(&mut self, successor: KernelSessionId) {
         for entry in self.kernels.values_mut() {

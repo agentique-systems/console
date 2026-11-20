@@ -393,3 +393,138 @@ async fn a_busy_answer_under_a_sequenced_id_moves_its_stream_on() {
     assert_eq!(next, Answer::Done(pb::Done {}), "the counter after the BUSY one is carried out");
     fx.close();
 }
+
+fn restart(running: &Running) -> Request {
+    Request::RestartKernel(pb::RestartKernel {
+        surface: running.surface.id.clone(),
+        size: Some(common_pb::TerminalSize { cols: 80, rows: 24 }),
+    })
+}
+
+/// The kernel sessions the store holds, with their sizes.
+async fn stored_kernels(fx: &Fixture) -> Vec<(KernelSessionId, TerminalSize)> {
+    fx.store
+        .read(|store| {
+            store.kernel_sessions().unwrap().into_iter().map(|r| (r.info.id, r.info.size)).collect()
+        })
+        .await
+        .unwrap()
+}
+
+/// Whether a host task was ordered for `kernel` by now.
+fn host_ordered(orders: &mut mpsc::UnboundedReceiver<Order>, kernel: KernelSessionId) -> bool {
+    std::iter::from_fn(|| orders.try_recv().ok())
+        .any(|order| matches!(order, Order::Host { kernel: k, .. } if k == kernel))
+}
+
+/// Spec §3.10 "Restart kernel": a second restart while the first waits for the old kernel's
+/// end is `BUSY`; the new session can be resized meanwhile, in memory only (it is not stored
+/// yet), and is stored and started with that size once the old kernel has ended. The daemon
+/// keeps serving throughout (a write for a session the store does not hold would stop it).
+#[tokio::test]
+async fn two_restarts_back_to_back_and_a_resize_of_the_waiting_session_keep_the_daemon_serving() {
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let mut running = shown_and_running(&mut fx, profile).await;
+    let Answer::KernelSession(successor) = fx.call(restart(&running)).await else {
+        panic!("the new kernel session")
+    };
+    let successor = KernelSessionId::from_wire(&successor.id).unwrap();
+    assert_eq!(commands(&mut running.requests), [HostCommand::Terminate]);
+    let Answer::Error(error) = fx.call(restart(&running)).await else { panic!("refused") };
+    assert_eq!(RemoteError::from(error).code, ErrorCode::Busy);
+
+    let resize = Request::Resize(pb::Resize {
+        kernel_session: successor.to_wire(),
+        size: Some(common_pb::TerminalSize { cols: 100, rows: 30 }),
+        claim_authority: true,
+    });
+    assert!(matches!(fx.call(resize).await, Answer::Size(_)));
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(stored_kernels(&fx).await.len(), 1, "the new session is not stored yet");
+
+    exits(&mut fx, running.kernel).await;
+    assert!(host_ordered(&mut fx.orders, successor), "the new session starts");
+    let stored = stored_kernels(&fx).await;
+    let size = TerminalSize::new(100, 30).unwrap();
+    assert!(stored.contains(&(successor, size)), "stored with its size: {stored:?}");
+    let list = Request::ListSurfaces(pb::ListSurfaces::default());
+    assert!(matches!(fx.call(list).await, Answer::Surfaces(s) if s.surfaces.len() == 1));
+    fx.close();
+}
+
+/// Spec §3.10: ending the new session of a restart that waits drops it and calls the restart
+/// off; the old kernel ends and nothing starts.
+#[tokio::test]
+async fn ending_a_restart_that_waits_calls_it_off() {
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let running = shown_and_running(&mut fx, profile).await;
+    let Answer::KernelSession(successor) = fx.call(restart(&running)).await else {
+        panic!("the new kernel session")
+    };
+    let successor = KernelSessionId::from_wire(&successor.id).unwrap();
+    let end = Request::EndKernel(pb::EndKernel { kernel_session: successor.to_wire() });
+    assert_eq!(fx.call(end).await, Answer::Done(pb::Done {}));
+    exits(&mut fx, running.kernel).await;
+    assert!(!host_ordered(&mut fx.orders, successor), "nothing starts");
+    let stored: Vec<KernelSessionId> = stored_kernels(&fx).await.into_iter().map(|k| k.0).collect();
+    assert_eq!(stored, [running.kernel]);
+    let list = Request::ListKernelSessions(pb::ListKernelSessions::default());
+    assert!(
+        matches!(fx.call(list).await, Answer::KernelSessions(k) if k.kernel_sessions.len() == 1)
+    );
+    fx.close();
+}
+
+/// Spec §3.10: deleting a surface while its restart waits, naming the new session: it stands
+/// for the surface's kernel; the restart is called off and the surface goes once the old
+/// kernel is over.
+#[tokio::test]
+async fn deleting_a_surface_while_its_restart_waits_goes_through() {
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let running = shown_and_running(&mut fx, profile).await;
+    let Answer::KernelSession(successor) = fx.call(restart(&running)).await else {
+        panic!("the new kernel session")
+    };
+    let successor = KernelSessionId::from_wire(&successor.id).unwrap();
+    let delete = Request::DeleteSurface(pb::DeleteSurface {
+        surface: running.surface.id.clone(),
+        expected_revision: running.surface.revision,
+        end_kernel: successor.to_wire(),
+    });
+    assert_eq!(fx.call(delete).await, Answer::Done(pb::Done {}));
+    exits(&mut fx, running.kernel).await;
+    assert!(!host_ordered(&mut fx.orders, successor), "nothing starts");
+    fx.tick().await;
+    let (surfaces, marks, ..) = stored(&fx, &running.workspace.id).await;
+    assert!(surfaces.is_empty() && marks.is_empty(), "{surfaces:?} {marks:?}");
+    assert!(stored_kernels(&fx).await.is_empty());
+    fx.close();
+}
+
+/// Spec §3.10: closing a view while its surface's restart waits, ending the new session: the
+/// old kernel ends and the restart is called off, in one commit.
+#[tokio::test]
+async fn closing_a_view_while_a_restart_waits_ends_the_kernel_and_calls_the_restart_off() {
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let running = shown_and_running(&mut fx, profile).await;
+    let Answer::KernelSession(successor) = fx.call(restart(&running)).await else {
+        panic!("the new kernel session")
+    };
+    let successor = KernelSessionId::from_wire(&successor.id).unwrap();
+    let close = Request::CloseView(pb::CloseView {
+        view: running.view.id.clone(),
+        expected_revision: running.view.revision,
+        end_kernels: vec![successor.to_wire()],
+    });
+    assert!(matches!(fx.call(close).await, Answer::View(v) if v.archived_at_ms.is_some()));
+    exits(&mut fx, running.kernel).await;
+    assert!(!host_ordered(&mut fx.orders, successor), "nothing starts");
+    let stored: Vec<KernelSessionId> = stored_kernels(&fx).await.into_iter().map(|k| k.0).collect();
+    assert_eq!(stored, [running.kernel]);
+    fx.close();
+}

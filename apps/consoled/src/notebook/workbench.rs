@@ -327,7 +327,9 @@ impl Notebook {
     ) -> Result<Vec<PreparedEnd>, RemoteError> {
         let mut ends = BTreeSet::new();
         for bytes in listed {
-            ends.insert(parse::<KernelSessionId>("end_kernels", bytes)?);
+            let kernel = parse::<KernelSessionId>("end_kernels", bytes)?;
+            // A restart's successor that waits stands for the kernel it replaces.
+            ends.insert(self.restarting_from(kernel).unwrap_or(kernel));
         }
         let ends: Vec<KernelSessionId> = ends.into_iter().collect();
         impact
@@ -365,6 +367,8 @@ impl Notebook {
         let id: SurfaceId = parse("surface", &delete.surface)?;
         let end: Option<KernelSessionId> =
             optional_id("end_kernel", &delete.end_kernel).map_err(malformed)?;
+        // A restart's successor that waits stands for the kernel it replaces.
+        let end = end.map(|kernel| self.restarting_from(kernel).unwrap_or(kernel));
         let surface = self.surfaces.get(&id).ok_or_else(|| not_found("surface"))?;
         check_revision(delete.expected_revision, surface.revision)?;
         if let Some(end) = end

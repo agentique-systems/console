@@ -140,7 +140,7 @@ What changed after run 3 (not measured yet: AWS SSO expired during M2-11):
 Left to run: `cargo xtask bench --os windows --metric M-08` three times on fresh reference
 instances (the numbers per stage, the spread, then `--save-baseline` for the six metrics).
 
-### M2-05: the search index — measurement pending
+### M2-05: the search index
 
 The index of output for search (`crates/console-store/src/search.rs`, "Disk") is built while
 the store thread is idle, in steps of at most 3 ms or 64 KiB of text, and pauses for 250 ms
@@ -164,11 +164,55 @@ per second, and the median and slowest step.
   only.
 * **Deletion.** `search_tests::deleting_a_full_surface_takes_its_index_out_with_it` deletes the
   output of a full surface (500 MB: 7,629 indexed rows of 64 KiB) and prints the time, and the
-  part of it that the index's size bookkeeping takes (one update per row, by trigger). Over
-  100 ms in all, the bookkeeping is to be done once per statement instead.
+  part of it that the index's size bookkeeping takes (one update per row, by trigger).
 
-Left to run: the console-store tests above with `--no-capture` on both builders, and the M-08
-run, to fill in the sizes, the rate, and the deletion time here.
+Measured at fac8085 in the test build (`nextest`, SQLite at `opt-level = 1`), Windows
+c6i.2xlarge and linux-arm64 c6g.4xlarge; the sizes are the same on both:
+
+| Text (640 KiB) | Rows | Counted | Pages (`dbstat`) | Counted / pages |
+|---|---:|---:|---:|---:|
+| ASCII words | 14 | 3,356,435 B | 1,359,872 B | 2.5 |
+| base64 | 18 | 5,992,877 B | 1,409,024 B | 4.3 |
+| CJK (2,000 characters) | 11 | 4,223,512 B | 2,928,640 B | 1.4 |
+
+Per row and distinct trigram the pages take about 13 bytes for CJK (keys rarely repeat across
+rows), 5 for the ASCII words and 2 for base64 (merged segments hold a repeated key once), so
+the count is safe and, for repeated text, generous: the index then holds less than its share.
+
+| Deletion of a full surface's output | Windows | linux-arm64 |
+|---|---:|---:|
+| in all (7,629 indexed rows, one transaction) | 93.2 ms | 107.3 ms |
+| of which the size bookkeeping (one update per row) | 6.6 ms | 9.6 ms |
+
+The deletion is about 100 ms in a test build; the per-row size bookkeeping is under a tenth of
+it, the rest is FTS5's deletion of each row's entries and the rows themselves. Doing the
+bookkeeping once per statement would save at most those 7–10 ms and needs a schema change
+(version 7, the triggers), so it is kept per row (lead decision 6: proposal, not done).
+**M-08 at fac8085** (run 20261120-180335-34ee, Windows c7i.2xlarge, exclusive, `bench` profile;
+the first builder was lost to a spot interruption and the run went again on a new one; the
+installed `xtask.exe` of 07:08 predates M-08 in `xtask bench`, so the flood command of
+`xtask/src/bench.rs` was run with `remote run` directly):
+
+| Stage | Result |
+|---|---|
+| pty | 168.2 MB/s |
+| host | 48.0 MB/s |
+| store, 256 KB commits | 26.9 MB/s; per commit 9.75 ms: lines 1.04, writes 0.43, chunk files durable 4.98, rows 0.06, commit 3.23 ms |
+| store, 1 MiB commits | 52.5 MB/s; per commit 19.82 ms |
+| index after the 256 KB stage | 1.1 MB in pages (1.8 % of 59.5 MB of chunk files), counted at 10.8 MB, built at 17.8 MB/s in 438 steps: median 4.27 ms, slowest 143.3 ms |
+| index after the 1 MiB stage | 1.2 MB in pages (1.9 % of 64.0 MB), counted at 11.6 MB, 18.9 MB/s, 465 steps: median 4.22 ms, slowest 144.7 ms |
+| end to end (ingest, p50 of quarters) | 38.5 MB/s (38.1, 39.1, 38.5, 38.5): TARGET NOT met (50) |
+| live cell p95, idle / during the flood | 0.38 ms / 0.84 ms (ratio 2.21): TARGET met |
+| daemon working set before / peak | 14 / 25 MiB |
+| after: lines / first kept / chunk bytes kept | 12,500,001 / 7,153,004 / 487 MB |
+
+The flood's lines repeat their filler, so their index is small (2 % of the text) and counted at
+ten times its pages. A step takes a piece of at least one row (64 KiB of text), about 4 ms here.
+The slowest steps take about 140 ms. That is either FTS5 merging segments (automerge, and a
+crisis merge of a whole level) or a WAL checkpoint at the step's commit. Either way it is how long
+a store job that arrives during idle indexing can wait (a fetch of lines, a commit; the indexing
+pauses for 250 ms after output, so a flood never meets it). Not fixed here; see the M2-05
+report's follow-ups.
 
 ## Noise and gating
 

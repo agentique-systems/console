@@ -793,7 +793,16 @@ fn appends_skip_resent_lines_refuse_gaps_and_respect_the_budget() {
     for file in files_under(&h.root.join("output")) {
         assert!(std::fs::metadata(&file).unwrap().len() <= MAX_CHUNK_FILE_BYTES);
     }
-    h.check_all();
+    // What was appended is what is read back (the harness's model knows other lines than the
+    // largest ones, so it is checked here).
+    let source = h.source(0);
+    let end = h.writers[0].next_line();
+    assert_eq!(h.store().output_size(source).unwrap().lines, end);
+    let read = h.store().read_lines(source, 0..end).unwrap();
+    assert_eq!(read.first, 0);
+    assert_eq!(read.lines.len() as u64, end);
+    assert_eq!(read.lines[..5], lines[..]);
+    assert!(read.lines[5..].iter().all(|line| *line == big), "the largest lines");
 }
 
 #[test]
