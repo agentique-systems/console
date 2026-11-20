@@ -203,7 +203,7 @@ pub fn registrations(dir: &Path) -> Vec<Registration> {
 
 /// `consoled::hosts::discover` on a runtime of its own.
 pub fn discover(dir: &Path) -> Vec<Registration> {
-    runtime().block_on(consoled::hosts::discover(dir)).expect("the registry can be read")
+    runtime().block_on(consoled::hosts::discover(dir)).expect("the registry can be read").found
 }
 
 /// A channel name no other test uses.

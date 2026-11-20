@@ -32,6 +32,11 @@
 //! folder when started with the line `README.txt` gives, so it never touches another Console, a
 //! development instance on the `dev` channel included (spec §6.8: each channel has its own
 //! endpoint, lock, and data directory).
+//!
+//! **A build directory (spec §6.8).** Each package carries the build marker
+//! (`console_platform::builds`, [`BUILD_MARKER`]) naming the trial's own channel: its daemon
+//! and session hosts hold the folder in use while they run, and the daemon collects only older
+//! builds of its own channel, so no trial build ever removes another one's folder.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -77,6 +82,16 @@ pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// (spec §6.8).
 pub fn channel(run_id: &str) -> String {
     format!("try-{run_id}")
+}
+
+/// The marker of a build directory (`console_platform::builds::MARKER`), written into every
+/// package.
+pub const BUILD_MARKER: &str = "console-build";
+
+/// The text of the build marker (`console_platform::builds::marker_text`, format 2): the
+/// release channel the build is installed for, and when it was installed here.
+pub fn build_marker(channel: &str, installed: u64) -> String {
+    format!("console-build 2\nchannel {channel}\ninstalled {installed}\n")
 }
 
 /// Runs `cargo xtask remote try`; returns the exit code of the build (0 when the package is
@@ -196,7 +211,9 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         dir: &target,
         entries: &list.entries,
     };
-    take_package(&partial, &target, &list.entries, &Allowed::pinned(), &readme(&notes))
+    let marker = build_marker(&channel(&run_id), notes.built_at);
+    let taken = Taken { readme: &readme(&notes), marker: &marker };
+    take_package(&partial, &target, &list.entries, &Allowed::pinned(), &taken)
         .with_context(|| format!("the package of {run_id} is not taken"))?;
     let summary = format!(
         "try {run_id}: {} files verified against the list SSM reported, in {}\n\
@@ -338,7 +355,8 @@ fn plain_path(path: &str) -> bool {
 
 /// Parses the lines of `SHA256SUMS`: `<64 lowercase hex digits>  <path>` per line, at least one
 /// file and at most [`MAX_FILES`], each path plain and listed once (names differing only in
-/// case count as one, as on Windows), and neither the list itself nor the notes.
+/// case count as one, as on Windows), and neither the list itself, nor the notes, nor the
+/// build marker.
 pub fn parse_manifest(text: &str) -> Result<Vec<Entry>, String> {
     let mut entries: Vec<Entry> = Vec::new();
     for (n, line) in text.lines().enumerate().filter(|(_, line)| !line.is_empty()) {
@@ -351,7 +369,7 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Entry>, String> {
         if !plain_path(path) {
             return Err(format!("line {}: not a plain relative path: {path:?}", n + 1));
         }
-        let reserved = [package::MANIFEST, README];
+        let reserved = [package::MANIFEST, README, BUILD_MARKER];
         if reserved.iter().any(|name| name.eq_ignore_ascii_case(path)) {
             return Err(format!("line {}: {path} may not be listed", n + 1));
         }
@@ -631,21 +649,31 @@ fn remove_retrying(path: &Path) -> anyhow::Result<()> {
     ))
 }
 
+/// What [`take_package`] writes into a package besides its list.
+pub struct Taken<'a> {
+    /// The text of `README.txt`.
+    pub readme: &'a str,
+    /// The text of the build marker ([`build_marker`]).
+    pub marker: &'a str,
+}
+
 /// Takes a downloaded package: [`verify`] the files in `partial`, write `SHA256SUMS` (from
-/// `entries`) and `readme`, and rename `partial` to `target`. If anything fails, `partial` is
-/// deleted (see [`remove_retrying`]) and nothing is at `target`.
+/// `entries`), the notes, and the build marker, and rename `partial` to `target`: only then is
+/// it a build directory under its name, complete. If anything fails, `partial` is deleted (see
+/// [`remove_retrying`]) and nothing is at `target`.
 pub fn take_package(
     partial: &Path,
     target: &Path,
     entries: &[Entry],
     allowed: &Allowed,
-    readme: &str,
+    taken: &Taken<'_>,
 ) -> anyhow::Result<()> {
     let taken = (|| -> anyhow::Result<()> {
         verify(partial, entries, allowed)?;
         let list: String = entries.iter().map(|e| format!("{}  {}\n", e.sha256, e.path)).collect();
         fs::write(partial.join(package::MANIFEST), list)?;
-        fs::write(partial.join(README), readme)?;
+        fs::write(partial.join(README), taken.readme)?;
+        fs::write(partial.join(BUILD_MARKER), taken.marker)?;
         if target.exists() {
             bail!("{} exists already", target.display());
         }
@@ -702,6 +730,10 @@ pub fn readme(notes: &Notes<'_>) -> String {
         "  {:<18} the SHA-256 of every file above, as the build machine reported them;\n\
          \x20                    each file was checked against it when this folder was made\n",
         package::MANIFEST
+    ));
+    files.push_str(&format!(
+        "  {BUILD_MARKER:<18} marks this folder as one build of Console for its channel; its\n\
+         \x20                    programs hold it in use while they run\n"
     ));
     format!(
         "Console trial build {run}\n\
@@ -765,6 +797,21 @@ mod tests {
         assert!(name.len() <= 32);
         assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
         assert_ne!(name, "dev");
+    }
+
+    /// `console_platform::builds`: the marker's name and text (format 2, with the trial's own
+    /// channel), and a run ID is a build name (ASCII letters, digits, `.`, `_`, `-`, not
+    /// starting with `.`).
+    #[test]
+    fn a_package_is_a_build_directory_of_its_own_channel() {
+        assert_eq!(BUILD_MARKER, "console-build");
+        assert_eq!(
+            build_marker(&channel("r"), 1_794_769_445),
+            "console-build 2\nchannel try-r\ninstalled 1794769445\n"
+        );
+        let run = clock::new_id();
+        assert!(!run.starts_with('.') && run.len() <= 64, "{run}");
+        assert!(run.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')));
     }
 
     #[test]
@@ -916,7 +963,8 @@ mod tests {
             self.root.path().join("r")
         }
         fn take(&self) -> anyhow::Result<()> {
-            take_package(&self.partial(), &self.target(), &self.entries, &self.allowed, "notes\n")
+            let taken = Taken { readme: "notes\n", marker: "marker\n" };
+            take_package(&self.partial(), &self.target(), &self.entries, &self.allowed, &taken)
         }
     }
 
@@ -964,6 +1012,7 @@ mod tests {
         let list = fs::read_to_string(target.join(package::MANIFEST)).unwrap();
         assert_eq!(parse_manifest(&list).unwrap(), fixture.entries);
         assert_eq!(fs::read_to_string(target.join(README)).unwrap(), "notes\n");
+        assert_eq!(fs::read_to_string(target.join(BUILD_MARKER)).unwrap(), "marker\n");
         // The real pins are the ConPTY pins and the pinned runtime.
         let pinned = Allowed::pinned();
         assert_eq!(pinned.conpty[0].1, console_pty::pin::X64.dll_sha256);
@@ -1083,6 +1132,7 @@ mod tests {
         assert!(text.contains(&format!("$_.Path.StartsWith('{dir_text}\\', 'OrdinalIgnoreCase')")));
         assert!(text.contains("| Stop-Process\n"));
         assert!(text.contains("  vcruntime140.dll   Microsoft Visual C++ runtime library"));
+        assert!(text.contains("  console-build      marks this folder as one build of Console"));
         assert!(text.contains("delete this folder"));
         // A quote in the folder's name cannot end the PowerShell string it is in.
         let quoted = Notes { dir: Path::new(r"C:\Users\o'neil\try\r"), ..notes };

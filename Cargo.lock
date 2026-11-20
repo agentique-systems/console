@@ -1104,6 +1104,7 @@ dependencies = [
  "console-protocol",
  "console-store",
  "consoled",
+ "prost",
  "rustix",
  "tempfile",
  "thiserror 2.0.21",

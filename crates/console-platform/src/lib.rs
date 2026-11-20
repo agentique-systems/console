@@ -14,8 +14,11 @@
 //! * [`fs`] — atomic publish, user-only permissions, transient-error retries (spec §10.1).
 //! * [`boot`] — when the operating system started (spec §10.4).
 //! * [`localfs`] — directories readable without reaching beyond this machine (spec §4.8).
+//! * [`builds`] — versioned build directories, held in use while programs run from them and
+//!   collected when unused (spec §6.8).
 
 pub mod boot;
+pub mod builds;
 pub mod control;
 pub mod dirs;
 pub mod fs;

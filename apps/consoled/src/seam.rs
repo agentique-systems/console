@@ -53,6 +53,7 @@
 
 use std::path::Path;
 
+use console_domain::ids::KernelSessionId;
 use console_store::KernelSessionRecord;
 
 use crate::hosts;
@@ -65,58 +66,73 @@ use crate::hub::{SharedHub, lock};
 /// (`Notebook::restore_kernel`): a host task reconnects to its host, which resends what the
 /// store does not hold yet. One that could not be restored stays recorded as live and its host
 /// keeps waiting (actions on it are refused with `BUSY`).
+///
+/// A session whose registration cannot be read, or is not one of this format, is neither found
+/// nor gone: it waits (`Hub::await_host`; it can be ended, other actions are refused with
+/// `BUSY`), and the registry is looked at again for it alone, with a growing pause, until its
+/// host is found or known to be gone. Everything else is settled at once.
+///
+/// A registered host whose session the store records as ended waits for an acknowledgement
+/// that a daemon which died after storing the end never sent: it is released
+/// (`hosts::release`), so that it exits, when that ends no kernel. A host whose kernel still
+/// runs (a session the daemon recorded as lost), and one whose session the store does not
+/// know, are left alone and logged.
 pub async fn resume_at_start(hub: &SharedHub, registry: &Path, live: Vec<KernelSessionRecord>) {
-    if live.is_empty() {
-        return;
+    let discovered = look(registry, &live).await;
+    let not_live: Vec<KernelSessionId> = discovered
+        .found
+        .iter()
+        .map(|registration| registration.kernel_session)
+        .filter(|id| !live.iter().any(|record| record.info.id == *id))
+        .collect();
+    release_ended(hub, not_live).await;
+    let waiting = resume(hub, &discovered, live).await;
+    if !waiting.is_empty() {
+        let (hub, registry) = (std::sync::Arc::clone(hub), registry.to_path_buf());
+        tokio::spawn(async move { retry_waiting(&hub, &registry, waiting).await });
     }
+}
+
+/// What the registry says; when its directory cannot be listed, every session of `live` is
+/// unknown.
+async fn look(registry: &Path, live: &[KernelSessionRecord]) -> hosts::Discovered {
     match hosts::discover(registry).await {
-        Ok(found) => resume(hub, &found, live).await,
+        Ok(discovered) => discovered,
         Err(error) => {
-            // Not knowing which hosts run is not knowing which sessions are lost: they wait,
-            // refusing what cannot be done to them yet, and the registry is read again.
-            tracing::warn!(%error, "the registry of session hosts cannot be read; the live kernel sessions wait");
-            {
-                let mut hub = lock(hub);
-                for record in &live {
-                    hub.await_host(record.info.id);
-                }
-            }
-            let (hub, registry) = (std::sync::Arc::clone(hub), registry.to_path_buf());
-            tokio::spawn(async move { retry_discovery(&hub, &registry, live).await });
+            tracing::warn!(%error, "the registry of session hosts cannot be read");
+            let unknown = live.iter().map(|record| record.info.id).collect();
+            hosts::Discovered { found: Vec::new(), unknown }
         }
     }
 }
 
-/// Reads the registry again, with a growing pause, until it can be read or the daemon stops.
-async fn retry_discovery(hub: &SharedHub, registry: &Path, live: Vec<KernelSessionRecord>) {
+/// Looks at the registry again for the sessions that wait, with a growing pause, until none
+/// waits or the daemon stops.
+async fn retry_waiting(hub: &SharedHub, registry: &Path, mut waiting: Vec<KernelSessionRecord>) {
     let mut pause = DISCOVERY_RETRY_FIRST;
-    loop {
+    while !waiting.is_empty() {
         tokio::time::sleep(pause).await;
         if lock(hub).stop_reason().is_some() {
             return;
         }
-        match hosts::discover(registry).await {
-            Ok(found) => return resume(hub, &found, live).await,
-            Err(error) => {
-                tracing::warn!(%error, ?pause, "the registry of session hosts still cannot be read");
-                pause = (pause * 2).min(DISCOVERY_RETRY_MAX);
-            }
-        }
+        let discovered = look(registry, &waiting).await;
+        waiting = resume(hub, &discovered, waiting).await;
+        pause = (pause * 2).min(DISCOVERY_RETRY_MAX);
     }
 }
 
-/// The first pause before the registry is read again *(tunable)*.
+/// The first pause before the registry is looked at again *(tunable)*.
 const DISCOVERY_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
-/// The longest pause between two reads of the registry *(tunable)*.
+/// The longest pause between two looks at the registry *(tunable)*.
 const DISCOVERY_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Reconnects to the hosts of the live sessions that are registered (`found`), and records the
-/// others as lost.
+/// Reconnects to the hosts of the live sessions that are found, and records those whose host
+/// is gone as lost. Returns the sessions whose registration is unknown: they wait.
 async fn resume(
     hub: &SharedHub,
-    found: &[console_platform::registry::Registration],
+    discovered: &hosts::Discovered,
     live: Vec<KernelSessionRecord>,
-) {
+) -> Vec<KernelSessionRecord> {
     let boot = tokio::task::spawn_blocking(console_platform::boot::boot_time).await;
     let boot = match boot {
         Ok(Ok(boot)) => boot.duration_since(std::time::UNIX_EPOCH).ok().map(|since| {
@@ -128,9 +144,20 @@ async fn resume(
         }
         Err(_) => None,
     };
+    let mut waiting = Vec::new();
     for record in live {
         let id = record.info.id;
-        if found.iter().any(|registration| registration.kernel_session == id) {
+        if discovered.unknown.contains(&id) {
+            tracing::warn!(
+                kernel_session = %id,
+                "the registration of a live kernel session's host cannot be read; the session \
+                 waits"
+            );
+            lock(hub).await_host(id);
+            waiting.push(record);
+            continue;
+        }
+        if discovered.found.iter().any(|registration| registration.kernel_session == id) {
             let mut hub = lock(hub);
             let restored = hub.core().is_some_and(|core| core.notebook().kernel(id).is_some());
             if restored {
@@ -147,8 +174,76 @@ async fn resume(
             continue;
         }
         tracing::info!(kernel_session = %id, "the host of a live kernel session is gone: lost");
-        let Some(store) = lock(hub).store() else { return };
-        let Ok(permit) = store.reserve().await else { return };
+        // A daemon that stops has no store: what is left waits, and nobody looks again.
+        let Some(store) = lock(hub).store() else { return waiting };
+        let Ok(permit) = store.reserve().await else { return waiting };
         lock(hub).lost_at_start(record, boot, permit);
+    }
+    waiting
+}
+/// Releases the hosts in `registered` whose sessions the store records as ended, each in a
+/// task of its own (`hosts::release`, which ends no kernel); a host whose session the store
+/// does not know is left alone.
+async fn release_ended(hub: &SharedHub, registered: Vec<KernelSessionId>) {
+    if registered.is_empty() {
+        return;
+    }
+    let (Some(store), Some(context)) = ({
+        let hub = lock(hub);
+        (hub.store(), hub.core().map(crate::hub::Core::context))
+    }) else {
+        return;
+    };
+    let asked = registered.clone();
+    let ended = store
+        .read(move |store| -> Result<Vec<(KernelSessionId, bool, u64)>, String> {
+            let records = store.kernel_sessions().map_err(|error| error.to_string())?;
+            let mut known = Vec::new();
+            for record in records.into_iter().filter(|record| asked.contains(&record.info.id)) {
+                let id = record.info.id;
+                let stored = store.acked_seq(id).map_err(|error| error.to_string())?;
+                known.push((id, record.info.state.is_final(), stored));
+            }
+            Ok(known)
+        })
+        .await;
+    let known = match ended {
+        Ok(Ok(known)) => known,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the kernel sessions of registered hosts cannot be read");
+            return;
+        }
+        Err(_) => return,
+    };
+    for id in registered.iter().filter(|id| !known.iter().any(|(other, ..)| other == *id)) {
+        tracing::warn!(
+            kernel_session = %id,
+            "a session host is registered for a kernel session the store does not know; it is \
+             left alone"
+        );
+    }
+    for (kernel, _, stored) in known.into_iter().filter(|(_, ended, _)| *ended) {
+        let identity = context.identity.clone();
+        tokio::spawn(async move {
+            match hosts::release::release(kernel, &identity, stored).await {
+                Ok(how) if how.let_go() => tracing::info!(
+                    kernel_session = %kernel,
+                    how = %how.as_str(),
+                    "{}",
+                    hosts::release::RELEASED
+                ),
+                Ok(how) => tracing::warn!(
+                    kernel_session = %kernel,
+                    how = %how.as_str(),
+                    "{}",
+                    hosts::release::LEFT_ALONE
+                ),
+                Err(error) => tracing::warn!(
+                    kernel_session = %kernel,
+                    %error,
+                    "the host of an ended kernel session could not be released"
+                ),
+            }
+        });
     }
 }

@@ -80,8 +80,8 @@ pub enum HostPhase {
     /// A restart's successor: it starts when its predecessor has ended, and is not stored
     /// before that (a surface binds at most one live kernel session, spec §2.2).
     Deferred,
-    /// Restored from the store at the daemon's start; its host is not looked for yet (the
-    /// registry of session hosts could not be read, `crate::seam::resume_at_start`). Nothing
+    /// Restored from the store at the daemon's start; its host is not looked for yet (its
+    /// registration could not be read, `crate::seam::resume_at_start`). Nothing but its end
     /// can be done to it until then.
     Waiting,
     /// Its host task starts the session host and connects.
@@ -319,8 +319,10 @@ fn adopt_held_run(kernel: &mut Kernel, held: RunId) {
 }
 
 impl Notebook {
-    /// A session restored at the daemon's start whose host is not looked for yet (the
-    /// registry could not be read): nothing can be done to it until it is.
+    /// A session restored at the daemon's start whose host is not looked for yet (its
+    /// registration could not be read): it can be ended (the end reaches the host once it is
+    /// found, as for a host that is reconnecting), and nothing else can be done to it until it
+    /// is.
     pub fn await_host(&mut self, id: KernelSessionId) {
         if let Some(kernel) = self.kernel_mut(id)
             && kernel.phase == HostPhase::Connecting
@@ -352,7 +354,7 @@ impl Notebook {
         })
     }
 
-    /// Whether the session waits for the registry of session hosts to be read: nothing can be
+    /// Whether the session waits for its registration to be read: nothing but its end can be
     /// done to it until then.
     #[must_use]
     pub fn waits_for_host(&self, kernel: KernelSessionId) -> bool {
@@ -571,7 +573,8 @@ impl Notebook {
 
     /// `end_kernel` (spec §3.10, §6.7): asks the kernel to end gracefully, then forcibly after
     /// [`super::Tunables::end_step`]. Ending a kernel that has ended already changes nothing.
-    /// The end is recorded before the host is told.
+    /// The end is recorded before the host is told; a host that is not connected (it is
+    /// reconnecting, or waits to be found after the daemon's start) is told once it is.
     pub fn end_kernel(&mut self, id: KernelSessionId, now: Now) -> Result<Plan, RemoteError> {
         let end = self.prepare_end(id)?;
         let mut plan = Plan::default();
@@ -601,9 +604,8 @@ impl Notebook {
         ) {
             return Ok(PreparedEnd::Nothing);
         }
-        if kernel.phase == HostPhase::Waiting {
-            return Err(unreconnected());
-        }
+        // A session waiting for its registration to be read is ended like a reconnecting one:
+        // the end is recorded now and its host is told once it is found (M2-07).
         let mut session = kernel.session.clone();
         if kernel.phase == HostPhase::Deferred {
             // A restart's successor that never started is dropped: it was never stored.

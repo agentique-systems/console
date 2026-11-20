@@ -135,7 +135,7 @@ fn a_host_runs_a_raw_kernel_and_exits_once_everything_is_acknowledged() {
         // The host registers once it listens; discovery connects to it and leaves it serving.
         let deadline = Instant::now() + STEP;
         let registered = loop {
-            let found = consoled::hosts::discover(&registry).await.unwrap();
+            let found = consoled::hosts::discover(&registry).await.unwrap().found;
             if !found.is_empty() || Instant::now() > deadline {
                 break found;
             }
@@ -229,7 +229,7 @@ fn only_an_accepted_daemon_takes_the_host_from_the_connected_one() {
         daemon.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.unwrap();
         daemon.conn.send(&HostCommand::WatchScreen { run, watch: true }).await.unwrap();
 
-        let found = consoled::hosts::discover(&registry).await.unwrap();
+        let found = consoled::hosts::discover(&registry).await.unwrap().found;
         assert_eq!(found.len(), 1, "{found:?}");
         let endpoint = console_platform::ipc::HostEndpoint::new(kernel_session);
         let silent = console_platform::ipc::connect_host(&endpoint).await.unwrap();
