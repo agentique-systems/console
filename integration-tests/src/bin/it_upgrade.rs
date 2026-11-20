@@ -7,7 +7,8 @@
 //!   line a daemon starts its session host with, `consoled::hosts::HostCommandLine`) — the
 //!   session host of the build before this one: it speaks host protocol 1.0 only, one minor
 //!   below this build's hosts. Installed as `console-host` in a build directory, it is what
-//!   that build's daemon starts. It serves Full-level launches and plays the kernel itself:
+//!   that build's daemon starts, and like any session host it holds that build in use while it
+//!   runs (`console_platform::builds`). It serves Full-level launches and plays the kernel itself:
 //!   `kernel_hello`, and for every `submit_run` the run's start, one line `ran: <text>`, and its
 //!   end with status 0. It keeps every reliable message until a daemon has acknowledged it and
 //!   resends the rest to the next daemon (`docs/protocols/host.md` "Reliability"), sends output
@@ -193,9 +194,9 @@ struct OldHost {
     channel: Channel,
     kernel_session: KernelSessionId,
     launched: bool,
-    /// The run handed to the kernel last, and whether it is still in progress.
+    /// The run handed to the kernel last. Runs end as they start: none is ever in progress
+    /// between two messages of a daemon.
     last_run: Option<RunId>,
-    in_progress: bool,
     /// The sequence number of the session's last reliable message, once queued.
     exit_seq: Option<u64>,
     /// The session ended before it was launched: nothing to acknowledge.
@@ -213,7 +214,6 @@ impl OldHost {
             kernel_session,
             launched: false,
             last_run: None,
-            in_progress: false,
             exit_seq: None,
             abandoned: false,
             next_seq: 1,
@@ -233,7 +233,7 @@ impl OldHost {
             launched: self.launched,
             next_seq: self.next_seq,
             size: TerminalSize::clamped(80, 24),
-            run: self.last_run.filter(|_| self.in_progress),
+            run: None,
             last_input_seq: self.last_input_seq,
         }
     }
@@ -356,7 +356,6 @@ impl OldHost {
                     if !self.launched {
                         self.abandoned = true;
                     } else if self.exit_seq.is_none() {
-                        self.in_progress = false;
                         self.push(&HostEvent::KernelExited {
                             exit: KernelExit::Code(0),
                             at: now(),
