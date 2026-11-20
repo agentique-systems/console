@@ -97,10 +97,31 @@ fn idle(follower: &Follower, kernel: console_domain::ids::KernelSessionId) -> bo
     })
 }
 
+/// Puts the pinned ConPTY pair beside the daemon and the host, where an optimised build looks
+/// for it (spec §13.2), as an installation would.
+fn install_pinned_conpty() {
+    use console_pty::pin;
+    let (Some(files), Some(root), Ok(exe)) =
+        (pin::for_host(), pin::dev_cache_root(), std::env::current_exe())
+    else {
+        return;
+    };
+    let Some(install_dir) = exe.parent().and_then(|deps| deps.parent()) else { return };
+    let (from, to) = (pin::dir_under(&root, files), pin::dir_under(install_dir, files));
+    let Ok(entries) = std::fs::read_dir(&from) else { return };
+    if std::fs::create_dir_all(&to).is_err() {
+        return;
+    }
+    for entry in entries.flatten() {
+        let _ = std::fs::copy(entry.path(), to.join(entry.file_name()));
+    }
+}
+
 fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
     let launch =
         launch_of(shell.profile).ok_or_else(|| format!("{} is not available", shell.name))?;
     let level = launch.level;
+    install_pinned_conpty();
     let slow = slowdown(shell.metric);
     let mut harness = DaemonHarness::without_daemon("m05e2e").map_err(|e| format!("{e:#}"))?;
     let hosts = HostsGuard::new(&harness);

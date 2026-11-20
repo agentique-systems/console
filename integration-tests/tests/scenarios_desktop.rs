@@ -52,6 +52,16 @@ mod real {
     /// The only account the run takes place under: the standard user of the EC2 builders.
     const DESKTOP_USER: &str = "console-runner";
 
+    /// Ends the script this test started when dropped.
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     /// Stops the daemon of this run's channel when dropped: on every way out of the test.
     struct StopDaemon(Channel);
 
@@ -109,7 +119,18 @@ mod real {
             std::thread::sleep(Duration::from_millis(200));
         }
         let options = ClientOptions::new(channel.clone(), ClientKind::Cli);
-        let client = Client::connect(&options).expect("the window's daemon");
+        // The window starts its daemon after it is up.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let client = loop {
+            match Client::connect(&options) {
+                Ok(client) => break client,
+                Err(error) if std::time::Instant::now() < deadline => {
+                    let _ = error;
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Err(error) => panic!("the window's daemon: {error}"),
+            }
+        };
         let list = Request::ListSurfaces(console_protocol::client::pb::ListSurfaces {
             after: Vec::new(),
             limit: 0,
@@ -178,11 +199,12 @@ mod real {
             .env("M111_PROFILE", profile)
             .spawn()
             .expect("powershell.exe starts");
-        let mut child = child;
+        // A failure below must not leave the script running: it ends with this guard.
+        let mut child = KillOnDrop(child);
         if git_bash {
             start_kernel_when_window_is_up(&out, &channel);
         }
-        let status = child.wait().expect("the script ends");
+        let status = child.0.wait().expect("the script ends");
         drop(daemon);
         let results = std::fs::read_to_string(out.join(results_name)).unwrap_or_default();
         println!("results ({}):\n{results}", out.display());

@@ -1021,6 +1021,7 @@ dependencies = [
  "console-integration-tests",
  "console-platform",
  "console-protocol",
+ "console-pty",
  "consoled",
  "proptest",
  "prost",

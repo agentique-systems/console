@@ -26,47 +26,36 @@ if (-not ($Exe -and $Channel -and $DataDir -and $Out -and $BuildProfile)) { [Con
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-Add-Type -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class Probe {
   [DllImport("kernel32.dll")] static extern bool QueryPerformanceCounter(out long c);
   [DllImport("kernel32.dll")] static extern bool QueryPerformanceFrequency(out long f);
-  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
-  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
-  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
-  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
-  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
-  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
-  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
-  [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr d, int x, int y, int w, int h, IntPtr s, int sx, int sy, uint rop);
-  [StructLayout(LayoutKind.Sequential)] struct BIH { public int size; public int w; public int h; public short planes; public short bits; public int comp; public int img; public int xp; public int yp; public int used; public int imp; }
-  [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr dc, IntPtr bmp, uint start, uint lines, byte[] bits, ref BIH bi, uint usage);
-
-  static long freq; static IntPtr screen, mem, bmp, old; static int cw, ch; static byte[] buf;
+  static long freq; static int cw, ch;
+  static System.Drawing.Bitmap gb; static System.Drawing.Graphics gg;
   public static void Open(int w, int h) {
     QueryPerformanceFrequency(out freq);
-    screen = GetDC(IntPtr.Zero); mem = CreateCompatibleDC(screen);
-    bmp = CreateCompatibleBitmap(screen, w, h); old = SelectObject(mem, bmp);
-    cw = w; ch = h; buf = new byte[w * h * 4];
+    gb = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+    gg = System.Drawing.Graphics.FromImage(gb);
+    cw = w; ch = h;
   }
-  public static void Close() { DeleteObject(bmp); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screen); }
+  public static void Close() { gg.Dispose(); gb.Dispose(); }
+  // Copies the rectangle at (x, y) of the composed desktop.
   public static byte[] Grab(int x, int y) {
-    BitBlt(mem, 0, 0, cw, ch, screen, x, y, 0x00CC0020);
-    BIH bi = new BIH(); bi.size = 40; bi.w = cw; bi.h = -ch; bi.planes = 1; bi.bits = 32;
+    gg.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(cw, ch));
+    System.Drawing.Imaging.BitmapData bd = gb.LockBits(new System.Drawing.Rectangle(0, 0, cw, ch),
+      System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
     byte[] data = new byte[cw * ch * 4];
-    // GetDIBits needs the bitmap out of every device context.
-    SelectObject(mem, old);
-    GetDIBits(mem, bmp, 0, (uint)ch, data, ref bi, 0);
-    SelectObject(mem, bmp);
+    Marshal.Copy(bd.Scan0, data, 0, data.Length);
+    gb.UnlockBits(bd);
     return data;
-  }
-  public static int Diff(byte[] a, byte[] b) {
+  }  public static int Diff(byte[] a, byte[] b) {
     int n = 0;
     for (int i = 0; i < a.Length; i += 4)
       if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) n++;
