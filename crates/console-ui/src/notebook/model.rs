@@ -50,6 +50,25 @@ use crate::terminal::used_rows;
 /// exactly (`console-document-view`, "Units").
 pub const UNITS_PER_PX: u64 = 64;
 
+/// How often a stream whose fetch failed or came back empty is asked again at the same size
+/// *(tunable)*, each time after the pane's retry delay; then not until the stream changes.
+///
+/// The daemon may announce that a run's output grew a moment before it can serve the lines
+/// (they are being flushed, spec §10.2), and a run that has finished does not grow again: a
+/// failure that were never retried would leave those rows blank for good.
+pub const MAX_FETCH_RETRIES: u32 = 5;
+
+/// A stream whose last fetch failed or came back empty (spec §7.4 kind 2).
+#[derive(Debug, Clone, Copy)]
+struct FetchFailure {
+    /// The stream's size when it failed.
+    size: OutputSize,
+    /// Retries made at this size.
+    retries: u32,
+    /// Not asked again until [`NotebookModel::retry_fetches`] lets it, or the size changes.
+    held: bool,
+}
+
 /// Logical pixels as layout units, rounded; nothing below zero.
 #[must_use]
 pub fn units(px: f32) -> u64 {
@@ -194,9 +213,9 @@ pub struct NotebookModel {
     expanded: BTreeSet<CellId>,
     /// Cells the document view was given a live screen's rows for.
     live_cells: BTreeSet<CellId>,
-    /// Streams whose last fetch failed or came back empty, at the size they had then: not
-    /// asked again until the stream changes.
-    failed: HashMap<OutputSource, OutputSize>,
+    /// Streams whose last fetch failed or came back empty, at the size they had then: held
+    /// until a retry is due ([`MAX_FETCH_RETRIES`]) or the stream changes.
+    failed: HashMap<OutputSource, FetchFailure>,
     /// `None` while there is no connection.
     asked: Option<Asked>,
     /// Runs that started since [`Self::take_started`] was last called, in order.
@@ -355,10 +374,7 @@ impl NotebookModel {
                 // A failed subscription is not asked for again on this connection; a stream
                 // whose fetch failed is not asked again until it changes.
                 if let RequestKind::Fetch { source, first_line } = request {
-                    self.view.fetch_failed(source, first_line);
-                    if let Some(size) = self.size_of(source) {
-                        self.failed.insert(source, size);
-                    }
+                    self.fetch_failed(source, first_line);
                 }
             }
         }
@@ -452,15 +468,47 @@ impl NotebookModel {
     fn store_lines(&mut self, fetched: OutputLines) {
         let OutputLines { source, first_line, lines, size: _ } = fetched;
         if lines.is_empty() {
-            // Nothing from there: not asked again until the stream changes, so that a stream
-            // whose lines were removed meanwhile is not asked for in a loop.
-            self.view.fetch_failed(source, first_line);
-            if let Some(size) = self.size_of(source) {
-                self.failed.insert(source, size);
-            }
+            // Nothing from there: held, so that a stream whose lines were removed meanwhile is
+            // not asked for in a loop; retried a few times, in case they were not there yet.
+            self.fetch_failed(source, first_line);
             return;
         }
+        self.failed.remove(&source);
         self.view.receive_lines(source, first_line, lines);
+    }
+
+    /// A fetch of `source` failed, came back empty, or could not be sent: the range is not in
+    /// flight any more, and the stream is held at its size until a retry is due.
+    pub fn fetch_failed(&mut self, source: OutputSource, first_line: u64) {
+        self.view.fetch_failed(source, first_line);
+        let Some(size) = self.size_of(source) else { return };
+        let retries = self
+            .failed
+            .get(&source)
+            .filter(|failure| failure.size == size)
+            .map_or(0, |f| f.retries);
+        self.failed.insert(source, FetchFailure { size, retries, held: true });
+    }
+
+    /// Whether a held stream may still be retried: the pane then calls
+    /// [`Self::retry_fetches`] after its retry delay.
+    #[must_use]
+    pub fn fetch_retry_pending(&self) -> bool {
+        self.failed.values().any(|failure| failure.held && failure.retries < MAX_FETCH_RETRIES)
+    }
+
+    /// Lets the next frame ask again for every held stream that has retries left. Returns
+    /// whether any was let go.
+    pub fn retry_fetches(&mut self) -> bool {
+        let mut any = false;
+        for failure in self.failed.values_mut() {
+            if failure.held && failure.retries < MAX_FETCH_RETRIES {
+                failure.held = false;
+                failure.retries += 1;
+                any = true;
+            }
+        }
+        any
     }
 
     /// The document and live-screen subscriptions to ask for now.
@@ -729,17 +777,22 @@ impl NotebookModel {
         };
         let mut requests = Vec::new();
         for fetch in frame.fetch {
-            let failed = self
-                .failed
-                .get(&fetch.source)
-                .is_some_and(|size| self.size_of(fetch.source).as_ref() == Some(size));
-            if failed || self.asked.is_none() {
-                // Not asked: the stream failed at this size, or there is no connection. Not in
-                // flight either, so that a later frame may ask.
+            let size = self.size_of(fetch.source);
+            let held = match self.failed.get(&fetch.source).copied() {
+                Some(failure) if Some(failure.size) == size => failure.held,
+                // The stream changed since it failed: it is asked afresh.
+                Some(_) => {
+                    self.failed.remove(&fetch.source);
+                    false
+                }
+                None => false,
+            };
+            if held || self.asked.is_none() {
+                // Not asked: the stream is held at this size, or there is no connection. Not
+                // in flight either, so that a later frame may ask.
                 self.view.fetch_failed(fetch.source, fetch.first_line);
                 continue;
             }
-            self.failed.remove(&fetch.source);
             requests.push(DaemonRequest::Fetch {
                 source: fetch.source,
                 first_line: fetch.first_line,

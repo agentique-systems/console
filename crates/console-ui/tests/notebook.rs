@@ -75,6 +75,9 @@ struct State {
     draft: String,
     /// Commands submitted earlier, newest first.
     history: Vec<String>,
+    /// How many of the next fetches are answered with no lines (the daemon has not flushed
+    /// them yet).
+    empty_fetches: usize,
 }
 
 #[derive(Clone)]
@@ -123,6 +126,7 @@ impl Daemon {
             pane: PaneId::new(),
             draft: String::new(),
             history: Vec::new(),
+            empty_fetches: 0,
         })))
     }
 
@@ -176,7 +180,11 @@ impl Daemon {
                         });
                     }
                     DaemonRequest::Fetch { source, first_line, max_lines } => {
-                        let lines = state.lines.get(source).cloned().unwrap_or_default();
+                        let mut lines = state.lines.get(source).cloned().unwrap_or_default();
+                        if state.empty_fetches > 0 {
+                            state.empty_fetches -= 1;
+                            lines.clear();
+                        }
                         let start = (*first_line as usize).min(lines.len());
                         let end = (start + *max_lines as usize).min(lines.len());
                         answers.push(DaemonEvent::Lines(OutputLines {
@@ -857,4 +865,39 @@ fn completion_and_history_come_from_the_daemon(cx: &mut TestAppContext) {
     settle(&mut cx, &daemon);
     assert!(daemon.received().iter().any(|r| matches!(r, DaemonRequest::QueryHistory { .. })));
     assert_eq!(editor_text(&pane, &mut cx), "cargo build");
+}
+
+/// Spec §8.5, Scenario A: the daemon announced the lines of a finished run a moment before it
+/// could serve them. The pane asks again after its retry delay, so the cell's output is not left
+/// with blank rows (on screen and for UI Automation).
+#[gpui::test]
+fn lines_that_were_not_there_yet_are_asked_for_again(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (cell, run) = daemon.command("git status", &["On branch master", "", "No commits yet"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    daemon.lock().empty_fetches = 1;
+    let (_window, mut cx) = open(cx, &daemon);
+    let fetches = |daemon: &Daemon| {
+        daemon.received().iter().filter(|r| matches!(r, DaemonRequest::Fetch { .. })).count()
+    };
+    assert_eq!(fetches(&daemon), 1, "the first answer came back empty");
+
+    cx.executor()
+        .advance_clock(console_ui::notebook::FETCH_RETRY_DELAY + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(fetches(&daemon), 2, "asked again once the retry is due");
+    assert!(daemon.received().contains(&DaemonRequest::Fetch {
+        source: OutputSource::Run(run),
+        first_line: 0,
+        max_lines: 3
+    }));
+    painted(&mut cx, output_id(cell, 0));
+    // Nothing more is asked: the lines are cached.
+    cx.executor().advance_clock(console_ui::notebook::FETCH_RETRY_DELAY * 4);
+    settle(&mut cx, &daemon);
+    assert_eq!(fetches(&daemon), 2);
 }

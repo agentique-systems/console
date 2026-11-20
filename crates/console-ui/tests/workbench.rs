@@ -845,6 +845,7 @@ fn a_restarted_window_shows_its_cached_layout_before_the_daemon_answers(app: &mu
     assert_eq!(shown(window, &cx).panes, panes);
     assert!(editor_focused(window, &mut cx, panes[1]), "the focused pane comes back");
     painted(&mut cx, pane_node_id(panes[0]));
+    let cached_first = pane_entity(window, &cx, panes[0]);
     painted(&mut cx, pane_id::HEADER.to_owned());
 
     // Then the daemon: the same layout, now live.
@@ -853,6 +854,10 @@ fn a_restarted_window_shows_its_cached_layout_before_the_daemon_answers(app: &mu
     settle(&mut cx, &daemon);
     assert_eq!(shown(window, &cx).panes, panes);
     assert!(window.read_with(&cx, |root, _| !root.workbench().from_cache()).unwrap());
+    // The reconcile keeps the panes' elements, and so their ids for assistive technology.
+    assert_eq!(pane_entity(window, &cx, panes[0]), cached_first);
+    painted(&mut cx, pane_node_id(panes[0]));
+    painted(&mut cx, pane_node_id(panes[1]));
 }
 
 fn cache_written(dir: &Path) -> bool {

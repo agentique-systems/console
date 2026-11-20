@@ -16,7 +16,13 @@
 //! * **Only what is visible is built** (spec §8.2 "Virtualization"): the cells the viewport
 //!   shows, plus a margin, and inside a tall cell only its visible output rows.
 //! * **Finished output** is painted on the terminal grid in the terminal font, wrapped at the
-//!   pane's width (spec §3.8).
+//!   pane's width (spec §3.8). Each stretch of output rows is one accessibility node
+//!   (`console.cell.<id>.output.<n>`, spec §8.5) whose value is the text of all its rows in the
+//!   frame (the visible ones and a viewport's margin), rebuilt every frame, bounded to 500 rows
+//!   and 64 KiB ([`region_text`](crate::terminal::region_text)). A row whose line is not
+//!   fetched yet is blank until it arrives; a fetch that came back empty or failed is asked
+//!   again after [`FETCH_RETRY_DELAY`] ([`MAX_FETCH_RETRIES`](super::MAX_FETCH_RETRIES) times
+//!   at one size), so a finished run's output is not left blank.
 //! * **A live screen** is painted at the terminal's size (spec §7.6): in a narrower pane it is
 //!   clipped, in a wider one it is letterboxed, and its box shows how large the terminal is.
 //! * **The terminal size this pane wants** follows from the pane's size and the terminal font
@@ -68,7 +74,7 @@ use console_domain::time::Timestamp;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
     Font, FontWeight, IntoElement, Pixels, PromptLevel, Render, Role, ScrollEvent, SharedString,
-    Size, Stateful, Subscription, Window, canvas, div, point, prelude::*, px, rgb, size,
+    Size, Stateful, Subscription, Task, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 
 use super::model::{CellView, FrameCell, Geometry, LiveScreen, NotebookModel, px_of, units};
@@ -108,6 +114,10 @@ pub mod pane_id {
 /// How long after the last change the pane's state (the input editor's text as its draft, the
 /// scroll position) is saved *(tunable)*.
 pub const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// How long a pane waits before it asks again for output lines whose fetch failed or came back
+/// empty *(tunable)*; see [`MAX_FETCH_RETRIES`](super::MAX_FETCH_RETRIES).
+pub const FETCH_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// The id of a placed pane's own node: its element id, accessibility id, and debug selector.
 #[must_use]
@@ -353,6 +363,8 @@ pub struct NotebookPane {
     terminal_size: Option<TerminalSize>,
     shown: PaneText,
     renders: u64,
+    /// The timer that lets held output streams be asked again.
+    fetch_retry: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -403,6 +415,7 @@ impl NotebookPane {
             terminal_size: None,
             shown: PaneText::default(),
             renders: 0,
+            fetch_retry: None,
             _subscriptions: subscriptions,
         }
     }
@@ -518,6 +531,7 @@ impl NotebookPane {
     ) {
         self.apply(event, window, cx);
         self.after_change(window, cx);
+        self.schedule_fetch_retry(cx);
         cx.notify();
     }
 
@@ -858,13 +872,37 @@ impl NotebookPane {
         });
     }
 
-    fn send(&self, requests: Vec<DaemonRequest>) {
-        let Some(sender) = &self.requests else { return };
+    /// Queues requests for the daemon. A fetch that cannot be queued is not left in flight:
+    /// a later frame asks for its lines again.
+    fn send(&mut self, requests: Vec<DaemonRequest>) {
+        let Some(sender) = self.requests.clone() else { return };
         for request in requests {
             if let Err(error) = sender.try_send(request) {
                 tracing::debug!(%error, "a request could not be queued for the daemon");
+                if let DaemonRequest::Fetch { source, first_line, .. } = error.into_inner() {
+                    self.model.fetch_failed(source, first_line);
+                }
             }
         }
+    }
+
+    /// Lets the model ask again for held streams after [`FETCH_RETRY_DELAY`], while it has
+    /// retries left ([`MAX_FETCH_RETRIES`](super::MAX_FETCH_RETRIES)). One timer at a time; none
+    /// while nothing is held, so an idle pane wakes nothing (spec §1.5 M-09).
+    fn schedule_fetch_retry(&mut self, cx: &mut Context<Self>) {
+        if self.fetch_retry.is_some() || !self.model.fetch_retry_pending() {
+            return;
+        }
+        self.fetch_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FETCH_RETRY_DELAY).await;
+            this.update(cx, |pane, cx| {
+                pane.fetch_retry = None;
+                if pane.model.retry_fetches() {
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn on_cell_action(&mut self, cell: CellId, action: CellAction, cx: &mut Context<Self>) {
@@ -974,6 +1012,7 @@ impl Render for NotebookPane {
         let frame =
             if full_screen.is_none() { self.model.frame(overdraw) } else { Default::default() };
         self.send(frame.requests);
+        self.schedule_fetch_retry(cx);
         let outputs: Vec<Vec<OutputRow>> = frame
             .cells
             .iter()

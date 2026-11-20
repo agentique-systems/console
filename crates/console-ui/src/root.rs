@@ -235,6 +235,8 @@ pub struct RootView {
     cache_task: Option<Task<()>>,
     shown: ShellText,
     renders: u64,
+    /// Shows the cached workbench once the window is up.
+    _restore: Option<Task<()>>,
     _messages: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -274,10 +276,24 @@ impl RootView {
                 }
             })
         });
-        let mut workbench = Workbench::new();
-        if let Some((state, selection)) = cache_dir.as_deref().and_then(cache::load) {
-            workbench.restore_cached(state, selection);
-        }
+        // The cache is read and shown right after the window is up, not while it opens: a
+        // window is visible but answers no message while it is being built, and UI Automation
+        // gives up on a window that does not answer (spec §8.5). The connection may be faster;
+        // then the daemon's workbench wins and the cache is not shown at all.
+        let restore = cache_dir.clone().map(|dir| {
+            cx.spawn_in(window, async move |this, cx| {
+                let cached = cx.background_executor().spawn(async move { cache::load(&dir) }).await;
+                let Some((state, selection)) = cached else { return };
+                this.update_in(cx, |root, window, cx| {
+                    root.workbench.restore_cached(state, selection);
+                    root.cached = root.workbench.revision();
+                    root.after_change(window, cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
+        let workbench = Workbench::new();
         let cached = workbench.revision();
         let mut root = Self {
             channel,
@@ -304,6 +320,7 @@ impl RootView {
             cache_task: None,
             shown: ShellText::default(),
             renders: 0,
+            _restore: restore,
             _messages: listener,
             _subscriptions: subscriptions,
         };

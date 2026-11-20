@@ -389,6 +389,62 @@ fn a_failed_fetch_is_not_repeated_until_the_stream_changes() {
     assert!(fetches(&model.frame(0).requests).is_empty());
 }
 
+/// The daemon announced lines it could not serve yet (a flush in progress) and the run then
+/// finished: the stream does not change again, so the lines are asked for again a few times,
+/// each when the pane's retry delay has passed, and then left alone.
+#[test]
+fn an_empty_answer_is_retried_a_bounded_number_of_times() {
+    let mut daemon = Daemon::new();
+    let (_cell, run, _) = daemon.submit("git status");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 9)));
+    model.apply(DaemonEvent::Delta(daemon.finish(run, RunStatus::Succeeded)));
+    let source = OutputSource::Run(run);
+    let empty = || {
+        DaemonEvent::Lines(OutputLines {
+            source,
+            first_line: 0,
+            lines: Vec::new(),
+            size: OutputSize::default(),
+        })
+    };
+    assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 9)]);
+    assert!(!model.fetch_retry_pending());
+    model.apply(empty());
+    assert!(fetches(&model.frame(0).requests).is_empty(), "held until the retry is due");
+    for _ in 0..MAX_FETCH_RETRIES {
+        assert!(model.fetch_retry_pending());
+        assert!(model.retry_fetches());
+        assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 9)], "asked again");
+        model.apply(empty());
+    }
+    assert!(!model.fetch_retry_pending(), "the retries are used up");
+    assert!(!model.retry_fetches());
+    assert!(fetches(&model.frame(0).requests).is_empty());
+
+    // Lines that do come (a later look, say after a reconnect) clear the hold.
+    model.apply(lines(source, 0, 9));
+    assert!(!model.fetch_retry_pending());
+    assert!(fetches(&model.frame(0).requests).is_empty(), "all nine are cached");
+}
+
+/// A fetch that could not even be queued is not left in flight.
+#[test]
+fn a_fetch_that_was_not_sent_is_asked_for_again() {
+    let mut daemon = Daemon::new();
+    let (_cell, run, _) = daemon.submit("ls");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 3)));
+    let source = OutputSource::Run(run);
+    assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 3)]);
+    assert!(fetches(&model.frame(0).requests).is_empty(), "in flight");
+    model.fetch_failed(source, 0);
+    assert!(model.retry_fetches());
+    assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 3)]);
+}
+
 #[test]
 fn a_delta_that_does_not_apply_subscribes_again() {
     let mut daemon = Daemon::new();

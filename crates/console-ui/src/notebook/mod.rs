@@ -16,12 +16,13 @@ mod pane;
 mod text;
 
 pub use model::{
-    CellView, FrameCell, Geometry, LiveScreen, NotebookModel, PaneFrame, UNITS_PER_PX, px_of, units,
+    CellView, FrameCell, Geometry, LiveScreen, MAX_FETCH_RETRIES, NotebookModel, PaneFrame,
+    UNITS_PER_PX, px_of, units,
 };
 pub use pane::{
-    DRAFT_SAVE_DELAY, NotebookPane, PaneAction, PaneChrome, PaneEvent, PaneText, cell_id,
-    editor_request_id, editor_request_tag, live_screen_id, output_id, pane_action_id, pane_id,
-    pane_node_id,
+    DRAFT_SAVE_DELAY, FETCH_RETRY_DELAY, NotebookPane, PaneAction, PaneChrome, PaneEvent, PaneText,
+    cell_id, editor_request_id, editor_request_tag, live_screen_id, output_id, pane_action_id,
+    pane_id, pane_node_id,
 };
 pub use text::{
     LIVE_TITLE_MAX_COLS, NO_SURFACE, PANE_CWD_MAX_COLS, TITLE_MAX_COLS, editor_prompt,
