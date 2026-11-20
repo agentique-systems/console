@@ -115,8 +115,10 @@ end to end it is 29–30 MB/s. M-08's 50 MB/s needs the fixed cost of a commit t
 10 ms or commits to carry more than the 1 MB window allows (see the M2-06 report: proposals).
 The session host alone is at 47–48 MB/s (emulator, line conversion, framing).
 
-Baselines: `benchmarks/baselines/windows/M-08.*.json` are run 3's (state `quiet`); the six
-metrics are informational until three runs give their spread (`NOT_GATED`).
+Baselines: none stored. Run 3's M-08 baselines were removed at integration: committed baselines
+must all come from one commit (`compare_cli`), and M-08 runs alone (`--metric M-08`). They come
+back with the next full `--save-baseline` once M2-11 is measured; until then the six metrics are
+informational (`NOT_GATED`).
 
 ### M2-11: credit on write, chunks appended in place (ADR-114) — measurement pending
 
