@@ -600,6 +600,31 @@ impl<'s> Txn<'s> {
         Ok(())
     }
 
+    /// Marks a surface as being deleted (spec §3.10 "Delete surface"): it goes once its kernels
+    /// have ended, also after a restart of the daemon ([`Store::deleting_surfaces`]). Marking it
+    /// again changes nothing; the mark goes with the surface ([`Txn::delete_surface`]).
+    ///
+    /// [`Store::deleting_surfaces`]: crate::Store::deleting_surfaces
+    pub fn mark_surface_deleting(&mut self, surface: SurfaceId) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.mark_surface_deleting_op(surface))
+    }
+
+    fn mark_surface_deleting_op(&mut self, surface: SurfaceId) -> Result<(), StoreError> {
+        let exists = self
+            .tx
+            .prepare_cached("SELECT 1 FROM surfaces WHERE id = ?1")?
+            .query_row([surface.to_bytes()], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(StoreError::not_found("surface", surface));
+        }
+        self.tx
+            .prepare_cached("INSERT OR IGNORE INTO surface_deletions (surface) VALUES (?1)")?
+            .execute([surface.to_bytes()])?;
+        Ok(())
+    }
+
     /// Stores a new kernel session record (spec §6.6). It must belong to a stored surface; a
     /// surface has at most one live kernel session ([`StoreError::Constraint`] otherwise).
     pub fn insert_kernel_session(

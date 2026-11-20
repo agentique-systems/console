@@ -113,12 +113,14 @@ impl Hub {
         }
     }
 
-    /// The host task of `kernel` ended.
+    /// The host task of `kernel` ended. A surface deletion that waited for it is carried out
+    /// at the next serving tick, asked for now (`super::workbench`).
     pub fn host_task_ended(&mut self, kernel: KernelSessionId) {
         if let Some(core) = self.core.as_mut() {
             core.hosts.remove(&kernel);
             core.notebook.host_task_ended(kernel);
         }
+        self.arm_workbench();
         self.after_kernel_change();
     }
 
@@ -142,6 +144,8 @@ impl Hub {
         permit: Permit,
     ) {
         self.plan_with(permit, |notebook, now| notebook.lost_at_start(record, boot, now));
+        // A surface deletion that waited for this session goes at the next tick.
+        self.arm_workbench();
     }
 
     /// Starts the host task that reconnects to the running host of a kernel session restored

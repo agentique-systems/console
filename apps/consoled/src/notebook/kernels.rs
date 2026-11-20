@@ -94,6 +94,30 @@ enum EndStep {
     GiveUp,
 }
 
+/// The end of a kernel, checked and computed, not carried out yet
+/// ([`Notebook::prepare_ends`], [`Notebook::carry_out_ends`]).
+#[derive(Debug)]
+pub(super) enum PreparedEnd {
+    /// It is ending or has ended already: nothing to do.
+    Nothing,
+    /// A restart's successor that never started: dropped, with this final state.
+    Drop {
+        /// The successor.
+        id: KernelSessionId,
+        /// Its state machine, failed.
+        session: KernelSession,
+    },
+    /// Ended: its state machine with the end requested; its host is told when `connected`.
+    End {
+        /// The kernel session.
+        id: KernelSessionId,
+        /// Its state machine, ending.
+        session: KernelSession,
+        /// Whether its host is connected (else the end goes out when it connects).
+        connected: bool,
+    },
+}
+
 /// Why a kernel session's host could not be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostFailure {
@@ -352,6 +376,9 @@ impl Notebook {
         now: Now,
     ) -> Result<(KernelSessionInfo, Plan), RemoteError> {
         let current = self.surfaces.get(&surface).ok_or_else(|| not_found("surface"))?.kernel;
+        if self.deleting.contains(&surface) {
+            return Err(busy("the surface is being deleted"));
+        }
         if let Some(current) = current
             && self.kernels.get(&current).is_some_and(KernelEntry::is_live)
         {
@@ -475,6 +502,9 @@ impl Notebook {
         now: Now,
     ) -> Result<(KernelSessionInfo, Plan), RemoteError> {
         let current = self.surfaces.get(&surface).ok_or_else(|| not_found("surface"))?.kernel;
+        if self.deleting.contains(&surface) {
+            return Err(busy("the surface is being deleted"));
+        }
         let live = current.filter(|id| self.kernels.get(id).is_some_and(KernelEntry::is_live));
         let Some(current) = live else {
             return self.start_kernel(surface, size, None, now);
@@ -514,12 +544,25 @@ impl Notebook {
     /// [`super::Tunables::end_step`]. Ending a kernel that has ended already changes nothing.
     /// The end is recorded before the host is told.
     pub fn end_kernel(&mut self, id: KernelSessionId, now: Now) -> Result<Plan, RemoteError> {
+        let end = self.prepare_end(id)?;
         let mut plan = Plan::default();
-        let step = self.tunables.end_step;
-        let Some(kernel) = self.kernel_mut(id) else {
+        let mut effects = Vec::new();
+        self.carry_out_ends(vec![end], &mut plan, &mut effects, now);
+        for effect in effects {
+            plan.effect(effect);
+        }
+        Ok(plan)
+    }
+
+    /// The end of `id`, checked against its state and computed on a copy of its state machine:
+    /// nothing changes here, and [`Notebook::carry_out_ends`] cannot fail. `BUSY` for a session
+    /// this daemon cannot end yet (its host is from before the daemon's start and not
+    /// reconnected), `NOT_FOUND` for an unknown one.
+    fn prepare_end(&self, id: KernelSessionId) -> Result<PreparedEnd, RemoteError> {
+        let Some(kernel) = self.kernel(id) else {
             return match self.kernels.get(&id) {
                 Some(entry) if entry.is_live() => Err(unreconnected()),
-                Some(_) => Ok(plan),
+                Some(_) => Ok(PreparedEnd::Nothing),
                 None => Err(not_found("kernel session")),
             };
         };
@@ -527,36 +570,79 @@ impl Notebook {
             kernel.session.state(),
             KernelState::Starting | KernelState::Idle | KernelState::Busy(_)
         ) {
-            return Ok(plan);
+            return Ok(PreparedEnd::Nothing);
         }
         if kernel.phase == HostPhase::Waiting {
             return Err(unreconnected());
         }
+        let mut session = kernel.session.clone();
         if kernel.phase == HostPhase::Deferred {
             // A restart's successor that never started is dropped: it was never stored.
-            kernel
-                .session
-                .apply(KernelEvent::SpawnFailed(FailureReason::Other))
-                .map_err(internal)?;
-            let info = kernel.session.info();
-            self.kernels.remove(&id);
-            self.unlink_successor(id);
-            self.publish_kernel(info);
-            return Ok(plan);
+            session.apply(KernelEvent::SpawnFailed(FailureReason::Other)).map_err(internal)?;
+            return Ok(PreparedEnd::Drop { id, session });
         }
-        kernel.session.apply(KernelEvent::EndRequested).map_err(internal)?;
-        let connected = kernel.phase == HostPhase::Connected;
-        if connected {
-            kernel.ending = Some((EndStep::Kill, now.mono + step));
+        session.apply(KernelEvent::EndRequested).map_err(internal)?;
+        Ok(PreparedEnd::End { id, session, connected: kernel.phase == HostPhase::Connected })
+    }
+
+    /// The ends of `kernels` that a lifecycle action ends because the user chose them (spec
+    /// §3.10 "Close view", "Delete workspace", "Delete surface"), every one checked before
+    /// anything changes ([`Notebook::prepare_end`]). A restart that waits for one of them is
+    /// called off: its successor, never stored, is dropped first, so the end can never start it.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal; nothing changed then.
+    pub(super) fn prepare_ends(
+        &self,
+        kernels: &[KernelSessionId],
+    ) -> Result<Vec<PreparedEnd>, RemoteError> {
+        let mut ends = Vec::new();
+        for id in kernels {
+            if let Some(successor) = self.kernel(*id).and_then(|kernel| kernel.successor) {
+                ends.push(self.prepare_end(successor)?);
+            }
+            ends.push(self.prepare_end(*id)?);
         }
-        self.write_kernel(&mut plan, id, false);
-        if connected {
-            plan.effect(Effect::Host {
-                kernel: id,
-                request: HostRequest::Command(HostCommand::Terminate),
-            });
+        Ok(ends)
+    }
+
+    /// Carries out prepared ends: each ended kernel's record goes into the current commit of
+    /// `plan` (all of them into one, with whatever the caller writes next), and the requests that
+    /// tell their hosts go to `effects`, for the caller to plan after that commit. Cannot fail.
+    pub(super) fn carry_out_ends(
+        &mut self,
+        ends: Vec<PreparedEnd>,
+        plan: &mut Plan,
+        effects: &mut Vec<Effect>,
+        now: Now,
+    ) {
+        let step = self.tunables.end_step;
+        for end in ends {
+            match end {
+                PreparedEnd::Nothing => {}
+                PreparedEnd::Drop { id, session } => {
+                    let info = session.info();
+                    self.kernels.remove(&id);
+                    self.unlink_successor(id);
+                    self.publish_kernel(info);
+                }
+                PreparedEnd::End { id, session, connected } => {
+                    let Some(kernel) = self.kernel_mut(id) else { continue };
+                    kernel.session = session;
+                    if connected {
+                        kernel.ending = Some((EndStep::Kill, now.mono + step));
+                    }
+                    self.write_kernel(plan, id, false);
+                    if connected {
+                        effects.push(Effect::Host {
+                            kernel: id,
+                            request: HostRequest::Command(HostCommand::Terminate),
+                        });
+                    }
+                }
+            }
         }
-        Ok(plan)
     }
     /// Forgets a deferred successor in its predecessor.
     fn unlink_successor(&mut self, successor: KernelSessionId) {
@@ -1315,6 +1401,8 @@ impl Notebook {
                     tracing::warn!(kernel_session = %id, %error, "a lost session was refused")
                 }
             }
+            // It has no host task: only its record is kept, as when one ends.
+            self.host_task_ended(id);
             return plan;
         }
         let document = self.document_of_surface(record.info.surface);

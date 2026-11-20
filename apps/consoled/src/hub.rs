@@ -30,6 +30,7 @@
 pub(crate) mod durable;
 mod kernels;
 mod serving;
+mod workbench;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -39,7 +40,7 @@ use console_domain::ids::{KernelSessionId, PaneId, ViewId};
 use console_protocol::client::{self, OperationKey, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::handshake::DaemonInstanceId;
-use console_protocol::common::{ErrorCode, RemoteError, WireId};
+use console_protocol::common::{ErrorCode, RemoteError, WireId, pb as common_pb};
 use console_protocol::{Channel, ProtocolVersion};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -418,6 +419,8 @@ impl Hub {
             core,
         };
         hub.update_idle();
+        // Views closed long enough ago are deleted at the first tick (spec §3.10).
+        hub.arm_workbench();
         (hub, HubSignals { idle_deadline: idle_rx, stop: stop_rx })
     }
 
@@ -700,9 +703,13 @@ impl Hub {
             Ok(Check::Repeat(answer)) => Outcome::Now(*answer, Next::Continue),
             Ok(Check::New) => {
                 let mut outcome = self.answer(conn, request_id, request);
+                // A `BUSY` answer under a plain operation ID is not remembered, so a repeat is
+                // carried out once the state allows it. A sequenced ID is remembered whatever
+                // its answer: its stream's counter moves on only so (`crate::ops`).
                 if let Outcome::Now(answer, _)
                 | Outcome::Planned(answer, _)
                 | Outcome::Stopping(answer, _) = &outcome
+                    && !(is_temporary(answer) && matches!(key, OperationKey::Unique(_)))
                 {
                     self.operations.remember(conn, key, request, answer);
                 }
@@ -739,6 +746,10 @@ impl Hub {
         }
         let served =
             self.core.as_mut().and_then(|core| core.notebook.serve(request, Now::current()));
+        if matches!(request, Request::CloseView(_)) {
+            // A newly archived view is deleted after its archive time (spec §3.10).
+            self.arm_workbench();
+        }
         match served {
             Some(Ok((answer, plan))) if plan.is_empty() => Outcome::Now(answer, Next::Continue),
             Some(Ok((answer, plan))) => Outcome::Planned(answer, plan),
@@ -954,6 +965,13 @@ impl Hub {
 
 fn unsupported(why: &str) -> RemoteError {
     RemoteError::new(ErrorCode::Unsupported, why)
+}
+
+/// Whether an answer says only that the target's state does not allow the request now
+/// (`BUSY`): under a plain operation ID it is not remembered, so that a repeat with the same ID
+/// is carried out once the state allows it (spec §7.5).
+fn is_temporary(answer: &Answer) -> bool {
+    matches!(answer, Answer::Error(error) if error.code == common_pb::ErrorCode::Busy as i32)
 }
 
 #[cfg(test)]

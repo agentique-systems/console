@@ -60,7 +60,11 @@ younger than 4 minutes and 30 seconds, so a repeat sent just inside the window a
 late is never carried out again.
 
 The daemon also stores a plain operation ID with its answer, in the transaction of the change
-(ADR-112), so a daemon started after a crash answers a repeat as the one before did. One such
+(ADR-112), so a daemon started after a crash answers a repeat as the one before did. A `BUSY`
+answer under a plain operation ID is not remembered: it says only that the target's state did
+not allow the request, nothing was carried out, and a repeat with the same ID is carried out
+once the state allows it. Sequenced streams (below) are unchanged: every answer, `BUSY` too, is
+remembered and moves the stream's counter on. One such
 answer can name something that was never stored: `restart_kernel` answers at once with the new
 kernel session, which is stored only once the old one has ended, and a crash before that drops
 the restart. A client that does not see that kernel session appear (`list_kernel_sessions`, the
@@ -162,9 +166,17 @@ close) finds them as they were.
 answered `QUOTA_EXCEEDED` (spec §3.6 sets no maximum; the bound keeps a cell within a frame).
 
 **Lifecycle rules** (spec §3.10): `close_view` and `delete_workspace` end only the kernels
-listed in `end_kernels`, and only those of surfaces shown nowhere else (`PERMISSION_DENIED`
-otherwise); `delete_surface` needs its kernel ended or named. Nothing ends a kernel because a
-connection closed.
+listed in `end_kernels`, and only those of surfaces shown in no open view the action leaves
+(`PERMISSION_DENIED` otherwise, and nothing changes). A client lists them for its dialog with
+`console_domain::workspace::lifecycle::close_impact` over the views of `list_views`, the
+surfaces of `list_surfaces`, and `list_kernel_sessions`, as the daemon does. The kernels' ends
+and the action's own change are one transaction; the kernels are told to end after it.
+`delete_surface` needs its kernel ended or named in `end_kernel`; it is answered `done` once the
+deletion is durable: the named kernel is ending, every pane that showed the surface has left its
+view (open or closed, each at a new revision), and the surface takes no new kernel, pane, or
+title (`BUSY`). The surface is still listed until its kernel has ended; then it goes with its
+document, runs, output, kernel session records, and history, also after a daemon restart.
+Nothing ends a kernel because a connection closed.
 
 **Daemon control.** `daemon_status` answers the daemon version, channel, instance ID, uptime,
 connected clients, and live kernel sessions. `stop_daemon` is refused with `BUSY` while kernel
