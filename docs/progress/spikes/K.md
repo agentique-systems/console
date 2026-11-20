@@ -973,6 +973,19 @@ withdrawn by an interrupt (never typed).
   command not found). The prompt now reads on while a read gets anything (10 ms timeout).
 * First prompt: cmd 47-137 ms, Git Bash (login shell) 0.8-1.3 s, PowerShell from its Prompt plan
   0.6-2.6 s.
+* **ConPTY's coordinates.** The host clears its emulator's screen at every prompt (the prompt is
+  not output), while the console host keeps its own buffer. The two agree again because the
+  pinned ConPTY asks the terminal for the cursor position when a program starts to read and
+  the emulator answers. When the host takes no terminal output for a while (no daemon reads:
+  spec §6.5), that query goes unanswered in time, and the console host then draws at its own
+  coordinates: in one test whose daemon did not read for 1.5 s, the next run's echo landed
+  below its output, so the echo was not the first line and stayed in the output. A daemon
+  reads continuously, so this needs a daemon that stops reading while a prompt is drawn; the
+  same clear happens at every Full-level boundary (spec §5.3). Not fixed here; a follow-up in
+  the M1-10 report.
+* Type-ahead through the host: Git Bash drops and counts all of it (22 bytes: `echo
+  'ck-typed-ahead'` and Enter); cmd runs a typed-ahead line as a command of its own, whose
+  echo and output are background output.
 
 **Known differences at Prompt level** (beyond Full level's):
 
@@ -990,4 +1003,7 @@ withdrawn by an interrupt (never typed).
 * PowerShell at Prompt level: a run that replaces `prompt` ends the marking; multi-line
   constructs (`if {` on one line, `}` on the next) wait at `>>` like cmd's blocks.
 * The echo rule (cmd, PowerShell): a typed line the shell shows differently (cmd's Tab
-  completion) is output, and so is everything after it.
+  completion) is output, and so is everything after it. The live screen of such a run shows
+  the echoed line on its first row while the run is live (only its finished output drops it).
+* A Raw-level session that fell back from Prompt level keeps the shell's prompt markers; they
+  are removed from its output and make no boundary.

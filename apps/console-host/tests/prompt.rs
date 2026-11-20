@@ -341,6 +341,13 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
         .await;
         let after = run_text(&session, &mut daemon, &kind.echo("ck-still-works")).await;
         assert_eq!(lines(&daemon, after), ["ck-still-works"], "{kind:?}");
+        if kind == Kind::GitBash {
+            // A run that sets the prompts (a theme would): the markers come back at the next
+            // prompt.
+            run_text(&session, &mut daemon, "PS0=; PS1='ck-theme$ '").await;
+            let themed = run_text(&session, &mut daemon, &kind.echo("ck-themed")).await;
+            assert_eq!(lines(&daemon, themed), ["ck-themed"]);
+        }
 
         // No prompt and no echo anywhere: only the output.
         for line in everywhere(&daemon) {
@@ -377,7 +384,7 @@ fn an_interrupt_ends_the_program_and_the_shell_keeps_its_state(kind: Kind) {
             daemon.runs.get(&ping).is_some_and(|r| r.started)
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        pause(&mut daemon, Duration::from_millis(2000)).await;
         let sent = Instant::now();
         daemon.conn.send(&HostCommand::Interrupt(ping)).await.expect("interrupt");
         wait(&session, &mut daemon, "the interrupted run ends", |daemon| {
@@ -393,6 +400,13 @@ fn an_interrupt_ends_the_program_and_the_shell_keeps_its_state(kind: Kind) {
         daemon.until_closed(SLOW).await.expect("the host ends");
     });
     note(kind, "done");
+}
+
+/// Lets `duration` pass while the test daemon goes on taking what the host sends, as a daemon
+/// does: one that stops reading stops the host's terminal output (spec §6.5), and then the
+/// console host's cursor-position query goes unanswered (K.md "Prompt level").
+async fn pause(daemon: &mut Daemon, duration: Duration) {
+    let _ = daemon.until(duration, |_| false).await;
 }
 
 /// `text` and Enter typed into a live run, as keys.
@@ -436,13 +450,13 @@ fn background_output_and_type_ahead(kind: Kind) {
         })
         .await;
         wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        pause(&mut daemon, Duration::from_millis(800)).await;
         type_line(&mut daemon, sleeper, &kind.echo("ck-typed-ahead")).await;
         wait(&session, &mut daemon, "the program ends", |daemon| {
             daemon.runs[&sleeper].finished.is_some()
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        pause(&mut daemon, Duration::from_millis(1500)).await;
         let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
         let discarded = daemon.events.iter().find_map(|event| match event {
             HostEvent::RunStarted { run, type_ahead_discarded, .. } if *run == next => {

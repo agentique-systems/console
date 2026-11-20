@@ -33,6 +33,7 @@ __ck_login=${CONSOLE_KERNEL_LOGIN-}
 \builtin unset CONSOLE_KERNEL_LOGIN
 __ck_status=0
 __ck_input='\[\e]7711;B\e\\\]'
+__ck_execute='\e]7711;C\e\\'
 # The directory as a Windows path, and the $PWD it is for: cygpath runs only after a cd.
 __ck_dir=
 __ck_dir_of=
@@ -45,7 +46,8 @@ __ck_first() {
 }
 
 # Last in PROMPT_COMMAND: drops terminal input nobody read, writes the prompt marker and the
-# directory, and makes PS1 end with the input marker.
+# directory, and makes PS1 end with the input marker and PS0 start with the execute marker
+# (also after a run or a prompt framework set them).
 __ck_last() {
   \builtin local - LC_ALL=C junk discarded=0
   \builtin set +u
@@ -66,6 +68,10 @@ __ck_last() {
   case $PS1 in
     *"$__ck_input") ;;
     *) PS1=$PS1$__ck_input ;;
+  esac
+  case ${PS0-} in
+    "$__ck_execute"*) ;;
+    *) PS0=$__ck_execute${PS0-} ;;
   esac
   [[ $- == *e* ]] || \builtin return "$__ck_status"
 }
@@ -94,7 +100,7 @@ if [[ ${PROMPT_COMMAND@a} == *a* ]]; then
 else
   PROMPT_COMMAND=$'__ck_first\n'"${PROMPT_COMMAND-}"$'\n__ck_last'
 fi
-PS0='\e]7711;C\e\\'"${PS0-}"
+PS0=$__ck_execute${PS0-}
 \builtin bind 'set enable-bracketed-paste on' 2>/dev/null
 if \builtin command -v chcp.com >/dev/null 2>&1; then
   chcp.com 65001 >/dev/null 2>&1
