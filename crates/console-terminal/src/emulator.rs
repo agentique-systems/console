@@ -625,6 +625,9 @@ fn mode_sequences(modes: &Modes) -> Vec<u8> {
     if modes.app_cursor {
         on.push(1);
     }
+    if modes.backarrow_sends_bs {
+        on.push(67);
+    }
     let mut out: Vec<u8> =
         on.iter().flat_map(|mode| format!("\x1b[?{mode}h").into_bytes()).collect();
     if modes.app_keypad {
@@ -906,6 +909,16 @@ mod tests {
         assert!(!emulator.modes().alternate_scroll, "modes persist across runs");
         emulator.feed_all(b"\x1b[?1007h");
         assert!(emulator.modes().alternate_scroll);
+    }
+
+    #[test]
+    fn the_backarrow_key_mode_follows_decset_67() {
+        let mut emulator = emulator();
+        assert!(!emulator.modes().backarrow_sends_bs);
+        emulator.feed_all(b"[?67h");
+        assert!(emulator.modes().backarrow_sends_bs);
+        emulator.feed_all(b"[?67l");
+        assert!(!emulator.modes().backarrow_sends_bs);
     }
 
     #[test]

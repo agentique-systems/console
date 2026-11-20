@@ -127,11 +127,17 @@ pub(crate) fn encode(r: &Resolved<'_>, modes: &Modes, out: &mut Vec<u8>) -> bool
         },
         Key::Enter => c0_key(m, b"\r", out),
         Key::Escape => c0_key(m, &[ESC], out),
-        Key::Backspace => c0_key(m, if m.ctrl { b"\x08" } else { b"\x7f" }, out),
+        Key::Backspace => c0_key(m, &[backspace_byte(modes, m.ctrl)], out),
         Key::Tab => c0_key(m, if m.shift { b"\x1b[Z" } else { b"\t" }, out),
         Key::Keypad(k) => keypad(r, k, modes, out),
         _ => false,
     }
+}
+
+/// The byte of Backspace in legacy encoding: DEL, or BS when the program set the backarrow key
+/// mode (DECBKM, DECSET 67); Control swaps the two (xterm "Backarrow key", ctlseqs DECBKM).
+pub(crate) fn backspace_byte(modes: &Modes, ctrl: bool) -> u8 {
+    if modes.backarrow_sends_bs != ctrl { 0x08 } else { 0x7f }
 }
 
 /// Enter, Escape, Backspace, Tab, Space: the bytes of the kitty protocol's legacy "C0 controls"

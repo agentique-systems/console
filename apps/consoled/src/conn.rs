@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use console_platform::ipc::AbortHandle;
+use console_platform::ipc::{AbortHandle, Elevation};
 use console_protocol::FrameCodec;
 use console_protocol::FrameError;
 use console_protocol::client::{self, pb};
@@ -571,6 +571,38 @@ where
         format!("the daemon already serves {} connections", limits.max_connections),
     );
     outbound.write_within(&error_frame(0, error), limits.flush_timeout).await;
+}
+
+/// The refusal of a peer that runs elevated while this daemon does not (spec §12.4: "elevated
+/// processes never attach to a non-elevated daemon"); `None` when the peer may be served. A
+/// peer whose elevation is not known (a connection not made by an accepted peer) is not
+/// refused here.
+#[must_use]
+pub fn elevation_refusal(daemon: Elevation, peer: Option<Elevation>) -> Option<RemoteError> {
+    (daemon == Elevation::Standard && peer == Some(Elevation::Elevated)).then(|| {
+        RemoteError::new(
+            ErrorCode::PermissionDenied,
+            "Console's daemon runs without administrator rights, so an elevated program              cannot attach to it. Start Console again from a terminal that is not elevated.",
+        )
+    })
+}
+
+/// Refuses an elevated peer ([`elevation_refusal`]): its `Hello` is answered with `error`
+/// (so the client shows it as the answer to its handshake), then the connection is closed.
+/// Nothing else the peer sends is read.
+pub async fn refuse_elevated<S>(stream: S, limits: Limits, error: RemoteError)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (read_half, write_half) = tokio::io::split(stream);
+    let mut inbound = Inbound::new(read_half, codec());
+    let mut outbound = Outbound::new(write_half, codec());
+    let wait = limits.hello_timeout;
+    let request_id = match timeout(wait, inbound.next(wait)).await {
+        Ok(Ok(Some(first))) => first.request_id,
+        _ => 0,
+    };
+    outbound.write_within(&error_frame(request_id, error), limits.flush_timeout).await;
 }
 
 #[cfg(test)]

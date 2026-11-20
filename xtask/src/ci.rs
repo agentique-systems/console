@@ -36,6 +36,26 @@ const TARGETS: &[&str] = &[
     "x86_64-apple-darwin",
 ];
 
+/// Workspace crates a Linux host cannot compile-check for an Apple target: they build C code
+/// (bundled SQLite in `console-store`, libghostty-vt in `console-terminal`) with the target's
+/// own C toolchain, which a Linux builder does not have (`cc` rejects `-mmacosx-version-min`),
+/// and every crate that depends on them. The GUI crates need Apple's SDK as well.
+const APPLE_NEEDS_APPLE_TOOLCHAIN: &[&str] = &[
+    "console-store",
+    "console-terminal",
+    "console-session",
+    "console-host",
+    "consoled",
+    "console-integration-tests",
+    "console-ui",
+    "console",
+];
+
+/// Why [`APPLE_NEEDS_APPLE_TOOLCHAIN`] are left out of an Apple compile check on a non-Apple
+/// host; printed with the step.
+const APPLE_EXCLUSION_NOTE: &str =
+    "left out: crates whose C dependencies need Apple's own toolchain (and the GUI crates)";
+
 /// Exit code used when a step's command cannot be started at all.
 const CANNOT_RUN: i32 = 127;
 
@@ -134,7 +154,9 @@ impl Toolchain {
             Some("rustc did not report its host".to_string())
         } else if target == self.host {
             Some("the host target; clippy and the tests cover it".to_string())
-        } else if family(target) != family(&self.host) {
+        } else if family(target) != family(&self.host)
+            && !(family(target) == Some("apple") && family(&self.host) == Some("linux"))
+        {
             Some("its C dependencies need that platform's own toolchain and SDK".to_string())
         } else if !self.installed.iter().any(|installed| installed == target) {
             Some(format!("no standard library installed (rustup target add {target})"))
@@ -162,6 +184,8 @@ struct Planned {
     /// The name in the summary: the step name, plus the target for a compile check.
     label: String,
     action: Action,
+    /// Printed with the step when something was left out of it on purpose.
+    note: Option<&'static str>,
 }
 
 impl Planned {
@@ -189,6 +213,29 @@ fn scope(args: &Args) -> Vec<String> {
     packages.into_iter().flat_map(|package| ["-p".to_string(), package.to_string()]).collect()
 }
 
+/// The arguments of a compile check for an Apple target on a host that is not an Apple one:
+/// the requested packages without [`APPLE_NEEDS_APPLE_TOOLCHAIN`]; with no package named, every
+/// workspace member except those.
+fn apple_cross_check(args: &Args, target: &str) -> Vec<String> {
+    let mut words = vec!["check".to_string()];
+    let mut named: Vec<&str> = args.packages.iter().map(String::as_str).collect();
+    if args.gui {
+        named.extend(GUI_PACKAGES);
+    }
+    if named.is_empty() {
+        words.push("--workspace".to_string());
+        for crate_name in APPLE_NEEDS_APPLE_TOOLCHAIN {
+            words.extend(["--exclude".to_string(), (*crate_name).to_string()]);
+        }
+    } else {
+        for package in named.into_iter().filter(|p| !APPLE_NEEDS_APPLE_TOOLCHAIN.contains(p)) {
+            words.extend(["-p".to_string(), package.to_string()]);
+        }
+    }
+    words.extend(["--target".to_string(), target.to_string()]);
+    words
+}
+
 /// The steps to run, in order, without the skipped ones. A compile check the host cannot do is
 /// kept in the plan as a skip with its reason.
 fn plan(args: &Args, toolchain: &Toolchain) -> Vec<Planned> {
@@ -202,8 +249,9 @@ fn plan(args: &Args, toolchain: &Toolchain) -> Vec<Planned> {
             .chain(tail.iter().copied());
         Action::Cargo(words.map(str::to_string).collect())
     };
-    let one =
-        |step: Step, action: Action| vec![Planned { step, label: step.name().to_string(), action }];
+    let one = |step: Step, action: Action| {
+        vec![Planned { step, label: step.name().to_string(), action, note: None }]
+    };
     Step::ALL
         .into_iter()
         .filter(|step| !args.skip.contains(step))
@@ -219,11 +267,16 @@ fn plan(args: &Args, toolchain: &Toolchain) -> Vec<Planned> {
             Step::Check => TARGETS
                 .iter()
                 .map(|target| {
-                    let action = match toolchain.skip_reason(target) {
-                        Some(reason) => Action::Skip(reason),
-                        None => cargo(&["check"], true, &["--target", target]),
-                    };
-                    Planned { step, label: format!("check {target}"), action }
+                    let label = format!("check {target}");
+                    if let Some(reason) = toolchain.skip_reason(target) {
+                        return Planned { step, label, action: Action::Skip(reason), note: None };
+                    }
+                    if target.contains("apple") && !toolchain.host.contains("apple") {
+                        let action = Action::Cargo(apple_cross_check(args, target));
+                        return Planned { step, label, action, note: Some(APPLE_EXCLUSION_NOTE) };
+                    }
+                    let action = cargo(&["check"], true, &["--target", target]);
+                    Planned { step, label, action, note: None }
                 })
                 .collect(),
             Step::Deny => {
@@ -322,6 +375,9 @@ fn execute(plan: &[Planned], runner: &mut dyn Runner, out: &mut dyn Write) -> io
     let mut results = Vec::new();
     for planned in plan {
         writeln!(out, "\n=== ci: {}: {} ===", planned.label, planned.command_line())?;
+        if let Some(note) = planned.note {
+            writeln!(out, "ci: {}: {note}", planned.label)?;
+        }
         out.flush()?;
         let started = Instant::now();
         let verdict = match &planned.action {
@@ -527,15 +583,42 @@ mod tests {
             find("aarch64-pc-windows-msvc")
                 .contains("skipped: its C dependencies need that platform")
         );
-        assert!(
-            find("aarch64-apple-darwin").contains("skipped: its C dependencies need that platform")
-        );
         let mac = toolchain("aarch64-apple-darwin", &["aarch64-apple-darwin"]);
         assert!(mac.skip_reason("x86_64-pc-windows-msvc").is_some());
         assert!(
             mac.skip_reason("x86_64-apple-darwin")
                 .is_some_and(|r| r.contains("rustup target add x86_64-apple-darwin"))
         );
+    }
+
+    /// A Linux builder checks the Apple target for the crates that build there, and says what it
+    /// leaves out; a crate named with `-p` that cannot be checked is dropped, not tried.
+    #[test]
+    fn a_linux_host_checks_apple_targets_without_the_crates_that_need_apples_toolchain() {
+        let all = lines(&Args::default(), &linux_arm64());
+        let line = all.iter().find(|l| l.starts_with("check aarch64-apple-darwin: ")).unwrap();
+        assert!(line.contains("--workspace"), "{line}");
+        for excluded in ["consoled", "console-store", "console-terminal", "console-ui"] {
+            assert!(line.contains(&format!("--exclude {excluded} ")), "{excluded}: {line}");
+        }
+        assert!(line.ends_with("--target aarch64-apple-darwin"), "{line}");
+        // The other Apple target is not installed on that builder: skipped with its reason.
+        let other = all.iter().find(|l| l.starts_with("check x86_64-apple-darwin: ")).unwrap();
+        assert!(other.contains("rustup target add x86_64-apple-darwin"), "{other}");
+
+        let args = parse(&["-p", "console-domain", "-p", "consoled", "-p", "console-client"])
+            .expect("valid arguments");
+        let line = lines(&args, &linux_arm64())
+            .into_iter()
+            .find(|l| l.starts_with("check aarch64-apple-darwin: "))
+            .unwrap();
+        assert_eq!(
+            line,
+            "check aarch64-apple-darwin: cargo check -p console-domain -p console-client --target aarch64-apple-darwin"
+        );
+        let planned = plan(&Args::default(), &linux_arm64());
+        let apple = planned.iter().find(|p| p.label == "check aarch64-apple-darwin").unwrap();
+        assert_eq!(apple.note, Some(APPLE_EXCLUSION_NOTE));
     }
 
     #[test]
@@ -613,7 +696,15 @@ mod tests {
         let (runner, outcome, text) = run_with(&[], &Args::default(), &linux_arm64());
         assert_eq!(
             runner.ran,
-            ["fmt", "hygiene", "clippy", "nextest", "check x86_64-unknown-linux-gnu", "deny"]
+            [
+                "fmt",
+                "hygiene",
+                "clippy",
+                "nextest",
+                "check x86_64-unknown-linux-gnu",
+                "check aarch64-apple-darwin",
+                "deny"
+            ]
         );
         assert_eq!(outcome.exit_code(), 0);
         assert!(
@@ -669,6 +760,7 @@ mod tests {
             step: Step::Fmt,
             label: "fmt".to_string(),
             action: Action::Cargo(vec!["fmt".to_string()]),
+            note: None,
         };
         assert_eq!(runner.run(&planned), CANNOT_RUN);
     }

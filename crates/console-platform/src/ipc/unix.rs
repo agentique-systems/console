@@ -32,7 +32,7 @@ use std::time::Instant;
 use rustix::fs::{FlockOperation, flock};
 use tokio::net::{UnixListener, UnixStream};
 
-use super::{BUSY_RETRY_MAX, BUSY_RETRY_MIN, BUSY_TIMEOUT, IpcError, Label};
+use super::{BUSY_RETRY_MAX, BUSY_RETRY_MIN, BUSY_TIMEOUT, Elevation, IpcError, Label};
 
 /// Size of `sockaddr_un.sun_path`, including the terminating NUL.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -342,14 +342,19 @@ impl Listener {
         Ok(Listener { inner, path, expected, _lock: lock })
     }
 
-    pub(super) async fn accept(&mut self) -> Result<(Stream, Option<u32>), IpcError> {
+    pub(super) async fn accept(&mut self) -> Result<(Stream, Option<u32>, Elevation), IpcError> {
         loop {
             // Cancel safe: tokio's `accept` loses no connection when dropped.
             let (stream, _addr) = self.inner.accept().await?;
             match stream.peer_cred() {
-                Ok(cred) if self.expected.same_user(&Identity { uid: cred.uid() }) => {
+                // The user's own processes, and root, which the daemon answers with a refusal
+                // unless it is root too (spec §12.4).
+                Ok(cred)
+                    if self.expected.same_user(&Identity { uid: cred.uid() })
+                        || cred.uid() == 0 =>
+                {
                     let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok());
-                    return Ok((stream, pid));
+                    return Ok((stream, pid, elevation_of(cred.uid())));
                 }
                 Ok(cred) => tracing::warn!(
                     endpoint = %self.path.display(),
@@ -437,6 +442,16 @@ pub(super) async fn connect<'a>(
     connect_at(&path, me).await
 }
 
+/// The elevation of a process whose effective UID is `uid`.
+fn elevation_of(uid: u32) -> Elevation {
+    if uid == 0 { Elevation::Elevated } else { Elevation::Standard }
+}
+
+/// The elevation of this process: root or not.
+pub(super) fn process_elevation() -> Elevation {
+    elevation_of(rustix::process::geteuid().as_raw())
+}
+
 // ---------------------------------------------------------------------------------------
 // Blocking stream
 // ---------------------------------------------------------------------------------------
@@ -514,6 +529,16 @@ mod tests {
 
     fn me() -> Identity {
         Identity::current().unwrap()
+    }
+
+    #[test]
+    fn only_root_is_elevated() {
+        assert_eq!(elevation_of(0), Elevation::Elevated);
+        assert_eq!(elevation_of(1000), Elevation::Standard);
+        assert_eq!(
+            process_elevation() == Elevation::Elevated,
+            rustix::process::geteuid().is_root()
+        );
     }
 
     fn mode_of(path: &Path) -> u32 {
@@ -970,7 +995,7 @@ mod tests {
         ensure_private_dir(&dir, me().uid).unwrap();
         let path = dir.join("c.sock");
         let mut listener = Listener::bind_at(path.clone(), me()).unwrap();
-        let accept = tokio::spawn(async move { listener.accept().await.map(|(_, pid)| pid) });
+        let accept = tokio::spawn(async move { listener.accept().await.map(|(_, pid, _)| pid) });
         let client = |path: PathBuf| {
             tokio::task::spawn_blocking(move || Helper::start("client", &path).report())
         };

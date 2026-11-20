@@ -32,7 +32,7 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     CopySid, EqualSid, GetLengthSid, GetTokenInformation, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, ReadFile,
@@ -46,7 +46,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
-use super::{BUSY_RETRY_MAX, BUSY_RETRY_MIN, BUSY_TIMEOUT, IpcError, Label};
+use super::{BUSY_RETRY_MAX, BUSY_RETRY_MIN, BUSY_TIMEOUT, Elevation, IpcError, Label};
 
 /// Longest pipe name Windows accepts, in characters, including the `\\.\pipe\` prefix.
 const MAX_PIPE_NAME: usize = 256;
@@ -224,6 +224,70 @@ impl Identity {
     }
 }
 
+/// Whether the access token `token` (opened with `TOKEN_QUERY`) is elevated.
+fn token_elevation(token: HANDLE) -> io::Result<Elevation> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0u32;
+    // SAFETY: the destination is a `TOKEN_ELEVATION` of the size passed, and `returned` is a
+    // valid out pointer.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    }
+    .map_err(win_err)?;
+    Ok(if elevation.TokenIsElevated != 0 { Elevation::Elevated } else { Elevation::Standard })
+}
+
+/// The elevation of this process; [`Elevation::Standard`] when its token cannot be read.
+pub(super) fn process_elevation() -> Elevation {
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo handle of the current process is always valid; `token` is a valid out
+    // pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return Elevation::Standard;
+    }
+    // SAFETY: `OpenProcessToken` succeeded, so `token` is a handle this code owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    token_elevation(HANDLE(token.as_raw_handle())).unwrap_or(Elevation::Standard)
+}
+
+/// The user and elevation of the process with ID `pid`. A process that opens for a limited
+/// query while its token does not is of higher integrity than this one (the token of an
+/// elevated process is closed to a non-elevated one): it is reported as elevated, its user not
+/// verified. The endpoint's DACL admits only the user and SYSTEM, so no other user is let
+/// through by this; the daemon only refuses it (spec §12.4).
+fn peer_identity(pid: u32) -> Result<(Option<Identity>, Elevation), PeerCheckError> {
+    let no_token = |source| PeerCheckError::NoToken { pid, source };
+    // SAFETY: no pointers are passed; failure is reported through the result.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map_err(|e| no_token(win_err(e)))?;
+    // SAFETY: `OpenProcess` succeeded, so `process` is a handle this code owns.
+    let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+    let mut token = HANDLE::default();
+    // SAFETY: the process handle is valid and `token` a valid out pointer.
+    let opened =
+        unsafe { OpenProcessToken(HANDLE(process.as_raw_handle()), TOKEN_QUERY, &mut token) };
+    if let Err(error) = opened {
+        let error = win_err(error);
+        return if error.kind() == io::ErrorKind::PermissionDenied {
+            Ok((None, Elevation::Elevated))
+        } else {
+            Err(no_token(error))
+        };
+    }
+    // SAFETY: `OpenProcessToken` succeeded, so `token` is a handle this code owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    let token = HANDLE(token.as_raw_handle());
+    let sid = Sid::of_token(token).map_err(no_token)?;
+    let elevation = token_elevation(token).map_err(no_token)?;
+    Ok((Some(Identity { sid }), elevation))
+}
+
 /// Why a peer failed the identity check. Logged, never sent to the peer.
 #[derive(Debug, thiserror::Error)]
 enum PeerCheckError {
@@ -246,14 +310,21 @@ fn check_process(pid: u32, expected: &Identity) -> Result<(), PeerCheckError> {
     if expected.same_user(&actual) { Ok(()) } else { Err(PeerCheckError::OtherUser { pid }) }
 }
 
-/// Checks the client of a connected server pipe instance and returns its process ID.
-fn verify_client(pipe: &NamedPipeServer, expected: &Identity) -> Result<u32, PeerCheckError> {
+/// Checks the client of a connected server pipe instance and returns its process ID and
+/// elevation.
+fn verify_client(
+    pipe: &NamedPipeServer,
+    expected: &Identity,
+) -> Result<(u32, Elevation), PeerCheckError> {
     let mut pid = 0u32;
     // SAFETY: the handle is a valid pipe handle owned by `pipe`; `pid` is a valid out pointer.
     unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }
         .map_err(|e| PeerCheckError::NoPid(win_err(e)))?;
-    check_process(pid, expected)?;
-    Ok(pid)
+    match peer_identity(pid)? {
+        (Some(actual), elevation) if expected.same_user(&actual) => Ok((pid, elevation)),
+        (Some(_), _) => Err(PeerCheckError::OtherUser { pid }),
+        (None, elevation) => Ok((pid, elevation)),
+    }
 }
 
 /// Checks the server process behind the client end `pipe` and returns its process ID.
@@ -396,7 +467,7 @@ impl Listener {
         Ok(Listener { name, sddl, expected, pending })
     }
 
-    pub(super) async fn accept(&mut self) -> Result<(Stream, Option<u32>), IpcError> {
+    pub(super) async fn accept(&mut self) -> Result<(Stream, Option<u32>, Elevation), IpcError> {
         loop {
             // Cancel safe: the instance stays in `self.pending`, and a client that connected
             // while nobody was awaiting is reported by the next `connect` call.
@@ -409,7 +480,7 @@ impl Listener {
             // A failed connect leaves an unusable instance: it was replaced; report it.
             connected?;
             match verify_client(&pipe, &self.expected) {
-                Ok(pid) => return Ok((Stream::Server(pipe), Some(pid))),
+                Ok((pid, elevation)) => return Ok((Stream::Server(pipe), Some(pid), elevation)),
                 Err(reason) => {
                     tracing::warn!(
                         endpoint = %self.name,
@@ -925,6 +996,26 @@ mod tests {
         ));
         // A process that cannot be opened is rejected, not waved through.
         assert!(matches!(check_process(0, &me), Err(PeerCheckError::NoToken { pid: 0, .. })));
+    }
+
+    /// The peer query on this very process agrees with the process's own elevation.
+    #[test]
+    fn the_peer_query_reports_the_elevation_of_a_process() {
+        let (identity, elevation) = peer_identity(std::process::id()).unwrap();
+        assert!(identity.is_some_and(|i| i.same_user(&Identity::current().unwrap())));
+        assert_eq!(elevation, process_elevation());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_connection_reports_its_peers_elevation() {
+        let channel = unique_channel("elev");
+        let mut listener = Listener::bind(&channel, Identity::current().unwrap()).unwrap();
+        let name = channel.clone();
+        let client = tokio::spawn(async move { connect(&name).await });
+        let (_stream, pid, elevation) = listener.accept().await.unwrap();
+        assert_eq!(pid, Some(std::process::id()));
+        assert_eq!(elevation, process_elevation());
+        drop(client.await.unwrap().unwrap());
     }
 
     #[test]

@@ -147,6 +147,7 @@ fn modes() -> impl Strategy<Value = Modes> {
                 modify_other_keys,
                 win32_input,
                 synchronized_update,
+                ..Modes::default()
             }
         },
     )

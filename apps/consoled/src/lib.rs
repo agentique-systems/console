@@ -163,6 +163,9 @@ pub mod log_message {
     /// Logged at `warn` when a connection is refused because the daemon serves
     /// `Limits::max_connections` connections already.
     pub const CONNECTION_REFUSED: &str = "connection refused: the limit is reached";
+    /// An elevated peer was refused by a non-elevated daemon (spec §12.4).
+    pub const ELEVATED_PEER_REFUSED: &str =
+        "connection refused: the peer is elevated and this daemon is not";
     /// The `why` of the `warn` line logged when a client is disconnected because it does not
     /// keep up with its stream (spec §6.5).
     pub const SLOW_CLIENT: &str = crate::outlet::SLOW_CLIENT;
