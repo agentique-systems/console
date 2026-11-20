@@ -239,7 +239,7 @@ if (-not (StartConsole)) { Log 'no window'; Finish 2 }
 Log "window of process $($script:proc.Id)"
 $header = WaitFor {
   $h = ById 'console.pane.header'
-  if ($h -and $h.Current.Name -match 'pwsh|powershell' -and $h.Current.Name -notmatch 'starting') { $h.Current.Name }
+  if ($h -and $h.Current.Name -match 'pwsh|powershell' -and $h.Current.Name -notmatch 'starting|failed|ending|ended|lost') { $h.Current.Name }
 } 180
 Check 'A' 'a notebook opens with a PowerShell kernel' ($null -ne $header) "$header"
 Check 'A' 'the input editor has the keyboard focus' ([bool](WaitFor { EditorFocused } 10))
