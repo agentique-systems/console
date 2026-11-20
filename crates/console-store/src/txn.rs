@@ -17,13 +17,13 @@
 //! transaction after an I/O error), the transaction is marked failed: every later operation
 //! and [`commit`](Txn::commit) are refused with [`StoreError::TxnFailed`], and dropping it
 //! rolls everything back. A chunk file that a failed [`publish`](Txn::publish) already put in
-//! place is left as a crash would leave it (see [`crate::output`]): an orphan, or a rewritten
-//! open chunk whose row still describes a prefix of it.
+//! place is left as a crash would leave it (see [`crate::output`]): an orphan, or an open chunk
+//! with frames after the prefix its row records; the writer records them at its next publish.
 //!
 //! # Ordering against files (spec §10.2)
 //!
-//! * Chunk files are published during [`Txn::publish`], before the rows that reference them
-//!   are committed.
+//! * Chunk files are made durable during [`Txn::publish`] (a new one published, frames
+//!   appended in place flushed), before the rows that reference them are committed.
 //! * Chunk files of deleted output are removed by [`Txn::commit`], after the commit.
 //!
 //! So a crash at any point leaves at worst files that no row references, which
@@ -997,19 +997,22 @@ impl<'s> Txn<'s> {
     // Output
     // -----------------------------------------------------------------------------------------
 
-    /// Publishes the writer's pending lines (spec §10.2; see the write path in
-    /// [`crate::output`]): the chunk file is durable when this returns, and its rows are part
-    /// of this transaction. Returns the stream's size as it will be once committed; the
-    /// writer takes it as durable at [`commit`](Self::commit). Lines below `size.lines` may
-    /// then be acknowledged to the session host.
+    /// Publishes every line of the writer that no row records yet (spec §10.2; see the write
+    /// path in [`crate::output`]): the lines still in memory are written, every chunk file
+    /// written since the last commit is durable when this returns (a new chunk published under
+    /// its final name, frames appended in place flushed), and the rows are part of this
+    /// transaction. Returns the stream's size as it will be once committed; the writer takes
+    /// it as durable at [`commit`](Self::commit). Lines below `size.lines` may then be
+    /// acknowledged to the session host.
     ///
     /// Refused with [`StoreError::OutputClosed`] unless the stream's run is running or its
     /// cell is unsealed, and with [`StoreError::StaleWriter`] if another writer published to
     /// the stream since this one was created.
     ///
-    /// On any error the writer is unchanged and nothing of the publish is in the transaction;
-    /// a chunk file it already put in place is an orphan or an extended open chunk, as after a
-    /// crash. Retry with the same writer, in this transaction or a new one.
+    /// On any error nothing of the publish is in the transaction. What the writer already
+    /// wrote, flushed, or put under its final name stays so (on disk it is a temporary file, an
+    /// orphan, or frames after a recorded prefix, as after a crash), and the writer knows it:
+    /// a retry with the same writer, in this transaction or a new one, records it.
     pub fn publish(&mut self, writer: &'s mut OutputWriter) -> Result<OutputSize, StoreError> {
         self.atomically(move |txn| txn.publish_op(writer))
     }

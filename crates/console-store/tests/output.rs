@@ -23,10 +23,11 @@ fn lines_round_trip_by_range_across_chunk_boundaries_and_a_reopen() -> Result<()
     let mut nb = notebook(&mut store);
     let run = start_run(&mut store, &mut nb, "cargo test");
     let source = OutputSource::Run(run);
-    // One writer: small publishes rewrite its open chunk, large ones close chunks.
+    // One writer: publishes append to its open chunk until it reaches 2 MiB (about 15,000 of
+    // these lines take 1.5 MB), then a new chunk starts.
     let mut writer = store.output_writer(source)?;
     let mut end = 0;
-    for count in [1, 2, 40, 1_000, 3, 1_500, 7, 7, 900] {
+    for count in [1, 2, 40, 15_000, 3, 15_000, 7, 7, 15_000, 15_000, 900] {
         let lines: Vec<LogicalLine> = (end..end + count).map(|i| line(5, i)).collect();
         writer.append(end, &lines)?;
         let mut txn = store.begin()?;
@@ -44,7 +45,7 @@ fn lines_round_trip_by_range_across_chunk_boundaries_and_a_reopen() -> Result<()
     drop(store);
     assert_chunk_files_match_rows(&root);
     assert!(chunk_file(&root, source, 3).is_file(), "several chunks were written");
-    assert!(!chunk_file(&root, source, 6).exists(), "small publishes shared chunks");
+    assert!(!chunk_file(&root, source, 4).exists(), "publishes shared chunks");
 
     let store = Store::open(&root)?;
     assert_eq!(store.output_size(source)?, nb.document.run(run).unwrap().output);
@@ -52,7 +53,7 @@ fn lines_round_trip_by_range_across_chunk_boundaries_and_a_reopen() -> Result<()
     let read = store.read_lines(source, 0..u64::MAX)?;
     assert_eq!((read.first, read.lines.len() as u64), (0, end));
     assert!(read.lines == all, "every line reads back exactly");
-    for start in (0..end).step_by(97) {
+    for start in (0..end).step_by(997) {
         for len in [1, 2, 63, 1_000] {
             let got = store.read_lines(source, start..start + len)?;
             let stop = (start + len).min(end);
@@ -81,7 +82,7 @@ fn two_million_blank_lines_keep_every_chunk_within_the_limit_and_read_back() -> 
     let blank = LogicalLine::default();
     let mut publishes = 0u32;
     while writer.next_line() < TOTAL {
-        // First a trickle flushed every "second" (the open chunk is rewritten), then a flood
+        // First a trickle flushed every "second" (appended to the open chunk), then a flood
         // flushed at 256 KB (spec §10.2), in host-message-sized batches.
         let trickle = publishes < 100;
         let batch: u64 = if trickle { 500 } else { 4_096 };
@@ -103,7 +104,8 @@ fn two_million_blank_lines_keep_every_chunk_within_the_limit_and_read_back() -> 
     let chunks = common::files_under(&root.join("output"));
     let largest = chunks.iter().map(|c| std::fs::metadata(c).unwrap().len()).max().unwrap_or(0);
     assert!(largest <= MAX_CHUNK_FILE_BYTES, "a chunk file of {largest} bytes");
-    assert!(chunks.len() >= 20, "{} chunk files for {publishes} publishes", chunks.len());
+    // 8 MB of offset entries alone: chunks close at 2 MiB, blank lines count.
+    assert!(chunks.len() >= 3, "{} chunk files for {publishes} publishes", chunks.len());
     assert_chunk_files_match_rows(&root);
 
     let store = Store::open(&root)?;
@@ -121,7 +123,7 @@ fn two_million_blank_lines_keep_every_chunk_within_the_limit_and_read_back() -> 
 }
 
 /// The schema refuses a chunk row that would describe less of its file, or another part of
-/// the stream: a rewrite of an open chunk only ever extends it.
+/// the stream: frames appended to an open chunk only ever extend it.
 #[test]
 fn a_chunk_row_never_shrinks_or_moves() -> Result<()> {
     let dir = tempfile::tempdir()?;

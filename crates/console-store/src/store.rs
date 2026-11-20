@@ -98,9 +98,13 @@ pub enum Failpoint {
     AfterPublish,
     /// `delete_blob`: the row deletion is committed, the file is still there.
     AfterRowDelete,
-    /// `Txn::publish`: the chunk's temporary file is written, the rename has not happened.
+    /// `Store::write_output` or `Txn::publish`: a frame is appended in place to an open chunk,
+    /// unflushed and unrecorded.
+    ChunkAppended,
+    /// `Txn::publish`: a new chunk's temporary file is written, the rename has not happened.
     ChunkBeforeRename,
-    /// `Txn::publish`: the chunk file is published, its rows are not written.
+    /// `Txn::publish`: the chunk files are durable (published or flushed), their rows are not
+    /// written.
     ChunkAfterPublish,
     /// `Txn::commit`: every row is written, the commit has not happened.
     BeforeCommit,
@@ -148,6 +152,9 @@ pub struct Store {
     temp_counter: u64,
     failpoints: Failpoints,
     budgets: Budgets,
+    /// The size below which a chunk takes more frames ([`output::OPEN_CHUNK_BYTES`]; smaller
+    /// in tests, so that they reach new chunks quickly).
+    open_chunk_bytes: u64,
     /// Recently read chunk files (spec §10.3 "shared cache"), used by [`Store::read_lines`].
     cache: RefCell<ChunkCache>,
 }
@@ -220,6 +227,7 @@ impl Store {
             temp_counter: 0,
             failpoints: Failpoints::default(),
             budgets: Budgets::default(),
+            open_chunk_bytes: output::OPEN_CHUNK_BYTES as u64,
             cache: RefCell::new(ChunkCache::new(CHUNK_CACHE_BYTES)),
         };
         store.recovery = store.recover()?;
@@ -404,7 +412,16 @@ impl Store {
     /// A writer that appends to the stream of a stored run or output-holding cell (spec
     /// §10.2). Refused with [`StoreError::OutputClosed`] once the stream is sealed.
     pub fn output_writer(&self, source: OutputSource) -> Result<OutputWriter, StoreError> {
-        output::writer(&self.conn, source)
+        output::writer(&self.conn, source, self.open_chunk_bytes)
+    }
+
+    /// Writes the lines `writer` holds in memory to its stream's chunk file, neither flushed
+    /// nor recorded (spec §10.2, ADR-114; the write path in [`crate::output`]): they leave
+    /// memory now and become durable with the next [`Txn::publish`] of the same writer that
+    /// commits. The daemon returns their output credit after this and acknowledges them only
+    /// after that commit. A crash before it loses nothing that was acknowledged.
+    pub fn write_output(&self, writer: &mut OutputWriter) -> Result<(), StoreError> {
+        writer.write(&self.paths.output_temp, self.failpoints)
     }
 
     /// Reads the lines of `range` that the stream still holds (spec §7.4 kind 2: fetched by
@@ -793,6 +810,12 @@ impl Store {
     /// Arms a failpoint for the operations that follow (tests only).
     pub(crate) fn arm(&mut self, at: Option<Failpoint>) {
         self.failpoints.armed = at;
+    }
+
+    /// Sets the size below which the chunks of writers created from now on take more frames
+    /// (tests only: small, so that a few lines start new chunks).
+    pub(crate) fn set_open_chunk_bytes(&mut self, bytes: u64) {
+        self.open_chunk_bytes = bytes;
     }
 }
 

@@ -337,7 +337,7 @@ fn byte_counts_stay_exact_through_clears_deletes_and_rewrites() -> Result<()> {
     let mut store = Store::open(&root)?;
     let mut nb = notebook(&mut store);
     let runs: Vec<RunId> = (0..3).map(|i| finished_run(&mut store, &mut nb, i)).collect();
-    // An open chunk rewritten by small publishes of one writer.
+    // An open chunk that small publishes of one writer append to.
     let running = start_run(&mut store, &mut nb, "tail -f");
     let source = OutputSource::Run(running);
     let mut writer = store.output_writer(source)?;

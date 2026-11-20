@@ -1,7 +1,7 @@
-//! Crash tests of the write path (module documentation): failpoints at every step, writers
-//! dropped mid-chunk, reopen; then no row references a missing chunk, every committed line
-//! reads back exactly, line ranges cross chunk boundaries, and the acknowledged sequence
-//! matches the lines it covers.
+//! Crash tests of the write path (module documentation): failpoints at every step, writes
+//! that are never committed, writers dropped mid-chunk, removals under a writer, reopen; then
+//! no row references a missing chunk, every committed line reads back exactly, line ranges
+//! cross chunk boundaries, and the acknowledged sequence matches the lines it covers.
 
 use std::path::{Path, PathBuf};
 
@@ -13,12 +13,16 @@ use tempfile::TempDir;
 use super::*;
 use crate::store::Failpoint;
 use crate::testing::{
-    Notebook, assert_chunk_files_match_rows, assert_no_row_without_its_chunk, files_under, line,
-    notebook, start_run,
+    Notebook, assert_chunk_files_match_rows, assert_no_row_without_its_chunk, db_path, files_under,
+    line, notebook, start_run,
 };
 use crate::{Store, StoreError};
 
 const STREAMS: usize = 3;
+
+/// Chunks of the tests take frames while smaller than this, so that a few lines start new
+/// chunks.
+const TEST_OPEN_BYTES: u64 = 4096;
 
 /// What the store must hold: per stream, the committed lines and the first kept line, and the
 /// acknowledged sequence.
@@ -58,11 +62,17 @@ struct Harness {
     model: Model,
 }
 
+fn open_store(root: &Path) -> Store {
+    let mut store = Store::open(root).unwrap();
+    store.set_open_chunk_bytes(TEST_OPEN_BYTES);
+    store
+}
+
 impl Harness {
     fn new() -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
-        let mut store = Store::open(&root).unwrap();
+        let mut store = open_store(&root);
         let mut first = notebook(&mut store);
         // Only one run of a kernel session runs at a time, so each stream gets a kernel
         // session of its own: one surface per stream.
@@ -107,7 +117,7 @@ impl Harness {
         self.kill();
         // The state exactly as the crash left it, before the store's own recovery.
         assert_no_row_without_its_chunk(&self.root);
-        let store = Store::open(&self.root).unwrap();
+        let store = open_store(&self.root);
         let recovery = store.recovery();
         assert_eq!(recovery.chunks_missing, 0, "{recovery:?}");
         assert_eq!(recovery.leftover, 0, "{recovery:?}");
@@ -124,6 +134,26 @@ impl Harness {
             Ok(n) => assert_eq!(n as u64, count),
             Err(StoreError::WriterFull { .. }) => assert_eq!(writer.next_line(), start),
             Err(err) => panic!("append: {err}"),
+        }
+    }
+
+    /// Writes a writer's lines to its chunk file without a transaction, stopping at `fail` if
+    /// set; a stop is a crash. Nothing becomes durable or readable.
+    fn write(&mut self, stream: usize, fail: Option<Failpoint>) {
+        let next = self.writers[stream].next_line();
+        let store = self.store.as_mut().unwrap();
+        store.arm(fail);
+        let written = store.write_output(&mut self.writers[stream]);
+        store.arm(None);
+        match written {
+            Ok(()) => {
+                let writer = &self.writers[stream];
+                assert_eq!((writer.pending_lines(), writer.next_line()), (0, next));
+                assert_eq!(writer.durable().lines, self.model.committed[stream]);
+                self.check_all();
+            }
+            Err(StoreError::Failpoint(_)) => self.crash(),
+            Err(err) => panic!("write: {err}"),
         }
     }
 
@@ -176,8 +206,9 @@ impl Harness {
 
     /// Publishes the selected writers and an acknowledgement into a transaction that is then
     /// dropped, without a commit and without a crash: the store keeps nothing of it, the
-    /// writers keep their pending lines, and a rewritten open chunk on disk now holds lines
-    /// its row does not describe. The same writers publish again later.
+    /// writers keep every line they did not record, and their chunk files now hold frames, or
+    /// whole chunks under their final names, that no row records. The same writers publish
+    /// again later.
     fn abandon(&mut self, mask: u8) {
         let before: Vec<u64> = self.writers.iter().map(OutputWriter::next_line).collect();
         let kernel = self.notebook.kernel.id();
@@ -191,7 +222,7 @@ impl Harness {
         txn.set_acked_seq(kernel, self.model.acked + 1).unwrap();
         drop(txn);
         for (stream, next) in before.iter().enumerate() {
-            assert_eq!(self.writers[stream].next_line(), *next, "pending lines are kept");
+            assert_eq!(self.writers[stream].next_line(), *next, "unrecorded lines are kept");
             assert_eq!(self.writers[stream].durable().lines, self.model.committed[stream]);
         }
         self.check_all();
@@ -230,11 +261,17 @@ impl Harness {
     fn chunk(&self, stream: usize, seq: u64) -> PathBuf {
         chunk_path(&self.root.join("output"), self.source(stream), seq)
     }
+
+    /// The lines of a chunk file as a whole (every frame, recorded or not).
+    fn lines_on_disk(&self, stream: usize, seq: u64) -> usize {
+        chunk::Chunk::parse(std::fs::read(self.chunk(stream, seq)).unwrap()).unwrap().lines()
+    }
 }
 
 #[derive(Debug, Clone)]
 enum Op {
     Append { stream: usize, count: u64 },
+    Write { stream: usize, fail: Option<Failpoint> },
     Publish { mask: u8, fail: Option<Failpoint> },
     Abandon { mask: u8 },
     DropWriter { stream: usize },
@@ -246,6 +283,7 @@ enum Op {
 fn failpoint() -> impl Strategy<Value = Option<Failpoint>> {
     prop_oneof![
         6 => Just(None),
+        1 => Just(Some(Failpoint::ChunkAppended)),
         1 => Just(Some(Failpoint::ChunkBeforeRename)),
         1 => Just(Some(Failpoint::ChunkAfterPublish)),
         1 => Just(Some(Failpoint::BeforeCommit)),
@@ -258,30 +296,34 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         8 => (stream.clone(), prop_oneof![3 => 1u64..30, 1 => 200u64..900])
             .prop_map(|(stream, count)| Op::Append { stream, count }),
+        4 => (stream.clone(), prop_oneof![5 => Just(None), 1 => Just(Some(Failpoint::ChunkAppended))])
+            .prop_map(|(stream, fail)| Op::Write { stream, fail }),
         6 => (1u8..8, failpoint()).prop_map(|(mask, fail)| Op::Publish { mask, fail }),
         2 => (1u8..8).prop_map(|mask| Op::Abandon { mask }),
         1 => stream.clone().prop_map(|stream| Op::DropWriter { stream }),
         1 => Just(Op::Crash),
         3 => (stream.clone(), 0u64..1500, 1u64..400)
             .prop_map(|(stream, start, len)| Op::Read { stream, start, len }),
-        1 => (stream, 0u64..1500).prop_map(|(stream, first)| Op::Remove { stream, first }),
+        2 => (stream, 0u64..1500).prop_map(|(stream, first)| Op::Remove { stream, first }),
     ]
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
 
-    /// Random interleavings of appends, publishes (some stopped by a failpoint, some rolled
-    /// back without a crash), dropped writers, crashes, reads, and removals never leave a row
-    /// without its chunk, and the store always holds exactly the committed lines.
+    /// Random interleavings of appends, writes without a commit, publishes (some stopped by a
+    /// failpoint, some rolled back without a crash), dropped writers, crashes, reads, and
+    /// removals (also of the chunk a writer appends to) never leave a row without its chunk,
+    /// and the store always holds exactly the committed lines.
     #[test]
     fn crashes_anywhere_in_the_write_path_keep_the_store_consistent(
-        ops in proptest::collection::vec(op(), 1..40)
+        ops in proptest::collection::vec(op(), 1..48)
     ) {
         let mut h = Harness::new();
         for op in ops {
             match op {
                 Op::Append { stream, count } => h.append(stream, count),
+                Op::Write { stream, fail } => h.write(stream, fail),
                 Op::Publish { mask, fail } => h.publish(mask, fail),
                 Op::Abandon { mask } => h.abandon(mask),
                 Op::DropWriter { stream } => {
@@ -307,27 +349,63 @@ fn harness_with_open_chunk() -> Harness {
     h
 }
 
+/// Spec §10.2 with ADR-114: lines written to a chunk file are neither durable nor readable
+/// until a commit records them; a crash before it loses them (they were never acknowledged).
 #[test]
-fn a_rewritten_open_chunk_published_before_a_crash_keeps_its_row_valid() {
+fn written_lines_are_recorded_only_by_a_commit() {
     let mut h = harness_with_open_chunk();
-    let first_version = std::fs::read(h.chunk(0, 0)).unwrap();
     h.append(0, 5);
-    // The rewrite is published under the same name; the rows still say 10 lines.
-    h.publish(1, Some(Failpoint::ChunkAfterPublish));
-    assert_ne!(std::fs::read(h.chunk(0, 0)).unwrap(), first_version, "rewritten in place");
-    assert_eq!(h.store().recovery().chunk_orphans_removed, 0, "it has a row: not an orphan");
-    assert_eq!(h.model.committed[0], 10);
-    // The new writer starts a new chunk at line 10; chunk 0 keeps its extra lines on disk.
-    h.append(0, 7);
+    h.write(0, None);
+    assert!(h.writers[0].unpublished());
+    assert_eq!(h.lines_on_disk(0, 0), 15, "appended to the open chunk in place");
+    assert_eq!(h.store().output_size(h.source(0)).unwrap().lines, 10);
+    // Written lines are written once: a publish records them without writing them again.
+    let len = std::fs::metadata(h.chunk(0, 0)).unwrap().len();
     h.publish(1, None);
-    assert!(h.chunk(0, 1).is_file());
+    assert_eq!(std::fs::metadata(h.chunk(0, 0)).unwrap().len(), len);
+    assert_eq!(h.model.committed[0], 15);
+    assert!(!h.writers[0].unpublished());
     h.check_all();
-    h.check_read(0, 8, 5);
+
+    h.append(0, 4);
+    h.write(0, None);
+    h.crash();
+    assert_eq!(h.model.committed[0], 15, "the written lines went with the crash");
+    assert_eq!(h.lines_on_disk(0, 0), 19, "they stay on disk after the recorded prefix");
+    assert_eq!(h.writers[0].next_line(), 15);
+    h.append(0, 3);
+    h.publish(1, None);
+    assert!(h.chunk(0, 1).is_file(), "a new writer starts a new chunk");
+    assert_eq!(h.lines_on_disk(0, 0), 19, "and never appends to an earlier writer's");
+    h.check_all();
 }
 
-/// A publish that fails after its chunk file is in place, in a transaction that goes on: the
-/// acknowledgement commits, no chunk row does, the file is an orphan (new chunk) or an
-/// extended open chunk, and the same writer publishes again.
+#[test]
+fn frames_appended_before_a_crash_are_never_served() {
+    for fail in [Failpoint::ChunkAppended, Failpoint::ChunkAfterPublish] {
+        let mut h = harness_with_open_chunk();
+        let first_version = std::fs::read(h.chunk(0, 0)).unwrap();
+        h.append(0, 5);
+        // Appended in place (and with the second failpoint flushed); the row still says 10.
+        h.publish(1, Some(fail));
+        let now = std::fs::read(h.chunk(0, 0)).unwrap();
+        assert_eq!(now[..first_version.len()], first_version[..], "the recorded prefix stays");
+        assert!(now.len() > first_version.len(), "{fail:?}");
+        assert_eq!(h.store().recovery().chunk_orphans_removed, 0, "it has a row: not an orphan");
+        assert_eq!(h.model.committed[0], 10);
+        // The new writer starts a new chunk at line 10; chunk 0 keeps its extra lines on disk.
+        h.append(0, 7);
+        h.publish(1, None);
+        assert!(h.chunk(0, 1).is_file());
+        h.check_all();
+        h.check_read(0, 8, 5);
+    }
+}
+
+/// A publish that fails after its chunk file is durable, in a transaction that goes on: the
+/// acknowledgement commits, no chunk row does, the file is an orphan under its final name (new
+/// chunk) or holds frames after its recorded prefix (open chunk), and the same writer
+/// publishes again without writing the lines again.
 #[test]
 fn a_failed_publish_lets_the_transaction_commit_and_the_same_writer_retry() {
     for open in [false, true] {
@@ -348,13 +426,14 @@ fn a_failed_publish_lets_the_transaction_commit_and_the_same_writer_retry() {
         // The acknowledgement is stored; no line or chunk row of the failed publish is.
         h.check_all();
         assert_eq!(h.writers[0].durable().lines, lines_before);
-        assert_eq!(h.writers[0].pending_lines(), 4, "the writer kept its lines");
-        let on_disk = chunk::Chunk::parse(std::fs::read(h.chunk(0, 0)).unwrap()).unwrap();
-        assert_eq!(on_disk.lines() as u64, lines_before + 4, "open: {open}");
+        assert!(h.writers[0].unpublished(), "the writer kept its lines");
+        assert_eq!(h.writers[0].next_line(), lines_before + 4);
+        assert_eq!(h.lines_on_disk(0, 0) as u64, lines_before + 4, "open: {open}");
 
         // The same writer publishes again; everything reads back, also after a crash.
         h.publish(1, None);
         assert_eq!(h.model.committed[0], lines_before + 4);
+        assert_eq!(h.lines_on_disk(0, 0) as u64, lines_before + 4, "written once");
         h.check_all();
         h.crash();
         assert_eq!(h.store().recovery().chunk_orphans_removed, 0, "the retry gave the file a row");
@@ -367,15 +446,36 @@ fn a_rolled_back_publish_is_published_again_by_the_same_writer() {
     h.append(0, 5);
     h.abandon(1);
     // The open chunk on disk holds 15 lines; its row still says 10.
-    let on_disk = chunk::Chunk::parse(std::fs::read(h.chunk(0, 0)).unwrap()).unwrap();
-    assert_eq!(on_disk.lines(), 15);
+    assert_eq!(h.lines_on_disk(0, 0), 15);
     assert_eq!(h.store().output_size(h.source(0)).unwrap().lines, 10);
-    // The same writer still holds lines 10..15, appends more, and rewrites the chunk again.
+    // The same writer still holds lines 10..15, appends more, and appends them in place.
     h.append(0, 3);
     h.publish(1, None);
     assert_eq!(h.model.committed[0], 18);
-    assert!(!h.chunk(0, 1).exists(), "the open chunk was rewritten, not replaced");
+    assert!(!h.chunk(0, 1).exists(), "the open chunk took them, no new chunk did");
     h.check_all();
+    h.crash();
+}
+
+/// Retention or a clear removes the chunk a writer appends to while lines written to it are
+/// not recorded yet: the next publish reads them back and records them in a new chunk.
+#[test]
+fn lines_written_to_a_removed_chunk_are_recorded_in_a_new_one() {
+    let mut h = harness_with_open_chunk();
+    h.append(0, 5);
+    h.write(0, None);
+    h.remove(0, 10);
+    assert!(!h.chunk(0, 0).exists(), "the open chunk's file was removed after the commit");
+    // The writer goes on writing to the file it holds.
+    h.append(0, 2);
+    h.write(0, None);
+    h.append(0, 1);
+    h.publish(1, None);
+    assert_eq!((h.model.first[0], h.model.committed[0]), (10, 18));
+    assert!(!h.chunk(0, 0).exists(), "the removed chunk never comes back");
+    assert!(h.chunk(0, 1).is_file());
+    h.check_all();
+    h.check_read(0, 10, 8);
     h.crash();
 }
 
@@ -419,6 +519,11 @@ fn an_unfinished_chunk_write_is_a_temporary_file_removed_at_open() {
     h.publish(4, Some(Failpoint::ChunkBeforeRename));
     assert_eq!(h.store().recovery().temps_removed, 1);
     assert!(files_under(&h.root.join("output").join("tmp")).is_empty());
+    // The same for a new chunk that was only written, never published.
+    h.append(2, 3);
+    h.write(2, None);
+    h.crash();
+    assert_eq!(h.store().recovery().temps_removed, 1);
 }
 
 #[test]
@@ -437,6 +542,8 @@ fn the_acknowledged_sequence_commits_with_the_lines_it_covers() {
 fn a_dropped_writer_loses_only_unpublished_lines() {
     let mut h = harness_with_open_chunk();
     h.append(0, 20);
+    h.write(0, None);
+    h.append(0, 5);
     h.writers[0] = h.store().output_writer(h.source(0)).unwrap();
     assert_eq!(h.writers[0].next_line(), 10);
     h.append(0, 3);
@@ -445,7 +552,7 @@ fn a_dropped_writer_loses_only_unpublished_lines() {
 }
 
 #[test]
-fn an_open_chunk_removed_by_retention_is_not_rewritten() {
+fn an_open_chunk_removed_by_retention_is_not_written_again() {
     let mut h = harness_with_open_chunk();
     h.remove(0, 10);
     assert!(!h.chunk(0, 0).exists(), "removed after the commit");
@@ -474,16 +581,72 @@ fn removed_output_files_left_by_a_crash_after_the_commit_are_collected() {
 }
 
 #[test]
-fn small_publishes_rewrite_one_open_chunk_until_it_is_full() {
+fn small_publishes_append_to_one_open_chunk_until_it_is_full() {
     let mut h = Harness::new();
     let mut publishes = 0;
-    while h.store().output_size(h.source(0)).unwrap().bytes < 3 * OPEN_CHUNK_BYTES as u64 {
-        h.append(0, 20);
+    while h.store().output_disk_bytes(None).unwrap() < 3 * TEST_OPEN_BYTES {
+        h.append(0, 3);
         h.publish(1, None);
         publishes += 1;
     }
     let chunks = files_under(&h.root.join("output")).len();
     assert!(chunks >= 3 && chunks < publishes / 2, "{chunks} chunks for {publishes} publishes");
+    for file in files_under(&h.root.join("output")) {
+        let len = std::fs::metadata(&file).unwrap().len();
+        assert!(len < 2 * TEST_OPEN_BYTES, "{} has {len} bytes", file.display());
+    }
+    h.check_all();
+}
+
+/// A reader that read an open chunk takes only the frames appended since when the chunk has
+/// grown, so following the end of a stream reads each byte once: the prefix it read is not
+/// read again (here it is damaged on disk afterwards, and the read still succeeds).
+#[test]
+fn a_cached_open_chunk_is_extended_by_the_frames_appended_since() {
+    let mut h = harness_with_open_chunk();
+    h.check_read(0, 0, 10);
+    let held = h.store().chunk_cache_held();
+    let chunk = h.chunk(0, 0);
+    let mut bytes = std::fs::read(&chunk).unwrap();
+    bytes[chunk::HEADER_LEN + 9] ^= 1;
+    std::fs::write(&chunk, &bytes).unwrap();
+    h.append(0, 5);
+    h.publish(1, None);
+    h.check_read(0, 0, 15);
+    assert!(h.store().chunk_cache_held() > held);
+    // Read afresh, the damage is found.
+    h.kill();
+    let store = open_store(&h.root);
+    let err = store.read_lines(OutputSource::Run(h.runs[0]), 0..15).unwrap_err();
+    assert!(matches!(err, StoreError::ChunkCorrupt { seq: 0, .. }), "{err:?}");
+}
+
+/// A store written by a build before chunk format version 2 is still read: a version 1 chunk
+/// whole, also one whose row records fewer lines than it holds (a rewrite published before a
+/// crash); the stream goes on in version 2 chunks.
+#[test]
+fn version_1_chunks_of_an_earlier_build_are_still_read() {
+    let mut h = harness_with_open_chunk();
+    h.kill();
+    let mut records = chunk::Records::default();
+    for i in 0..12 {
+        records.push(&line(0, i));
+    }
+    let mut file = Vec::new();
+    let full_len = chunk::write_v1(&mut file, 0, &[&records]).unwrap();
+    std::fs::write(h.chunk(0, 0), &file).unwrap();
+    let mut ten = records.clone();
+    ten.truncate(10);
+    let recorded_len = chunk::write_v1(&mut Vec::new(), 0, &[&ten]).unwrap();
+    assert!(recorded_len < full_len);
+    let conn = rusqlite::Connection::open(db_path(&h.root)).unwrap();
+    conn.execute("UPDATE output_chunks SET file_len = ?1 WHERE seq = 0", [recorded_len]).unwrap();
+    drop(conn);
+    h.crash();
+    h.check_read(0, 0, 12);
+    h.append(0, 4);
+    h.publish(1, None);
+    assert!(h.chunk(0, 1).is_file());
     h.check_all();
 }
 
@@ -498,6 +661,9 @@ fn reading_a_missing_or_damaged_chunk_is_a_typed_error() {
     std::fs::write(&chunk, &bytes).unwrap();
     let err = h.store().read_lines(source, 0..3).unwrap_err();
     assert!(matches!(err, StoreError::ChunkCorrupt { seq: 0, .. }), "{err:?}");
+    std::fs::write(&chunk, &bytes[..bytes.len() - 1]).unwrap();
+    let err = h.store().read_lines(source, 0..3).unwrap_err();
+    assert!(matches!(err, StoreError::ChunkCorrupt { seq: 0, .. }), "shorter than its row");
     std::fs::remove_file(&chunk).unwrap();
     let err = h.store().read_lines(source, 0..3).unwrap_err();
     assert!(matches!(err, StoreError::ChunkMissing { seq: 0, .. }), "{err:?}");
@@ -548,11 +714,17 @@ fn appends_skip_resent_lines_refuse_gaps_and_respect_the_budget() {
     }
     assert!(appended >= 3, "a few of the largest lines fit the budget");
     assert!(writer.pending_bytes() <= WRITER_BUDGET);
-    h.publish(1, None);
+    // A whole budget is written as one new chunk within the reader's limit.
+    h.write(0, None);
     assert_eq!(h.writers[0].pending_lines(), 0);
-    // After the publish the writer is empty again, so the largest line fits.
+    // After the write the writer's memory is empty again, so the largest line fits.
     let next = h.writers[0].next_line();
     assert_eq!(h.writers[0].append(next, std::slice::from_ref(&big)).unwrap(), 1);
+    h.publish(1, None);
+    for file in files_under(&h.root.join("output")) {
+        assert!(std::fs::metadata(&file).unwrap().len() <= MAX_CHUNK_FILE_BYTES);
+    }
+    h.check_all();
 }
 
 #[test]

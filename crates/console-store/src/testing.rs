@@ -131,13 +131,13 @@ pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The chunk files every row references, from an independent connection (the store must be
-/// closed): `(path, rows' line count)`.
-pub(crate) fn chunk_rows(root: &Path) -> Vec<(PathBuf, u64, u64)> {
+/// closed): `(path, row's first line, row's line count, row's file length)`.
+pub(crate) fn chunk_rows(root: &Path) -> Vec<(PathBuf, u64, u64, u64)> {
     let conn = Connection::open(db_path(root)).unwrap();
     let mut statement = conn
         .prepare(
-            "SELECT s.run, s.cell, c.seq, c.first_line, c.lines FROM output_chunks c \
-             JOIN output_streams s ON s.id = c.stream",
+            "SELECT s.run, s.cell, c.seq, c.first_line, c.lines, c.file_len \
+             FROM output_chunks c JOIN output_streams s ON s.id = c.stream",
         )
         .unwrap();
     statement
@@ -158,6 +158,7 @@ pub(crate) fn chunk_rows(root: &Path) -> Vec<(PathBuf, u64, u64)> {
                 crate::output::chunk_path(&root.join("output"), source, seq),
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         })
         .unwrap()
@@ -166,20 +167,27 @@ pub(crate) fn chunk_rows(root: &Path) -> Vec<(PathBuf, u64, u64)> {
 }
 
 /// The decisive invariant (spec §10.2), checked from outside the store: every chunk row has
-/// its file, and that file holds at least the row's lines from the row's first line.
+/// its file, and the prefix of that file the row records (header and whole frames, see
+/// `output::chunk`) holds exactly the row's lines from the row's first line.
 pub(crate) fn assert_no_row_without_its_chunk(root: &Path) -> usize {
     let rows = chunk_rows(root);
-    for (path, first_line, lines) in &rows {
-        let bytes = std::fs::read(path)
+    for (path, first_line, lines, file_len) in &rows {
+        let mut bytes = std::fs::read(path)
             .unwrap_or_else(|err| panic!("row of {} has no file: {err}", path.display()));
+        assert!(bytes.len() as u64 >= *file_len, "{} is shorter than its row", path.display());
+        // A version 1 file is whole and may hold more lines than its row records.
+        let whole = bytes.starts_with(&crate::output::chunk::MAGIC_V1);
+        if !whole {
+            bytes.truncate(*file_len as usize);
+        }
         let chunk = crate::output::chunk::Chunk::parse(bytes)
             .unwrap_or_else(|reason| panic!("{} is corrupt: {reason}", path.display()));
         assert_eq!(chunk.first_line(), *first_line, "{}", path.display());
-        assert!(
-            chunk.lines() as u64 >= *lines,
-            "{} holds fewer lines than its row",
-            path.display()
-        );
+        if whole {
+            assert!(chunk.lines() as u64 >= *lines, "{} differs from its row", path.display());
+        } else {
+            assert_eq!(chunk.lines() as u64, *lines, "{} differs from its row", path.display());
+        }
     }
     rows.len()
 }

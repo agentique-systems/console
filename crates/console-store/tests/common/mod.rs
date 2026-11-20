@@ -133,13 +133,13 @@ pub fn chunk_file(root: &Path, source: OutputSource, seq: u64) -> PathBuf {
         .join(format!("{tag}{hex}-{seq:08x}.chunk"))
 }
 
-/// The chunk rows, read with an independent connection: `(file, first line, lines)`. The
-/// store must be closed.
-pub fn chunk_rows(root: &Path) -> Vec<(PathBuf, u64, u64)> {
+/// The chunk rows, read with an independent connection: `(file, first line, lines, file
+/// length)`. The store must be closed.
+pub fn chunk_rows(root: &Path) -> Vec<(PathBuf, u64, u64, u64)> {
     let conn = connection(root);
     let mut statement = conn
         .prepare(
-            "SELECT s.run, s.cell, c.seq, c.first_line, c.lines FROM output_chunks c \
+            "SELECT s.run, s.cell, c.seq, c.first_line, c.lines, c.file_len FROM output_chunks c \
              JOIN output_streams s ON s.id = c.stream ORDER BY s.id, c.seq",
         )
         .unwrap();
@@ -152,7 +152,7 @@ pub fn chunk_rows(root: &Path) -> Vec<(PathBuf, u64, u64)> {
                 (None, Some(cell)) => OutputSource::Cell(CellId::from_bytes(&cell).unwrap()),
                 (None, None) => panic!("an output stream without a source"),
             };
-            Ok((chunk_file(root, source, row.get(2)?), row.get(3)?, row.get(4)?))
+            Ok((chunk_file(root, source, row.get(2)?), row.get(3)?, row.get(4)?, row.get(5)?))
         })
         .unwrap()
         .collect::<Result<_, _>>()
@@ -160,18 +160,31 @@ pub fn chunk_rows(root: &Path) -> Vec<(PathBuf, u64, u64)> {
 }
 
 /// Spec §10.2 "metadata never points to a missing chunk", checked from outside: every chunk
-/// row's file exists and starts with the documented header (magic, first line, at least the
-/// row's line count). Returns the number of rows. The store must be closed.
+/// row's file exists, starts with the documented header (magic of format version 2, first
+/// line), and the prefix the row records is whole frames holding exactly the row's line count
+/// (the file may go on after it: frames not recorded yet). Returns the number of rows. The
+/// store must be closed.
 pub fn assert_no_row_without_its_chunk(root: &Path) -> usize {
+    let u32_at =
+        |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     let rows = chunk_rows(root);
-    for (file, first_line, lines) in &rows {
+    for (file, first_line, lines, file_len) in &rows {
         let bytes = std::fs::read(file)
             .unwrap_or_else(|err| panic!("chunk row has no file {}: {err}", file.display()));
-        assert!(bytes.len() >= 28, "{} is too short", file.display());
-        assert_eq!(&bytes[..8], b"CNSLOUT\x01", "{}", file.display());
+        let recorded = usize::try_from(*file_len).unwrap();
+        assert!(bytes.len() >= recorded, "{} is shorter than its row", file.display());
+        assert_eq!(&bytes[..8], b"CNSLOUT\x02", "{}", file.display());
         assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), *first_line);
-        let in_file = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-        assert!(u64::from(in_file) >= *lines, "{} holds fewer lines than its row", file.display());
+        // Frames: line count, records length, one offset per line, records, checksum.
+        let (mut at, mut in_prefix) = (16usize, 0u64);
+        while at < recorded {
+            let (count, records) = (u32_at(&bytes, at), u32_at(&bytes, at + 4));
+            assert!(count > 0, "{}: a frame without lines", file.display());
+            at += 8 + 4 * count as usize + records as usize + 4;
+            in_prefix += u64::from(count);
+        }
+        assert_eq!(at, recorded, "{}: the row ends inside a frame", file.display());
+        assert_eq!(in_prefix, *lines, "{} differs from its row", file.display());
     }
     rows.len()
 }
