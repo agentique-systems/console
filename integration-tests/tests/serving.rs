@@ -50,6 +50,7 @@ fn main() {
         ("a_client_resumes_after_its_last_delta_and_starts_over_with_a_new_daemon", resume),
         ("a_run_of_100000_lines_is_fetched_in_pages", fetch_100k),
         ("input_from_two_clients_is_serialized", input_from_two_clients),
+        ("an_open_paste_ends_when_its_client_leaves_or_sends_nothing_for_5_s", paste_rule),
         ("the_terminal_size_follows_the_size_authority", size_authority),
         ("completion_answers_within_its_deadline_from_history_and_paths", completion),
         ("history_is_filtered_by_directory_and_paged", history),
@@ -493,6 +494,54 @@ fn input_from_two_clients() -> anyhow::Result<()> {
             .collect();
         ensure!(echoed == words, "the program got the input in its order: {echoed:?}");
         Ok(())
+    })
+}
+
+/// Whether `client` may send input to `run` now, or another client's paste holds it (`BUSY`).
+fn input_admitted(client: &Client, run: RunId) -> anyhow::Result<bool> {
+    match client.input(run, &InputEvent::Focus(true)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.code() == Some(console_protocol::common::ErrorCode::Busy) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// client.md "Paste": one paste is open per kernel session; while it is open other input is
+/// `BUSY`; the daemon ends it when the pasting client disconnects, or after 5 s without a part.
+fn paste_rule() -> anyhow::Result<()> {
+    use console_domain::input::PastePart;
+    with_notebook("paste", raw_kernel(&["echo"])?, |harness, seeded| {
+        let other = harness.restart()?;
+        let Some((kernel, run)) = running_kernel(harness, &other, seeded, "paste")? else {
+            return harness.stop();
+        };
+        let open = |client: &Client| -> anyhow::Result<()> {
+            let part = PastePart { text: "pasted".into(), first: true, last: false };
+            client.input(run, &InputEvent::Paste(part))?;
+            Ok(())
+        };
+        // The pasting client leaves: the paste ends at once.
+        let paster = harness.client(ClientKind::Cli)?;
+        open(&paster)?;
+        ensure!(!input_admitted(&other, run)?, "input waits while a paste is open");
+        drop(paster);
+        ensure!(
+            wait_until(STEP, || input_admitted(&other, run).unwrap_or(false)),
+            "the paste of a client that left was ended"
+        );
+        // A paste that sees no part for 5 s ends too.
+        let paster = harness.client(ClientKind::Cli)?;
+        let started = Instant::now();
+        open(&paster)?;
+        ensure!(!input_admitted(&other, run)?);
+        ensure!(
+            wait_until(STEP, || input_admitted(&other, run).unwrap_or(false)),
+            "the paste timed out"
+        );
+        ensure!(started.elapsed() >= Duration::from_secs(4), "{:?}", started.elapsed());
+        end_kernel(&other, kernel)?;
+        drop((other, paster));
+        harness.stop()
     })
 }
 
