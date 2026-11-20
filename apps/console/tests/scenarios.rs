@@ -18,8 +18,9 @@
 //! ```
 //!
 //! (`-p consoled -p console-host` builds the daemon and the session host next to `console.exe`,
-//! where the window starts them from; the config file lets the run take minutes; xtask conpty`n//! installs the pinned ConPTY that a release package carries, spec §5.3.) Scenario G
-//! needs a bash kernel (M1-10) and is not run.
+//! where the window starts them from; the config file lets the run take minutes; `xtask conpty`
+//! installs the pinned ConPTY that a release package carries, spec §5.3.) Scenario G needs a
+//! bash kernel (M1-10) and is not run.
 //!
 //! The run uses a channel and a data directory of its own: a fresh install for Scenario A. The
 //! script starts `console.exe` through the desktop's shell, as a person does: a test process is
