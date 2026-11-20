@@ -20,8 +20,11 @@ console-store.workspace = true
 consoled.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-# Ending session hosts a scenario left behind through their endpoints (`notebook::HostsGuard`).
-tokio = { workspace = true, features = ["rt", "time"] }
+# Ending session hosts a scenario left behind through their endpoints (`notebook::HostsGuard`),
+# and the old session host of `it-upgrade`.
+tokio = { workspace = true, features = ["rt", "time", "macros", "io-util"] }
+# The old session host of `it-upgrade` measures its messages for credit (spec §6.5).
+prost.workspace = true
 
 # Process handles, job objects, and process statistics for the harness (`src/os/win.rs`).
 [target.'cfg(windows)'.dependencies]
@@ -70,3 +73,16 @@ harness = false
 
 [lints]
 workspace = true
+
+# The helpers of the upgrade scenarios: a ticking kernel, and a session host of the previous
+# host protocol version (spec §6.8).
+[[bin]]
+name = "it-upgrade"
+path = "src/bin/it_upgrade.rs"
+
+# Upgrade survival: daemons and hosts started from versioned build directories, a daemon crash,
+# a newer build's daemon adopting an older build's hosts, Scenario R (spec §6.8). Needs
+# `consoled` and `console-host` built next to the tests, like `kernels`.
+[[test]]
+name = "upgrade"
+harness = false

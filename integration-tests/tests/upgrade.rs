@@ -1,0 +1,528 @@
+//! Upgrade survival with real daemons and session hosts started from versioned build
+//! directories (spec §6.3, §6.8, §10.4, Scenario R; `console_platform::builds`).
+//!
+//! Each scenario installs builds of this checkout's daemon, each with a session host, into an
+//! install root of its own (`builds::install`, the dev layout), seeds the store of a daemon on a
+//! channel of its own, and runs daemons from those build directories: directly, as children of
+//! the test that it kills to crash them, and autostarted by the next client (detached; the
+//! harness stops it by request). A daemon starts its session hosts from its own build
+//! directory, so the hosts of an older build keep running their own binaries after a newer
+//! daemon adopted them.
+//!
+//! **Processes.** As in `kernels.rs`: session hosts are detached; a scenario ends its kernels
+//! through the daemon, and `HostsGuard` ends what a failed scenario leaves. On Windows a test
+//! inside cargo's job cannot start hosts detached; the scenarios then print a visible `SKIP`
+//! (run them with `remote run --direct-nextest`).
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, bail, ensure};
+use console_client::{Autostart, Client, ClientError};
+use console_domain::completion::CompletionRequest;
+use console_domain::document::{CellKind, Document, SystemNotice};
+use console_domain::env::ExecEnv;
+use console_domain::ids::{KernelSessionId, RunId};
+use console_domain::kernel::{KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec};
+use console_domain::output::OutputSource;
+use console_domain::run::RunStatus;
+use console_integration_tests::harness::{
+    DaemonHarness, NEVER_IDLE_SECS, STEP, consoled_program, eventually, hex,
+};
+use console_integration_tests::notebook::{
+    Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, seed, start_kernel,
+    stored_document, stored_lines, wait_kernel,
+};
+use console_integration_tests::os;
+use console_integration_tests::runner::{self, Scenario};
+use console_platform::builds::{self, Build};
+use console_protocol::client::pb;
+use console_protocol::common::handshake::ClientKind;
+use console_protocol::common::{ErrorCode, WireId};
+
+fn main() {
+    let scenarios: &[Scenario] = &[
+        ("scenario_r_kernels_survive_a_daemon_crash_and_an_upgrade", scenario_r),
+        ("a_newer_daemon_adopts_the_hosts_of_the_previous_host_protocol", previous_protocol),
+    ];
+    runner::main(scenarios)
+}
+
+/// How often the ticking kernels print a line, in milliseconds.
+const TICK_MS: u64 = 20;
+
+/// How long a scenario leaves its kernels without a daemon.
+const OUTAGE: Duration = Duration::from_secs(2);
+
+/// Tick lines a kernel printed during an outage that its run must show afterwards: half of
+/// those it printed, which leaves room for the rows still on its screen (not output yet).
+const OUTAGE_LINES: u64 = OUTAGE.as_millis() as u64 / TICK_MS / 2;
+
+fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// A program built with this suite, next to `consoled`.
+fn program(name: &str) -> anyhow::Result<PathBuf> {
+    let path = consoled_program()?.with_file_name(exe(name));
+    ensure!(
+        path.is_file(),
+        "{} is missing: build it with this suite (nextest run -p console-integration-tests \
+         -p consoled -p console-host)",
+        path.display()
+    );
+    Ok(path)
+}
+
+/// Installs a build named `name` of this checkout's daemon, with `host` as its `console-host`.
+fn install(root: &Path, name: &str, installed: u64, host: &Path) -> anyhow::Result<Build> {
+    let files = [
+        (consoled_program()?, PathBuf::from(exe("consoled"))),
+        (host.to_path_buf(), PathBuf::from(exe("console-host"))),
+    ];
+    Ok(builds::install(root, name, installed, &files)?)
+}
+
+/// A Raw-level kernel that prints `tick 0`, `tick 1`, … until it is ended.
+fn tick_kernel() -> anyhow::Result<LaunchSpec> {
+    Ok(LaunchSpec {
+        env: ExecEnv::Host,
+        program: program("it-upgrade")?.to_string_lossy().into_owned(),
+        args: vec!["tick".to_owned(), TICK_MS.to_string()],
+        cwd: None,
+        env_overrides: Vec::new(),
+        level: KernelLevel::Raw,
+    })
+}
+
+/// A daemon started from a build directory as a child of the test. Killing it is a crash;
+/// dropping it kills it.
+struct ChildDaemon(Option<Child>);
+
+impl ChildDaemon {
+    /// Starts the daemon of `build` on the harness's channel and data directory, and returns
+    /// the connection that found it serving.
+    fn start(harness: &DaemonHarness, build: &Build) -> anyhow::Result<(ChildDaemon, Client)> {
+        let mut command = Command::new(build.dir().join(exe("consoled")));
+        command
+            .arg("--channel")
+            .arg(harness.channel().as_str())
+            .arg("--data-dir")
+            .arg(harness.data_dir())
+            .arg("--idle-exit-secs")
+            .arg(harness.idle_exit_secs().to_string())
+            .args(["--log-level", "debug"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        os::quiet(&mut command);
+        let mut daemon = ChildDaemon(Some(command.spawn().context("start consoled")?));
+        let deadline = Instant::now() + STEP;
+        loop {
+            match harness.client_no_autostart(ClientKind::Cli) {
+                Ok(client) => return Ok((daemon, client)),
+                Err(ClientError::NotRunning) => {}
+                Err(error) => bail!("the daemon is not reachable: {error}"),
+            }
+            if let Some(child) = daemon.0.as_mut()
+                && let Some(status) = child.try_wait()?
+            {
+                bail!("the daemon exited at startup with {status}");
+            }
+            ensure!(Instant::now() < deadline, "the daemon did not serve within {STEP:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Kills the daemon (`TerminateProcess` / `SIGKILL`): a crash.
+    fn kill(&mut self) -> anyhow::Result<()> {
+        if let Some(mut child) = self.0.take() {
+            child.kill().context("kill the daemon")?;
+            child.wait().context("reap the daemon")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ChildDaemon {
+    fn drop(&mut self) {
+        let _ = self.kill();
+    }
+}
+
+/// A client whose connect starts the daemon of `build` (detached) when none serves the
+/// channel: the next client after a crash, or the first one of a newer build. Called only
+/// once session hosts were started detached, so a start this test's job refuses is an error.
+fn autostarting(harness: &DaemonHarness, build: &Build) -> anyhow::Result<Client> {
+    let mut options = harness.options(ClientKind::Cli);
+    let Autostart::IfAbsent { daemon_program, .. } = &mut options.autostart else {
+        bail!("the harness does not start daemons");
+    };
+    *daemon_program = build.dir().join(exe("consoled"));
+    Client::connect(&options).context("connect, starting the daemon")
+}
+
+/// The value of `name=` in a log line.
+fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.split_whitespace().find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// The index of the `LISTENING` line of the daemon that serves `client`, and the build it
+/// names.
+fn serving(harness: &DaemonHarness, client: &Client) -> anyhow::Result<(usize, String)> {
+    let instance = hex(&client.daemon().instance.to_bytes());
+    let log = harness.log();
+    let (at, line) = log
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(consoled::log_message::LISTENING))
+        .find(|(_, line)| field(line, "instance") == Some(instance.as_str()))
+        .context("no daemon logged the instance of this client")?;
+    Ok((at, field(line, "build").context("the LISTENING line names no build")?.to_owned()))
+}
+
+/// The `BUILDS_COLLECTED` line the daemon whose `LISTENING` line is `listening` logged.
+fn collected_after(harness: &DaemonHarness, listening: usize) -> Option<String> {
+    let log = harness.log();
+    let mut after = log.lines().skip(listening + 1);
+    after
+        .find(|line| {
+            line.contains(consoled::log_message::BUILDS_COLLECTED)
+                || line.contains(consoled::log_message::LISTENING)
+        })
+        .filter(|line| line.contains(consoled::log_message::BUILDS_COLLECTED))
+        .map(str::to_owned)
+}
+
+/// How many times the daemon whose `LISTENING` line is `listening` (and any after it)
+/// connected to the host of `kernel` at host protocol `version`.
+fn connections_at(
+    harness: &DaemonHarness,
+    listening: usize,
+    kernel: KernelSessionId,
+    version: &str,
+) -> usize {
+    let kernel = kernel.to_string();
+    harness
+        .log()
+        .lines()
+        .skip(listening + 1)
+        .filter(|line| line.contains(consoled::hosts::supervisor::CONNECTED))
+        .filter(|line| field(line, "kernel_session") == Some(kernel.as_str()))
+        .filter(|line| field(line, "protocol") == Some(version))
+        .count()
+}
+
+/// The number of `tick` lines at the start of `lines`: `tick 0`, `tick 1`, … in order and each
+/// once, blank rows aside. Any other line is an error: a line lost, repeated, or out of order.
+fn ticks(lines: &[String]) -> anyhow::Result<u64> {
+    let mut expected = 0_u64;
+    for line in lines.iter().map(|line| line.trim()).filter(|line| !line.is_empty()) {
+        ensure!(line == format!("tick {expected}"), "{line:?} where \"tick {expected}\" belongs");
+        expected += 1;
+    }
+    Ok(expected)
+}
+
+/// The text of the lines of `source` as the daemon serves them (spec §7.4 kind 2), from the
+/// first; none may have been removed.
+fn served_lines(client: &Client, source: OutputSource) -> anyhow::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    loop {
+        let next = lines.len() as u64;
+        let page = client.fetch_output(source, next, 0)?;
+        ensure!(page.first_line == next, "lines {next}..{} were removed", page.first_line);
+        if page.lines.is_empty() {
+            return Ok(lines);
+        }
+        lines.extend(page.lines.iter().map(|line| line.text.text().to_owned()));
+        if lines.len() as u64 >= page.size.lines {
+            return Ok(lines);
+        }
+    }
+}
+
+/// Waits until the run of every kernel serves at least its `minimum` of tick lines, all of
+/// them complete and in order; returns the counts.
+fn wait_ticks(
+    client: &Client,
+    runs: &[RunId],
+    minimum: &[u64],
+    what: &str,
+) -> anyhow::Result<Vec<u64>> {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let counts = runs
+            .iter()
+            .map(|run| ticks(&served_lines(client, OutputSource::Run(*run))?))
+            .collect::<anyhow::Result<Vec<u64>>>()?;
+        if counts.iter().zip(minimum).all(|(count, minimum)| count >= minimum) {
+            return Ok(counts);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{what}: the runs serve {counts:?} tick lines, at least {minimum:?} expected"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Every kernel is still the same live session, running the same run.
+fn still_running(
+    client: &Client,
+    kernels: &[KernelSessionId],
+    runs: &[RunId],
+) -> anyhow::Result<()> {
+    let all = kernel_sessions(client)?;
+    for (kernel, run) in kernels.iter().zip(runs) {
+        let state = all.iter().find(|info| info.id == *kernel).map(|info| info.state);
+        ensure!(state == Some(KernelState::Busy(*run)), "kernel {kernel} is {state:?}");
+    }
+    Ok(())
+}
+
+/// No surface shows "Session ended": no kernel was lost.
+fn none_lost(document: &Document) -> anyhow::Result<()> {
+    let lost = document
+        .cells()
+        .iter()
+        .any(|cell| matches!(cell.kind, CellKind::System(SystemNotice::SessionEnded { .. })));
+    ensure!(!lost, "a kernel session was lost");
+    Ok(())
+}
+
+/// Ends a kernel by the user's explicit choice and waits until it has ended.
+fn end_kernel(client: &Client, kernel: KernelSessionId) -> anyhow::Result<KernelSessionInfo> {
+    let end = Request::EndKernel(pb::EndKernel { kernel_session: kernel.to_wire() });
+    ensure!(matches!(call(client, end)?, Answer::Done(_)), "end_kernel was not done");
+    wait_kernel(client, kernel, "ended", KernelState::is_final)
+}
+
+/// Waits until no program runs from `build`, then collects the builds older than `current`
+/// and requires `build` to be among those removed.
+fn collected_once_unused(build: &Build, current: &Build) -> anyhow::Result<()> {
+    eventually("no program runs from the older build", || {
+        builds::in_use(build).is_ok_and(|used| !used)
+    })?;
+    let collected = builds::collect_older(current)?;
+    ensure!(collected.removed == [build.name()], "{collected:?}");
+    ensure!(!build.dir().exists(), "the older build is gone");
+    ensure!(current.dir().join(exe("consoled")).is_file(), "the current build is untouched");
+    Ok(())
+}
+
+/// Runs `body` against a harness whose clients may start daemons; afterwards no session host
+/// may be left registered (one that is, of a failed scenario, is ended).
+fn with_harness(
+    tag: &str,
+    body: impl FnOnce(&mut DaemonHarness) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut harness = DaemonHarness::autostart_idle(tag, NEVER_IDLE_SECS)?;
+    let hosts = HostsGuard::new(&harness);
+    let result = body(&mut harness);
+    let log = harness.log_tail();
+    let left = hosts.end_all();
+    result.map_err(|error| anyhow!("{error:#}\n{log}"))?;
+    ensure!(left == 0, "{left} session host(s) were left running\n{log}");
+    Ok(())
+}
+
+/// Spec Scenario R, §6.8, §10.4: five kernels with running cells survive a daemon crash and an
+/// upgrade, and no kernel ends without an explicit choice.
+///
+/// The daemon of build "r-old" (a child of the test) starts five kernels, each a run that
+/// prints a line every 20 ms. It is killed; the kernels go on, their hosts hold the output.
+/// It is started again and every run serves its complete output, the lines printed while no
+/// daemon ran included, every line once and in order. It is killed again, and the next
+/// client, of the newer build "r-new", starts that build's daemon: it adopts the hosts of the
+/// older build, which keep running their own binaries; again every run serves its complete
+/// output. The newer daemon refuses to stop while the kernels live; they end only when the
+/// user ends them. The older build stays in use while its hosts run and is removed once
+/// nothing runs from it.
+fn scenario_r() -> anyhow::Result<()> {
+    const SCENARIO: &str = "scenario_r_kernels_survive_a_daemon_crash_and_an_upgrade";
+    const KERNELS: usize = 5;
+    let install_root = tempfile::tempdir()?;
+    let root = install_root.path().join("builds");
+    let host = program("console-host")?;
+    let old = install(&root, "r-old", 1, &host)?;
+    let new = install(&root, "r-new", 2, &host)?;
+    let launch = tick_kernel()?;
+    with_harness("r", |harness| {
+        let seeded: Vec<Seeded> =
+            (0..KERNELS).map(|_| seed(harness, launch.clone())).collect::<Result<_, _>>()?;
+
+        // The older build's daemon starts five kernels, each with a running cell.
+        let (mut daemon, client) = ChildDaemon::start(harness, &old)?;
+        ensure!(serving(harness, &client)?.1 == old.name(), "the older build serves");
+        let mut kernels = Vec::new();
+        let mut runs = Vec::new();
+        for surface in &seeded {
+            kernels.push(start_kernel(&client, surface.surface)?.id);
+        }
+        for kernel in &kernels {
+            let running = wait_kernel(&client, *kernel, "running", |s| {
+                matches!(s, KernelState::Busy(_)) || s.is_final()
+            })?;
+            if host_refused(harness, &running, SCENARIO)? {
+                drop(client);
+                daemon.kill()?;
+                return Ok(());
+            }
+            let KernelState::Busy(run) = running.state else {
+                bail!("kernel {kernel} is {:?}", running.state);
+            };
+            runs.push(run);
+        }
+        let before = wait_ticks(&client, &runs, &[10; KERNELS], "before the crash")?;
+        drop(client);
+
+        // The daemon crashes; the kernels go on without one.
+        daemon.kill()?;
+        std::thread::sleep(OUTAGE);
+        let (mut daemon, client) = ChildDaemon::start(harness, &old)?;
+        still_running(&client, &kernels, &runs)?;
+        let minimum: Vec<u64> = before.iter().map(|count| count + OUTAGE_LINES).collect();
+        let after_crash = wait_ticks(&client, &runs, &minimum, "after the crash")?;
+        drop(client);
+
+        // An upgrade: the older daemon is gone while its hosts live, and the next client, of
+        // the newer build, starts the newer daemon.
+        daemon.kill()?;
+        std::thread::sleep(OUTAGE);
+        let client = autostarting(harness, &new)?;
+        let (listening, build) = serving(harness, &client)?;
+        ensure!(build == new.name(), "the newer build serves, not {build}");
+        still_running(&client, &kernels, &runs)?;
+        let minimum: Vec<u64> = after_crash.iter().map(|count| count + OUTAGE_LINES).collect();
+        let after_upgrade = wait_ticks(&client, &runs, &minimum, "after the upgrade")?;
+
+        // The older build's hosts hold it: the newer daemon's collection kept it.
+        let mut collected = None;
+        eventually("the newer daemon looked at the older builds", || {
+            collected = collected_after(harness, listening);
+            collected.is_some()
+        })?;
+        let collected = collected.unwrap_or_default();
+        let kept = format!("in_use=[\"{}\"]", old.name());
+        ensure!(collected.contains("removed=[]") && collected.contains(&kept), "{collected}");
+        ensure!(old.dir().join(exe("console-host")).is_file(), "the older build is kept");
+        ensure!(builds::in_use(&old)?, "the older build's hosts hold it");
+
+        // No kernel ends without an explicit choice.
+        match client.stop_daemon(false) {
+            Err(ClientError::Remote(error)) => ensure!(error.code == ErrorCode::Busy, "{error:?}"),
+            other => bail!("a stop without force must be refused while kernels live: {other:?}"),
+        }
+        ensure!(client.daemon_status()?.kernel_sessions == KERNELS as u32);
+        for kernel in &kernels {
+            let ended = end_kernel(&client, *kernel)?;
+            ensure!(matches!(ended.state, KernelState::Ended(_)), "{:?}", ended.state);
+        }
+        collected_once_unused(&old, &new)?;
+        drop(client);
+        harness.stop()?;
+
+        // What the store holds: every run complete, in order, ended; no session lost.
+        for ((surface, run), served) in seeded.iter().zip(&runs).zip(&after_upgrade) {
+            let stored = ticks(&stored_lines(harness, OutputSource::Run(*run))?)?;
+            ensure!(stored >= *served, "run {run}: {stored} tick lines stored, {served} served");
+            let document = stored_document(harness, surface.document)?;
+            let record = document.run(*run).context("the run is stored")?;
+            ensure!(record.ended_at.is_some(), "{record:?}");
+            none_lost(&document)?;
+        }
+        println!(
+            "scenario R: tick lines before the crash {before:?}, after it {after_crash:?}, \
+             after the upgrade {after_upgrade:?}"
+        );
+        Ok(())
+    })
+}
+
+/// Spec §6.8 "Daemon upgrade: the new daemon reconnects to existing hosts (it supports the
+/// previous host protocol version)", host.md "Connection".
+///
+/// The previous build's session host speaks host protocol 1.0 only (`it-upgrade`, installed as
+/// that build's `console-host`). That build's daemon starts a Full-level kernel on it and runs
+/// a command; it is killed, and the next client, of the current build, starts the current
+/// daemon. It adopts the 1.0 host: the kernel is the same session, a command runs on it and
+/// is numbered after the first, a completion request is answered without asking the kernel
+/// (a 1.0 host has no `complete`; the old host would end with an error), and the kernel ends
+/// when the user ends it.
+fn previous_protocol() -> anyhow::Result<()> {
+    const SCENARIO: &str = "a_newer_daemon_adopts_the_hosts_of_the_previous_host_protocol";
+    let install_root = tempfile::tempdir()?;
+    let root = install_root.path().join("builds");
+    let previous = install(&root, "p-previous", 1, &program("it-upgrade")?)?;
+    let current = install(&root, "p-current", 2, &program("console-host")?)?;
+    let launch = LaunchSpec { level: KernelLevel::Full, args: Vec::new(), ..tick_kernel()? };
+    with_harness("prev", |harness| {
+        let seeded = seed(harness, launch)?;
+        let (mut daemon, client) = ChildDaemon::start(harness, &previous)?;
+        let (listening, _) = serving(harness, &client)?;
+        let info = start_kernel(&client, seeded.surface)?;
+        let ready =
+            wait_kernel(&client, info.id, "ready", |s| s == KernelState::Idle || s.is_final())?;
+        if host_refused(harness, &ready, SCENARIO)? {
+            drop(client);
+            daemon.kill()?;
+            return Ok(());
+        }
+        ensure!(ready.state == KernelState::Idle && ready.level == KernelLevel::Full, "{ready:?}");
+        eventually("the previous build's daemon speaks 1.0 with its host", || {
+            connections_at(harness, listening, info.id, "1.0") >= 1
+        })?;
+        let first = run_command(&client, &seeded, info.id, "first")?;
+        drop(client);
+
+        daemon.kill()?;
+        let client = autostarting(harness, &current)?;
+        let (listening, build) = serving(harness, &client)?;
+        ensure!(build == current.name(), "the current build serves, not {build}");
+        eventually("the current daemon adopts the 1.0 host", || {
+            connections_at(harness, listening, info.id, "1.0") >= 1
+        })?;
+        let adopted = wait_kernel(&client, info.id, "idle", |s| s == KernelState::Idle)?;
+        ensure!(adopted.level == KernelLevel::Full, "{adopted:?}");
+        let second = run_command(&client, &seeded, info.id, "second")?;
+        let asked = CompletionRequest { before: "ran".into(), after: String::new() };
+        client.complete(seeded.surface, &asked, 0).context("completion")?;
+        let third = run_command(&client, &seeded, info.id, "third")?;
+
+        let ended = end_kernel(&client, info.id)?;
+        ensure!(ended.state == KernelState::Ended(KernelExit::Code(0)), "{:?}", ended.state);
+        collected_once_unused(&previous, &current)?;
+        drop(client);
+        harness.stop()?;
+
+        let document = stored_document(harness, seeded.document)?;
+        for (run, number, text) in [(first, 1, "first"), (second, 2, "second"), (third, 3, "third")]
+        {
+            let record = document.run(run).context("the run is stored")?;
+            ensure!(record.execution_number == Some(number), "{record:?}");
+            ensure!(record.status == RunStatus::Succeeded, "{record:?}");
+            let lines = stored_lines(harness, OutputSource::Run(run))?;
+            ensure!(lines == [format!("ran: {text}")], "{lines:?}");
+        }
+        none_lost(&document)
+    })
+}
+
+/// Submits `text` to the surface's kernel and waits until its run has served its output and
+/// the kernel is idle again.
+fn run_command(
+    client: &Client,
+    seeded: &Seeded,
+    kernel: KernelSessionId,
+    text: &str,
+) -> anyhow::Result<RunId> {
+    let run = client.submit_command(seeded.document, text)?.id;
+    eventually("the command ran", || {
+        served_lines(client, OutputSource::Run(run))
+            .is_ok_and(|lines| lines == [format!("ran: {text}")])
+    })?;
+    wait_kernel(client, kernel, "idle", |s| s == KernelState::Idle)?;
+    Ok(run)
+}

@@ -60,6 +60,10 @@ pub const RECONNECT_LIMIT: Duration = Duration::from_secs(120);
 /// The longest pause between two attempts to reconnect *(tunable)*.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Logged at `info` on every (re)connection to a session host, with the kernel session
+/// (`kernel_session=`) and the host protocol version both speak (`protocol=`).
+pub const CONNECTED: &str = "connected to the session host";
+
 /// What the daemon's host tasks share: who the daemon is and how hosts are started.
 #[derive(Debug, Clone)]
 pub struct HostContext {
@@ -308,13 +312,20 @@ async fn serve(
         return Ended::Broken(error.to_string());
     }
     let status = *conn.status();
+    // `negotiated` is known once the handshake is done, which `connect` waits for. A host of
+    // the build before speaks an earlier version (spec §6.8).
+    let negotiated = conn.link().negotiated().unwrap_or(console_protocol::host::V1_0);
     {
         let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
-        // `negotiated` is known once the handshake is done, which `connect` waits for.
-        let negotiated = conn.link().negotiated().unwrap_or(console_protocol::host::V1_0);
         lock(hub).host_connected(kernel, &status, negotiated, permit);
     }
-    tracing::info!(kernel_session = %kernel, resumed_from = stored, next = status.next_seq, "connected to the session host");
+    tracing::info!(
+        kernel_session = %kernel,
+        protocol = %negotiated,
+        resumed_from = stored,
+        next = status.next_seq,
+        "{CONNECTED}"
+    );
     let mut pending = Pending::default();
     loop {
         let deadline = lock(hub).host_deadline(kernel);

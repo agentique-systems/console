@@ -13,7 +13,11 @@
 //! closing the terminal) ends the kernel and the host.
 //!
 //! Exit codes: 0 when the session ended, 1 when the host could not start (endpoint taken,
-//! registry not writable), 2 for a bad command line.
+//! registry not writable, its build directory removed), 2 for a bad command line.
+//!
+//! Started from a versioned build directory (spec §6.8, `console_platform::builds`), the host
+//! holds that build in use for as long as it runs, so no newer build removes the binaries of a
+//! host whose kernel lives on.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,6 +26,7 @@ use std::str::FromStr;
 use clap::Parser;
 use console_domain::ids::KernelSessionId;
 use console_host::{HostOptions, run};
+use console_platform::builds;
 use console_platform::control::{CLOSE_GRACE, ControlEvent, ControlHandler};
 use console_platform::registry::default_registry_dir;
 use console_protocol::Channel;
@@ -85,6 +90,14 @@ fn main() -> ExitCode {
     let Ok(kernel_session) = KernelSessionId::from_str(&cli.kernel_session) else {
         eprintln!("console-host: --kernel-session must be a UUIDv7");
         return ExitCode::from(2);
+    };
+    // Held until the host exits (spec §6.8: no binary a running process uses is removed).
+    let _build = match builds::hold_current() {
+        Ok(build) => build,
+        Err(error) => {
+            tracing::error!(%error, "the host's build was removed while it started");
+            return ExitCode::from(1);
+        }
     };
     let registry_dir = match cli.registry_dir {
         Some(dir) => dir,
