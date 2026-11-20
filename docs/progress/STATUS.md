@@ -10,6 +10,12 @@ Exit criteria met (report: `docs/progress/m0-exit.md`): every spike has a result
 Server 2025 machine followed the README unmodified through clone, build, `cargo xtask ci`, and a
 dev instance (M0-24). Items carried into M1 are listed in the exit report.
 
+## M2 started (2026-11-20)
+
+Plan: `docs/progress/m2-plan.md`. Phase 1 dispatched while M1-11 finishes M1's exit evidence:
+M2-01 (contract C-2.2), M2-02 (daemon workbench), M2-06 (budgets, flood), M2-07 (upgrade
+survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
+
 ## Trial build 1 (2026-11-20)
 
 `%LOCALAPPDATA%\console-dev\try\20261120-054030-a5b1\` — release build of main at 4fae894,
