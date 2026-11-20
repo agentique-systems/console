@@ -49,23 +49,26 @@ fn an_operation_is_durable_exactly_when_its_change_is() -> Result<()> {
 }
 
 #[test]
-fn operations_are_loaded_from_a_time_on_pruned_before_one_and_never_recorded_twice() -> Result<()> {
+fn operations_are_loaded_from_a_time_on_pruned_before_one_and_replaced_when_reused() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut store = Store::open(&dir.path().join("store"))?;
     let mut txn = store.begin()?;
     for (byte, at) in [(3, 3_000), (1, 1_000), (2, 2_000)] {
         txn.remember_operation(&record(byte, at))?;
     }
-    let again = txn.remember_operation(&record(1, 4_000));
-    assert!(matches!(again, Err(StoreError::Invalid { .. })), "{again:?}");
+    // An ID reused after the daemon forgot it replaces the record: never a failure.
+    txn.remember_operation(&record(1, 4_000))?;
     let no_kind = txn.remember_operation(&OperationRecord { kind: 0, ..record(9, 1) });
     assert!(matches!(no_kind, Err(StoreError::Invalid { .. })), "{no_kind:?}");
     txn.commit()?;
 
-    assert_eq!(store.operations(Timestamp(2_000))?, [record(2, 2_000), record(3, 3_000)]);
+    assert_eq!(
+        store.operations(Timestamp(2_000))?,
+        [record(2, 2_000), record(3, 3_000), record(1, 4_000)]
+    );
     let mut txn = store.begin()?;
-    assert_eq!(txn.prune_operations(Timestamp(2_500))?, 2);
+    assert_eq!(txn.prune_operations(Timestamp(2_500))?, 1);
     txn.commit()?;
-    assert_eq!(store.operations(Timestamp(0))?, [record(3, 3_000)]);
+    assert_eq!(store.operations(Timestamp(0))?, [record(3, 3_000), record(1, 4_000)]);
     Ok(())
 }

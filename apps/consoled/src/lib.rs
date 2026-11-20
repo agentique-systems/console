@@ -390,6 +390,9 @@ fn serve_channel(
     let store = Store::open(&store_root(&dirs.data)).context("cannot open the store")?;
     let (notebook, live) =
         Notebook::load(&store, Tunables::default()).context("cannot load the store")?;
+    let operations = store
+        .operations(hub::durable::load_since(notebook::Now::current().wall))
+        .context("cannot load the operations of the daemon before")?;
     let (store, reports, store_thread) =
         storage::start(store).context("cannot start the store thread")?;
     let identity = Identity::of_this_process(env!("CARGO_PKG_VERSION").to_owned(), channel.clone());
@@ -422,7 +425,8 @@ fn serve_channel(
         let (orders, ordered) = tokio::sync::mpsc::unbounded_channel();
         let registry = context.registry_dir.clone();
         let core = Core::new(notebook, store, context, orders);
-        let (hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
+        let (mut hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
+        hub.load_operations(operations);
         let hub = Arc::new(Mutex::new(hub));
         tokio::spawn(executor::run(Arc::clone(&hub), reports, ordered));
         tracing::info!(

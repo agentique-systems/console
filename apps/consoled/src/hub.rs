@@ -27,6 +27,7 @@
 //! runs. A stop requested by a client with `force` ends the live kernel sessions first (spec
 //! §6.7) and stops once their hosts have exited.
 
+pub(crate) mod durable;
 mod kernels;
 mod serving;
 
@@ -40,7 +41,7 @@ use console_protocol::common::convert::id;
 use console_protocol::common::handshake::DaemonInstanceId;
 use console_protocol::common::{ErrorCode, MAX_FRAME_LEN, RemoteError, WireId};
 use console_protocol::{Channel, ProtocolVersion};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::hosts::{HostContext, Start};
@@ -101,6 +102,10 @@ pub enum Order {
     Wake(Instant),
 }
 
+/// Host (re)connections a subscriber of [`Core::connected`] may fall behind by before it misses
+/// some *(tunable)*.
+const CONNECTED_CAPACITY: usize = 256;
+
 /// What a hub with a notebook has: the notebook, the store thread's queue, and the host tasks.
 #[derive(Debug)]
 pub struct Core {
@@ -117,6 +122,10 @@ pub struct Core {
     /// `stop_daemon { force }` was accepted: the daemon stops once no kernel session is live
     /// and no host task runs.
     stop_when_ended: bool,
+    /// The operations the daemon before this one answered (`durable`, ADR-112).
+    durable: durable::DurableOperations,
+    /// Every host (re)connection, once its status is handled (`crate::seam`).
+    connected: broadcast::Sender<KernelSessionId>,
 }
 
 impl Core {
@@ -137,6 +146,8 @@ impl Core {
             context: Arc::new(context),
             serving: Serving::default(),
             stop_when_ended: false,
+            durable: durable::DurableOperations::default(),
+            connected: broadcast::channel(CONNECTED_CAPACITY).0,
         }
     }
 
@@ -144,6 +155,13 @@ impl Core {
     #[must_use]
     pub fn notebook(&self) -> &Notebook {
         &self.notebook
+    }
+
+    /// Every host (re)connection, once its status is handled. The serving layer sends its
+    /// screen watches again in the same plan (`crate::seam`).
+    #[must_use]
+    pub fn connected(&self) -> &broadcast::Sender<KernelSessionId> {
+        &self.connected
     }
 
     /// What the host tasks share.
@@ -645,18 +663,35 @@ impl Hub {
         key: OperationKey,
         request: &Request,
     ) -> Outcome {
+        // An ID the daemon before this one answered (ADR-112), unless this one knows it.
+        if let OperationKey::Unique(id) = key
+            && let Some(core) = self.core.as_mut()
+            && let Some(repeat) = core.durable.repeat(id, request, Instant::now())
+        {
+            return match repeat {
+                Ok(answer) => Outcome::Planned(answer, Plan::after_queued_work()),
+                Err(error) => Outcome::Now(Answer::Error(error.into()), Next::Continue),
+            };
+        }
         match self.operations.check(conn, key, request) {
             Ok(Check::Repeat(answer)) if self.core.is_some() => {
                 Outcome::Planned(*answer, Plan::after_queued_work())
             }
             Ok(Check::Repeat(answer)) => Outcome::Now(*answer, Next::Continue),
             Ok(Check::New) => {
-                let outcome = self.answer(conn, request_id, request);
+                let mut outcome = self.answer(conn, request_id, request);
                 if let Outcome::Now(answer, _)
                 | Outcome::Planned(answer, _)
                 | Outcome::Stopping(answer, _) = &outcome
                 {
                     self.operations.remember(conn, key, request, answer);
+                }
+                // A change is recorded with its operation ID, durable together (ADR-112).
+                if let (OperationKey::Unique(id), Outcome::Planned(answer, plan)) =
+                    (key, &mut outcome)
+                {
+                    let write = durable::record(id, request, answer, Now::current().wall);
+                    plan.write_with_last_commit(write);
                 }
                 outcome
             }
