@@ -20,13 +20,15 @@ possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs
 | WP | Title | Model | State |
 |---|---|---|---|
 | M1-01 | Contract C-2.1, host protocol 1.1 | opus | **merged** (01e4391) after review APPROVE_WITH_FOLLOWUPS; round 2 for follow-ups |
-| M1-02 | Session engine at Full level | opus | review CHANGES_REQUIRED (fallback message, warm-up bound, bash/zsh after fallback, history lock); fix round with completion |
+| M1-02 | Session engine at Full level | opus | **merged** (ca5e9ad) after review CHANGES_REQUIRED → rounds 2–3 → APPROVE_WITH_FOLLOWUPS (follow-ups in M1-10 item 0) |
 | M1-03 | Key encoder in `console-terminal` | opus | **merged** (33b0b25) |
 | M1-04 | Daemon core | opus | round 1 **merged** (d51772e) after review CHANGES_REQUIRED → fix round → APPROVE_WITH_FOLLOWUPS; round 2 (restore, operation-ID wiring, Full-level tests, fallback) after C-2.1 round 2 |
 | M1-05 | `console-text`, `console-document-view` | sonnet | **merged** (b57b089) |
-| M1-06 | Farm: trial builds, image tools, follow-ups | opus | DONE (`remote try`, Neovim/Python on the image, boot hydration: first pwsh start 11 s → 2 s); in review |
+| M1-06 | Farm: trial builds, image tools, follow-ups | opus | **merged** (6a0ca37) after review CHANGES_REQUIRED (trial manifest forgeable through S3) → rounds 1–2 → approved; shared xtask rebuilt |
 | M1-09 | Text input layer: input editor, live-cell key capture | opus | **merged** (8c58171): desktop 19/19 (dead keys de/pl/sv, ja/zh/ko IMEs, UIA Edit, history, search, completion) |
-| M1-08 | GUI notebook surface | opus | steps 1–2 **merged** (0fe68a6; `console-render` deleted; `chrono` replaced by `jiff` by the lead); steps 3–6 wait for M1-09 and M1-07 |
+| M1-07 | Daemon serving and sync | opus | review CHANGES_REQUIRED (paste end ordering, stale contract, input before reconnect, read replies vs pause, UNC path completion); fix round |
+| M1-10 | Prompt level: cmd and Git Bash | opus | dispatched |
+| M1-08 | GUI notebook surface | opus | steps 1–3 **merged** (ca5e9ad; editor, key capture, focus; S11, S12 deletions); step 4 (daemon) waits for M1-07 |
 
 ## Milestone
 
