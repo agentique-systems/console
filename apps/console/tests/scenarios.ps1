@@ -188,7 +188,10 @@ function StartConsole {
   $script:launches += 1
   $launcher = Join-Path $Out "launch-$($script:launches).cmd"
   $line = 'start "" "' + $Exe + '" --channel ' + $Channel + ' --data-dir "' + $DataDir + '"'
-  [IO.File]::WriteAllText($launcher, "@echo off`r`n$line`r`n")
+  # The pinned ConPTY that `cargo xtask conpty` installed for this run, as a release package
+  # carries it (spec §5.3): the session host finds it through the same cache variable.
+  $cache = if ($env:CONSOLE_DEV_CACHE) { 'set "CONSOLE_DEV_CACHE=' + $env:CONSOLE_DEV_CACHE + '"' + "`r`n" } else { '' }
+  [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$line`r`n")
   $before = @(Get-Process -Name console -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
   Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
   $script:proc = WaitFor {
@@ -341,6 +344,8 @@ Check 'D' 'after :q the document returns' ([bool]$back)
 $nvim = WaitFor { $h = HeaderOf 'nvim notes.txt'; if ($h -and $h.Label -match 'succeeded') { $h } } 20
 $count = @(Headers | Where-Object { $_.Label.Contains('command: "nvim notes.txt"') }).Count
 Check 'D' 'the cell is finished, and it is the only one of that run' (($null -ne $nvim) -and $count -eq 1) "$($nvim.Label); cells: $count"
+$frames = if ($nvim) { OutputOf $nvim.Cell } else { $null }
+Known 'D' 'its output holds no screen of nvim and nothing of earlier runs' (-not ("$frames" -match 'On branch|Pinging|~')) "$frames"
 Shot 'd-2-after'
 
 # ---- C: close and return --------------------------------------------------------------------------
