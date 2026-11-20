@@ -25,7 +25,7 @@
 //!
 //! | Shell | Started as | Files |
 //! |---|---|---|
-//! | cmd.exe | `cmd.exe [kept switches] /k <dir>\console-init.cmd`, with `PROMPT` = the markers around the user's `PROMPT` (default `$P$G`) | `console-init.cmd` (the UTF-8 code page, spec §5.8 item 4) |
+//! | cmd.exe | `cmd.exe [kept switches] /k <SystemRoot>\System32\chcp.com 65001` (the UTF-8 code page, spec §5.8 item 4: Console's own text, no file), with `PROMPT` = the markers around the user's `PROMPT` (default `$P$G`) | none |
 //! | bash on a Windows host (Git Bash, MSYS2, Cygwin) | `bash --rcfile <dir>/prompt.bash -i` | `prompt.bash` |
 //! | PowerShell 7, Windows PowerShell 5.1 | as at Full level, without the channel: `kernel.ps1` finds none and marks the user's prompt instead | none |
 //!
@@ -67,9 +67,6 @@ const ZSH_RC: &str = include_str!("scripts/zsh/zshrc.zsh");
 const ZSH_LOGIN: &str = include_str!("scripts/zsh/zlogin.zsh");
 const FISH: &str = include_str!("scripts/kernel.fish");
 const BASH_PROMPT: &str = include_str!("scripts/prompt.bash");
-/// cmd's file for `/k`: the UTF-8 code page (spec §5.8 item 4; only a program attached to the
-/// console can set it). CRLF, as batch files are written.
-const CMD_INIT: &str = "@chcp 65001>nul\r\n";
 
 /// How the shell names the two inherited pipe ends of the channel: what
 /// `console_pty::InheritedPipe::child_name` returns for each.
@@ -116,7 +113,27 @@ pub struct PromptMarkers {
     /// `PS0`). Without it the echo of a typed line is the first line the terminal shows after
     /// the input marker (cmd, PowerShell).
     pub execute: bool,
+    /// The shell's markers carry the session's nonce (bash, PowerShell): a marker without it is
+    /// no boundary. cmd can keep no nonce from its programs.
+    pub nonce: bool,
+    /// What the shell shows when it waits for the next line of an unfinished command (cmd's
+    /// `More? `, PowerShell's `>> `), where a host that types text line by line types the next
+    /// line. `None`: the shell takes multi-line text as one bracketed paste (bash).
+    pub continuation: Option<&'static str>,
 }
+
+/// cmd's markers: no status, no nonce, no execute marker; `More? ` for a continued line.
+const CMD_MARKERS: PromptMarkers =
+    PromptMarkers { execute: false, nonce: false, continuation: Some("More? ") };
+
+/// bash's markers (`prompt.bash`): status, nonce, and `C` in `PS0`.
+const BASH_MARKERS: PromptMarkers =
+    PromptMarkers { execute: true, nonce: true, continuation: None };
+
+/// PowerShell's markers (`kernel.ps1` without its kernel): status and nonce; `>> ` for a
+/// continued line.
+const POWERSHELL_MARKERS: PromptMarkers =
+    PromptMarkers { execute: false, nonce: true, continuation: Some(">> ") };
 
 /// How to start one shell with its integration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,10 +159,9 @@ pub struct BootstrapPlan {
 /// The Prompt-level markers `shell` writes on this host, if it has a Prompt level here.
 fn prompt_markers(shell: ShellKind, windows: bool) -> Option<PromptMarkers> {
     match shell {
-        ShellKind::Pwsh | ShellKind::WindowsPowerShell | ShellKind::Cmd => {
-            Some(PromptMarkers { execute: false })
-        }
-        ShellKind::Bash if windows => Some(PromptMarkers { execute: true }),
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => Some(POWERSHELL_MARKERS),
+        ShellKind::Cmd => Some(CMD_MARKERS),
+        ShellKind::Bash if windows => Some(BASH_MARKERS),
         ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => None,
     }
 }
@@ -219,13 +235,18 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
                 .filter(|prompt| !prompt.is_empty())
                 .unwrap_or_else(|| CMD_DEFAULT_PROMPT.to_owned());
             env.push(("PROMPT".into(), cmd_prompt(&user)));
-            files.push(PlanFile {
-                relative_path: "console-init.cmd".into(),
-                contents: CMD_INIT.into(),
-            });
-            // `\` as cmd.exe names paths; the PTY adapter quotes the argument as data.
-            let init = dir.join("console-init.cmd").display().to_string().replace('/', "\\");
-            args.extend(["/k".into(), init]);
+            // Console's own text, no file: the code page (spec §5.8 item 4). The PTY adapter
+            // passes each argument of the command as data (quoted), so the program's path may
+            // hold any character.
+            let root = env
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("SystemRoot"))
+                .map(|(_, value)| value.trim_end_matches('\\').to_owned());
+            let chcp = root.map_or_else(
+                || "chcp.com".to_owned(),
+                |root| format!("{root}\\System32\\chcp.com"),
+            );
+            args.extend(["/k".into(), chcp, "65001".into()]);
             args
         }
         ShellKind::Bash if level == KernelLevel::Prompt => {
@@ -343,9 +364,7 @@ fn cmd_user_args(args: &[String]) -> Result<Vec<String>, KernelError> {
 #[must_use]
 pub fn integration_version() -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for script in
-        [POWERSHELL, BASH, ZSH_ENV, ZSH_PROFILE, ZSH_RC, ZSH_LOGIN, FISH, BASH_PROMPT, CMD_INIT]
-    {
+    for script in [POWERSHELL, BASH, ZSH_ENV, ZSH_PROFILE, ZSH_RC, ZSH_LOGIN, FISH, BASH_PROMPT] {
         // A zero byte after each script keeps the boundaries between them in the digest.
         for byte in script.bytes().chain([0]) {
             hash ^= u64::from(byte);
@@ -697,7 +716,7 @@ mod tests {
         assert_eq!(prompt.level, KernelLevel::Prompt);
         assert_eq!(value(&prompt, CHANNEL_VARIABLE), None, "no channel, not even an inherited one");
         assert_eq!(prompt.args.last(), Some(&powershell_text(true)));
-        assert_eq!(prompt.prompt, Some(PromptMarkers { execute: false }));
+        assert_eq!(prompt.prompt, Some(POWERSHELL_MARKERS));
         let full = plan_for(&spec("pwsh", &[]), &[], true).expect("plan");
         assert_eq!((full.level, full.prompt), (KernelLevel::Full, prompt.prompt));
         // A Full plan needs the channel's names.
@@ -750,7 +769,7 @@ mod tests {
             let plan =
                 plan_for(&at(level, spec(program, &["--login", "-i"])), &base, true).expect("plan");
             assert_eq!(plan.level, KernelLevel::Prompt);
-            assert_eq!(plan.prompt, Some(PromptMarkers { execute: true }));
+            assert_eq!(plan.prompt, Some(BASH_MARKERS));
             assert_eq!(plan.args[0], "--rcfile");
             assert!(plan.args[1].ends_with("prompt.bash"), "{}", plan.args[1]);
             assert_eq!(plan.args[2], "-i");
@@ -765,19 +784,22 @@ mod tests {
     }
 
     /// cmd.exe (spec §4.4 table, §13.6): Prompt level through `PROMPT`, which wraps the user's
-    /// own prompt (or cmd's default) in the markers; `/k` runs only Console's own file; switches
-    /// that run a command or turn the prompt off make no plan.
+    /// own prompt (or cmd's default) in the markers; `/k` runs only Console's own text, each
+    /// argument passed as data (a Windows directory with a space and `&()^%` stays one
+    /// argument); switches that run a command or turn the prompt off make no plan.
     #[test]
     fn cmd_marks_its_prompt_through_the_environment() {
         let cmd = "C:\\Windows\\System32\\cmd.exe";
-        let plan = plan_for(&spec(cmd, &["/d"]), &[], true).expect("plan");
+        let hostile = "C:\\Win dows &()^%x%";
+        let base = vec![("SystemRoot".to_owned(), format!("{hostile}\\"))];
+        let plan = plan_for(&spec(cmd, &["/d"]), &base, true).expect("plan");
         assert_eq!(plan.level, KernelLevel::Prompt);
-        assert_eq!(plan.prompt, Some(PromptMarkers { execute: false }));
-        assert_eq!(plan.args[..2], ["/d", "/k"]);
-        assert!(plan.args[2].ends_with("\\console-init.cmd"), "{}", plan.args[2]);
-        assert_eq!(plan.args.len(), 3);
-        assert_eq!(plan.files[0].relative_path, "console-init.cmd");
-        assert_eq!(plan.files[0].contents, "@chcp 65001>nul\r\n");
+        assert_eq!(plan.prompt, Some(CMD_MARKERS));
+        let chcp = format!("{hostile}\\System32\\chcp.com");
+        assert_eq!(plan.args, ["/d", "/k", chcp.as_str(), "65001"], "Console's own text");
+        assert!(plan.files.is_empty());
+        let plan = plan_for(&spec(cmd, &[]), &[], true).expect("plan");
+        assert_eq!(plan.args, ["/k", "chcp.com", "65001"]);
         assert_eq!(
             value(&plan, "PROMPT"),
             Some("$E]7711;A;;$E\\$E]9;9;$P$E\\$P$G$E]7711;B$E\\"),

@@ -422,9 +422,10 @@ pub fn psreadline_history_lock_is_psreadlines_own(shell: &Shell, backend: &PtyBa
     if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
         return;
     }
-    if !crate::tools::builder() {
+    if !crate::tools::builder_job() {
         eprintln!(
-            "SKIP: PSReadLine's private lock name is read only on a builder (CK_REMOTE_BUILDER=1)"
+            "SKIP: PSReadLine's private lock name is read only in a builder's test job \
+             (CK_REMOTE_BUILDER=1, CONSOLE_DEV_CACHE, the runner account)"
         );
         return;
     }

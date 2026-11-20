@@ -45,6 +45,8 @@ struct Prompt {
     input: usize,
     exit: Option<i32>,
     discarded: u64,
+    /// The session's nonce, as hex (bash, PowerShell).
+    nonce: Option<String>,
 }
 
 impl Session {
@@ -127,14 +129,26 @@ impl Session {
         let (guard, ok) = self.screen.wait_until(timeout, |screen| {
             let markers = scan(&screen.bytes, from);
             let a = markers.iter().find_map(|(at, _, marker)| match marker {
-                Some(Marker::Prompt { exit, discarded }) => Some((*at, *exit, *discarded)),
+                Some(Marker::Prompt { exit, discarded, nonce }) => Some((
+                    *at,
+                    *exit,
+                    *discarded,
+                    nonce.as_ref().map(console_kernel::Token::to_hex),
+                )),
                 _ => None,
             });
-            if let Some((at, exit, discarded)) = a
-                && let Some((_, input, _)) =
-                    markers.iter().find(|(b, _, m)| *b > at && matches!(m, Some(Marker::Input)))
+            if let Some((at, exit, discarded, nonce)) = a
+                && let Some((_, input, b)) = markers
+                    .iter()
+                    .find(|(b, _, m)| *b > at && matches!(m, Some(Marker::Input { .. })))
             {
-                found = Some(Prompt { at, input: *input, exit, discarded });
+                let Some(Marker::Input { nonce: same }) = b else { unreachable!() };
+                assert_eq!(
+                    same.as_ref().map(console_kernel::Token::to_hex),
+                    nonce,
+                    "B's nonce is A's"
+                );
+                found = Some(Prompt { at, input: *input, exit, discarded, nonce });
                 return true;
             }
             screen.ended
@@ -218,6 +232,7 @@ fn cmd_marks_its_prompt() {
     let cmd = system32("cmd.exe");
     let Some((session, first)) = Session::start(&cmd, &["/d"], &|_| {}) else { return };
     assert_eq!(first.exit, None, "cmd has no exit status");
+    assert_eq!(first.nonce, None, "cmd's PROMPT is in every program's environment: no nonce");
     let name = session.work.file_name().expect("a name").to_string_lossy().into_owned();
     let dir = session.directory(&first).expect("a directory");
     assert!(dir.ends_with(&name), "{dir} is the work directory {}", session.work.display());
@@ -305,6 +320,7 @@ fn git_bash_marks_its_prompt() {
         printable(&start)
     );
     evidence("bash first prompt", &start[first.at..first.input]);
+    let nonce = first.nonce.clone().expect("bash's prompt carries the session's nonce");
     let dir = session.directory(&first).expect("a directory");
     eprintln!("bash directory {dir:?}, work {}", session.work.display());
 
@@ -313,7 +329,7 @@ fn git_bash_marks_its_prompt() {
     evidence("bash two lines", &between);
     let execute = scan(&between, 0)
         .into_iter()
-        .filter(|(_, _, m)| matches!(m, Some(Marker::Execute)))
+        .filter(|(_, _, m)| matches!(m, Some(Marker::Execute { .. })))
         .map(|(_, end, _)| end)
         .collect::<Vec<_>>();
     assert!(!execute.is_empty(), "C after the accepted line");
@@ -323,15 +339,32 @@ fn git_bash_marks_its_prompt() {
         "{output}"
     );
     assert_eq!(two.exit, Some(0));
+    assert_eq!(two.nonce.as_deref(), Some(nonce.as_str()), "one nonce for the session");
+    assert!(
+        scan(&between, 0).iter().all(|(_, _, m)| match m {
+            Some(Marker::Execute { nonce: c }) =>
+                c.as_ref().map(console_kernel::Token::to_hex) == Some(nonce.clone()),
+            _ => true,
+        }),
+        "C carries the nonce"
+    );
     eprintln!("MEASURE bash_execute_markers_for_two_lines {}", execute.len());
 
-    let (failed, _) = session.run(&two, &paste("false"));
+    // The nonce is in no program's environment, also with PS1 and PS0 exported and allexport on
+    // while the prompt is made.
+    let (exported, _) = session.run(&two, &paste("set -a; export PS1 PS0"));
+    let (shown, between) =
+        session.run(&exported, &paste(&format!("echo ck-env=$(env | grep -c {nonce})")));
+    assert!(visible(&between).contains("ck-env=0"), "{}", visible(&between));
+    let (hidden, _) = session.run(&shown, &paste("set +a"));
+
+    let (failed, _) = session.run(&hidden, &paste("false"));
     assert_eq!(failed.exit, Some(1));
 
     let (background, between) = session.run(&failed, &paste("(sleep 2; echo ck-bg) &"));
     let (_, executes, _) = scan(&between, 0)
         .into_iter()
-        .find(|(_, _, m)| matches!(m, Some(Marker::Execute)))
+        .find(|(_, _, m)| matches!(m, Some(Marker::Execute { .. })))
         .expect("C after the accepted line");
     assert!(!visible(&between[executes..]).contains("ck-bg"), "the run ends at once");
     let bg = session.wait_text(background.input, "ck-bg", TIMEOUT);
@@ -403,6 +436,7 @@ fn powershell_marks_its_prompt_without_a_channel() {
         let Some((session, first)) = Session::start(&program, &[], &setup) else { return };
         evidence(&format!("{kind:?} first prompt"), &session.bytes()[first.at..first.input]);
         assert!(visible(&session.bytes()[first.at..first.input]).contains("CKPROMPT> "));
+        assert!(first.nonce.is_some(), "PowerShell's prompt carries the session's nonce");
         let (one, between) = session.run(&first, b"Write-Output 'ck-one'\r");
         evidence(&format!("{kind:?} echo ck-one"), &between);
         assert_eq!(one.exit, Some(0));

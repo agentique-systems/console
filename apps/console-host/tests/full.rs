@@ -606,17 +606,20 @@ fn background_output_between_runs_is_a_burst_of_its_own(kind: Kind) {
 /// the hello timeout (for PowerShell, whose kernel marks the prompt when it cannot run, after a
 /// second wait for a prompt) the session continues at Raw level: `kernel_hello` says so and the
 /// host starts the launch's fallback run itself (host.md "Fallback to Raw level"), in which the
-/// user answers. The rows on the screen at the fallback (the question) are the fallback run's,
-/// not start-up output. The kernel then finds its channel closed (the host has closed both
-/// ends: its late hello goes nowhere, and what it writes after that fails) and gives the
-/// terminal back to the shell's own line editor: the shell works as an ordinary shell in the
-/// live run, and its exit status is the session's.
+/// user answers. The rows on the screen at the fallback (the question, and the last of many
+/// lines before it) are the fallback run's; the lines that had scrolled off before stay
+/// start-up output, each line in exactly one of them. The kernel then finds its channel closed
+/// (the host has closed both ends: its late hello goes nowhere, and what it writes after that
+/// fails) and gives the terminal back to the shell's own line editor: the shell works as an
+/// ordinary shell in the live run, and its exit status is the session's.
 fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
     let Some(shell) = shell(kind) else { return };
+    // More lines than the screen has rows, so that the first ones scroll off before the
+    // fallback.
     let startup = if kind.powershell() {
-        "Write-Output 'ck-waiting'\n$null = [Console]::ReadLine()\n"
+        "1..80 | ForEach-Object { Write-Output \"ck-early-$_\" }\nWrite-Output 'ck-waiting'\n$null = [Console]::ReadLine()\n"
     } else {
-        "echo ck-waiting\nread -r ck_answer\n"
+        "i=1; while [ $i -le 80 ]; do echo \"ck-early-$i\"; i=$((i+1)); done\necho ck-waiting\nread -r ck_answer\n"
     };
     let session = Session::new(&shell, startup, Duration::from_secs(4));
     runtime().block_on(async {
@@ -655,6 +658,18 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
         assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
         assert!(daemon.runs[&live].finished.is_none(), "a Raw run ends with the kernel");
         daemon.until_closed(SLOW).await.expect("the host ends");
+        // Each early line is start-up output or the fallback run's, exactly once; the first
+        // scrolled off before the fallback, the last was on the screen.
+        let startup = daemon.stream(OutputStream::Startup);
+        let run = daemon.stream(OutputStream::Run(live));
+        for n in 1..=80 {
+            let line = format!("ck-early-{n}");
+            let count = startup.iter().chain(&run).filter(|l| l.trim() == line).count();
+            assert_eq!(count, 1, "{kind:?}: {line}\nstartup {startup:?}\nrun {run:?}");
+        }
+        assert!(startup.iter().any(|l| l.trim() == "ck-early-1"), "{kind:?}: {startup:?}");
+        assert!(run.iter().any(|l| l.trim() == "ck-early-80"), "{kind:?}: {run:?}");
+        assert!(run.iter().any(|l| l.trim() == "ck-waiting"), "{kind:?}: {run:?}");
     });
     note(kind, "done");
 }

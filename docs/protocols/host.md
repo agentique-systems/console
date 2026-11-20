@@ -156,16 +156,20 @@ broken profile), the session continues at Raw level: the whole session is one li
 - **Prompt level first, where the shell has it.** A Full-level kernel whose shell marks its
   prompt when its kernel cannot run (PowerShell: a kernel that finds no channel, a closed one,
   or a language mode that forbids it marks the user's prompt instead) does not go to Raw level
-  at once: the host closes the channel and waits for the shell's first prompt marker (another
-  hello timeout), and a prompt marker that arrives while the kernel is still starting ends that
-  wait at once. At that prompt the session continues at Prompt level (`kernel_hello` PROMPT, see
-  "Prompt level"); if no prompt comes either, at Raw level as above. A Prompt-level launch
-  whose shell shows no prompt in time falls back to Raw level the same way.
+  at once: once the host gives up on the kernel (the hello timeout, a channel that ends) it
+  closes the channel and waits for the shell's first prompt (another hello timeout). A prompt
+  the shell marked while the kernel was still starting never ends the kernel's start by itself
+  (a profile can print one); it counts as that first prompt once the host has given up. At that
+  prompt the session continues at Prompt level (`kernel_hello` PROMPT, see "Prompt level"); if
+  no prompt comes either, at Raw level as above. A Prompt-level launch whose shell shows no
+  prompt in time falls back to Raw level the same way.
 - **No fallback run, no timeout.** A launch without `raw_run` (a 1.0 daemon) has nothing to
   fall back to Raw level with: the host does not give up on a slow kernel. It keeps the channel
   open, and the kernel comes up at Full level whenever it says hello (or the session stays
   without a level until the daemon ends it). A kernel that says it is not K-0, a channel that
-  ends, or a failed `rebind` still ends the Full-level start.
+  ends, or a failed `rebind` still ends the Full-level start. A shell with Prompt level to
+  continue at (PowerShell) gets the hello timeout even then: a kernel that cannot use its
+  channel (ConstrainedLanguage) never says hello, and its prompt no longer ends the wait.
 - **A daemon below 1.1 does not adopt a host that has fallen back:** it could not read
   `kernel_hello` RAW. A host that has fallen back accepts only a `hello_ack` of 1.1 or later
   and treats any other like one of a version it does not speak (the connection is closed, the
@@ -186,29 +190,47 @@ have no kernel channel. Their prompt writes Console's prompt markers (`console_k
 OSC 9;9, `B` at the end of the prompt; Git Bash also `C` after an accepted line). No message
 changes; what the host does:
 
-- **Start.** Everything before the first prompt is startup output. At the first prompt's `B`
-  the host sends `kernel_hello` PROMPT with the prompt's directory. A launch spec that asks for
-  Full level of a shell that has only Prompt level on this host (cmd.exe, Git Bash) runs at
-  Prompt level: `kernel_hello` names the level achieved.
-- **`submit_run`.** The host types the run at the shell's prompt (after `B`), at once or at the
-  next prompt: one bracketed paste and Enter when the shell has bracketed paste on, otherwise
-  one line and Enter at a time, each at the shell's next prompt. `run_started` goes out when
-  the text is typed, with the type-ahead count of the prompt before it. Live input for the run
-  before that waits in the host and is written after the text.
-- **Output.** The prompt itself and the shell's echo of the typed line are no output (the echo
-  up to `C`, or, without `C`, the first non-blank line after the typing). What the terminal
-  shows while the shell sits at its prompt is background output.
-- **`run_finished`** follows the prompt after the run's last line (at its `B`, with its
-  directory): `INTERRUPTED` if the host interrupted the run, else the status the prompt
-  marker carries, `UNKNOWN` without one (cmd, spec §3.4).
+- **Whose prompt.** bash's and PowerShell's markers carry the session's nonce (a random value
+  the integration keeps in a shell variable no program sees; the host learns it from the first
+  prompt); a marker without it is no boundary. cmd can keep no nonce (its `PROMPT` is in the
+  environment of every program it starts), so a cmd prompt counts only once it has settled: its
+  `B` is the last thing the terminal showed, and the terminal then shows nothing for 150 ms
+  *(tunable)* (the console host's own sequences, such as its cursor-position query, are not
+  shown text). A cmd prompt with shown text after it (a batch file's echoed commands, a printed
+  file, a program's question) is no prompt; its rows are output.
+- **Start.** Everything before the first prompt is startup output. When the first prompt
+  counts (bash, PowerShell: at its `B`; cmd: once settled) the host sends `kernel_hello` PROMPT
+  with the prompt's directory. A launch spec that asks for Full level of a shell that has only
+  Prompt level on this host (cmd.exe, Git Bash) runs at Prompt level: `kernel_hello` names the
+  level achieved.
+- **`submit_run`.** The host types the run only at a prompt that counts, once the terminal has
+  shown nothing for 150 ms after it (shown text after a bash or PowerShell prompt starts the
+  wait again; after a cmd prompt, only the next prompt does): one bracketed paste and Enter when
+  the shell has bracketed paste on, otherwise one line and Enter at a time, the next at the
+  shell's next prompt or at its continuation prompt (cmd `More? `, PowerShell `>> `) once that
+  is the last thing shown and the terminal is quiet. `run_started` goes out when the text is
+  typed, with the type-ahead count of the prompt before it. Live input for the run before that
+  waits in the host and is written after the text.
+- **Output.** The prompt itself is no output; what the terminal shows from `A` is held and
+  dropped with the prompt, or output after all if `B` does not follow within 2 s *(tunable)* or
+  the cmd prompt does not settle. The shell's echo of the typed text is no output: lines that
+  end with a typed line, and with `C` everything up to it. For cmd and PowerShell the run's
+  output starts at its echo (a line typed ahead that ran first belongs to the stream before).
+  What the terminal shows while the shell sits at its prompt is background output.
+- **`run_finished`** follows the prompt after the run's last line, once it counts, with its
+  directory: `INTERRUPTED` if the host interrupted the run; `UNKNOWN` if the shell never showed
+  that it took the run (no `C` from bash, no echo from cmd or PowerShell by the time it sits
+  quiet at a prompt) or reports no status (cmd, spec §3.4); else the status the prompt marker
+  carries.
 - **`interrupt`** of a typed run is Ctrl-C; of a run not typed yet, it withdraws the run
   (`INTERRUPTED` without `run_started`, nothing typed).
 - **`complete`** is answered `unavailable` at once (the daemon completes from Console's own
   history and paths, spec §4.2 table).
-- **Trust.** The prompt markers carry no token: any program can print one, so a run that
-  prints one ends there, and the next queued run is typed at that marker's `B`. The daemon shows
-  every run of a Prompt-level session as unverified (`KernelLevel::verifies_runs`).
-
+- **Trust.** The markers carry no per-run token, so the boundaries are unverified: the daemon
+  shows every run of a Prompt-level session as unverified (`KernelLevel::verifies_runs`). The
+  nonce keeps a program from ending a bash or PowerShell run; a cmd prompt printed by a program
+  that then reads the terminal without showing anything (`set /p x=` with no question) does
+  settle, and the next run is typed into that program: the gap cmd leaves.
 ## Interrupt and input
 
 `interrupt` is **not ordered with input**. Input is written to the pseudoterminal in order, as

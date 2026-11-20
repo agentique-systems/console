@@ -20,6 +20,19 @@ pub fn builder() -> bool {
     std::env::var_os("CK_REMOTE_BUILDER").is_some_and(|value| value == "1")
 }
 
+/// Whether this is a builder's test job, for a test whose text must never run on a developer's
+/// machine: [`builder`] alone is one setting away, so the job must also have the builder's
+/// developer cache (`CONSOLE_DEV_CACHE`, which every job sets) and run under the builder's
+/// runner account (`console-runner` on Windows, `runner` on Linux), which no developer machine
+/// has.
+pub fn builder_job() -> bool {
+    let (variable, account) =
+        if cfg!(windows) { ("USERNAME", "console-runner") } else { ("USER", "runner") };
+    builder()
+        && std::env::var_os("CONSOLE_DEV_CACHE").is_some_and(|dir| !dir.is_empty())
+        && std::env::var_os(variable).is_some_and(|name| name.eq_ignore_ascii_case(account))
+}
+
 /// How a pinned download becomes a directory.
 enum Form {
     /// A single file, saved under this name (made executable with `chmod +x` on POSIX).

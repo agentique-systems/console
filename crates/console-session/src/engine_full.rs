@@ -13,16 +13,18 @@
 //!
 //! **Fallback (spec §4.2).** If the kernel is not ready within [`HELLO_TIMEOUT`] (counted only
 //! while the engine takes output, so a hello that waits in the terminal for a daemon is not
-//! given up, and only for a launch with a fallback run: without one there is nothing to fall
-//! back to, and a slow kernel can still come up at Full level), or the hello is not K-0, or the
+//! given up, and only for a launch with a fallback run or a shell with Prompt level to
+//! continue at: without either there is nothing to fall back to, and a slow kernel can still
+//! come up at Full level), or the hello is not K-0, or the
 //! channel cannot be moved or ends first, the host closes the channel. A kernel that starts
 //! later finds its channel closed and gives the terminal back to the shell. Then:
 //!
 //! * A shell whose kernel marks the prompt when it cannot run (PowerShell,
 //!   [`KernelChannel::prompt`]) continues at Prompt level (`engine_prompt.rs`): the session
-//!   waits for the shell's first prompt marker, and a prompt marker that arrives while the
-//!   kernel is still starting means the kernel did not start (it is a downgrade only: Prompt
-//!   level verifies nothing). If no prompt comes in time either, Raw level as below.
+//!   waits for the shell's first prompt. A prompt the shell marked while the kernel was still
+//!   starting (a kernel that could not use its channel marks it at once) is replayed then, so
+//!   that a shell already at it is not waited for; it never ends the Full-level start by
+//!   itself. If no prompt comes in time either, Raw level as below.
 //! * Otherwise the session continues at Raw level as the launch's fallback run (host.md
 //!   "Fallback to Raw level"): `kernel_hello` says Raw, then `run_started` for that run, with the
 //!   screen as it is (the rows on it belong to the run; lines that scrolled off before stay
@@ -190,6 +192,9 @@ pub(super) struct Full {
     rebind: bool,
     /// The shell's prompt markers when the kernel cannot run (see [`KernelChannel::prompt`]).
     prompt: Option<PromptMarkers>,
+    /// The last prompt the shell marked while the kernel was starting: its prompt marker and,
+    /// once it came, its input marker (see [`Engine::full_marker`]).
+    prompt_seen: Vec<Marker>,
     phase: Phase,
     /// The `hello` message, with the kernel's process id if it gave one.
     hello: Option<Option<u32>>,
@@ -331,6 +336,7 @@ impl Full {
             init,
             rebind: channel.rebind,
             prompt: channel.prompt,
+            prompt_seen: Vec::new(),
             phase: Phase::Starting,
             hello: None,
             capabilities: Vec::new(),
@@ -502,7 +508,7 @@ impl Full {
                 Some(Boundary::End)
             }
             // Prompt level's markers make no boundary of a Full-level kernel.
-            Marker::Prompt { .. } | Marker::Input | Marker::Execute => None,
+            Marker::Prompt { .. } | Marker::Input { .. } | Marker::Execute { .. } => None,
         }
     }
 
@@ -544,7 +550,11 @@ impl<S: VtScreen> Engine<S> {
                 return;
             }
         }
-        let wait = self.fallback_run.is_some().then_some(self.hello_timeout);
+        // A shell with Prompt level to fall back to gives up on its kernel too without a
+        // fallback run: a kernel that cannot use its channel (ConstrainedLanguage) never says
+        // hello, and its prompt alone no longer ends the wait.
+        let fallback = self.fallback_run.is_some() || channel.prompt.is_some();
+        let wait = fallback.then_some(self.hello_timeout);
         self.mode = Mode::Full(Box::new(Full::new(init, channel, wait)));
     }
 
@@ -556,14 +566,18 @@ impl<S: VtScreen> Engine<S> {
     /// level (its output stays start-up output) until the daemon ends it.
     pub(super) fn fall_back(&mut self, why: &'static str) {
         self.actions.push_back(Action::CloseChannel);
-        if let Mode::Full(full) = &self.mode
+        if let Mode::Full(full) = &mut self.mode
             && let Some(markers) = full.prompt_fallback()
         {
             tracing::warn!(
                 why,
                 "the kernel's integration did not start; the session waits for the shell's prompt"
             );
+            let seen = std::mem::take(&mut full.prompt_seen);
             self.start_prompt(markers);
+            for marker in seen {
+                self.prompt_marker(Some(marker));
+            }
             return;
         }
         self.mode = Mode::Raw(None);
@@ -924,17 +938,20 @@ impl<S: VtScreen> Engine<S> {
 
     /// An OSC 7711 at its position, for a Full-level kernel: a boundary if it carries the right
     /// token at the right point, otherwise removed (spec §4.3, §4.9). A prompt marker while the
-    /// kernel starts, from a shell that marks its prompt when its kernel cannot run, says that
-    /// the kernel did not start: the session continues at Prompt level from this prompt.
+    /// kernel starts, from a shell that marks its prompt when its kernel cannot run, changes
+    /// nothing: it is kept, and only if the kernel then does not start (its channel ends, or the
+    /// wait for it runs out) is that prompt replayed at Prompt level, so that a shell already
+    /// waiting at it is not waited for again.
     pub(super) fn full_marker(&mut self, marker: Option<Marker>) {
         let Mode::Full(full) = &mut self.mode else { return };
-        if matches!(marker, Some(Marker::Prompt { .. }))
-            && full.phase == Phase::Starting
-            && full.prompt_fallback().is_some()
-        {
-            self.fall_back("the shell drew its prompt: its kernel did not start");
-            self.prompt_marker(marker);
-            return;
+        if full.phase == Phase::Starting && full.prompt.is_some() {
+            match &marker {
+                Some(prompt @ Marker::Prompt { .. }) => full.prompt_seen = vec![prompt.clone()],
+                Some(input @ Marker::Input { .. }) if !full.prompt_seen.is_empty() => {
+                    full.prompt_seen.push(input.clone());
+                }
+                _ => {}
+            }
         }
         let boundary = marker.and_then(|marker| full.boundary(marker));
         match boundary {

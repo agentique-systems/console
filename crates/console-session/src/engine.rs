@@ -419,22 +419,113 @@ enum Mode {
     Prompt(Box<prompt::Prompt>),
 }
 
-/// The echo of typed text that a Prompt-level shell without an execute marker shows (cmd,
-/// PowerShell; `engine_prompt.rs`), dropped from the run's lines: blank lines before it, then
-/// each line that ends with the next typed line (it may hold the prompt before it, or a
-/// continuation prompt). The first line that does not is output, and nothing more is dropped:
-/// output is never taken for an echo that differs from what was typed.
+/// The echo of text typed into a Prompt-level shell (`engine_prompt.rs`), dropped from the
+/// output: blank lines before it, then each line that ends with the next typed line (it may
+/// hold the prompt before it, or a continuation prompt). The first line that does not is
+/// output, and nothing more is dropped: output is never taken for an echo that differs from
+/// what was typed. For a shell without an execute marker (cmd, PowerShell) the run's own output
+/// starts at its echo (`attribute`): lines before it belong to the stream before (a line typed
+/// ahead that ran first), and the echo is waited for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Echo {
     /// No echo is expected.
     None,
-    /// The typed lines whose echo has not been seen, in order; whether one was seen.
-    Waiting(VecDeque<String>, bool),
+    /// The typed lines whose echo has not been seen, in order.
+    Waiting {
+        /// The lines as the shell shows them.
+        lines: VecDeque<String>,
+        /// One was seen.
+        seen: bool,
+        /// The run whose output starts at the first echo.
+        attribute: Option<RunId>,
+    },
     /// The echo's last line was longer than one output line: its continuations are dropped
     /// too.
     Continuing,
 }
 
+/// What became of an output event with an echo expected.
+enum EchoFate {
+    /// It is output.
+    Output,
+    /// It is the echo: dropped.
+    Dropped,
+    /// It is the first echo of this run, whose output starts after it: dropped.
+    Attribute(RunId),
+}
+
+/// Which bytes of the terminal stream are shown text, as opposed to escape sequences, and the
+/// last shown bytes: a Prompt-level shell's quiet gate and continuation prompt
+/// (`engine_prompt.rs`). The console host's own sequences (its cursor-position query, cursor
+/// moves, modes) are not shown text.
+#[derive(Debug, Default)]
+struct Shown {
+    state: Escape,
+    tail: VecDeque<u8>,
+}
+
+/// Where [`Shown`] is in an escape sequence.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    #[default]
+    Ground,
+    /// After ESC.
+    Esc,
+    /// After ESC and intermediate bytes.
+    Intermediate,
+    /// In a CSI sequence.
+    Csi,
+    /// In a string sequence (OSC, DCS, SOS, PM, APC).
+    Text,
+    /// After ESC in a string sequence.
+    TextEsc,
+}
+
+/// How many shown bytes [`Shown`] keeps.
+const SHOWN_TAIL: usize = 32;
+
+impl Shown {
+    /// Takes the next bytes of the stream; whether any of them is shown text (a printable
+    /// character, a line break, a tab, a backspace).
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut shown = false;
+        for &byte in bytes {
+            self.state = match (self.state, byte) {
+                (Escape::Ground, 0x1b) => Escape::Esc,
+                (Escape::Ground, 0x08..=0x0a | 0x0d | 0x20..=0x7e | 0x80..=0xff) => {
+                    shown = true;
+                    self.tail.push_back(byte);
+                    if self.tail.len() > SHOWN_TAIL {
+                        self.tail.pop_front();
+                    }
+                    Escape::Ground
+                }
+                (Escape::Ground, _) => Escape::Ground,
+                (Escape::Esc, b'[') => Escape::Csi,
+                (Escape::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Escape::Text,
+                (Escape::Esc | Escape::Intermediate, 0x20..=0x2f) => Escape::Intermediate,
+                (Escape::Esc | Escape::Intermediate, _) => Escape::Ground,
+                (Escape::Csi, 0x40..=0x7e) => Escape::Ground,
+                (Escape::Csi, _) => Escape::Csi,
+                (Escape::Text, 0x07) => Escape::Ground,
+                (Escape::Text, 0x1b) => Escape::TextEsc,
+                (Escape::Text, _) => Escape::Text,
+                (Escape::TextEsc, b'\\') => Escape::Ground,
+                (Escape::TextEsc, _) => Escape::Text,
+            };
+        }
+        shown
+    }
+
+    /// Whether the last shown bytes are `text`, blanks at the end of either aside (the console
+    /// host may move the cursor over trailing blanks instead of writing them).
+    fn ends_with(&self, text: &str) -> bool {
+        let text = text.trim_end_matches(' ').as_bytes();
+        let blanks = self.tail.iter().rev().take_while(|&&byte| byte == b' ').count();
+        let shown = self.tail.len() - blanks;
+        shown >= text.len() && self.tail.iter().take(shown).skip(shown - text.len()).eq(text)
+    }
+}
 /// What the live run's programs reported for display (spec §5.6): kept per run, sent with the
 /// screen updates when it changed.
 #[derive(Debug, Default)]
@@ -499,11 +590,13 @@ pub struct Engine<S: VtScreen> {
     /// Background bytes arrived since the last tick.
     background_fed: bool,
     silence: Countdown,
-    /// Lines are not output of any stream now: a Prompt-level shell draws its prompt, or echoes
-    /// a typed line up to its execute marker.
-    discard: bool,
-    /// A Prompt-level shell's echo of a typed line, dropped from the run's lines.
+    /// Lines held while a Prompt-level shell draws its prompt: dropped with the prompt, or
+    /// released as output when no prompt follows (`engine_prompt.rs`).
+    held: Option<Vec<OutputEvent>>,
+    /// A Prompt-level shell's echo of typed text, dropped from the output.
     echo: Echo,
+    /// Shown text of the stream, for a Prompt-level shell.
+    shown: Shown,
     // --- reliable messages ----------------------------------------------------------------
     next_seq: u64,
     unacked: VecDeque<Reliable>,
@@ -577,8 +670,9 @@ impl<S: VtScreen> Engine<S> {
             burst_open: false,
             background_fed: false,
             silence: Countdown::new(BACKGROUND_GAP),
-            discard: false,
+            held: None,
             echo: Echo::None,
+            shown: Shown::default(),
             next_seq: 1,
             unacked: VecDeque::new(),
             unacked_bytes: 0,
@@ -697,7 +791,7 @@ impl<S: VtScreen> Engine<S> {
             }
             match &self.mode {
                 Mode::Full(full) => deadlines.extend(full.deadlines()),
-                Mode::Prompt(prompt) => deadlines.push(prompt.deadline()),
+                Mode::Prompt(prompt) => deadlines.extend(prompt.deadlines()),
                 Mode::Unset | Mode::Raw(_) => {}
             }
         }
@@ -1295,6 +1389,8 @@ impl<S: VtScreen> Engine<S> {
             return;
         }
         let Some(exit) = self.exit else { return };
+        // Lines held for a prompt that never came are output.
+        self.release_held();
         if let Some(emulator) = self.emulator.as_mut() {
             if matches!(self.sink, Sink::Run(_)) && emulator.modes().alt_screen {
                 self.live.alternate = true;
@@ -1326,7 +1422,9 @@ impl<S: VtScreen> Engine<S> {
             if let Piece::Vt(bytes) = front {
                 let len = bytes.len();
                 let Some(emulator) = self.emulator.as_mut() else { break };
-                let used = emulator.feed(&bytes[self.pending_taken..]);
+                let from = self.pending_taken;
+                let used = emulator.feed(&bytes[from..]);
+                let shown = self.shown.feed(&bytes[from..from + used]);
                 self.pending_taken += used;
                 if self.pending_taken >= len {
                     self.pending.pop_front();
@@ -1339,6 +1437,10 @@ impl<S: VtScreen> Engine<S> {
                         self.background_fed = true;
                     }
                     _ => {}
+                }
+                if shown {
+                    // Before the lines it produced: it may decide what the held lines are.
+                    self.prompt_shown();
                 }
                 self.collect();
                 self.screen_dirty = true;
@@ -1389,12 +1491,13 @@ impl<S: VtScreen> Engine<S> {
 
     /// A title or directory a program reported: it belongs to the live run's display (spec
     /// §4.10, §5.6); outside a run nobody shows it. A directory in a Prompt-level shell's prompt
-    /// is the kernel's own (unverified, like everything at that level).
+    /// becomes the kernel's own once that prompt counts as the shell's (unverified, like
+    /// everything at that level; `engine_prompt.rs`).
     fn report(&mut self, report: Report) {
-        if let (Mode::Prompt(prompt), Report::Cwd(cwd)) = (&self.mode, &report)
+        if let (Mode::Prompt(prompt), Report::Cwd(cwd)) = (&mut self.mode, &report)
             && prompt.drawing()
         {
-            self.cwd = Some(cwd.clone());
+            prompt.prompt_cwd(cwd.clone());
             return;
         }
         if self.live_run().is_none() {
@@ -1463,14 +1566,22 @@ impl<S: VtScreen> Engine<S> {
     /// became output; before the first line of a background burst it marks nothing (a burst of
     /// a clear alone would be noise).
     fn push_lines(&mut self, events: Vec<OutputEvent>) {
-        // A Prompt-level shell's prompt and its echo of a typed line are no output.
-        if self.discard {
+        // While a Prompt-level shell draws its prompt the lines wait (`engine_prompt.rs`).
+        if let Some(held) = self.held.as_mut() {
+            held.extend(events);
             return;
         }
         let mut lines = Vec::new();
         for event in events {
-            if self.is_echo(&event) {
-                continue;
+            match self.is_echo(&event) {
+                EchoFate::Output => {}
+                EchoFate::Dropped => continue,
+                EchoFate::Attribute(run) => {
+                    // What came before the echo belongs to the stream before it.
+                    self.emit_lines(std::mem::take(&mut lines));
+                    self.set_sink(Sink::Run(run));
+                    continue;
+                }
             }
             match event {
                 OutputEvent::Line(line) => {
@@ -1484,6 +1595,18 @@ impl<S: VtScreen> Engine<S> {
                 OutputEvent::Cleared => {}
             }
         }
+        self.emit_lines(lines);
+    }
+
+    /// Lines held while a prompt was drawn are output after all (no prompt followed).
+    fn release_held(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.push_lines(held);
+        }
+    }
+
+    /// `lines` as `output` messages of the current stream (see [`Engine::push_lines`]).
+    fn emit_lines(&mut self, lines: Vec<LogicalLine>) {
         if lines.is_empty() {
             return;
         }
@@ -1523,41 +1646,46 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// Whether `event` belongs to the echo of typed text that is expected now (see [`Echo`]);
-    /// the expectation moves on with it.
-    fn is_echo(&mut self, event: &OutputEvent) -> bool {
-        let (expected, seen) = match &mut self.echo {
-            Echo::None => return false,
+    /// What `event` is with an echo of typed text expected (see [`Echo`]); the expectation
+    /// moves on with it.
+    fn is_echo(&mut self, event: &OutputEvent) -> EchoFate {
+        let (expected, seen, attribute) = match &mut self.echo {
+            Echo::None => return EchoFate::Output,
             Echo::Continuing => {
                 let line = matches!(event, OutputEvent::Line(_));
                 if !matches!(event, OutputEvent::Line(line) if line.continues) {
                     self.echo = Echo::None;
                 }
-                return line;
+                return if line { EchoFate::Dropped } else { EchoFate::Output };
             }
-            Echo::Waiting(expected, seen) => (expected, seen),
+            Echo::Waiting { lines, seen, attribute } => (lines, seen, attribute),
         };
+        let blank = |seen: bool| if seen { EchoFate::Output } else { EchoFate::Dropped };
         let line = match event {
-            OutputEvent::Cleared => return !*seen,
-            OutputEvent::Line(line) if line.text.trim().is_empty() => return !*seen,
+            OutputEvent::Cleared => return blank(*seen),
+            OutputEvent::Line(line) if line.text.trim().is_empty() => return blank(*seen),
             OutputEvent::Line(line) => line,
         };
         let echo = expected.front().is_some_and(|typed| line.text.trim_end().ends_with(typed));
         if !echo {
             tracing::debug!("a line after the typing is not the echo of the typed text: output");
+            // A run whose output starts at its echo waits for it: this line belongs to the
+            // stream before (a line typed ahead ran first). Otherwise nothing more is dropped.
+            if attribute.is_none() {
+                self.echo = Echo::None;
+            }
+            return EchoFate::Output;
         }
-        if echo {
-            expected.pop_front();
-            *seen = true;
-        }
-        if echo && line.continues {
+        expected.pop_front();
+        *seen = true;
+        let fate = attribute.take().map_or(EchoFate::Dropped, EchoFate::Attribute);
+        if line.continues {
             self.echo = Echo::Continuing;
-        } else if !echo || expected.is_empty() {
+        } else if expected.is_empty() {
             self.echo = Echo::None;
         }
-        echo
+        fate
     }
-
     fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: Vec<common_pb::Line>) {
         use pb::output_stream::Stream;
         let stream = match stream {

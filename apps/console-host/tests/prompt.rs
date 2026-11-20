@@ -1,13 +1,16 @@
 //! Prompt-level kernels through the real session host (spec §4.2, §4.5, §4.9, §3.4; ADR-102):
-//! cmd.exe and Git Bash on Windows, driven by the test daemon. The host types each run at the
-//! shell's prompt and finds its boundaries from the prompt markers.
+//! cmd.exe, Git Bash, and PowerShell 7 from its Prompt-level plan on Windows, driven by the
+//! test daemon. The host types each run at the shell's prompt and finds its boundaries from the
+//! prompt markers.
 //!
 //! For each shell: start-up output, `kernel_hello` at Prompt level, runs with their output and
-//! nothing of the prompts and echoes, the exit status (Git Bash) or `Unknown` (cmd), `cd` that
-//! persists and the directory after it, multi-line text, UTF-8, a run that prints a forged
-//! prompt marker, an interrupt of `ping -t localhost` with the shell's state intact, background
-//! output (Scenario G in Git Bash), and what becomes of text typed into a program that reads
-//! none. Windows only; a shell that is not installed prints `SKIP`.
+//! nothing of the prompts and echoes, the exit status (Git Bash, PowerShell) or `Unknown`
+//! (cmd), `cd` that persists and the directory after it, multi-line text (a block the shell
+//! continues, too), UTF-8, a file with prompt markers in it (no boundary), a program that reads
+//! after a forged prompt (it gets nothing typed), an interrupt of `ping -t localhost` with the
+//! shell's state intact, background output (Scenario G in Git Bash), and what becomes of text
+//! typed into a program that reads none. Windows only; a shell that is not installed prints
+//! `SKIP`.
 //!
 //! Sessions are hermetic (a temporary home in the launch spec's environment overrides). Every
 //! host is a child of the test, killed on drop. The binary has its own `main` (`harness =
@@ -31,10 +34,12 @@ macro_rules! tests {
     ($($scenario:ident),* $(,)?) => {
         mod cmd { $(pub fn $scenario() { super::$scenario(super::Kind::Cmd) })* }
         mod git_bash { $(pub fn $scenario() { super::$scenario(super::Kind::GitBash) })* }
+        mod pwsh { $(pub fn $scenario() { super::$scenario(super::Kind::Pwsh) })* }
         const TESTS: &[Test] = &[
             $(
                 (concat!("cmd::", stringify!($scenario)), cmd::$scenario),
                 (concat!("git_bash::", stringify!($scenario)), git_bash::$scenario),
+                (concat!("pwsh::", stringify!($scenario)), pwsh::$scenario),
             )*
         ];
     };
@@ -44,6 +49,7 @@ tests!(
     runs_are_typed_at_the_prompt_and_end_at_the_next_one,
     an_interrupt_ends_the_program_and_the_shell_keeps_its_state,
     background_output_and_type_ahead,
+    a_program_that_reads_after_a_forged_prompt_gets_nothing_typed,
 );
 
 fn main() {
@@ -57,11 +63,13 @@ const SLOW: Duration = Duration::from_secs(100);
 enum Kind {
     Cmd,
     GitBash,
+    /// PowerShell 7 launched at Prompt level (its kernel marks the prompt without a channel).
+    Pwsh,
 }
 
 impl Kind {
     /// The program and the arguments its profile starts it with (`console_platform::profiles`):
-    /// cmd without AutoRun, Git Bash as a login shell.
+    /// cmd without AutoRun, Git Bash as a login shell, PowerShell as it is.
     fn program(self) -> Option<(PathBuf, Vec<String>)> {
         if std::env::consts::OS != "windows" {
             println!("SKIP: {self:?} is a Windows shell");
@@ -76,6 +84,7 @@ impl Kind {
                 PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe"),
                 vec!["--login".to_owned(), "-i".to_owned()],
             ),
+            Kind::Pwsh => (PathBuf::from("C:\\Program Files\\PowerShell\\7\\pwsh.exe"), Vec::new()),
         };
         if !program.is_file() {
             println!("SKIP: {self:?} is not installed on this machine");
@@ -88,6 +97,7 @@ impl Kind {
         match self {
             Kind::Cmd => format!("echo {text}"),
             Kind::GitBash => format!("echo '{text}'"),
+            Kind::Pwsh => format!("Write-Output '{text}'"),
         }
     }
 
@@ -97,6 +107,16 @@ impl Kind {
         match self {
             Kind::Cmd => format!("cd /d \"{text}\""),
             Kind::GitBash => format!("cd \"$(cygpath -u '{text}')\""),
+            Kind::Pwsh => format!("Set-Location -LiteralPath '{text}'"),
+        }
+    }
+
+    /// Prints the working directory.
+    fn pwd(self) -> &'static str {
+        match self {
+            Kind::Cmd => "cd",
+            Kind::GitBash => "pwd -W",
+            Kind::Pwsh => "(Get-Location).Path",
         }
     }
 
@@ -105,6 +125,29 @@ impl Kind {
         match self {
             Kind::Cmd => format!("type \"{}\"", file.display()),
             Kind::GitBash => format!("cat \"$(cygpath -u '{}')\"", file.display()),
+            Kind::Pwsh => format!("cmd.exe /d /c type \"{}\"", file.display()),
+        }
+    }
+
+    /// Prints a file's bytes, then reads a line from the terminal and prints it (cmd: a batch
+    /// file in `dir` that does so, as one line would expand `%ckans%` before it is set).
+    fn print_then_read(self, file: &Path, dir: &Path) -> String {
+        let print = self.print_file(file);
+        match self {
+            Kind::Cmd => {
+                let batch = dir.join("ck-read.cmd");
+                let text = format!(
+                    "@echo off\r\n{print}\r\nset /p ckans=ck-question \r\necho ck-answer=%ckans%\r\n"
+                );
+                std::fs::write(&batch, text).expect("batch file");
+                format!("\"{}\"", batch.display())
+            }
+            Kind::GitBash => format!("{print}; read -r ckans; echo \"ck-answer=$ckans\""),
+            Kind::Pwsh => {
+                format!(
+                    "{print}; $ckans = [Console]::ReadLine(); Write-Output \"ck-answer=$ckans\""
+                )
+            }
         }
     }
 
@@ -113,6 +156,7 @@ impl Kind {
         match self {
             Kind::Cmd => format!("set CKVAR={value}"),
             Kind::GitBash => format!("ckvar={value}"),
+            Kind::Pwsh => format!("$ckvar = '{value}'"),
         }
     }
 
@@ -120,6 +164,7 @@ impl Kind {
         match self {
             Kind::Cmd => "echo ckvar=%CKVAR%".into(),
             Kind::GitBash => "echo \"ckvar=$ckvar\"".into(),
+            Kind::Pwsh => "Write-Output \"ckvar=$ckvar\"".into(),
         }
     }
 
@@ -127,17 +172,28 @@ impl Kind {
     fn ok(self) -> RunStatus {
         match self {
             Kind::Cmd => RunStatus::Unknown,
-            Kind::GitBash => RunStatus::Succeeded,
+            Kind::GitBash | Kind::Pwsh => RunStatus::Succeeded,
         }
     }
 
     /// A program that waits about `seconds` and reads no input.
     fn wait(self, seconds: u32) -> String {
-        format!(
-            "ping -n {} 127.0.0.1 > {}",
-            seconds + 1,
-            if self == Kind::Cmd { "nul" } else { "/dev/null" }
-        )
+        let null = match self {
+            Kind::Cmd => "nul",
+            Kind::GitBash => "/dev/null",
+            Kind::Pwsh => "$null",
+        };
+        format!("ping -n {} 127.0.0.1 > {null}", seconds + 1)
+    }
+
+    /// A block the shell continues over three lines, printing `ck-y`, or `None` (Git Bash
+    /// takes the text as one paste).
+    fn block(self, dir: &Path) -> Option<String> {
+        match self {
+            Kind::Cmd => Some(format!("if exist \"{}\" (\necho ck-y\n)", dir.display())),
+            Kind::Pwsh => Some("if ($true) {\nWrite-Output 'ck-y'\n}".into()),
+            Kind::GitBash => None,
+        }
     }
 }
 
@@ -273,8 +329,10 @@ fn everywhere(daemon: &Daemon) -> Vec<String> {
 /// Spec §4.2, §4.4 item 7, §4.5, §3.4, §5.8 item 4: start-up output before the first prompt;
 /// runs typed at the prompt with exactly their output (no prompt, no echo of the typed line);
 /// the status (`Unknown` for cmd); `cd` persists and the run reports the directory; multi-line
-/// text runs as typed; UTF-8 in and out; a run that prints a forged prompt marker ends there
-/// (Prompt-level boundaries are unverified, spec §4.9), and the session goes on.
+/// text runs as typed, a block the shell continues (`More?`, `>>`) too; a line bash cannot
+/// parse ends `Unknown` with its error as output; UTF-8 in and out; a file with prompt markers
+/// in it is output like any other, and its directory is not the session's (spec §4.9: only the
+/// shell's own prompt is a boundary).
 fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
     let Some(session) = Session::new(kind) else { return };
     runtime().block_on(async {
@@ -287,14 +345,27 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
         let one = run_text(&session, &mut daemon, &kind.echo("ck-one")).await;
         assert_eq!(status(&daemon, one), kind.ok());
         assert_eq!(lines(&daemon, one), ["ck-one"], "{kind:?}: exactly the output");
-        if kind == Kind::GitBash {
-            let failed = run_text(&session, &mut daemon, "false").await;
-            assert_eq!(status(&daemon, failed), RunStatus::Failed(1));
-            let three = run_text(&session, &mut daemon, "cmd //d //c exit 3").await;
-            assert_eq!(status(&daemon, three), RunStatus::Failed(3));
-        } else {
-            let three = run_text(&session, &mut daemon, "cmd /d /c exit 3").await;
-            assert_eq!(status(&daemon, three), RunStatus::Unknown, "cmd reports no status");
+        match kind {
+            Kind::GitBash => {
+                let failed = run_text(&session, &mut daemon, "false").await;
+                assert_eq!(status(&daemon, failed), RunStatus::Failed(1));
+                let three = run_text(&session, &mut daemon, "cmd //d //c exit 3").await;
+                assert_eq!(status(&daemon, three), RunStatus::Failed(3));
+                // No execute marker: the line never ran.
+                let parse = run_text(&session, &mut daemon, "if then").await;
+                assert_eq!(status(&daemon, parse), RunStatus::Unknown);
+                let error = lines(&daemon, parse);
+                assert!(error.iter().any(|l| l.contains("syntax error")), "{error:?}");
+                assert!(!error.iter().any(|l| l.trim_end().ends_with("if then")), "{error:?}");
+            }
+            Kind::Cmd => {
+                let three = run_text(&session, &mut daemon, "cmd /d /c exit 3").await;
+                assert_eq!(status(&daemon, three), RunStatus::Unknown, "cmd reports no status");
+            }
+            Kind::Pwsh => {
+                let three = run_text(&session, &mut daemon, "cmd /d /c exit 3").await;
+                assert_eq!(status(&daemon, three), RunStatus::Failed(3));
+            }
         }
 
         let target = session.work.join("ck-cd-target");
@@ -302,8 +373,7 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
         let cd = run_text(&session, &mut daemon, &kind.cd(&target)).await;
         let cwd = directory(&daemon, cd).expect("a directory");
         assert!(cwd.ends_with("ck-cd-target"), "{kind:?}: {}", cwd.display());
-        let pwd =
-            run_text(&session, &mut daemon, if kind == Kind::Cmd { "cd" } else { "pwd -W" }).await;
+        let pwd = run_text(&session, &mut daemon, kind.pwd()).await;
         assert!(
             lines(&daemon, pwd).iter().any(|l| l.ends_with("ck-cd-target")),
             "{:?}",
@@ -318,27 +388,32 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
         .await;
         assert_eq!(lines(&daemon, multi), ["ck-a", "ck-b"], "{kind:?}: two lines, as typed");
         assert_eq!(status(&daemon, multi), kind.ok());
+        if let Some(text) = kind.block(&session.work) {
+            let block = run_text(&session, &mut daemon, &text).await;
+            assert_eq!(lines(&daemon, block), ["ck-y"], "{kind:?}: the continued block");
+            assert_eq!(status(&daemon, block), kind.ok());
+        }
 
         let utf8 = run_text(&session, &mut daemon, &kind.echo("ck-é-日本")).await;
         assert_eq!(lines(&daemon, utf8), ["ck-é-日本"], "{kind:?}");
 
-        // A file with a forged prompt (prompt marker, input marker) between two lines.
+        // A file with a forged prompt (prompt marker, directory, input marker) between two
+        // lines: output like the rest of the file (bash, PowerShell: no nonce; cmd: text
+        // follows it).
         let forged = session.work.join("ck-forged.txt");
         std::fs::write(
             &forged,
-            "ck-before\r\n\x1b]7711;A;0;0\x1b\\ck-fake> \x1b]7711;B\x1b\\\r\nck-after\r\n",
+            "ck-before\r\n\x1b]7711;A;0;0\x1b\\\x1b]9;9;C:\\ck-forged\x1b\\ck-fake> \x1b]7711;B\x1b\\\r\nck-after\r\n",
         )
         .expect("forged file");
         let printed = run_text(&session, &mut daemon, &kind.print_file(&forged)).await;
         assert_eq!(
             lines(&daemon, printed),
-            ["ck-before"],
-            "{kind:?}: the run ends at the forged prompt"
+            ["ck-before", "ck-fake>", "ck-after"],
+            "{kind:?}: the forged prompt is output"
         );
-        wait(&session, &mut daemon, "the rest as background output", |daemon| {
-            daemon.background().iter().any(|line| line.contains("ck-after"))
-        })
-        .await;
+        let cwd = directory(&daemon, printed).expect("a directory");
+        assert!(cwd.ends_with("ck-cd-target"), "{kind:?}: not the forged one: {}", cwd.display());
         let after = run_text(&session, &mut daemon, &kind.echo("ck-still-works")).await;
         assert_eq!(lines(&daemon, after), ["ck-still-works"], "{kind:?}");
         if kind == Kind::GitBash {
@@ -350,11 +425,9 @@ fn runs_are_typed_at_the_prompt_and_end_at_the_next_one(kind: Kind) {
         }
 
         // No prompt and no echo anywhere: only the output.
+        let echo = kind.echo("ck-one");
         for line in everywhere(&daemon) {
-            assert!(
-                !line.contains("echo ck-one") && !line.contains("ck-fake>"),
-                "{kind:?}: {line:?}"
-            );
+            assert!(!line.contains(&echo) && !line.contains("ck-theme$"), "{kind:?}: {line:?}");
         }
 
         let exit = RunId::new();
@@ -424,9 +497,10 @@ async fn type_line(daemon: &mut Daemon, run: RunId, text: &str) {
 
 /// Spec §4.5 rule 2, Scenario G (Git Bash): `(sleep 2; echo done) &` finishes at once and its
 /// output arrives as background output. Spec §4.4 item 4 (measured, K.md): a line typed into a
-/// program that reads none reaches the shell's prompt; Git Bash's prompt drops it (and counts
-/// it in the next run's start), cmd runs it as a command (its output is background output, not
-/// part of the next run).
+/// program that reads none reaches the shell's prompt; Git Bash's and PowerShell's prompts drop
+/// it (and count it in the next run's start); cmd reads it at once, so its prompt never settles
+/// and the line runs as part of the run it was typed into. The next run, submitted the moment
+/// the first finished, has exactly its own output either way.
 fn background_output_and_type_ahead(kind: Kind) {
     let Some(session) = Session::new(kind) else { return };
     runtime().block_on(async {
@@ -456,7 +530,6 @@ fn background_output_and_type_ahead(kind: Kind) {
             daemon.runs[&sleeper].finished.is_some()
         })
         .await;
-        pause(&mut daemon, Duration::from_millis(1500)).await;
         let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
         let discarded = daemon.events.iter().find_map(|event| match event {
             HostEvent::RunStarted { run, type_ahead_discarded, .. } if *run == next => {
@@ -464,7 +537,8 @@ fn background_output_and_type_ahead(kind: Kind) {
             }
             _ => None,
         });
-        let typed_ran = daemon.background().iter().any(|line| line.contains("ck-typed-ahead"));
+        let output = |line: &String| line.trim() == "ck-typed-ahead";
+        let typed_ran = everywhere(&daemon).iter().any(output);
         measure(
             &format!("type_ahead_{kind:?}"),
             format!("discarded {discarded:?}, ran {typed_ran}"),
@@ -485,11 +559,82 @@ fn background_output_and_type_ahead(kind: Kind) {
             "{kind:?}: the typed line is not in the next run\n{}",
             session.log()
         );
-        if kind == Kind::GitBash {
-            let ran_in_part = daemon.background().iter().any(|line| line.contains("not found"));
-            assert!(!typed_ran && !ran_in_part, "the prompt drops it, all of it");
-            // `echo 'ck-typed-ahead'` and Enter.
-            assert!(discarded.is_some_and(|n| n >= 21), "and counts it: {discarded:?}");
+        match kind {
+            Kind::GitBash => {
+                let ran_in_part = everywhere(&daemon).iter().any(|line| line.contains("not found"));
+                assert!(!typed_ran && !ran_in_part, "the prompt drops it, all of it");
+                // `echo 'ck-typed-ahead'` and Enter.
+                assert!(discarded.is_some_and(|n| n >= 21), "and counts it: {discarded:?}");
+            }
+            Kind::Pwsh => {
+                assert!(!typed_ran, "the prompt drops it");
+                assert!(discarded.is_some_and(|n| n >= 1), "and counts it: {discarded:?}");
+            }
+            Kind::Cmd => {
+                assert!(
+                    lines(&daemon, sleeper).iter().any(output),
+                    "part of the run it was typed into"
+                );
+            }
+        }
+        daemon.conn.send(&HostCommand::Kill).await.expect("kill");
+        wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    note(kind, "done");
+}
+
+/// Review round 1 item 1: a program that reads the terminal right after printing a prompt with
+/// markers gets nothing typed by the host: the run goes on until the user answers. cmd: a batch
+/// file with echo on (it prints the whole prompt before each command) and a forged prompt with
+/// a question after it; Git Bash and PowerShell: a forged prompt without the session's nonce,
+/// with nothing after it. The next run, submitted the moment the first finished, has exactly
+/// its own output.
+fn a_program_that_reads_after_a_forged_prompt_gets_nothing_typed(kind: Kind) {
+    let Some(session) = Session::new(kind) else { return };
+    let forged = session.work.join("ck-forged-prompt.txt");
+    std::fs::write(
+        &forged,
+        "\x1b]7711;A;0;0\x1b\\\x1b]9;9;C:\\ck-forged\x1b\\ck-fake> \x1b]7711;B\x1b\\",
+    )
+    .expect("forged prompt");
+    let mut texts = vec![kind.print_then_read(&forged, &session.work)];
+    if kind == Kind::Cmd {
+        let batch = session.work.join("ck-echo-on.cmd");
+        std::fs::write(
+            &batch,
+            "@echo on\r\necho ck-one\r\nset /p ckans=ck-question \r\necho ck-answer=%ckans%\r\n",
+        )
+        .expect("batch file");
+        texts.push(format!("\"{}\"", batch.display()));
+    }
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        for text in texts {
+            let run = RunId::new();
+            daemon.submit(run, &text).await.expect("submit");
+            wait(&session, &mut daemon, "the program starts", |daemon| {
+                daemon.runs.get(&run).is_some_and(|r| r.started)
+            })
+            .await;
+            wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+            pause(&mut daemon, Duration::from_secs(3)).await;
+            assert!(
+                daemon.runs[&run].finished.is_none(),
+                "{kind:?}: the run goes on while the program reads\n{}",
+                session.log()
+            );
+            type_line(&mut daemon, run, "ck-yes").await;
+            wait(&session, &mut daemon, "the run finishes", |daemon| {
+                daemon.runs[&run].finished.is_some()
+            })
+            .await;
+            let output = lines(&daemon, run);
+            assert!(output.iter().any(|l| l.contains("ck-answer=ck-yes")), "{kind:?}: {output:?}");
+            let cwd = directory(&daemon, run).expect("a directory");
+            assert!(cwd.ends_with("work"), "{kind:?}: not the forged one: {}", cwd.display());
+            let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
+            assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
         }
         daemon.conn.send(&HostCommand::Kill).await.expect("kill");
         wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;

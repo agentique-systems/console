@@ -40,13 +40,15 @@
 # Prompt level (spec 4.2): when the kernel cannot run (no channel: a Prompt-level launch; a
 # language mode that forbids it; a channel that cannot be opened or that ended), the user's
 # prompt is wrapped in Console's prompt markers instead, and PowerShell reads the terminal
-# itself; Console types each run into it. Before the prompt: the prompt marker A with the
-# status of the line before (as for an end marker), then the directory as OSC 9;9; after the
-# prompt text: the input marker B. Terminal input nobody read is not dropped here: the session
-# may run at Raw level with this prompt (the host gave up on it), where what the user typed
-# ahead is meant for the shell. These markers carry no token: any program can print one, and
-# Console shows their boundaries as unverified (spec 4.9). A run that replaces the prompt
-# function ends the marking. The state is the global variable __ConsolePrompt.
+# itself; Console types each run into it. The prompt text is made first (a slow prompt is
+# before the markers); then the prompt marker A with the status of the line before (as for an
+# end marker), the directory as OSC 9;9, the prompt text, and the input marker B. Each carries
+# the session's nonce, a random value kept in the global state (no program PowerShell starts
+# sees it): a marker without it is no boundary for Console. Terminal input nobody read is
+# dropped before A and counted in it (spec 4.4 item 4), except after the kernel let go of a
+# channel that ended: the host had given up on the kernel, and the session may run at Raw
+# level, where what the user typed ahead is meant for the shell. A run that replaces the
+# prompt function ends the marking. The state is the global variable __ConsolePrompt.
 #
 # Rules for this file (checked by tests): ASCII only, no double-quote character, comments only
 # on lines of their own (they are removed before the text goes on the command line), and none
@@ -62,13 +64,16 @@
     $names = [string]$env:CONSOLE_KERNEL_CHANNEL
     $env:CONSOLE_KERNEL_CHANNEL = $null
 
-    # Prompt level (see the top): wraps the prompt function of the moment in the markers.
+    # Prompt level (see the top): wraps the prompt function of the moment in the markers;
+    # Drain says whether the prompt drops type-ahead.
     $toPrompt = {
+        param([bool]$Drain)
         try {
             $variable = $ExecutionContext.SessionState.PSVariable.Get('global:LASTEXITCODE')
             $before = $null
             if ($variable) { $before = $variable.Value }
-            $global:__ConsolePrompt = @{ UserPrompt = $function:prompt; ExitBefore = $before }
+            $nonce = [guid]::NewGuid().ToString('N')
+            $global:__ConsolePrompt = @{ UserPrompt = $function:prompt; ExitBefore = $before; Nonce = $nonce; Drain = $Drain }
             Microsoft.PowerShell.Management\Set-Item -Path function:global:prompt -Value {
                 $ok = $?
                 $st = $global:__ConsolePrompt
@@ -86,24 +91,32 @@
                     }
                 }
                 $st.ExitBefore = $lastExit
+                $dir = ''
+                try { $dir = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath } catch { }
+                $text = ''
+                try { if ($st.UserPrompt) { $text = (@(& $st.UserPrompt) | ForEach-Object { [string]$_ }) -join '' } } catch { }
+                if (-not $text) { $text = 'PS ' + $dir + '> ' }
+                $discarded = 0
+                if ($st.Drain) {
+                    try {
+                        while ([Console]::KeyAvailable) {
+                            $key = [Console]::ReadKey($true)
+                            if ($key.KeyChar -ne [char]0 -and $key.KeyChar -ne [char]3) { $discarded += [System.Text.Encoding]::UTF8.GetByteCount([string]$key.KeyChar) }
+                        }
+                    } catch { }
+                }
                 $utf8 = [System.Text.UTF8Encoding]::new($false)
                 try {
                     [Console]::InputEncoding = $utf8
                     [Console]::OutputEncoding = $utf8
                 } catch { }
-                $dir = ''
-                try { $dir = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath } catch { }
-                [Console]::Write($esc + ']7711;A;' + $code + ';0' + $esc + '\' + $esc + ']9;9;' + $dir + $esc + '\')
-                $text = ''
-                try { if ($st.UserPrompt) { $text = (@(& $st.UserPrompt) | ForEach-Object { [string]$_ }) -join '' } } catch { }
-                if (-not $text) { $text = 'PS ' + $dir + '> ' }
-                $text + $esc + ']7711;B' + $esc + '\'
+                [Console]::Write($esc + ']7711;A;' + $code + ';' + $discarded + ';' + $st.Nonce + $esc + '\' + $esc + ']9;9;' + $dir + $esc + '\')
+                $text + $esc + ']7711;B;' + $st.Nonce + $esc + '\'
             }
         } catch { }
     }
-
-    if ([string]$ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { & $toPrompt; return }
-    if ($names -notmatch '^[0-9]+,[0-9]+$') { & $toPrompt; return }
+    if ([string]$ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { & $toPrompt $true; return }
+    if ($names -notmatch '^[0-9]+,[0-9]+$') { & $toPrompt $true; return }
     $parts = $names.Split(',')
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     try {
@@ -121,7 +134,7 @@
         $in = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::In, $parts[0])
         $out = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::Out, $parts[1])
         # [all]
-    } catch { & $toPrompt; return }
+    } catch { & $toPrompt $true; return }
     $reader = [System.IO.StreamReader]::new($in, $utf8)
     $writer = [System.IO.StreamWriter]::new($out, $utf8)
     $writer.AutoFlush = $true
@@ -131,7 +144,7 @@
     if ($init -cnotmatch '^init [0-9a-f]{32}$') {
         try { $reader.Dispose() } catch { }
         try { $writer.Dispose() } catch { }
-        & $toPrompt
+        & $toPrompt $true
         return
     }
 
@@ -260,7 +273,7 @@
         try { $st.Reader.Dispose() } catch { }
         try { $st.Writer.Dispose() } catch { }
         Microsoft.PowerShell.Management\Remove-Item -Path variable:global:__ConsoleKernel
-        & $st.ToPrompt
+        & $st.ToPrompt $false
     }
 
     # A text field: '=' and the percent-encoded text, in pieces (Windows PowerShell's

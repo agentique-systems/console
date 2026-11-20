@@ -19,14 +19,21 @@
 //! are presentation-only: none can trigger anything (§4.9).
 //!
 //! **Prompt level** (spec §4.2, ADR-102: cmd.exe, Git Bash, a PowerShell whose kernel did not
-//! start) has no channel and no token: the shell's own prompt writes these markers, so any
-//! program can print one, and every boundary they make is unverified (§4.9).
+//! start) has no channel and no per-run token: the shell's own prompt writes these markers, and
+//! every boundary they make is unverified (§4.9). Where the shell can keep a value from the
+//! programs it starts (a shell variable that is not exported: bash, PowerShell), its prompt
+//! markers carry a per-session `NONCE` (32 lower-case hex digits) that the integration makes at
+//! start and the host learns from the first prompt; markers without it are no boundaries. cmd
+//! can keep nothing from its programs (`PROMPT` is in the environment), so its markers carry
+//! none.
 //!
 //! | Marker | Payload | Written |
 //! |---|---|---|
-//! | prompt | `A;EXIT;DISCARDED` | first thing of every prompt: the command before it ended with `EXIT` (empty when the shell cannot say, cmd), and the prompt discarded `DISCARDED` bytes of type-ahead (empty or absent: none) |
-//! | input | `B` | last thing of every prompt: what the terminal shows after it is the shell's echo of typed text |
-//! | execute | `C` | optional: the shell accepted the typed line and executes it from here (bash's `PS0`); before it is the shell's echo of the line |
+//! | prompt | `A;EXIT;DISCARDED;NONCE` | first thing of every prompt: the command before it ended with `EXIT` (empty when the shell cannot say, cmd), and the prompt discarded `DISCARDED` bytes of type-ahead (empty or absent: none) |
+//! | input | `B;NONCE` | last thing of every prompt: what the terminal shows after it is the shell's echo of typed text |
+//! | execute | `C;NONCE` | optional: the shell accepted the typed line and executes it from here (bash's `PS0`); before it is the shell's echo of the line |
+//!
+//! `NONCE` (with its `;`) is absent for cmd.
 //!
 //! The production scanner, which finds markers at their exact byte position in the
 //! pseudoterminal stream, belongs to `console-terminal` (§5.2); this module fixes the format.
@@ -90,11 +97,24 @@ pub enum Marker {
         exit: Option<i32>,
         /// Bytes of type-ahead the prompt discarded.
         discarded: u64,
+        /// The session's nonce, from a shell that keeps one.
+        nonce: Option<Token>,
     },
     /// Prompt level: the prompt is drawn; typed text follows.
-    Input,
+    Input {
+        /// The session's nonce, from a shell that keeps one.
+        nonce: Option<Token>,
+    },
     /// Prompt level, optional: the typed line executes from here.
-    Execute,
+    Execute {
+        /// The session's nonce, from a shell that keeps one.
+        nonce: Option<Token>,
+    },
+}
+
+/// `;NONCE`, or nothing without one.
+fn nonce_field(nonce: Option<&Token>) -> String {
+    nonce.map(|nonce| format!(";{}", nonce.to_hex())).unwrap_or_default()
 }
 
 /// An optional integer field: empty is `None`.
@@ -119,12 +139,12 @@ impl Marker {
                 let exit = exit.map(|code| code.to_string()).unwrap_or_default();
                 format!("E;{run_id};{};{exit}", token.to_hex())
             }
-            Marker::Prompt { exit, discarded } => {
+            Marker::Prompt { exit, discarded, nonce } => {
                 let exit = exit.map(|code| code.to_string()).unwrap_or_default();
-                format!("A;{exit};{discarded}")
+                format!("A;{exit};{discarded}{}", nonce_field(nonce.as_ref()))
             }
-            Marker::Input => "B".to_owned(),
-            Marker::Execute => "C".to_owned(),
+            Marker::Input { nonce } => format!("B{}", nonce_field(nonce.as_ref())),
+            Marker::Execute { nonce } => format!("C{}", nonce_field(nonce.as_ref())),
         };
         [INTRODUCER, payload.as_bytes(), TERMINATOR].concat()
     }
@@ -143,6 +163,7 @@ impl Marker {
         let text = std::str::from_utf8(payload).map_err(|_| MessageError::BadField)?;
         let fields: Vec<&str> = text.split(';').collect();
         let token = |field: &str| Token::from_hex(field).ok_or(MessageError::BadField);
+        let nonce = |field: &str| if field.is_empty() { Ok(None) } else { token(field).map(Some) };
         let run_id = |field: &str| {
             if field.len() != 36 {
                 return Err(MessageError::BadField);
@@ -160,14 +181,20 @@ impl Marker {
             ["E", id, run, exit, ..] => {
                 Ok(Marker::End { run_id: run_id(id)?, token: token(run)?, exit: optional(exit)? })
             }
-            ["A"] => Ok(Marker::Prompt { exit: None, discarded: 0 }),
-            ["A", exit] => Ok(Marker::Prompt { exit: optional(exit)?, discarded: 0 }),
-            ["A", exit, discarded, ..] => Ok(Marker::Prompt {
-                exit: optional(exit)?,
-                discarded: optional(discarded)?.unwrap_or(0),
-            }),
-            ["B", ..] => Ok(Marker::Input),
-            ["C", ..] => Ok(Marker::Execute),
+            ["A", rest @ ..] => {
+                let field = |at: usize| rest.get(at).copied().unwrap_or("");
+                Ok(Marker::Prompt {
+                    exit: optional(field(0))?,
+                    discarded: optional(field(1))?.unwrap_or(0),
+                    nonce: nonce(field(2))?,
+                })
+            }
+            ["B", rest @ ..] => {
+                Ok(Marker::Input { nonce: nonce(rest.first().copied().unwrap_or(""))? })
+            }
+            ["C", rest @ ..] => {
+                Ok(Marker::Execute { nonce: nonce(rest.first().copied().unwrap_or(""))? })
+            }
             [] | [_, ..] => Err(MessageError::Unknown),
         }
     }
@@ -179,7 +206,7 @@ impl Marker {
             | Marker::Start { token, .. }
             | Marker::Output { token, .. }
             | Marker::End { token, .. } => Some(token),
-            Marker::Prompt { .. } | Marker::Input | Marker::Execute => None,
+            Marker::Prompt { .. } | Marker::Input { .. } | Marker::Execute { .. } => None,
         }
     }
 }
@@ -217,28 +244,38 @@ mod tests {
         }
     }
 
-    /// Prompt-level markers have no token (spec §4.9: unverified); what the shells write parses,
-    /// including cmd's prompt, which cannot say the exit status or count type-ahead.
+    /// Prompt-level markers have no per-run token (spec §4.9: unverified); what the shells write
+    /// parses: cmd's prompt, which cannot say the exit status, count type-ahead, or keep a nonce,
+    /// and bash's and PowerShell's with the session's nonce.
     #[test]
     fn prompt_level_markers_have_no_token() {
+        let hex = "0123456789abcdef0123456789abcdef";
+        let nonce = || Token::from_hex(hex);
         for (payload, expected) in [
-            ("A;0;0", Marker::Prompt { exit: Some(0), discarded: 0 }),
-            ("A;130;7", Marker::Prompt { exit: Some(130), discarded: 7 }),
-            ("A;;", Marker::Prompt { exit: None, discarded: 0 }),
-            ("A;-1073741510", Marker::Prompt { exit: Some(-1_073_741_510), discarded: 0 }),
-            ("A", Marker::Prompt { exit: None, discarded: 0 }),
-            ("B", Marker::Input),
-            ("C", Marker::Execute),
+            ("A;0;0".to_owned(), Marker::Prompt { exit: Some(0), discarded: 0, nonce: None }),
+            (
+                format!("A;130;7;{hex}"),
+                Marker::Prompt { exit: Some(130), discarded: 7, nonce: nonce() },
+            ),
+            ("A;;".to_owned(), Marker::Prompt { exit: None, discarded: 0, nonce: None }),
+            (
+                "A;-1073741510".to_owned(),
+                Marker::Prompt { exit: Some(-1_073_741_510), discarded: 0, nonce: None },
+            ),
+            ("A".to_owned(), Marker::Prompt { exit: None, discarded: 0, nonce: None }),
+            ("B".to_owned(), Marker::Input { nonce: None }),
+            (format!("B;{hex}"), Marker::Input { nonce: nonce() }),
+            ("C".to_owned(), Marker::Execute { nonce: None }),
+            (format!("C;{hex}"), Marker::Execute { nonce: nonce() }),
         ] {
-            let parsed = Marker::parse_payload(payload.as_bytes()).expect(payload);
+            let parsed = Marker::parse_payload(payload.as_bytes()).expect(&payload);
             assert!(parsed.token().is_none(), "{payload}");
             assert_eq!(parsed.encode(), expected.encode(), "{payload}");
         }
-        for bad in ["A;x", "A;0;-1", "A;0;x"] {
+        for bad in ["A;x", "A;0;-1", "A;0;x", "A;0;0;short", "B;short", "C;XYZ"] {
             assert!(Marker::parse_payload(bad.as_bytes()).is_err(), "{bad:?}");
         }
-        // The Full kernel's own prompt text when no boundary is due is no marker of either level.
-        assert!(Marker::parse_payload(b"I").is_err());
+        // The Full kernel's own prompt text when no boundary is due is no marker of either level.        assert!(Marker::parse_payload(b"I").is_err());
     }
 
     #[test]
