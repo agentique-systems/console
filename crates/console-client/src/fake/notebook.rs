@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use console_domain::clipboard::ClipboardRequest;
+use console_domain::clipboard::{ClipboardRequest, ClipboardVerdict};
 use console_domain::completion::{CompletionRequest, Completions, KernelCompletion};
 use console_domain::document::{Cell, CellKind, Delta, Document, DocumentChange, DocumentError};
 use console_domain::history::{HistoryEntry, HistoryQuery};
@@ -30,7 +30,9 @@ use console_domain::search::{
 };
 use console_platform::ipc::{Connection, FrameReader, Listener};
 use console_protocol::Channel;
-use console_protocol::client::{self, ACCEPTED_KINDS, CURRENT, DAEMON_SUPPORTED, pb};
+use console_protocol::client::{
+    self, ACCEPTED_KINDS, CURRENT, ClipboardSettled, DAEMON_SUPPORTED, pb,
+};
 use console_protocol::common::convert::{id, optional_id};
 use console_protocol::common::handshake::{ClientKind, DaemonInstanceId, accept_hello, hello_ack};
 use console_protocol::common::{
@@ -101,7 +103,9 @@ struct State {
     screen_watchers: BTreeMap<RunId, BTreeSet<u64>>,
     kernel_subscribers: BTreeSet<u64>,
     /// The OSC 52 decision of each kernel session: the first one made.
-    clipboard_decisions: BTreeMap<KernelSessionId, bool>,
+    clipboard_decisions: BTreeMap<KernelSessionId, ClipboardVerdict>,
+    /// The surface is ephemeral: searches of it are answered unsearchable.
+    ephemeral: bool,
 }
 
 impl State {
@@ -158,6 +162,9 @@ impl State {
             }
             SearchScope::Surface(_) => return Err(refuse(ErrorCode::NotFound, "no such surface")),
         };
+        if self.ephemeral {
+            return Ok(SearchPage::unsearchable());
+        }
         let mut sources: Vec<(CellId, OutputSource)> = Vec::new();
         for cell in cells {
             match &cell.kind {
@@ -184,7 +191,7 @@ impl State {
         let limit = page_limit(request.limit);
         let next = (matches.len() > limit).then(|| matches[limit - 1].at);
         matches.truncate(limit);
-        Ok(SearchPage { matches, next })
+        Ok(SearchPage { matches, next, unsearchable: false })
     }
 
     /// Handles one frame of `peer`: its answer, then the stream messages it starts.
@@ -382,8 +389,16 @@ impl State {
                 if kernel != self.kernel && !self.kernel_sessions.contains_key(&kernel) {
                     return Err(refuse(ErrorCode::NotFound, "no such kernel session"));
                 }
-                let allow = *self.clipboard_decisions.entry(kernel).or_insert(decide.allow);
-                Answer::ClipboardDecided(pb::ClipboardDecided { allow })
+                let asked =
+                    if decide.allow { ClipboardVerdict::Allow } else { ClipboardVerdict::Deny };
+                let first = !self.clipboard_decisions.contains_key(&kernel);
+                let verdict = *self.clipboard_decisions.entry(kernel).or_insert(asked);
+                let settled = ClipboardSettled { kernel_session: kernel, verdict };
+                if first {
+                    let body = Answer::ClipboardSettled((&settled).into());
+                    self.push(self.document_subscribers.clone(), &body);
+                }
+                Answer::ClipboardDecided((&settled).into())
             }
             Request::Search(search) => {
                 let request = SearchRequest::try_from(&search).map_err(malformed)?;
@@ -476,6 +491,7 @@ impl NotebookDaemon {
             screen_watchers: BTreeMap::new(),
             kernel_subscribers: BTreeSet::new(),
             clipboard_decisions: BTreeMap::new(),
+            ephemeral: false,
         }));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (ready, bound) = std::sync::mpsc::channel();
@@ -629,8 +645,14 @@ impl NotebookDaemon {
 
     /// The OSC 52 decision recorded for `kernel_session`, if one was made.
     #[must_use]
-    pub fn clipboard_decision(&self, kernel_session: KernelSessionId) -> Option<bool> {
+    pub fn clipboard_decision(&self, kernel_session: KernelSessionId) -> Option<ClipboardVerdict> {
         lock(&self.state).clipboard_decisions.get(&kernel_session).copied()
+    }
+
+    /// Makes the surface ephemeral (spec §10.5) or not: a search of it is then answered
+    /// unsearchable.
+    pub fn set_ephemeral(&self, ephemeral: bool) {
+        lock(&self.state).ephemeral = ephemeral;
     }
 
     /// Adds an entry to the history that `query_history` answers from.

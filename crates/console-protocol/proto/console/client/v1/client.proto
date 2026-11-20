@@ -38,9 +38,10 @@
 // (`Line.kind`), and `Run.type_ahead_discarded`. On a connection that negotiated 2.0 the daemon
 // answers 2.1 requests and sequenced IDs with UNSUPPORTED. 2.2 adds `search`, the modifier and
 // media keys (`NamedKey` 50 to 70), `KeyEvent.shifted` and `KeyEvent.windows_vk`, and OSC 52
-// clipboard writes (`clipboard_request`, `decide_clipboard`). On a connection that negotiated
-// 2.0 or 2.1 the daemon answers `search`, `decide_clipboard`, and `input` with a key of 2.2 or
-// later with UNSUPPORTED, and sends no `clipboard_request`; a client does not send them there.
+// clipboard writes (`clipboard_request`, `decide_clipboard`, `clipboard_settled`). On a
+// connection that negotiated 2.0 or 2.1 the daemon answers `search`, `decide_clipboard`, and
+// `input` with a key of 2.2 or later with UNSUPPORTED, and sends no `clipboard_request` or
+// `clipboard_settled`; a client does not send them there.
 //
 // Evolution rules: see console/common/v1/common.proto.
 syntax = "proto3";
@@ -167,6 +168,7 @@ message ServerMessage {
     Unsubscribed unsubscribed = 104;
     // Since 2.2.
     ClipboardRequest clipboard_request = 105;
+    ClipboardDecided clipboard_settled = 106;
   }
 }
 
@@ -240,19 +242,25 @@ message Profiles {
 
 // Searches output for a literal text: the output of one cell (each of its runs, its run history
 // included, or the output it holds), or of every cell of a surface, including output no client
-// has loaded (console_domain::search). Never removed lines (retention, clear), deleted cells or
-// surfaces, or anything of an ephemeral surface, which finds nothing (spec §10.5). Not cell
-// texts (commands, drafts, Markdown), which subscribed clients hold and search themselves, and
-// not the rows of live screens. Not mutating. NOT_FOUND for an unknown cell or surface;
-// UNSUPPORTED without a scope (also one of a later minor), for an empty text, a text over
-// 4 KiB, or one with a control character.
+// has loaded (console_domain::search). Never removed lines (retention, clear) or deleted cells
+// or surfaces. An ephemeral surface, or a cell of one, is not searched at all: the reply says
+// so (`unsearchable`), apart from finding nothing (spec §10.5). Not cell texts (commands,
+// drafts, Markdown), which subscribed clients hold and search themselves, and not the rows of
+// live screens. Not mutating. NOT_FOUND for an unknown cell or surface; UNSUPPORTED without a
+// scope (also one of a later minor), for an empty text, a text over 4 KiB, or one with a
+// control character.
+//
+// Case is ignored by the lowercase mapping of each character, as Rust's `char::to_lowercase`
+// gives it at the daemon's `char::UNICODE_VERSION` (console_domain::search::fold_case).
 //
 // Matches come in the order of console_domain::search::SearchPosition: output sources by ID
-// (UUIDv7, the order they were created), then line, then byte offset. With `after` (the
-// position of the last match received, or the `next` of the last page) a page holds only matches
-// after it, whether or not the source it names still exists. `limit` caps the count (0: the
-// daemon's choice; at most 4,096, a larger limit is taken as 4,096). The daemon may end a page
-// early, even with no match, to bound the work of one request; it then sets `next`.
+// (UUIDv7, the order they were created), then line, then byte offset. With `after` a page holds
+// only matches after it, whether or not the source it names still exists. `after` is the
+// position of a match received or the `next` of a page, and the search resumes after it as a
+// whole-line search would: when the text matches at `after`, at `after` plus that match's
+// length, otherwise at the character after `after`. `limit` caps the count (0: the daemon's
+// choice; at most 4,096, a larger limit is taken as 4,096). The daemon may end a page early,
+// even with no match, to bound the work of one request; it then sets `next`.
 message Search {
   oneof scope {
     bytes cell = 1;
@@ -288,10 +296,13 @@ message SearchMatch {
 // One page: matches in order, at most 4,096 and one frame. `next` is present while output
 // remains to be searched: pass it as `after` to continue. Every match up to and including `next`
 // has been answered, on this page or an earlier one; `next` is after the request's `after` and
-// not before the page's last match.
+// is either the position of the page's last match or a position after the end of every match
+// answered. `unsearchable`: the scope is an ephemeral surface or a cell of one, nothing was
+// searched (no matches, no `next`).
 message SearchResults {
   repeated SearchMatch matches = 1;
   SearchPosition next = 2;
+  bool unsearchable = 3;
 }
 
 // ---------------------------------------------------------------------------
@@ -724,16 +735,18 @@ message KernelSessionChanged {
 // OSC 52 clipboard writes (spec §5.6, §12.2; since 2.2)
 // ---------------------------------------------------------------------------
 
-// A program asked to write the clipboard (stream message). The daemon decides from its own
-// clipboard setting of the workspaces that show the surface (the strictest; default: ask once
-// per kernel session; console_domain::clipboard) and the kernel session's decision, never from
-// the session host, and sends the write to every client of 2.2 subscribed to the surface's
+// A program asked to write the clipboard (stream message). The daemon is the one authority
+// (console_domain::clipboard::ClipboardSession): it decides from its own clipboard setting for
+// the workspaces that show the surface (the strictest; default: ask once per kernel session) and
+// the user's answer, and sends the write to every client of 2.2 subscribed to the surface's
 // document, or drops it. Without `ask` the write is allowed: a client writes `text` to the named
-// selections. With `ask` (the session's first write under the default) a client asks the user
-// and answers with `decide_clipboard`; if the answer in effect is allow, it writes this text,
-// and the writes the session host held meanwhile follow as allowed requests. With no client of
-// 2.2 subscribed to ask, the daemon decides deny (a 2.1 client never sees a write). The text is
-// never stored.
+// selections. With `ask` a client asks the user and answers with `decide_clipboard`; at most one
+// question per kernel session is open, and writes that arrive meanwhile are held (one, the
+// newest) and never asked about. With no client of 2.2 subscribed to ask, the write is dropped
+// and the session stays undecided: the next write asks (a 2.1 client never sees a write). Per
+// client at most one undelivered write of a kernel session waits, a newer one replacing it. A
+// client keeps per kernel session only the latest request and writes only its text, never
+// older text. The text is never stored.
 message ClipboardRequest {
   bytes kernel_session = 1;
   bytes surface = 2;
@@ -741,19 +754,27 @@ message ClipboardRequest {
   bool ask = 4;
 }
 
-// The user's answer for a kernel session's OSC 52 writes. Not mutating: the first decision made
-// for the kernel session counts, and every answer reports the decision in effect, so a repeat
-// changes nothing. It lasts for the kernel session (a restarted kernel is a new one) and lives
-// in the daemon's memory only; the daemon passes it to the session host (host 1.2). NOT_FOUND
-// for a kernel session the daemon does not hold or that has ended.
+// The user's answer for a kernel session's OSC 52 writes. Not mutating: the first answer for the
+// kernel session counts, and every answer reports the verdict in effect, so a repeat changes
+// nothing. The verdict lasts for the kernel session (a restarted kernel is a new one) and lives
+// in the daemon's memory only: a daemon that restarts asks again. The daemon then sends
+// `clipboard_settled` to every client it asked and tells the session host (host 1.2).
+// NOT_FOUND for a kernel session the daemon does not hold or that has ended.
 message DecideClipboard {
   bytes kernel_session = 1;
   bool allow = 2;
 }
 
+// The verdict on a kernel session's OSC 52 writes: the reply `clipboard_decided`, and the stream
+// message `clipboard_settled`, which every client that was asked gets once any client answered,
+// to close its prompt. With ALLOW a client writes the text of the latest request it holds for
+// the kernel session, unless it has written it already (the daemon sends a held write, as an
+// allowed request, before `clipboard_settled`); with DENY it drops it. UNSPECIFIED and unknown
+// values read as UNDECIDED.
 message ClipboardDecided {
-  // The decision in effect.
-  bool allow = 1;
+  reserved 1;
+  bytes kernel_session = 2;
+  console.common.v1.ClipboardVerdict verdict = 3;
 }
 
 enum UnsubscribedReason {

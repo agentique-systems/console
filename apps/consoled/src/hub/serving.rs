@@ -500,6 +500,7 @@ impl Hub {
         if !connected {
             return refuse(busy("the kernel's session host is not connected"));
         }
+        let host_takes = core.notebook.kernel(kernel).is_some_and(|k| k.host_takes(&event));
         let applied = core.notebook.kernel_size(kernel);
         let now = Now::current();
         let serving = &mut core.serving;
@@ -521,6 +522,15 @@ impl Hub {
                 refuse(error)
             }
         };
+        // A host below 1.2 cannot decode a key of 1.2 or later: nothing is sent and no input
+        // number is used (host.md "Keys (1.2)").
+        if !host_takes {
+            let error = RemoteError::new(
+                ErrorCode::Unsupported,
+                "the kernel's session host does not take this key (host protocol below 1.2)",
+            );
+            return refused(error, plan);
+        }
         let bytes = (common_pb::InputEvent::from(&event).encoded_len() + 64) as u64;
         let Some(ticket) = serving.gate(kernel).enter(bytes) else {
             return refused(busy("the kernel session's input is backed up"), plan);

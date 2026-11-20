@@ -353,7 +353,7 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
         },
         // OSC 52 writes need the GUI's prompt (spec §12.2): until it exists nothing is written,
         // and an asking write stays unanswered, so the kernel session stays undecided.
-        StreamMessage::Clipboard(_) => Translated::Nothing,
+        StreamMessage::Clipboard(_) | StreamMessage::ClipboardSettled(_) => Translated::Nothing,
     }
 }
 

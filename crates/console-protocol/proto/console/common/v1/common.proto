@@ -787,6 +787,17 @@ message ClipboardWrite {
   string text = 4;
 }
 
+// The daemon's verdict on a kernel session's OSC 52 writes (since client 2.2 / host 1.2;
+// console_domain::clipboard::ClipboardVerdict). UNSPECIFIED, and a value the receiver does not
+// know, read as UNDECIDED: never as an allow.
+enum ClipboardVerdict {
+  CLIPBOARD_VERDICT_UNSPECIFIED = 0;
+  CLIPBOARD_VERDICT_ALLOW = 1;
+  CLIPBOARD_VERDICT_DENY = 2;
+  // No verdict yet: the session host may ask with one write.
+  CLIPBOARD_VERDICT_UNDECIDED = 3;
+}
+
 // One submitted command of Console's history (spec §3.3).
 message HistoryEntry {
   bytes run = 1;

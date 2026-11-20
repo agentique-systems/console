@@ -11,11 +11,11 @@
 
 use std::time::Duration;
 
-use console_domain::clipboard::ClipboardRequest;
+use console_domain::clipboard::{ClipboardRequest, ClipboardVerdict};
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, Snapshot};
 use console_domain::history::{HistoryQuery, TextFilter, TextMatch};
-use console_domain::ids::{SurfaceId, ViewId};
+use console_domain::ids::{KernelSessionId, SurfaceId, ViewId};
 use console_domain::limits::{COMPLETION_DEADLINE_MS, MAX_COMPLETION_DEADLINE_MS};
 use console_domain::search::{
     SearchMatch, SearchPage, SearchPosition, SearchQuery, SearchRequest, SearchScope,
@@ -24,8 +24,9 @@ use console_domain::workspace::{LayoutError, LayoutNode};
 use prost::Message;
 
 use crate::common::convert::{
-    ConvertError, WireId, completion_items_to_wire, id, kernel_completion_from_wire,
-    kernel_completion_to_wire, optional_id, optional_id_bytes, optional_path, wire_needs_c2_2_keys,
+    ConvertError, WireId, clipboard_verdict_from_wire, clipboard_verdict_to_wire,
+    completion_items_to_wire, id, kernel_completion_from_wire, kernel_completion_to_wire,
+    optional_id, optional_id_bytes, optional_path, wire_needs_c2_2_keys,
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
@@ -339,7 +340,8 @@ pub fn reply_kind(answer: &Answer) -> Option<Reply> {
         | Answer::Screen(_)
         | Answer::KernelSessionChanged(_)
         | Answer::Unsubscribed(_)
-        | Answer::ClipboardRequest(_) => return None,
+        | Answer::ClipboardRequest(_)
+        | Answer::ClipboardSettled(_) => return None,
     })
 }
 
@@ -709,6 +711,7 @@ impl From<&SearchPage> for pb::SearchResults {
         pb::SearchResults {
             matches: page.matches.iter().map(Into::into).collect(),
             next: page.next.as_ref().map(Into::into),
+            unsearchable: page.unsearchable,
         }
     }
 }
@@ -726,6 +729,7 @@ impl TryFrom<pb::SearchResults> for SearchPage {
                 .map(TryInto::try_into)
                 .collect::<Result<_, ConvertError>>()?,
             next: page.next.map(TryInto::try_into).transpose()?,
+            unsearchable: page.unsearchable,
         };
         page.validate(None).map_err(|e| ConvertError::Invalid {
             field: "search_results",
@@ -761,6 +765,36 @@ impl TryFrom<pb::ClipboardRequest> for ClipboardRequest {
             surface: id("surface", &request.surface)?,
             write: request.write.ok_or(ConvertError::Missing("write"))?.try_into()?,
             ask: request.ask,
+        })
+    }
+}
+
+/// The verdict on a kernel session's OSC 52 writes, as the reply `clipboard_decided` and the
+/// stream message `clipboard_settled` carry it (since 2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClipboardSettled {
+    /// The kernel session.
+    pub kernel_session: KernelSessionId,
+    /// The verdict in effect; an unknown or unspecified one reads as undecided.
+    pub verdict: ClipboardVerdict,
+}
+
+impl From<&ClipboardSettled> for pb::ClipboardDecided {
+    fn from(settled: &ClipboardSettled) -> Self {
+        pb::ClipboardDecided {
+            kernel_session: settled.kernel_session.to_wire(),
+            verdict: clipboard_verdict_to_wire(settled.verdict),
+        }
+    }
+}
+
+impl TryFrom<pb::ClipboardDecided> for ClipboardSettled {
+    type Error = ConvertError;
+
+    fn try_from(decided: pb::ClipboardDecided) -> Result<Self, ConvertError> {
+        Ok(ClipboardSettled {
+            kernel_session: id("kernel_session", &decided.kernel_session)?,
+            verdict: clipboard_verdict_from_wire(decided.verdict),
         })
     }
 }

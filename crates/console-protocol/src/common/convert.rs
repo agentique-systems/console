@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use console_domain::clipboard::ClipboardWrite;
+use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionSource, KernelCompletion,
 };
@@ -1588,6 +1588,30 @@ impl TryFrom<pb::HistoryEntry> for HistoryEntry {
 // ---------------------------------------------------------------------------------------------
 // OSC 52 clipboard writes (spec §5.6, §12.2)
 // ---------------------------------------------------------------------------------------------
+
+/// A [`ClipboardVerdict`] on the wire.
+#[must_use]
+pub fn clipboard_verdict_to_wire(verdict: ClipboardVerdict) -> i32 {
+    let wire = match verdict {
+        ClipboardVerdict::Undecided => pb::ClipboardVerdict::Undecided,
+        ClipboardVerdict::Allow => pb::ClipboardVerdict::Allow,
+        ClipboardVerdict::Deny => pb::ClipboardVerdict::Deny,
+    };
+    wire as i32
+}
+
+/// A [`ClipboardVerdict`] from the wire: `UNSPECIFIED` and a value this build does not know
+/// read as [`ClipboardVerdict::Undecided`], never as an allow.
+#[must_use]
+pub fn clipboard_verdict_from_wire(verdict: i32) -> ClipboardVerdict {
+    match pb::ClipboardVerdict::try_from(verdict) {
+        Ok(pb::ClipboardVerdict::Allow) => ClipboardVerdict::Allow,
+        Ok(pb::ClipboardVerdict::Deny) => ClipboardVerdict::Deny,
+        Ok(pb::ClipboardVerdict::Undecided | pb::ClipboardVerdict::Unspecified) | Err(_) => {
+            ClipboardVerdict::Undecided
+        }
+    }
+}
 
 impl From<&ClipboardWrite> for pb::ClipboardWrite {
     fn from(write: &ClipboardWrite) -> Self {

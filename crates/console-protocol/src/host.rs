@@ -5,7 +5,7 @@
 //! The schema is `proto/console/host/v1/host.proto` ([`pb`]); its header describes the
 //! connection, reliability, and flow-control rules that the helpers here implement.
 
-use console_domain::clipboard::ClipboardWrite;
+use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionRequest, CompletionSource, Completions, KernelCompletion,
 };
@@ -19,10 +19,11 @@ use console_domain::time::Timestamp;
 
 use crate::common::MAX_FRAME_LEN;
 use crate::common::convert::{
-    ConvertError, WireId, completion_items_to_wire, failure_from_wire, failure_to_wire, id,
-    kernel_completion_from_wire, kernel_completion_to_wire, kernel_level_from_wire,
-    kernel_level_to_wire, needs_c2_2_keys, optional_id, optional_id_bytes, optional_path,
-    reported_path, run_status_from_wire, run_status_to_wire,
+    ConvertError, WireId, clipboard_verdict_from_wire, clipboard_verdict_to_wire,
+    completion_items_to_wire, failure_from_wire, failure_to_wire, id, kernel_completion_from_wire,
+    kernel_completion_to_wire, kernel_level_from_wire, kernel_level_to_wire, needs_c2_2_keys,
+    optional_id, optional_id_bytes, optional_path, reported_path, run_status_from_wire,
+    run_status_to_wire,
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
@@ -112,6 +113,21 @@ pub fn supports_input(negotiated: ProtocolVersion, event: &InputEvent) -> bool {
 #[must_use]
 pub fn supports_clipboard(negotiated: ProtocolVersion) -> bool {
     negotiated >= V1_2
+}
+
+/// The `clipboard_decision` that tells a host of 1.2 the daemon's verdict: on every connection
+/// of 1.2, when the verdict changes, and after a write dropped for want of a client to ask
+/// ([`ClipboardVerdict::Undecided`]).
+#[must_use]
+pub fn clipboard_decision(verdict: ClipboardVerdict) -> pb::ClipboardDecision {
+    pb::ClipboardDecision { verdict: clipboard_verdict_to_wire(verdict) }
+}
+
+/// The verdict a `clipboard_decision` carries: an unknown or unspecified one reads as
+/// [`ClipboardVerdict::Undecided`], never as an allow.
+#[must_use]
+pub fn clipboard_verdict(decision: &pb::ClipboardDecision) -> ClipboardVerdict {
+    clipboard_verdict_from_wire(decision.verdict)
 }
 
 /// The `launch` a daemon sends on a connection that negotiated `negotiated`. `raw_run` is the
@@ -438,32 +454,31 @@ impl ScreenWatch {
 }
 
 /// The session host's OSC 52 writes of its kernel session (host 1.2; host.md "Clipboard
-/// (1.2)"; spec §12.2). While no decision is known the host reports one write, the question,
-/// and holds at most one more until the daemon's `clipboard_decision` arrives: a newer write
-/// replaces the one held. After an allow it reports every write (first the one held), after a
-/// deny none, for the rest of the kernel session. While no daemon of 1.2 is connected it holds
-/// the newest write too, and asks with it on the next such connection. The host reports a
-/// write only where this returns it; the decision is the daemon's (its clipboard setting and
-/// the user's answer), never the host's.
+/// (1.2)"; spec §12.2). The daemon is the one authority: the host keeps no verdict across
+/// connections. Until it hears the daemon's verdict on a connection (`clipboard_decision`,
+/// which the daemon sends on every connection of 1.2) it holds at most one write, a newer one
+/// replacing it. On [`ClipboardVerdict::Undecided`] it reports one write, the question, and
+/// holds at most one more until the next verdict; on [`ClipboardVerdict::Allow`] it reports
+/// the one held and every later write; on [`ClipboardVerdict::Deny`] none. The host reports a
+/// write only where this returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClipboardGate {
-    decision: Option<bool>,
-    connected: bool,
+    verdict: Option<ClipboardVerdict>,
     asking: bool,
     held: Option<ClipboardWrite>,
 }
 
 impl ClipboardGate {
-    /// No decision, no daemon connected, nothing held.
+    /// No verdict heard, nothing held.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The decision the daemon sent for the kernel session, if any.
+    /// The verdict heard on this connection, if any.
     #[must_use]
-    pub fn decision(&self) -> Option<bool> {
-        self.decision
+    pub fn verdict(&self) -> Option<ClipboardVerdict> {
+        self.verdict
     }
 
     /// The write held, if any.
@@ -473,12 +488,12 @@ impl ClipboardGate {
     }
 
     /// A program asked to write: the write to report now, if any; otherwise it is held (until
-    /// the decision or a connection) or dropped (after a deny).
+    /// the next verdict) or dropped (after a deny).
     pub fn write(&mut self, write: ClipboardWrite) -> Option<ClipboardWrite> {
-        match self.decision {
-            Some(false) => None,
-            Some(true) if self.connected => Some(write),
-            None if self.connected && !self.asking => {
+        match self.verdict {
+            Some(ClipboardVerdict::Allow) => Some(write),
+            Some(ClipboardVerdict::Deny) => None,
+            Some(ClipboardVerdict::Undecided) if !self.asking => {
                 self.asking = true;
                 Some(write)
             }
@@ -489,38 +504,29 @@ impl ClipboardGate {
         }
     }
 
-    /// The daemon's `clipboard_decision`: the write held, to report now after an allow.
-    pub fn decided(&mut self, allow: bool) -> Option<ClipboardWrite> {
-        self.decision = Some(allow);
+    /// The daemon's `clipboard_decision`: the write held, to report now after an allow, or as
+    /// the next question after an undecided.
+    pub fn heard(&mut self, verdict: ClipboardVerdict) -> Option<ClipboardWrite> {
+        self.verdict = Some(verdict);
         self.asking = false;
-        if !allow {
-            self.held = None;
-            return None;
+        match verdict {
+            ClipboardVerdict::Allow => self.held.take(),
+            ClipboardVerdict::Deny => {
+                self.held = None;
+                None
+            }
+            ClipboardVerdict::Undecided => {
+                let held = self.held.take();
+                self.asking = held.is_some();
+                held
+            }
         }
-        if self.connected { self.held.take() } else { None }
     }
 
-    /// A daemon of 1.2 or later accepted the connection: the write held, to report now (as a
-    /// new question when no decision is known, since a daemon that restarted knows of none),
-    /// unless the decision is a deny.
-    pub fn connected(&mut self) -> Option<ClipboardWrite> {
-        self.connected = true;
-        self.asking = false;
-        if self.decision == Some(false) {
-            self.held = None;
-            return None;
-        }
-        let held = self.held.take();
-        if held.is_some() && self.decision.is_none() {
-            self.asking = true;
-        }
-        held
-    }
-
-    /// The daemon connection ended, or a daemon below 1.2 holds it: writes are held from now
-    /// on.
-    pub fn disconnected(&mut self) {
-        self.connected = false;
+    /// A new daemon connection (of 1.2 or not), or none: the host forgets the verdict and holds
+    /// writes until it hears one.
+    pub fn connection_changed(&mut self) {
+        self.verdict = None;
         self.asking = false;
     }
 }

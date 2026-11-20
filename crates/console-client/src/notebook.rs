@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use console_domain::clipboard::ClipboardVerdict;
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
@@ -15,7 +16,7 @@ use console_domain::kernel::TerminalSize;
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::Run;
 use console_domain::search::{SearchPage, SearchRequest};
-use console_protocol::client::{Reply, complete_request, pb};
+use console_protocol::client::{ClipboardSettled, Reply, complete_request, pb};
 use console_protocol::common::convert::optional_id_bytes;
 use console_protocol::common::{ConvertError, ErrorCode, RemoteError, WireId, pb as common_pb};
 
@@ -320,19 +321,23 @@ impl Client {
     // --- OSC 52 clipboard writes (spec §12.2; client protocol 2.2) ------------------------------
 
     /// Answers a [`crate::StreamMessage::Clipboard`] that asked: the user's decision on the OSC
-    /// 52 writes of `kernel_session` (client.md "Clipboard"). The first decision made for the
-    /// kernel session counts; returns the decision in effect, which a client follows (it writes
-    /// the text of the request it asked about only when that is `true`). `NOT_FOUND` for a
-    /// kernel session the daemon does not hold or that has ended; `UNSUPPORTED` without sending
-    /// on a 2.0 or 2.1 connection.
+    /// 52 writes of `kernel_session` (client.md "Clipboard"). The first answer for the kernel
+    /// session counts; returns the verdict in effect, which a client follows: on allow it
+    /// writes the text of the latest request it holds for the kernel session (unless written
+    /// already), never older text. Every asked client also gets
+    /// [`crate::StreamMessage::ClipboardSettled`]. `NOT_FOUND` for a kernel session the daemon
+    /// does not hold or that has ended; `UNSUPPORTED` without sending on a 2.0 or 2.1
+    /// connection.
     pub fn decide_clipboard(
         &self,
         kernel_session: KernelSessionId,
         allow: bool,
-    ) -> Result<bool, ClientError> {
+    ) -> Result<ClipboardVerdict, ClientError> {
         let request = pb::DecideClipboard { kernel_session: kernel_session.to_wire(), allow };
         match self.request(Request::DecideClipboard(request))? {
-            Answer::ClipboardDecided(decided) => Ok(decided.allow),
+            Answer::ClipboardDecided(decided) => ClipboardSettled::try_from(decided)
+                .map(|settled| settled.verdict)
+                .map_err(ClientError::Malformed),
             _ => Err(unexpected(Reply::ClipboardDecided)),
         }
     }

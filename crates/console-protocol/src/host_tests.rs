@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use console_domain::clipboard::ClipboardVerdict;
 use console_domain::completion::CompletionItem;
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey};
@@ -738,18 +739,25 @@ fn clipboard_writes_and_decisions_survive_the_wire_and_fit_a_frame() {
     assert!(matches!(ClipboardWrite::try_from(long), Err(ConvertError::Invalid { .. })));
     let nowhere = crate::common::pb::ClipboardWrite { clipboard: false, primary: false, ..wire };
     assert!(matches!(ClipboardWrite::try_from(nowhere), Err(ConvertError::Invalid { .. })));
-    // The decision.
-    let decision = pb::DaemonMessage {
-        body: Some(DaemonBody::ClipboardDecision(pb::ClipboardDecision { allow: false })),
-    };
-    let decoded = pb::DaemonMessage::decode(decision.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(decoded, decision);
-    let Some(body) = decoded.body else { unreachable!() };
-    assert!(HostCommand::try_from(body).is_err(), "handled apart, like `complete`");
+    // The verdict: every value survives the wire; unknown and unspecified read as undecided.
+    for verdict in [ClipboardVerdict::Allow, ClipboardVerdict::Deny, ClipboardVerdict::Undecided] {
+        let decision = pb::DaemonMessage {
+            body: Some(DaemonBody::ClipboardDecision(clipboard_decision(verdict))),
+        };
+        let decoded = pb::DaemonMessage::decode(decision.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, decision);
+        let Some(DaemonBody::ClipboardDecision(wire)) = decoded.body else { unreachable!() };
+        assert_eq!(clipboard_verdict(&wire), verdict);
+        assert!(HostCommand::try_from(DaemonBody::ClipboardDecision(wire)).is_err(), "apart");
+    }
+    for unknown in [0, 4, 77, -1] {
+        let wire = pb::ClipboardDecision { verdict: unknown };
+        assert_eq!(clipboard_verdict(&wire), ClipboardVerdict::Undecided, "never an allow");
+    }
 }
 
 #[test]
-fn the_host_asks_once_and_holds_one_write_until_the_decision() {
+fn the_host_holds_one_write_until_it_hears_the_daemon() {
     use console_domain::clipboard::ClipboardWrite;
     let write = |text: &str| ClipboardWrite {
         run: None,
@@ -758,46 +766,42 @@ fn the_host_asks_once_and_holds_one_write_until_the_decision() {
         text: text.into(),
     };
     let mut gate = ClipboardGate::new();
-    // No daemon yet: the newest write waits, and asks on the connection.
+    // Nothing heard yet: the newest write waits.
     assert_eq!(gate.write(write("a")), None);
     assert_eq!(gate.write(write("b")), None);
     assert_eq!(gate.held(), Some(&write("b")), "a newer write replaces the one held");
-    assert_eq!(gate.connected(), Some(write("b")), "the question");
-    // While the question is open, one write is held, the newest.
+    // Undecided: the one held is the question; one more is held until the next verdict.
+    assert_eq!(gate.heard(ClipboardVerdict::Undecided), Some(write("b")));
     assert_eq!(gate.write(write("c")), None);
     assert_eq!(gate.write(write("d")), None);
     assert_eq!(gate.held(), Some(&write("d")));
     // Allowed: the one held goes, then every write.
-    assert_eq!(gate.decided(true), Some(write("d")));
-    assert_eq!(gate.decision(), Some(true));
+    assert_eq!(gate.heard(ClipboardVerdict::Allow), Some(write("d")));
     assert_eq!(gate.write(write("e")), Some(write("e")));
-    // A daemon that restarted asks nothing; the host keeps the decision.
-    gate.disconnected();
-    assert_eq!(gate.write(write("f")), None, "held while no daemon is connected");
-    assert_eq!(gate.connected(), Some(write("f")));
-    assert_eq!(gate.write(write("g")), Some(write("g")));
+    // A new connection: the host forgets the verdict and waits for the daemon's.
+    gate.connection_changed();
+    assert_eq!(gate.verdict(), None);
+    assert_eq!(gate.write(write("f")), None, "held until the daemon speaks");
+    assert_eq!(gate.heard(ClipboardVerdict::Allow), Some(write("f")));
 
-    // Denied: nothing is held or reported for the rest of the kernel session.
+    // Denied: the one held is dropped, and so is every write until another verdict.
     let mut gate = ClipboardGate::new();
-    gate.connected();
+    assert_eq!(gate.heard(ClipboardVerdict::Undecided), None, "nothing to ask with");
     assert_eq!(gate.write(write("a")), Some(write("a")));
     assert_eq!(gate.write(write("b")), None);
-    assert_eq!(gate.decided(false), None);
+    assert_eq!(gate.heard(ClipboardVerdict::Deny), None);
     assert_eq!(gate.held(), None);
     assert_eq!(gate.write(write("c")), None);
     assert_eq!(gate.held(), None, "dropped, not held");
-    gate.disconnected();
-    assert_eq!(gate.connected(), None);
 
-    // A daemon restart while the question is open: the next connection asks again with the
-    // newest write.
+    // The daemon dropped the question (nobody to ask) and stays undecided: the held write
+    // asks next.
     let mut gate = ClipboardGate::new();
-    gate.connected();
+    gate.heard(ClipboardVerdict::Undecided);
     assert_eq!(gate.write(write("a")), Some(write("a")));
     assert_eq!(gate.write(write("b")), None);
-    gate.disconnected();
-    assert_eq!(gate.connected(), Some(write("b")));
-    assert_eq!(gate.decision(), None);
+    assert_eq!(gate.heard(ClipboardVerdict::Undecided), Some(write("b")));
+    assert_eq!(gate.write(write("c")), None, "one question at a time");
 }
 
 /// `KeyEvent` of contract C-2.1, as a host of 1.1 decodes it.

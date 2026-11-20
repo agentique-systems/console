@@ -173,7 +173,9 @@ impl Follower {
                 }
                 other => bail!("unexpected unsubscribed {other:?} {:?}", notice.reason),
             },
-            StreamMessage::KernelSession(_) | StreamMessage::Clipboard(_) => {}
+            StreamMessage::KernelSession(_)
+            | StreamMessage::Clipboard(_)
+            | StreamMessage::ClipboardSettled(_) => {}
         }
         Ok(())
     }
@@ -354,7 +356,8 @@ fn slow_client() -> anyhow::Result<()> {
                 },
                 StreamMessage::Screen(_)
                 | StreamMessage::KernelSession(_)
-                | StreamMessage::Clipboard(_) => {}
+                | StreamMessage::Clipboard(_)
+                | StreamMessage::ClipboardSettled(_) => {}
             }
         }
         drop(slow);

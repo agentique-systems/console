@@ -91,6 +91,7 @@ fn every_answer() -> Vec<Answer> {
         Answer::SearchResults(Default::default()),
         Answer::ClipboardDecided(Default::default()),
         Answer::ClipboardRequest(Default::default()),
+        Answer::ClipboardSettled(Default::default()),
         Answer::SnapshotPage(Default::default()),
         Answer::Delta(Default::default()),
         Answer::Screen(Default::default()),
@@ -124,6 +125,7 @@ fn every_request_has_exactly_one_kind_of_reply_or_an_error() {
                 | Answer::KernelSessionChanged(_)
                 | Answer::Unsubscribed(_)
                 | Answer::ClipboardRequest(_)
+                | Answer::ClipboardSettled(_)
         );
         if stream || matches!(answer, Answer::HelloAck(_) | Answer::Error(_)) {
             assert_eq!(reply_kind(answer), None);
@@ -338,10 +340,32 @@ fn clipboard_requests_and_decisions_survive_the_wire_and_fit_a_frame() {
     });
     assert!(!is_mutating(&decide));
     assert_eq!(check_request(&checked_message(decide.clone()), V2_2), Ok(None));
-    let decided = Answer::ClipboardDecided(pb::ClipboardDecided { allow: false });
-    assert!(answers(&decide, &decided));
-    let reply = pb::ServerMessage { request_id: 4, body: Some(decided) };
-    assert_eq!(pb::ServerMessage::decode(reply.encode_to_vec().as_slice()).unwrap(), reply);
+    use console_domain::clipboard::ClipboardVerdict;
+    let kernel_session = KernelSessionId::new();
+    for verdict in [ClipboardVerdict::Allow, ClipboardVerdict::Deny, ClipboardVerdict::Undecided] {
+        let settled = ClipboardSettled { kernel_session, verdict };
+        // The reply, and the stream message every asked client gets.
+        let decided = Answer::ClipboardDecided(pb::ClipboardDecided::from(&settled));
+        assert!(answers(&decide, &decided));
+        let reply = pb::ServerMessage { request_id: 4, body: Some(decided) };
+        let decoded = pb::ServerMessage::decode(reply.encode_to_vec().as_slice()).unwrap();
+        let Some(Answer::ClipboardDecided(wire)) = decoded.body else { panic!("a reply") };
+        assert_eq!(ClipboardSettled::try_from(wire), Ok(settled));
+        let stream = Answer::ClipboardSettled(pb::ClipboardDecided::from(&settled));
+        assert_eq!(reply_kind(&stream), None, "a stream message");
+        assert!(!answers(&decide, &stream));
+    }
+    // Unknown and unspecified verdicts read as undecided: never an allow.
+    for unknown in [0, 9] {
+        let wire = pb::ClipboardDecided {
+            kernel_session: kernel_session.to_bytes().to_vec(),
+            verdict: unknown,
+        };
+        let settled = ClipboardSettled::try_from(wire).unwrap();
+        assert_eq!(settled.verdict, ClipboardVerdict::Undecided);
+    }
+    let anonymous = pb::ClipboardDecided { kernel_session: Vec::new(), verdict: 1 };
+    assert_eq!(ClipboardSettled::try_from(anonymous), Err(ConvertError::Missing("kernel_session")));
 }
 
 fn key_input(key: console_domain::input::Key) -> Request {
@@ -418,14 +442,24 @@ fn search_requests_and_pages_survive_the_wire() {
     let page = SearchPage {
         matches: vec![found(7, 20), found(9, 0)],
         next: Some(SearchPosition { source, line: 40, offset: 0 }),
+        unsearchable: false,
     };
     let wire = pb::SearchResults::from(&page);
     let decoded = pb::SearchResults::decode(wire.encode_to_vec().as_slice()).unwrap();
     assert_eq!(SearchPage::try_from(decoded), Ok(page.clone()));
     let last = SearchPage { next: None, ..page.clone() };
     assert_eq!(SearchPage::try_from(pb::SearchResults::from(&last)), Ok(last));
+    // An ephemeral scope: not searched, which the page says (spec §10.5).
+    let unsearchable = SearchPage::unsearchable();
+    let wire = pb::SearchResults::from(&unsearchable);
+    assert!(wire.unsearchable && wire.matches.is_empty());
+    let decoded = pb::SearchResults::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(SearchPage::try_from(decoded), Ok(unsearchable));
+    let contradictory = pb::SearchResults { unsearchable: true, ..pb::SearchResults::from(&page) };
+    assert!(matches!(SearchPage::try_from(contradictory), Err(ConvertError::Invalid { .. })));
     // A page out of order is refused.
-    let swapped = SearchPage { matches: vec![found(9, 0), found(7, 20)], next: None };
+    let swapped =
+        SearchPage { matches: vec![found(9, 0), found(7, 20)], next: None, unsearchable: false };
     assert!(matches!(
         SearchPage::try_from(pb::SearchResults::from(&swapped)),
         Err(ConvertError::Invalid { .. })
@@ -433,6 +467,7 @@ fn search_requests_and_pages_survive_the_wire() {
     let no_cell = pb::SearchResults {
         matches: vec![pb::SearchMatch { cell: Vec::new(), ..pb::SearchMatch::from(&found(1, 1)) }],
         next: None,
+        unsearchable: false,
     };
     assert_eq!(SearchPage::try_from(no_cell), Err(ConvertError::Missing("cell")));
 }
@@ -458,6 +493,7 @@ fn the_largest_search_request_and_page_fit_a_frame() {
     let page = SearchPage {
         matches,
         next: Some(SearchPosition { source, line: u64::MAX, offset: u32::MAX }),
+        unsearchable: false,
     };
     assert_eq!(page.validate(None), Ok(()));
     let reply = pb::ServerMessage {

@@ -85,14 +85,15 @@
 //
 // Clipboard (since 1.2; spec §5.6, §12.2). The host answers no OSC 52 read. For an OSC 52 write
 // it sends `clipboard_write` (seq 0), only on a connection that negotiated 1.2 or later
-// (console_protocol::host::supports_clipboard). The write carries no decision: the daemon
-// decides from its own clipboard setting and the kernel session's decision, and sends that
-// decision as `clipboard_decision`. While the host knows no decision it sends one write (the
-// question) and holds at most one more until the decision arrives, a newer write replacing it;
-// after an allow it sends the one held and every later write, after a deny none
-// (console_protocol::host::ClipboardGate). It counts against the daemon's credit and is
-// consumed on receipt; the daemon passes it to a client or drops it and never stores it. A
-// write waiting for credit is held the same way: one, the newest.
+// (console_protocol::host::supports_clipboard). The daemon is the one authority: the write
+// carries no decision, and the host keeps none across connections. On every connection of 1.2
+// the daemon sends its verdict (`clipboard_decision`, UNDECIDED when it holds none); until the
+// host hears it, it holds at most one write, a newer one replacing it. On UNDECIDED it sends
+// one write (the question) and holds at most one more until the next verdict; on ALLOW it sends
+// the one held and every later write; on DENY none (console_protocol::host::ClipboardGate). A
+// write counts against the daemon's credit and is consumed on receipt; the daemon passes it to
+// clients or drops it and never stores it. A write waiting for credit is held the same way:
+// one, the newest.
 //
 // Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
 // previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
@@ -152,12 +153,13 @@ message DaemonMessage {
   }
 }
 
-// The kernel session's decision on OSC 52 writes (since 1.2; spec §12.2): the daemon's, from its
-// clipboard setting or the user's answer, sent when it is made and again after a (re)connection
-// while the daemon holds it. It lasts for the kernel session. After `allow` false the host
-// reports no further write of the session.
+// The daemon's verdict on the kernel session's OSC 52 writes (since 1.2; spec §12.2), from its
+// clipboard setting or the user's answer: sent on every connection of 1.2 (UNDECIDED when it
+// holds none), when it changes, and after a write it dropped for want of a client to ask
+// (UNDECIDED). The host holds at most one write until it hears one (host.md "Clipboard (1.2)").
 message ClipboardDecision {
-  bool allow = 1;
+  reserved 1;
+  console.common.v1.ClipboardVerdict verdict = 2;
 }
 
 // ---------------------------------------------------------------------------

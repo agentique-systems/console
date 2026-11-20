@@ -50,7 +50,7 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 | `interrupt` (run) / `terminate` / `kill` | Spec §6.7 |
 | `watch_screen` | Start or stop sending a run's live screen |
 | `complete` (1.1) | A question for the kernel's completion system: `req`, the text before and after the cursor |
-| `clipboard_decision` (1.2) | The kernel session's decision on OSC 52 writes |
+| `clipboard_decision` (1.2) | The daemon's verdict on the kernel session's OSC 52 writes, on every connection and when it changes |
 | `credit`, `ack` | Flow control and durability |
 
 | Host → daemon | Purpose |
@@ -272,23 +272,27 @@ base64 and made valid UTF-8, at most 768 KiB, without NUL, empty to clear).
 
 - **Only on 1.2 connections** (`host::supports_clipboard`): a daemon below 1.2 would end the
   connection for it, so a host connected to one reports no write (it holds the newest, as
-  below). A daemon of this build must accept `clipboard_write` before any host of 1.2 sends one.
-- **The daemon decides, from its own setting.** A `clipboard_write` carries no decision and no
-  policy: the daemon decides from its own clipboard setting of the workspaces that show the
-  surface (Ask, Allow, Deny; the strictest; default Ask) and the kernel session's decision
-  (`console_domain::clipboard::clipboard_fate`, client.md "Clipboard"). The kernel session's
-  decision is made at its first write: by the setting when it is Allow or Deny, by the user
-  when it is Ask, and deny when no client of 2.2 is there to ask. The daemon sends it as
-  `clipboard_decision { allow }` once it is made, and again after a (re)connection while it
-  holds one; a write it drops later (the setting became Deny) makes it decide and send deny.
-- **One question, at most one write held** (`host::ClipboardGate`). While the host knows no
-  decision it reports one write, the question, and then holds at most one write per kernel
-  session until `clipboard_decision` arrives: a newer write replaces the one held. After an
-  allow it reports the one held and then every write; after a deny it drops the one held and
-  reports no further write for the rest of the kernel session, whatever the daemon's setting
-  becomes. The host keeps the decision across daemon connections. While no daemon of 1.2 is
-  connected the host holds the newest write the same way; on the next connection it reports
-  it, as a new question when it knows no decision (a restarted daemon knows none).
+  below). A daemon of this build accepts `clipboard_write` on every 1.2 connection and never
+  ends a connection for one.
+- **The daemon is the one authority, from its own setting.** A `clipboard_write` carries no
+  decision and no policy: the daemon decides from its own clipboard setting for the workspaces
+  that show the surface (Ask, Allow, Deny; the strictest; default Ask) and the user's answer
+  (`console_domain::clipboard::ClipboardSession`, client.md "Clipboard"). It sends its verdict
+  as `clipboard_decision { verdict }` (`ClipboardVerdict`: ALLOW, DENY, UNDECIDED; an
+  unspecified or unknown value reads as UNDECIDED, never as an allow): on every connection of
+  1.2, UNDECIDED when it holds none; whenever the verdict changes; and UNDECIDED after it
+  dropped the write that asked because no client of 2.2 was there to ask (the session stays
+  undecided). A verdict lives in the daemon's memory for the kernel session's life: a daemon
+  that restarts holds none and asks again, as intended.
+- **The host keeps no verdict of its own** (`host::ClipboardGate`). On every new connection it
+  forgets the verdict it heard and holds at most one write, a newer one replacing it, until it
+  hears the daemon's. On UNDECIDED it reports one write, the question (the one held, if any),
+  and holds at most one more until the next verdict; on ALLOW it reports the one held and every
+  later write; on DENY it drops the one held and reports none.
+- **The daemon's bounds.** At most one open question per kernel session; writes that arrive
+  while it is open replace one held write and are never asked about; after an allow at most
+  one undelivered write per kernel session per client, a newer one replacing it. A program that
+  writes in a loop floods neither the daemon nor a client.
 - **Data, not control:** seq 0 (never resent after a reconnect), counted against the daemon's
   credit, consumed on receipt (`Consumption::Now`): the daemon passes it to clients or drops it
   and never stores it. A write waiting for credit is held the same way: one, the newest.

@@ -1073,6 +1073,9 @@ impl<S: VtScreen> Engine<S> {
                 self.complete(host::CompletionQuery::try_from(complete)?);
                 Ok(())
             }
+            // This host reports no OSC 52 write, so the daemon's verdict on them changes nothing
+            // here (host.md "Clipboard (1.2)").
+            (Phase::Ack | Phase::Ready, DaemonBody::ClipboardDecision(_)) => Ok(()),
             (
                 Phase::Ready,
                 body @ (DaemonBody::Launch(_)

@@ -1,7 +1,7 @@
 //! The typed notebook requests and stream messages against [`NotebookDaemon`], over the real
 //! endpoint (spec §7.4, §4.6, §4.8, §7.6).
 
-use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
+use console_domain::clipboard::{ClipboardRequest, ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
@@ -17,9 +17,9 @@ use console_domain::kernel::{
 use console_domain::output::{LogicalLine, OutputSource, StyledText};
 use console_domain::run::RunStatus;
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
-use console_domain::search::{SearchPosition, SearchQuery, SearchRequest, SearchScope};
+use console_domain::search::{SearchPage, SearchPosition, SearchQuery, SearchRequest, SearchScope};
 use console_domain::time::Timestamp;
-use console_protocol::client::SnapshotAssembler;
+use console_protocol::client::{ClipboardSettled, SnapshotAssembler};
 use console_protocol::common::ErrorCode;
 
 use crate::fake::{NotebookDaemon, STEP};
@@ -396,13 +396,41 @@ fn a_clipboard_write_is_asked_about_and_the_first_decision_counts() {
         write: ClipboardWrite { run: None, clipboard: true, primary: false, text: "key".into() },
         ask: true,
     };
+    // A second client was asked too.
+    let other = daemon.connect().unwrap();
+    let other_events = other.events();
+    other.subscribe_document(document.id(), None).unwrap();
+    receive_snapshot(&other_events);
     daemon.clipboard_request(&request);
-    assert_eq!(next(&events), StreamMessage::Clipboard(request));
-    assert!(!client.decide_clipboard(kernel, false).unwrap());
-    assert!(!client.decide_clipboard(kernel, true).unwrap(), "the first decision counts");
-    assert_eq!(daemon.clipboard_decision(kernel), Some(false));
+    assert_eq!(next(&events), StreamMessage::Clipboard(request.clone()));
+    assert_eq!(next(&other_events), StreamMessage::Clipboard(request));
+    assert_eq!(client.decide_clipboard(kernel, false).unwrap(), ClipboardVerdict::Deny);
+    // Every asked client closes its prompt.
+    let settled = ClipboardSettled { kernel_session: kernel, verdict: ClipboardVerdict::Deny };
+    assert_eq!(next(&events), StreamMessage::ClipboardSettled(settled));
+    assert_eq!(next(&other_events), StreamMessage::ClipboardSettled(settled));
+    let late = other.decide_clipboard(kernel, true).unwrap();
+    assert_eq!(late, ClipboardVerdict::Deny, "the first answer counts");
+    assert_eq!(daemon.clipboard_decision(kernel), Some(ClipboardVerdict::Deny));
     let unknown = client.decide_clipboard(KernelSessionId::new(), true);
     assert_eq!(unknown.map_err(|e| e.code()), Err(Some(ErrorCode::NotFound)));
+}
+
+#[test]
+fn a_search_of_an_ephemeral_surface_says_it_was_not_searched() {
+    // Spec §10.5: nothing of an ephemeral surface is searched, which is not "no match".
+    let daemon = NotebookDaemon::start("eph");
+    let client = daemon.connect().unwrap();
+    let request = SearchRequest {
+        scope: SearchScope::Surface(daemon.document().surface()),
+        query: SearchQuery { text: "x".into(), ignore_case: false },
+        after: None,
+        limit: 0,
+    };
+    let page = client.search(&request).unwrap();
+    assert!(!page.unsearchable && page.matches.is_empty(), "searched, nothing found");
+    daemon.set_ephemeral(true);
+    assert_eq!(client.search(&request).unwrap(), SearchPage::unsearchable());
 }
 
 #[test]

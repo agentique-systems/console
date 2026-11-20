@@ -134,6 +134,8 @@ pub struct Kernel {
     catch_up: Option<u64>,
     /// The run the host held when it was last connected to (`HostStatus::run`).
     host_run: Option<RunId>,
+    /// The host protocol version of the last connection to its host.
+    host_version: Option<ProtocolVersion>,
     /// Restored from the store and not connected to its host yet: the daemon before this one
     /// may have handed the first queued run over (the store records starts, not hand-overs).
     handed_unknown: bool,
@@ -161,6 +163,7 @@ impl Kernel {
             routed: 0,
             catch_up: None,
             host_run: None,
+            host_version: None,
             handed_unknown: false,
             output: OutputBook::default(),
             startup: None,
@@ -191,6 +194,13 @@ impl Kernel {
     #[must_use]
     pub fn phase(&self) -> HostPhase {
         self.phase
+    }
+
+    /// Whether its host takes `event` (`host::supports_input`): a host below 1.2 cannot decode
+    /// a key of 1.2 or later. False while no host connection was made.
+    #[must_use]
+    pub fn host_takes(&self, event: &console_domain::input::InputEvent) -> bool {
+        self.host_version.is_some_and(|version| host::supports_input(version, event))
     }
 
     /// The record the store keeps.
@@ -610,6 +620,7 @@ impl Notebook {
         let Some(kernel) = self.kernel_mut(id) else { return plan };
         kernel.phase = HostPhase::Connected;
         kernel.host_run = status.run;
+        kernel.host_version = Some(negotiated);
         // The host says which run it holds: one the daemon before handed over executes,
         // whatever this daemon's order of its queue.
         if let Some(held) = status.run.filter(|_| status.launched) {

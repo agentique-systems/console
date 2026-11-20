@@ -49,7 +49,7 @@ are applied at most once within 5 minutes, across reconnects; the others carry n
 | Kernel | `start_kernel`, `restart_kernel`, `end_kernel`, `resize` (with `claim_authority`) |
 | Input | `input`: key, text, paste part, mouse, focus events for one running run (2.2: modifier and media keys) |
 | Input editor (spec §3.3, §4.8; 2.1) | `complete`, `query_history` (paged) |
-| Clipboard (spec §12.2; 2.2) | `decide_clipboard`; the stream message `clipboard_request` |
+| Clipboard (spec §12.2; 2.2) | `decide_clipboard`; the stream messages `clipboard_request`, `clipboard_settled` |
 | Subscriptions | `subscribe/unsubscribe_document`, `_screen`, `_kernel_sessions` |
 | Fetches | `fetch_output` |
 | Daemon control (spec §6.1, F-044) | `daemon_status`, `stop_daemon` |
@@ -148,19 +148,25 @@ in output, including output no client has loaded (`console_domain::search`). Not
   `NOT_FOUND` for an unknown cell or surface; a scope of a later minor reads as none
   (`UNSUPPORTED`). Cross-surface search is P1.
 - *What matches:* a literal text of 1 to 4,096 bytes without control characters (`UNSUPPORTED`
-  otherwise; regular expressions may come in a later minor). With `ignore_case`, characters
-  match when their lowercase forms are equal, where a character whose lowercase form is several
-  characters stands for itself (`SearchQuery::find`). Matches are leftmost first and do not
-  overlap. A logical line is searched whole: its segments are joined, so a match can start in
-  one segment and run on into the next; a marker line ("cleared here") is no text and ends a
-  logical line (`SearchQuery::find_in_output`).
-- *What is never searched:* lines removed by retention or a clear, deleted cells and surfaces,
-  and anything of an ephemeral surface, whose search finds nothing (spec §10.5: "Search never
-  returns deleted or ephemeral content"). The text of cells (commands, drafts, Markdown) is
-  document metadata that every subscribed client holds and searches itself with the same rule;
-  the rows of a live screen become output lines when they scroll off or the run finishes, and a
-  client searches the screen it shows itself. A run still running may gain lines after the
-  search has passed it; a new search finds them.
+  otherwise; regular expressions may come in a later minor). With `ignore_case`, two characters
+  match when their folded forms are equal: the lowercase mapping of each character as Rust's
+  `char::to_lowercase` gives it at the daemon's `char::UNICODE_VERSION`, where that mapping is
+  one character; a character whose lowercase form is several characters stands for itself
+  (`search::fold_case`). Every searcher folds with that function; an index built at another
+  Unicode version is rebuilt. Matches are leftmost first and do not overlap
+  (`SearchQuery::find`). A logical line is searched whole: its segments are joined, so a match
+  can start in one segment and run on into the next; a marker line ("cleared here") is no text
+  and ends a logical line. A line of any length is searched in bounded memory
+  (`search::OutputSearch` holds at most the query's longest match behind the newest segment and
+  finds exactly what a whole-line search finds).
+- *What is never searched:* lines removed by retention or a clear, and deleted cells and
+  surfaces (spec §10.5: "Search never returns deleted or ephemeral content"). An ephemeral
+  surface, or a cell of one, is not searched at all, and the reply says so: `unsearchable`, with
+  no match and no `next`, apart from a search that found nothing. The text of cells (commands,
+  drafts, Markdown) is document metadata that every subscribed client holds and searches itself
+  with the same rule; the rows of a live screen become output lines when they scroll off or the
+  run finishes, and a client searches the screen it shows itself. A run still running may gain
+  lines after the search has passed it; a new search finds them.
 - *A match* is `(cell, at, len)`: the run's cell or the cell holding the output; the position
   `at` = (output source, line, byte offset in that line segment) where it starts; and its length
   in bytes of the logical line's text, which runs on into the following segments when it is
@@ -174,39 +180,52 @@ in output, including output no client has loaded (`console_domain::search`). Not
   count (0: the daemon's choice; at most 4,096, a larger limit is taken as 4,096). The daemon
   may end a page early, also with no match, to bound the work of one request; `next` is then
   present: every match up to and including `next` has been answered, `next` is after the
-  request's `after` and not before the page's last match, and the client continues with
-  `after = next` until a page comes without `next`. Pages, not a stream: the daemon keeps no
-  search state between requests, and every page fits a frame (4,096 matches are under
-  400 KiB).
+  request's `after`, and it is the position of the page's last match or a position after the
+  end of every match answered. The client continues with `after = next` until a page comes
+  without `next`. Pages, not a stream: the daemon keeps no search state between requests, and
+  every page fits a frame (4,096 matches are under 400 KiB).
+- *Where a search resumes.* `after` is the position of a match received or a `next`. The search
+  resumes there as a search of the whole line would (`SearchQuery::resume_after`): when the
+  text matches at `after`, at `after` plus the length of that match; otherwise at the character
+  after `after`. Either way it finds exactly the whole line's matches that start after `after`.
 
 **Clipboard** (spec §5.6, §12.2; 2.2; `console_domain::clipboard`). A program may ask to write
 the clipboard (OSC 52 with data); a read is denied in the session host and never reaches the
-daemon. The daemon decides from its own clipboard setting of the workspaces that show the
-kernel session's surface (the strictest of Deny, Ask, Allow; default Ask: "ask once per kernel
-session"), never from anything the session host says, and from the kernel session's decision
-(`clipboard_fate`). The decision is made at the session's first write: by the setting when it
-is Allow or Deny, by the user when it is Ask, and deny when no client of 2.2 is subscribed to
-ask (a 2.0 or 2.1 client never sees a write). Later writes follow `clipboard_fate`. The setting
-is kept by the daemon per workspace; 2.2 has no request to change it (every workspace has Ask
-until a later minor adds workspace settings). The session host sends nothing further while the
-question is open (host.md "Clipboard (1.2)"): it holds the newest write and sends it once
-allowed.
+daemon. The daemon is the one authority: it keeps, per kernel session and in its memory only,
+a `ClipboardSession` (the verdict Allow, Deny, or Undecided; at most one open question; at most
+one write held behind it). It decides from its own clipboard setting for the workspaces that
+show the kernel session's surface (the strictest of Deny, Ask, Allow; default Ask: "ask once per
+kernel session") and from the user's answer, never from anything the session host says. The
+setting is kept by the daemon per workspace; 2.2 has no request to change it (every workspace
+has Ask until a later minor adds workspace settings). Under Allow or Deny the setting decides
+at once; under Ask:
 
-- *`clipboard_request`* (stream message): the kernel session, its surface, the write (the run
-  in progress or none, the clipboard and/or primary selection, the text: at most 768 KiB,
-  without NUL, empty clears), and `ask`. It goes to every client of 2.2 subscribed to the
-  surface's document; with none, an allowed write is dropped. Without `ask` the client writes
-  the text to the named selections. With `ask` it asks the user once for the kernel session
-  and answers with `decide_clipboard`; if the answer in effect is allow, it writes the text of
-  that request (writes held meanwhile follow as allowed requests). The text passes through and
-  is never stored. It is an event, not one of the three kinds of synchronized data (spec
-  §7.4): it goes to the clients subscribed when it happens and is never replayed.
-- *`decide_clipboard(kernel_session, allow)`* answers `clipboard_decided(allow)`: the decision
-  in effect. The first decision made for a kernel session counts and a repeat changes nothing,
-  so the request is not mutating and carries no operation ID. A decision lasts for the kernel
-  session (a restarted kernel is a new one, asked again) and lives in the daemon's memory
-  only; the daemon tells the session host (host 1.2 `clipboard_decision`). `NOT_FOUND` for a
-  kernel session the daemon does not hold or that has ended.
+- *One question.* The first write asks: it goes as `clipboard_request` with `ask` to every
+  client of 2.2 subscribed to the surface's document. Writes that arrive while the question is
+  open replace one held write and are never asked about. With no such client subscribed (a 2.0
+  or 2.1 client never sees a write) the write is dropped and the session stays undecided: no
+  session-long deny, and the next write, once a client is attached, asks. When every asked
+  client is gone without answering, the question closes the same way.
+- *The answer.* `decide_clipboard(kernel_session, allow)` answers `clipboard_decided`: the
+  kernel session and the verdict in effect. The first answer counts and a repeat changes
+  nothing, so the request is not mutating and carries no operation ID. After an allow the held
+  write goes out first, as an allowed request; then every asked client gets
+  `clipboard_settled` (the same message, as a stream message) and closes its prompt; then the
+  session host is told. `NOT_FOUND` for a kernel session the daemon does not hold or that has
+  ended. A verdict lasts for the kernel session (a restarted kernel is a new one) and lives in
+  the daemon's memory only: a daemon that restarts asks again, as intended.
+- *`clipboard_request`* (stream message): the kernel session, its surface, the write (the run in
+  progress or none, the clipboard and/or primary selection, the text: at most 768 KiB, without
+  NUL, empty clears), and `ask`. Without `ask` the write is allowed: the client writes the text
+  to the named selections. A client keeps per kernel session only the latest request: on
+  `clipboard_settled` with Allow it writes that request's text unless it was written already,
+  never older text; with Deny it drops it. After an allow, per client at most one undelivered
+  write of a kernel session waits, a newer one replacing it, so a program that writes in a loop
+  never floods a client. The text passes through and is never stored. These are events, not
+  one of the three kinds of synchronized data (spec §7.4): they go to the clients subscribed
+  when they happen and are never replayed.
+- *Verdicts on the wire* (`ClipboardVerdict`): `UNSPECIFIED` and a value the receiver does not
+  know read as Undecided, never as an allow.
 
 **Keys** (spec §5.5; 2.2). A key event may carry the character the key produces with Shift on
 the current layout (`shifted`, character keys only) and its Windows virtual-key code
@@ -269,7 +288,7 @@ added in 2.1 (`Line.kind`, `Run.type_ahead_discarded`) are ignored by a 2.0 rece
 line reads as an empty line. On a 2.0 or 2.1 connection `search`, `decide_clipboard`, and an
 `input` whose key is a named key of 2.2 or later (`client::introduced_in`) are answered
 `UNSUPPORTED`, and a 2.2 client does not send them there (`console-client` refuses them
-without sending); the daemon sends no `clipboard_request` there. The fields added to a key
+without sending); the daemon sends no `clipboard_request` or `clipboard_settled` there. The fields added to a key
 event in 2.2 (`shifted`, `windows_vk`) are ignored by an earlier receiver.
 ## Errors
 

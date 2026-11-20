@@ -13,7 +13,11 @@
 //!   searched whole, its segments joined; a marker line ("cleared here") is no text.
 //! * Never lines removed by retention or by a clear, cells or surfaces that were deleted, or
 //!   anything of an ephemeral surface (spec §10.5: "Search never returns deleted or ephemeral
-//!   content"). A search of an ephemeral surface, or of one of its cells, finds nothing.
+//!   content"). An ephemeral surface, or a cell of one, is not searched at all, and the page
+//!   says so ([`SearchPage::unsearchable`]), apart from finding nothing.
+//! * Case is compared by [`fold_case`]; a search resumes after a position as
+//!   [`SearchQuery::resume_after`] says; [`OutputSearch`] searches a stream of any length in
+//!   bounded memory.
 //! * Not the text of cells (commands, drafts, Markdown sources): that is document metadata,
 //!   which every subscribed client holds (spec §7.4 kind 1) and searches itself with
 //!   [`SearchQuery::find`].
@@ -21,6 +25,7 @@
 //!   finishes (spec §3.5); a client searches the screen it shows itself.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use crate::ids::{CellId, SurfaceId};
@@ -54,6 +59,9 @@ pub enum SearchError {
     /// page continues from, or `next` does not move past them.
     #[error("the page is out of order or does not move on")]
     OutOfOrder,
+    /// A page says its scope was not searched, yet holds matches or a `next`.
+    #[error("an unsearchable page holds matches or a next position")]
+    UnsearchableWithResults,
 }
 
 /// What a search looks for: a literal text. Regular expressions are not part of contract C-2.2
@@ -63,20 +71,34 @@ pub struct SearchQuery {
     /// The text: 1 to [`MAX_SEARCH_TEXT_BYTES`] bytes, without control characters (output text
     /// has none, so such a text could never match).
     pub text: String,
-    /// Case is ignored: two characters match when their lowercase forms are equal, where a
-    /// character whose lowercase form is more than one character stands for itself (Unicode's
-    /// default lowercase mapping, `char::to_lowercase`). `K` matches `k`, `Ä` matches `ä`;
-    /// `İ`, whose lowercase form is two characters, matches only itself.
+    /// Case is ignored: two characters match when their [`fold_case`] forms are equal. `K`
+    /// matches `k`, `Ä` matches `ä`; `İ`, whose lowercase form is two characters, matches only
+    /// itself.
     pub ignore_case: bool,
 }
 
-/// The character `c` is compared as when case is ignored.
-fn fold(c: char) -> char {
+/// The character `c` as a search compares it when case is ignored: its lowercase mapping as
+/// Rust's [`char::to_lowercase`] gives it at the daemon's [`char::UNICODE_VERSION`], where that
+/// mapping is one character; a character whose lowercase form is several characters (`İ`)
+/// stands for itself. This is the contract's definition (client.md "Search"): every searcher
+/// (the daemon, its store's index, a client) folds with this function, so that they agree, and
+/// an index built at another Unicode version is rebuilt.
+#[must_use]
+pub fn fold_case(c: char) -> char {
     let mut lower = c.to_lowercase();
     match (lower.next(), lower.next()) {
         (Some(l), None) => l,
         _ => c,
     }
+}
+
+/// The largest index at or below `index` that is a character boundary of `text`.
+fn floor_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn saturating_u32(n: usize) -> u32 {
@@ -112,8 +134,8 @@ impl SearchQuery {
                 .map(|(at, found)| at..at + found.len())
                 .collect();
         }
-        let needle: String = self.text.chars().map(fold).collect();
-        let folded: String = haystack.chars().map(fold).collect();
+        let needle: String = self.text.chars().map(fold_case).collect();
+        let folded: String = haystack.chars().map(fold_case).collect();
         // `folded` holds the characters of `haystack` one for one: walking both together maps
         // an offset in `folded` back to `haystack`. Matches come in order, so one walk does.
         let mut chars = haystack.chars();
@@ -121,7 +143,7 @@ impl SearchQuery {
         let mut to_haystack = |target: usize| {
             while in_folded < target {
                 let Some(c) = chars.next() else { break };
-                in_folded += fold(c).len_utf8();
+                in_folded += fold_case(c).len_utf8();
                 in_haystack += c.len_utf8();
             }
             in_haystack
@@ -135,14 +157,32 @@ impl SearchQuery {
             .collect()
     }
 
+    /// The longest match of this query, in bytes: the text's length when case matters, four
+    /// bytes per character of the text when it is ignored (a folded character may stand for one
+    /// of another length). At most [`MAX_MATCH_BYTES`] for a valid query.
+    #[must_use]
+    pub fn max_match_bytes(&self) -> usize {
+        if self.ignore_case { 4 * self.text.chars().count() } else { self.text.len() }
+    }
+
+    /// Where a search of `text` resumes after position `at` (a character boundary), as a search
+    /// of the whole text would: when the text matches at `at` (a match answered), after that
+    /// match; otherwise at the next character. `at` is the position of a match, or a position no
+    /// match of the whole text covers (a page's `next`): resuming there finds exactly the
+    /// matches of the whole text that start after it.
+    #[must_use]
+    pub fn resume_after(&self, text: &str, at: usize) -> usize {
+        let at = floor_boundary(text, at);
+        let end = floor_boundary(text, at.saturating_add(self.max_match_bytes()));
+        match self.find(&text[at..end]).first() {
+            Some(found) if found.start == 0 => at + found.end,
+            _ => text[at..].chars().next().map_or(text.len(), |c| at + c.len_utf8()),
+        }
+    }
+
     /// The matches in consecutive lines of one output stream, `lines[0]` being line `first`
-    /// (spec §7.4 kind 2), as matches in `cell` at positions of `source`, in order.
-    ///
-    /// Each logical line is searched as one text, its segments joined: a match may start in
-    /// one segment and run on into the next. A marker line is no text and ends a logical line,
-    /// so no match spans it. `lines` starts where a logical line starts; a logical line it cuts
-    /// off at its end is searched as far as it goes. One logical line is held in memory at a
-    /// time.
+    /// (spec §7.4 kind 2), as matches in `cell` at positions of `source`, in order: an
+    /// [`OutputSearch`] fed every line, then finished.
     #[must_use]
     pub fn find_in_output(
         &self,
@@ -151,43 +191,126 @@ impl SearchQuery {
         first: u64,
         lines: &[LogicalLine],
     ) -> Vec<SearchMatch> {
+        let mut search = OutputSearch::new(self, cell, source);
         let mut found = Vec::new();
-        let mut text = String::new();
-        // The index of each segment of the logical line in `text`, and where it starts there.
-        let mut segments: Vec<(u64, usize)> = Vec::new();
         for (index, line) in (first..).zip(lines) {
-            if !line.is_marker() {
-                segments.push((index, text.len()));
-                text.push_str(line.text.text());
-                if line.continues {
-                    continue;
-                }
-            }
-            self.find_in_line(cell, source, &text, &segments, &mut found);
-            text.clear();
-            segments.clear();
+            found.extend(search.push(index, line));
         }
-        self.find_in_line(cell, source, &text, &segments, &mut found);
+        found.extend(search.finish());
+        found
+    }
+}
+
+/// A search of one output stream fed line by line, in bounded memory however long a logical
+/// line is (spec §10.3): it holds at most the query's longest match ([`SearchQuery::max_match_bytes`],
+/// at most [`MAX_MATCH_BYTES`]) of text behind the newest segment, and finds exactly the
+/// matches [`SearchQuery::find`] finds in each whole logical line.
+///
+/// Each logical line is searched as one text, its segments joined: a match may start in one
+/// segment and run on into the next. A marker line is no text and ends a logical line, so no
+/// match spans it. Feeding starts where a logical line starts; one that is cut off at the end is
+/// searched as far as it goes.
+#[derive(Debug, Clone)]
+pub struct OutputSearch<'q> {
+    query: &'q SearchQuery,
+    cell: CellId,
+    source: OutputSource,
+    /// The text of the logical line in progress from where the search goes on.
+    window: String,
+    /// Where `window` starts in the logical line, in bytes.
+    window_start: u64,
+    /// The bytes of the logical line fed so far.
+    line_len: u64,
+    /// The segments of the logical line that reach into `window`: line index and where each
+    /// starts in the logical line, in order, one per start.
+    segments: VecDeque<(u64, u64)>,
+}
+
+impl<'q> OutputSearch<'q> {
+    /// A search of `source`, whose matches are in `cell`.
+    #[must_use]
+    pub fn new(query: &'q SearchQuery, cell: CellId, source: OutputSource) -> Self {
+        Self {
+            query,
+            cell,
+            source,
+            window: String::new(),
+            window_start: 0,
+            line_len: 0,
+            segments: VecDeque::new(),
+        }
+    }
+
+    /// Feeds line `index` of the stream (lines in order, without gaps); returns the matches
+    /// that are settled now, in order.
+    pub fn push(&mut self, index: u64, line: &LogicalLine) -> Vec<SearchMatch> {
+        if line.is_marker() {
+            return self.finish();
+        }
+        let text = line.text.text();
+        let start = self.line_len;
+        // An empty segment holds no match start: the next segment at the same start does.
+        if self.segments.back().is_some_and(|(_, last)| *last == start) {
+            self.segments.pop_back();
+        }
+        self.segments.push_back((index, start));
+        self.window.push_str(text);
+        self.line_len += text.len() as u64;
+        if line.continues { self.settle() } else { self.finish() }
+    }
+
+    /// The end of the lines fed: the matches of the logical line in progress. The search is
+    /// then ready for the next logical line.
+    pub fn finish(&mut self) -> Vec<SearchMatch> {
+        let found = self.query.find(&self.window).into_iter().map(|r| self.locate(r)).collect();
+        self.window.clear();
+        self.window_start = 0;
+        self.line_len = 0;
+        self.segments.clear();
         found
     }
 
-    fn find_in_line(
-        &self,
-        cell: CellId,
-        source: OutputSource,
-        text: &str,
-        segments: &[(u64, usize)],
-        found: &mut Vec<SearchMatch>,
-    ) {
-        for range in self.find(text) {
-            // The segment the match starts in: the last one that starts at or before it (an
-            // empty segment shares its start with the next one, which holds the match).
-            let at = segments.partition_point(|(_, start)| *start <= range.start);
-            let Some(&(line, start)) = at.checked_sub(1).and_then(|i| segments.get(i)) else {
-                continue;
-            };
-            let at = SearchPosition { source, line, offset: saturating_u32(range.start - start) };
-            found.push(SearchMatch { cell, at, len: saturating_u32(range.len()) });
+    /// The bytes of text held now: at most the query's longest match plus a line segment.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.window.len()
+    }
+
+    /// Settles the matches no later text can change: those that start more than the query's
+    /// longest match before the end of the window (an earlier-starting match that runs past the
+    /// end would start after them), and drops the text before where the search goes on.
+    fn settle(&mut self) -> Vec<SearchMatch> {
+        let keep = self.query.max_match_bytes().max(1);
+        let safe = floor_boundary(&self.window, self.window.len().saturating_sub(keep));
+        let mut cut = safe;
+        let mut found = Vec::new();
+        for range in self.query.find(&self.window) {
+            if range.start >= safe {
+                break;
+            }
+            cut = cut.max(range.end);
+            found.push(self.locate(range));
+        }
+        self.window.drain(..cut);
+        self.window_start += cut as u64;
+        while self.segments.get(1).is_some_and(|(_, start)| *start <= self.window_start) {
+            self.segments.pop_front();
+        }
+        found
+    }
+
+    /// The match at `range` of the window: the segment it starts in, the last one that starts at
+    /// or before it.
+    fn locate(&self, range: Range<usize>) -> SearchMatch {
+        let start = self.window_start + range.start as u64;
+        let at = self.segments.partition_point(|(_, segment)| *segment <= start);
+        let (line, segment_start) =
+            at.checked_sub(1).and_then(|i| self.segments.get(i)).copied().unwrap_or((0, 0));
+        let offset = saturating_u32(usize::try_from(start - segment_start).unwrap_or(usize::MAX));
+        SearchMatch {
+            cell: self.cell,
+            at: SearchPosition { source: self.source, line, offset },
+            len: saturating_u32(range.len()),
         }
     }
 }
@@ -296,17 +419,31 @@ pub struct SearchPage {
     pub matches: Vec<SearchMatch>,
     /// Present while output remains to be searched: the `after` of the next page. Every match
     /// up to and including it has been answered, on this page or an earlier one. It moves on:
-    /// it is after the request's `after`, and not before the page's last match.
+    /// it is after the request's `after`, and is either the position of the page's last match
+    /// or a position after the end of every match answered, so that the search resumes there
+    /// as [`SearchQuery::resume_after`] says.
     pub next: Option<SearchPosition>,
+    /// The scope is an ephemeral surface or a cell of one: nothing was searched (spec §10.5), as
+    /// opposed to nothing found. Such a page has no match and no `next`.
+    pub unsearchable: bool,
 }
 
 impl SearchPage {
+    /// The answer for a scope that is not searched: an ephemeral surface or a cell of one.
+    #[must_use]
+    pub fn unsearchable() -> Self {
+        SearchPage { matches: Vec::new(), next: None, unsearchable: true }
+    }
+
     /// Checks a page that answers a request continuing after `after`: the bounds of every
-    /// match (a match in a cell's own output names that cell), their order, and that `next`
-    /// moves on.
+    /// match (a match in a cell's own output names that cell), their order, that `next` moves
+    /// on, and that an unsearchable page holds nothing.
     pub fn validate(&self, after: Option<&SearchPosition>) -> Result<(), SearchError> {
         if self.matches.len() > MAX_SEARCH_MATCHES {
             return Err(SearchError::TooManyMatches);
+        }
+        if self.unsearchable && (!self.matches.is_empty() || self.next.is_some()) {
+            return Err(SearchError::UnsearchableWithResults);
         }
         let mut previous = after.copied();
         for found in &self.matches {
@@ -445,19 +582,25 @@ mod tests {
             at: SearchPosition { source, line, offset },
             len: 3,
         };
-        let page = SearchPage { matches: vec![found(0, 1), found(0, 5), found(2, 0)], next: None };
+        let page = SearchPage {
+            matches: vec![found(0, 1), found(0, 5), found(2, 0)],
+            next: None,
+            unsearchable: false,
+        };
         assert_eq!(page.validate(None), Ok(()));
         let after = found(0, 0).at;
         assert_eq!(page.validate(Some(&after)), Ok(()));
         assert_eq!(page.validate(Some(&found(0, 1).at)), Err(SearchError::OutOfOrder));
-        let swapped = SearchPage { matches: vec![found(0, 5), found(0, 1)], next: None };
+        let swapped =
+            SearchPage { matches: vec![found(0, 5), found(0, 1)], next: None, unsearchable: false };
         assert_eq!(swapped.validate(None), Err(SearchError::OutOfOrder));
         // `next` moves on: not before the last match, after `after`.
         let more = SearchPage { next: Some(found(9, 0).at), ..page.clone() };
         assert_eq!(more.validate(Some(&after)), Ok(()));
         let behind = SearchPage { next: Some(found(0, 2).at), ..page.clone() };
         assert_eq!(behind.validate(None), Err(SearchError::OutOfOrder));
-        let empty = SearchPage { matches: Vec::new(), next: Some(found(4, 0).at) };
+        let empty =
+            SearchPage { matches: Vec::new(), next: Some(found(4, 0).at), unsearchable: false };
         assert_eq!(empty.validate(Some(&found(3, 0).at)), Ok(()), "work bounded, no match yet");
         assert_eq!(empty.validate(Some(&found(4, 0).at)), Err(SearchError::OutOfOrder));
         // Bounds of a match.
@@ -474,17 +617,83 @@ mod tests {
                 ..found(0, 0)
             },
         ] {
-            let page = SearchPage { matches: vec![bad], next: None };
+            let page = SearchPage { matches: vec![bad], next: None, unsearchable: false };
             assert_eq!(page.validate(None), Err(SearchError::BadMatch), "{bad:?}");
         }
         let own = SearchMatch {
             at: SearchPosition { source: OutputSource::Cell(cell), line: 0, offset: 0 },
             ..found(0, 0)
         };
-        assert_eq!(SearchPage { matches: vec![own], next: None }.validate(None), Ok(()));
+        assert_eq!(
+            SearchPage { matches: vec![own], next: None, unsearchable: false }.validate(None),
+            Ok(())
+        );
         let full: Vec<_> = (0..=MAX_SEARCH_MATCHES as u64).map(|line| found(line, 0)).collect();
-        let too_many = SearchPage { matches: full, next: None };
+        let too_many = SearchPage { matches: full, next: None, unsearchable: false };
         assert_eq!(too_many.validate(None), Err(SearchError::TooManyMatches));
+    }
+
+    #[test]
+    fn an_unsearchable_scope_is_not_the_same_as_no_match() {
+        // Spec §10.5: an ephemeral surface is never searched, and the page says so.
+        let page = SearchPage::unsearchable();
+        assert!(page.unsearchable && page.matches.is_empty() && page.next.is_none());
+        assert_eq!(page.validate(None), Ok(()));
+        assert_ne!(page, SearchPage::default(), "nothing found is another answer");
+        let source = OutputSource::Run(RunId::new());
+        let next = SearchPosition { source, line: 1, offset: 0 };
+        let with_next = SearchPage { next: Some(next), ..SearchPage::unsearchable() };
+        assert_eq!(with_next.validate(None), Err(SearchError::UnsearchableWithResults));
+    }
+
+    #[test]
+    fn a_search_resumes_after_a_match_or_at_the_next_character() {
+        let text = "aaaa b aa";
+        let q = query("aa", false);
+        assert_eq!(q.find(text), vec![0..2, 2..4, 7..9]);
+        // After a match: at its end.
+        assert_eq!(q.resume_after(text, 0), 2);
+        assert_eq!(q.resume_after(text, 2), 4);
+        // After a `next` no match covers: at the next character.
+        assert_eq!(q.resume_after(text, 4), 5);
+        assert_eq!(q.resume_after(text, 9), 9, "the end");
+        let folded = query("K", true);
+        assert_eq!(folded.resume_after("x\u{212A}y", 1), 4, "a match of another length");
+        assert_eq!(folded.resume_after("é", 0), 2, "the next character, not byte");
+    }
+
+    #[test]
+    fn a_long_logical_line_is_searched_in_bounded_memory() {
+        // Spec §10.3: no single line can exhaust memory. 4 MiB in 256 segments, match at the end
+        // and across a segment boundary.
+        let q = query("needle", true);
+        let cell = CellId::new();
+        let source = OutputSource::Run(RunId::new());
+        let mut search = OutputSearch::new(&q, cell, source);
+        let filler = "x".repeat(MAX_TEXT_BYTES);
+        let mut found = Vec::new();
+        let mut most = 0;
+        for index in 0..256u64 {
+            let text = match index {
+                100 => format!("{}NEE", &filler[3..]),
+                101 => format!("dle{}", &filler[3..]),
+                _ => filler.clone(),
+            };
+            let last = index == 255;
+            let text = if last { format!("{}needle", &filler[6..]) } else { text };
+            found.extend(search.push(index, &segment(&text, !last)));
+            most = most.max(search.held_bytes());
+        }
+        found.extend(search.finish());
+        assert!(most <= q.max_match_bytes() + MAX_TEXT_BYTES, "held {most} bytes");
+        let at = |line, offset| SearchMatch {
+            cell,
+            at: SearchPosition { source, line, offset },
+            len: 6,
+        };
+        let tail = u32::try_from(MAX_TEXT_BYTES - 6).unwrap();
+        let split = u32::try_from(MAX_TEXT_BYTES - 3).unwrap();
+        assert_eq!(found, vec![at(100, split), at(255, tail)]);
     }
 
     #[test]
@@ -495,10 +704,92 @@ mod tests {
     }
 
     proptest! {
+        /// Resuming after any match, or after a position between matches, finds exactly the
+        /// rest of the whole text's matches.
+        #[test]
+        fn resuming_finds_the_rest_of_the_matches(
+            text in "[aAbkK\u{212A}é ]{0,40}",
+            needle in "[aAbkK\u{212A}é]{1,3}",
+            ignore_case in any::<bool>(),
+        ) {
+            let query = SearchQuery { text: needle, ignore_case };
+            let all = query.find(&text);
+            for (i, found) in all.iter().enumerate() {
+                let resume = query.resume_after(&text, found.start);
+                prop_assert_eq!(resume, found.end);
+                let rest: Vec<Range<usize>> =
+                    query.find(&text[resume..]).into_iter().map(|r| r.start + resume..r.end + resume).collect();
+                prop_assert_eq!(&rest[..], &all[i + 1..]);
+            }
+            // A position no match covers.
+            for (at, _) in text.char_indices() {
+                if all.iter().any(|r| r.start <= at && at < r.end) {
+                    continue;
+                }
+                let resume = query.resume_after(&text, at);
+                let rest: Vec<Range<usize>> =
+                    query.find(&text[resume..]).into_iter().map(|r| r.start + resume..r.end + resume).collect();
+                let expected: Vec<Range<usize>> =
+                    all.iter().filter(|r| r.start > at).cloned().collect();
+                prop_assert_eq!(rest, expected);
+            }
+        }
+
+        /// The streaming search finds exactly what a whole-line search finds in every logical
+        /// line, across segments, empty segments, and markers.
+        #[test]
+        fn the_streaming_search_equals_the_whole_line_search(
+            parts in proptest::collection::vec(("[aAbkK\u{212A}é ]{0,9}", 0u8..4), 1..60),
+            needle in "[aAbkK\u{212A}é]{1,3}",
+            ignore_case in any::<bool>(),
+        ) {
+            let query = SearchQuery { text: needle, ignore_case };
+            let cell = CellId::new();
+            let source = OutputSource::Run(RunId::new());
+            // 0 ends a logical line, 1 and 2 continue it, 3 is a marker.
+            let lines: Vec<LogicalLine> = parts
+                .iter()
+                .map(|(text, kind)| match kind {
+                    3 => LogicalLine::cleared(),
+                    0 => segment(text, false),
+                    _ => segment(text, true),
+                })
+                .collect();
+            let mut expected = Vec::new();
+            let mut whole = String::new();
+            let mut starts: Vec<(u64, usize)> = Vec::new();
+            let end_line = |whole: &mut String, starts: &mut Vec<(u64, usize)>, out: &mut Vec<SearchMatch>| {
+                for range in query.find(whole) {
+                    let at = starts.partition_point(|(_, s)| *s <= range.start) - 1;
+                    let (line, start) = starts[at];
+                    out.push(SearchMatch {
+                        cell,
+                        at: SearchPosition { source, line, offset: (range.start - start) as u32 },
+                        len: range.len() as u32,
+                    });
+                }
+                whole.clear();
+                starts.clear();
+            };
+            for (index, line) in lines.iter().enumerate() {
+                if line.is_marker() {
+                    end_line(&mut whole, &mut starts, &mut expected);
+                    continue;
+                }
+                starts.push((index as u64, whole.len()));
+                whole.push_str(line.text.text());
+                if !line.continues {
+                    end_line(&mut whole, &mut starts, &mut expected);
+                }
+            }
+            end_line(&mut whole, &mut starts, &mut expected);
+            prop_assert_eq!(query.find_in_output(cell, source, 0, &lines), expected);
+        }
+
         /// Cutting a logical line into segments never changes what a search finds in it.
         #[test]
         fn segments_do_not_change_what_is_found(
-            words in proptest::collection::vec("[aAbKk\u{212A}é ]{0,6}", 1..8),
+            words in proptest::collection::vec("[aAbKk\u{212A}é ]{0,6}", 1..40),
             needle in "[aAbkK\u{212A}é]{1,3}",
             ignore_case in any::<bool>(),
         ) {
@@ -534,7 +825,8 @@ mod tests {
             let got: Vec<(u64, u32, u32)> =
                 found.iter().map(|m| (m.at.line, m.at.offset, m.len)).collect();
             prop_assert_eq!(got, expected);
-            prop_assert_eq!(SearchPage { matches: found, next: None }.validate(None), Ok(()));
+            let page = SearchPage { matches: found, next: None, unsearchable: false };
+            prop_assert_eq!(page.validate(None), Ok(()));
         }
     }
 }
