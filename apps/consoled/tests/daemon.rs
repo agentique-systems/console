@@ -204,7 +204,8 @@ fn every_request_gets_exactly_one_answer_and_unserved_ones_are_unsupported() {
         assert!(client.request(body).is_ok(), "{what}");
     }
     let unserved = [
-        Request::CreateWorkspace(pb::CreateWorkspace { name: "w".into(), roots: Vec::new() }),
+        // A name with a control character is malformed (spec §12.2).
+        Request::CreateWorkspace(pb::CreateWorkspace { name: "w\u{7}".into(), roots: Vec::new() }),
         // A malformed ID is UNSUPPORTED too (spec §7.3).
         Request::CreateSurface(pb::CreateSurface { profile: vec![1; 16], title: "t".into() }),
         // A fetch without its source is malformed.
