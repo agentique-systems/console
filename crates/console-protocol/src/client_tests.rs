@@ -404,7 +404,7 @@ fn the_largest_search_request_and_page_fit_a_frame() {
     };
     let len = reply.encoded_len();
     assert!(len < MAX_SEARCH_MATCHES * 100, "{len} bytes: under 100 bytes a match (client.md)");
-    assert!(len < 400 * 1024 && len < crate::common::MAX_FRAME_LEN, "{len} bytes");
+    assert!(len < 400 * 1024, "{len} bytes, within a frame of 1 MiB");
     // The largest request: the longest text, of 4-byte characters.
     let request = SearchRequest {
         scope: SearchScope::Surface(SurfaceId::new()),

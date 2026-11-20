@@ -320,7 +320,10 @@ fn search_pages_through_output_no_client_has_loaded() {
     client.subscribe_document(document.id(), None).unwrap();
     let mut replica = receive_snapshot(&events);
     let first = running_command(&daemon, &client, &events, &mut replica);
-    let second = running_command(&daemon, &client, &events, &mut replica);
+    let second = client.submit_command(document.id(), "python").unwrap().id;
+    receive_delta(&events, &mut replica);
+    daemon.change(|d| d.start_run(second, 2, Timestamp(2), Some(cwd()), true, 0)).unwrap();
+    receive_delta(&events, &mut replica);
     let out = |texts: &[&str]| texts.iter().map(|t| line(t)).collect::<Vec<_>>();
     daemon
         .append_output(OutputSource::Run(first), out(&["Error: one", "fine", "an ERROR"]))
