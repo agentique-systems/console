@@ -30,7 +30,10 @@
 //! directory is walked and listed like any directory. Listing it may make the provider fetch
 //! its entries, but only from the user's own provider account: never from a server that a
 //! program or a typed path chose. Every other reparse point that is not a link (a volume mount
-//! point is a link to a volume path, and refused as such) is refused.
+//! point is a link to a volume path, and refused as such) is refused. Listing a placeholder whose
+//! entries are not yet on the disk blocks inside `GetFileInformationByHandleEx` until the
+//! provider answers (its own timeout); `stopped` cannot interrupt that call, so it holds at most
+//! the surface's one scan thread and never delays a completion reply.
 //!
 //! A FUSE file system is refused whatever it is (sshfs cannot be told from a local one). On
 //! macOS the type of a mount is known only once its root is open. Other Unix systems: no file
@@ -210,6 +213,11 @@ mod sys {
     use super::{Budget, LocalEntry, MAX_COMPONENTS, MAX_LINK_HOPS, Step, local_root};
 
     /// `FILE_TRAVERSE | FILE_READ_ATTRIBUTES`: what walking through a directory needs.
+    /// `FILE_TRAVERSE` is asked for explicitly although bypass-traverse checking would let the
+    /// walk pass without it: a handle with attribute access only takes no part in the share
+    /// check, so only with it does holding the handle without `FILE_SHARE_DELETE` keep the
+    /// directory from being renamed or replaced during the walk. A directory that grants read
+    /// but not traverse therefore gets no path completion.
     const TRAVERSE: u32 = 0x0020 | 0x0080;
     /// `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES`.
     const LIST: u32 = 0x0001 | 0x0080;
