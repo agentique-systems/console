@@ -16,6 +16,16 @@ Plan: `docs/progress/m2-plan.md`. Phase 1 dispatched while M1-11 finishes M1's e
 M2-01 (contract C-2.2), M2-02 (daemon workbench), M2-06 (budgets, flood), M2-07 (upgrade
 survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 
+| M2 WP | State |
+|---|---|
+| M2-01 contract C-2.2 (search, KeyEvent, clipboard) | working |
+| M2-02 daemon workbench | review CHANGES_REQUIRED (one commit per action) → round 1 done, re-review |
+| M2-03 GUI workbench | working |
+| M2-06 budgets, flood | working |
+| M2-07 upgrade survival | working |
+| M2-08 untrusted output, SSH | review APPROVE_WITH_FOLLOWUPS → round 2 |
+| M2-09 M1 carry-overs | **merged** (834f743): deterministic serving test, §12.4 elevated peers refused, Apple cross-check scope, DECBKM |
+
 ## Trial build (current): 2 (2026-11-20)
 
 `%LOCALAPPDATA%\console-dev\try\20261120-065759-df56\` — release build of main at 99a2d29
