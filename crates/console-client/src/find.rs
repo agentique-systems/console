@@ -325,7 +325,7 @@ impl Find {
     /// is searched and the next one, further back, begins.
     fn window_answered(&mut self, next: Option<SearchPosition>) {
         let Behind::Window { after, from, stop, start, lines } = &mut self.behind else { return };
-        if let Some(next) = next.filter(|next| next < stop) {
+        if let Some(next) = next.filter(|next| *next < *stop) {
             *after = Some(next);
             return;
         }
