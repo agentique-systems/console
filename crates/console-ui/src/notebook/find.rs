@@ -480,7 +480,7 @@ mod tests {
 
         let (cell, source) = (CellId::new(), OutputSource::Run(RunId::new()));
         let at = |line| SearchPosition { source, line, offset: 0 };
-        let origin = Origin { cell, at: at(1_000_000), lines: 1_000_000 };
+        let origin = Origin { cell, at: at(1_000_000), lines: 1_000_000, first_line: 0 };
         let scope = SearchScope::Cell(cell);
         let mut find = Find::starting_at(scope, query("x"), origin, Direction::Backward);
         for _ in 0..MAX_EMPTY_PAGES {

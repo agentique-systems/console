@@ -770,7 +770,8 @@ impl NotebookModel {
         self.view.scroll_to_end(self.viewport);
     }
 
-    /// Scrolls to the start of the notebook; the pane no longer follows output.
+    /// Scrolls to the start of the notebook. The pane no longer follows output, unless the
+    /// whole notebook fits in it (its start is then also its end).
     pub fn go_to_notebook_start(&mut self) {
         self.view.scroll_to_offset(self.viewport, 0);
     }
@@ -901,6 +902,7 @@ impl NotebookModel {
             cell,
             at: SearchPosition { source, line, offset: 0 },
             lines: size.lines,
+            first_line: size.first_line,
         };
         // The cell at the top edge of the pane and how far into it the edge is.
         let index = self.view.index();
@@ -922,7 +924,7 @@ impl NotebookModel {
             && cell != top.id
         {
             let (cell, source, size) = output(cell)?;
-            return Some((origin(cell, source, 0, size), Direction::Forward));
+            return Some((origin(cell, source, size.first_line, size), Direction::Forward));
         }
         let (_, _, size) = output(top.id)?;
         let below_chrome = top.offset_in_cell.saturating_sub(self.chrome_of(top.id));

@@ -2051,11 +2051,15 @@ impl Painter<'_> {
         if rows.is_empty() {
             return None;
         }
-        // The revision is the stretch's text: its accessibility text is built again when that
-        // changes, not on every frame the pane is drawn (a flood draws the pane every frame).
+        // The revision is the stretch's text and wrap flags, what its accessibility text is made
+        // of: that text is built again when they change, not on every frame the pane is drawn
+        // (a flood draws the pane every frame).
         let mut text = std::hash::DefaultHasher::new();
         start.hash(&mut text);
         rows.hash(&mut text);
+        for row in &rows {
+            row.soft_wrapped.hash(&mut text);
+        }
         let snapshot = GridSnapshot {
             cols: u16::try_from(self.cols.max(1)).unwrap_or(u16::MAX),
             rows,

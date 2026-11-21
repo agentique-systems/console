@@ -197,7 +197,11 @@ in output, including output no client has loaded (`console_domain::search`). Not
   every position alike. The search
   resumes there as a search of the whole line would (`SearchQuery::resume_after`): when the
   text matches at `after`, at `after` plus the length of that match; otherwise at the character
-  after `after`. Either way it finds exactly the whole line's matches that start after `after`.
+  after `after`. From a match or a `next` it so finds exactly the whole line's matches that
+  start after `after`. From any other position it searches the rest of the logical line as if
+  the line began at `after` (`OutputSearch::resume`): for a text whose matches can overlap
+  (`aa`, `aba`), the matches it finds in that line may then differ from the whole line's and
+  overlap them.
 
 **Clipboard** (spec §5.6, §12.2; 2.2; `console_domain::clipboard`). A program may ask to write
 the clipboard (OSC 52 with data); a read is denied in the session host and never reaches the

@@ -14,41 +14,59 @@
 //!   only go forward (client.md "Search": `after`), so the find searches *behind* its origin in
 //!   windows: one page chain from [`FIRST_WINDOW_LINES`] lines before the origin up to it, then
 //!   one from [`WINDOW_GROWTH`] times as many lines before that up to where the last began, and
-//!   so on to the start of the origin's output, then from the start of the scope up to there.
-//!   A line near the end of a long output is so found by the first page, however long the
-//!   output is. *Ahead* of the origin it asks the daemon's pages as they come. The two ways
-//!   together cover the scope once; a match a window's page finds again is held once.
+//!   so on to the first line the output still keeps, then from the start of the scope up to
+//!   there. A line near the end of a long output is so found by the first page, however long
+//!   the output is. *Ahead* of the origin it asks the daemon's pages as they come; when a
+//!   window's last page reads on past the part searched ahead, the side ahead goes on from
+//!   where that page stopped. The two ways together cover the scope once; a match found twice
+//!   is held once. A page continues only *after* a position, so a match at the first byte of
+//!   the origin's stream is the first window's to find: for an origin at line 0 that window is
+//!   searched first, whichever the direction.
+//! * **Contiguous around the origin.** The matches held are every match of one stretch of the
+//!   scope, in the order of [`SearchPosition`], that reaches the origin: no part of the scope
+//!   between a match held and the origin is left unsearched. A window's pages run *toward* the
+//!   origin, so its matches are held once the window is searched, not page by page: until
+//!   then its user cannot go to them, and the first match is the nearest.
+//! * **Where windows begin.** A window, and the side ahead, begins at the start of a line
+//!   segment the find chose, not at a match or a `next`. In a logical line longer than one
+//!   segment the daemon then searches the line from that segment on as if it began there
+//!   (client.md "Search": where a search resumes): for a text whose matches can overlap (`aa`,
+//!   `aba`), a find may so hold, near where a window or the side ahead begins, a match that
+//!   overlaps one held before it.
 //! * **Document order.** The daemon answers in the order of output sources (client.md "Search":
 //!   "a client that shows matches in document order sorts them itself"). A find orders matches
 //!   by the place of their cell in the document, then by position: within a cell, its runs in
 //!   the order they ran, then lines, then offsets. Matches in a cell the document no longer
 //!   holds are dropped.
-//! * **Bounded.** At most [`MAX_FIND_MATCHES`] are held; a find that reaches it stops asking
-//!   and says so ([`Find::is_truncated`]).
+//! * **Bounded.** At most [`MAX_FIND_MATCHES`] are held: the nearest the origin, those the way
+//!   the find goes first before the others. A find that reaches it stops asking and says so
+//!   ([`Find::is_truncated`]).
 //! * **The current match is a position**, not an index, so pages that arrive while the user
 //!   moves never make it jump. The first one is the nearest match the first way from the origin
 //!   ([`Find::first_match`]); next and previous go on in document order, and stay at the last
 //!   (first) match held while pages that way are still to come.
 //! * **Paused after empty pages.** The daemon ends a page early, even with no match, to bound
-//!   its work. After [`MAX_EMPTY_PAGES`] such pages in a row, each of which took the search
-//!   further from its origin, a find stops asking ([`FindStatus::Paused`]) until its user asks
-//!   it to go on ([`Find::keep_searching`]): a text that is rare in a lot of output that is not
-//!   indexed yet does not keep the daemon reading. [`Find::searched_lines`] says how far it got.
+//!   its work. After [`MAX_EMPTY_PAGES`] pages in a row that took the search further from its
+//!   origin without a match (a page ahead, or the last page of a window, which found none in
+//!   the whole window), a find stops asking ([`FindStatus::Paused`]) until its user asks it to
+//!   go on ([`Find::keep_searching`]): a text that is rare in a lot of output that is not
+//!   indexed yet does not keep the daemon reading. The other pages of a window neither count
+//!   nor start the count again. [`Find::searched_lines`] says how far it got.
 //! * **BUSY is not a failure.** The daemon answers a page that waited while a newer search of
 //!   the same scope came on the same connection with `BUSY` (client.md "Search"), for instance
 //!   from another pane of the same window. The find asks for the same page again
 //!   ([`Find::busy`]); the caller waits a moment first.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 
 use console_domain::ids::CellId;
 use console_domain::search::{
-    SearchMatch, SearchPage, SearchPosition, SearchQuery, SearchRequest, SearchScope,
+    SearchMatch, SearchPage, SearchPosition, SearchQuery, SearchRequest, SearchScope, comes_after,
 };
 
 /// Matches one find holds at most *(tunable)*: a common text in a long run has millions; a
-/// find shows the first ones and says there are more.
+/// find shows those nearest where it started and says there are more.
 pub const MAX_FIND_MATCHES: usize = 10_000;
 
 /// Pages without a match in a row after which a find stops asking for more until its user asks
@@ -73,7 +91,7 @@ pub enum Direction {
 }
 
 /// Where a find starts: a position in an output stream of the scope, the cell it is in, and
-/// the stream's line count when the find started.
+/// the lines the stream had when the find started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Origin {
     /// The cell whose output holds the position.
@@ -82,6 +100,9 @@ pub struct Origin {
     pub at: SearchPosition,
     /// The stream's line count when the find started.
     pub lines: u64,
+    /// The stream's first kept line when the find started (`OutputSize::first_line`): lines
+    /// before it were removed, and no window begins before it.
+    pub first_line: u64,
 }
 
 /// Where a find stands with the daemon.
@@ -107,9 +128,9 @@ enum Behind {
     /// Everything before the origin is searched.
     Done,
     /// A window: its pages continue after `after` (`None`: the start of the scope) until one
-    /// reaches `stop`, where the part already searched begins. It began after `from`, at line
-    /// `start` of the origin's stream (0 for the last one, which begins at the scope's start),
-    /// and is `lines` long.
+    /// reaches `stop`, where the part already searched begins; its own matches are those at
+    /// or before `stop`. It began after `from`, at line `start` of the origin's stream (0 for
+    /// the last one, which begins at the scope's start), and is `lines` long.
     Window {
         after: Option<SearchPosition>,
         from: Option<SearchPosition>,
@@ -133,6 +154,16 @@ fn window_after(origin: &Origin, start: u64) -> Option<SearchPosition> {
     (start > 0).then(|| SearchPosition { source: origin.at.source, line: start - 1, offset: 0 })
 }
 
+/// The window behind `origin` that ends at line `end` of its stream, where the part searched
+/// begins (`stop`), and is `lines` long. It begins no earlier than the stream's first kept
+/// line; once one began there, the next begins at the start of the scope.
+fn window(origin: &Origin, end: u64, stop: SearchPosition, lines: u64) -> Behind {
+    let start =
+        if end <= origin.first_line { 0 } else { end.saturating_sub(lines).max(origin.first_line) };
+    let from = window_after(origin, start);
+    Behind::Window { after: from, from, stop, start, lines }
+}
+
 /// One find in a cell or a surface (module documentation).
 #[derive(Debug, Clone)]
 pub struct Find {
@@ -143,13 +174,19 @@ pub struct Find {
     direction: Direction,
     behind: Behind,
     /// The next page ahead continues after this (`None`: the start of the scope); `None` once
-    /// everything ahead is searched.
+    /// everything ahead is searched. Of a page ahead of an origin, the matches before the
+    /// origin are passed over: they are the first window's.
     ahead: Option<Option<SearchPosition>>,
     /// The first line of the origin's stream from which on everything up to the origin is
     /// searched.
     searched_from: u64,
     /// The page on its way: which part, and its `after`.
     asked: Option<(Side, Option<SearchPosition>)>,
+    /// The matches the window in progress found so far, in order: held once the window is
+    /// searched. At most [`MAX_FIND_MATCHES`], the nearest the origin.
+    pending: VecDeque<SearchMatch>,
+    /// Matches of the window in progress farther from the origin were left out of `pending`.
+    pending_cut: bool,
     /// The matches held, in document order, each with its cell's place.
     matches: Vec<(usize, SearchMatch)>,
     held: HashSet<SearchPosition>,
@@ -158,7 +195,7 @@ pub struct Find {
     current: Option<SearchPosition>,
     status: FindStatus,
     truncated: bool,
-    /// Pages in a row that held no match.
+    /// Pages in a row that took the search further from its origin and held no match.
     empty_pages: u32,
 }
 
@@ -176,6 +213,8 @@ impl Find {
             ahead: Some(None),
             searched_from: 0,
             asked: None,
+            pending: VecDeque::new(),
+            pending_cut: false,
             matches: Vec::new(),
             held: HashSet::new(),
             origin_place: None,
@@ -187,7 +226,8 @@ impl Find {
     }
 
     /// A find of `query` in `scope` from `origin`, first in `direction` (module
-    /// documentation); nothing is asked yet ([`Find::next_request`]).
+    /// documentation); nothing is asked yet ([`Find::next_request`]). An origin before the
+    /// stream's first kept line starts at that line.
     #[must_use]
     pub fn starting_at(
         scope: SearchScope,
@@ -195,21 +235,16 @@ impl Find {
         origin: Origin,
         direction: Direction,
     ) -> Self {
-        let start = origin.at.line.saturating_sub(FIRST_WINDOW_LINES);
-        let from = window_after(&origin, start);
+        let line = origin.at.line.max(origin.first_line);
+        let origin = Origin { at: SearchPosition { line, offset: 0, ..origin.at }, ..origin };
         Find {
             origin: Some(origin),
             direction,
-            behind: Behind::Window {
-                after: from,
-                from,
-                stop: origin.at,
-                start,
-                lines: FIRST_WINDOW_LINES,
-            },
-            // From the start of the origin's line, so that a match at its start is ahead.
-            ahead: Some(window_after(&origin, origin.at.line).or(Some(origin.at))),
-            searched_from: origin.at.line,
+            behind: window(&origin, line, origin.at, FIRST_WINDOW_LINES),
+            // From the start of the line before, so that a match at the start of the origin's
+            // line is ahead; at line 0, after its first byte, which the first window reaches.
+            ahead: Some(Some(window_after(&origin, line).unwrap_or(origin.at))),
+            searched_from: line,
             ..Find::new(scope, query)
         }
     }
@@ -250,11 +285,17 @@ impl Find {
         self.direction = direction;
     }
 
-    /// The part to ask next: the find's direction first, then the other.
+    /// The part to ask next: the first window while it is to reach the first byte of the
+    /// origin's stream, else the find's direction first, then the other.
     fn side(&self) -> Option<Side> {
         let behind = self.behind != Behind::Done;
         let ahead = self.ahead.is_some();
+        let first_byte = match (self.origin, self.behind) {
+            (Some(origin), Behind::Window { stop, .. }) => origin.at.line == 0 && stop == origin.at,
+            _ => false,
+        };
         match self.direction {
+            _ if first_byte => Some(Side::Behind),
             Direction::Backward if behind => Some(Side::Behind),
             Direction::Forward if ahead => Some(Side::Ahead),
             _ if behind => Some(Side::Behind),
@@ -281,7 +322,8 @@ impl Find {
 
     /// The page that answers the last request. `place` gives the place of a cell in the
     /// document (`None`: the document no longer holds it). A page that does not answer the
-    /// request (out of order, or not moving on) fails the find.
+    /// request (out of order, or not moving on) fails the find. Only a page that takes the
+    /// search further from the origin counts toward the pause (module documentation).
     pub fn answer(&mut self, page: SearchPage, place: impl Fn(CellId) -> Option<usize>) {
         let Some((side, after)) = self.asked.take() else { return };
         if let Err(error) = page.validate(after.as_ref()) {
@@ -293,24 +335,27 @@ impl Find {
             return;
         }
         self.origin_place = self.origin.and_then(|origin| place(origin.cell));
-        self.empty_pages = if page.matches.is_empty() { self.empty_pages + 1 } else { 0 };
-        for found in page.matches {
-            if self.held.contains(&found.at) {
-                continue;
+        let moved = match side {
+            Side::Ahead => {
+                let origin = self.origin.map(|origin| origin.at);
+                let found: Vec<SearchMatch> = page
+                    .matches
+                    .into_iter()
+                    .filter(|found| origin.is_none_or(|origin| found.at >= origin))
+                    .collect();
+                let any = !found.is_empty();
+                self.hold(found, &place);
+                self.ahead = page.next.map(Some);
+                Some(any)
             }
-            if self.matches.len() >= MAX_FIND_MATCHES {
-                self.truncated = true;
-                break;
-            }
-            let Some(at) = place(found.cell) else { continue };
-            let key = (at, found.at);
-            let index = self.matches.partition_point(|(place, m)| (*place, m.at) < key);
-            self.matches.insert(index, (at, found));
-            self.held.insert(found.at);
+            Side::Behind => self.window_page(page, &place),
+        };
+        if let Some(found) = moved {
+            self.empty_pages = if found { 0 } else { self.empty_pages + 1 };
         }
-        match side {
-            Side::Ahead => self.ahead = page.next.map(Some),
-            Side::Behind => self.window_answered(page.next),
+        self.matches.sort_unstable_by_key(|(place, found)| (*place, found.at));
+        if self.truncated {
+            self.pending.clear();
         }
         self.status = if self.truncated || (self.behind == Behind::Done && self.ahead.is_none()) {
             FindStatus::Done
@@ -321,23 +366,83 @@ impl Find {
         };
     }
 
-    /// A page of the window behind the origin moved on to `next`: the window goes on, or it
-    /// is searched and the next one, further back, begins.
-    fn window_answered(&mut self, next: Option<SearchPosition>) {
-        let Behind::Window { after, from, stop, start, lines } = &mut self.behind else { return };
-        if let Some(next) = next.filter(|next| *next < *stop) {
-            *after = Some(next);
-            return;
+    /// A page of the window behind the origin. The window goes on (`None`), or it is
+    /// searched: its matches are held, nearest the origin first, with those its last page
+    /// read past the part searched ahead, from where the side ahead goes on; and the next
+    /// window, further back, begins. Then it returns whether any of those held a match.
+    fn window_page(
+        &mut self,
+        page: SearchPage,
+        place: &dyn Fn(CellId) -> Option<usize>,
+    ) -> Option<bool> {
+        let Behind::Window { from, stop, start, lines, .. } = self.behind else { return None };
+        let (own, past): (Vec<SearchMatch>, Vec<SearchMatch>) =
+            page.matches.into_iter().partition(|found| found.at <= stop);
+        for found in own {
+            if self.pending.len() == MAX_FIND_MATCHES {
+                self.pending.pop_front();
+                self.pending_cut = true;
+            }
+            self.pending.push_back(found);
         }
-        self.searched_from = *start;
-        let Some((origin, reached)) = self.origin.zip(*from) else {
-            self.behind = Behind::Done;
-            return;
+        if let Some(next) = page.next.filter(|next| *next < stop) {
+            self.behind = Behind::Window { after: Some(next), from, stop, start, lines };
+            return None;
+        }
+        let past: Vec<SearchMatch> = match (self.origin, self.ahead) {
+            (Some(origin), Some(searched)) => past
+                .into_iter()
+                .filter(|found| found.at >= origin.at && comes_after(&found.at, searched.as_ref()))
+                .collect(),
+            _ => Vec::new(),
         };
-        let lines = lines.saturating_mul(WINDOW_GROWTH);
-        let begin = start.saturating_sub(lines);
-        let from = window_after(&origin, begin);
-        self.behind = Behind::Window { after: from, from, stop: reached, start: begin, lines };
+        if let Some(searched) = self.ahead {
+            self.ahead = match page.next {
+                None => None,
+                Some(next) if comes_after(&next, searched.as_ref()) => Some(Some(next)),
+                Some(_) => Some(searched),
+            };
+        }
+        let behind: Vec<SearchMatch> = self.pending.drain(..).rev().collect();
+        let found = !behind.is_empty() || !past.is_empty();
+        if self.direction == Direction::Forward {
+            self.hold(past, place);
+            self.hold(behind, place);
+        } else {
+            self.hold(behind, place);
+            self.hold(past, place);
+        }
+        self.truncated |= std::mem::take(&mut self.pending_cut);
+        self.searched_from = start;
+        self.behind = match (self.origin, from) {
+            (Some(origin), Some(reached)) => {
+                window(&origin, start, reached, lines.saturating_mul(WINDOW_GROWTH))
+            }
+            _ => Behind::Done,
+        };
+        Some(found)
+    }
+
+    /// Holds `found`, offered nearest the origin first, while the find holds fewer than
+    /// [`MAX_FIND_MATCHES`] (then it is truncated); a match already held, or in a cell the
+    /// document no longer holds, is passed over. The caller sorts the matches after.
+    fn hold(
+        &mut self,
+        found: impl IntoIterator<Item = SearchMatch>,
+        place: &dyn Fn(CellId) -> Option<usize>,
+    ) {
+        for found in found {
+            if self.held.contains(&found.at) {
+                continue;
+            }
+            let Some(at) = place(found.cell) else { continue };
+            if self.matches.len() >= MAX_FIND_MATCHES {
+                self.truncated = true;
+                return;
+            }
+            self.matches.push((at, found));
+            self.held.insert(found.at);
+        }
     }
 
     /// Goes on asking for pages after a pause ([`FindStatus::Paused`]); otherwise nothing.
@@ -445,13 +550,16 @@ impl Find {
 
     /// Moves to the next match in document order: from the current one, or the nearest after
     /// the origin. After the last one held it stays while pages ahead are still to come, and
-    /// goes round to the first once every match is held. Returns the new current match.
+    /// goes round to the first once everything ahead is searched or the find asks no more.
+    /// Returns the new current match.
     pub fn next_match(&mut self) -> Option<SearchMatch> {
         let index = match self.current.and_then(|at| self.index_of(at)) {
             None if self.origin.is_some() => self.before_origin(),
             None => 0,
             Some(index) if index + 1 < self.matches.len() => index + 1,
-            Some(_) if self.status != FindStatus::Done => return self.current_match(),
+            Some(_) if self.ahead.is_some() && self.status != FindStatus::Done => {
+                return self.current_match();
+            }
             Some(_) => 0,
         };
         if index >= self.matches.len() {
@@ -462,8 +570,8 @@ impl Find {
 
     /// Moves to the previous match: from the current one, or the nearest before the origin
     /// (the last one for a find from the start). Before the first one held it stays while
-    /// pages behind are still to come, and goes round to the last once every match is held.
-    /// Returns the new current match.
+    /// pages behind are still to come, and goes round to the last once everything behind is
+    /// searched or the find asks no more. Returns the new current match.
     pub fn previous_match(&mut self) -> Option<SearchMatch> {
         let last = self.matches.len().checked_sub(1)?;
         let index = match self.current.and_then(|at| self.index_of(at)) {
@@ -496,6 +604,7 @@ impl Find {
 mod tests {
     use console_domain::ids::{RunId, SurfaceId};
     use console_domain::output::OutputSource;
+    use console_domain::search::page_limit;
 
     use super::*;
 
@@ -676,9 +785,98 @@ mod tests {
     /// backward: what a pane that follows the end of a long output starts.
     fn from_the_end(lines: u64) -> (Find, CellId, OutputSource) {
         let (cell, source) = (CellId::new(), OutputSource::Run(RunId::new()));
-        let origin = Origin { cell, at: at(source, lines), lines };
+        let origin = Origin { cell, at: at(source, lines), lines, first_line: 0 };
         let find = Find::starting_at(SearchScope::Cell(cell), query(), origin, Direction::Backward);
         (find, cell, source)
+    }
+
+    /// A cell with two runs, the earlier first in the order of positions.
+    fn two_runs() -> (CellId, OutputSource, OutputSource) {
+        let (a, b) = (OutputSource::Run(RunId::new()), OutputSource::Run(RunId::new()));
+        let (older, newer) = if at(a, 0) < at(b, 0) { (a, b) } else { (b, a) };
+        (CellId::new(), older, newer)
+    }
+
+    /// The length of every line of the fake daemon's streams, in bytes.
+    const LINE_BYTES: u32 = 10;
+
+    /// One output stream the fake daemon searches: lines `first..lines` of `source`, in
+    /// `cell`, with a match at the start of each line `hits` picks.
+    struct Stream {
+        cell: CellId,
+        source: OutputSource,
+        first: u64,
+        lines: u64,
+        hits: fn(u64) -> bool,
+    }
+
+    fn stream(cell: CellId, source: OutputSource, lines: u64, hits: fn(u64) -> bool) -> Stream {
+        Stream { cell, source, first: 0, lines, hits }
+    }
+
+    /// A daemon that answers `search` as client.md "Search" says, over its streams in the
+    /// order of their positions: a page ends once it has read `page_lines` lines, or at the
+    /// most matches a page holds, with its `next`.
+    struct Daemon {
+        streams: Vec<Stream>,
+        page_lines: u64,
+    }
+
+    impl Daemon {
+        fn new(mut streams: Vec<Stream>, page_lines: u64) -> Self {
+            // A page that resumes at the end of a line then moves on past it.
+            assert!(page_lines >= 2);
+            streams.sort_by_key(|stream| at(stream.source, 0));
+            Daemon { streams, page_lines }
+        }
+
+        fn page(&self, request: &SearchRequest) -> SearchPage {
+            let after = request.after;
+            let most = page_limit(request.limit);
+            let (mut matches, mut read, mut last_read) = (Vec::new(), 0, None);
+            for stream in &self.streams {
+                let begin = match after {
+                    Some(after) if after.source == stream.source => after.line.max(stream.first),
+                    Some(after) if at(stream.source, 0) < after => continue,
+                    _ => stream.first,
+                };
+                for line in begin..stream.lines {
+                    if read == self.page_lines {
+                        return page(matches, last_read);
+                    }
+                    read += 1;
+                    let position = at(stream.source, line);
+                    if (stream.hits)(line) && comes_after(&position, after.as_ref()) {
+                        matches.push(SearchMatch { cell: stream.cell, at: position, len: 3 });
+                        if matches.len() == most {
+                            return page(matches, Some(position));
+                        }
+                    }
+                    last_read = Some(SearchPosition { offset: LINE_BYTES, ..position });
+                }
+            }
+            page(matches, None)
+        }
+    }
+
+    /// Asks the find's next page and answers it from `daemon`; `false` when none is due.
+    fn step(find: &mut Find, daemon: &Daemon) -> bool {
+        let Some(request) = find.next_request() else { return false };
+        find.answer(daemon.page(&request), |_| Some(0));
+        true
+    }
+
+    /// Answers pages until the find asks no more, going on after each pause.
+    fn run(find: &mut Find, daemon: &Daemon) {
+        for _ in 0..10_000 {
+            if !step(find, daemon) {
+                if find.status() != &FindStatus::Paused {
+                    return;
+                }
+                find.keep_searching();
+            }
+        }
+        panic!("the find never ended");
     }
 
     /// Scenario H: a line near the end of 5 million lines is found by the first page, which
@@ -702,10 +900,11 @@ mod tests {
         assert_eq!(second.after, Some(at(source, start - 1)));
     }
 
-    /// The windows behind the origin reach the start of the scope, then the find searches
-    /// ahead of it; a window that reads on into what was searched holds its matches once.
+    /// The windows behind the origin reach the start of the scope; a window's matches are held
+    /// once it is searched, and one a later window reads again is held once. The first
+    /// window's last page read on to the end of the output: nothing is left ahead.
     #[test]
-    fn windows_behind_reach_the_start_then_ahead_is_searched() {
+    fn windows_behind_reach_the_start_of_the_scope() {
         let lines = 10_000;
         let (mut find, cell, source) = from_the_end(lines);
         let start = lines - FIRST_WINDOW_LINES;
@@ -713,8 +912,10 @@ mod tests {
         // A page that stops short of the window's end: the window goes on from its `next`.
         let first = found(cell, source, 7_000);
         find.answer(page(vec![first], Some(at(source, 8_000))), |_| Some(0));
+        assert_eq!(find.count(), 0, "held once the window is searched");
         assert_eq!(find.next_request().unwrap().after, Some(at(source, 8_000)));
         find.answer(page(vec![found(cell, source, 9_000)], None), |_| Some(0));
+        assert_eq!(find.count(), 2);
         // The last window starts at the start of the scope and stops where the first began.
         assert_eq!(find.next_request().unwrap().after, None);
         let again = found(cell, source, 7_000);
@@ -722,10 +923,6 @@ mod tests {
         find.answer(last, |_| Some(0));
         assert_eq!(find.count(), 3, "the match found twice is held once");
         assert_eq!(find.searched_lines(), Some(0..lines));
-        // Ahead of the origin: nothing more.
-        let ahead = find.next_request().expect("ahead of the origin");
-        assert_eq!(ahead.after, Some(at(source, lines - 1)));
-        find.answer(SearchPage::default(), |_| Some(0));
         assert_eq!(find.status(), &FindStatus::Done);
         assert_eq!(find.next_request(), None);
         let lines_found: Vec<u64> = find.matches().map(|m| m.at.line).collect();
@@ -737,7 +934,7 @@ mod tests {
     #[test]
     fn each_direction_asks_its_own_side_first() {
         let (cell, source) = (CellId::new(), OutputSource::Run(RunId::new()));
-        let origin = Origin { cell, at: at(source, 50_000), lines: 100_000 };
+        let origin = Origin { cell, at: at(source, 50_000), lines: 100_000, first_line: 0 };
         let mut find =
             Find::starting_at(SearchScope::Cell(cell), query(), origin, Direction::Forward);
         let ahead = find.next_request().unwrap();
@@ -778,5 +975,187 @@ mod tests {
         assert_eq!(find.first_match(), None);
         find.keep_searching();
         assert!(find.next_request().is_some(), "on again");
+    }
+
+    /// A backward find from the end of a long output in which every line matches: the window
+    /// that passes the bound holds the matches nearest the end, without a gap, and the find
+    /// says there are more.
+    #[test]
+    fn a_window_that_passes_the_bound_holds_the_nearest() {
+        let lines = 1_000_000;
+        let (mut find, cell, source) = from_the_end(lines);
+        let daemon = Daemon::new(vec![stream(cell, source, lines, |_| true)], lines);
+        run(&mut find, &daemon);
+        assert_eq!(find.status(), &FindStatus::Done);
+        assert!(find.is_truncated());
+        let held: Vec<u64> = find.matches().map(|m| m.at.line).collect();
+        let nearest: Vec<u64> = (lines - MAX_FIND_MATCHES as u64..lines).collect();
+        assert_eq!(held, nearest, "the matches nearest the end, every one of them");
+        // Shift+F3 from the end goes back line by line.
+        assert_eq!(find.first_match().map(|m| m.at.line), Some(lines - 1));
+        for line in (lines - 20..lines - 1).rev() {
+            assert_eq!(find.previous_match().map(|m| m.at.line), Some(line));
+        }
+    }
+
+    /// A window behind the origin that needs several pages: a match its first pages find is
+    /// not gone to before the window is searched, so the first match is the nearest and
+    /// Shift+F3 passes over none.
+    #[test]
+    fn a_window_of_several_pages_is_held_once_searched() {
+        let lines = 1_000_000;
+        let (mut find, cell, source) = from_the_end(lines);
+        let hits: fn(u64) -> bool = |line| line == 800_000 || line == 850_000;
+        let daemon = Daemon::new(vec![stream(cell, source, lines, hits)], 40_000);
+        let (mut far, mut pages) = (None, 0);
+        while find.count() == 0 {
+            if find.status() == &FindStatus::Paused {
+                find.keep_searching();
+            }
+            let request = find.next_request().expect("a page");
+            let answer = daemon.page(&request);
+            if answer.matches.iter().any(|m| m.at.line == 800_000) {
+                far.get_or_insert(pages);
+            }
+            find.answer(answer, |_| Some(0));
+            pages += 1;
+            if find.count() == 0 {
+                assert_eq!(find.first_match(), None, "page {pages}: a window in progress");
+            }
+        }
+        assert!(far.is_some_and(|far| far + 1 < pages), "pages of the window came after");
+        let held: Vec<u64> = find.matches().map(|m| m.at.line).collect();
+        assert_eq!(held, vec![800_000, 850_000]);
+        assert_eq!(find.first_match().map(|m| m.at.line), Some(850_000), "the nearest");
+        assert_eq!(find.previous_match().map(|m| m.at.line), Some(800_000));
+        let stays = find.previous_match().map(|m| m.at.line);
+        assert_eq!(stays, Some(800_000), "it stays: windows behind are still to come");
+    }
+
+    /// A forward find from the start of a run's output: a match at its very first byte is
+    /// the first match, found by the first window, which is searched first and here also
+    /// reads the cell's earlier run; the side ahead goes on from where its page stopped.
+    #[test]
+    fn a_match_at_the_first_byte_is_the_first_match() {
+        let (cell, older, newer) = two_runs();
+        let origin = Origin { cell, at: at(newer, 0), lines: 100_000, first_line: 0 };
+        let scope = SearchScope::Cell(cell);
+        let mut find = Find::starting_at(scope, query(), origin, Direction::Forward);
+        assert_eq!(find.searched_lines(), Some(0..0));
+        let daemon = Daemon::new(
+            vec![
+                stream(cell, older, 1_000, |line| line % 100 == 0),
+                stream(cell, newer, 100_000, |line| line == 0 || line == 7),
+            ],
+            20_000,
+        );
+        let first = find.next_request().expect("the first page");
+        assert_eq!(first.after, None, "the first window, from the start of the scope");
+        find.answer(daemon.page(&first), |_| Some(0));
+        assert_eq!(find.first_match().map(|m| m.at), Some(at(newer, 0)));
+        assert_eq!(find.next_match().map(|m| m.at), Some(at(newer, 7)));
+        assert_eq!(find.previous_match().map(|m| m.at), Some(at(newer, 0)));
+        assert_eq!(find.previous_match().map(|m| m.at), Some(at(older, 900)), "the earlier run");
+        let ahead = find.next_request().expect("ahead");
+        let stopped = SearchPosition { source: newer, line: 18_999, offset: LINE_BYTES };
+        assert_eq!(ahead.after, Some(stopped));
+    }
+
+    /// A forward find from line 0: a text there only is found, and a find that pauses
+    /// counts as searched only lines its pages read.
+    #[test]
+    fn a_forward_find_from_line_0_counts_only_lines_it_searched() {
+        fn first_byte(line: u64) -> bool {
+            line == 0
+        }
+        fn nowhere(_: u64) -> bool {
+            false
+        }
+        let (cell, source) = (CellId::new(), OutputSource::Run(RunId::new()));
+        let origin = Origin { cell, at: at(source, 0), lines: 100_000, first_line: 0 };
+        let cases: [(fn(u64) -> bool, usize, u64); 2] =
+            [(first_byte, 1, 3_996), (nowhere, 0, 2_997)];
+        for (hits, count, end) in cases {
+            let scope = SearchScope::Cell(cell);
+            let mut find = Find::starting_at(scope, query(), origin, Direction::Forward);
+            let daemon = Daemon::new(vec![stream(cell, source, 100_000, hits)], 1_000);
+            while step(&mut find, &daemon) {}
+            assert_eq!(find.status(), &FindStatus::Paused);
+            assert_eq!(find.count(), count);
+            assert_eq!(find.searched_lines(), Some(0..end));
+        }
+    }
+
+    /// A forward find from the start of a run whose earlier run holds more matches than the
+    /// find may: the first window reads both, and the matches held are those ahead of the
+    /// origin its last page read, then the nearest behind, without a gap.
+    #[test]
+    fn a_forward_find_that_passes_the_bound_holds_ahead_first() {
+        let (cell, older, newer) = two_runs();
+        let origin = Origin { cell, at: at(newer, 0), lines: 1_000, first_line: 0 };
+        let scope = SearchScope::Cell(cell);
+        let mut find = Find::starting_at(scope, query(), origin, Direction::Forward);
+        let streams =
+            vec![stream(cell, older, 12_000, |_| true), stream(cell, newer, 1_000, |_| true)];
+        run(&mut find, &Daemon::new(streams, 100_000));
+        assert_eq!(find.status(), &FindStatus::Done);
+        assert!(find.is_truncated());
+        // The daemon's third page ends at its 4,096th match, line 287 of the newer run.
+        let held: Vec<SearchPosition> = find.matches().map(|m| m.at).collect();
+        let behind = (2_288..12_000).map(|line| at(older, line));
+        let expected: Vec<SearchPosition> = behind.chain((0..288).map(|l| at(newer, l))).collect();
+        assert_eq!(held, expected);
+        assert_eq!(find.first_match().map(|m| m.at), Some(at(newer, 0)));
+    }
+
+    /// Only pages that take the search further from its origin count toward the pause: a
+    /// window that needs more pages than that is searched to its end.
+    #[test]
+    fn pages_inside_a_window_do_not_count_toward_the_pause() {
+        let lines = 1_000_000;
+        let (mut find, cell, source) = from_the_end(lines);
+        let daemon = Daemon::new(vec![stream(cell, source, lines, |line| line == 999_990)], 1_000);
+        let mut pages = 0;
+        while find.count() == 0 {
+            assert!(step(&mut find, &daemon), "page {pages}: the find does not pause");
+            pages += 1;
+        }
+        assert_eq!(pages, 5, "the first window's pages");
+        assert_eq!(find.status(), &FindStatus::Searching);
+        assert_eq!(find.first_match().map(|m| m.at.line), Some(999_990));
+    }
+
+    /// Windows behind the origin begin no earlier than the first line the output keeps; then
+    /// the last one searches the start of the scope.
+    #[test]
+    fn windows_begin_no_earlier_than_the_first_kept_line() {
+        let (cell, source) = (CellId::new(), OutputSource::Run(RunId::new()));
+        let origin = Origin { cell, at: at(source, 30_000), lines: 30_000, first_line: 29_000 };
+        let scope = SearchScope::Cell(cell);
+        let mut find = Find::starting_at(scope, query(), origin, Direction::Backward);
+        let kept = Stream { cell, source, first: 29_000, lines: 30_000, hits: |_| false };
+        let daemon = Daemon::new(vec![kept], 100_000);
+        let mut afters = Vec::new();
+        while let Some(request) = find.next_request() {
+            afters.push(request.after);
+            find.answer(daemon.page(&request), |_| Some(0));
+        }
+        assert_eq!(afters, vec![Some(at(source, 28_999)), None]);
+        assert_eq!(find.status(), &FindStatus::Done);
+        assert_eq!(find.searched_lines(), Some(0..30_000));
+    }
+
+    /// F3 at the last match held goes round to the first once nothing is left ahead, even
+    /// while windows behind are still to come.
+    #[test]
+    fn the_next_match_goes_round_once_nothing_is_left_ahead() {
+        let lines = 1_000_000;
+        let (mut find, cell, source) = from_the_end(lines);
+        let hits: fn(u64) -> bool = |line| line == 999_000 || line == 999_500;
+        let daemon = Daemon::new(vec![stream(cell, source, lines, hits)], lines);
+        assert!(step(&mut find, &daemon));
+        assert_eq!(find.status(), &FindStatus::Searching, "windows behind are still to come");
+        assert_eq!(find.first_match().map(|m| m.at.line), Some(999_500));
+        assert_eq!(find.next_match().map(|m| m.at.line), Some(999_000), "round to the first");
     }
 }
