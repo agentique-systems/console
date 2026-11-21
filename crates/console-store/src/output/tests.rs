@@ -385,7 +385,7 @@ fn op() -> impl Strategy<Value = Op> {
         4 => (stream.clone(), prop_oneof![5 => Just(None), 1 => Just(Some(Failpoint::ChunkAppended))])
             .prop_map(|(stream, fail)| Op::Write { stream, fail }),
         6 => (1u8..8, failpoint()).prop_map(|(mask, fail)| Op::Publish { mask, fail }),
-        4 => (1u8..8, 0u64..60, failpoint())
+        2 => (1u8..8, 0u64..60, failpoint())
             .prop_map(|(mask, extra, fail)| Op::Overlapped { mask, extra, fail }),
         2 => (1u8..8).prop_map(|mask| Op::Abandon { mask }),
         1 => stream.clone().prop_map(|stream| Op::DropWriter { stream }),

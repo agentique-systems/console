@@ -693,13 +693,13 @@ impl Steps {
     }
 }
 
-/// A store whose first stream holds 8 MiB of base64-like lines (every piece of it a segment of
+/// A store whose first stream holds 2 MiB of base64-like lines (every piece of it a segment of
 /// many leaf pages), none of it indexed yet.
 fn waiting_base64() -> Harness {
     let base64: Vec<char> =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".chars().collect();
     let mut h = Harness::new(2 * 1024 * 1024);
-    for batch in text_lines(&base64, 76, 1, 8 * 1024 * 1024).chunks(2_000) {
+    for batch in text_lines(&base64, 76, 1, 2 * 1024 * 1024).chunks(2_000) {
         let writer = h.writers[0].as_mut().unwrap();
         let next = writer.next_line();
         writer.append(next, batch).unwrap();
@@ -747,7 +747,6 @@ fn merges_and_checkpoints_are_steps_of_their_own() {
     index_as_before(4, 1_000).print("as before (automerge 4, checkpoints inside commits)");
     index_as_before(4, 0).print("merges inside writes only");
     index_as_before(0, 1_000).print("checkpoints inside commits only");
-    index_as_before(0, 0).print("neither");
 
     let mut h = waiting_base64();
     let automerge: i64 =

@@ -28,9 +28,10 @@
 //! 64 pages per level of the index) and all at once when a level holds 16 segments
 //! ("crisismerge"), which made a few steps take some 140 ms instead of 4. The store turns
 //! automerge off ([`open_index`]) and merges in steps of their own instead ([`merge_step`]): at
-//! most [`MERGE_PAGES`] pages each, between the steps that index, while there is merge work, so
-//! that no level grows to a crisis merge. A deletion (retention, a clear) leaves the merge to
-//! these steps too, instead of a publishing commit.
+//! most [`MERGE_PAGES`] pages each, between the steps that index, once
+//! [`MERGE_AFTER_SEGMENTS`] new segments wait and for as long as there is merge work, so that
+//! no level grows to a crisis merge. A deletion (retention, a clear) leaves the merge to these
+//! steps too, instead of a publishing commit.
 //!
 //! # Searching ([`search`])
 //!
@@ -139,6 +140,10 @@ pub(crate) const MERGE_PAGES: i64 = 32;
 
 /// FTS5's setting for merging inside a write: 0, never (module documentation).
 const AUTOMERGE: i64 = 0;
+
+/// New segments after which a merge step is tried: FTS5 merges a level once it holds this many
+/// (its `usermerge`, left at its default), so a step tried earlier would find nothing to do.
+pub(crate) const MERGE_AFTER_SEGMENTS: u32 = 4;
 
 /// Most indexed rows one step takes out of the index to keep its share; then the waiting row is
 /// left out instead.

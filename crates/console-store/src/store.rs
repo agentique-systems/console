@@ -179,9 +179,12 @@ pub struct Store {
     open_chunk_bytes: u64,
     /// Recently read chunk files (spec §10.3 "shared cache"), used by [`Store::read_lines`].
     cache: RefCell<ChunkCache>,
-    /// The search index's segments may be due a merge ([`Store::index_output`]): set once a
-    /// step indexed something (and at open), cleared once a merge step found nothing to do.
-    merge_due: bool,
+    /// Segments the search index gained since a merge step last found nothing to do
+    /// ([`Store::index_output`]).
+    unmerged_segments: u32,
+    /// The last merge step merged something: there may be more (at open: a merge an earlier
+    /// process left unfinished).
+    merging: bool,
 }
 
 impl Store {
@@ -255,7 +258,8 @@ impl Store {
             budgets: Budgets::default(),
             open_chunk_bytes: output::OPEN_CHUNK_BYTES as u64,
             cache: RefCell::new(ChunkCache::new(CHUNK_CACHE_BYTES)),
-            merge_due: true,
+            unmerged_segments: 0,
+            merging: true,
         };
         store.recovery = store.recover()?;
         let recovery = &store.recovery;
@@ -533,19 +537,20 @@ impl Store {
     /// is a failure of the store.
     ///
     /// Each step that indexes writes a new segment of the full-text index; segments are merged
-    /// in steps of their own (`crate::search`): while a merge is due, a step merges at most a
-    /// bounded number of pages instead of indexing, so that no level of the index grows to a
-    /// merge of all its segments at once. Either way a step's cost is bounded, by `limits` or
-    /// by that number of pages.
+    /// in steps of their own (`crate::search`): once enough segments wait to be merged, and for
+    /// as long as there is merge work, a step merges at most a bounded number of pages instead
+    /// of indexing, so that no level of the index grows to a merge of all its segments at once.
+    /// Either way a step's cost is bounded, by `limits` or by that number of pages.
     pub fn index_output(&mut self, limits: IndexLimits) -> Result<bool, IndexError> {
-        if self.merge_due {
+        if self.merge_due() {
             let merged = self.without_waiting_for_the_disk(|store| {
                 search::merge_step(&mut store.conn, store.failpoints)
             })?;
-            self.merge_due = merged;
+            self.merging = merged;
             if merged {
                 return Ok(true);
             }
+            self.unmerged_segments = 0;
         }
         let total = self.budgets.total;
         let step = self.without_waiting_for_the_disk(|store| {
@@ -559,9 +564,15 @@ impl Store {
             )
         })?;
         if step.is_some() {
-            self.merge_due = true;
+            self.unmerged_segments += 1;
         }
-        Ok(step.unwrap_or(false) || self.merge_due)
+        Ok(step.unwrap_or(false) || self.merge_due())
+    }
+
+    /// Whether a merge step is due: a merge goes on, or enough new segments wait for one
+    /// (`search::MERGE_AFTER_SEGMENTS`: FTS5 merges no fewer).
+    fn merge_due(&self) -> bool {
+        self.merging || self.unmerged_segments >= search::MERGE_AFTER_SEGMENTS
     }
 
     /// Runs `step` with `synchronous = NORMAL`, then sets the connection back to `FULL`.
