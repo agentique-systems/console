@@ -20,7 +20,7 @@ use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
 };
-use console_domain::document::{Delta, Document, OutputCell, SystemNotice};
+use console_domain::document::{CellKind, Delta, Document, NewCell, OutputCell, SystemNotice};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::HistoryEntry;
 use console_domain::ids::{
@@ -46,8 +46,9 @@ use console_ui::daemon::{
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
-    DRAFT_SAVE_DELAY, FIELD_MIN_WIDTH, FIND_DEBOUNCE, FIND_RETRY, NotebookPane, PaneText, find_id,
-    live_screen_id, local_time, output_id, pane_id,
+    DRAFT_SAVE_DELAY, FIELD_MIN_WIDTH, FIND_DEBOUNCE, FIND_RETRY, NotebookPane, PaneText,
+    cell_editor_id, find_id, history_row_id, live_screen_id, local_time, markdown_id,
+    markdown_row_id, output_id, pane_id,
 };
 use console_ui::terminal::{CellMetrics, default_terminal_font};
 use console_ui::workbench::AnswerClipboardQuestion;
@@ -244,6 +245,40 @@ impl Daemon {
                             })
                             .collect();
                         answers.push(DaemonEvent::History { id: *id, entries, more: false });
+                    }
+                    // The cell operations of spec §3.6 and §3.7, on the daemon's document.
+                    DaemonRequest::InsertCell { after, content, .. } => {
+                        let delta = state
+                            .document
+                            .insert_cell(CellId::new(), *after, content.clone())
+                            .expect("insert");
+                        answers.push(DaemonEvent::Delta(delta));
+                    }
+                    DaemonRequest::EditCell { cell, revision, text, .. } => {
+                        if let Ok(delta) = state.document.edit_cell(*cell, *revision, text.clone())
+                        {
+                            answers.push(DaemonEvent::Delta(delta));
+                        }
+                    }
+                    DaemonRequest::EditAndRun { cell, revision, text, .. } => {
+                        let kernel = state.kernel.id;
+                        let edited =
+                            state.document.edit_cell(*cell, *revision, text.clone()).expect("edit");
+                        let ran = state
+                            .document
+                            .run_cell(*cell, revision + 1, RunId::new(), kernel, RunOrigin::User)
+                            .expect("run");
+                        answers.push(DaemonEvent::Delta(edited));
+                        answers.push(DaemonEvent::Delta(ran));
+                    }
+                    DaemonRequest::MoveCell { cell, after, .. } => {
+                        let delta = state.document.move_cell(*cell, *after).expect("move");
+                        answers.push(DaemonEvent::Delta(delta));
+                    }
+                    DaemonRequest::DeleteCell { cell, revision, .. } => {
+                        if let Ok(delta) = state.document.delete_cell(*cell, *revision) {
+                            answers.push(DaemonEvent::Delta(delta));
+                        }
                     }
                     DaemonRequest::Search { id, .. } if state.busy_searches > 0 => {
                         state.busy_searches -= 1;
@@ -1637,4 +1672,261 @@ fn the_last_commands_actions_copy_its_whole_output(cx: &mut TestAppContext) {
     let document = daemon.lock().surface.document;
     let revision = daemon.lock().document.cell(cell).map(|c| c.revision).unwrap();
     assert!(daemon.received().contains(&DaemonRequest::RunAgain { document, cell, revision }));
+}
+
+// --- the current cell: run again, edit and run, run history, compare, Markdown -------------------
+// (spec §3.6, §3.7, §12.2, F-024, F-025, F-027; Scenario B)
+
+fn current_cell(pane: &Entity<NotebookPane>, cx: &mut VisualTestContext) -> Option<CellId> {
+    cx.update(|_, cx| pane.read(cx).current_cell())
+}
+
+fn editing_cell(pane: &Entity<NotebookPane>, cx: &mut VisualTestContext) -> Option<CellId> {
+    cx.update(|_, cx| pane.read(cx).editing_cell())
+}
+
+/// The runs of command cell `cell` on the daemon's side, oldest first.
+fn runs_of(daemon: &Daemon, cell: CellId) -> Vec<RunId> {
+    match &daemon.lock().document.cell(cell).expect("the cell").kind {
+        CellKind::Command(command) => command.runs.clone(),
+        _ => panic!("a command cell"),
+    }
+}
+
+/// Spec §3.6, §8.5: Ctrl+Up and Ctrl+Down move the keyboard from cell to cell, and the cell
+/// commands act on the cell that has it, never on the last one.
+#[gpui::test]
+fn cell_commands_act_on_the_focused_cell_not_the_last(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (first, run) = daemon.command("cargo test", &["running 3 tests"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Failed(101), Timestamp(3_000), None, false)
+        .unwrap();
+    let (second, run) = daemon.command("git status", &["clean"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(3_500), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    assert_eq!(current_cell(&pane, &mut cx), None);
+
+    // From the input editor: the last cell, then the one before it.
+    cx.simulate_keystrokes("ctrl-up");
+    settle(&mut cx, &daemon);
+    assert_eq!(current_cell(&pane, &mut cx), Some(second));
+    cx.simulate_keystrokes("ctrl-up");
+    settle(&mut cx, &daemon);
+    assert_eq!(current_cell(&pane, &mut cx), Some(first));
+    assert_eq!(focus(&pane, &mut cx), (false, false), "the cell's header has the keyboard");
+
+    // The palette offers the commands of that cell.
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    let titles = palette_titles(window, &cx).expect("the palette is open");
+    for title in
+        ["Run the cell again", "Edit the cell", "Move the cell down", "Insert a note below"]
+    {
+        assert!(titles.iter().any(|t| t == title), "{title} in {titles:?}");
+    }
+    assert!(!titles.iter().any(|t| t == "Move the cell up"), "the first cell cannot move up");
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+
+    // Ctrl+Enter runs the focused cell again, not the last one.
+    cx.simulate_keystrokes("ctrl-enter");
+    settle(&mut cx, &daemon);
+    let document = daemon.lock().surface.document;
+    let revision = daemon.lock().document.cell(first).map(|c| c.revision).unwrap();
+    assert!(daemon.received().contains(&DaemonRequest::RunAgain {
+        document,
+        cell: first,
+        revision
+    }));
+    assert!(
+        !daemon.received().iter().any(
+            |request| matches!(request, DaemonRequest::RunAgain { cell, .. } if *cell == second)
+        )
+    );
+
+    // Down: the last cell, then the input editor; the current cell ends there.
+    cx.simulate_keystrokes("ctrl-down");
+    settle(&mut cx, &daemon);
+    assert_eq!(current_cell(&pane, &mut cx), Some(second));
+    cx.simulate_keystrokes("ctrl-down");
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    assert_eq!(current_cell(&pane, &mut cx), None);
+}
+
+/// Scenario B in the window: `cargo test` failed; edited to `cargo test parser` and run in
+/// place, the cell shows the new run with a higher execution number; the earlier run with its
+/// own output is one click away in the run history; the two runs compare side by side and as
+/// a diff.
+#[gpui::test]
+fn edit_and_run_in_place_then_browse_and_compare_the_runs(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let old = ["running 3 tests", "test tests::adds ... FAILED", "test tests::parser ... ok"];
+    let (cell, first) = daemon.command("cargo test", &old);
+    daemon
+        .lock()
+        .document
+        .finish_run(first, RunStatus::Failed(101), Timestamp(3_000), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let revision = daemon.lock().document.cell(cell).map(|c| c.revision).unwrap();
+
+    // F2 edits the command in place; Enter runs the edited text in the same cell.
+    cx.simulate_keystrokes("ctrl-up");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("f2");
+    settle(&mut cx, &daemon);
+    assert_eq!(editing_cell(&pane, &mut cx), Some(cell));
+    painted(&mut cx, cell_editor_id(cell));
+    cx.simulate_input(" parser");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(editing_cell(&pane, &mut cx), None);
+    let document = daemon.lock().surface.document;
+    let text = "cargo test parser".to_owned();
+    assert!(daemon.received().contains(&DaemonRequest::EditAndRun {
+        document,
+        cell,
+        revision,
+        text
+    }));
+    let runs = runs_of(&daemon, cell);
+    assert_eq!(runs.len(), 2, "a new run of the same cell");
+    let second = runs[1];
+    let new = ["running 1 test", "test tests::parser ... ok"];
+    daemon.lock().lines.insert(OutputSource::Run(second), new.iter().map(|l| line(l)).collect());
+    daemon.change(|d| d.start_run(second, 2, Timestamp(5_000), None, true, 0).unwrap());
+    let size = OutputSize { lines: 2, bytes: 40, longest_line_cells: 26, first_line: 0 };
+    daemon.change(|d| d.grow_output(OutputSource::Run(second), size).unwrap());
+    daemon.change(|d| {
+        d.finish_run(second, RunStatus::Succeeded, Timestamp(6_000), None, false).unwrap()
+    });
+    settle(&mut cx, &daemon);
+    let label = shown(window, &cx).cells[0].clone();
+    assert!(label.starts_with("run 2, succeeded"), "{label}");
+    assert!(
+        label.contains("1 earlier run") && label.contains("command: \"cargo test parser\""),
+        "{label}"
+    );
+
+    // The run history: a row per run; one click shows the earlier run with its output.
+    cx.simulate_keystrokes("ctrl-up");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("ctrl-shift-h");
+    settle(&mut cx, &daemon);
+    assert_eq!(cx.update(|_, cx| pane.read(cx).history_cell()), Some(cell));
+    painted(&mut cx, history_row_id(cell, second));
+    let row = painted(&mut cx, history_row_id(cell, first));
+    cx.simulate_click(row.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(cx.update(|_, cx| pane.read(cx).model().shown_run(cell)), Some(first));
+    let label = shown(window, &cx).cells[0].clone();
+    assert!(label.starts_with("run 1, failed, exit code 101"), "{label}");
+    assert!(label.contains("showing run 1 of 2"), "{label}");
+    let output = painted(&mut cx, output_id(cell, 0));
+    assert_close(output.size.height, metrics(&mut cx).line_height * 3);
+
+    // Compare: both outputs fetched whole, compared, side by side and as a diff.
+    cx.simulate_keystrokes("alt-shift-c");
+    settle(&mut cx, &daemon);
+    cx.run_until_parked();
+    settle(&mut cx, &daemon);
+    let result = cx.update(|_, cx| pane.read(cx).comparison().and_then(|c| c.result.clone()));
+    let result = result.expect("the two runs are compared");
+    assert_eq!((result.diff.removed, result.diff.added), (2, 1));
+    assert_eq!(bounds_of(&mut cx, pane_id::CELLS.to_owned()), None, "in place of the cells");
+    painted(&mut cx, pane_id::COMPARE_OLD.to_owned());
+    painted(&mut cx, pane_id::COMPARE_NEW.to_owned());
+    painted(&mut cx, pane_id::COMPARE_SUMMARY.to_owned());
+    let diff = painted(&mut cx, pane_id::COMPARE_UNIFIED.to_owned());
+    cx.simulate_click(diff.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    painted(&mut cx, pane_id::COMPARE_DIFF.to_owned());
+    assert_eq!(bounds_of(&mut cx, pane_id::COMPARE_OLD.to_owned()), None);
+    // Escape closes it; the cells are back.
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert!(cx.update(|_, cx| pane.read(cx).comparison().is_none()));
+    painted(&mut cx, pane_id::CELLS.to_owned());
+    assert_eq!(current_cell(&pane, &mut cx), Some(cell));
+}
+
+/// Spec §3.7, §12.2, F-025: a note is inserted from the keyboard and edited at once,
+/// rendered (no raw HTML, a link named by its target), edited again, moved, and another
+/// inserted above it.
+#[gpui::test]
+fn markdown_cells_are_rendered_edited_inserted_and_moved(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (command, run) = daemon.command("ls", &["a"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(2_000), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let order = |daemon: &Daemon| -> Vec<CellId> {
+        daemon.lock().document.cells().iter().map(|cell| cell.id).collect()
+    };
+
+    // From the input editor: a note at the end, edited at once.
+    cx.simulate_keystrokes("alt-shift-b");
+    settle(&mut cx, &daemon);
+    let cells = order(&daemon);
+    assert_eq!(cells.len(), 2);
+    let note = cells[1];
+    assert_eq!(editing_cell(&pane, &mut cx), Some(note));
+    cx.simulate_input("# Deploy");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("Run **after** the [docs](https://example.com) <script>x</script>");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(editing_cell(&pane, &mut cx), None);
+    let source = match &daemon.lock().document.cell(note).unwrap().kind {
+        CellKind::Markdown { source } => source.clone(),
+        _ => panic!("a Markdown cell"),
+    };
+    assert_eq!(
+        source,
+        "# Deploy\nRun **after** the [docs](https://example.com) <script>x</script>"
+    );
+    assert!(shown(window, &cx).cells.contains(&"note: Deploy".to_owned()));
+    painted(&mut cx, markdown_id(note));
+    painted(&mut cx, markdown_row_id(note, 0));
+    let rendered = cx.update(|_, cx| pane.read(cx).model().markdown(note)).expect("rendered");
+    assert_eq!(rendered.links, ["https://example.com"]);
+    let rows: Vec<String> = rendered.rows.iter().map(|row| row.text()).collect();
+    assert!(rows.iter().any(|row| row.contains("<script>x</script>")), "HTML is text: {rows:?}");
+    assert_eq!(current_cell(&pane, &mut cx), Some(note));
+
+    // F2 edits it again; Escape leaves it as it was, asking nothing of the daemon.
+    cx.simulate_keystrokes("f2");
+    settle(&mut cx, &daemon);
+    assert_eq!(editing_cell(&pane, &mut cx), Some(note));
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert_eq!(editing_cell(&pane, &mut cx), None);
+    let edits =
+        daemon.received().iter().filter(|r| matches!(r, DaemonRequest::EditCell { .. })).count();
+    assert_eq!(edits, 1);
+
+    // It moves above the command; a note goes in above it.
+    cx.simulate_keystrokes("ctrl-shift-pageup");
+    settle(&mut cx, &daemon);
+    assert_eq!(order(&daemon), [note, command]);
+    cx.simulate_keystrokes("alt-shift-a");
+    settle(&mut cx, &daemon);
+    let cells = order(&daemon);
+    assert_eq!(cells.len(), 3);
+    assert_eq!(&cells[1..], [note, command]);
+    assert_eq!(editing_cell(&pane, &mut cx), Some(cells[0]));
 }

@@ -14,7 +14,8 @@
 //! and views, and the shown view as a split layout of notebook panes ([`notebook`], spec §3.2).
 //! Each pane shows a notebook surface: its cells with their chrome ([`cell`]), finished output
 //! and live screens on the terminal grid ([`terminal`]), the input editor below them ([`editor`],
-//! spec §3.3), and the key capture of the live cell ([`keys`], spec §3.5, §8.3).
+//! spec §3.3), and the key capture of the live cell ([`keys`], spec §3.5, §8.3). Markdown cells are
+//! rendered with `pulldown-cmark` ([`markdown`], spec §3.7, §12.2).
 //!
 //! Every command of the window is a named action in one registry ([`commands`], spec §3.1,
 //! F-018), with its default keys per platform; the user's keymap file replaces those it names
@@ -63,6 +64,7 @@ pub mod daemon;
 pub mod editor;
 pub mod keymap;
 pub mod keys;
+pub mod markdown;
 pub mod notebook;
 pub mod palette;
 mod root;

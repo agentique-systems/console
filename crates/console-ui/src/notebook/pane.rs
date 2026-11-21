@@ -65,9 +65,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use console_client::find::{Direction, Find, FindStatus};
+use console_document_view::DiffLimits;
 use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
-use console_domain::document::{CellKind, Document, SystemNotice};
+use console_domain::document::{CellKind, CommandCell, Document, NewCell, SystemNotice};
 use console_domain::history::HistoryQuery;
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId, SurfaceId};
 use console_domain::kernel::TerminalSize;
@@ -78,15 +79,18 @@ use console_domain::search::{SearchMatch, SearchPage, SearchQuery, SearchScope};
 use console_domain::time::Timestamp;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, Font, FontWeight, IntoElement, Pixels, PromptLevel, Render, Role, ScrollEvent,
-    SharedString, Size, Stateful, Subscription, Task, Window, canvas, div, point, prelude::*, px,
-    rgb, size,
+    Focusable, Font, FontWeight, IntoElement, KeyDownEvent, Pixels, PromptLevel, Render, Role,
+    ScrollEvent, SharedString, Size, Stateful, Subscription, Task, WeakEntity, Window, canvas, div,
+    point, prelude::*, px, rgb, size,
 };
 
 use super::commands::{
-    COPY_MAX_BYTES, CopyLastCommand, CopyLastOutput, FocusEditor, FocusRunningProgram, GoToCellEnd,
-    GoToCellStart, GoToNotebookEnd, GoToNotebookStart, InterruptRun, OutputCopy, RunLastAgain,
-    SendEscape, SendNextKey, ToggleLastOutput,
+    COPY_MAX_BYTES, CancelCellRun, ClearCellOutput, CloseComparison, CompareRuns, CopyLastCommand,
+    CopyLastOutput, DeleteCell, EditCell, FocusEditor, FocusNextCell, FocusPreviousCell,
+    FocusRunningProgram, GoToCellEnd, GoToCellStart, GoToNotebookEnd, GoToNotebookStart,
+    InsertCommandAbove, InsertCommandBelow, InsertMarkdownAbove, InsertMarkdownBelow, InterruptRun,
+    MoveCellDown, MoveCellUp, OutputCopy, RunCell, RunLastAgain, SendEscape, SendNextKey,
+    ShowRunHistory, ToggleLastOutput,
 };
 use super::find::{
     self, CloseFind, FindBar, FindInCell, FindNext, FindPrevious, OpenFind, ToggleFindCase,
@@ -94,15 +98,22 @@ use super::find::{
 use super::model::{
     CellView, FrameCell, Geometry, LiveScreen, MatchPlace, NotebookModel, px_of, units,
 };
+use super::runs::{
+    Comparison, RunText, compare, compare_pair, history_rows, run_title, summary, unified_rows,
+};
 use super::text::{LIVE_TITLE_MAX_COLS, editor_prompt, local_time, pane_header};
 use crate::cell::{
-    CellAction, CellTheme, CommandHeaderModel, Notice, NoticeModel, cell_notice, collapsed_notice,
-    command_header_from, display_body, display_cwd, header_content, notice_content,
+    CellAction, CellTheme, CommandHeaderModel, HeaderExtras, Notice, NoticeModel, cell_notice,
+    collapsed_notice, command_header_focusable, command_header_from, display_cwd,
+    header_content_with, notice_content,
 };
 use crate::clipboard::bar::ClipboardBar;
 use crate::daemon::{DaemonEvent, DaemonRequest, Placement, RequestKind, display_line};
-use crate::editor::{EditorEvent, HistoryPage, InputEditor, MoveTextEnd, MoveTextStart, Prompt};
+use crate::editor::{
+    Cancel, EditorEvent, HistoryPage, InputEditor, MoveTextEnd, MoveTextStart, Prompt,
+};
 use crate::keys::{GridGeometry, LiveInput, LiveInputEvent};
+use crate::markdown::{self, LinkAction, Rendered, RowKind};
 use crate::terminal::{
     CellAttrs, CellMetrics, GridCache, GridOptions, GridRow, GridSnapshot, StyleRun, TerminalTheme,
     default_terminal_font, grid_size_for, screen_snapshot, terminal_grid, wrapped_row,
@@ -124,6 +135,26 @@ pub mod pane_id {
     pub const FULL_SCREEN: &str = "console.pane.full-screen";
     /// The text shown while there are no cells to show.
     pub const EMPTY: &str = "console.pane.empty";
+    /// The comparison of two runs, in place of the cells (spec §3.6 "Compare runs").
+    pub const COMPARE: &str = "console.pane.compare";
+    /// What the comparison says about itself: the counts, and what was not compared.
+    pub const COMPARE_SUMMARY: &str = "console.pane.compare.summary";
+    /// The first run's lines shown, side by side.
+    pub const COMPARE_OLD: &str = "console.pane.compare.old";
+    /// The second run's lines shown, side by side.
+    pub const COMPARE_NEW: &str = "console.pane.compare.new";
+    /// The diff's lines shown.
+    pub const COMPARE_DIFF: &str = "console.pane.compare.diff";
+    /// The comparison's buttons: side by side, diff, previous and next page, close.
+    pub const COMPARE_SIDE_BY_SIDE: &str = "console.pane.compare.side-by-side";
+    /// The diff view's button.
+    pub const COMPARE_UNIFIED: &str = "console.pane.compare.unified";
+    /// The previous page's button.
+    pub const COMPARE_UP: &str = "console.pane.compare.previous-page";
+    /// The next page's button.
+    pub const COMPARE_DOWN: &str = "console.pane.compare.next-page";
+    /// The button that closes the comparison.
+    pub const COMPARE_CLOSE: &str = "console.pane.compare.close";
     /// The region of the input editor, below the cells.
     pub const EDITOR: &str = "console.pane.editor";
 }
@@ -278,6 +309,52 @@ pub fn cell_id(cell: CellId) -> String {
     format!("console.cell.{cell}")
 }
 
+/// The id of a Markdown cell's box: it takes the keyboard focus, and its name starts with
+/// "note:" (spec §3.7, §8.5).
+#[must_use]
+pub fn markdown_id(cell: CellId) -> String {
+    format!("console.cell.{cell}.markdown")
+}
+
+/// The id of row `row` of a rendered Markdown cell.
+#[must_use]
+pub fn markdown_row_id(cell: CellId, row: usize) -> String {
+    format!("console.cell.{cell}.markdown.{row}")
+}
+
+/// The id of the part of link `link` of a rendered Markdown cell that is span `span` of row
+/// `row` (a link may wrap over two rows).
+#[must_use]
+pub fn markdown_link_id(cell: CellId, link: usize, row: usize, span: usize) -> String {
+    format!("console.cell.{cell}.link.{link}.{row}.{span}")
+}
+
+/// The target of a link, shown while the pointer is over it (spec §12.2).
+struct LinkTip(SharedString);
+
+impl Render for LinkTip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_1()
+            .bg(rgb(color::LETTERBOX))
+            .text_color(rgb(color::BUTTON_TEXT))
+            .text_xs()
+            .child(self.0.clone())
+    }
+}
+
+/// The id of the region of a cell's in-place editor.
+#[must_use]
+pub fn cell_editor_id(cell: CellId) -> String {
+    format!("console.cell.{cell}.editor")
+}
+
+/// The id of the row of `run` in its cell's run history (spec §3.6).
+#[must_use]
+pub fn history_row_id(cell: CellId, run: RunId) -> String {
+    format!("console.cell.{cell}.run.{run}")
+}
+
 /// Font size of output and live screens, in logical pixels.
 const TERMINAL_FONT_SIZE: f32 = 13.;
 /// Padding around the cells and around a full-screen program, in logical pixels.
@@ -305,6 +382,18 @@ mod color {
     pub const LETTERBOX: u32 = 0x11111b;
     pub const MUTED: u32 = 0xa6adc8;
     pub const BUTTON_TEXT: u32 = 0xcdd6f4;
+    /// Behind a line only the second run of a comparison has (its mark says so too).
+    pub const ADDED: u32 = 0x1e3a2a;
+    /// Behind a line only the first run of a comparison has.
+    pub const REMOVED: u32 = 0x3a1e24;
+    /// A link in a Markdown cell (it is underlined too).
+    pub const LINK: u32 = 0x89b4fa;
+    /// A heading in a Markdown cell (it is bold too).
+    pub const HEADING: u32 = 0xf5c2e7;
+    /// Behind the run a cell shows, in its run history (it says "shown" too).
+    pub const SHOWN_RUN: u32 = 0x313244;
+    /// Behind the focused row of a run history.
+    pub const FOCUSED_ROW: u32 = 0x45475a;
 }
 
 /// What the last frame of the pane showed, for tests and diagnostics: the same strings a
@@ -397,7 +486,47 @@ pub struct NotebookPane {
     find: Option<FindBar>,
     /// *Copy the last output* in progress (`super::commands`).
     copy: Option<OutputCopy>,
+    /// The cell the cell commands act on: the one whose header last had the keyboard focus in
+    /// this pane (`super::commands`).
+    current: Option<CellId>,
+    /// The focus handle of each cell header shown in the last frame, and of the current cell.
+    cell_focus: HashMap<CellId, (FocusHandle, Subscription)>,
+    /// The cell edited in place, while it is (spec §3.6, §3.7).
+    editing: Option<CellEdit>,
+    /// The cell whose run history is open (spec §3.6).
+    history: Option<CellId>,
+    /// The cells the pane asked rows of the chrome for in the last frame.
+    rows_for: Vec<CellId>,
+    /// A comparison of two runs, while it is open (spec §3.6 "Compare runs").
+    comparison: Option<Comparison>,
+    /// The comparison's own focus: Escape, Page Up and Page Down work there.
+    compare_focus: FocusHandle,
+    /// The work that compares the two outputs, off the window's thread.
+    compare_task: Option<Task<()>>,
+    /// A cell this pane asked to insert: it is edited once it is in the document.
+    inserting: Option<Inserting>,
+    /// This pane, for the handlers of its elements.
+    this: WeakEntity<Self>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A cell edited in place, and its editor.
+struct CellEdit {
+    cell: CellId,
+    field: Entity<InputEditor>,
+    markdown: bool,
+    _subscription: Subscription,
+}
+
+/// A cell this pane asked the daemon to insert.
+#[derive(Debug, Clone, Copy)]
+struct Inserting {
+    /// The cell it follows.
+    after: Option<CellId>,
+    /// The cell that was where it goes.
+    displaced: Option<CellId>,
+    /// A Markdown cell, else a command cell.
+    markdown: bool,
 }
 
 impl EventEmitter<PaneEvent> for NotebookPane {}
@@ -417,11 +546,20 @@ impl NotebookPane {
         let editor = cx.new(InputEditor::new);
         let live = cx.new(|cx| LiveInput::new(window, cx));
         let live_focus = live.focus_handle(cx);
+        let editor_focus = editor.focus_handle(cx);
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor),
             cx.subscribe_in(&live, window, Self::on_live),
             // The live cell with the keyboard makes this window the size authority (spec §7.6).
-            cx.on_focus_in(&live_focus, window, |pane, _, _| pane.report_size(true)),
+            // It, like the input editor, ends the current cell.
+            cx.on_focus_in(&live_focus, window, |pane, _, _| {
+                pane.current = None;
+                pane.report_size(true);
+            }),
+            cx.on_focus_in(&editor_focus, window, |pane, _, cx| {
+                pane.current = None;
+                cx.notify();
+            }),
         ];
         Self {
             tag,
@@ -452,6 +590,16 @@ impl NotebookPane {
             clipboard_inset: Rc::new(StdCell::new(px(0.))),
             find: None,
             copy: None,
+            current: None,
+            cell_focus: HashMap::new(),
+            editing: None,
+            history: None,
+            rows_for: Vec::new(),
+            comparison: None,
+            compare_focus: cx.focus_handle(),
+            compare_task: None,
+            inserting: None,
+            this: cx.weak_entity(),
             _subscriptions: subscriptions,
         }
     }
@@ -719,11 +867,13 @@ impl NotebookPane {
             // Lines are the model's, and the output copy's when they continue it.
             DaemonEvent::Lines(lines) => {
                 self.copy_lines(lines.source, lines.first_line, &lines.lines, cx);
+                self.compare_lines(lines.source, lines.first_line, &lines.lines, cx);
                 let requests = self.model.apply(DaemonEvent::Lines(lines));
                 self.send(requests);
             }
             DaemonEvent::Failed { request: RequestKind::Fetch { source, first_line }, error } => {
                 self.copy_failed(source, first_line, cx);
+                self.compare_failed(source, first_line, cx);
                 let request = RequestKind::Fetch { source, first_line };
                 let requests = self.model.apply(DaemonEvent::Failed { request, error });
                 self.send(requests);
@@ -748,6 +898,7 @@ impl NotebookPane {
 
         // A run that starts takes the keyboard focus (spec §3.5), when the focus is in this
         // pane: a run that starts in another pane of the view takes nothing.
+        self.edit_inserted(window, cx);
         let started = self.model.take_started().into_iter().next_back();
         let live_focused = self.live.focus_handle(cx).is_focused(window);
         if let Some(run) = started {
@@ -1011,7 +1162,13 @@ impl NotebookPane {
         }));
     }
 
-    fn on_cell_action(&mut self, cell: CellId, action: CellAction, cx: &mut Context<Self>) {
+    fn on_cell_action(
+        &mut self,
+        cell: CellId,
+        action: CellAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let document = self.model.document();
         let command = document.and_then(|d| d.cell(cell)).and_then(|cell| match &cell.kind {
             CellKind::Command(command) => Some((cell.revision, command)),
@@ -1045,12 +1202,29 @@ impl NotebookPane {
                         .push(DaemonRequest::Interrupt { document: document.id(), run: run.id });
                 }
             }
+            CellAction::Cancel => {
+                if let (Some(run), Some(document)) =
+                    (latest.filter(|run| run.status == RunStatus::Queued), document)
+                {
+                    requests
+                        .push(DaemonRequest::CancelRun { document: document.id(), run: run.id });
+                }
+            }
+            CellAction::Edit | CellAction::Compare | CellAction::ShowHistory => {}
         }
         if action == CellAction::RunAgain {
-            // The run that held a match find went to is no longer the one the cell shows.
+            // The run that held a match find went to is no longer the one the cell shows, and
+            // the cell shows its latest run again (spec §3.6).
             self.model.forget_reveal();
+            self.model.show_run(cell, None);
         }
         self.send(requests);
+        match action {
+            CellAction::Edit => self.edit_cell(cell, window, cx),
+            CellAction::Compare => self.start_comparison(cell, window, cx),
+            CellAction::ShowHistory => self.toggle_history(cell, cx),
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -1101,9 +1275,14 @@ impl NotebookPane {
     }
 
     /// One of the cell actions on the last command.
-    fn last_command_action(&mut self, action: CellAction, cx: &mut Context<Self>) {
+    fn last_command_action(
+        &mut self,
+        action: CellAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((cell, _)) = self.last_command() {
-            self.on_cell_action(cell, action, cx);
+            self.on_cell_action(cell, action, window, cx);
             if action == CellAction::CopyCommand {
                 cx.emit(PaneEvent::Notice("Command copied.".to_owned()));
             }
@@ -1198,6 +1377,7 @@ impl NotebookPane {
     /// Opens the find bar for `scope`, or moves an open one there, and gives its field the
     /// keyboard.
     fn open_find(&mut self, scope: SearchScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.current = None;
         if self.find.is_none() {
             let field = cx.new(InputEditor::new);
             let prompt = Prompt { kernel: "Find".to_owned(), cwd: String::new() };
@@ -1431,6 +1611,12 @@ impl NotebookPane {
         let delta = event.delta.pixel_delta(px(self.row_px));
         // A wheel turned down gives a negative delta; the document moves up.
         let down = -f32::from(delta.y);
+        if self.comparison.is_some() {
+            // The comparison scrolls by whole rows.
+            let rows = (down / self.row_px.max(1.)).round() as i64;
+            self.scroll_comparison(rows, cx);
+            return;
+        }
         let magnitude = i64::try_from(units(down.abs())).unwrap_or(i64::MAX);
         let amount = if down < 0. { -magnitude } else { magnitude };
         if amount != 0 {
@@ -1480,20 +1666,31 @@ impl Render for NotebookPane {
         let title = self.model.placement().map(|placement| placement.surface.title.as_str());
         let header = pane_header(title, self.model.kernel());
         let view = cx.weak_entity();
-        let on_action = move |cell: CellId, action: CellAction, _: &mut Window, cx: &mut App| {
-            // The pane may be gone when a click arrives; then there is nothing to do.
-            view.update(cx, |pane, cx| pane.on_cell_action(cell, action, cx)).ok();
-        };
+        let on_action =
+            move |cell: CellId, action: CellAction, window: &mut Window, cx: &mut App| {
+                // The pane may be gone when a click arrives; then there is nothing to do.
+                view.update(cx, |pane, cx| pane.on_cell_action(cell, action, window, cx)).ok();
+            };
 
         let full_screen = self.model.full_screen_run();
         self.sync_live_input(&metrics, full_screen.is_some(), cx);
+        // A comparison of two runs takes the place of the cells (spec §3.6).
+        let comparison = match full_screen {
+            None if self.comparison.is_some() => Some(self.comparison_element(cx)),
+            _ => None,
+        };
+        // Rows of the chrome: the in-place editor, the run history.
+        self.update_pane_rows(cx);
         // The frame: visible cells, their output rows, and the lines to fetch (spec §8.2).
         let overdraw = self
             .body
             .get()
             .map_or(0, |body| units(f32::from(body.height)).saturating_mul(OVERDRAW_VIEWPORTS));
-        let frame =
-            if full_screen.is_none() { self.model.frame(overdraw) } else { Default::default() };
+        let frame = if full_screen.is_none() && comparison.is_none() {
+            self.model.frame(overdraw)
+        } else {
+            Default::default()
+        };
         self.send(frame.requests);
         self.schedule_fetch_retry(cx);
         let outputs: Vec<Vec<OutputRow>> = frame
@@ -1501,6 +1698,21 @@ impl Render for NotebookPane {
             .iter()
             .map(|cell| self.model.output_rows(cell.id, cell.output_rows.clone()))
             .collect();
+        // The headers shown take the keyboard through handles the pane keeps; the current
+        // cell keeps its handle (and an anchor that holds the focus) while it is not shown.
+        let focus: HashMap<CellId, FocusHandle> = frame
+            .cells
+            .iter()
+            .map(|cell| (cell.id, self.cell_handle(cell.id, window, cx)))
+            .collect();
+        let kept = self.current;
+        self.cell_focus.retain(|cell, _| focus.contains_key(cell) || Some(*cell) == kept);
+        let anchor = kept
+            .filter(|cell| !focus.contains_key(cell))
+            .and_then(|cell| self.cell_focus.get(&cell))
+            .map(|(handle, _)| div().track_focus(handle));
+        let editing =
+            self.editing.as_ref().map(|edit| (edit.cell, edit.field.clone(), edit.markdown));
 
         let mut shown = PaneText { header: header.clone(), ..PaneText::default() };
         let current = self.current_place();
@@ -1523,10 +1735,16 @@ impl Render for NotebookPane {
             line_matches: HashMap::new(),
             current: current.as_ref(),
             app: cx,
+            focus: &focus,
+            current_cell: self.current,
+            editing,
+            history: self.history,
+            this: self.this.clone(),
         };
-        let body = match full_screen {
-            Some(run) => painter.full_screen(run),
-            None => {
+        let body = match (full_screen, comparison) {
+            (Some(run), _) => painter.full_screen(run),
+            (None, Some(comparison)) => comparison,
+            (None, None) => {
                 let cells: Vec<AnyElement> = frame
                     .cells
                     .iter()
@@ -1600,6 +1818,7 @@ impl Render for NotebookPane {
             )
             .child(measure)
             .child(body)
+            .children(anchor)
             .children(bar);
 
         let pane = self.pane_id();
@@ -1705,13 +1924,13 @@ impl Render for NotebookPane {
                 element.on_action(cx.listener(|pane, _: &InterruptRun, _, _| pane.interrupt_run()))
             })
             .when(last.is_some(), |element| {
-                element.on_action(cx.listener(|pane, _: &CopyLastCommand, _, cx| {
-                    pane.last_command_action(CellAction::CopyCommand, cx)
+                element.on_action(cx.listener(|pane, _: &CopyLastCommand, window, cx| {
+                    pane.last_command_action(CellAction::CopyCommand, window, cx)
                 }))
             })
             .when(run_again, |element| {
-                element.on_action(cx.listener(|pane, _: &RunLastAgain, _, cx| {
-                    pane.last_command_action(CellAction::RunAgain, cx)
+                element.on_action(cx.listener(|pane, _: &RunLastAgain, window, cx| {
+                    pane.last_command_action(CellAction::RunAgain, window, cx)
                 }))
             })
             .when(copy_output, |element| {
@@ -1720,10 +1939,11 @@ impl Render for NotebookPane {
                 )
             })
             .when(last_output, |element| {
-                element.on_action(cx.listener(|pane, _: &ToggleLastOutput, _, cx| {
-                    pane.last_command_action(CellAction::ToggleCollapse, cx)
+                element.on_action(cx.listener(|pane, _: &ToggleLastOutput, window, cx| {
+                    pane.last_command_action(CellAction::ToggleCollapse, window, cx)
                 }))
             })
+            .map(|element| self.cell_commands(element, cx))
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1792,6 +2012,931 @@ impl NotebookPane {
     }
 }
 
+/// What the cell commands' availability depends on, for one frame.
+struct CellCommands {
+    /// The document is here: cells can be inserted, the last one gone to.
+    document: bool,
+    /// The current cell, if any (none while a comparison is open).
+    current: Option<CellId>,
+    /// The current cell is a command cell that may be run now.
+    run: bool,
+    /// It can be edited in place.
+    edit: bool,
+    /// Its latest run is queued.
+    cancel: bool,
+    /// The run it shows has output to clear.
+    clear: bool,
+    /// It has earlier runs.
+    history: bool,
+    /// Two of its runs can be compared.
+    compare: bool,
+    /// It can move up.
+    up: bool,
+    /// It can move down.
+    down: bool,
+    /// It can be deleted.
+    delete: bool,
+}
+
+impl NotebookPane {
+    // ---- the current cell (spec §3.4, §3.6, §3.7, §8.5; `super::commands`) -----------------
+
+    /// The cell the cell commands act on, while it is in the document.
+    #[must_use]
+    pub fn current_cell(&self) -> Option<CellId> {
+        let document = self.model.document()?;
+        self.current.filter(|cell| document.cell(*cell).is_some())
+    }
+
+    /// The cell edited in place, if one is.
+    #[must_use]
+    pub fn editing_cell(&self) -> Option<CellId> {
+        self.editing.as_ref().map(|edit| edit.cell)
+    }
+
+    /// The editor of the cell edited in place, if one is.
+    #[must_use]
+    pub fn cell_editor(&self) -> Option<&Entity<InputEditor>> {
+        self.editing.as_ref().map(|edit| &edit.field)
+    }
+
+    /// The cell whose run history is open.
+    #[must_use]
+    pub fn history_cell(&self) -> Option<CellId> {
+        self.history
+    }
+
+    /// The comparison of two runs, while it is open.
+    #[must_use]
+    pub fn comparison(&self) -> Option<&Comparison> {
+        self.comparison.as_ref()
+    }
+
+    /// What the cell commands can do now.
+    fn cell_command_state(&self) -> CellCommands {
+        let document = self.model.document();
+        let current = self.current_cell().filter(|_| self.comparison.is_none());
+        let mut state = CellCommands {
+            document: document.is_some() && self.comparison.is_none(),
+            current,
+            run: false,
+            edit: false,
+            cancel: false,
+            clear: false,
+            history: false,
+            compare: false,
+            up: false,
+            down: false,
+            delete: false,
+        };
+        let (Some(document), Some(cell)) = (document, current) else { return state };
+        let Some(found) = document.cell(cell) else { return state };
+        let latest = match &found.kind {
+            CellKind::Command(command) => command.runs.last().and_then(|run| document.run(*run)),
+            _ => None,
+        };
+        let in_progress = latest.is_some_and(|run| !run.is_finished());
+        match &found.kind {
+            CellKind::Command(command) => {
+                let text = command.draft.as_deref().unwrap_or(&command.text);
+                state.run = self.model.can_run() && !in_progress && !text.trim().is_empty();
+                state.edit = true;
+                state.cancel = latest.is_some_and(|run| run.status == RunStatus::Queued);
+                let shown = self.model.shown_run(cell);
+                state.clear = shown.and_then(|run| document.run(run)).is_some_and(|run| {
+                    run.is_finished() && run.output.lines > run.output.first_line
+                });
+                state.history = command.runs.len() > 1;
+                let runs: Vec<&Run> =
+                    command.runs.iter().filter_map(|run| document.run(*run)).collect();
+                state.compare = shown.is_some_and(|shown| compare_pair(&runs, shown).is_some());
+            }
+            CellKind::Markdown { .. } => state.edit = true,
+            CellKind::Output(_) | CellKind::System(_) => {}
+        }
+        state.up = self.model.move_target(cell, true).is_some();
+        state.down = self.model.move_target(cell, false).is_some();
+        state.delete = !in_progress;
+        state
+    }
+
+    /// The pane's element with the cell commands that apply now (the palette lists those only).
+    fn cell_commands(&self, element: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let state = self.cell_command_state();
+        let comparing = self.comparison.is_some();
+        element
+            .when(state.document, |element| {
+                element
+                    .on_action(cx.listener(|pane, _: &FocusPreviousCell, window, cx| {
+                        pane.focus_previous_cell(window, cx);
+                    }))
+                    .on_action(cx.listener(|pane, _: &InsertCommandAbove, window, cx| {
+                        pane.insert_cell(false, true, window, cx);
+                    }))
+                    .on_action(cx.listener(|pane, _: &InsertCommandBelow, window, cx| {
+                        pane.insert_cell(false, false, window, cx);
+                    }))
+                    .on_action(cx.listener(|pane, _: &InsertMarkdownAbove, window, cx| {
+                        pane.insert_cell(true, true, window, cx);
+                    }))
+                    .on_action(cx.listener(|pane, _: &InsertMarkdownBelow, window, cx| {
+                        pane.insert_cell(true, false, window, cx);
+                    }))
+            })
+            .when(state.current.is_some(), |element| {
+                element.on_action(cx.listener(|pane, _: &FocusNextCell, window, cx| {
+                    pane.focus_next_cell(window, cx);
+                }))
+            })
+            .when(state.run, |element| {
+                element.on_action(cx.listener(|pane, _: &RunCell, window, cx| {
+                    if let Some(cell) = pane.current_cell() {
+                        pane.run_cell(cell, window, cx);
+                    }
+                }))
+            })
+            .when(state.edit, |element| {
+                element.on_action(cx.listener(|pane, _: &EditCell, window, cx| {
+                    if let Some(cell) = pane.current_cell() {
+                        pane.edit_cell(cell, window, cx);
+                    }
+                }))
+            })
+            .when(state.cancel, |element| {
+                element.on_action(cx.listener(|pane, _: &CancelCellRun, window, cx| {
+                    if let Some(cell) = pane.current_cell() {
+                        pane.on_cell_action(cell, CellAction::Cancel, window, cx);
+                    }
+                }))
+            })
+            .when(state.clear, |element| {
+                element.on_action(cx.listener(|pane, _: &ClearCellOutput, _, cx| {
+                    pane.clear_current_output(cx);
+                }))
+            })
+            .when(state.history, |element| {
+                element.on_action(cx.listener(|pane, _: &ShowRunHistory, _, cx| {
+                    if let Some(cell) = pane.current_cell() {
+                        pane.toggle_history(cell, cx);
+                    }
+                }))
+            })
+            .when(state.compare, |element| {
+                element.on_action(cx.listener(|pane, _: &CompareRuns, window, cx| {
+                    if let Some(cell) = pane.current_cell() {
+                        pane.start_comparison(cell, window, cx);
+                    }
+                }))
+            })
+            .when(comparing, |element| {
+                element.on_action(cx.listener(|pane, _: &CloseComparison, window, cx| {
+                    pane.close_comparison(window, cx);
+                }))
+            })
+            .when(state.up, |element| {
+                element.on_action(cx.listener(|pane, _: &MoveCellUp, _, cx| {
+                    pane.move_current(true, cx);
+                }))
+            })
+            .when(state.down, |element| {
+                element.on_action(cx.listener(|pane, _: &MoveCellDown, _, cx| {
+                    pane.move_current(false, cx);
+                }))
+            })
+            .when(state.delete, |element| {
+                element.on_action(cx.listener(|pane, _: &DeleteCell, window, cx| {
+                    pane.delete_current(window, cx);
+                }))
+            })
+    }
+
+    /// The focus handle of `cell`'s header (or Markdown box); made on first use.
+    fn cell_handle(
+        &mut self,
+        cell: CellId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        if let Some((handle, _)) = self.cell_focus.get(&cell) {
+            return handle.clone();
+        }
+        let handle = cx.focus_handle();
+        // The keyboard in the cell's header, a button of it included, makes it current.
+        let subscription = cx.on_focus_in(&handle, window, move |pane, _, cx| {
+            pane.current = Some(cell);
+            cx.notify();
+        });
+        self.cell_focus.insert(cell, (handle.clone(), subscription));
+        handle
+    }
+
+    /// Gives the keyboard to `cell`'s header, scrolled into the pane; it becomes current.
+    fn focus_cell(&mut self, cell: CellId, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.reveal_cell(cell);
+        let handle = self.cell_handle(cell, window, cx);
+        window.focus(&handle, cx);
+        self.current = Some(cell);
+        self.draft.scroll_dirty = true;
+        if !self.draft.pending {
+            self.schedule_draft_save(cx);
+        }
+        cx.notify();
+    }
+
+    /// *Go to the previous cell*: from the input editor, the last cell.
+    fn focus_previous_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.current_cell() {
+            Some(cell) => self.model.cell_before(cell),
+            None => self.model.last_cell(),
+        };
+        if let Some(cell) = target {
+            self.focus_cell(cell, window, cx);
+        }
+    }
+
+    /// *Go to the next cell*: from the last cell, the input editor.
+    fn focus_next_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell) = self.current_cell() else { return };
+        match self.model.cell_after(cell) {
+            Some(next) => self.focus_cell(next, window, cx),
+            None => {
+                self.current = None;
+                self.focus_editor(window, cx);
+            }
+        }
+    }
+
+    /// Runs `cell` again (spec §3.6): the text being edited when it is, else its draft or its
+    /// text. The cell shows its latest run again.
+    fn run_cell(&mut self, cell: CellId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.as_ref().is_some_and(|edit| edit.cell == cell && !edit.markdown) {
+            self.commit_edit(None, true, window, cx);
+            return;
+        }
+        self.on_cell_action(cell, CellAction::RunAgain, window, cx);
+    }
+
+    /// Opens `cell`'s editor in place (spec §3.6, §3.7): a command's draft or text, a Markdown
+    /// cell's source. Enter runs a command and keeps a note; Escape keeps either without
+    /// running; Shift+Enter breaks the line.
+    fn edit_cell(&mut self, cell: CellId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(found) = self.model.document().and_then(|d| d.cell(cell)) else { return };
+        let (text, markdown) = match &found.kind {
+            CellKind::Command(command) => {
+                (command.draft.clone().unwrap_or_else(|| command.text.clone()), false)
+            }
+            CellKind::Markdown { source } => (source.clone(), true),
+            CellKind::Output(_) | CellKind::System(_) => return,
+        };
+        if let Some(edit) = self.editing.take() {
+            if edit.cell == cell {
+                window.focus(&edit.field.focus_handle(cx), cx);
+                self.editing = Some(edit);
+                return;
+            }
+            self.editing = Some(edit);
+            self.commit_edit(None, false, window, cx);
+        }
+        let field = cx.new(InputEditor::new);
+        let kernel = if markdown { "Note" } else { "Edit" };
+        let prompt = Prompt { kernel: kernel.to_owned(), cwd: String::new() };
+        field.update(cx, |field, cx| {
+            field.set_prompt(prompt, cx);
+            field.set_text(&text, cx);
+        });
+        let subscription = cx.subscribe_in(&field, window, Self::on_cell_editor);
+        window.focus(&field.focus_handle(cx), cx);
+        self.editing = Some(CellEdit { cell, field, markdown, _subscription: subscription });
+        self.current = Some(cell);
+        self.model.reveal_cell(cell);
+        cx.notify();
+    }
+
+    /// The in-place editor: Enter commits (a command runs), its lines change the cell's height.
+    fn on_cell_editor(
+        &mut self,
+        field: &Entity<InputEditor>,
+        event: &EditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            EditorEvent::Submit(text) => {
+                let run = self.editing.as_ref().is_some_and(|edit| !edit.markdown);
+                self.commit_edit(Some(text.clone()), run, window, cx);
+            }
+            EditorEvent::CompletionRequested { id, .. } => {
+                let id = *id;
+                field.update(cx, |field, cx| {
+                    field.supply_completions(id, no_completions(), window, cx);
+                });
+            }
+            EditorEvent::HistoryRequested(request) => {
+                let id = request.id;
+                field.update(cx, |field, cx| {
+                    field.supply_history(id, HistoryPage::default(), window, cx);
+                });
+            }
+            EditorEvent::DraftChanged => cx.notify(),
+            EditorEvent::Interrupt => {}
+        }
+    }
+
+    /// Ends editing in place: the text (the editor's, unless `text` is given) becomes the
+    /// cell's text, draft or source when it changed, and with `run` the command runs it in
+    /// place (spec §3.6 "Edit and run"). The cell's header gets the keyboard back.
+    fn commit_edit(
+        &mut self,
+        text: Option<String>,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.editing.take() else { return };
+        let text = text.unwrap_or_else(|| edit.field.read(cx).text().to_owned());
+        let document = self.model.document();
+        let found = document.and_then(|d| d.cell(edit.cell)).map(|cell| {
+            let unchanged = match &cell.kind {
+                CellKind::Command(command) => {
+                    command.draft.as_deref().unwrap_or(&command.text) == text
+                }
+                CellKind::Markdown { source } => *source == text,
+                CellKind::Output(_) | CellKind::System(_) => true,
+            };
+            (cell.revision, unchanged)
+        });
+        let (Some(document), Some((revision, unchanged))) = (document.map(Document::id), found)
+        else {
+            self.focus_editor(window, cx);
+            return;
+        };
+        let cell = edit.cell;
+        let runs = run && !edit.markdown;
+        let request = match (runs, unchanged) {
+            (true, true) => Some(DaemonRequest::RunAgain { document, cell, revision }),
+            (true, false) => Some(DaemonRequest::EditAndRun { document, cell, revision, text }),
+            (false, false) => Some(DaemonRequest::EditCell { document, cell, revision, text }),
+            (false, true) => None,
+        };
+        if runs {
+            self.model.forget_reveal();
+            self.model.show_run(cell, None);
+        }
+        self.send(request.into_iter().collect());
+        self.focus_cell(cell, window, cx);
+    }
+
+    /// Inserts a command or Markdown cell above or below the current cell, or at the end of the
+    /// notebook without one (spec §3.6 "Insert anywhere", §3.7); it is edited once it arrives.
+    fn insert_cell(
+        &mut self,
+        markdown: bool,
+        above: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document) = self.model.document().map(Document::id) else { return };
+        if self.editing.is_some() {
+            self.commit_edit(None, false, window, cx);
+        }
+        let after = match self.current_cell() {
+            Some(cell) if above => self.model.cell_before(cell),
+            Some(cell) => Some(cell),
+            None => self.model.last_cell(),
+        };
+        let displaced = self.model.cell_following(after);
+        let content = if markdown {
+            NewCell::Markdown(String::new())
+        } else {
+            NewCell::Command(String::new())
+        };
+        self.inserting = Some(Inserting { after, displaced, markdown });
+        self.send(vec![DaemonRequest::InsertCell { document, after, content }]);
+        cx.notify();
+    }
+
+    /// Opens the editor of the cell this pane inserted, once the document has it: the empty
+    /// cell of its kind where it was asked for.
+    fn edit_inserted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(wait) = self.inserting else { return };
+        let Some(cell) =
+            self.model.cell_following(wait.after).filter(|cell| Some(*cell) != wait.displaced)
+        else {
+            return;
+        };
+        let fits =
+            self.model.document().and_then(|d| d.cell(cell)).is_some_and(|found| {
+                match &found.kind {
+                    CellKind::Markdown { source } => wait.markdown && source.is_empty(),
+                    CellKind::Command(command) => {
+                        !wait.markdown && command.text.is_empty() && command.runs.is_empty()
+                    }
+                    CellKind::Output(_) | CellKind::System(_) => false,
+                }
+            });
+        if fits {
+            self.inserting = None;
+            self.edit_cell(cell, window, cx);
+        }
+    }
+
+    /// Moves the current cell one place up or down (spec §3.6: no run changes).
+    fn move_current(&mut self, up: bool, cx: &mut Context<Self>) {
+        let (Some(cell), Some(document)) =
+            (self.current_cell(), self.model.document().map(Document::id))
+        else {
+            return;
+        };
+        if let Some(after) = self.model.move_target(cell, up) {
+            self.send(vec![DaemonRequest::MoveCell { document, cell, after }]);
+        }
+        cx.notify();
+    }
+
+    /// Deletes the current cell, after asking when it has runs (spec §3.4 "delete cell
+    /// (confirmed if it has runs)"). The keyboard goes to the next cell, else the editor.
+    fn delete_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell) = self.current_cell() else { return };
+        let Some(found) = self.model.document().and_then(|d| d.cell(cell)) else { return };
+        let runs = match &found.kind {
+            CellKind::Command(command) => command.runs.len(),
+            _ => 0,
+        };
+        if runs == 0 {
+            self.delete_now(cell, window, cx);
+            return;
+        }
+        let detail = format!(
+            "Its {} and their output are deleted from the notebook.",
+            crate::cell::format_count(runs as u64, "run", "runs")
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Delete this cell?",
+            Some(&detail),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if matches!(answer.await, Ok(0)) {
+                this.update_in(cx, |pane, window, cx| pane.delete_now(cell, window, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn delete_now(&mut self, cell: CellId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.model.document() else { return };
+        let Some(revision) = document.cell(cell).map(|found| found.revision) else { return };
+        let document = document.id();
+        let next = self.model.cell_after(cell).or_else(|| self.model.cell_before(cell));
+        if self.editing.as_ref().is_some_and(|edit| edit.cell == cell) {
+            self.editing = None;
+        }
+        if self.history == Some(cell) {
+            self.history = None;
+        }
+        self.send(vec![DaemonRequest::DeleteCell { document, cell, revision }]);
+        match next {
+            Some(next) => self.focus_cell(next, window, cx),
+            None => {
+                self.current = None;
+                self.focus_editor(window, cx);
+            }
+        }
+    }
+
+    /// Deletes the output of the run the current cell shows (spec §3.10 "Clear output": no
+    /// confirmation for one run).
+    fn clear_current_output(&mut self, cx: &mut Context<Self>) {
+        let Some(cell) = self.current_cell() else { return };
+        if let Some(run) = self.model.shown_run(cell) {
+            self.send(vec![DaemonRequest::ClearRunOutput(run)]);
+        }
+        cx.notify();
+    }
+
+    /// Opens or closes `cell`'s run history (spec §3.6).
+    fn toggle_history(&mut self, cell: CellId, cx: &mut Context<Self>) {
+        self.history = if self.history == Some(cell) { None } else { Some(cell) };
+        self.current = Some(cell);
+        cx.notify();
+    }
+
+    /// Shows run `run` of `cell` in the cell: its output, fetched as needed (spec §3.6 "one
+    /// click away").
+    pub fn show_run(&mut self, cell: CellId, run: RunId, cx: &mut Context<Self>) {
+        self.model.show_run(cell, Some(run));
+        self.current = Some(cell);
+        cx.notify();
+    }
+
+    /// Rows of the chrome the pane draws for its own reasons: the in-place editor and the run
+    /// history (the model adds rendered Markdown).
+    fn update_pane_rows(&mut self, cx: &App) {
+        let mut wanted: Vec<(CellId, u64)> = Vec::new();
+        if let Some(edit) = &self.editing {
+            let lines = edit.field.read(cx).text().split('\n').count() as u64 + 1;
+            let own =
+                self.model.document().and_then(|d| d.cell(edit.cell)).map_or(0, |cell| match &cell
+                    .kind
+                {
+                    CellKind::Markdown { source } => source.lines().count().max(1) as u64,
+                    _ => 0,
+                });
+            wanted.push((edit.cell, lines.saturating_sub(own)));
+        }
+        if let Some(cell) = self.history {
+            let runs = self.model.document().and_then(|d| d.cell(cell)).map_or(0, |found| {
+                match &found.kind {
+                    CellKind::Command(command) => command.runs.len().min(super::runs::HISTORY_ROWS),
+                    _ => 0,
+                }
+            });
+            let rows = runs as u64 + 1;
+            match wanted.iter_mut().find(|(at, _)| *at == cell) {
+                Some((_, extra)) => *extra += rows,
+                None => wanted.push((cell, rows)),
+            }
+        }
+        for cell in std::mem::take(&mut self.rows_for) {
+            if !wanted.iter().any(|(at, _)| *at == cell) {
+                self.model.set_pane_rows(cell, 0);
+            }
+        }
+        for (cell, rows) in &wanted {
+            self.model.set_pane_rows(*cell, (*rows).max(1));
+        }
+        self.rows_for = wanted.into_iter().map(|(cell, _)| cell).collect();
+    }
+
+    /// Opens a link of a Markdown cell, as the user clicked it (spec §12.2: only on user
+    /// action; `http`, `https`, `mailto`, `file` at once, others after asking, script and data
+    /// targets never).
+    pub fn open_link(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match markdown::link_action(target) {
+            LinkAction::Open => cx.open_url(target),
+            LinkAction::Ask => {
+                let shown = display_line(target, 200);
+                let answer = window.prompt(
+                    PromptLevel::Warning,
+                    "Open this link?",
+                    Some(&shown),
+                    &["Open", "Cancel"],
+                    cx,
+                );
+                let target = target.to_owned();
+                cx.spawn(async move |_, cx| {
+                    if matches!(answer.await, Ok(0)) {
+                        cx.update(|cx| cx.open_url(&target));
+                    }
+                })
+                .detach();
+            }
+            LinkAction::Refuse => {
+                cx.emit(PaneEvent::Notice("Console does not open this link.".to_owned()));
+            }
+        }
+    }
+
+    // ---- comparing two runs (spec §3.6 "Compare runs", F-027) ------------------------------
+
+    /// Compares the run `cell` shows with the run before it: both outputs are fetched whole
+    /// (up to the diff's bounds) and compared off the window's thread.
+    fn start_comparison(&mut self, cell: CellId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.model.document() else { return };
+        let Some(CellKind::Command(command)) = document.cell(cell).map(|found| &found.kind) else {
+            return;
+        };
+        let runs: Vec<&Run> = command.runs.iter().filter_map(|run| document.run(*run)).collect();
+        let Some(shown) = self.model.shown_run(cell) else { return };
+        let Some((old, new)) = compare_pair(&runs, shown) else { return };
+        let (Some(old_run), Some(new_run)) = (document.run(old), document.run(new)) else {
+            return;
+        };
+        let text = |run: &Run| RunText::new(run.id, run.output.first_line, run.output.lines);
+        let comparison = Comparison {
+            cell,
+            old: text(old_run),
+            new: text(new_run),
+            old_title: run_title(old_run),
+            new_title: run_title(new_run),
+            result: None,
+            unified: false,
+            top: 0,
+        };
+        self.comparison = Some(comparison);
+        self.compare_task = None;
+        self.current = Some(cell);
+        self.ask_comparison(true, true);
+        self.maybe_compare(cx);
+        window.focus(&self.compare_focus, cx);
+        cx.notify();
+    }
+
+    /// Asks for the next page of the texts named.
+    fn ask_comparison(&mut self, old: bool, new: bool) {
+        let Some(comparison) = self.comparison.as_mut() else { return };
+        let mut requests = Vec::new();
+        for (wanted, text) in [(old, &comparison.old), (new, &comparison.new)] {
+            if wanted && !text.is_done() {
+                requests.push(DaemonRequest::Fetch {
+                    source: text.source(),
+                    first_line: text.next,
+                    max_lines: text.page(),
+                });
+            }
+        }
+        let sent = self.requests.as_ref().is_some_and(|sender| {
+            requests.into_iter().all(|request| sender.try_send(request).is_ok())
+        });
+        if !sent && let Some(comparison) = self.comparison.as_mut() {
+            comparison.old.failed |= old && !comparison.old.is_done();
+            comparison.new.failed |= new && !comparison.new.is_done();
+        }
+    }
+
+    /// Lines `first..` of `source` arrived: the comparison takes them when they continue one
+    /// of its texts.
+    fn compare_lines(
+        &mut self,
+        source: OutputSource,
+        first: u64,
+        lines: &[LogicalLine],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(comparison) = self.comparison.as_mut() else { return };
+        let limits = DiffLimits::default();
+        let old = comparison.old.source() == source && comparison.old.append(first, lines, limits);
+        let new = comparison.new.source() == source && comparison.new.append(first, lines, limits);
+        if old || new {
+            self.ask_comparison(old, new);
+            self.maybe_compare(cx);
+            cx.notify();
+        }
+    }
+
+    fn compare_failed(&mut self, source: OutputSource, first: u64, cx: &mut Context<Self>) {
+        let Some(comparison) = self.comparison.as_mut() else { return };
+        for text in [&mut comparison.old, &mut comparison.new] {
+            if text.source() == source && text.next == first {
+                text.failed = true;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Once both texts are here, compares them off the window's thread.
+    fn maybe_compare(&mut self, cx: &mut Context<Self>) {
+        let Some(comparison) = self.comparison.as_mut() else { return };
+        let ready = comparison.old.is_done() && comparison.new.is_done() && !comparison.failed();
+        if !ready || comparison.result.is_some() || self.compare_task.is_some() {
+            return;
+        }
+        let old = std::mem::take(&mut comparison.old.lines);
+        let new = std::mem::take(&mut comparison.new.lines);
+        let work =
+            cx.background_executor().spawn(async move { compare(old, new, DiffLimits::default()) });
+        self.compare_task = Some(cx.spawn(async move |this, cx| {
+            let compared = work.await;
+            this.update(cx, |pane, cx| {
+                if let Some(comparison) = pane.comparison.as_mut() {
+                    comparison.result = Some(Arc::new(compared));
+                }
+                pane.compare_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Scrolls the comparison by `rows`, negative up.
+    fn scroll_comparison(&mut self, rows: i64, cx: &mut Context<Self>) {
+        let page = self.comparison_rows();
+        let Some(comparison) = self.comparison.as_mut() else { return };
+        let last = comparison.row_count().saturating_sub(page);
+        let top = i64::try_from(comparison.top).unwrap_or(i64::MAX).saturating_add(rows);
+        comparison.top = usize::try_from(top.max(0)).unwrap_or(0).min(last);
+        cx.notify();
+    }
+
+    /// How many rows of the comparison fit the pane.
+    fn comparison_rows(&self) -> usize {
+        let height = self.body.get().map_or(400., |body| f32::from(body.height));
+        ((height / self.row_px.max(1.)) as usize).saturating_sub(5).max(3)
+    }
+
+    /// Closes the comparison; the keyboard goes back to its cell.
+    fn close_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(comparison) = self.comparison.take() else { return };
+        self.compare_task = None;
+        self.focus_cell(comparison.cell, window, cx);
+    }
+
+    fn set_unified(&mut self, unified: bool, cx: &mut Context<Self>) {
+        if let Some(comparison) = self.comparison.as_mut() {
+            comparison.unified = unified;
+            comparison.top = 0;
+        }
+        cx.notify();
+    }
+
+    /// The comparison, in place of the cells: the two runs, what differs, and their lines side
+    /// by side or as a diff, a page at a time.
+    fn comparison_element(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let page = self.comparison_rows();
+        let font = self.font.clone();
+        let font_size = self.font_size;
+        let row_px = self.row_px;
+        let Some(comparison) = self.comparison.as_ref() else { return div().into_any_element() };
+        let limits = DiffLimits::default();
+        let status = match &comparison.result {
+            Some(result) => summary(result, comparison.old.cut || comparison.new.cut, limits),
+            None if comparison.failed() => "An output could not be loaded.".to_owned(),
+            None => "Loading the outputs…".to_owned(),
+        };
+        let unified = comparison.unified;
+        let buttons = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                panel_button(pane_id::COMPARE_SIDE_BY_SIDE, "Side by side", Some(!unified))
+                    .on_click(
+                        cx.listener(|pane, _: &ClickEvent, _, cx| pane.set_unified(false, cx)),
+                    ),
+            )
+            .child(
+                panel_button(pane_id::COMPARE_UNIFIED, "Diff", Some(unified)).on_click(
+                    cx.listener(|pane, _: &ClickEvent, _, cx| pane.set_unified(true, cx)),
+                ),
+            )
+            .child(panel_button(pane_id::COMPARE_UP, "Previous page", None).on_click(cx.listener(
+                move |pane, _: &ClickEvent, _, cx| pane.scroll_comparison(-(page as i64), cx),
+            )))
+            .child(panel_button(pane_id::COMPARE_DOWN, "Next page", None).on_click(cx.listener(
+                move |pane, _: &ClickEvent, _, cx| pane.scroll_comparison(page as i64, cx),
+            )))
+            .child(panel_button(pane_id::COMPARE_CLOSE, "Close", None).on_click(
+                cx.listener(|pane, _: &ClickEvent, window, cx| pane.close_comparison(window, cx)),
+            ));
+        // One row of either view: a mark (never colour alone, spec §8.5) and the line.
+        let line_box = |text: String, mark: char, changed: bool| {
+            let tint = if mark == '+' { color::ADDED } else { color::REMOVED };
+            div()
+                .h(px(row_px))
+                .flex()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .font(font.clone())
+                .text_size(font_size)
+                .when(changed, |row| row.bg(rgb(tint)))
+                .child(div().flex_none().w(px(row_px)).child(mark.to_string()))
+                .child(div().overflow_hidden().child(text))
+        };
+        let mut body = div().flex().flex_col().flex_1().min_h_0().overflow_hidden();
+        if let Some(result) = &comparison.result {
+            let top = comparison.top;
+            // Untrusted output: one line, hidden characters made visible.
+            let line = |lines: &[String], at: Option<usize>| {
+                at.and_then(|at| lines.get(at))
+                    .map(|text| display_line(text, COMPARE_LINE_COLS))
+                    .unwrap_or_default()
+            };
+            if unified {
+                let rows: Vec<(char, String)> = unified_rows(result)
+                    .into_iter()
+                    .skip(top)
+                    .take(page)
+                    .map(|(mark, at)| {
+                        let lines = if mark == '+' { &result.new } else { &result.old };
+                        (mark, line(lines, Some(at)))
+                    })
+                    .collect();
+                let value: Vec<String> =
+                    rows.iter().map(|(mark, text)| format!("{mark} {text}")).collect();
+                body = body.child(
+                    identified(pane_id::COMPARE_DIFF)
+                        .role(Role::Label)
+                        .aria_value(value.join("\n"))
+                        .flex()
+                        .flex_col()
+                        .children(
+                            rows.into_iter().map(|(mark, text)| line_box(text, mark, mark != ' ')),
+                        ),
+                );
+            } else {
+                let rows: Vec<_> = result.rows.iter().skip(top).take(page).copied().collect();
+                let old: Vec<(String, bool)> =
+                    rows.iter().map(|row| (line(&result.old, row.old), row.changed)).collect();
+                let new: Vec<(String, bool)> =
+                    rows.iter().map(|row| (line(&result.new, row.new), row.changed)).collect();
+                let column = |id: &'static str, lines: Vec<(String, bool)>, mark: char| {
+                    let value: Vec<&str> = lines.iter().map(|(text, _)| text.as_str()).collect();
+                    let value = value.join("\n");
+                    identified(id)
+                        .role(Role::Label)
+                        .aria_value(value)
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .children(lines.into_iter().map(|(text, changed)| {
+                            line_box(text, if changed { mark } else { ' ' }, changed)
+                        }))
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(column(pane_id::COMPARE_OLD, old, '-'))
+                        .child(column(pane_id::COMPARE_NEW, new, '+')),
+                );
+            }
+        }
+        let title = |text: String| div().overflow_hidden().whitespace_nowrap().child(text);
+        let titles = div()
+            .flex()
+            .flex_col()
+            .text_xs()
+            .child(title(format!("− {}", comparison.old_title)))
+            .child(title(format!("+ {}", comparison.new_title)));
+        identified(pane_id::COMPARE)
+            .role(Role::Group)
+            .aria_label("Compare runs")
+            .track_focus(&self.compare_focus)
+            .on_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+                let page = i64::try_from(pane.comparison_rows()).unwrap_or(1);
+                match event.keystroke.key.as_str() {
+                    "escape" => pane.close_comparison(window, cx),
+                    "pageup" => pane.scroll_comparison(-page, cx),
+                    "pagedown" => pane.scroll_comparison(page, cx),
+                    "home" => pane.scroll_comparison(i64::MIN / 2, cx),
+                    "end" => pane.scroll_comparison(i64::MAX / 2, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p(px(BODY_PADDING))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("console.pane.compare.title")
+                            .role(Role::Heading)
+                            .aria_level(3)
+                            .aria_label("Compare runs")
+                            .font_weight(FontWeight::BOLD)
+                            .child("Compare runs"),
+                    )
+                    .child(buttons),
+            )
+            .child(titles)
+            .child(
+                identified(pane_id::COMPARE_SUMMARY)
+                    .role(Role::Label)
+                    .aria_value(status.clone())
+                    .text_xs()
+                    .text_color(rgb(color::MUTED))
+                    .child(status),
+            )
+            .child(body)
+            .into_any_element()
+    }
+}
+
+/// Columns of a line a comparison shows; the rest of a longer line is cut.
+const COMPARE_LINE_COLS: usize = 400;
+
+/// A button of the comparison: a tab stop with a name; `pressed` for a view's toggle.
+fn panel_button(id: &'static str, label: &'static str, pressed: Option<bool>) -> Stateful<Div> {
+    identified(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .when_some(pressed, |button, pressed| button.aria_selected(pressed))
+        .tab_index(0)
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(color::BORDER))
+        .focus(|style| style.border_color(rgb(color::FOCUSED)))
+        .text_xs()
+        .text_color(rgb(color::BUTTON_TEXT))
+        .child(label)
+}
+
 /// An answer with no items: the editor closes its list.
 fn no_completions() -> Completions {
     Completions { items: Vec::new(), truncated: false, kernel: KernelCompletion::Unavailable }
@@ -1845,6 +2990,16 @@ struct Painter<'a> {
     /// Where the find's current match is, marked besides the highlights.
     current: Option<&'a MatchPlace>,
     app: &'a App,
+    /// The focus handles of the cells shown.
+    focus: &'a HashMap<CellId, FocusHandle>,
+    /// The pane's current cell.
+    current_cell: Option<CellId>,
+    /// The cell edited in place, its editor, and whether it is a Markdown cell.
+    editing: Option<(CellId, Entity<InputEditor>, bool)>,
+    /// The cell whose run history is open.
+    history: Option<CellId>,
+    /// The pane, for the handlers of what is drawn.
+    this: WeakEntity<NotebookPane>,
 }
 
 /// A logical line shown in a frame and the find's matches in it (`None`: searched row by row).
@@ -1900,9 +3055,34 @@ impl Painter<'_> {
                     collapsed: model.is_collapsed(cell.id),
                     can_run: model.can_run(),
                 };
-                let content = header_content(&header);
+                let extras = self.extras(cell.id, command);
+                let content = Arc::new(header_content_with(&header, &extras));
                 self.shown.cells.push(content.label.clone());
-                command_header_from(cell.id, Arc::new(content), self.theme, on_action.clone())
+                let header = match self.focus.get(&cell.id) {
+                    Some(focus) => command_header_focusable(
+                        cell.id,
+                        content,
+                        self.theme,
+                        focus.clone(),
+                        on_action.clone(),
+                    )
+                    .into_any_element(),
+                    None => command_header_from(cell.id, content, self.theme, on_action.clone())
+                        .into_any_element(),
+                };
+                let editor = self
+                    .editing
+                    .clone()
+                    .filter(|(at, _, markdown)| *at == cell.id && !markdown)
+                    .map(|(at, field, _)| self.cell_editor(at, &field));
+                let history =
+                    (self.history == Some(cell.id)).then(|| self.history(cell.id, command));
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .children(editor)
+                    .children(history)
                     .into_any_element()
             }
             Some(CellView::BackgroundOutput { cell, output }) => {
@@ -1917,7 +3097,7 @@ impl Painter<'_> {
                 };
                 self.notice(cell.id, notice, on_action)
             }
-            Some(CellView::Markdown { source, .. }) => self.markdown(source),
+            Some(CellView::Markdown { cell, source }) => self.markdown(cell.id, source),
             None => div().into_any_element(),
         };
 
@@ -1966,21 +3146,236 @@ impl Painter<'_> {
         cell_notice(&model, self.theme, on_action.clone()).into_any_element()
     }
 
-    fn markdown(&mut self, source: &str) -> AnyElement {
-        const MAX_LINES: usize = 200;
-        const MAX_COLS: usize = 200;
-        let text = display_body(source, MAX_LINES, MAX_COLS);
-        self.shown.cells.push(format!("note: {}", text.lines.first().cloned().unwrap_or_default()));
+    /// What the header of a command cell shows besides its run (spec §3.6).
+    fn extras(&self, cell: CellId, command: &CommandCell) -> HeaderExtras {
+        let earlier = self.model.shows_earlier_run(cell).then(|| {
+            let shown = self.model.shown_run(cell);
+            let place = command.runs.iter().position(|run| Some(*run) == shown);
+            (place.map_or(0, |at| at + 1), command.runs.len())
+        });
+        HeaderExtras {
+            draft: command.draft.clone(),
+            notebook: true,
+            history_open: self.history == Some(cell),
+            earlier,
+            current: self.current_cell == Some(cell),
+        }
+    }
+
+    /// The editor of a cell edited in place: Escape in it keeps the text without running it.
+    fn cell_editor(&self, cell: CellId, field: &Entity<InputEditor>) -> AnyElement {
+        let this = self.this.clone();
+        let id = cell_editor_id(cell);
+        let selector = id.clone();
         div()
-            .px_2()
-            .children(text.lines.iter().map(|line| {
-                div().overflow_hidden().child(if line.is_empty() {
-                    " ".to_owned()
-                } else {
-                    line.clone()
-                })
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .on_action(move |_: &Cancel, window, cx| {
+                this.update(cx, |pane, cx| pane.commit_edit(None, false, window, cx)).ok();
+            })
+            .border_1()
+            .border_color(rgb(color::FOCUSED))
+            .child(field.clone())
+            .into_any_element()
+    }
+
+    /// The run history of a command cell, below its header (spec §3.6): a row per run, the
+    /// latest first; a click or Enter shows that run's output in the cell.
+    fn history(&self, cell: CellId, command: &CommandCell) -> AnyElement {
+        let document = self.model.document();
+        let runs: Vec<&Run> =
+            command.runs.iter().filter_map(|run| document.and_then(|d| d.run(*run))).collect();
+        let (rows, unlisted) = history_rows(&runs, self.model.shown_run(cell));
+        let title = if unlisted > 0 {
+            format!(
+                "Runs, latest first ({unlisted} older not listed): choose one to show its output"
+            )
+        } else {
+            "Runs, latest first: choose one to show its output".to_owned()
+        };
+        let row_px = self.row_px;
+        div()
+            .flex()
+            .flex_col()
+            .text_xs()
+            .child(div().h(px(row_px)).px_2().text_color(rgb(color::MUTED)).child(title))
+            .children(rows.into_iter().map(|row| {
+                let id = history_row_id(cell, row.run);
+                let selector = id.clone();
+                let this = self.this.clone();
+                let run = row.run;
+                div()
+                    .id(SharedString::from(id.clone()))
+                    .accessibility_id(id)
+                    .debug_selector(move || selector)
+                    .role(Role::Button)
+                    .aria_label(row.label)
+                    .aria_selected(row.shown)
+                    .tab_index(0)
+                    .h(px(row_px))
+                    .px_2()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgb(color::BUTTON_TEXT))
+                    .when(row.shown, |row| row.bg(rgb(color::SHOWN_RUN)))
+                    .focus(|style| style.bg(rgb(color::FOCUSED_ROW)))
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |pane, cx| pane.show_run(cell, run, cx)).ok();
+                    })
+                    .child(row.face)
             }))
-            .children(text.hidden_lines_note().map(|note| div().text_xs().child(note)))
+            .into_any_element()
+    }
+
+    /// A Markdown cell (spec §3.7): its rendered rows in a box that takes the keyboard, or
+    /// its editor while it is edited. Raw HTML shows as text, images as their alt text, and a
+    /// link opens only when clicked (spec §12.2).
+    fn markdown(&mut self, cell: CellId, source: &str) -> AnyElement {
+        let rendered = self.model.markdown(cell);
+        let first = rendered
+            .as_ref()
+            .and_then(|rendered| rendered.rows.iter().find(|row| row.kind != RowKind::Blank))
+            .map(markdown::Row::text)
+            .unwrap_or_default();
+        let label = if first.is_empty() {
+            "note: empty".to_owned()
+        } else {
+            format!("note: {}", display_line(&first, 200))
+        };
+        self.shown.cells.push(label.clone());
+        let id = markdown_id(cell);
+        let selector = id.clone();
+        let current = self.current_cell == Some(cell);
+        let mut column = div()
+            .id(SharedString::from(id.clone()))
+            .accessibility_id(id)
+            .debug_selector(move || selector)
+            .role(Role::Group)
+            .aria_label(label)
+            .tab_index(0)
+            .px_2()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(if current { color::FOCUSED } else { color::BORDER }))
+            .focus(|style| style.border_color(rgb(color::FOCUSED)));
+        if let Some(focus) = self.focus.get(&cell) {
+            column = column.track_focus(focus);
+        }
+        let editing = self.editing.clone().filter(|(at, _, markdown)| *at == cell && *markdown);
+        let column = match (editing, rendered) {
+            (Some((at, field, _)), _) => column.child(self.cell_editor(at, &field)),
+            (None, Some(rendered)) if !rendered.rows.is_empty() => {
+                let rows: Vec<AnyElement> = rendered
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(n, row)| self.markdown_row(cell, n, row, &rendered))
+                    .collect();
+                column.children(rows)
+            }
+            (None, Some(_)) => {
+                column.child(div().text_color(rgb(color::MUTED)).child("Empty note: F2 edits it."))
+            }
+            // Not rendered yet: its source as plain text.
+            (None, None) => column.child(div().child(display_line(source, 200))),
+        };
+        column.into_any_element()
+    }
+
+    /// One row of rendered Markdown, one row of text high.
+    fn markdown_row(
+        &self,
+        cell: CellId,
+        n: usize,
+        row: &markdown::Row,
+        rendered: &Rendered,
+    ) -> AnyElement {
+        let id = markdown_row_id(cell, n);
+        let selector = id.clone();
+        let text = row.text();
+        let base = div()
+            .id(SharedString::from(id.clone()))
+            .accessibility_id(id)
+            .debug_selector(move || selector)
+            .h(px(self.row_px))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap();
+        let base = match row.kind {
+            RowKind::Heading(level) => base
+                .role(Role::Heading)
+                .aria_level(usize::from(level))
+                .aria_label(text)
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(color::HEADING)),
+            RowKind::Blank => base,
+            RowKind::Text | RowKind::Code | RowKind::Rule | RowKind::Cut => {
+                base.role(Role::Label).aria_value(text)
+            }
+        };
+        let spans: Vec<AnyElement> = row
+            .spans
+            .iter()
+            .enumerate()
+            .map(|(s, span)| self.markdown_span(cell, n, s, span, rendered))
+            .collect();
+        base.children(spans).into_any_element()
+    }
+
+    /// One span of a rendered row: its style, and for a link the target, shown on hover and
+    /// given to assistive technology, opened only on a click (spec §12.2).
+    fn markdown_span(
+        &self,
+        cell: CellId,
+        row: usize,
+        index: usize,
+        span: &markdown::Span,
+        rendered: &Rendered,
+    ) -> AnyElement {
+        let style = span.style;
+        let mut element = div().flex_none().child(span.text.clone());
+        if style.strong {
+            element = element.font_weight(FontWeight::BOLD);
+        }
+        if style.emphasis {
+            element = element.italic();
+        }
+        if style.strike {
+            element = element.line_through();
+        }
+        if style.code || style.raw {
+            element = element.font(self.font.clone()).text_size(self.font_size);
+        }
+        if style.raw {
+            element = element.text_color(rgb(color::MUTED));
+        }
+        let target =
+            style.link.and_then(|link| rendered.links.get(link).map(|t| (link, t.clone())));
+        let Some((link, target)) = target else { return element.into_any_element() };
+        let id = markdown_link_id(cell, link, row, index);
+        let selector = id.clone();
+        let this = self.this.clone();
+        let shown: SharedString = display_line(&target, 200).into();
+        let tip = shown.clone();
+        element
+            .id(SharedString::from(id.clone()))
+            .accessibility_id(id)
+            .debug_selector(move || selector)
+            .role(Role::Link)
+            .aria_label(span.text.clone())
+            .aria_description(shown)
+            .tab_index(0)
+            .underline()
+            .text_color(rgb(color::LINK))
+            .cursor_pointer()
+            .tooltip(move |_, cx| cx.new(|_| LinkTip(tip.clone())).into())
+            .on_click(move |_, window, cx| {
+                this.update(cx, |pane, cx| pane.open_link(&target, window, cx)).ok();
+            })
             .into_any_element()
     }
 
