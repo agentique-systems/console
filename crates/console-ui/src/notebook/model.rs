@@ -879,8 +879,10 @@ impl NotebookModel {
     /// has counted at the pane's width, one row each for lines it has not fetched yet
     /// (`DocumentView::output_row_of`); as the lines that come are counted, each frame scrolls
     /// to the line again, until the pane is moved otherwise ([`Self::forget_reveal`], a scroll,
-    /// a move through the notebook). A cell shows only its latest run: a line of an earlier run
-    /// scrolls to the cell. Returns `false` when the document does not hold the cell.
+    /// a move through the notebook) or the cell no longer shows the line (retention removed it,
+    /// the cell ran again). A cell shows only its latest run: a line of an earlier run scrolls
+    /// to the start of the cell's output, once. Returns `false` when the document does not hold
+    /// the cell.
     pub fn reveal(&mut self, cell: CellId, source: OutputSource, line: u64) -> bool {
         if self.view.index().offset_of(cell).is_none() {
             return false;
@@ -895,9 +897,23 @@ impl NotebookModel {
                 self.view.set_expanded(cell, true);
             }
         }
-        self.revealed = Some((cell, source, line));
-        self.keep_revealed();
+        match self.view.output_row_of(cell, source, line) {
+            Some(_) => {
+                self.revealed = Some((cell, source, line));
+                self.keep_revealed();
+            }
+            None => {
+                self.revealed = None;
+                self.scroll_to_output_row(cell, 0);
+            }
+        }
         true
+    }
+
+    /// Whether a line find went to is kept in view ([`Self::reveal`]).
+    #[must_use]
+    pub fn keeps_revealed(&self) -> bool {
+        self.revealed.is_some()
     }
 
     /// The line find went to stays where it is now: a later frame does not scroll to it again
@@ -907,14 +923,21 @@ impl NotebookModel {
     }
 
     /// Scrolls to the line find went to ([`Self::reveal`]) where the rows counted so far put
-    /// it; returns whether the pane moved. Forgets it once its cell is gone.
+    /// it; returns whether the pane moved. Forgets it, and leaves the pane where it is, once its
+    /// cell no longer shows it.
     fn keep_revealed(&mut self) -> bool {
         let Some((cell, source, line)) = self.revealed else { return false };
-        let Some(top) = self.view.index().offset_of(cell) else {
+        let Some(rows_above) = self.view.output_row_of(cell, source, line) else {
             self.revealed = None;
             return false;
         };
-        let rows_above = self.view.output_row_of(cell, source, line).unwrap_or(0);
+        self.scroll_to_output_row(cell, rows_above)
+    }
+
+    /// Scrolls so that output row `rows_above` of `cell` shows [`REVEAL_CONTEXT_ROWS`] rows
+    /// below the top of the pane; returns whether the pane moved.
+    fn scroll_to_output_row(&mut self, cell: CellId, rows_above: u64) -> bool {
+        let Some(top) = self.view.index().offset_of(cell) else { return false };
         let row = self.geometry.row_height;
         let target = top
             .saturating_add(self.chrome_of(cell))

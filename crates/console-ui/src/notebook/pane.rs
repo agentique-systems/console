@@ -645,6 +645,12 @@ impl NotebookPane {
         Some(find::status_text(bar.find.as_ref(), bar.field.read(cx).text(), excerpt))
     }
 
+    /// The find bar's field, while the bar is open.
+    #[must_use]
+    pub fn find_field(&self) -> Option<&Entity<InputEditor>> {
+        self.find.as_ref().map(|bar| &bar.field)
+    }
+
     /// Whether the line of the find's current match is inside the pane (spec §3.8: going to a
     /// match shows it); `None` while there is no current match or its line is not fetched.
     #[must_use]
@@ -1040,6 +1046,10 @@ impl NotebookPane {
                 }
             }
         }
+        if action == CellAction::RunAgain {
+            // The run that held a match find went to is no longer the one the cell shows.
+            self.model.forget_reveal();
+        }
         self.send(requests);
         cx.notify();
     }
@@ -1230,6 +1240,8 @@ impl NotebookPane {
     /// connection changed. Answers to the earlier find are ignored from now on.
     fn restart_find(&mut self, cx: &mut Context<Self>) {
         let Some(scope) = self.find.as_ref().map(|bar| bar.scope) else { return };
+        // The match of the earlier find is no longer kept in view.
+        self.model.forget_reveal();
         // Where the user is: the end of a pane that follows output, else the top of the pane.
         let origin = self.model.find_origin(scope);
         let Some(bar) = self.find.as_mut() else { return };

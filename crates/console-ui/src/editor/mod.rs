@@ -423,6 +423,13 @@ impl InputEditor {
         }
     }
 
+    /// Where the last frame painted the prompt and the text, in window coordinates: inside the
+    /// editor for a single-line editor, however long its text; `None` before the first frame.
+    #[must_use]
+    pub fn painted_text_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.layout.as_ref().map(|layout| layout.painted)
+    }
+
     /// Shows the text on one row, after the prompt, that scrolls sideways to keep the caret in
     /// view instead of wrapping: a field in a bar that may be narrow (the find bar).
     pub fn set_single_line(&mut self, cx: &mut Context<Self>) {
