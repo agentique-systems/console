@@ -515,22 +515,16 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
 | M-06 meaningless on software rendering | Medium | In-process CPU frame time, labelled; question 3 (GPU) |
 | Windows CLI binary split breaks trials, upgrade survival or Scenario R | Medium | ADR; `builds` and trial packaging updated in M3-10; Scenario R re-run in M3-18 |
 
-## Questions for the human
+## Questions for the human — answered 2026-11-21
 
-The lead settled the draft's other questions: the Linux reference stays c7g.4xlarge with one x86_64
-pass (no change of reference unless arm64 cannot reach 50 MB/s, then the lead reports it); the
-Windows program names are decided in M3-10's ADR; the glibc baseline and a nightly toolchain for
-fuzzing wait for M4; ADR-115 is a design decision (the lead's); §7.6's "the window that typed" is
-the spec's own text, so following it needs no approval; a §13.6 fish row is asked only if fish
-cannot reach Full level.
-
-1. **Your UI list** from trials 3 and 4. M3-16 is built around it.
-2. **WSL2 hardware, only if needed.** WSL tests run on ordinary c7i/m7i builders with nested
-   virtualization (no extra cost). If that fails, may the lead use a Windows bare-metal instance
-   (about $8–9 an hour, at most 4 hours a day of WSL runs)? Without it, P and Q stay "pending".
-3. **A GPU instance for M-02, M-03, M-06** (open question 5): about 3 hours in total, $3–6.
-4. **A Linux desktop:** do you have one to try a Linux build? Otherwise the Linux evidence is EC2
-   runs and screenshots.
+1. **UI list:** taken separately later; M3-16 waits for it (lane B swaps M3-16 with M3-05 or later
+   work as needed).
+2. **WSL2 hardware:** approved — bare metal (about $8–9 an hour, at most 4 hours a day) if nested
+   virtualization fails; or a check on the human's PC if its WSL works.
+3. **GPU instance:** approved (about 3 hours in total). M3-02 adds a GPU desktop builder option
+   (Windows first; NVIDIA g4dn/g5 class, drivers from AWS's driver bucket); M3-17 measures M-02,
+   M-03 and M-06 on it once per platform.
+4. **Linux desktop:** none (only WSL); Linux evidence is EC2 runs and screenshots.
 
 ## Not in M3
 

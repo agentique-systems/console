@@ -168,15 +168,15 @@ Facts for every brief:
 
 ## Open questions for the human (default taken meanwhile)
 
-**New 2026-11-21 (M3 plan):**
+**Answered 2026-11-21 (M3 plan) by the human:**
 
-7. Your UI list from trials 3 and 4 (M3-16 is built around it).
-8. WSL2 hardware, only if needed: WSL tests run on c7i/m7i builders with nested virtualization
-   (no extra cost). If that fails, may the lead use a Windows bare-metal instance (about $8–9 an
-   hour, at most 4 hours a day)? Without it, Scenarios P and Q stay "pending".
-9. A GPU instance for M-02/M-03/M-06 (same as 5): about 3 hours in total, $3–6.
-10. Do you have a Linux desktop to try a Linux build? Otherwise Linux evidence is EC2 runs and
-    screenshots.
+7. UI list: "we'll take it separately later" — M3-16 waits for that conversation.
+8. WSL2 hardware: **yes** to a Windows bare-metal instance (about $8–9 an hour, at most 4 hours a
+   day of WSL runs) if nested virtualization on c7i/m7i fails, "or run it locally if it works"
+   (the human's PC; only if its WSL works, with the machine rules and the memory limits).
+9. GPU instance for M-02/M-03/M-06: **yes** (about 3 hours in total, $3–6) — added to M3-02's farm
+   work (a GPU desktop builder) and used by M3-17.
+10. Linux desktop: **no, only WSL** — Linux evidence is EC2 runs and screenshots.
 
 **Open since 2026-11-20 (M1):**
 
