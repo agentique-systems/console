@@ -75,7 +75,9 @@ encoding; one thread); the store's work through the daemon's store thread with i
 thread and the daemon's flush policy, the host instant within its credit window; the idle steps
 that build the search index after the 256 KB stage, p50/p99/slowest of the indexing steps and
 of the checkpoints apart, and the first checkpoint, of what the stage's commits left in the
-write-ahead log (the frames and its time); and, for the end-to-end flood, how often and by how much the client
+write-ahead log (the frames and its time); a write through a file's handle while the file is
+flushed through a duplicate of that handle, and through the file opened again; and, for the
+end-to-end flood, how often and by how much the client
 saw the run grow, the chunk files kept, and the daemon log's warnings (among them the store
 thread's report of commits slower than 100 ms, with their time split into preparing, flushing,
 and committing).
@@ -239,7 +241,8 @@ What changed (ADR-114 decision 7; `consoled::storage`, `console_store::output`, 
   a step of indexing merges at most 32 pages instead, once 16 segments wait (`usermerge` 16,
   crisis merge at 32). The write-ahead log is checkpointed as an idle step of its own at 32
   frames. Upkeep pauses 250 ms after output, checkpoints too: while a session prints, SQLite
-  checkpoints inside a commit every 1,000 frames, as before.
+  checkpoints inside the commit that takes the log to 256 frames (`wal_autocheckpoint`, 1,000
+  before review 1).
 
 **Idle steps**, Windows c7i.2xlarge, after the 256 KB stage (about 60 MB of chunk files):
 
@@ -249,6 +252,8 @@ What changed (ADR-114 decision 7; `consoled::storage`, `console_store::output`, 
 | 20261121-102940-eac7 (cd9076d) | 5.89 / 8.63 / 8.75 ms (424) | 24.8 / 66.1 / 70.8 ms (215) |
 | 20261121-110107-8050 (6d41b11) | 5.97 / 8.93 / 12.0 ms (424) | 23.3 / 61.8 / 69.9 ms (215) |
 | 20261121-115735-648f (000d00f), slow volume | 6.03 / 20.6 / 89.3 ms (334) | 24.9 / 254 / 4,438 ms (169) |
+| 20261121-140121-551a (9aba04e, review 1), volume slow after the stage | 5.91 / 8.74 / 15.4 ms (246) | 23.8 / 242 / 6,793 ms (123) |
+| 20261121-142946-b6d1 (21ef3ba), slow volume | 5.94 / 8.83 / 518 ms (408) | 25.0 / 531 / 12,663 ms (206) |
 
 Steps of indexing are bounded; a checkpoint is two flushes (the log, then the scattered pages
 of the database file), about 25 ms on this volume whatever it copies, and as slow as the volume
@@ -269,6 +274,8 @@ and that FTS5's automerge is off.
 | 20261121-114048-8857 (466b27c), flood first | 164.5 | 45.5 | 118.7 / 83.4 / 73.9 | 12.4 † | 3.6 † | 7.8 † | 33.2 |
 | 20261121-115735-648f (000d00f) | 160.5 | 44.9 | 102.6 / 70.9 / 63.8 | 9.0 † | 3.1 † | 5.1 † | 4.6 † |
 | 20261121-124745-fc64 (2fd21d7) | 168.7 | 48.9 | 125.1 / 86.0 / 76.7 | 1.6 † | 4.1 † | 5.1 † | 13.3: quarters 4.8 †, 20.4 †, 45.1, 43.5 |
+| 20261121-140121-551a (9aba04e, review 1) | 169.4 | 49.0 | 123.7 / 86.6 / 76.9 | 21.8 | 34.0 † | 31.2 † | 34.8: quarters 39.7, 40.0, 39.1, 25.5 † |
+| 20261121-142946-b6d1 (21ef3ba) | 168.9 | 48.3 | 123.2 / 86.6 / 75.7 | 20.7 | 43.4 | 67.1 | 9.7 †: did not finish in 90 s |
 
 † The builder's volume was slow then: chunk-file flushes of about 1 MB took 150–900 ms (the
 daemon's slow-commit reports: `flush_ms` up to 913, `commit_ms` up to 1,018), so the store ran at
@@ -296,7 +303,31 @@ Where the time goes, on a volume that was not slow:
   that recovered during the flood: its last two quarters ran at 45.1 and 43.5 MB/s, with the
   host stage at 48.9 MB/s alone. With a volume that is not slow the flood runs at 40–45 MB/s,
   close to what the session host gives; M-08's 50 MB/s needs a faster session host.
-* **Live cell** during the flood: p95 0.29–0.85 ms against 0.28–0.45 ms idle (all runs).
+* **Live cell** during the flood: p95 0.29–0.89 ms against 0.28–0.45 ms idle (all runs).
+
+**Review 1** (commits 9aba04e and 21ef3ba; runs 551a and b6d1 above, both on new builders whose
+volume turned slow during the run: chunk-file flushes of 92–179 ms in 551a and up to 2 s in b6d1,
+idle checkpoints up to 6.8 and 12.7 s):
+
+* **The first checkpoint after a session printed.** The log now holds at most 256 frames and a
+  commit's when output stops (`wal_autocheckpoint` 256): after the 256 KB stage it held 181
+  frames, checkpointed in 13.4 ms (551a), and 215 frames in 222 ms on the slow volume (b6d1);
+  with SQLite's 1,000 it held 732–993 frames, checkpointed in 99–545 ms (runs d39f, 8857, 648f,
+  fc64). The stage's own commits did not get dearer with SQLite's checkpoints four times as
+  often: 5.4 ms each (commit), the stage 20.7–21.8 MB/s against 20.7–23.8 before.
+* **The flush handle.** Measured directly (`stage_flush_handle`, b6d1): a 64 KiB write through
+  the writer's handle while 4 MiB of the file are flushed through a second handle took p50
+  9.6 ms (slowest 20.7) when that handle was the writer's duplicated, that is as long as the
+  flush (10.0 ms): on Windows a duplicate shares the file object, whose synchronous I/O is
+  serialized. With the file opened again the write took p50 0.060 ms (slowest 0.072) and the
+  flush the same 11.6 ms. The chunk flush now goes through the file opened again, so the store
+  thread's writes no longer wait for the flush thread on Windows. Through the store thread the
+  stage moved 67.1 MB/s in b6d1 on a volume already slowing (31.2 in 551a, right after a 6.8 s
+  checkpoint); the 79–84 MB/s before were on volumes that were not slow, so the rate is not
+  comparable here.
+* **End to end** 34.8 MB/s (quarters 39.7, 40.0, 39.1, 25.5; 551a), as before; b6d1's flood
+  did not finish in 90 s on its slow volume. M-08 is still limited by the session host, and its
+  measurement by the volume (follow-up: an empty data volume for the flood).
 
 ## Noise and gating
 

@@ -22,7 +22,9 @@
 //! ADR-114) without the pipeline before it, called in order on one thread, and the same through
 //! the daemon's store thread, whose flush thread overlaps chunk-file flushes with later writes
 //! (ADR-114). After the store stage the search index is built in the idle store thread's steps,
-//! whose times are reported against a bound (`UPKEEP_STEP_BOUND`).
+//! whose times are reported against a bound (`UPKEEP_STEP_BOUND`). Also measured: how long a
+//! write through a file's handle waits while the file is flushed through a second handle, the
+//! first duplicated or the file opened again (`stage_flush_handle`).
 //!
 //! What is not measured here: the GUI's part of M-02/M-03 (keystroke to photon); the times are
 //! to the client receiving the update. Search near the end (Scenario H) waits for the search

@@ -182,6 +182,13 @@ volume was still restored
 lazily from its image, chunk-file flushes of 1 MB took 150–900 ms and the flood fell to 4 MB/s,
 whatever the code did: M-08 needs a reference builder whose volume is not restored lazily.
 
+After review 1: a write through the writer's handle while 4 MiB of the file were flushed
+through a duplicate of that handle took as long as the flush (p50 9.6 ms; on Windows the
+duplicate shares the file object), and 0.06 ms with the file opened again, which the flush now
+uses. With `wal_autocheckpoint` at 256 the first idle checkpoint after the store stage copied
+181 frames in 13.4 ms (with 1,000: 732–993 frames, 99–545 ms), and the stage's commits cost the
+same. End to end 34.8 MB/s (run 20261121-140121-551a), still limited by the session host.
+
 ## Deviations from the spec text (proposed wording; the text changes after approval)
 
 - §10.2, second bullet, now: "A chunk file is published atomically ... **before** the metadata
