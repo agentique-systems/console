@@ -17,7 +17,7 @@ use console_domain::ids::RunId;
 use console_domain::kernel::TerminalSize;
 use console_domain::limits::MAX_TEXT_BYTES;
 use console_domain::output::{
-    Color, LogicalLine, Style, StyleFlags, StyleRun, StyledText, Underline,
+    Color, LineKind, LogicalLine, Style, StyleFlags, StyleRun, StyledText, Underline,
 };
 use console_domain::screen::{
     Cursor, CursorShape, MouseTracking, ScreenModes, ScreenRow, ScreenUpdate,
@@ -238,6 +238,60 @@ pub fn segments(line: &vt::OutputLine) -> Vec<LogicalLine> {
         .collect()
 }
 
+/// A plain line of run output in its wire form, directly: printable ASCII of at most
+/// [`MAX_TEXT_BYTES`], one cell per byte, its runs covering the text in order. That is most
+/// program output, so every line's cost counts (spec §1.5 M-08). Such a line is exactly one
+/// segment, its text needs no sanitizing and is moved rather than copied, and the result is
+/// what `common_pb::Line::from` makes of its one [`segments`] (equal styles merged). Any other
+/// line comes back unchanged, for [`segments`].
+pub fn plain_wire_line(line: vt::OutputLine) -> Result<common_pb::Line, vt::OutputLine> {
+    let mut covered = 0usize;
+    let plain = line.text.len() <= MAX_TEXT_BYTES
+        && line.text.bytes().all(|byte| matches!(byte, 0x20..=0x7e))
+        && line.runs.iter().all(|run| {
+            let fits = run.start as usize == covered
+                && !run.wide
+                && usize::from(run.cells) == run.len as usize;
+            covered += run.len as usize;
+            fits
+        })
+        && covered == line.text.len();
+    if !plain {
+        return Err(line);
+    }
+    let mut styles: Vec<common_pb::StyleRun> = Vec::with_capacity(line.runs.len());
+    let mut last: Option<Style> = None;
+    for run in line.runs.iter().filter(|run| run.len > 0) {
+        let style = style(run.style);
+        match styles.last_mut() {
+            Some(previous) if last == Some(style) => previous.len += run.len,
+            _ => {
+                styles.push(console_protocol::common::convert::style_run_to_wire(run.len, &style));
+                last = Some(style);
+            }
+        }
+    }
+    // At most `MAX_TEXT_BYTES`, far below `u32::MAX`.
+    let cells = line.text.len() as u32;
+    Ok(common_pb::Line {
+        text: line.text,
+        styles,
+        links: Vec::new(),
+        cells,
+        continues: line.continues,
+        kind: console_protocol::common::convert::line_kind_to_wire(LineKind::Text),
+    })
+}
+
+/// A line of run output as the wire lines of its segments ([`plain_wire_line`] when it can,
+/// else [`segments`]), appended to `out`.
+pub fn wire_segments(line: vt::OutputLine, out: &mut Vec<common_pb::Line>) {
+    match plain_wire_line(line) {
+        Ok(wire) => out.push(wire),
+        Err(line) => out.extend(segments(&line).iter().map(common_pb::Line::from)),
+    }
+}
+
 /// A screen row of the emulator as a live-screen row. A row longer than [`MAX_TEXT_BYTES`]
 /// (never in practice) is cut at a character boundary, for display only.
 #[must_use]
@@ -423,6 +477,76 @@ mod tests {
         let out = segments(&source);
         assert_eq!(out[0].text.text(), "a\u{FFFD}b\u{FFFD}c");
         assert_eq!(out[0].cells, 5);
+    }
+
+    /// A line of `pieces` (text, bold, one cell more than characters), in order.
+    fn line_of(pieces: &[(String, bool, bool)], continues: bool) -> vt::OutputLine {
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        for (piece, bold, extra_cell) in pieces {
+            let chars = u16::try_from(piece.chars().count()).unwrap();
+            let attrs = if *bold { vt::Attrs::BOLD } else { vt::Attrs::empty() };
+            runs.push(vt::StyleRun {
+                start: text.len() as u32,
+                len: piece.len() as u32,
+                cells: chars + u16::from(*extra_cell),
+                wide: false,
+                style: vt::Style { attrs, ..vt::Style::default() },
+            });
+            text.push_str(piece);
+        }
+        line(&text, runs, continues)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 512,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// The plain path takes exactly the printable ASCII lines with one cell per byte, and
+        /// its wire line is what the general path sends for their one segment; any other line
+        /// it gives back unchanged.
+        #[test]
+        fn a_plain_line_reaches_the_wire_as_its_one_segment_would(
+            pieces in proptest::collection::vec(
+                ("[ -~]{0,30}|[a-z\u{e9}\u{4e2d}\t\u{1b}]{0,6}", proptest::bool::ANY, proptest::bool::weighted(0.1)),
+                0..6,
+            ),
+            continues in proptest::bool::ANY,
+        ) {
+            let source = line_of(&pieces, continues);
+            let expected = source.text.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+                && pieces.iter().all(|(_, _, extra_cell)| !extra_cell);
+            match plain_wire_line(source.clone()) {
+                Ok(wire) => {
+                    proptest::prop_assert!(expected);
+                    let general = segments(&source);
+                    proptest::prop_assert_eq!(general.len(), 1);
+                    proptest::prop_assert_eq!(wire, common_pb::Line::from(&general[0]));
+                }
+                Err(back) => {
+                    proptest::prop_assert!(!expected);
+                    proptest::prop_assert_eq!(back, source);
+                }
+            }
+        }
+    }
+
+    /// A plain line is one segment up to `MAX_TEXT_BYTES`; a longer one takes the general path,
+    /// which cuts it.
+    #[test]
+    fn a_plain_line_longer_than_a_segment_takes_the_general_path() {
+        let longest = "x".repeat(MAX_TEXT_BYTES);
+        let fits = line_of(&[(longest.clone(), false, false)], false);
+        assert!(plain_wire_line(fits).is_ok());
+        let longer = line_of(&[(longest, false, false), ("y".into(), true, false)], false);
+        let back = plain_wire_line(longer.clone()).unwrap_err();
+        assert_eq!(back, longer);
+        let mut wire = Vec::new();
+        wire_segments(longer, &mut wire);
+        assert_eq!(wire.len(), 2, "cut into two segments");
+        assert!(wire[0].continues && !wire[1].continues);
     }
 
     #[test]

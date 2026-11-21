@@ -553,47 +553,103 @@ fn stage_pty() -> anyhow::Result<PtyStage> {
 /// I/O, on `captured` (the start of the flood as the pseudoterminal gave it, `read` bytes of
 /// it for [`STAGE_BYTES`] of the kernel's): the emulator alone, fed in 64 KiB writes with its
 /// output and replies taken as the host takes them (`console_session::engine`); then also the
-/// emulator's lines turned into logical lines (`console_session::convert`); then also those
-/// encoded in their wire form, as the host's `output` messages carry them. MB/s of the
-/// kernel's bytes each, the better of two passes.
+/// emulator's lines turned into their wire form (`console_session::convert::wire_segments`);
+/// then also those encoded, as the host's `output` messages carry them; and the real engine
+/// ([`stage_engine`]). MB/s of the kernel's bytes each, the better of two passes.
 fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
-    use console_terminal::{DefaultEmulator, OutputEvent, ScreenOptions};
+    use bytes::BytesMut;
+    use console_protocol::common::{STREAM_TARGET_LEN, codec, pb as common_pb};
+    use console_protocol::host::pb as host_pb;
+    use console_terminal::{Chunk, DefaultEmulator, MarkerScanner, OutputEvent, ScreenOptions};
     use prost::Message as _;
     #[derive(Clone, Copy, PartialEq)]
     enum Part {
         Emulator,
         Lines,
         Encoded,
+        Framed,
     }
+    /// `lines` as one `output` message's frame, as the engine frames it.
+    fn frame(lines: Vec<common_pb::Line>, run: &[u8]) -> anyhow::Result<BytesMut> {
+        let stream = host_pb::output_stream::Stream::Run(run.to_vec());
+        let output = host_pb::OutputLines {
+            stream: Some(host_pb::OutputStream { stream: Some(stream) }),
+            first_line: 1,
+            lines,
+            at_ms: 1,
+        };
+        let message = host_pb::HostMessage {
+            seq: 1,
+            body: Some(host_pb::host_message::Body::Output(output)),
+        };
+        let mut buf = BytesMut::new();
+        codec().encode(&message, &mut buf)?;
+        Ok(buf)
+    }
+    let run = RunId::new().to_wire();
     let pass = |part: Part| -> anyhow::Result<(Duration, usize)> {
         let mut emulator = DefaultEmulator::new(80, 24, ScreenOptions::default())
             .map_err(|error| anyhow!("{error}"))?;
+        let mut scanner = MarkerScanner::default();
         let mut lines = 0usize;
         let mut encoded: Vec<u8> = Vec::with_capacity(128 * 1024);
-        let take = |events: Vec<OutputEvent>, lines: &mut usize, encoded: &mut Vec<u8>| {
+        let mut wire = Vec::new();
+        let mut take = |events: Vec<OutputEvent>, lines: &mut usize, encoded: &mut Vec<u8>| {
+            // As the engine batches them: messages of about 64 KiB, the last one of each feed
+            // shorter.
+            let (mut batch, mut batch_len) = (Vec::new(), 0usize);
             for event in events {
                 let OutputEvent::Line(line) = event else { continue };
                 if part == Part::Emulator {
                     *lines += 1;
                     continue;
                 }
-                for logical in console_session::convert::segments(&line) {
-                    *lines += 1;
-                    if part == Part::Encoded {
-                        let wire = console_protocol::common::pb::Line::from(&logical);
+                // The lines in their wire form, as the engine makes them.
+                wire.clear();
+                console_session::convert::wire_segments(line, &mut wire);
+                *lines += wire.len();
+                if part == Part::Encoded {
+                    for line in &wire {
                         if encoded.len() > 64 * 1024 {
                             encoded.clear();
                         }
-                        wire.encode_length_delimited(encoded)
+                        line.encode_length_delimited(encoded)
                             .map_err(|error| anyhow!("encode: {error}"))?;
                     }
                 }
+                if part == Part::Framed {
+                    for line in wire.drain(..) {
+                        let len = line.encoded_len() + 4;
+                        if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
+                            drop(frame(std::mem::take(&mut batch), &run)?);
+                            batch_len = 0;
+                        }
+                        batch.push(line);
+                        batch_len += len;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                drop(frame(batch, &run)?);
             }
             anyhow::Ok(())
         };
         let started = Instant::now();
         for write in captured.chunks(64 * 1024) {
-            let mut rest = write;
+            // The engine scans for its markers first and keeps the bytes in a piece of its own.
+            let scanned;
+            let mut rest = if part == Part::Framed {
+                let mut piece = Vec::new();
+                for chunk in scanner.feed(write) {
+                    if let Chunk::Vt(bytes) = chunk {
+                        piece.extend_from_slice(bytes);
+                    }
+                }
+                scanned = piece;
+                &scanned[..]
+            } else {
+                write
+            };
             while !rest.is_empty() {
                 let used = emulator.feed(rest);
                 ensure!(used > 0, "the emulator took no input");
@@ -614,8 +670,9 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
     );
     for (part, name) in [
         (Part::Emulator, "emulator"),
-        (Part::Lines, "+ logical lines"),
-        (Part::Encoded, "+ wire encoding"),
+        (Part::Lines, "+ lines in their wire form"),
+        (Part::Encoded, "+ their encoding"),
+        (Part::Framed, "the emulator and lines, scanned before and framed as messages"),
     ] {
         let mut best = Duration::MAX;
         let mut lines = 0;
@@ -646,7 +703,7 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
 /// one thread, fed `captured` 64 KiB at a time as the host feeds it, with a daemon's link in
 /// memory that acknowledges every reliable message and returns its credit at once
 /// (`consoled::hosts::Link`, as the engine's tests drive it). Returns the engine's time
-/// (scanner, emulator, logical lines, wire encoding, framing, budget and credit) and the
+/// (scanner, emulator, lines in their wire form, framing, budget and credit) and the
 /// daemon's (each frame decoded as its reader decodes it, then `Link::receive`, which turns its
 /// lines into the domain's types).
 fn stage_engine(captured: &[u8]) -> anyhow::Result<(Duration, Duration)> {

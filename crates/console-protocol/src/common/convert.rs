@@ -930,6 +930,13 @@ fn style_to_wire(style: &Style) -> Option<pb::Style> {
     })
 }
 
+/// A style run on the wire: the next `len` bytes of a line's text in `style` (absent when it
+/// is the default style), as `pb::Line::from(&LogicalLine)` writes each run.
+#[must_use]
+pub fn style_run_to_wire(len: u32, style: &Style) -> pb::StyleRun {
+    pb::StyleRun { len, style: style_to_wire(style) }
+}
+
 fn style_from_wire(style: Option<pb::Style>) -> Result<Style> {
     let Some(style) = style else { return Ok(Style::default()) };
     Ok(Style {
@@ -944,11 +951,7 @@ fn style_from_wire(style: Option<pb::Style>) -> Result<Style> {
 }
 
 fn styles_to_wire(text: &StyledText) -> (Vec<pb::StyleRun>, Vec<pb::Link>) {
-    let styles = text
-        .styles()
-        .iter()
-        .map(|r| pb::StyleRun { len: r.len, style: style_to_wire(&r.style) })
-        .collect();
+    let styles = text.styles().iter().map(|r| style_run_to_wire(r.len, &r.style)).collect();
     let links = text
         .links()
         .iter()

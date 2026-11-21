@@ -1937,6 +1937,9 @@ impl<S: VtScreen> Engine<S> {
     /// the start of a run or of the start-up output it says that rows were erased before they
     /// became output; before the first line of a background burst it marks nothing (a burst of
     /// a clear alone would be noise).
+    ///
+    /// Each line goes to its wire form at once (`convert::wire_segments`: a plain line is moved
+    /// there without a copy).
     fn push_lines(&mut self, events: Vec<OutputEvent>) {
         // While a Prompt-level shell draws its prompt the lines wait (`engine_prompt.rs`).
         if let Some(held) = self.held.as_mut() {
@@ -1959,18 +1962,18 @@ impl<S: VtScreen> Engine<S> {
                         self.emit_lines(std::mem::take(&mut lines));
                         self.set_sink(Sink::Run(run));
                     }
-                    lines.extend(convert::segments(&rest));
+                    convert::wire_segments(rest, &mut lines);
                     self.after_marker = false;
                     continue;
                 }
             }
             match event {
                 OutputEvent::Line(line) => {
-                    lines.extend(convert::segments(&line));
+                    convert::wire_segments(line, &mut lines);
                     self.after_marker = false;
                 }
                 OutputEvent::Cleared if !self.after_marker => {
-                    lines.push(LogicalLine::cleared());
+                    lines.push(common_pb::Line::from(&LogicalLine::cleared()));
                     self.after_marker = true;
                 }
                 OutputEvent::Cleared => {}
@@ -1986,8 +1989,9 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// `lines` as `output` messages of the current stream (see [`Engine::push_lines`]).
-    fn emit_lines(&mut self, lines: Vec<LogicalLine>) {
+    /// `lines`, in their wire form, as `output` messages of the current stream (see
+    /// [`Engine::push_lines`]).
+    fn emit_lines(&mut self, lines: Vec<common_pb::Line>) {
         if lines.is_empty() {
             return;
         }
@@ -2009,8 +2013,7 @@ impl<S: VtScreen> Engine<S> {
         let mut batch: Vec<common_pb::Line> = Vec::new();
         let mut batch_len = 0usize;
         let mut first = self.next_line;
-        for line in &lines {
-            let wire = common_pb::Line::from(line);
+        for wire in lines {
             // The line, its field tag, and its length prefix.
             let len = wire.encoded_len() + 4;
             if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
