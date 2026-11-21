@@ -423,6 +423,25 @@ enum WhileFlushing {
 struct Flushing {
     commit: Commit,
     flushed: oneshot::Receiver<Flushed>,
+    /// When the commit started, and how long its preparation took.
+    started: Instant,
+    prepared: Duration,
+}
+
+/// A commit that publishes output and takes longer than this is reported, with where its time
+/// went *(tunable)*: a commit holds the acknowledgement of its session's output.
+const SLOW_COMMIT: Duration = Duration::from_millis(100);
+
+/// Slow commits are reported at most this often *(tunable)*.
+const SLOW_COMMIT_REPORTS: Duration = Duration::from_secs(5);
+
+/// Slow commits since the last report of them.
+#[derive(Debug, Default)]
+struct SlowCommits {
+    reported: Option<Instant>,
+    count: u32,
+    /// Steps that ran while a commit's chunk files were flushed, since the last report.
+    ahead: u64,
 }
 
 /// Most steps that may wait for a commit whose chunk files are flushed: beyond them the thread
@@ -447,6 +466,7 @@ struct StoreThread<'d> {
     /// The steps that wait for it, in order (module documentation).
     parked: VecDeque<Step>,
     upkeep: Upkeep,
+    slow: SlowCommits,
 }
 
 fn run(
@@ -471,6 +491,7 @@ fn run(
         flushing: None,
         parked: VecDeque::new(),
         upkeep: Upkeep { checkpoint: true, waiting: true, stopped: false, last_output: None },
+        slow: SlowCommits::default(),
     };
     if let Err(error) = thread.run(&mut queue, timer.as_ref()) {
         tracing::error!(%error, "the store failed; the daemon stops");
@@ -539,6 +560,9 @@ impl StoreThread<'_> {
     fn take(&mut self, job: Job) -> Result<(), StoreError> {
         for step in job.steps {
             if self.runs_now(&step) {
+                if self.flushing.is_some() {
+                    self.slow.ahead += 1;
+                }
                 self.execute(step)?;
             } else {
                 self.parked.push_back(step);
@@ -614,6 +638,7 @@ impl StoreThread<'_> {
     /// Starts a commit: prepares the publications of the kernel session it publishes, and
     /// either commits at once (nothing to flush) or hands the flush to the flush thread.
     fn commit(&mut self, commit: Commit) -> Result<(), StoreError> {
+        let started = Instant::now();
         let mut publications = Vec::new();
         if let Some(kernel) = commit.publish {
             for (source, (owner, writer)) in &mut self.writers {
@@ -625,17 +650,52 @@ impl StoreThread<'_> {
             }
             self.upkeep.last_output = Some(Instant::now());
         }
+        let prepared = started.elapsed();
         if publications.iter().all(|(_, publication)| publication.is_durable()) {
             let durable = publications
                 .into_iter()
                 .map(|(source, publication)| publication.make_durable().map(|d| (source, d)))
                 .collect::<Result<_, _>>()?;
-            return self.finish(commit, durable);
+            let publishes = commit.publish.is_some();
+            self.finish(commit, durable)?;
+            self.timed(publishes, started, prepared, prepared);
+            return Ok(());
         }
         let (done, flushed) = oneshot::channel();
         self.flushes.send(FlushJob { publications, done }).map_err(|_| flush_thread_gone())?;
-        self.flushing = Some(Flushing { commit, flushed });
+        self.flushing = Some(Flushing { commit, flushed, started, prepared });
         Ok(())
+    }
+
+    /// Reports a commit of output slower than [`SLOW_COMMIT`], at most every
+    /// [`SLOW_COMMIT_REPORTS`], with where its time went: preparing (lines written, new chunks
+    /// published), flushing (on the flush thread), committing.
+    fn timed(&mut self, publishes: bool, started: Instant, prepared: Duration, durable: Duration) {
+        let total = started.elapsed();
+        if !publishes || total < SLOW_COMMIT {
+            return;
+        }
+        self.slow.count += 1;
+        let now = Instant::now();
+        if self
+            .slow
+            .reported
+            .is_some_and(|at| now.saturating_duration_since(at) < SLOW_COMMIT_REPORTS)
+        {
+            return;
+        }
+        let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        tracing::warn!(
+            slow_commits = self.slow.count,
+            total_ms = ms(total),
+            prepare_ms = ms(prepared),
+            flush_ms = ms(durable.saturating_sub(prepared)),
+            commit_ms = ms(total.saturating_sub(durable)),
+            steps_ahead = self.slow.ahead,
+            waiting = self.parked.len(),
+            "commits of output are slow"
+        );
+        self.slow = SlowCommits { reported: Some(now), count: 0, ahead: 0 };
     }
 
     /// Waits for the flush of the commit in flight, taking a job meanwhile if `take_jobs`.
@@ -670,10 +730,14 @@ impl StoreThread<'_> {
 
     /// The flush of the commit in flight is done: the commit goes on.
     fn flushed(&mut self, flushed: Flushed) -> Result<(), StoreError> {
-        let Some(Flushing { commit, .. }) = self.flushing.take() else {
+        let Some(Flushing { commit, started, prepared, .. }) = self.flushing.take() else {
             return Err(flush_thread_gone());
         };
-        self.finish(commit, flushed?)
+        let durable = started.elapsed();
+        let publishes = commit.publish.is_some();
+        self.finish(commit, flushed?)?;
+        self.timed(publishes, started, prepared, durable);
+        Ok(())
     }
 
     /// Commits `commit` with its durable publications; reports the output it removed to keep
