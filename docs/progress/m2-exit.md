@@ -118,7 +118,7 @@ Headless flood, Windows c7i.2xlarge reference builder, `bench` profile, run 2026
 
 | Item | Result |
 |---|---|
-| M-08 ingest, end to end | **38.0 MB/s** (quarters 40.2, 41.9, 31.0, 41.1) against 50: **not met, named gap**. Stages: pty 169.9, host 47.5, store 80.1 through the store thread (26.2 with 256 KB commits, 50.6 with 1 MiB). The session host (47.5 MB/s alone; emulator 124, + logical lines 86, + wire encoding 76 MB/s, one thread) is the limit, as M2-14 explained; carried to M3 as a performance package |
+| M-08 ingest, end to end | **Median 47.6 MB/s** of three confirming runs (43.7, 52.2, 47.6: 20261121-190930-3379, -192248-dc42, -194043-5dc3; shipped build, scratch volume, exclusive c7i.2xlarge) against 50: **at the target on a typical builder, ~5 % short in the median** (was 38.0). M2-16 made the session host's engine faster (host stage 47.5 → 53–61 MB/s); every stage moves ~15 % with the builder. Now bounded by the daemon's credit round trip; margin carried to M3 (Spike S) |
 | Memory (§10.3) | daemon 14 MiB before, 25 MiB peak during the flood (met) |
 | Typing in another surface during the flood (headless, no GUI) | live cell p95 0.74 ms during, 0.25 ms idle (ratio 2.96); within M-03 x 2 less one frame (23.3 ms): met |
 | Index steps | slowest idle step 8.94 ms (target 25 ms): met |

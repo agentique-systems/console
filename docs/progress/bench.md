@@ -390,6 +390,26 @@ profile, root volume (no scratch volume yet).
   at a time once the store thread has written those lines (ADR-114), about 19 ms after they
   were sent. More end-to-end headroom needs that round trip shorter (the store thread's order
   of work) or the window or write size changed; the host has about a quarter to spare.
+* **The three confirming runs (lead, after the merge; shipped build, no counters; product code of
+  main b2f8fbb, sent from 10e838f; exclusive c7i.2xlarge, scratch volume):**
+
+  | Run | End to end | pty | host stage | emulator alone | store thread | live cell p95 in the flood |
+  |---|---|---|---|---|---|---|
+  | 20261121-190930-3379 | 43.7 MB/s | 144.7 | 53.5 | 108.1 | 72.8 | 1.21 ms |
+  | 20261121-192248-dc42 | **52.2 MB/s** | 169.2 | 60.8 | 123.4 | 91.2 | 1.02 ms |
+  | 20261121-194043-5dc3 | 47.6 MB/s | 163.8 | 58.5 | 119.5 | 77.4 | 1.16 ms |
+
+  Median **47.6 MB/s**, 1 of 3 at or above 50. Every stage moves with the builder, the CPU-only
+  emulator included (108–124 MB/s on the same code): a c7i.2xlarge is not one machine, and the
+  spread between builders (about 15 %) is wider than the margin. M-08 is at the target on a
+  typical builder and about 5 % short in the median; the margin (the credit round trip above, and
+  the host's ~25 % between its engine alone and its stage) goes to M3 with Spike S, which meets
+  M-08 on Windows and Linux. Baselines are not registered: they come from one full
+  `--save-baseline` run at one commit.
+* **Running `xtask bench` with the shared binary** (not through `cargo xtask`): the binary takes
+  the checkout it was built from unless `CARGO_MANIFEST_DIR` names one (`hygiene::workspace_root`),
+  so these runs were sent from M2-16's worktree. Set `$env:CARGO_MANIFEST_DIR` to the checkout's
+  `xtask` directory first.
 
 ## Noise and gating
 
