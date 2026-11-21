@@ -272,6 +272,7 @@ fn flood() -> anyhow::Result<()> {
         "MEASURE flood run: {:?}, lines {} (first kept {}), {} bytes of chunk files kept",
         e2e.status, e2e.size.lines, e2e.stored.first_line, e2e.disk
     );
+    println!("MEASURE flood inside the daemon: {}", e2e.diagnosis);
 
     // Spec §1.5 M-08, §10.3, Scenario H.
     if !e2e.complete {
@@ -787,25 +788,29 @@ fn step_times(steps: &mut [Duration]) -> String {
 /// is due), and reports its size beside the chunk files and how long its steps take. Also
 /// returns the slowest step.
 fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration)> {
-    let mut steps: Vec<Duration> = Vec::new();
-    let mut checkpoints: Vec<Duration> = Vec::new();
+    // What the stage's commits left in the write-ahead log: SQLite checkpoints it inside a
+    // commit every thousand frames; the daemon's idle store thread checkpoints it in steps of
+    // its own while a session prints. Not part of the indexing's steps.
+    let left = store.wal_frames()?;
+    let started = Instant::now();
+    store.checkpoint_if_due()?;
+    let flood_checkpoint = started.elapsed();
+    let (mut indexing, mut checkpoints) = (Vec::new(), Vec::new());
     let started = Instant::now();
     loop {
         let step = Instant::now();
         if store.checkpoint_if_due()? {
             checkpoints.push(step.elapsed());
-            steps.push(step.elapsed());
             continue;
         }
         let step = Instant::now();
         let more = store.index_output(IndexLimits::DEFAULT)?;
-        steps.push(step.elapsed());
+        indexing.push(step.elapsed());
         if !more {
             // The checkpoint of what the last steps wrote, when one is due.
             let step = Instant::now();
             if store.checkpoint_if_due()? {
                 checkpoints.push(step.elapsed());
-                steps.push(step.elapsed());
             }
             break;
         }
@@ -814,21 +819,24 @@ fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration)> {
     let chunks = store.output_disk_bytes(None)?;
     let disk = store.search_index_disk_bytes()?;
     let counted = store.search_index_bytes()?;
-    let count = steps.len();
+    let mut steps: Vec<Duration> = indexing.iter().chain(&checkpoints).copied().collect();
     let all = step_times(&mut steps);
     let slowest = percentile(&steps, 1.0);
-    let checkpointed = checkpoints.len();
-    let checkpoint_times = step_times(&mut checkpoints);
+    let (count, checkpointed) = (indexing.len(), checkpoints.len());
     Ok((
         format!(
-            "search index {:.1} MB on disk ({:.1} % of {:.1} MB of chunk files), counted at \
-             {:.1} MB, built at {:.1} MB/s in {count} steps ({all}), {checkpointed} of them \
-             checkpoints ({checkpoint_times})",
+            "the stage left {left} frames in the write-ahead log, checkpointed in {:.1} ms; \
+             search index {:.1} MB on disk ({:.1} % of {:.1} MB of chunk files), counted at \
+             {:.1} MB, built at {:.1} MB/s in idle steps ({all}): {count} of indexing ({}), \
+             {checkpointed} checkpoints ({})",
+            flood_checkpoint.as_secs_f64() * 1e3,
             disk as f64 / MB,
             disk as f64 * 100. / chunks.max(1) as f64,
             chunks as f64 / MB,
             counted as f64 / MB,
             chunks as f64 / MB / built.as_secs_f64().max(1e-9),
+            step_times(&mut indexing),
+            step_times(&mut checkpoints),
         ),
         slowest,
     ))
@@ -1032,6 +1040,46 @@ struct EndToEnd {
     disk: u64,
     memory_before: u64,
     memory_peak: u64,
+    /// How the flood went inside the daemon ([`diagnose`]).
+    diagnosis: String,
+}
+
+/// How the end-to-end flood went inside the daemon: how often and by how much the client saw
+/// the run grow (each growth is a commit the daemon planned), the chunk files the store holds
+/// afterwards, and the daemon's warnings and errors.
+fn diagnose(harness: &DaemonHarness, progress: &[(Instant, u64)]) -> anyhow::Result<String> {
+    let mut gaps: Vec<Duration> = progress.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    let mut grown: Vec<u64> = progress.windows(2).map(|w| w[1].1 - w[0].1).collect();
+    grown.sort_unstable();
+    let median_grown = grown.get(grown.len() / 2).copied().unwrap_or_default();
+    let db = store_root(harness).join("db").join("console.db");
+    let conn = console_store::rusqlite::Connection::open_with_flags(
+        &db,
+        console_store::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (chunks, mean_len, largest): (i64, f64, i64) = conn.query_row(
+        "SELECT count(*), coalesce(avg(file_len), 0), coalesce(max(file_len), 0) \
+         FROM output_chunks",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let log = harness.log();
+    let warnings: Vec<&str> =
+        log.lines().filter(|line| line.contains("WARN") || line.contains("ERROR")).collect();
+    let mut text = format!(
+        "{} growths seen (gaps {}; median {median_grown} lines each); {chunks} chunk files, {:.0} \
+         KB on average, the largest {:.0} KB; {} warnings or errors in the daemon log",
+        progress.len(),
+        step_times(&mut gaps),
+        mean_len / 1e3,
+        largest as f64 / 1e3,
+        warnings.len()
+    );
+    for line in warnings.iter().take(12) {
+        text.push_str("\n  ");
+        text.push_str(line);
+    }
+    Ok(text)
 }
 
 impl EndToEnd {
@@ -1204,7 +1252,10 @@ fn run_end_to_end(harness: &mut DaemonHarness, seeded: &Seeded) -> anyhow::Resul
     let store = Store::open(&store_root(harness)).context("open the store after the daemon")?;
     let stored = store.output_size(source)?;
     let disk = store.output_disk_bytes(Some(seeded.flood_document))?;
+    drop(store);
+    let diagnosis = diagnose(harness, &progress)?;
     Ok(EndToEnd {
+        diagnosis,
         idle,
         busy,
         progress,

@@ -48,9 +48,11 @@ const BACKUPS_DIR: &str = "backups";
 /// How many ids [`RecoveryReport::missing_sample`] holds at most.
 const MISSING_SAMPLE: usize = 16;
 /// Frames of the write-ahead log at which [`Store::checkpoint_if_due`] checkpoints
-/// *(tunable)*: about 512 KiB of pages. Idle indexing writes the log without waiting for the
-/// disk, so the checkpoint after it flushes up to that much of the log and of the database.
-pub(crate) const CHECKPOINT_FRAMES: u64 = 128;
+/// *(tunable)*: about 128 KiB of pages. A checkpoint writes each page it copies to its place in
+/// the database file and flushes the file, so its cost grows with the pages it copies (about
+/// 0.4 ms a page on the reference builder's volume, M2-14), and idle indexing writes the log
+/// without waiting for the disk, so the checkpoint after it flushes the log too.
+pub(crate) const CHECKPOINT_FRAMES: u64 = 32;
 
 /// The directories of a store, all absolute and long-path safe.
 #[derive(Debug)]
@@ -592,7 +594,7 @@ impl Store {
         }
     }
 
-    /// Checkpoints the write-ahead log when it holds `CHECKPOINT_FRAMES` (128) frames or more
+    /// Checkpoints the write-ahead log when it holds `CHECKPOINT_FRAMES` (32) frames or more
     /// that are not in the database file yet: copies them there, flushes it, and lets the next
     /// commit start the log again (`PRAGMA wal_checkpoint(PASSIVE)`). Returns whether it did.
     ///

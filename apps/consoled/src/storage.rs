@@ -38,8 +38,10 @@
 //! write-ahead log once it holds enough frames (`console_store::Store::checkpoint_if_due`), a
 //! merge of the search index's segments, or indexing output for search
 //! (`console_store::Store::index_output`, `IndexLimits::DEFAULT`): a job that arrives meanwhile
-//! waits for one step at most. Upkeep pauses for [`INDEX_PAUSE`] after output is written or
-//! published, so that output is never slowed by it (spec §1.5 M-08); indexing stops for good
+//! waits for one step at most. Indexing pauses for [`INDEX_PAUSE`] after output is written or
+//! published, so that output is never slowed by it (spec §1.5 M-08); a checkpoint does not, so
+//! that the log stays small while a session prints (SQLite would otherwise checkpoint it, a
+//! thousand frames at a time, inside one of the output's commits). Indexing stops for good
 //! after a step fails (searches stay exact, reading what is not indexed). The index counts
 //! against the total disk budget up to its share: a step that takes the store past it is
 //! followed by a transaction that removes the oldest output, reported as after a commit.
@@ -329,7 +331,7 @@ fn flush_thread(jobs: &std::sync::mpsc::Receiver<FlushJob>) {
     }
 }
 
-/// How long upkeep waits after output was last written or published *(tunable)*: while a
+/// How long indexing waits after output was last written or published *(tunable)*: while a
 /// session prints, the store thread is its output's (spec §1.5 M-08).
 pub const INDEX_PAUSE: Duration = Duration::from_millis(250);
 
@@ -351,8 +353,10 @@ struct Upkeep {
 
 /// What the thread does while no job waits.
 enum Idle {
-    /// Take a step of upkeep.
-    Work,
+    /// Checkpoint the write-ahead log if it holds enough frames.
+    Checkpoint,
+    /// Take a step of indexing.
+    Index,
     /// Wait for a job, at most this long.
     Wait(Duration),
     /// Wait for a job.
@@ -360,13 +364,19 @@ enum Idle {
 }
 
 impl Upkeep {
+    /// A checkpoint does not wait for the pause after output: it keeps the log small while a
+    /// session prints, where SQLite would otherwise checkpoint a thousand frames inside one of
+    /// its commits. Indexing waits for the pause.
     fn idle(&self, now: Instant) -> Idle {
-        if !self.checkpoint && !(self.waiting && !self.stopped) {
+        if self.checkpoint {
+            return Idle::Checkpoint;
+        }
+        if !self.waiting || self.stopped {
             return Idle::Sleep;
         }
         match self.last_output.map(|at| now.saturating_duration_since(at)) {
             Some(since) if since < INDEX_PAUSE => Idle::Wait(INDEX_PAUSE - since),
-            _ => Idle::Work,
+            _ => Idle::Index,
         }
     }
 }
@@ -500,8 +510,14 @@ impl StoreThread<'_> {
                 Err(TryRecvError::Disconnected) => return Ok(()),
                 Err(TryRecvError::Empty) => {
                     let limit = match self.upkeep.idle(Instant::now()) {
-                        Idle::Work => {
-                            self.upkeep_step()?;
+                        Idle::Checkpoint => {
+                            if !self.store.checkpoint_if_due()? {
+                                self.upkeep.checkpoint = false;
+                            }
+                            continue;
+                        }
+                        Idle::Index => {
+                            self.index_step()?;
                             continue;
                         }
                         Idle::Wait(limit) if timer.is_some() => Some(limit),
@@ -712,17 +728,8 @@ impl StoreThread<'_> {
         Ok(())
     }
 
-    /// One step of upkeep while no job waits (module documentation).
-    fn upkeep_step(&mut self) -> Result<(), StoreError> {
-        if self.upkeep.checkpoint {
-            if self.store.checkpoint_if_due()? {
-                return Ok(());
-            }
-            self.upkeep.checkpoint = false;
-        }
-        if !self.upkeep.waiting || self.upkeep.stopped {
-            return Ok(());
-        }
+    /// One step of indexing while no job waits (module documentation).
+    fn index_step(&mut self) -> Result<(), StoreError> {
         match self.store.index_output(IndexLimits::DEFAULT) {
             Ok(more) => {
                 self.upkeep.waiting = more;
