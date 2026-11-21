@@ -503,38 +503,79 @@ enum Escape {
 /// How many shown bytes [`Shown`] keeps.
 const SHOWN_TAIL: usize = 32;
 
+/// Whether `byte`, outside an escape sequence, is shown text: a printable character (or a byte
+/// of one), a line break, a tab, a backspace.
+fn is_shown(byte: u8) -> bool {
+    matches!(byte, 0x08..=0x0a | 0x0d | 0x20..=0x7e | 0x80..=0xff)
+}
+
 impl Shown {
     /// Takes the next bytes of the stream; whether any of them is shown text (a printable
     /// character, a line break, a tab, a backspace).
+    ///
+    /// Text between escape sequences is taken a run at a time (every byte of output passes
+    /// here): the run's shown bytes are counted, and its last ones join the tail. Escape
+    /// sequences go byte by byte.
     fn feed(&mut self, bytes: &[u8]) -> bool {
         let mut shown = false;
-        for &byte in bytes {
-            self.state = match (self.state, byte) {
-                (Escape::Ground, 0x1b) => Escape::Esc,
-                (Escape::Ground, 0x08..=0x0a | 0x0d | 0x20..=0x7e | 0x80..=0xff) => {
-                    shown = true;
-                    self.count += 1;
-                    self.tail.push_back(byte);
-                    if self.tail.len() > SHOWN_TAIL {
-                        self.tail.pop_front();
-                    }
-                    Escape::Ground
+        let mut at = 0;
+        while at < bytes.len() {
+            if self.state == Escape::Ground {
+                let end = bytes[at..]
+                    .iter()
+                    .position(|&byte| byte == 0x1b)
+                    .map_or(bytes.len(), |n| at + n);
+                shown |= self.take_text(&bytes[at..end]);
+                if end < bytes.len() {
+                    self.state = Escape::Esc;
+                    at = end + 1;
+                } else {
+                    at = end;
                 }
-                (Escape::Ground, _) => Escape::Ground,
-                (Escape::Esc, b'[') => Escape::Csi,
-                (Escape::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Escape::Text,
-                (Escape::Esc | Escape::Intermediate, 0x20..=0x2f) => Escape::Intermediate,
-                (Escape::Esc | Escape::Intermediate, _) => Escape::Ground,
-                (Escape::Csi, 0x40..=0x7e) => Escape::Ground,
-                (Escape::Csi, _) => Escape::Csi,
-                (Escape::Text, 0x07) => Escape::Ground,
-                (Escape::Text, 0x1b) => Escape::TextEsc,
-                (Escape::Text, _) => Escape::Text,
-                (Escape::TextEsc, b'\\') => Escape::Ground,
-                (Escape::TextEsc, _) => Escape::Text,
-            };
+                continue;
+            }
+            self.state = Self::step(self.state, bytes[at]);
+            at += 1;
         }
         shown
+    }
+
+    /// A run of bytes outside escape sequences, without ESC: whether any of them is shown.
+    fn take_text(&mut self, run: &[u8]) -> bool {
+        let count = run.iter().filter(|&&byte| is_shown(byte)).count();
+        if count == 0 {
+            return false;
+        }
+        self.count += count as u64;
+        // The run's last shown bytes, at most a tail's worth, in order.
+        let mut last: Vec<u8> =
+            run.iter().rev().copied().filter(|&byte| is_shown(byte)).take(SHOWN_TAIL).collect();
+        last.reverse();
+        self.tail.extend(last);
+        while self.tail.len() > SHOWN_TAIL {
+            self.tail.pop_front();
+        }
+        true
+    }
+
+    /// The state after `byte` inside an escape sequence (not [`Escape::Ground`], which
+    /// [`Shown::feed`] takes a run at a time).
+    fn step(state: Escape, byte: u8) -> Escape {
+        match (state, byte) {
+            (Escape::Ground, 0x1b) => Escape::Esc,
+            (Escape::Ground, _) => Escape::Ground,
+            (Escape::Esc, b'[') => Escape::Csi,
+            (Escape::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Escape::Text,
+            (Escape::Esc | Escape::Intermediate, 0x20..=0x2f) => Escape::Intermediate,
+            (Escape::Esc | Escape::Intermediate, _) => Escape::Ground,
+            (Escape::Csi, 0x40..=0x7e) => Escape::Ground,
+            (Escape::Csi, _) => Escape::Csi,
+            (Escape::Text, 0x07) => Escape::Ground,
+            (Escape::Text, 0x1b) => Escape::TextEsc,
+            (Escape::Text, _) => Escape::Text,
+            (Escape::TextEsc, b'\\') => Escape::Ground,
+            (Escape::TextEsc, _) => Escape::Text,
+        }
     }
 
     /// Whether the last shown bytes are `text`, blanks at the end of either aside (the console

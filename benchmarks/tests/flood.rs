@@ -629,7 +629,108 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
             kernel_bytes / MB / best.as_secs_f64()
         ));
     }
+    let (mut engine, mut daemon) = (Duration::MAX, Duration::MAX);
+    for _ in 0..2 {
+        let (engine_time, daemon_time) = stage_engine(captured)?;
+        (engine, daemon) = (engine.min(engine_time), daemon.min(daemon_time));
+    }
+    report.push_str(&format!(
+        " the session host's engine {:.1} MB/s; the daemon's decoding of its frames {:.1} MB/s",
+        kernel_bytes / MB / engine.as_secs_f64(),
+        kernel_bytes / MB / daemon.as_secs_f64()
+    ));
     Ok(report)
+}
+
+/// The session host's engine itself (`console_session::Engine`, the libghostty-vt screen) on
+/// one thread, fed `captured` 64 KiB at a time as the host feeds it, with a daemon's link in
+/// memory that acknowledges every reliable message and returns its credit at once
+/// (`consoled::hosts::Link`, as the engine's tests drive it). Returns the engine's time
+/// (scanner, emulator, logical lines, wire encoding, framing, budget and credit) and the
+/// daemon's (each frame decoded as its reader decodes it, then `Link::receive`, which turns its
+/// lines into the domain's types).
+fn stage_engine(captured: &[u8]) -> anyhow::Result<(Duration, Duration)> {
+    use bytes::BytesMut;
+    use console_protocol::common::codec;
+    use console_protocol::frame::HEADER_LEN;
+    use console_protocol::host::pb as host_pb;
+    use console_session::{Action, Engine};
+    use consoled::hosts::Link;
+    use prost::Message as _;
+
+    type HostEngine = Engine<console_terminal::DefaultScreen>;
+
+    /// Moves every frame of the engine to the daemon's link and every answer back until
+    /// neither has anything left; returns the daemon's share of the time.
+    fn pump(engine: &mut HostEngine, link: &mut Link) -> anyhow::Result<Duration> {
+        let at = Timestamp(1);
+        let mut daemon = Duration::ZERO;
+        loop {
+            let mut moved = false;
+            while let Some(frame) = engine.poll_message() {
+                moved = true;
+                let started = Instant::now();
+                let mut buf = BytesMut::from(&frame[..]);
+                let message = codec()
+                    .decode::<host_pb::HostMessage>(&mut buf)?
+                    .context("a frame of the engine is whole")?;
+                let event = link.receive(message, (frame.len() - HEADER_LEN) as u64)?;
+                daemon += started.elapsed();
+                match event {
+                    Some(FromHost::Status(_)) => link.resume(0)?,
+                    Some(FromHost::Event { seq, credit, .. }) => {
+                        link.ack(seq)?;
+                        link.consumed(credit);
+                    }
+                    _ => {}
+                }
+            }
+            while let Some(message) = link.poll_message() {
+                moved = true;
+                let len = message.encoded_len() as u64;
+                engine.receive(message, len, at)?;
+            }
+            if !moved {
+                return Ok(daemon);
+            }
+        }
+    }
+
+    let channel = Channel::new("f-m08-engine")?;
+    let kernel_session = KernelSessionId::new();
+    let mut engine: HostEngine = Engine::new(kernel_session, channel.clone(), "m08");
+    let mut link = Link::new(DaemonIdentity::new("m08", channel), Some(kernel_session));
+    let hello = engine.hello();
+    let len = (hello.len() - HEADER_LEN) as u64;
+    let mut buf = BytesMut::from(&hello[..]);
+    let hello = codec().decode::<host_pb::HostMessage>(&mut buf)?.context("the hello")?;
+    link.receive(hello, len)?;
+    engine.hello_answered(link.poll_message().context("the daemon's answer")?)?;
+    pump(&mut engine, &mut link)?;
+    let launch = role_launch("flood", 0)?;
+    let size = TerminalSize::new(80, 24)?;
+    link.command(&HostCommand::Launch { launch, size, raw_run: Some(RunId::new()) })?;
+    pump(&mut engine, &mut link)?;
+    while let Some(action) = engine.poll_action() {
+        if let Action::Spawn { .. } = action {
+            engine.spawned(Timestamp(1), None);
+        }
+    }
+    pump(&mut engine, &mut link)?;
+    let mut daemon = Duration::ZERO;
+    let started = Instant::now();
+    for chunk in captured.chunks(64 * 1024) {
+        let mut offset = 0;
+        while offset < chunk.len() {
+            ensure!(engine.wants_pty_output(), "the engine takes no output with nothing unsent");
+            offset += engine.pty_output(&chunk[offset..], Timestamp(2));
+            engine.tick(Duration::from_secs(1));
+            while engine.poll_action().is_some() {}
+            daemon += pump(&mut engine, &mut link)?;
+        }
+    }
+    let elapsed = started.elapsed();
+    Ok((elapsed.saturating_sub(daemon), daemon))
 }
 
 // ---------------------------------------------------------------------------------------------
