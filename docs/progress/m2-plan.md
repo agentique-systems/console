@@ -52,6 +52,8 @@ F-020 budgets/pruning/memory model, F-022 SSH and untrusted output; F-013 upgrad
 | M2-09 | M1 carry-overs: flaky serving test, §12.4 elevation check, macOS libsqlite3 cross-check, DECBKM | sonnet | — | lead |
 | M2-11 | Output flood to 50 MB/s (M-08) without weakening durability: credit apart from acknowledgement, append in place, host-side speed | opus | M2-06 | yes |
 | M2-12 | C-2.2 end to end: OSC 52 clipboard (host → daemon decision → GUI prompt and write), 2.2 keys never to older hosts, GUI fills `shifted`/`windows_vk` | opus | M2-01, M2-03 | yes |
+| M2-13 | Git Bash Prompt level: no `[200~` after a resize, a redrawn prompt is no output cell (found by M2-03's desktop runs) | opus | — | lead |
+| M2-14 | Store follow-ups: bounded index steps (slowest 143 ms), M-08 toward 50 MB/s (I/O thread, ADR-114 step 3) | opus | M2-05, M2-11 | yes |
 | M2-10 | Exit: Scenarios H, L, M, O, R; realistic workflow across GUI and daemon restarts; P0 checklist; exit report | sonnet | all | lead |
 
 ```
