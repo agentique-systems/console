@@ -265,6 +265,10 @@ pub struct RootView {
     /// The notebook panes of the shown view.
     panes: BTreeMap<PaneId, PaneSlot>,
     next_tag: u32,
+    /// The window's own focus, on an element of no size: it has the keyboard when nothing else
+    /// does (no view, an empty view, the focused pane gone), so that keys still reach the
+    /// window's commands (spec §8.5 "Everything works from the keyboard").
+    focus: FocusHandle,
     sidebar_focus: FocusHandle,
     /// The sidebar entry under the keyboard cursor.
     sidebar_cursor: Option<SidebarItem>,
@@ -371,6 +375,7 @@ impl RootView {
             instance: None,
             panes: BTreeMap::new(),
             next_tag: 1,
+            focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             sidebar_cursor: None,
             dialog_focus: cx.focus_handle(),
@@ -686,15 +691,21 @@ impl RootView {
             .collect();
         let mut requests = Vec::new();
         let mut released = Vec::new();
+        // The keyboard focus is lost with a pane that goes, or there is none yet.
+        let mut lost = window.focused(cx).is_none();
         for pane in gone {
             if let Some(slot) = self.panes.remove(&pane) {
                 let notebook = slot.entity.read(cx);
+                lost |= notebook.contains_focus(window, cx);
                 requests.extend(notebook.closing_requests());
                 released.extend(notebook.document_id());
             }
         }
         let Some(view) = view else {
             self.send(requests);
+            if lost {
+                window.focus(&self.focus, cx);
+            }
             return;
         };
 
@@ -757,6 +768,10 @@ impl RootView {
             });
         }
         self.send(requests);
+        if lost && self.workbench.focused_pane(view).is_none() {
+            // An empty view: the window keeps the keyboard.
+            window.focus(&self.focus, cx);
+        }
         self.sync_focus(view, window, cx);
     }
 
@@ -1435,21 +1450,22 @@ impl RootView {
         self.focus_pane(view, window, cx);
     }
 
-    /// Gives the keyboard focus back after a dialog: to where it was, else to the shown view's
-    /// focused pane.
+    /// Gives the keyboard focus back after a dialog or the palette: to where it was, else to
+    /// the shown view's focused pane, else to the window itself.
     fn return_focus(
         &mut self,
         returns_to: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match returns_to {
-            Some(focus) => window.focus(&focus, cx),
-            None => {
-                if let Some(view) = self.workbench.active_view() {
-                    self.focus_pane(view, window, cx);
-                }
-            }
+        let pane = self
+            .workbench
+            .active_view()
+            .filter(|view| self.workbench.focused_pane(*view).is_some());
+        match (returns_to, pane) {
+            (Some(focus), _) => window.focus(&focus, cx),
+            (None, Some(view)) => self.focus_pane(view, window, cx),
+            (None, None) => window.focus(&self.focus, cx),
         }
     }
 
@@ -2624,6 +2640,8 @@ impl Render for RootView {
                 MouseButton::Left,
                 cx.listener(|root, _, window, cx| root.end_drag(window, cx)),
             )
+            // The window's own focus: of no size, so that no click lands on it.
+            .child(div().id("console.root.focus").track_focus(&self.focus))
             .child(div().flex().flex_1().min_h_0().child(sidebar).child(content))
             .child(status)
             .children(toast)

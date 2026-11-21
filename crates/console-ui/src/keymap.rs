@@ -223,7 +223,7 @@ pub fn load(path: &Path) -> Loaded {
     };
     let names: Vec<&'static str> =
         commands::commands().iter().map(commands::Command::name).collect();
-    let known = |name: &str| names.iter().any(|known| *known == name);
+    let known = |name: &str| names.contains(&name);
     let (keymap, problems) = parse(&text, platform_name(), &known);
     Loaded { keymap, problems }
 }

@@ -103,7 +103,7 @@ pub const PASTE_KEYS: &[&str] = &["ctrl-shift-v", "shift-insert"];
 /// them as a command instead ([`crate::commands`]), where the keymap file can change them.
 pub fn init(cx: &mut App) {
     let context = Some(KEY_CONTEXT);
-    cx.bind_keys(PASTE_KEYS.iter().map(|keys| KeyBinding::new(*keys, Paste, context)));
+    cx.bind_keys(PASTE_KEYS.iter().map(|keys| KeyBinding::new(keys, Paste, context)));
 }
 
 /// What a live cell's capture tells its owner.
