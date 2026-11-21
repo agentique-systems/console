@@ -160,7 +160,9 @@ moves 21–24 MB/s at 256 KB commits and 51–53 MB/s at 1 MiB ones. The store i
 limits M-08. The session host is: 45–48 MB/s through the host stage, of which its own work on
 one thread (emulator, logical lines, wire encoding) would allow 74–78 MB/s. End to end the flood
 reached 33.2 MB/s on a volume that was not slow (quarters 39.9, 32.6, 24.7, 40.9; the third is
-where retention starts removing chunk files). On new builders whose volume was still restored
+where retention starts removing chunk files), and 45.1 and 43.5 MB/s in the last quarters of a
+run whose volume recovered during the flood (the host stage alone: 48.9). On new builders whose
+volume was still restored
 lazily from its image, chunk-file flushes of 1 MB took 150–900 ms and the flood fell to 4 MB/s,
 whatever the code did: M-08 needs a reference builder whose volume is not restored lazily.
 

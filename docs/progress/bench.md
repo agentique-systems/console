@@ -266,6 +266,7 @@ and that FTS5's automerge is off.
 | 20261121-112055-d39f (8d995d6), flood first | 162.8 | 48.2 | 121.6 / 84.7 / 76.0 | 2.2 † | 53.4 | 80.2 | 4.0 † |
 | 20261121-114048-8857 (466b27c), flood first | 164.5 | 45.5 | 118.7 / 83.4 / 73.9 | 12.4 † | 3.6 † | 7.8 † | 33.2 |
 | 20261121-115735-648f (000d00f) | 160.5 | 44.9 | 102.6 / 70.9 / 63.8 | 9.0 † | 3.1 † | 5.1 † | 4.6 † |
+| 20261121-124745-fc64 (2fd21d7) | 168.7 | 48.9 | 125.1 / 86.0 / 76.7 | 1.6 † | 4.1 † | 5.1 † | 13.3: quarters 4.8 †, 20.4 †, 45.1, 43.5 |
 
 † The builder's volume was slow then: chunk-file flushes of about 1 MB took 150–900 ms (the
 daemon's slow-commit reports: `flush_ms` up to 913, `commit_ms` up to 1,018), so the store ran at
@@ -285,12 +286,14 @@ Where the time goes, on a volume that was not slow:
   stage's time, about 40 % of it, is the
   pipeline around that work: the pseudoterminal's reader thread (the pseudoterminal alone gives
   160–170 MB/s), framing and the IPC write, and the daemon side's decode.
-* **End to end** (run 8857, the flood first, before the volume slowed): 33.2 MB/s (quarters
-  39.9, 32.6, 24.7, 40.9); the client saw a commit every 15.5 ms (p50) of about 590 KB, steps ran
+* **End to end**: run 8857 (the flood first, before the volume slowed) 33.2 MB/s (quarters
+  39.9, 32.6, 24.7, 40.9): the client saw a commit every 15.5 ms (p50) of about 590 KB, steps ran
   ahead of the flush thread (10,051 in the first 5 s), and 10 commits took 100–163 ms, most of
   that in committing (the log's flush and SQLite's checkpoint); the third quarter is where
-  retention starts removing chunk files. The quarters without those reach 40–41 MB/s, close to
-  the host stage.
+  retention starts removing chunk files. Run fc64, with the final code, began on a slow volume
+  that recovered during the flood: its last two quarters ran at 45.1 and 43.5 MB/s, with the
+  host stage at 48.9 MB/s alone. With a volume that is not slow the flood runs at 40–45 MB/s,
+  close to what the session host gives; M-08's 50 MB/s needs a faster session host.
 * **Live cell** during the flood: p95 0.29–0.85 ms against 0.28–0.45 ms idle (all runs).
 
 ## Noise and gating
