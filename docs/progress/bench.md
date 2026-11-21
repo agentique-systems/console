@@ -341,6 +341,8 @@ profile, root volume (no scratch volume yet).
 |---|---:|---:|---:|---:|---|---:|
 | 20261121-162117-be67 (c1fd208) | 43.7 MB/s | 5,644 of 5,875 ms (22.0 ms/MB) | 1.04 cores | – | 114.9 / 80.9 / 70.9 MB/s | – |
 | 20261121-163901-7fdc (fae66d7) | 45.2 MB/s | 5,433 of 5,675 ms (21.2 ms/MB) | 1.03 cores | 49.9 MB/s | 112.6 / 77.9 / 69.5 MB/s | 255 MB/s |
+| 20261121-170958-8191 (72a14da = 5d513c6 + docs), scratch volume | 62.8 MB/s | 3,865 of 4,085 ms (15.1 ms/MB) | 1.01 cores | 79.8 MB/s | 123.9 / 111.1 / 107.2 MB/s; with the engine's scanning and framing 95.2 | 272 MB/s |
+| 20261121-172655-5baf (cd1c433), scratch volume | 62.4 MB/s | 3,904 of 4,118 ms (15.2 ms/MB) | 1.04 cores | 86.7 MB/s | 122.7 / 112.9 / 110.5 MB/s; with the engine's scanning and framing 104.1 | 271 MB/s |
 
 * **The loop thread is saturated by the engine**, not by I/O: over the stage it spent 96 % of
   its time feeding the engine, under 4 % waiting for chunks, the daemon, or room in the
@@ -356,13 +358,30 @@ profile, root volume (no scratch volume yet).
   machine with a deque push and pop on every byte of output; it now takes the text between
   escape sequences a run at a time (property test against the per-byte rules): feeding 22.0 →
   21.2 ms/MB, host stage 43.7 → 45.2 MB/s.
-* **Step 2 (5d513c6, not measured yet): plain lines straight to their wire form** (printable
-  ASCII, one cell per byte, one segment: the text is moved, not copied through the domain's
-  types twice; property test that the result equals the general path's). The next run also
-  times the emulator and lines with the engine's scanning and framing, to place the rest of
-  the gap.
-* The end-to-end flood of both runs met the slow root volume (23.0 MB/s with a 4.8 s stall;
-  4.6 MB/s, not finished in 90 s): it waits for `--scratch-volume`.
+* **Step 2 (5d513c6): plain lines straight to their wire form** (printable ASCII, one cell per
+  byte, one segment: the text is moved, not copied through the domain's types and back;
+  property test that the result equals the general path's). The detour through `LogicalLine`
+  (sanitizing and counting each line's characters, validating it, several allocations and two
+  copies of its text) cost about 6 ms/MB: feeding 21.2 → 15.1 ms/MB, the engine alone 49.9 →
+  79.8 MB/s, the host stage 45.2 → 62.8 MB/s. Scanning and framing as the engine does cost
+  1.2 ms/MB over the lines' plain encoding (95.2 against 107.2 MB/s).
+* The end-to-end flood of runs be67 and 7fdc met the slow root volume (23.0 MB/s with a 4.8 s
+  stall; 4.6 MB/s, not finished in 90 s). Run 8191, the first on a scratch volume
+  (`S:\<run>`): **51.4 MB/s** (quarters 50.8, 54.2, 51.4, 49.5), commits every 17.6 ms (p50,
+  slowest 61 ms), no warning in the daemon's log, the daemon 0.50 cores, its working set 14 →
+  24 MiB, the live cell p95 0.27 ms idle and 0.91 ms during the flood.
+* **Step 3 (cd1c433): each line encoded once.** Lines are encoded into their message's buffer
+  as they join it and the `output` frame is built around them (`host::output_frame`, byte for
+  byte the codec's frame, property test), instead of prost measuring every line three more
+  times with the whole message: the engine alone 79.8 → 86.7 MB/s, the framed pass 95.2 →
+  104.1; the host stage unchanged (62.4, within noise). End to end (5baf) **52.9 MB/s**
+  (quarters 52.7, 54.3, 53.1, 51.5).
+* **What bounds the end-to-end flood now: the daemon's output credit.** The flood's own session
+  host (counters printed by the flood since cd1c433) fed its engine 72 % of the 18.9 s and
+  waited for the daemon 26 % (5,267 waits, 5.0 s): the 1 MB window (spec §10.3) returns 256 KB
+  at a time once the store thread has written those lines (ADR-114), about 19 ms after they
+  were sent. More end-to-end headroom needs that round trip shorter (the store thread's order
+  of work) or the window or write size changed; the host has about a quarter to spare.
 
 ## Noise and gating
 
