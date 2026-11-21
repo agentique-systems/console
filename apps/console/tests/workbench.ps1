@@ -972,7 +972,9 @@ public static class Probe {
     $collapsed = if ($cell) { WaitFor { $e = Within (PaneById $floodPane).Element "console.cell.$cell.collapsed"; if ($e) { $e } } 10 }
   }
   Check 'H' 'Ctrl+Home: the collapsed cell says how many lines are hidden' ($null -ne $collapsed) "$(if ($collapsed) { $collapsed.Current.Name })"
-  $text = OutputText
+  # The head's lines are fetched once they are in the window.
+  $text = WaitFor { $t = OutputText; if ($t -match '(?m)^flood \d{11} ') { $t } } 15
+  if ($null -eq $text) { $text = OutputText }
   if ($FloodMb -gt 500) {
     Check 'H' 'and shows "earlier output removed" above its head (surface budget)' ($text -match 'earlier output removed') "$($text.Length) characters of output text"
   } else {
