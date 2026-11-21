@@ -732,14 +732,20 @@ fn stage_engine(captured: &[u8]) -> anyhow::Result<(Duration, Duration)> {
                     .decode::<host_pb::HostMessage>(&mut buf)?
                     .context("a frame of the engine is whole")?;
                 let event = link.receive(message, (frame.len() - HEADER_LEN) as u64)?;
+                let (status, acked) = match &event {
+                    Some(FromHost::Status(_)) => (true, None),
+                    Some(FromHost::Event { seq, credit, .. }) => (false, Some((*seq, *credit))),
+                    _ => (false, None),
+                };
+                // The daemon is done with the message's lines (dropping them is its work too).
+                drop(event);
                 daemon += started.elapsed();
-                match event {
-                    Some(FromHost::Status(_)) => link.resume(0)?,
-                    Some(FromHost::Event { seq, credit, .. }) => {
-                        link.ack(seq)?;
-                        link.consumed(credit);
-                    }
-                    _ => {}
+                if status {
+                    link.resume(0)?;
+                }
+                if let Some((seq, credit)) = acked {
+                    link.ack(seq)?;
+                    link.consumed(credit);
                 }
             }
             while let Some(message) = link.poll_message() {

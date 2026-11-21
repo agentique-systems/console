@@ -329,6 +329,41 @@ idle checkpoints up to 6.8 and 12.7 s):
   did not finish in 90 s on its slow volume. M-08 is still limited by the session host, and its
   measurement by the volume (follow-up: an empty data volume for the flood).
 
+### M2-16: where the session host's time goes
+
+Measured with the host's timing counters (`console-host` feature `profile`, `src/profile.rs`,
+off in shipped builds) and two new one-thread passes of the host-side stage: the real engine
+(`console_session::Engine` fed the captured output, a daemon `Link` in memory that acknowledges
+at once) and the daemon's decoding of its frames. Windows c7i.2xlarge, exclusive, `bench`
+profile, root volume (no scratch volume yet).
+
+| Run (commit) | host stage | loop feeding the engine | host CPU | engine alone, one thread | its parts alone: emulator / + lines / + encoding | daemon's decoding |
+|---|---:|---:|---:|---:|---|---:|
+| 20261121-162117-be67 (c1fd208) | 43.7 MB/s | 5,644 of 5,875 ms (22.0 ms/MB) | 1.04 cores | – | 114.9 / 80.9 / 70.9 MB/s | – |
+| 20261121-163901-7fdc (fae66d7) | 45.2 MB/s | 5,433 of 5,675 ms (21.2 ms/MB) | 1.03 cores | 49.9 MB/s | 112.6 / 77.9 / 69.5 MB/s | 255 MB/s |
+
+* **The loop thread is saturated by the engine**, not by I/O: over the stage it spent 96 % of
+  its time feeding the engine, under 4 % waiting for chunks, the daemon, or room in the
+  writer's queue (4,966, 17,747, and 2,933 waits; 37, 129, and 60 ms). The pseudoterminal is
+  not the limit: the reader spent 92 ms reading and 5,795 ms waiting to hand chunks over (4,964
+  reads of 51 KiB on average, 3,907 of them full 64 KiB). Frames averaged 31.4 KiB (8,871 in
+  256 MB: one or two per 64 KiB read, the second short). Moving the connection's I/O to a
+  thread of its own would gain at most those 4 %.
+* **The engine costs more than its parts.** On one thread with nothing else running the real
+  engine moves 49.9 MB/s (20.0 ms/MB), its parts measured alone 69.5 MB/s (14.4 ms/MB). In the
+  host it costs 21.2 ms/MB, so contention with the pseudoterminal and the daemon adds little.
+* **Step 1 (fae66d7): the shown-text tracker** (Prompt level's `Shown`) ran a per-byte state
+  machine with a deque push and pop on every byte of output; it now takes the text between
+  escape sequences a run at a time (property test against the per-byte rules): feeding 22.0 →
+  21.2 ms/MB, host stage 43.7 → 45.2 MB/s.
+* **Step 2 (5d513c6, not measured yet): plain lines straight to their wire form** (printable
+  ASCII, one cell per byte, one segment: the text is moved, not copied through the domain's
+  types twice; property test that the result equals the general path's). The next run also
+  times the emulator and lines with the engine's scanning and framing, to place the rest of
+  the gap.
+* The end-to-end flood of both runs met the slow root volume (23.0 MB/s with a 4.8 s stall;
+  4.6 MB/s, not finished in 90 s): it waits for `--scratch-volume`.
+
 ## Noise and gating
 
 Three runs of the unchanged build on fresh reference instances. Spread = (max - min) / median of
