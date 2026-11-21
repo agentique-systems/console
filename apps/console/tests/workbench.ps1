@@ -632,9 +632,10 @@ for ($i = 1; $i -le $Count; $i++) {
   $gap = 0.0
   for ($i = 1; $i -lt $stamps.Count; $i++) { $gap = [Math]::Max($gap, $stamps[$i] - $stamps[$i - 1]) }
   Check 'W' 'no gap between ticks above 6 seconds (two restarts inside)' ($gap -lt 6) "largest gap $([Math]::Round($gap, 2)) s"
+  # The window's accessible text holds the rows it shows, not the whole output: the last tick
+  # is there; the whole output is checked against the daemon's copy by workbench.rs.
   $outputText = if ($loopDone) { OutputIn $loopPane $loopDone.Cell } else { $null }
-  $seen = @(([string]$outputText -split "`n") | Where-Object { $_ -match '^tick \d+ ' }).Count
-  Check 'W' "the finished cell's output holds all $ticks tick lines (UI Automation text)" ($seen -eq $ticks) "$seen lines of output text, $(([string]$outputText).Length) characters"
+  Check 'W' "the finished cell shows its last tick (UI Automation text of the rows shown)" ([string]$outputText -match "tick $ticks 200 ") "$((([string]$outputText) -split '\n').Count) rows of text"
   Shot 'w-w7-loop-done'
 
   # --- the end: nvim and the server are ended by hand, then the window closes
