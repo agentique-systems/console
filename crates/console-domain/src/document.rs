@@ -1048,31 +1048,48 @@ impl Document {
     }
 
     /// New lines were appended to an unfinished output stream (spec §7.4: "metadata deltas
-    /// tell clients when a run's line count grew"). `size` may also raise `first_line`: lines a
-    /// growing stream loses go to retention (an explicit clear removes finished output only,
-    /// spec §3.10), so `size.removed` may be left `None` (the store does not report it). The
-    /// stream otherwise keeps the reason of its last removal.
+    /// tell clients when a run's line count grew"). `size` may also raise `first_line`, with the
+    /// reason in `size.removed` (`None`: not recorded); otherwise the stream keeps the reason of
+    /// its last removal, whatever `size.removed` says (a store that does not keep reasons
+    /// reports sizes without one).
     pub fn grow_output(&mut self, source: OutputSource, size: OutputSize) -> Result<Delta> {
         self.change_output(source, |old, finished| {
-            let removed = if size.first_line > old.first_line {
-                size.removed.or(Some(OutputRemoval::Retention))
-            } else {
-                old.removed
-            };
+            let removed = if size.first_line > old.first_line { size.removed } else { old.removed };
             let size = OutputSize { removed, ..size };
             (!finished && old.can_become(&size)).then_some(size)
         })
     }
 
-    /// Removes the lines below `first_line` of a stream by retention (spec §10.3: "earlier
-    /// output removed", "output removed by retention"). The only change a finished stream allows
-    /// besides an explicit clear ([`Document::clear_output`]).
+    /// Removes the lines below `first_line` of a stream without recording why, as a daemon of
+    /// client protocol 2.2 did: the stream's reason reads as not recorded. The only change a
+    /// finished stream allows besides another removal or a clear.
     pub fn remove_output(&mut self, source: OutputSource, first_line: u64) -> Result<Delta> {
+        self.remove(source, first_line, None)
+    }
+
+    /// Removes the lines below `first_line` of a stream for `reason` (spec §10.3: retention
+    /// gives "earlier output removed" and "output removed by retention"). An explicit clear is
+    /// [`Document::clear_output`], which removes the stream's items too.
+    pub fn remove_output_by(
+        &mut self,
+        source: OutputSource,
+        first_line: u64,
+        reason: OutputRemoval,
+    ) -> Result<Delta> {
+        self.remove(source, first_line, Some(reason))
+    }
+
+    fn remove(
+        &mut self,
+        source: OutputSource,
+        first_line: u64,
+        removed: Option<OutputRemoval>,
+    ) -> Result<Delta> {
         self.change_output(source, |old, _| {
             if first_line == old.first_line {
                 return Some(*old);
             }
-            let next = OutputSize { first_line, removed: Some(OutputRemoval::Retention), ..*old };
+            let next = OutputSize { first_line, removed, ..*old };
             old.only_removes(&next).then_some(next)
         })
     }

@@ -544,7 +544,7 @@ impl Notebook {
             // Every target was checked above (finished, or sealed); the changes already made
             // must be planned whatever happens to the next one, so a refusal skips its target.
             let removed = self
-                .change_document(&mut plan, document, |doc| doc.clear_output(source, size.lines));
+                .change_document(&mut plan, document, |doc| doc.remove_output(source, size.lines));
             match removed {
                 Ok(()) => plan.write(Write::RemoveOutput(source, size.lines)),
                 Err(error) => tracing::warn!(?source, %error, "output that cannot be cleared"),

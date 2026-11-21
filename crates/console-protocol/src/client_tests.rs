@@ -658,7 +658,7 @@ fn history_queries_survive_the_wire() {
 #[test]
 fn client_and_daemon_of_this_build_agree_and_accept_their_kinds() {
     assert_eq!(negotiate(CLIENT_SUPPORTED, DAEMON_SUPPORTED), Ok(CURRENT));
-    assert_eq!(CURRENT, V2_2);
+    assert_eq!(CURRENT, V2_3);
     for kind in ACCEPTED_KINDS {
         assert!(
             accept_hello(

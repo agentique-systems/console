@@ -736,14 +736,18 @@ fn removals_say_why_and_a_growing_stream_keeps_the_reason() {
     let source = OutputSource::Run(run);
     let size = OutputSize { lines: 10, bytes: 100, longest_line_cells: 9, ..OutputSize::default() };
     d.grow_output(source, size).unwrap();
-    d.remove_output(source, 4).unwrap();
+    d.remove_output(source, 2).unwrap();
+    assert_eq!(d.run(run).unwrap().output.removed, None, "not recorded, as by a daemon of 2.2");
+    d.remove_output_by(source, 4, OutputRemoval::Retention).unwrap();
     let retained = d.run(run).unwrap().output;
     assert_eq!((retained.first_line, retained.removed), (4, Some(OutputRemoval::Retention)));
-    // The store reports sizes without a reason: growth keeps it, a raised first line is
-    // retention's.
+    // A store that keeps no reason reports sizes without one: growth keeps the reason, and a
+    // removal reported with the growth takes the reason it gives.
     d.grow_output(source, OutputSize { lines: 12, bytes: 120, first_line: 4, ..size }).unwrap();
     assert_eq!(d.run(run).unwrap().output.removed, Some(OutputRemoval::Retention));
-    d.grow_output(source, OutputSize { lines: 14, bytes: 140, first_line: 6, ..size }).unwrap();
+    let retained = Some(OutputRemoval::Retention);
+    let size = OutputSize { lines: 14, bytes: 140, first_line: 6, removed: retained, ..size };
+    d.grow_output(source, size).unwrap();
     assert_eq!(d.run(run).unwrap().output.first_line, 6);
     d.finish_run(run, RunStatus::Succeeded, Timestamp(60), cwd(), false).unwrap();
     d.clear_output(source, 14).unwrap();
