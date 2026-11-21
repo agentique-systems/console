@@ -214,7 +214,7 @@
 //! WSL features ([`WSL_FEATURES`]), the pinned WSL package, and the pinned Ubuntu 24.04 root
 //! file system in the developer cache ([`WSL_ROOTFS`], read-only for the user). Its bake needs
 //! one restart for the features: the first part ends by requesting it ([`PS_WSL_RESTART`]), and
-//! after it [`bake_wsl_finish`] checks the features, the hypervisor, and the package and
+//! after it [`bake_wsl_finish`] checks the features, the package, and the root file system and
 //! completes the image. Distributions are per Windows user, so each run's own task, as
 //! `console-runner`, unregisters what an earlier run registered and imports a fresh
 //! [`WSL_DISTRO`] into its run directory with a default user that is not root
@@ -1257,9 +1257,9 @@ Write-Output "restarted: booted $now, before $before"
 }
 
 /// The second part of the `windows-wsl` bake, after the restart that turns the WSL features on:
-/// checks that they are on, that the hypervisor runs (nested virtualization), and that the WSL
-/// package is the pinned one, then leaves the instance ready for `create-image` as the first
-/// part does for the other images.
+/// checks that they are on and that the WSL package and the root file system are the pinned
+/// ones, logs whether Windows' hypervisor started (nested virtualization), then leaves the
+/// instance ready for `create-image` as the first part does for the other images.
 pub fn bake_wsl_finish() -> String {
     fill(
         PS_WSL_FINISH,
@@ -2477,9 +2477,13 @@ foreach ($feature in @FEATURES@) {
   Write-Output "feature ${feature}: $state"
   if ($state -ne 'Enabled') { throw "the feature $feature is $state after the restart" }
 }
-$hypervisor = (Get-CimInstance -ClassName Win32_ComputerSystem).HypervisorPresent
-Write-Output "hypervisor present: $hypervisor"
-if (-not $hypervisor) { throw 'no hypervisor runs: nested virtualization is not enabled on this instance' }
+# For the log: whether Windows' own hypervisor started at this boot (WSL2 runs on it; the first
+# WSL run shows whether it works). HypervisorPresent alone says little: EC2's hypervisor counts.
+$booted = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
+$launch = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Hyper-V-Hypervisor'; StartTime = $booted } -ErrorAction SilentlyContinue | Select-Object -First 3)
+Write-Output "hypervisor present: $((Get-CimInstance -ClassName Win32_ComputerSystem).HypervisorPresent)"
+foreach ($entry in $launch) { Write-Output ('hypervisor event {0}: {1}' -f $entry.Id, ($entry.Message -split "`n")[0]) }
+if ($launch.Count -eq 0) { Write-Output 'note: no Hyper-V hypervisor event since the boot' }
 $version = (Get-Item -LiteralPath @WSL_EXE@).VersionInfo.ProductVersion
 Write-Output "wsl.exe: $version"
 if ("$version" -ne '@WSL_VERSION@') { throw "wsl.exe is $version, not the pinned @WSL_VERSION@" }
@@ -4028,12 +4032,12 @@ mod tests {
         assert!(wsl.contains("& \"$system\\shutdown.exe\" /r /t 30"));
         let abort = wsl.find("shutdown.exe\" /a").unwrap();
         assert!(abort < wsl.find("shutdown.exe\" /r /t 30").unwrap());
-        // The second part checks the features, the hypervisor, the package, and the root file
-        // system, then ends as every Windows bake does.
+        // The second part checks the features, the package, and the root file system, logs the
+        // hypervisor's start, then ends as every Windows bake does.
         let finish = bake_wsl_finish();
         no_placeholder_left(&finish);
         assert!(finish.contains("if ($state -ne 'Enabled') { throw"));
-        assert!(finish.contains("if (-not $hypervisor) { throw"));
+        assert!(finish.contains("ProviderName = 'Microsoft-Windows-Hyper-V-Hypervisor'"));
         assert!(finish.contains(&format!("if (\"$version\" -ne '{}') {{ throw", msi.version)));
         assert!(finish.contains(&format!("if ($rootfs -ne '{}') {{ throw", rootfs.sha256)));
         assert!(finish.contains("EC2Launch.exe\" @('reset', '-c')"));

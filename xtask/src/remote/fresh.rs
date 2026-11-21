@@ -352,6 +352,7 @@ mod tests {
             image: "ami-base".into(),
             reusable: false,
             desktop: false,
+            hardware: crate::remote::prices::Hardware::Standard,
         }
     }
 

@@ -23,8 +23,9 @@ developer's PC. Everything is one Rust command (spec §13.5); the code is in `xt
   tag `Project=console`. Launches are refused at 80 % of its limit; there is no override.
 - Once per account and region: `cargo xtask remote setup`, then one image per OS you use,
   from a clean checkout (the image's libraries are built from its `HEAD`):
-  `cargo xtask remote ami build --os linux-arm64` (about 25 minutes) and
-  `--os windows` (about 60 minutes, much of it the snapshot). Rebake after a change to the
+  `cargo xtask remote ami build --os linux-arm64` (about 25 minutes),
+  `--os windows` (about 60 minutes, much of it the snapshot), and for `remote run --wsl`
+  `--os windows --wsl` (the `windows-wsl` image; a little longer: one restart). Rebake after a change to the
   pins (`xtask/src/remote/pins.rs`, `crates/console-pty/src/pin.rs`,
   `crates/console-terminal/vt_pin.rs`) or the toolchain; a rebake after large `Cargo.lock`
   changes keeps the dependency cache current (runs fetch only what it lacks).
@@ -464,9 +465,9 @@ instances of the 7i and 8i families (not on 6i, which the standard choice usuall
   releases), and the pinned Ubuntu 24.04 root file system (Canonical's WSL image, checked
   against Canonical's `SHA256SUMS`) in `C:\console-dev\wsl\` (read-only for the user). It is
   baked on a nested-capable builder in two parts: the first installs everything and restarts the
-  instance (the features need it); the second checks that the features are on, that a
-  hypervisor runs, that `wsl.exe` is the pinned version and the root file system the pinned one,
-  then resets EC2Launch as every Windows bake does.
+  instance (the features need it); the second checks that the features are on, that `wsl.exe`
+  is the pinned version and the root file system the pinned one, logs whether Windows'
+  hypervisor started at that boot, then resets EC2Launch as every Windows bake does.
 - **Each run.** WSL distributions belong to a Windows user, so the run's own task, as
   `console-runner` (batch logon, or the desktop session with `--desktop`), unregisters every
   distribution an earlier run registered (deleting its disk), imports a fresh `Ubuntu` into the
