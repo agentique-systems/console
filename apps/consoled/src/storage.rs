@@ -2,28 +2,44 @@
 //! threads. No lock is held across an await or across I/O.").
 //!
 //! The store's API is synchronous; one thread of its own owns the [`Store`] and the output
-//! writers, and takes [`Job`]s from a bounded queue ([`JOB_QUEUE`]), strictly in order. A job is
-//! a list of [`Step`]s:
+//! writers, and takes [`Job`]s from a bounded queue ([`JOB_QUEUE`]), in order. A job is a list
+//! of [`Step`]s:
 //!
 //! * [`Step::Append`] hands a stream's lines to its writer, which holds them in memory;
 //! * [`Step::Write`] writes the lines the writers of a kernel session hold to their chunk
 //!   files, neither flushed nor recorded (ADR-114): they leave the daemon's memory, and the
 //!   effect after it returns their output credit;
 //! * [`Step::Commit`] is one transaction: it publishes every writer of the kernel session named
-//!   in it (spec §10.2: the lines still in memory written, every chunk file flushed, before the
-//!   rows), then applies the metadata writes, then keeps
-//!   the disk budgets when it published output (spec §10.3: the store removes the oldest output
-//!   and the thread reports it, [`Done::Pruned`]), then records the acknowledged host sequence
-//!   number, all committed together;
+//!   in it (spec §10.2: the lines still in memory written, every chunk file durable, before the
+//!   rows), then applies the metadata writes, then keeps the disk budgets when it published
+//!   output (spec §10.3: the store removes the oldest output and the thread reports it,
+//!   [`Done::Pruned`]), then records the acknowledged host sequence number, all committed
+//!   together;
 //! * [`Step::Effects`] hands effects back to the daemon once everything before them is
 //!   durable: the reply to a mutating request, a `submit_run` for a queued run, the
 //!   acknowledgement of host messages, the output credit of written lines;
 //! * [`Step::Read`] runs a read against the store, in order with the writes before it.
 //!
-//! While no job waits, the thread indexes output for search a bounded step at a time
+//! **Chunk files are flushed on a thread of their own** (ADR-114). A commit that publishes
+//! output prepares its publications on the store thread (`console_store::Store::prepare_publish`:
+//! lines written, new chunks published), hands the flush of the frames appended in place to
+//! the flush thread, and writes its rows and commits once they are durable. Meanwhile the store
+//! thread goes on with the steps after the commit that need only the writers' memory and their
+//! chunk files' handles, where no step they would overtake depends on them
+//! (`StoreThread::runs_now`): [`Step::Write`], [`Step::Append`] to a writer it has, and effects
+//! that only return output credit, which means *written*, not *durable*
+//! (`docs/protocols/host.md` "Flow control"). Every other step waits for the commit, in order.
+//! So a kernel session's writes, and with them its credit, do not wait for a chunk file's
+//! flush, and a publication records only what was written when it was prepared: nothing is
+//! acknowledged before it is durable, and the acknowledged sequence number commits with the
+//! lines it covers.
+//!
+//! While no job waits, the thread does its upkeep a bounded step at a time: a checkpoint of the
+//! write-ahead log once it holds enough frames (`console_store::Store::checkpoint_if_due`), a
+//! merge of the search index's segments, or indexing output for search
 //! (`console_store::Store::index_output`, `IndexLimits::DEFAULT`): a job that arrives meanwhile
-//! waits for one step at most. Indexing pauses for [`INDEX_PAUSE`] after output is written or
-//! published, so that output is never slowed by indexing it (spec §1.5 M-08), and stops for good
+//! waits for one step at most. Upkeep pauses for [`INDEX_PAUSE`] after output is written or
+//! published, so that output is never slowed by it (spec §1.5 M-08); indexing stops for good
 //! after a step fails (searches stay exact, reading what is not indexed). The index counts
 //! against the total disk budget up to its share: a step that takes the store past it is
 //! followed by a transaction that removes the oldest output, reported as after a commit.
@@ -37,7 +53,7 @@
 //! job. The daemon then stops (`docs/protocols/host.md` "Store failure": it never keeps a host
 //! waiting for acknowledgements or credit it cannot give).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -49,14 +65,15 @@ use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
 use console_domain::workspace::{Pane, Surface, View, Workspace};
+use console_store::output::{DurablePublication, Publication};
 use console_store::{
     IndexError, IndexLimits, KernelSessionRecord, NewHistoryEntry, OutputWriter, Pruned, Store,
     StoreError, Txn,
 };
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::notebook::Effect;
+use crate::notebook::{Effect, HostRequest};
 
 /// Jobs that may wait for the store thread *(tunable)*. A job is bounded (a request fits a
 /// frame; a kernel session's output is bounded by the credit window it was granted), so the
@@ -216,7 +233,8 @@ pub enum Write {
 /// What the store thread reports to the daemon.
 #[derive(Debug)]
 pub enum Done {
-    /// Everything before these effects is durable: carry them out.
+    /// Everything before these effects is durable: carry them out. Effects that only return
+    /// output credit say only that the lines before them are written (module documentation).
     Effects(Vec<Effect>),
     /// A commit removed this output to keep the disk budgets (spec §10.3); it is durable.
     /// The documents say so once the hub has a place in the store's queue for the delta
@@ -262,29 +280,66 @@ impl StoreHandle {
     }
 }
 
-/// Starts the store thread with `store`. Returns the handle to queue jobs, the receiver of what
-/// it reports, and the thread, which ends once every handle is dropped and the queue is empty.
+/// Starts the store thread with `store`, and its flush thread. Returns the handle to queue
+/// jobs, the receiver of what it reports, and the store thread, which ends once every handle is
+/// dropped and the queue is empty, after the flush thread.
 pub fn start(
     store: Store,
 ) -> std::io::Result<(StoreHandle, mpsc::UnboundedReceiver<Done>, JoinHandle<()>)> {
     let (jobs, queue) = mpsc::channel(JOB_QUEUE);
     let (done, reports) = mpsc::unbounded_channel();
-    let thread = std::thread::Builder::new()
-        .name("store".to_owned())
-        .spawn(move || run(store, queue, &done))?;
+    let (flushes, flush_jobs) = std::sync::mpsc::channel();
+    let flusher = std::thread::Builder::new().name("store-flush".to_owned()).spawn(move || {
+        flush_thread(&flush_jobs);
+    })?;
+    let thread = std::thread::Builder::new().name("store".to_owned()).spawn(move || {
+        run(store, queue, &done, flushes);
+        // The flush thread ends once the store thread dropped its sender, and takes nothing
+        // the store thread still waits for.
+        let _ = flusher.join();
+    })?;
     Ok((StoreHandle { jobs }, reports, thread))
 }
 
 /// The writers of open streams, with the kernel session each belongs to.
 type Writers = HashMap<OutputSource, (KernelSessionId, OutputWriter)>;
 
-/// How long indexing for search waits after output was last written or published *(tunable)*:
-/// while a session prints, the store thread is its output's (spec §1.5 M-08).
+/// What the flush thread hands back: every publication durable, or the first failure.
+type Flushed = Result<Vec<(OutputSource, DurablePublication)>, StoreError>;
+
+/// The publications of one commit, for the flush thread.
+struct FlushJob {
+    publications: Vec<(OutputSource, Publication)>,
+    done: oneshot::Sender<Flushed>,
+}
+
+/// The flush thread: makes the publications of one commit after another durable
+/// (`console_store::output::Publication::make_durable`), until the store thread is gone.
+fn flush_thread(jobs: &std::sync::mpsc::Receiver<FlushJob>) {
+    for job in jobs {
+        let flushed = job
+            .publications
+            .into_iter()
+            .map(|(source, publication)| {
+                publication.make_durable().map(|durable| (source, durable))
+            })
+            .collect();
+        // The store thread may be gone after a failure; nothing waits then.
+        let _ = job.done.send(flushed);
+    }
+}
+
+/// How long upkeep waits after output was last written or published *(tunable)*: while a
+/// session prints, the store thread is its output's (spec §1.5 M-08).
 pub const INDEX_PAUSE: Duration = Duration::from_millis(250);
 
-/// When the store thread indexes output for search (`console_store::Store::index_output`).
+/// When the store thread does its upkeep while it is idle: checkpoints, and indexing output for
+/// search (`console_store::Store::checkpoint_if_due`, `console_store::Store::index_output`).
 #[derive(Debug)]
-struct Indexing {
+struct Upkeep {
+    /// The write-ahead log may hold enough frames for a checkpoint: at the start, and after
+    /// every job and every step of indexing.
+    checkpoint: bool,
     /// Output may wait to be indexed: at the start (an older store) and after every job.
     waiting: bool,
     /// A step failed: indexing stops for the rest of the process. Searches stay exact, reading
@@ -296,22 +351,22 @@ struct Indexing {
 
 /// What the thread does while no job waits.
 enum Idle {
-    /// Take a step of indexing.
-    Index,
+    /// Take a step of upkeep.
+    Work,
     /// Wait for a job, at most this long.
     Wait(Duration),
     /// Wait for a job.
     Sleep,
 }
 
-impl Indexing {
+impl Upkeep {
     fn idle(&self, now: Instant) -> Idle {
-        if !self.waiting || self.stopped {
+        if !self.checkpoint && !(self.waiting && !self.stopped) {
             return Idle::Sleep;
         }
         match self.last_output.map(|at| now.saturating_duration_since(at)) {
             Some(since) if since < INDEX_PAUSE => Idle::Wait(INDEX_PAUSE - since),
-            _ => Idle::Index,
+            _ => Idle::Work,
         }
     }
 }
@@ -344,107 +399,342 @@ fn wait(
     received.map_or(Waited::Closed, Waited::Job)
 }
 
-fn run(mut store: Store, mut queue: mpsc::Receiver<Job>, done: &mpsc::UnboundedSender<Done>) {
-    let failed = |error: StoreError| {
-        tracing::error!(%error, "the store failed; the daemon stops");
-        let _ = done.send(Done::Failed(error.to_string()));
-    };
-    // The timer for the pause of indexing after output. Without one (it cannot be built), the
-    // thread indexes only right after the jobs that come once the pause is over.
+/// What waiting for a commit's chunk files came to.
+enum WhileFlushing {
+    /// The flush thread is done with them.
+    Flushed(Flushed),
+    /// A job arrived meanwhile.
+    Job(Job),
+    /// The queue is closed: no job arrives any more.
+    Closed,
+}
+
+/// A commit whose chunk files the flush thread is making durable.
+struct Flushing {
+    commit: Commit,
+    flushed: oneshot::Receiver<Flushed>,
+}
+
+/// Most steps that may wait for a commit whose chunk files are flushed: beyond them the thread
+/// takes no further job until the commit is done, so the queue holds callers back again
+/// ([`JOB_QUEUE`]). A kernel session's lines among them are bounded by its credit window as
+/// well: lines that wait return no credit.
+const MAX_PARKED: usize = 4 * JOB_QUEUE;
+
+/// The flush thread is gone (it panicked): nothing can be made durable any more.
+fn flush_thread_gone() -> StoreError {
+    StoreError::Invalid { what: "chunk flush", reason: "the flush thread is gone".to_owned() }
+}
+
+/// The store thread's state.
+struct StoreThread<'d> {
+    store: Store,
+    writers: Writers,
+    done: &'d mpsc::UnboundedSender<Done>,
+    flushes: std::sync::mpsc::Sender<FlushJob>,
+    /// The commit whose chunk files are being flushed, if any.
+    flushing: Option<Flushing>,
+    /// The steps that wait for it, in order (module documentation).
+    parked: VecDeque<Step>,
+    upkeep: Upkeep,
+}
+
+fn run(
+    store: Store,
+    mut queue: mpsc::Receiver<Job>,
+    done: &mpsc::UnboundedSender<Done>,
+    flushes: std::sync::mpsc::Sender<FlushJob>,
+) {
+    // The timer for the pause of upkeep after output, and to take jobs while a commit's chunk
+    // files are flushed. Without one (it cannot be built), the thread does upkeep only right
+    // after the jobs that come once the pause is over, and waits for each flush.
     let timer = tokio::runtime::Builder::new_current_thread().enable_time().build();
     if let Err(error) = &timer {
         tracing::warn!(%error, "the store thread has no timer; it indexes output only between jobs");
     }
     let timer = timer.ok();
-    let mut writers = Writers::new();
-    let mut indexing = Indexing { waiting: true, stopped: false, last_output: None };
-    loop {
-        let job = match queue.try_recv() {
-            Ok(job) => job,
-            Err(TryRecvError::Disconnected) => return,
-            Err(TryRecvError::Empty) => {
-                let limit = match indexing.idle(Instant::now()) {
-                    Idle::Index => {
-                        match store.index_output(IndexLimits::DEFAULT) {
-                            Ok(more) => {
-                                indexing.waiting = more;
-                                if let Err(error) = make_room_for_index(&mut store, done) {
-                                    return failed(error);
-                                }
-                            }
-                            Err(IndexError::Step(error)) => {
-                                tracing::warn!(
-                                    %error,
-                                    "indexing output for search failed; it stops until the daemon starts again, and searches read the output that is not indexed"
-                                );
-                                indexing.stopped = true;
-                            }
-                            Err(IndexError::Durability(error)) => return failed(error),
-                        }
-                        continue;
-                    }
-                    Idle::Wait(limit) if timer.is_some() => Some(limit),
-                    Idle::Wait(_) | Idle::Sleep => None,
-                };
-                match wait(&mut queue, timer.as_ref(), limit) {
-                    Waited::Job(job) => job,
-                    Waited::TimedOut => continue,
-                    Waited::Closed => return,
-                }
-            }
-        };
-        let output = job.steps.iter().any(|step| {
-            matches!(step, Step::Write { .. } | Step::Commit(Commit { publish: Some(_), .. }))
-        });
-        for step in job.steps {
-            if let Err(error) = execute(&mut store, &mut writers, step, done) {
-                return failed(error);
-            }
-        }
-        if output {
-            indexing.last_output = Some(Instant::now());
-        }
-        indexing.waiting = true;
+    let mut thread = StoreThread {
+        store,
+        writers: Writers::new(),
+        done,
+        flushes,
+        flushing: None,
+        parked: VecDeque::new(),
+        upkeep: Upkeep { checkpoint: true, waiting: true, stopped: false, last_output: None },
+    };
+    if let Err(error) = thread.run(&mut queue, timer.as_ref()) {
+        tracing::error!(%error, "the store failed; the daemon stops");
+        let _ = done.send(Done::Failed(error.to_string()));
     }
 }
 
-fn execute(
-    store: &mut Store,
-    writers: &mut Writers,
-    step: Step,
-    done: &mpsc::UnboundedSender<Done>,
-) -> Result<(), StoreError> {
-    match step {
-        Step::Append { kernel, source, first_line, lines } => {
-            let writer = match writers.entry(source) {
-                std::collections::hash_map::Entry::Occupied(entry) => &mut entry.into_mut().1,
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    &mut entry.insert((kernel, store.output_writer(source)?)).1
+impl StoreThread<'_> {
+    /// Takes jobs until the queue is closed and everything queued is done, or the store fails.
+    fn run(
+        &mut self,
+        queue: &mut mpsc::Receiver<Job>,
+        timer: Option<&tokio::runtime::Runtime>,
+    ) -> Result<(), StoreError> {
+        let mut closed = false;
+        loop {
+            // The steps that waited for a commit, until one is a commit that waits in turn.
+            while self.flushing.is_none()
+                && let Some(step) = self.parked.pop_front()
+            {
+                self.execute(step)?;
+            }
+            if self.flushing.is_some() {
+                let take_jobs = self.parked.len() < MAX_PARKED && !closed;
+                match self.while_flushing(queue, timer, take_jobs) {
+                    WhileFlushing::Flushed(flushed) => self.flushed(flushed)?,
+                    WhileFlushing::Job(job) => self.take(job)?,
+                    WhileFlushing::Closed => closed = true,
+                }
+                continue;
+            }
+            if closed {
+                return Ok(());
+            }
+            let job = match queue.try_recv() {
+                Ok(job) => job,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Empty) => {
+                    let limit = match self.upkeep.idle(Instant::now()) {
+                        Idle::Work => {
+                            self.upkeep_step()?;
+                            continue;
+                        }
+                        Idle::Wait(limit) if timer.is_some() => Some(limit),
+                        Idle::Wait(_) | Idle::Sleep => None,
+                    };
+                    match wait(queue, timer, limit) {
+                        Waited::Job(job) => job,
+                        Waited::TimedOut => continue,
+                        Waited::Closed => return Ok(()),
+                    }
                 }
             };
-            writer.append(first_line, &lines)?;
+            self.take(job)?;
         }
-        Step::Write { kernel } => {
-            for (owner, writer) in writers.values_mut() {
-                if *owner == kernel {
-                    store.write_output(writer)?;
+    }
+
+    /// Takes a job: its steps run now, or wait for the commit being flushed (module
+    /// documentation).
+    fn take(&mut self, job: Job) -> Result<(), StoreError> {
+        for step in job.steps {
+            if self.runs_now(&step) {
+                self.execute(step)?;
+            } else {
+                self.parked.push_back(step);
+            }
+        }
+        self.upkeep.waiting = true;
+        self.upkeep.checkpoint = true;
+        Ok(())
+    }
+
+    /// Whether `step` may run now, ahead of the steps that wait for the commit being flushed
+    /// (module documentation). Without such a commit every step runs in order. With one:
+    ///
+    /// * lines for a writer the thread has, which that commit keeps open, unless lines or a
+    ///   commit wait: the commit publishes what was written when it was prepared, and a commit
+    ///   that waits must publish what its plan counted, no line more;
+    /// * a write: it only moves lines a writer holds into its chunk file, which every publish
+    ///   does first anyway;
+    /// * effects that only return output credit, unless lines wait: credit means written
+    ///   (`docs/protocols/host.md` "Flow control"), and every write before them ran.
+    ///
+    /// Every other step (a commit, a read, any other effect) waits, in order.
+    fn runs_now(&self, step: &Step) -> bool {
+        let Some(flushing) = &self.flushing else { return self.parked.is_empty() };
+        let waiting = |held: fn(&Step) -> bool| self.parked.iter().any(held);
+        match step {
+            Step::Append { source, .. } => {
+                self.writers.contains_key(source)
+                    && !flushing.commit.close.contains(source)
+                    && !waiting(|step| matches!(step, Step::Append { .. } | Step::Commit(_)))
+            }
+            Step::Write { .. } => true,
+            Step::Effects(effects) => {
+                !effects.is_empty()
+                    && effects.iter().all(|effect| {
+                        matches!(effect, Effect::Host { request: HostRequest::Credit { .. }, .. })
+                    })
+                    && !waiting(|step| matches!(step, Step::Append { .. }))
+            }
+            Step::Commit(_) | Step::Read(_) => false,
+        }
+    }
+
+    fn execute(&mut self, step: Step) -> Result<(), StoreError> {
+        match step {
+            Step::Append { kernel, source, first_line, lines } => {
+                let writer = match self.writers.entry(source) {
+                    std::collections::hash_map::Entry::Occupied(entry) => &mut entry.into_mut().1,
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        &mut entry.insert((kernel, self.store.output_writer(source)?)).1
+                    }
+                };
+                writer.append(first_line, &lines)?;
+            }
+            Step::Write { kernel } => {
+                for (owner, writer) in self.writers.values_mut() {
+                    if *owner == kernel {
+                        self.store.write_output(writer)?;
+                    }
+                }
+                self.upkeep.last_output = Some(Instant::now());
+            }
+            Step::Commit(commit) => self.commit(commit)?,
+            Step::Effects(effects) => {
+                // The daemon may be gone already at shutdown; nothing waits then.
+                let _ = self.done.send(Done::Effects(effects));
+            }
+            Step::Read(read) => read(&self.store),
+        }
+        Ok(())
+    }
+
+    /// Starts a commit: prepares the publications of the kernel session it publishes, and
+    /// either commits at once (nothing to flush) or hands the flush to the flush thread.
+    fn commit(&mut self, commit: Commit) -> Result<(), StoreError> {
+        let mut publications = Vec::new();
+        if let Some(kernel) = commit.publish {
+            for (source, (owner, writer)) in &mut self.writers {
+                if *owner == kernel
+                    && let Some(publication) = self.store.prepare_publish(writer)?
+                {
+                    publications.push((*source, publication));
+                }
+            }
+            self.upkeep.last_output = Some(Instant::now());
+        }
+        if publications.iter().all(|(_, publication)| publication.is_durable()) {
+            let durable = publications
+                .into_iter()
+                .map(|(source, publication)| publication.make_durable().map(|d| (source, d)))
+                .collect::<Result<_, _>>()?;
+            return self.finish(commit, durable);
+        }
+        let (done, flushed) = oneshot::channel();
+        self.flushes.send(FlushJob { publications, done }).map_err(|_| flush_thread_gone())?;
+        self.flushing = Some(Flushing { commit, flushed });
+        Ok(())
+    }
+
+    /// Waits for the flush of the commit in flight, taking a job meanwhile if `take_jobs`.
+    fn while_flushing(
+        &mut self,
+        queue: &mut mpsc::Receiver<Job>,
+        timer: Option<&tokio::runtime::Runtime>,
+        take_jobs: bool,
+    ) -> WhileFlushing {
+        let Some(flushing) = self.flushing.as_mut() else {
+            return WhileFlushing::Flushed(Err(flush_thread_gone()));
+        };
+        let flushed = |received: Result<Flushed, oneshot::error::RecvError>| {
+            WhileFlushing::Flushed(received.unwrap_or_else(|_| Err(flush_thread_gone())))
+        };
+        match timer {
+            Some(timer) if take_jobs => timer.block_on(async {
+                tokio::select! {
+                    biased;
+                    received = &mut flushing.flushed => flushed(received),
+                    job = queue.recv() => job.map_or(WhileFlushing::Closed, WhileFlushing::Job),
+                }
+            }),
+            _ => flushed(flushing.flushed.blocking_recv()),
+        }
+    }
+
+    /// The flush of the commit in flight is done: the commit goes on.
+    fn flushed(&mut self, flushed: Flushed) -> Result<(), StoreError> {
+        let Some(Flushing { commit, .. }) = self.flushing.take() else {
+            return Err(flush_thread_gone());
+        };
+        self.finish(commit, flushed?)
+    }
+
+    /// Commits `commit` with its durable publications; reports the output it removed to keep
+    /// the disk budgets.
+    fn finish(
+        &mut self,
+        commit: Commit,
+        durable: Vec<(OutputSource, DurablePublication)>,
+    ) -> Result<(), StoreError> {
+        let Commit { publish, expect, writes, acked, close } = commit;
+        let mut durable: HashMap<OutputSource, DurablePublication> = durable.into_iter().collect();
+        let mut txn = self.store.begin()?;
+        for (source, (_, writer)) in &mut self.writers {
+            let Some(publication) = durable.remove(source) else { continue };
+            let size = txn.record(writer, publication)?;
+            if let Some((_, counted)) = expect.iter().find(|(expected, _)| expected == source) {
+                let same = size.lines == counted.lines
+                    && size.bytes == counted.bytes
+                    && size.longest_line_cells == counted.longest_line_cells;
+                if !same {
+                    return Err(StoreError::Invalid {
+                        what: "output size",
+                        reason: format!(
+                            "{source:?}: published {size:?}, the daemon counted {counted:?}"
+                        ),
+                    });
                 }
             }
         }
-        Step::Commit(commit) => {
-            let pruned = commit_one(store, writers, commit)?;
-            if !pruned.is_empty() {
-                // The daemon may be gone already at shutdown; the removal is durable anyway.
-                let _ = done.send(Done::Pruned(pruned));
-            }
+        if !durable.is_empty() {
+            return Err(StoreError::Invalid {
+                what: "output publication",
+                reason: "a publication of a writer the thread no longer has".to_owned(),
+            });
         }
-        Step::Effects(effects) => {
-            // The daemon may be gone already at shutdown; nothing waits then.
-            let _ = done.send(Done::Effects(effects));
+        for write in writes {
+            apply(&mut txn, write)?;
         }
-        Step::Read(read) => read(store),
+        // Only output that grew can take a budget past its limit.
+        let pruned = if publish.is_some() { txn.enforce_budgets()? } else { Vec::new() };
+        if let Some((kernel, seq)) = acked {
+            refuse_missing_kernel(kernel, txn.set_acked_seq(kernel, seq))?;
+        }
+        txn.commit()?;
+        for source in close {
+            self.writers.remove(&source);
+        }
+        if !pruned.is_empty() {
+            // The daemon may be gone already at shutdown; the removal is durable anyway.
+            let _ = self.done.send(Done::Pruned(pruned));
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// One step of upkeep while no job waits (module documentation).
+    fn upkeep_step(&mut self) -> Result<(), StoreError> {
+        if self.upkeep.checkpoint {
+            if self.store.checkpoint_if_due()? {
+                return Ok(());
+            }
+            self.upkeep.checkpoint = false;
+        }
+        if !self.upkeep.waiting || self.upkeep.stopped {
+            return Ok(());
+        }
+        match self.store.index_output(IndexLimits::DEFAULT) {
+            Ok(more) => {
+                self.upkeep.waiting = more;
+                self.upkeep.checkpoint = true;
+                make_room_for_index(&mut self.store, self.done)
+            }
+            Err(IndexError::Step(error)) => {
+                tracing::warn!(
+                    %error,
+                    "indexing output for search failed; it stops until the daemon starts again, and searches read the output that is not indexed"
+                );
+                self.upkeep.stopped = true;
+                Ok(())
+            }
+            Err(IndexError::Durability(error)) => Err(error),
+        }
+    }
 }
 
 /// After a step of indexing: the index counts against the total budget (up to its share), so
@@ -465,50 +755,6 @@ fn make_room_for_index(
         let _ = done.send(Done::Pruned(pruned));
     }
     Ok(())
-}
-
-/// Runs one commit; returns the output it removed to keep the disk budgets.
-fn commit_one(
-    store: &mut Store,
-    writers: &mut Writers,
-    commit: Commit,
-) -> Result<Vec<Pruned>, StoreError> {
-    let Commit { publish, expect, writes, acked, close } = commit;
-    let mut txn = store.begin()?;
-    if let Some(kernel) = publish {
-        for (source, (owner, writer)) in writers.iter_mut() {
-            if *owner != kernel || !writer.unpublished() {
-                continue;
-            }
-            let size = txn.publish(writer)?;
-            if let Some((_, counted)) = expect.iter().find(|(expected, _)| expected == source) {
-                let same = size.lines == counted.lines
-                    && size.bytes == counted.bytes
-                    && size.longest_line_cells == counted.longest_line_cells;
-                if !same {
-                    return Err(StoreError::Invalid {
-                        what: "output size",
-                        reason: format!(
-                            "{source:?}: published {size:?}, the daemon counted {counted:?}"
-                        ),
-                    });
-                }
-            }
-        }
-    }
-    for write in writes {
-        apply(&mut txn, write)?;
-    }
-    // Only output that grew can take a budget past its limit.
-    let pruned = if publish.is_some() { txn.enforce_budgets()? } else { Vec::new() };
-    if let Some((kernel, seq)) = acked {
-        refuse_missing_kernel(kernel, txn.set_acked_seq(kernel, seq))?;
-    }
-    txn.commit()?;
-    for source in close {
-        writers.remove(&source);
-    }
-    Ok(pruned)
 }
 
 /// A write for a kernel session the store does not hold (one the daemon has not stored yet, or
@@ -603,6 +849,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
         store.set_budgets(budgets);
+        let (kernel, run) = seed(&mut store);
+        let (handle, reports, thread) = start(store).expect("the store thread starts");
+        Fixture { _dir: dir, handle, reports, thread, kernel, run }
+    }
+
+    /// Stores a surface whose kernel session runs one run; returns both.
+    fn seed(store: &mut Store) -> (KernelSessionId, RunId) {
         let launch = LaunchSpec {
             env: ExecEnv::Host,
             program: "kernel".into(),
@@ -649,8 +902,7 @@ mod tests {
         txn.apply_delta(&started).unwrap();
         txn.update_kernel_session(&record(&session)).unwrap();
         txn.commit().unwrap();
-        let (handle, reports, thread) = start(store).expect("the store thread starts");
-        Fixture { _dir: dir, handle, reports, thread, kernel: session.id(), run }
+        (session.id(), run)
     }
 
     /// Lines handed to a writer are published by the next commit of their kernel session,
@@ -972,5 +1224,400 @@ mod tests {
         assert!(!over, "within the budget again");
         drop(fx.handle);
         fx.thread.join().unwrap();
+    }
+
+    /// A store thread started by the test, whose flush thread is the test: it holds each flush
+    /// until the test lets it go.
+    struct Held {
+        _dir: tempfile::TempDir,
+        handle: StoreHandle,
+        reports: mpsc::UnboundedReceiver<Done>,
+        flush_jobs: std::sync::mpsc::Receiver<FlushJob>,
+        thread: JoinHandle<()>,
+        kernel: KernelSessionId,
+        source: OutputSource,
+        counted: StreamSize,
+    }
+
+    impl Held {
+        fn new() -> Held {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+            let (kernel, run) = seed(&mut store);
+            let (jobs, queue) = mpsc::channel(JOB_QUEUE);
+            let (done, reports) = mpsc::unbounded_channel();
+            let (flushes, flush_jobs) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || super::run(store, queue, &done, flushes));
+            Held {
+                _dir: dir,
+                handle: StoreHandle { jobs },
+                reports,
+                flush_jobs,
+                thread,
+                kernel,
+                source: OutputSource::Run(run),
+                counted: StreamSize::default(),
+            }
+        }
+
+        /// The next `count` lines of the run.
+        fn append(&mut self, count: u64) -> Step {
+            let first_line = self.counted.next_line();
+            let lines: Vec<LogicalLine> =
+                (first_line..first_line + count).map(|i| line(&format!("line {i}"))).collect();
+            self.counted.append(first_line, &lines).unwrap();
+            Step::Append { kernel: self.kernel, source: self.source, first_line, lines }
+        }
+
+        /// A commit of every line so far with acknowledged sequence number `seq`, and an effect
+        /// after it.
+        fn commit(&self, seq: u64) -> (Vec<Step>, oneshot::Receiver<()>) {
+            let (done, durable) = oneshot::channel();
+            let steps = vec![
+                Step::Commit(Commit {
+                    publish: Some(self.kernel),
+                    expect: vec![(self.source, self.counted.size())],
+                    acked: Some((self.kernel, seq)),
+                    ..Commit::default()
+                }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ];
+            (steps, durable)
+        }
+
+        async fn send(&self, steps: Vec<Step>) {
+            self.handle.reserve().await.unwrap().send(Job { steps });
+        }
+
+        /// The flush the store thread handed over, held.
+        fn held_flush(&self) -> FlushJob {
+            self.flush_jobs
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the commit hands its chunk files' flush over")
+        }
+
+        /// What the run holds and the acknowledged sequence number, read in order with the
+        /// jobs before.
+        async fn stored(&self) -> (Vec<String>, u64) {
+            let (source, kernel) = (self.source, self.kernel);
+            self.handle
+                .read(move |store| {
+                    let lines = store.read_lines(source, 0..u64::MAX).unwrap();
+                    let lines = lines.lines.iter().map(|l| l.text.text().to_owned()).collect();
+                    (lines, store.acked_seq(kernel).unwrap())
+                })
+                .await
+                .unwrap()
+        }
+    }
+
+    /// Lets a held flush go: the flush thread's work, done by the test.
+    fn release(job: FlushJob) {
+        let flushed = job
+            .publications
+            .into_iter()
+            .map(|(source, publication)| publication.make_durable().map(|d| (source, d)))
+            .collect();
+        assert!(job.done.send(flushed).is_ok(), "the store thread waits for the flush");
+    }
+
+    fn texts(lines: std::ops::Range<u64>) -> Vec<String> {
+        lines.map(|i| format!("line {i}")).collect()
+    }
+
+    /// ADR-114, the flush thread: while a commit's chunk files are flushed, a later write and
+    /// the credit after it go ahead, but its lines are not part of that commit; a read waits
+    /// for the commit, the acknowledgement follows it, and the next commit records the rest.
+    #[tokio::test]
+    async fn writes_and_their_credit_go_ahead_while_a_commit_waits_for_its_flush() {
+        let mut held = Held::new();
+        // The first commit starts a chunk: published at once, nothing to flush.
+        let mut steps = vec![held.append(3)];
+        let (commit, first) = held.commit(1);
+        steps.extend(commit);
+        held.send(steps).await;
+        carry_out_next_effects(&mut held.reports).await;
+        first.await.unwrap();
+
+        // The second appends to it: its flush is handed over, and held.
+        let mut steps = vec![held.append(3)];
+        let (commit, mut second) = held.commit(2);
+        steps.extend(commit);
+        held.send(steps).await;
+        let flush = held.held_flush();
+        let credit =
+            Effect::Host { kernel: held.kernel, request: HostRequest::Credit { credit: 300 } };
+        let steps =
+            vec![held.append(3), Step::Write { kernel: held.kernel }, Step::Effects(vec![credit])];
+        held.send(steps).await;
+        match held.reports.recv().await {
+            Some(Done::Effects(effects)) => assert!(
+                matches!(
+                    effects[..],
+                    [Effect::Host { request: HostRequest::Credit { credit: 300 }, .. }]
+                ),
+                "{effects:?}"
+            ),
+            other => panic!("expected the credit, got {other:?}"),
+        }
+        assert!(second.try_recv().is_err(), "not acknowledged before its commit");
+        let handle = held.handle.clone();
+        let (source, kernel) = (held.source, held.kernel);
+        let mut read = tokio::spawn(async move {
+            handle
+                .read(move |store| {
+                    (store.output_size(source).unwrap().lines, store.acked_seq(kernel).unwrap())
+                })
+                .await
+                .unwrap()
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut read).await.is_err(),
+            "a read waits for the commit being flushed"
+        );
+
+        release(flush);
+        carry_out_next_effects(&mut held.reports).await;
+        second.await.unwrap();
+        assert_eq!(read.await.unwrap(), (6, 2), "the commit holds the lines prepared, no more");
+
+        // The next commit records the lines written while the one before was flushed.
+        let (steps, third) = held.commit(3);
+        held.send(steps).await;
+        release(held.held_flush());
+        carry_out_next_effects(&mut held.reports).await;
+        third.await.unwrap();
+        assert_eq!(held.stored().await, (texts(0..9), 3));
+        drop(held.handle);
+        held.thread.join().unwrap();
+    }
+
+    /// A flush that fails fails the store: nothing after it is acknowledged.
+    #[tokio::test]
+    async fn a_flush_that_fails_fails_the_store() {
+        let mut held = Held::new();
+        let mut steps = vec![held.append(2)];
+        let (commit, first) = held.commit(1);
+        steps.extend(commit);
+        held.send(steps).await;
+        carry_out_next_effects(&mut held.reports).await;
+        first.await.unwrap();
+        let mut steps = vec![held.append(2)];
+        let (commit, second) = held.commit(2);
+        steps.extend(commit);
+        held.send(steps).await;
+        let flush = held.held_flush();
+        let error = StoreError::Invalid { what: "test", reason: "the disk is gone".to_owned() };
+        assert!(flush.done.send(Err(error)).is_ok());
+        assert!(matches!(held.reports.recv().await, Some(Done::Failed(_))));
+        assert!(held.reports.recv().await.is_none(), "the thread ended");
+        assert!(second.await.is_err(), "never acknowledged");
+        held.thread.join().unwrap();
+    }
+
+    // --- kill during overlapped writes and commits ------------------------------------------
+
+    const KILL_ROOT: &str = "CONSOLED_STORE_KILL_ROOT";
+    const KILL_PROGRESS: &str = "CONSOLED_STORE_KILL_PROGRESS";
+    const KILL_ROUNDS: u64 = 16;
+
+    /// Line `i` of the run the kill test writes.
+    fn kill_line(i: u64) -> LogicalLine {
+        line(&format!("{i:010} {}", "abcdefghij".repeat(1 + (i % 7) as usize)))
+    }
+
+    /// The running run of a store that has one, and its kernel session.
+    fn running_run(store: &Store) -> (RunId, KernelSessionId) {
+        for surface in store.surfaces().unwrap() {
+            let document = store.document(surface.document).unwrap();
+            if let Some(run) = document.runs().find(|r| r.status == RunStatus::Running) {
+                return (run.id, run.kernel_session);
+            }
+        }
+        panic!("no running run");
+    }
+
+    /// The steps of a host message's lines: appended, written, and their credit returned.
+    fn written(
+        kernel: KernelSessionId,
+        source: OutputSource,
+        counted: &mut StreamSize,
+    ) -> Vec<Step> {
+        let first_line = counted.next_line();
+        let lines: Vec<LogicalLine> = (first_line..first_line + 30).map(kill_line).collect();
+        counted.append(first_line, &lines).unwrap();
+        let credit = Effect::Host { kernel, request: HostRequest::Credit { credit: 1 } };
+        vec![
+            Step::Append { kernel, source, first_line, lines },
+            Step::Write { kernel },
+            Step::Effects(vec![credit]),
+        ]
+    }
+
+    /// Not a test of its own: the body of the child process that
+    /// `killing_the_daemon_during_overlapped_writes_and_commits_loses_nothing_acknowledged`
+    /// starts. It plays the daemon: writes with the credit after them, a commit with the
+    /// acknowledgement after it, and more writes while that commit's chunk files are flushed;
+    /// once an acknowledgement is carried out, it appends its sequence number and the line
+    /// count it covers to the progress file. Run normally it returns at once.
+    #[test]
+    fn helper_store_thread_under_kill() {
+        let Some(root) = std::env::var_os(KILL_ROOT) else { return };
+        let progress = std::env::var_os(KILL_PROGRESS).unwrap();
+        let mut store = Store::open(std::path::Path::new(&root)).unwrap();
+        // Small chunks and budget: kills land in rollovers and pruning too.
+        store.set_open_chunk_bytes(8 * 1024);
+        store.set_budgets(console_store::Budgets { surface: 64 * 1024, total: u64::MAX });
+        let (run, kernel) = running_run(&store);
+        let source = OutputSource::Run(run);
+        let mut counted = store.stream_size(source).unwrap();
+        let mut seq = store.acked_seq(kernel).unwrap();
+        let (handle, mut reports, _thread) = start(store).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // The parent kills this process; the deadline only matters if the parent dies.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                for _ in 0..2 {
+                    let steps = written(kernel, source, &mut counted);
+                    handle.reserve().await.unwrap().send(Job { steps });
+                }
+                seq += 1;
+                let (done, mut durable) = oneshot::channel();
+                let mut steps = written(kernel, source, &mut counted);
+                steps.push(Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, counted.size())],
+                    acked: Some((kernel, seq)),
+                    ..Commit::default()
+                }));
+                steps.push(Step::Effects(vec![Effect::Notify(done)]));
+                handle.reserve().await.unwrap().send(Job { steps });
+                let lines = counted.next_line();
+                // More output while the commit's chunk files are flushed.
+                for _ in 0..2 {
+                    let steps = written(kernel, source, &mut counted);
+                    handle.reserve().await.unwrap().send(Job { steps });
+                }
+                while durable.try_recv().is_err() {
+                    match reports.recv().await {
+                        Some(Done::Effects(effects)) => {
+                            for effect in effects {
+                                if let Effect::Notify(done) = effect {
+                                    done.send(()).unwrap();
+                                }
+                            }
+                        }
+                        Some(Done::Pruned(_)) => {}
+                        other => panic!("the store thread: {other:?}"),
+                    }
+                }
+                // Acknowledged: from here on a host would drop these lines.
+                let mut file =
+                    std::fs::OpenOptions::new().create(true).append(true).open(&progress).unwrap();
+                std::io::Write::write_all(&mut file, format!("{seq} {lines}\n").as_bytes())
+                    .unwrap();
+            }
+        });
+    }
+
+    /// The last acknowledgement the child reported: its sequence number and line count.
+    fn reported(progress: &std::path::Path) -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(progress).ok()?;
+        // A line the kill cut short has no line feed yet.
+        let (complete, _) = text.rsplit_once('\n')?;
+        complete
+            .lines()
+            .filter_map(|entry| {
+                let (seq, lines) = entry.split_once(' ')?;
+                Some((seq.parse().ok()?, lines.parse().ok()?))
+            })
+            .max()
+    }
+
+    /// ADR-114, spec §10.2, §10.4: the daemon is killed at random while writes and credit go
+    /// ahead of a commit whose chunk files are flushed; after every kill the store opens, no
+    /// row lacks its chunk, every line kept reads back exactly, and everything acknowledged is
+    /// stored, with the acknowledged sequence number that covers it.
+    #[test]
+    fn killing_the_daemon_during_overlapped_writes_and_commits_loses_nothing_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let (kernel, run) = seed(&mut Store::open(&root).unwrap());
+        let source = OutputSource::Run(run);
+        let mut rng =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+                as u64
+                | 1;
+        println!("seed {rng}");
+        let mut most = (0, 0);
+        for round in 0..KILL_ROUNDS {
+            let progress = dir.path().join(format!("progress-{round}"));
+            let mut child = KillOnDrop(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "storage::tests::helper_store_thread_under_kill",
+                        "--nocapture",
+                        "--test-threads",
+                        "1",
+                    ])
+                    .env(KILL_ROOT, &root)
+                    .env(KILL_PROGRESS, &progress)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    // Inherited, so that a panic in the child shows up in this test's output.
+                    .stderr(std::process::Stdio::inherit())
+                    .spawn()
+                    .unwrap(),
+            );
+            let started = Instant::now();
+            while reported(&progress).is_none() {
+                assert!(child.0.try_wait().unwrap().is_none(), "round {round}: the child exited");
+                assert!(started.elapsed() < Duration::from_secs(60), "round {round}: no progress");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            std::thread::sleep(Duration::from_micros(rng % 120_000));
+            assert!(child.0.try_wait().unwrap().is_none(), "round {round}: the child died");
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
+            drop(child);
+
+            let (acked, lines) = reported(&progress).expect("a reported acknowledgement");
+            let store = Store::open(&root).unwrap();
+            let recovery = store.recovery();
+            assert_eq!(recovery.chunks_missing, 0, "round {round}: {recovery:?}");
+            let stored_seq = store.acked_seq(kernel).unwrap();
+            let size = store.output_size(source).unwrap();
+            assert!(
+                stored_seq >= acked && size.lines >= lines,
+                "round {round}: acknowledged {acked} with {lines} lines, stored {stored_seq} \
+                 with {}",
+                size.lines
+            );
+            if stored_seq == acked {
+                assert_eq!(size.lines, lines, "round {round}: the sequence commits with its lines");
+            }
+            let kept = store.read_lines(source, size.first_line..size.lines).unwrap();
+            assert_eq!(kept.first, size.first_line, "round {round}");
+            let expected: Vec<LogicalLine> = (size.first_line..size.lines).map(kill_line).collect();
+            assert!(kept.lines == expected, "round {round}: the kept lines read back exactly");
+            most = most.max((stored_seq, size.lines));
+        }
+        println!("{KILL_ROUNDS} kills: up to sequence number {}, {} lines", most.0, most.1);
+        assert!(most.1 > 0, "nothing was ever stored, so nothing was tested");
+    }
+
+    /// Kills and reaps the child when dropped, so a failing assertion leaves nothing running.
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 }

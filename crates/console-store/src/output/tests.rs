@@ -204,6 +204,88 @@ impl Harness {
         }
     }
 
+    /// Publishes the selected writers in the three steps of the write path, with `extra` more
+    /// lines taken and written by each after its publication is prepared, and its flush on
+    /// another thread (ADR-114, the daemon's flush thread); then acknowledges one more sequence
+    /// number in the transaction that records them. Stops at `fail` if set; a stop is a crash.
+    fn overlapped(&mut self, mask: u8, extra: u64, fail: Option<Failpoint>) {
+        let selected: Vec<usize> = (0..STREAMS).filter(|s| mask & (1 << s) != 0).collect();
+        let kernel = self.notebook.kernel.id();
+        let store = self.store.as_mut().unwrap();
+        store.arm(fail);
+        let mut prepared: Vec<Option<(Publication, u64)>> = (0..STREAMS).map(|_| None).collect();
+        let mut outcome: Result<(), StoreError> = Ok(());
+        for &stream in &selected {
+            let next = self.writers[stream].next_line();
+            match store.prepare_publish(&mut self.writers[stream]) {
+                Ok(publication) => prepared[stream] = publication.map(|p| (p, next)),
+                Err(err) => {
+                    outcome = Err(err);
+                    break;
+                }
+            }
+        }
+        // Lines taken and written while the chunk files are flushed.
+        if outcome.is_ok() {
+            for &stream in &selected {
+                let writer = &mut self.writers[stream];
+                let start = writer.next_line();
+                let lines: Vec<LogicalLine> =
+                    (start..start + extra).map(|i| line(stream, i)).collect();
+                match writer.append(start, &lines) {
+                    Ok(_) | Err(StoreError::WriterFull { .. }) => {}
+                    Err(err) => panic!("append: {err}"),
+                }
+                if let Err(err) = store.write_output(writer) {
+                    outcome = Err(err);
+                    break;
+                }
+            }
+        }
+        let mut durable: Vec<Option<(DurablePublication, u64)>> = std::thread::spawn(move || {
+            prepared
+                .into_iter()
+                .map(|p| p.map(|(p, next)| (p.make_durable().unwrap(), next)))
+                .collect()
+        })
+        .join()
+        .unwrap();
+        let mut recorded = [None; STREAMS];
+        let committed = outcome.and_then(|()| {
+            let mut txn = store.begin().unwrap();
+            for (stream, writer) in self.writers.iter_mut().enumerate() {
+                if let Some((publication, next)) = durable[stream].take() {
+                    txn.record(writer, publication)?;
+                    recorded[stream] = Some(next);
+                }
+            }
+            txn.set_acked_seq(kernel, self.model.acked + 1)?;
+            txn.commit().map(drop)
+        });
+        store.arm(None);
+        let applied = match &committed {
+            Ok(()) | Err(StoreError::Failpoint(Failpoint::AfterCommit)) => true,
+            Err(StoreError::Failpoint(_)) => false,
+            Err(err) => panic!("overlapped publish: {err}"),
+        };
+        if applied {
+            for (stream, next) in recorded.iter().enumerate() {
+                if let Some(next) = next {
+                    self.model.committed[stream] = *next;
+                }
+            }
+            self.model.acked += 1;
+        }
+        if committed.is_err() {
+            self.crash();
+        } else {
+            for stream in 0..STREAMS {
+                assert_eq!(self.writers[stream].durable().lines, self.model.committed[stream]);
+            }
+            self.check_all();
+        }
+    }
+
     /// Publishes the selected writers and an acknowledgement into a transaction that is then
     /// dropped, without a commit and without a crash: the store keeps nothing of it, the
     /// writers keep every line they did not record, and their chunk files now hold frames, or
@@ -273,6 +355,7 @@ enum Op {
     Append { stream: usize, count: u64 },
     Write { stream: usize, fail: Option<Failpoint> },
     Publish { mask: u8, fail: Option<Failpoint> },
+    Overlapped { mask: u8, extra: u64, fail: Option<Failpoint> },
     Abandon { mask: u8 },
     DropWriter { stream: usize },
     Crash,
@@ -302,6 +385,8 @@ fn op() -> impl Strategy<Value = Op> {
         4 => (stream.clone(), prop_oneof![5 => Just(None), 1 => Just(Some(Failpoint::ChunkAppended))])
             .prop_map(|(stream, fail)| Op::Write { stream, fail }),
         6 => (1u8..8, failpoint()).prop_map(|(mask, fail)| Op::Publish { mask, fail }),
+        4 => (1u8..8, 0u64..60, failpoint())
+            .prop_map(|(mask, extra, fail)| Op::Overlapped { mask, extra, fail }),
         2 => (1u8..8).prop_map(|mask| Op::Abandon { mask }),
         1 => stream.clone().prop_map(|stream| Op::DropWriter { stream }),
         1 => Just(Op::Crash),
@@ -315,9 +400,10 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
 
     /// Random interleavings of appends, writes without a commit, publishes (some stopped by a
-    /// failpoint, some rolled back without a crash), dropped writers, crashes, reads, and
-    /// removals (also of the chunk a writer appends to) never leave a row without its chunk,
-    /// and the store always holds exactly the committed lines.
+    /// failpoint, some rolled back without a crash, some in three steps with lines written
+    /// while their chunk files are flushed on another thread), dropped writers, crashes, reads,
+    /// and removals (also of the chunk a writer appends to) never leave a row without its
+    /// chunk, and the store always holds exactly the committed lines.
     #[test]
     fn crashes_anywhere_in_the_write_path_keep_the_store_consistent(
         ops in proptest::collection::vec(op(), 1..48)
@@ -328,6 +414,7 @@ proptest! {
                 Op::Append { stream, count } => h.append(stream, count),
                 Op::Write { stream, fail } => h.write(stream, fail),
                 Op::Publish { mask, fail } => h.publish(mask, fail),
+                Op::Overlapped { mask, extra, fail } => h.overlapped(mask, extra, fail),
                 Op::Abandon { mask } => h.abandon(mask),
                 Op::DropWriter { stream } => {
                     let source = h.source(stream);
@@ -544,19 +631,116 @@ fn a_chunk_that_cannot_be_opened_again_after_its_publish_is_closed_not_failed() 
 /// chunk's final name; the publish refuses it before it reaches the database.
 #[test]
 fn a_row_for_bytes_that_are_not_durable_is_refused() {
+    let durable = |h: &Harness, stream: usize| {
+        let chunk = &h.writers[stream].chunks[0];
+        chunk.check_durable(chunk.written)
+    };
     let mut h = harness_with_open_chunk();
-    assert!(h.writers[0].chunks[0].check_durable().is_ok(), "published and flushed");
+    assert!(durable(&h, 0).is_ok(), "published and flushed");
+    let flushed = h.writers[0].chunks[0].written;
     h.append(0, 2);
     h.write(0, None);
-    let err = h.writers[0].chunks[0].check_durable().unwrap_err();
+    let err = durable(&h, 0).unwrap_err();
     assert!(matches!(err, StoreError::Corrupt { .. }), "appended, not flushed: {err:?}");
+    assert!(h.writers[0].chunks[0].check_durable(flushed).is_ok(), "the flushed prefix is");
     let mut fresh = Harness::new();
     fresh.append(1, 2);
     fresh.write(1, None);
-    let err = fresh.writers[1].chunks[0].check_durable().unwrap_err();
+    let err = durable(&fresh, 1).unwrap_err();
     assert!(matches!(err, StoreError::Corrupt { .. }), "under a temporary name: {err:?}");
     h.publish(1, None);
-    assert!(h.writers[0].chunks[0].check_durable().is_ok());
+    assert!(durable(&h, 0).is_ok());
+    h.check_all();
+}
+
+/// ADR-114, the flush thread: a publication records exactly what was written when it was
+/// prepared. Lines taken and written while its frames are flushed (on another thread) are
+/// neither recorded nor lost: the next publication records them, and a crash before it cuts
+/// them off like any unrecorded frames.
+#[test]
+fn a_publication_records_what_was_written_when_it_was_prepared() {
+    for rollover in [false, true] {
+        let mut h = harness_with_open_chunk();
+        h.append(0, 5);
+        h.write(0, None);
+        let publication = h
+            .store
+            .as_ref()
+            .unwrap()
+            .prepare_publish(&mut h.writers[0])
+            .unwrap()
+            .expect("lines to record");
+        assert!(!publication.is_durable(), "frames appended in place wait for their flush");
+        // Meanwhile: more lines, written as frames after the publication's, or (smaller open
+        // chunks) as a new chunk.
+        if rollover {
+            let open = h.writers[0].open_chunk_bytes;
+            h.writers[0].open_chunk_bytes = h.writers[0].chunks[0].written.len.min(open);
+        }
+        h.append(0, 4);
+        h.write(0, None);
+        let durable = std::thread::spawn(move || publication.make_durable()).join().unwrap();
+        let kernel = h.notebook.kernel.id();
+        let store = h.store.as_mut().unwrap();
+        let mut txn = store.begin().unwrap();
+        let size = txn.record(&mut h.writers[0], durable.unwrap()).unwrap();
+        assert_eq!(size.lines, 15, "rollover {rollover}");
+        txn.set_acked_seq(kernel, h.model.acked + 1).unwrap();
+        txn.commit().unwrap();
+        h.model.acked += 1;
+        h.model.committed[0] = 15;
+        h.check_all();
+        assert!(h.writers[0].unpublished(), "the lines written meanwhile wait");
+        assert_eq!(h.writers[0].next_line(), 19);
+        assert!(!h.chunk(0, 1).is_file(), "a chunk started meanwhile is not published");
+
+        // A crash now loses only the lines written meanwhile, which were never recorded.
+        h.crash();
+        assert_eq!(h.model.committed[0], 15);
+        assert_eq!(h.lines_on_disk(0, 0), 15, "rollover {rollover}: cut back to its row");
+        h.append(0, 3);
+        h.publish(1, None);
+        h.check_all();
+    }
+}
+
+/// The next publication records what the writer wrote after the last one was prepared.
+#[test]
+fn the_next_publication_records_what_was_written_meanwhile() {
+    let mut h = harness_with_open_chunk();
+    h.append(0, 5);
+    let publication =
+        h.store.as_ref().unwrap().prepare_publish(&mut h.writers[0]).unwrap().unwrap();
+    h.append(0, 4);
+    h.write(0, None);
+    let durable = publication.make_durable().unwrap();
+    let mut txn = h.store.as_mut().unwrap().begin().unwrap();
+    txn.record(&mut h.writers[0], durable).unwrap();
+    txn.commit().unwrap();
+    h.model.committed[0] = 15;
+    h.check_all();
+    h.publish(1, None);
+    assert_eq!(h.model.committed[0], 19);
+    assert!(!h.writers[0].unpublished());
+    h.check_all();
+    h.crash();
+}
+
+/// Only the last publication prepared for a writer may be recorded: one prepared before it
+/// describes an older state of the writer.
+#[test]
+fn an_earlier_publication_of_the_same_writer_is_refused() {
+    let mut h = harness_with_open_chunk();
+    h.append(0, 2);
+    let earlier = h.store.as_ref().unwrap().prepare_publish(&mut h.writers[0]).unwrap().unwrap();
+    h.append(0, 2);
+    let later = h.store.as_ref().unwrap().prepare_publish(&mut h.writers[0]).unwrap().unwrap();
+    let mut txn = h.store.as_mut().unwrap().begin().unwrap();
+    let err = txn.record(&mut h.writers[0], earlier.make_durable().unwrap()).unwrap_err();
+    assert!(matches!(err, StoreError::Invalid { .. }), "{err:?}");
+    txn.record(&mut h.writers[0], later.make_durable().unwrap()).unwrap();
+    txn.commit().unwrap();
+    h.model.committed[0] = 14;
     h.check_all();
 }
 

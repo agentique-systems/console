@@ -15,9 +15,14 @@
 //! **Stages** (each 256 MB of the same lines): `pty` — the kernel through the pseudoterminal
 //! alone (ConPTY on Windows), read and thrown away; `host` — the kernel through a session host
 //! (`console-host` binary: pseudoterminal, marker scanner, emulator, line conversion, framing)
-//! to a stand-in daemon that acknowledges at once; `store` — the daemon's store work for the
-//! same lines (writer, writes to the chunk file every 256 KB, transactions with the flush
-//! policy of spec §10.2, the budget check; ADR-114) without the pipeline before it.
+//! to a stand-in daemon that acknowledges at once, and the host's work without its I/O on the
+//! pseudoterminal's output (emulator, logical lines, wire encoding; where the host's time
+//! goes); `store` — the daemon's store work for the same lines (writer, writes to the chunk
+//! file every 256 KB, transactions with the flush policy of spec §10.2, the budget check;
+//! ADR-114) without the pipeline before it, called in order on one thread, and the same through
+//! the daemon's store thread, whose flush thread overlaps chunk-file flushes with later writes
+//! (ADR-114). After the store stage the search index is built in the idle store thread's steps,
+//! whose times are reported and bounded (`UPKEEP_STEP_BOUND`).
 //!
 //! What is not measured here: the GUI's part of M-02/M-03 (keystroke to photon); the times are
 //! to the client receiving the update. Search near the end (Scenario H) waits for the search
@@ -213,16 +218,33 @@ fn flood() -> anyhow::Result<()> {
     let ctx = Ctx { machine: &machine };
     let mut problems: Vec<String> = Vec::new();
 
-    let pty = stage_pty().context("stage pty")?;
+    let pty_stage = stage_pty().context("stage pty")?;
+    let pty = pty_stage.rate;
     println!("MEASURE stage.pty {pty:.1} MB/s");
     let host = stage_host(&profile).context("stage host")?;
     println!("MEASURE stage.host {host:.1} MB/s");
-    let (store, breakdown) =
+    let host_side = stage_host_side(&pty_stage.captured, pty_stage.read).context("host work")?;
+    println!("MEASURE stage.host without its I/O, one thread: {host_side}");
+    drop(pty_stage);
+    let (store, breakdown, slowest) =
         stage_store(STAGE_BYTES, console_store::output::FLUSH_BYTES).context("stage store")?;
     println!("MEASURE stage.store {store:.1} MB/s; per commit {breakdown}");
-    let (larger, breakdown) =
+    let (larger, breakdown, slowest_larger) =
         stage_store(STAGE_BYTES / 2, 1024 * 1024).context("stage store, 1 MiB commits")?;
     println!("MEASURE stage.store with 1 MiB commits {larger:.1} MB/s; per commit {breakdown}");
+    let (threaded, commits) = stage_store_thread(STAGE_BYTES).context("stage store thread")?;
+    println!(
+        "MEASURE stage.store through the store thread {threaded:.1} MB/s ({commits} commits, \
+         {:.0} KB each)",
+        STAGE_BYTES as f64 / 1e3 / commits.max(1) as f64
+    );
+    for slowest in [slowest, slowest_larger] {
+        if slowest > UPKEEP_STEP_BOUND {
+            problems.push(format!(
+                "an idle step of the store took {slowest:?} (bound {UPKEEP_STEP_BOUND:?})"
+            ));
+        }
+    }
     let e2e = end_to_end().context("end to end")?;
 
     let lines = FLOOD_BYTES / LINE_BYTES;
@@ -405,9 +427,24 @@ fn flood() -> anyhow::Result<()> {
 // Stage: the pseudoterminal alone
 // ---------------------------------------------------------------------------------------------
 
+/// What the pseudoterminal stage read.
+struct PtyStage {
+    /// MB/s of the kernel's bytes.
+    rate: f64,
+    /// The first [`CAPTURE_BYTES`] the pseudoterminal gave: what a session host feeds its
+    /// emulator ([`stage_host_side`]).
+    captured: Vec<u8>,
+    /// Bytes the pseudoterminal gave in all, for [`STAGE_BYTES`] of the kernel's.
+    read: u64,
+}
+
+/// Bytes of the pseudoterminal's output kept for [`stage_host_side`].
+const CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+
 /// The kernel writes [`STAGE_BYTES`] into a pseudoterminal that is read as fast as it gives;
-/// MB/s of the kernel's bytes from the first byte read to the end marker.
-fn stage_pty() -> anyhow::Result<f64> {
+/// MB/s of the kernel's bytes from the first byte read to the end marker. Keeps the first
+/// [`CAPTURE_BYTES`] it reads.
+fn stage_pty() -> anyhow::Result<PtyStage> {
     use console_pty::{Pty, PtyBackend, PtySize, SpawnSpec};
     let backend = PtyBackend::native_default()?;
     let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
@@ -426,6 +463,8 @@ fn stage_pty() -> anyhow::Result<f64> {
         let finder = memchr::memmem::Finder::new(END_MARKER.as_bytes());
         let mut buf = vec![0u8; 64 * 1024];
         let mut carry: Vec<u8> = Vec::new();
+        let mut captured: Vec<u8> = Vec::with_capacity(CAPTURE_BYTES);
+        let mut read = 0u64;
         let mut first: Option<Instant> = None;
         loop {
             let n = match reader.read(&mut buf) {
@@ -433,9 +472,13 @@ fn stage_pty() -> anyhow::Result<f64> {
                 Ok(n) => n,
             };
             first.get_or_insert_with(Instant::now);
+            read += n as u64;
+            let room = CAPTURE_BYTES - captured.len();
+            captured.extend_from_slice(&buf[..n.min(room)]);
             carry.extend_from_slice(&buf[..n]);
             if finder.find(&carry).is_some() {
-                let _ = done.send(first.map(|first| first.elapsed()));
+                let elapsed = first.map(|first| first.elapsed());
+                let _ = done.send(elapsed.map(|elapsed| (elapsed, captured, read)));
                 return;
             }
             let keep = carry.len().saturating_sub(END_MARKER.len());
@@ -445,13 +488,100 @@ fn stage_pty() -> anyhow::Result<f64> {
     });
     // A terminal answers the console host's start-up query (primary device attributes).
     writer.write_all(b"\x1b[?1;0c")?;
-    let elapsed = finished.recv_timeout(STAGE_LIMIT);
+    let finished = finished.recv_timeout(STAGE_LIMIT);
     let _ = pty.kill();
     drop(pty);
-    let elapsed = elapsed
+    let (elapsed, captured, read) = finished
         .map_err(|_| anyhow!("no end marker within {STAGE_LIMIT:?}"))?
         .context("the output ended before the end marker")?;
-    Ok(STAGE_BYTES as f64 / MB / elapsed.as_secs_f64())
+    Ok(PtyStage { rate: STAGE_BYTES as f64 / MB / elapsed.as_secs_f64(), captured, read })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The session host's work without its I/O: where the host stage's time goes
+// ---------------------------------------------------------------------------------------------
+
+/// What a session host does with the pseudoterminal's output, in one thread and without its
+/// I/O, on `captured` (the start of the flood as the pseudoterminal gave it, `read` bytes of
+/// it for [`STAGE_BYTES`] of the kernel's): the emulator alone, fed in 64 KiB writes with its
+/// output and replies taken as the host takes them (`console_session::engine`); then also the
+/// emulator's lines turned into logical lines (`console_session::convert`); then also those
+/// encoded in their wire form, as the host's `output` messages carry them. MB/s of the
+/// kernel's bytes each, best of three passes.
+fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
+    use console_terminal::{DefaultEmulator, OutputEvent, ScreenOptions};
+    use prost::Message as _;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Part {
+        Emulator,
+        Lines,
+        Encoded,
+    }
+    let pass = |part: Part| -> anyhow::Result<(Duration, usize)> {
+        let mut emulator = DefaultEmulator::new(80, 24, ScreenOptions::default())
+            .map_err(|error| anyhow!("{error}"))?;
+        let mut lines = 0usize;
+        let mut encoded: Vec<u8> = Vec::with_capacity(128 * 1024);
+        let take = |events: Vec<OutputEvent>, lines: &mut usize, encoded: &mut Vec<u8>| {
+            for event in events {
+                let OutputEvent::Line(line) = event else { continue };
+                if part == Part::Emulator {
+                    *lines += 1;
+                    continue;
+                }
+                for logical in console_session::convert::segments(&line) {
+                    *lines += 1;
+                    if part == Part::Encoded {
+                        let wire = console_protocol::common::pb::Line::from(&logical);
+                        if encoded.len() > 64 * 1024 {
+                            encoded.clear();
+                        }
+                        wire.encode_length_delimited(encoded)
+                            .map_err(|error| anyhow!("encode: {error}"))?;
+                    }
+                }
+            }
+            anyhow::Ok(())
+        };
+        let started = Instant::now();
+        for write in captured.chunks(64 * 1024) {
+            let mut rest = write;
+            while !rest.is_empty() {
+                let used = emulator.feed(rest);
+                ensure!(used > 0, "the emulator took no input");
+                rest = &rest[used..];
+                take(emulator.take_output(), &mut lines, &mut encoded)?;
+                drop(emulator.take_replies());
+            }
+        }
+        take(emulator.finish_run(), &mut lines, &mut encoded)?;
+        Ok((started.elapsed(), lines))
+    };
+    // The kernel's bytes the captured output stands for.
+    let kernel_bytes = captured.len() as f64 * STAGE_BYTES as f64 / read.max(1) as f64;
+    let mut report = format!(
+        "{:.1} MB of pseudoterminal output ({:.3} bytes per kernel byte):",
+        captured.len() as f64 / MB,
+        read as f64 / STAGE_BYTES as f64
+    );
+    for (part, name) in [
+        (Part::Emulator, "emulator"),
+        (Part::Lines, "+ logical lines"),
+        (Part::Encoded, "+ wire encoding"),
+    ] {
+        let mut best = Duration::MAX;
+        let mut lines = 0;
+        for _ in 0..3 {
+            let (elapsed, produced) = pass(part)?;
+            best = best.min(elapsed);
+            lines = produced;
+        }
+        report.push_str(&format!(
+            " {name} {:.1} MB/s ({lines} lines);",
+            kernel_bytes / MB / best.as_secs_f64()
+        ));
+    }
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -551,8 +681,9 @@ impl Drop for ChildGuard {
 /// whenever `commit_bytes` of written lines wait (spec §10.2), with a surface budget small
 /// enough that output is removed as it goes. MB/s of the kernel's bytes.
 ///
-/// `bytes` of lines. Also returns where the time of an average commit went.
-fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
+/// `bytes` of lines. Also returns where the time of an average commit went, with the search
+/// index built afterwards ([`search_index`]), and the slowest step of that.
+fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String, Duration)> {
     let dir = tempfile::Builder::new().prefix("m08-store").tempdir()?;
     let mut store = Store::open(&dir.path().join("store"))?;
     store.set_budgets(Budgets { surface: STORE_STAGE_BUDGET, total: u64::MAX });
@@ -623,43 +754,212 @@ fn stage_store(bytes: u64, commit_bytes: u64) -> anyhow::Result<(f64, String)> {
         per(4)
     );
     breakdown.push_str("; ");
-    breakdown.push_str(&search_index(&mut store)?);
-    Ok((bytes as f64 / MB / elapsed.as_secs_f64(), breakdown))
+    let (index, slowest) = search_index(&mut store)?;
+    breakdown.push_str(&index);
+    Ok((bytes as f64 / MB / elapsed.as_secs_f64(), breakdown, slowest))
+}
+
+/// Most one step of the idle store thread's upkeep may take: a job that arrives meanwhile
+/// waits for it (M2-14: some steps took about 140 ms, an FTS5 merge or a checkpoint inside
+/// them; now each is a bounded step of its own).
+const UPKEEP_STEP_BOUND: Duration = Duration::from_millis(25);
+
+/// The value at `share` (0 to 1) of sorted `values`.
+fn percentile(values: &[Duration], share: f64) -> Duration {
+    let last = values.len().saturating_sub(1);
+    values.get((last as f64 * share).round() as usize).copied().unwrap_or_default()
+}
+
+/// p50, p99, and the slowest of `steps`, in ms.
+fn step_times(steps: &mut [Duration]) -> String {
+    steps.sort();
+    format!(
+        "p50 {:.2} ms, p99 {:.2} ms, slowest {:.2} ms",
+        percentile(steps, 0.5).as_secs_f64() * 1e3,
+        percentile(steps, 0.99).as_secs_f64() * 1e3,
+        percentile(steps, 1.0).as_secs_f64() * 1e3
+    )
 }
 
 /// Builds the search index of the output the store keeps, after the timing, step by step as
-/// the daemon's idle store thread does (M2-05, spec §3.8), and reports its size beside the
-/// chunk files and how long its steps take.
-fn search_index(store: &mut Store) -> anyhow::Result<String> {
+/// the daemon's idle store thread does (`consoled::storage`: a checkpoint of the write-ahead
+/// log when one is due, else a step of indexing, which merges the index's segments when that
+/// is due), and reports its size beside the chunk files and how long its steps take. Also
+/// returns the slowest step.
+fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration)> {
     let mut steps: Vec<Duration> = Vec::new();
+    let mut checkpoints: Vec<Duration> = Vec::new();
     let started = Instant::now();
     loop {
+        let step = Instant::now();
+        if store.checkpoint_if_due()? {
+            checkpoints.push(step.elapsed());
+            steps.push(step.elapsed());
+            continue;
+        }
         let step = Instant::now();
         let more = store.index_output(IndexLimits::DEFAULT)?;
         steps.push(step.elapsed());
         if !more {
+            // The checkpoint of what the last steps wrote, when one is due.
+            let step = Instant::now();
+            if store.checkpoint_if_due()? {
+                checkpoints.push(step.elapsed());
+                steps.push(step.elapsed());
+            }
             break;
         }
     }
     let built = started.elapsed();
-    steps.sort();
     let chunks = store.output_disk_bytes(None)?;
     let disk = store.search_index_disk_bytes()?;
     let counted = store.search_index_bytes()?;
-    let median = steps.get(steps.len() / 2).copied().unwrap_or_default();
-    let slowest = steps.last().copied().unwrap_or_default();
-    Ok(format!(
-        "search index {:.1} MB on disk ({:.1} % of {:.1} MB of chunk files), counted at {:.1} \
-         MB, built at {:.1} MB/s in {} steps (median {:.2} ms, slowest {:.2} ms)",
-        disk as f64 / MB,
-        disk as f64 * 100. / chunks.max(1) as f64,
-        chunks as f64 / MB,
-        counted as f64 / MB,
-        chunks as f64 / MB / built.as_secs_f64().max(1e-9),
-        steps.len(),
-        median.as_secs_f64() * 1e3,
-        slowest.as_secs_f64() * 1e3,
+    let count = steps.len();
+    let all = step_times(&mut steps);
+    let slowest = percentile(&steps, 1.0);
+    let checkpointed = checkpoints.len();
+    let checkpoint_times = step_times(&mut checkpoints);
+    Ok((
+        format!(
+            "search index {:.1} MB on disk ({:.1} % of {:.1} MB of chunk files), counted at \
+             {:.1} MB, built at {:.1} MB/s in {count} steps ({all}), {checkpointed} of them \
+             checkpoints ({checkpoint_times})",
+            disk as f64 / MB,
+            disk as f64 * 100. / chunks.max(1) as f64,
+            chunks as f64 / MB,
+            counted as f64 / MB,
+            chunks as f64 / MB / built.as_secs_f64().max(1e-9),
+        ),
+        slowest,
     ))
+}
+
+/// The store's work for [`STAGE_BYTES`] of the same lines through the daemon's store thread
+/// (`consoled::storage`) with the daemon's policy (`consoled::notebook`): lines handed over as
+/// host messages bring them (64 KiB), written to the chunk file every 256 KB with their output
+/// credit returned after the write (ADR-114), and a commit (rows, budget check, acknowledged
+/// sequence) once 256 KB wait and no acknowledgement is on its way (ADR-113); the chunk files
+/// are flushed on the store's flush thread while later lines are written. The host sends only
+/// within its credit window (1 MB, spec §10.3) and is otherwise instant. Without the document's
+/// size delta (one row per commit; the store stage has it). MB/s of the kernel's bytes, and the
+/// commits it took.
+fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64)> {
+    use consoled::notebook::{Effect, HostRequest};
+    use consoled::storage::{Commit, Done, Job, Step};
+    use tokio::sync::oneshot;
+
+    /// The write of every line not written yet, and their credit after it.
+    fn write(steps: &mut Vec<Step>, kernel: KernelSessionId, unwritten: &mut u64) {
+        if *unwritten > 0 {
+            steps.push(Step::Write { kernel });
+            let credit = HostRequest::Credit { credit: *unwritten };
+            steps.push(Step::Effects(vec![Effect::Host { kernel, request: credit }]));
+            *unwritten = 0;
+        }
+    }
+
+    let dir = tempfile::Builder::new().prefix("m08-thread").tempdir()?;
+    let mut store = Store::open(&dir.path().join("store"))?;
+    store.set_budgets(Budgets { surface: STORE_STAGE_BUDGET, total: u64::MAX });
+    let (_, kernel, run) = stored_run(&mut store)?;
+    let source = OutputSource::Run(run);
+    let (handle, mut reports, thread) = consoled::storage::start(store)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let total = bytes / LINE_BYTES;
+    let per_message = 64 * 1024 / LINE_BYTES;
+    let flush_bytes = console_store::output::FLUSH_BYTES;
+    let measured = runtime.block_on(async {
+        let mut credit = console_protocol::host::DAEMON_UNFLUSHED_BUDGET;
+        let mut counted = console_store::StreamSize::default();
+        let (mut unwritten, mut unflushed, mut seq, mut commits) = (0u64, 0u64, 0u64, 0u64);
+        let mut durable: Option<oneshot::Receiver<()>> = None;
+        let mut next = 0u64;
+        let started = Instant::now();
+        loop {
+            let mut steps = Vec::new();
+            let mut commit = |steps: &mut Vec<Step>,
+                              unwritten: &mut u64,
+                              unflushed: &mut u64,
+                              counted: &console_store::StreamSize,
+                              seq: u64| {
+                write(steps, kernel, unwritten);
+                let (done, receiver) = oneshot::channel();
+                steps.push(Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, counted.size())],
+                    acked: Some((kernel, seq)),
+                    ..Commit::default()
+                }));
+                steps.push(Step::Effects(vec![Effect::Notify(done)]));
+                *unflushed = 0;
+                commits += 1;
+                receiver
+            };
+            // The host sends while its credit lasts.
+            while next < total && credit >= per_message * LINE_BYTES {
+                let end = (next + per_message).min(total);
+                let lines: Vec<LogicalLine> = (next..end)
+                    .map(|n| Ok(LogicalLine::segment(StyledText::plain(flood_line(n))?, 79, false)))
+                    .collect::<anyhow::Result<_>>()?;
+                let message = (end - next) * LINE_BYTES;
+                counted.append(next, &lines)?;
+                steps.push(Step::Append { kernel, source, first_line: next, lines });
+                next = end;
+                seq += 1;
+                credit -= message;
+                unwritten += message;
+                unflushed += message;
+                if unflushed >= flush_bytes && durable.is_none() {
+                    durable =
+                        Some(commit(&mut steps, &mut unwritten, &mut unflushed, &counted, seq));
+                } else if unwritten >= flush_bytes {
+                    write(&mut steps, kernel, &mut unwritten);
+                }
+            }
+            // A flush that waited for the acknowledgement before it, and the last one.
+            let due = unflushed >= flush_bytes || (next == total && unflushed > 0);
+            if due && durable.is_none() {
+                durable = Some(commit(&mut steps, &mut unwritten, &mut unflushed, &counted, seq));
+            }
+            if !steps.is_empty() {
+                handle.reserve().await?.send(Job { steps });
+            }
+            if next == total && unflushed == 0 && durable.is_none() {
+                break;
+            }
+            match reports.recv().await {
+                Some(Done::Effects(effects)) => {
+                    for effect in effects {
+                        match effect {
+                            Effect::Host {
+                                request: HostRequest::Credit { credit: back }, ..
+                            } => {
+                                credit += back;
+                            }
+                            Effect::Notify(done) => {
+                                let _ = done.send(());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Done::Pruned(_)) => {}
+                Some(Done::Failed(why)) => bail!("the store failed: {why}"),
+                None => bail!("the store thread ended"),
+            }
+            if durable.as_mut().is_some_and(|receiver| receiver.try_recv().is_ok()) {
+                durable = None;
+            }
+        }
+        let elapsed = started.elapsed();
+        let size = handle.read(move |store| store.output_size(source)).await??;
+        ensure!(size.lines == total, "the store holds {} lines, not {total}", size.lines);
+        ensure!(size.first_line > 0, "the stage removed no output");
+        anyhow::Ok((bytes as f64 / MB / elapsed.as_secs_f64(), commits))
+    });
+    drop(handle);
+    let _ = thread.join();
+    measured
 }
 
 /// A stored surface whose kernel session runs one run, as the daemon stores them.
