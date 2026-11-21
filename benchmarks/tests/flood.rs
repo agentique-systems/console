@@ -110,7 +110,7 @@ const STORE_STAGE_BUDGET: u64 = 64_000_000;
 /// The longest a store stage, or the index build after it, goes on: on a new builder the disk
 /// can be slow for a while, and the whole test must finish within nextest's limit. A stage
 /// that stops early reports its rate over what it did.
-const STORE_STAGE_LIMIT: Duration = Duration::from_secs(20);
+const STORE_STAGE_LIMIT: Duration = Duration::from_secs(12);
 /// Megabyte, as spec §1.5 writes M-08's target.
 const MB: f64 = 1_000_000.0;
 /// Spec §1.5 M-08 target.
@@ -227,9 +227,6 @@ fn flood() -> anyhow::Result<()> {
     println!("MEASURE stage.pty {pty:.1} MB/s");
     let host = stage_host(&profile).context("stage host")?;
     println!("MEASURE stage.host {host:.1} MB/s");
-    // The flood itself before the store's stages, whose disk work on a new builder can take
-    // long (each stage stops after `STORE_STAGE_LIMIT`).
-    let e2e = end_to_end().context("end to end")?;
     let host_side = stage_host_side(&pty_stage.captured, pty_stage.read).context("host work")?;
     println!("MEASURE stage.host without its I/O, one thread: {host_side}");
     drop(pty_stage);
@@ -248,6 +245,9 @@ fn flood() -> anyhow::Result<()> {
         sent as f64 / MB,
         sent as f64 / 1e3 / commits.max(1) as f64
     );
+    // Each store stage stops after `STORE_STAGE_LIMIT`, so the flood starts in time however
+    // slow a new builder's disk is for a while.
+    let e2e = end_to_end().context("end to end")?;
 
     let lines = FLOOD_BYTES / LINE_BYTES;
     let rates = e2e.window_rates(lines);
