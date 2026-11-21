@@ -44,7 +44,9 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 | M2-12 clipboard and keys end to end | reviews CHANGES_REQUIRED ×3 (type-ahead allow, click hijack, activation click) → accepted round 3; **merged** |
 | M2-04 palette, keymaps, keyboard operation | **merged** (e24f32b): 53 commands in one registry, Ctrl+Shift+P palette over any focus, `keymap.toml` (bad file → one notice); desktop keyboard-only walk 35/35 (94/94 checks); gui gates win 522, linux 517 |
 | M2-14 store follow-ups | **merged** (via lead-int4, linux 2529 / windows 2737): flush thread (writes no longer wait behind commits), idle index steps ≤ ~12 ms (was 143), checkpoint after a flood 13 ms (was up to 545), store alone ~80 MB/s; review CHANGES_REQUIRED (write ordering) → fixed. M-08 end to end ~35–40 MB/s: the session host (≈ 47 MB/s alone) is the limit; builder volumes restored lazily distort runs |
-| M2-10 M2 exit | PARTIAL, merged (ac10b32): `docs/progress/m2-exit.md`; P0 21/24 pass on Windows (F-004 not Windows; F-019 GUI part and F-020 wait for Scenario H); L, M, O, R pass; new Scenario W (API server, test loop, shell, nvim notes) survives GUI and daemon restart with the same PIDs, 200/200 ticks, unsaved text kept; H after M2-14 |
+| M2-10 M2 exit | merged (fdbd87e): `docs/progress/m2-exit.md` verdict **not met** — L, M, O, R, W pass; P0 21/24; Scenario H headless passes except M-08 (38.0 MB/s, host-limited); the window under a 1 GB flood fails (ingestion ~2 MB/s with a window, typing p95 567 ms, find stops before the end, head/removed rows unverifiable) |
+| M2-15 window under a flood | working |
+| M2-16 M-08 host data path + scratch volume | working |
 | UI improvements | the human tried trial 3 (2026-11-20): "a good start"; UI improvements to plan later. Seen by M2-10: a finished long cell does not scroll to its end |
 | M2-13 Git Bash Prompt-level fixes | **merged** (f6cb5cd): resizes kept apart from pastes bash has not taken, readline woken (space, backspace) before the first paste after a resize — `[200~` measured 1/32 before, 0 after; a redrawn prompt is no output cell (6 stray cells in 50 runs before, 0 after); Windows 122/122 targeted |
 
