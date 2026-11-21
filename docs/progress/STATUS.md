@@ -61,7 +61,7 @@ local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 `%LOCALAPPDATA%\console-dev\try\20261121-151300-2248\` (main c0df6a0, release build on its own
 builder, 6 files verified; start and stop lines in its README.txt). New since trial 3: the command
 palette (Ctrl+Shift+P, 53 commands with their keys), `keymap.toml`, full keyboard operation, the
-store's flush thread and bounded upkeep. Trial 3 (`try61120-223228-f047`) was tried by the
+store's flush thread and bounded upkeep. Trial 3 (`try\20261120-223228-f047`) was tried by the
 human: "a good start; UI improvements later".
 
 ## M1 planned (2026-11-19)
