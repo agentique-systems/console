@@ -467,10 +467,7 @@ impl Find {
     pub fn previous_match(&mut self) -> Option<SearchMatch> {
         let last = self.matches.len().checked_sub(1)?;
         let index = match self.current.and_then(|at| self.index_of(at)) {
-            None if self.origin.is_some() => match self.before_origin().checked_sub(1) {
-                Some(index) => index,
-                None => return None,
-            },
+            None if self.origin.is_some() => self.before_origin().checked_sub(1)?,
             Some(index) if index > 0 => index - 1,
             Some(_) if self.behind != Behind::Done && self.status != FindStatus::Done => {
                 return self.current_match();
