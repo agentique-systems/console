@@ -46,6 +46,7 @@
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -75,6 +76,7 @@ use console_integration_tests::raw::RawClient;
 use console_protocol::client::{CLIENT_SUPPORTED, pb};
 use console_protocol::common::WireId;
 use console_protocol::common::handshake::ClientKind;
+use console_pty::pin;
 use console_store::Store;
 
 /// Selects the role of this binary when a session host starts it as a kernel.
@@ -224,7 +226,42 @@ const PHASES: &[Company] = &[
     Company::Headless,
 ];
 
+/// The directory Cargo puts the profile's executables in (`consoled`, `console-host`).
+fn profile_dir() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().context("this binary's directory")?;
+    Ok(match dir.file_name() {
+        Some(name) if name == "deps" => dir.parent().unwrap_or(dir),
+        _ => dir,
+    }
+    .to_path_buf())
+}
+
+/// Puts the pinned ConPTY pair beside the session host, as an installation would: an
+/// optimised build loads it only from there (spec §13.2). Nothing to do where the developer
+/// cache holds no pair (every platform but Windows).
+fn install_pinned_conpty() -> anyhow::Result<()> {
+    let (Some(files), Some(root)) = (pin::for_host(), pin::dev_cache_root()) else {
+        return Ok(());
+    };
+    let from = pin::dir_under(&root, files);
+    if !from.is_dir() {
+        return Ok(());
+    }
+    let to = pin::dir_under(&profile_dir()?, files);
+    std::fs::create_dir_all(&to)?;
+    for name in [pin::DLL_NAME, pin::HOST_NAME] {
+        let target = to.join(name);
+        if !target.exists() {
+            std::fs::copy(from.join(name), &target)
+                .with_context(|| format!("copy {} to {}", name, to.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn a_window_costs_a_flood_nothing() -> anyhow::Result<()> {
+    install_pinned_conpty()?;
     let mut measured = Vec::new();
     for company in PHASES {
         let phase = phase(*company).with_context(|| format!("phase {}", company.name()))?;

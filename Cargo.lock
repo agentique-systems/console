@@ -1050,6 +1050,7 @@ dependencies = [
  "console-integration-tests",
  "console-platform",
  "console-protocol",
+ "console-pty",
  "console-store",
  "tempfile",
  "thiserror 2.0.21",

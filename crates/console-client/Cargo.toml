@@ -32,6 +32,8 @@ tempfile.workspace = true
 anyhow.workspace = true
 console-document-view.workspace = true
 console-integration-tests = { path = "../../integration-tests" }
+# The pinned ConPTY pair an optimised session host loads from beside it.
+console-pty.workspace = true
 console-store.workspace = true
 
 [[test]]
