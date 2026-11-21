@@ -199,16 +199,24 @@ the "hidden lines" row at the top after Ctrl+Home; following again after Ctrl+En
 followed output whose lines wrap shows its last line (`console-document-view`: 200 lines of three
 rows each), the cause of Scenario W's `w-w7-loop-done`.
 
-**The window part was not run again.** The desktop run of `the_flood_on_a_desktop` in the
-`bench` profile with the new driver (20261121-165414-1366: typing timed with
-`latency.ps1`'s screen probe besides UI Automation polling, Ctrl+Home and Ctrl+End, search from
-the end) never started its job: its local watcher was stopped by the agent harness for low
-memory on the lead's PC before the builder's desktop session took the command, and the harness
-forbids starting it again unasked. Until it runs, the window's checks stand as in 152535-cd58
-above. The command: `xtask remote run --os windows --desktop --direct-nextest --prepare "build
---profile bench -p consoled -p console-host" -- nextest run --cargo-profile bench --config-file
+**The window part, run again by the lead** (desktop 20261121-200143-8a3c at `c0b3215` = main +
+M2-15 + M2-16, `bench` profile, m6i.2xlarge desktop with the Basic Render Driver; the command:
+`xtask remote run --os windows --desktop --direct-nextest --prepare "build --profile bench -p
+consoled -p console-host" -- nextest run --cargo-profile bench --config-file
 apps/console/tests/scenarios.nextest.toml -p console --run-ignored only --no-capture
-the_flood_on_a_desktop` (the test installs the pinned ConPTY beside the optimised programs).
+the_flood_on_a_desktop`):
+
+| Check | Result |
+|---|---|
+| The flood (1000 MB, 12,500,000 lines) runs and its cell succeeds | ok (82.1 s, 12.2 MB/s through the window: the desktop's root volume is restored lazily and cannot take a scratch volume, so this is not an ingestion number; the client's cost is measured headless above) |
+| Typing in the other notebook during the flood within M-03 × 2 (screen probe) | **ok**: p95 111.6 ms against 62.9 ms idle, ratio 1.77, 0 lost (was 567 against 35 ms) |
+| The daemon within its memory model | ok: 15 → 89 MiB (the 64 MB chunk cache); the window 52 → 88 MiB |
+| The finished cell shows its end | **ok** (was Scenario W's open point 3) |
+| Ctrl+Home: "earlier output removed" above the head, and the head (first kept line 7,286,295) | **ok** |
+| Ctrl+Home: the "N lines hidden" row | FAIL: the head is taller than the narrow pane, the row lies below the view (driver; M2-15b) |
+| Ctrl+End: the end again | ok |
+| Find: the line near the end | **ok**: "1 of 1" 0.6 s after typing |
+| … and the cell shows the line | FAIL: in a pane 290 px wide the find bar wraps its query a character per line and grows to ~200 px; the match is counted but its line is not in view (M2-15b) |
 
 Gates at `9979cc3`: Linux `xtask ci` 2,535/2,535 (20261121-183822-efdd); Linux `--gpui xtask ci
 --gui` fmt, hygiene, clippy, nextest 520/520 (20261121-184428-a15c; its cross checks fail as on
@@ -242,9 +250,8 @@ window can be closed and opened, even the engine killed, with all four still run
 1. **M2 exit is NOT fully met.** Gaps: M-08 38.0 of 50 MB/s (host-limited, M2-14; to M3 as a performance package); in the window under a 1 GB flood, typing is slow (p95 567 ms), search stops before the needle line near the end, and the head and "earlier output removed" rows were not verified. M-03 is inconclusive, as in M1.
 2. **Kernel manager (F-034) is P1**; Scenario L's "visible in the kernel manager" is the
    status bar's "N detached" count.
-3. **A finished cell does not scroll to its end.** In W's shot `w-w7-loop-done` the test loop's
-   finished cell (200 lines in a narrow pane) shows ticks 63–64, not 200. Found by the driver; not
-   investigated, not fixed here (GUI; M2-03/M2-04 area).
+3. **A finished cell does not scroll to its end** — fixed in M2-15 (the pane's height estimate),
+   verified in the window by desktop H 8a3c ("the finished cell shows its end").
 4. **Window text for assistive technology holds the rows shown only** (so a finished long cell
    is not readable in full through UI Automation); F-042 accessibility baseline is P1.
 5. **Windows ConPTY swallows input sequences**, so Scenario O's strongest injection proof (the
