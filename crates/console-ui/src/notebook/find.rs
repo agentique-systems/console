@@ -220,13 +220,12 @@ pub fn bar_element(
         .flex_basis(px(FIELD_BASIS))
         .min_w(px(FIELD_MIN_WIDTH))
         .child(bar.field.clone());
-    // What the bar says and "Keep searching" go together: on the field's row while they fit,
-    // else on a row of their own, as wide as the bar, the text cut short.
+    // What the bar says and "Keep searching" go together: on the field's row while they fit
+    // (the field takes the room left), else on a row of their own, the text cut short.
     let said = div()
         .flex()
         .items_center()
         .gap_2()
-        .flex_grow(1.)
         .flex_shrink(1.)
         .min_w_0()
         .overflow_hidden()
