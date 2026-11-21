@@ -1553,6 +1553,13 @@ impl<S: VtScreen> Engine<S> {
         let data = host::host_message_uses_credit(&body);
         let seq = self.next_seq;
         let (frame, len) = frame(&pb::HostMessage { seq, body: Some(body) });
+        self.push_frame(seq, frame, len, data);
+    }
+
+    /// Queues the frame of the reliable message `seq` (the next one), of `len` payload bytes;
+    /// `data` when it counts against the daemon's credit.
+    fn push_frame(&mut self, seq: u64, frame: Frame, len: u64, data: bool) {
+        debug_assert_eq!(seq, self.next_seq);
         self.next_seq += 1;
         self.unacked_bytes += len;
         self.unsent_bytes += len;
@@ -2010,23 +2017,26 @@ impl<S: VtScreen> Engine<S> {
                 OutputStream::Background(burst)
             }
         };
-        let mut batch: Vec<common_pb::Line> = Vec::new();
+        // The lines of the message being filled, each encoded once as it joins
+        // (`host::push_output_line`); the message's frame is built around them.
+        let mut batch = BytesMut::with_capacity(STREAM_TARGET_LEN + 1024);
         let mut batch_len = 0usize;
         let mut first = self.next_line;
         for wire in lines {
             // The line, its field tag, and its length prefix.
             let len = wire.encoded_len() + 4;
             if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
-                self.push_output(stream, first, std::mem::take(&mut batch));
+                self.push_output(stream, first, &batch);
+                batch.clear();
                 first = self.next_line;
                 batch_len = 0;
             }
-            batch.push(wire);
+            host::push_output_line(&wire, &mut batch);
             batch_len += len;
             self.next_line += 1;
         }
         if !batch.is_empty() {
-            self.push_output(stream, first, batch);
+            self.push_output(stream, first, &batch);
         }
     }
 
@@ -2090,16 +2100,23 @@ impl<S: VtScreen> Engine<S> {
         fate
     }
 
-    fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: Vec<common_pb::Line>) {
+    /// A reliable `output` message of `stream` from line `first_line` on, whose lines are
+    /// encoded in `lines` (`host::push_output_line`).
+    fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: &[u8]) {
         use pb::output_stream::Stream;
         let stream = match stream {
             OutputStream::Run(run) => Stream::Run(run.to_wire()),
             OutputStream::Startup => Stream::Startup(true),
             OutputStream::Background(burst) => Stream::BackgroundBurst(burst),
         };
-        let stream = Some(pb::OutputStream { stream: Some(stream) });
+        let stream = pb::OutputStream { stream: Some(stream) };
         let at_ms = self.now.0;
-        self.push_reliable(HostBody::Output(pb::OutputLines { stream, first_line, lines, at_ms }));
+        let seq = self.next_seq;
+        // The message fits one frame (see `frame`): it closes before the line that would take it
+        // past `STREAM_TARGET_LEN`, and a single line is far below the limit.
+        let (frame, len) = host::output_frame(seq, &stream, first_line, lines, at_ms)
+            .expect("an output message fits one frame");
+        self.push_frame(seq, frame, len, true);
     }
 
     // --- timers and the live screen -----------------------------------------------------------

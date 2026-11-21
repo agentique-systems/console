@@ -558,7 +558,7 @@ fn stage_pty() -> anyhow::Result<PtyStage> {
 /// ([`stage_engine`]). MB/s of the kernel's bytes each, the better of two passes.
 fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
     use bytes::BytesMut;
-    use console_protocol::common::{STREAM_TARGET_LEN, codec, pb as common_pb};
+    use console_protocol::common::STREAM_TARGET_LEN;
     use console_protocol::host::pb as host_pb;
     use console_terminal::{Chunk, DefaultEmulator, MarkerScanner, OutputEvent, ScreenOptions};
     use prost::Message as _;
@@ -569,22 +569,11 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
         Encoded,
         Framed,
     }
-    /// `lines` as one `output` message's frame, as the engine frames it.
-    fn frame(lines: Vec<common_pb::Line>, run: &[u8]) -> anyhow::Result<BytesMut> {
+    /// The encoded `lines` as one `output` message's frame, as the engine frames it.
+    fn frame(lines: &[u8], run: &[u8]) -> anyhow::Result<bytes::Bytes> {
         let stream = host_pb::output_stream::Stream::Run(run.to_vec());
-        let output = host_pb::OutputLines {
-            stream: Some(host_pb::OutputStream { stream: Some(stream) }),
-            first_line: 1,
-            lines,
-            at_ms: 1,
-        };
-        let message = host_pb::HostMessage {
-            seq: 1,
-            body: Some(host_pb::host_message::Body::Output(output)),
-        };
-        let mut buf = BytesMut::new();
-        codec().encode(&message, &mut buf)?;
-        Ok(buf)
+        let stream = host_pb::OutputStream { stream: Some(stream) };
+        Ok(console_protocol::host::output_frame(1, &stream, 1, lines, 1)?.0)
     }
     let run = RunId::new().to_wire();
     let pass = |part: Part| -> anyhow::Result<(Duration, usize)> {
@@ -597,7 +586,7 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
         let mut take = |events: Vec<OutputEvent>, lines: &mut usize, encoded: &mut Vec<u8>| {
             // As the engine batches them: messages of about 64 KiB, the last one of each feed
             // shorter.
-            let (mut batch, mut batch_len) = (Vec::new(), 0usize);
+            let (mut batch, mut batch_len) = (BytesMut::new(), 0usize);
             for event in events {
                 let OutputEvent::Line(line) = event else { continue };
                 if part == Part::Emulator {
@@ -621,16 +610,17 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
                     for line in wire.drain(..) {
                         let len = line.encoded_len() + 4;
                         if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
-                            drop(frame(std::mem::take(&mut batch), &run)?);
+                            drop(frame(&batch, &run)?);
+                            batch.clear();
                             batch_len = 0;
                         }
-                        batch.push(line);
+                        console_protocol::host::push_output_line(&line, &mut batch);
                         batch_len += len;
                     }
                 }
             }
             if !batch.is_empty() {
-                drop(frame(batch, &run)?);
+                drop(frame(&batch, &run)?);
             }
             anyhow::Ok(())
         };
@@ -1609,6 +1599,15 @@ fn run_end_to_end(harness: &mut DaemonHarness, seeded: &Seeded) -> anyhow::Resul
     let disk = store.output_disk_bytes(Some(seeded.flood_document))?;
     drop(store);
     let mut diagnosis = diagnose(harness, &progress)?;
+    // The flood's session host's own counters, when it was built with them (`console-host`
+    // feature `profile`): its log is `<kernel session>.log` below the daemon's data directory.
+    if let Some(log) = find_file(harness.data_dir(), &format!("{}.log", flood.id), 6) {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        for line in text.lines().filter(|line| line.contains("console_host::profile")) {
+            diagnosis.push_str("\n  the flood's session host: ");
+            diagnosis.push_str(line);
+        }
+    }
     if let Some((cpu, wall)) = daemon_cpu {
         diagnosis.insert_str(
             0,
@@ -1799,6 +1798,24 @@ impl Watch {
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
+
+/// The first file named `name` below `dir`, at most `depth` directories down.
+fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirectories = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() && entry.file_name() == name => return Some(path),
+            Ok(kind) if kind.is_dir() => subdirectories.push(path),
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    subdirectories.iter().find_map(|subdirectory| find_file(subdirectory, name, depth - 1))
+}
 
 /// The directory Cargo puts the profile's executables in.
 fn profile_dir() -> anyhow::Result<PathBuf> {
