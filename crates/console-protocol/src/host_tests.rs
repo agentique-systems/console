@@ -983,6 +983,43 @@ proptest::proptest! {
     }
 }
 
+/// An `output` frame as large as the engine's real messages (16–64 KiB: a 3-byte length for the
+/// lines), and a 16 KiB line of alternating style runs, is still the codec's frame, byte for byte.
+#[test]
+fn a_large_output_frame_of_encoded_lines_is_the_codecs() {
+    use console_domain::limits::MAX_TEXT_BYTES;
+    use console_domain::output::{Style, StyleFlags, StyleRun};
+    let bold = Style { flags: StyleFlags::BOLD, ..Style::default() };
+    let striped: Vec<StyleRun> = (0..MAX_TEXT_BYTES / 4)
+        .map(|i| StyleRun { len: 4, style: if i % 2 == 0 { bold } else { Style::default() } })
+        .collect();
+    let striped = StyledText::new("x".repeat(MAX_TEXT_BYTES), striped, Vec::new()).unwrap();
+    let striped: crate::common::pb::Line =
+        (&LogicalLine::segment(striped, MAX_TEXT_BYTES as u32, false)).into();
+    let plain = (0..700).map(|i| output_line(&format!("{i:>90}"), i % 3 == 0, false, false));
+    let cases = [plain.collect::<Vec<_>>(), vec![striped.clone()], vec![striped.clone(), striped]];
+    for wire in cases {
+        let stream = pb::OutputStream { stream: Some(pb::output_stream::Stream::Startup(true)) };
+        let mut encoded = BytesMut::new();
+        for line in &wire {
+            push_output_line(line, &mut encoded);
+        }
+        assert!(encoded.len() > 1 << 14, "{} bytes: no 3-byte length", encoded.len());
+        let (frame, len) = output_frame(7, &stream, 1 << 33, &encoded, 1_700_000_000_000).unwrap();
+        let output = pb::OutputLines {
+            stream: Some(stream),
+            first_line: 1 << 33,
+            lines: wire,
+            at_ms: 1_700_000_000_000,
+        };
+        let message = pb::HostMessage { seq: 7, body: Some(HostBody::Output(output)) };
+        let mut expected = BytesMut::new();
+        crate::common::codec().encode(&message, &mut expected).unwrap();
+        assert_eq!(&frame[..], &expected[..]);
+        assert_eq!(len, (expected.len() - HEADER_LEN) as u64);
+    }
+}
+
 /// Lines beyond the frame limit are refused, as the codec refuses them.
 #[test]
 fn an_output_frame_beyond_the_frame_limit_is_refused() {
