@@ -53,12 +53,16 @@ and M-03 are measured on an EC2 desktop, see below, and not gated. M-08 runs on 
 
 `cargo xtask bench --os windows --metric M-08 [--save-baseline]` runs
 `benchmarks/tests/flood.rs` (feature `flood`) on the reference builder: `remote run --exclusive
---instance-type <reference> --direct-nextest --prepare "build --profile bench -p consoled -p
-console-host" -- nextest run --cargo-profile bench --profile ci -p console-benchmarks --features
-console-benchmarks/flood --test flood`. It cannot be a `cargo bench` target: the daemon starts
-session hosts detached, which cargo's job forbids on Windows. It runs alone (`--metric M-08`
-only, no `--slow`), writes its results like the bench targets, always offers them as baseline
-candidates (collected with `--save-baseline`), and judges them when baselines of M-08 exist.
+--instance-type <reference> --scratch-volume 20 --direct-nextest --prepare "build --profile bench
+-p consoled -p console-host" -- nextest run --cargo-profile bench --profile ci -p
+console-benchmarks --features console-benchmarks/flood --test flood`. It cannot be a `cargo
+bench` target: the daemon starts session hosts detached, which cargo's job forbids on Windows.
+It runs alone (`--metric M-08` only, no `--slow`), writes its results like the bench targets,
+always offers them as baseline candidates (collected with `--save-baseline`), and judges them
+when baselines of M-08 exist. Its temporary directories (the store stages' stores, the daemon's
+data directory) are on the builder's scratch volume (`CONSOLE_SCRATCH_DIR`, since M2-16): a new
+builder's root volume is restored lazily from its image, and 5 of 8 M2-14 runs met chunk-file
+flushes of 150–900 ms that way.
 
 | Id | What |
 |---|---|
@@ -69,9 +73,13 @@ candidates (collected with `--save-baseline`), and judges them when baselines of
 | `M-08.stage.host` | the kernel through a `console-host` binary to a stand-in daemon that acknowledges at once (pseudoterminal, scanner, emulator, line conversion, framing), MB/s |
 | `M-08.stage.store` | the store's work for the same lines: writer, the lines written to the chunk file every 256 KB (ADR-114), a transaction (chunk files flushed, rows, size delta, budget check, acknowledged sequence) every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, called in order on one thread, MB/s; a second line with 1 MiB commits; since M2-14 each stops after 12 s and reports the rate over what it did |
 
-Printed besides (M2-14, not metrics): the session host's work without its I/O on the first
-32 MiB the pseudoterminal gave (emulator alone, then with logical lines, then with their wire
-encoding; one thread); the store's work through the daemon's store thread with its flush
+Printed besides (M2-14, M2-16; not metrics): the session host's work without its I/O on the
+first 32 MiB the pseudoterminal gave, one thread: the emulator alone, then with the lines in
+their wire form, then with their encoding, then with the engine's marker scanning and framing
+into messages, and the real engine (`console_session::Engine` with a daemon `Link` in memory)
+beside the daemon's decoding of its frames; the host stage's CPU time and, for a `console-host`
+built with its feature `profile`, its timing counters (reader, loop, writer), also those of
+the end-to-end flood's session host; the daemon's CPU time during the flood; the store's work through the daemon's store thread with its flush
 thread and the daemon's flush policy, the host instant within its credit window; the idle steps
 that build the search index after the 256 KB stage, p50/p99/slowest of the indexing steps and
 of the checkpoints apart, and the first checkpoint, of what the stage's commits left in the
