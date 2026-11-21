@@ -713,11 +713,14 @@ fn waiting_base64() -> Harness {
 fn index_as_before(automerge: i64, autocheckpoint: i64) -> Steps {
     let mut h = waiting_base64();
     let conn = h.store().conn_for_tests();
-    conn.execute(
-        "INSERT INTO output_text (output_text, rank) VALUES ('automerge', ?1)",
-        [automerge],
-    )
-    .unwrap();
+    // FTS5's defaults for the rest: a level merged all at once at 16 segments.
+    for (key, value) in [("automerge", automerge), ("usermerge", 4), ("crisismerge", 16)] {
+        conn.execute(
+            "INSERT INTO output_text (output_text, rank) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .unwrap();
+    }
     conn.pragma_update(None, "wal_autocheckpoint", autocheckpoint).unwrap();
     let mut steps = Steps::default();
     loop {

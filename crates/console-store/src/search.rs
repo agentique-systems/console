@@ -28,10 +28,11 @@
 //! 64 pages per level of the index) and all at once when a level holds 16 segments
 //! ("crisismerge"), which made a few steps take some 140 ms instead of 4. The store turns
 //! automerge off ([`open_index`]) and merges in steps of their own instead ([`merge_step`]): at
-//! most [`MERGE_PAGES`] pages each, between the steps that index, once
-//! [`MERGE_AFTER_SEGMENTS`] new segments wait and for as long as there is merge work, so that
-//! no level grows to a crisis merge. A deletion (retention, a clear) leaves the merge to these
-//! steps too, instead of a publishing commit.
+//! most [`MERGE_PAGES`] pages each, between the steps that index, once a level holds
+//! [`MERGE_AFTER_SEGMENTS`] segments (FTS5's `usermerge`) and for as long as there is merge work.
+//! FTS5's crisis merge is set to twice as many segments, which the merge steps keep a level
+//! from reaching. A deletion (retention, a clear) leaves the merge to these steps too, instead
+//! of a publishing commit.
 //!
 //! # Searching ([`search`])
 //!
@@ -138,12 +139,20 @@ pub const INDEX_SHARE_PERCENT: u64 = 20;
 /// FTS5's own unit of incremental merge work is 64 pages per level, done inside an insert.
 pub(crate) const MERGE_PAGES: i64 = 32;
 
-/// FTS5's setting for merging inside a write: 0, never (module documentation).
-const AUTOMERGE: i64 = 0;
+/// Segments of a level that a merge step merges, and new segments after which one is tried
+/// *(tunable)*: FTS5's `usermerge`. The level of new segments is merged once it holds this
+/// many, as FTS5's own crisis merge did by default; a step tried earlier finds nothing to do.
+pub(crate) const MERGE_AFTER_SEGMENTS: u32 = 16;
 
-/// New segments after which a merge step is tried: FTS5 merges a level once it holds this many
-/// (its `usermerge`, left at its default), so a step tried earlier would find nothing to do.
-pub(crate) const MERGE_AFTER_SEGMENTS: u32 = 4;
+/// FTS5's settings (module documentation): no merging inside a write (`automerge` 0), merge
+/// steps merge a level of [`MERGE_AFTER_SEGMENTS`] segments (`usermerge`), and a write merges a
+/// level all at once only at twice as many (`crisismerge`), which the merge steps keep a level
+/// from reaching.
+const FTS5_MERGING: [(&str, i64); 3] = [
+    ("automerge", 0),
+    ("usermerge", MERGE_AFTER_SEGMENTS as i64),
+    ("crisismerge", 2 * MERGE_AFTER_SEGMENTS as i64),
+];
 
 /// Most indexed rows one step takes out of the index to keep its share; then the waiting row is
 /// left out instead.
@@ -293,17 +302,26 @@ fn unindex_all(conn: &mut Connection, unicode: Option<&str>) -> Result<(), Store
 /// emptied, and every row waits to be indexed again (client.md "Search": "an index built at
 /// another Unicode version is rebuilt"); rows whose chunk could not be read wait again
 /// (`indexed = 2`: a chunk may be readable again); FTS5 merges only in steps of their own
-/// (`automerge` off, a setting stored with the index; module documentation). Writes nothing
-/// when there is nothing to do.
+/// (`FTS5_MERGING`, settings stored with the index; module documentation). Writes nothing when
+/// there is nothing to do.
 pub(crate) fn open_index(conn: &mut Connection) -> Result<(), StoreError> {
-    let automerge: Option<i64> = conn
-        .query_row("SELECT v FROM output_text_config WHERE k = 'automerge'", [], |row| row.get(0))
-        .optional()?;
-    if automerge != Some(AUTOMERGE) {
-        conn.execute(
-            "INSERT INTO output_text (output_text, rank) VALUES ('automerge', ?1)",
-            [AUTOMERGE],
-        )?;
+    let mut differ = false;
+    for (key, value) in FTS5_MERGING {
+        let stored: Option<i64> = conn
+            .prepare_cached("SELECT v FROM output_text_config WHERE k = ?1")?
+            .query_row([key], |row| row.get(0))
+            .optional()?;
+        differ |= stored != Some(value);
+    }
+    if differ {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (key, value) in FTS5_MERGING {
+            tx.execute(
+                "INSERT INTO output_text (output_text, rank) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
     }
     let unreadable: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM output_search WHERE indexed = 2)",
