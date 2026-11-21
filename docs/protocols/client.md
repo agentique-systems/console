@@ -191,7 +191,10 @@ in output, including output no client has loaded (`console_domain::search`). Not
   a scope is the newest on a connection: a page still waiting when the same connection sends a
   newer search of the same scope is answered `BUSY` (it was replaced, not failed). A client
   that still wants that page asks for it again; one that moved on ignores the answer.
-- *Where a search resumes.* `after` is the position of a match received or a `next`. The search
+- *Where a search resumes.* `after` is any position: usually a match received or a `next`, but
+  a client may also start a search at a line of its own choosing (a find that begins where the
+  user is, or searches backward in windows before the end of an output), and the daemon treats
+  every position alike. The search
   resumes there as a search of the whole line would (`SearchQuery::resume_after`): when the
   text matches at `after`, at `after` plus the length of that match; otherwise at the character
   after `after`. Either way it finds exactly the whole line's matches that start after `after`.
