@@ -1,12 +1,13 @@
 # ADR-114: Output credit returns when lines are written; chunk files grow by appending
 
-Status: Proposed 2026-11-20 (M2-11; review 1 APPROVE_WITH_FOLLOWUPS, round 1 applied). Built
-and checked (clippy); tests and the M-08 measurement are pending on EC2. The spec text changes
+Status: Proposed 2026-11-20 (M2-11; review 1 APPROVE_WITH_FOLLOWUPS, round 1 applied); decision
+7 added 2026-11-21 (M2-14), with the measurements below ("Measured"). The spec text changes
 below wait for the human's approval (STATUS question 6).
 Spec: §1.5 M-08, §6.3, §6.5, §10.1, §10.2, §10.3, §10.4, §15.1
 Code: `crates/console-store/src/output/` (`mod.rs` writer, publish, and `truncate_tails`,
 `chunk.rs` format, `cache.rs`, `crc.rs`), `crates/console-store/src/store.rs`
-(`Store::write_output`, recovery), `apps/consoled/src/storage.rs` (`Step::Write`),
+(`Store::write_output`, `Store::prepare_publish`, recovery), `crates/console-store/src/txn.rs`
+(`Txn::record`), `apps/consoled/src/storage.rs` (`Step::Write`, the flush thread),
 `apps/consoled/src/notebook/kernels.rs` (`OutputBook`, `Notebook::write_out`),
 `apps/consoled/src/notebook/mod.rs` (`HostRequest::Credit`), `apps/consoled/src/hosts/supervisor.rs`;
 `docs/protocols/host.md` "Flow control"; evidence `docs/progress/bench.md` "M-08: the output
@@ -66,6 +67,23 @@ one).
 6. Version 1 chunk files (written whole, rewritten in place by earlier builds) stay readable,
    whole, and are never cut. The CRC computes eight bytes per step (slicing-by-8), since every
    byte of output is checksummed on write and on read.
+7. **Chunk files are flushed on a thread of their own (M2-14).** A publish has three steps:
+   `Store::prepare_publish` (store thread: the lines in memory written, chunks started since
+   the last commit published atomically, as before) returns a `Publication` of exactly what
+   is written at that moment; `Publication::make_durable` flushes the frames appended in place
+   through a handle of its own of each chunk file (the file opened again: on Windows a
+   duplicated handle shares the writer's file object, whose writes would wait for the flush),
+   on the daemon's flush thread (`consoled::storage`); `Txn::record` (store thread) checks that every byte a row will record
+   is durable, writes the rows, and the commit adds the acknowledged sequence number as before
+   (`Txn::publish` does the three at once). While a commit waits for its flush, the store
+   thread runs the steps after it that need only the writers' memory and their file handles:
+   `Step::Write`, `Step::Append` to a writer it has and that commit keeps open, and effects that
+   only return output credit, each only where nothing it would overtake depends on it (no lines
+   and no commit wait before an append, no lines before a write, no lines and no write before
+   a credit: credit returns the lines before it, so they must be written when it goes). Every
+   other step (a commit, a read, a reply, an acknowledgement) waits, in order. A publication carries the writer's
+   generation; one that is not the writer's last is refused. Lines written after a
+   publication was prepared stay the writer's, unrecorded, for its next publication.
 
 ## Why durability holds
 
@@ -75,7 +93,17 @@ one).
 - **Every row describes a flushed prefix of its file.** Frames are flushed (appended ones with
   one data flush, a new chunk through `publish_atomic`) before the row that records them is
   committed, checked in code before every row, and nothing inside a recorded prefix is written
-  again. A crash after a write or an append leaves frames after the recorded prefix, which are
+  again. With the flush thread (decision 7) a row records the extent prepared, never more: a
+  flush covers every byte written before it started, and `Txn::record` takes only a
+  `DurablePublication`, which only `make_durable` makes, and checks each extent against the
+  flushed length the flush reported. Frames written while the flush runs lie after the
+  recorded prefix, as after any write. A row also needs the row its chunk had when the
+  publication was prepared: one removed meanwhile is refused (`StaleWriter`), never brought
+  back. The kill tests cannot catch a row recorded before its flush: a killed process's
+  written bytes stay in the operating system's cache and reach the file anyway, and only a
+  power loss would lose them. The guard against that is the types and the check above:
+  `Txn::record` takes only a `DurablePublication`, which only `make_durable` makes, and
+  `check_durable` compares each extent with the flushed length before its row. A crash after a write or an append leaves frames after the recorded prefix, which are
   never read and which the next open cuts off; a crash after the rename of a new chunk leaves
   an orphan, which `Store::open` removes; a new chunk only written (also one a reclaim
   started) is a temporary file, which `Store::open` removes. A row without its file is never
@@ -88,7 +116,18 @@ one).
   commits, appends in place, and (with 4 KiB open chunks) rolls over and renames, and checks
   after every kill that each row records whole frames of its file and that the acknowledged
   sequence equals the lines stored (`tests/kill.rs`); the store thread's write step; the
-  notebook's credit and acknowledgement order.
+  notebook's credit and acknowledgement order. For decision 7: publications prepared, then
+  written past, flushed on another thread, and recorded, among the property test's operations
+  with every failpoint; a publication that is not the writer's last refused; the store thread
+  with its flush held (`consoled::storage` tests: a write and its credit go ahead, a read and
+  the acknowledgement wait, the commit holds only the lines prepared; a write and its credit
+  wait behind lines that wait, so credit comes only once the writer holds no line; lines that
+  wait behind a commit that waits are not part of it; a failed flush fails the store); a
+  publication whose chunk was removed after it was prepared refused; and a kill test of the daemon's store thread itself, killed sixteen times while
+  writes and credit go ahead of a commit being flushed (8 KiB chunks, a 64 KB budget, so kills
+  land in rollovers and pruning too), which checks after every kill that the store opens, no
+  row lacks its chunk, every kept line reads back exactly, and the acknowledged sequence number
+  the child last saw carried out is stored with exactly the lines it covered.
 
 ## What stays bounded
 
@@ -98,6 +137,16 @@ one).
   unrecorded part, under 4 MiB.
 - **Written, not committed:** at most the host's 8 MB of unacknowledged output per session
   (beyond it the host stops reading), so a commit flushes at most a few chunk files.
+- **While a commit is flushed:** one commit at a time is in flight; the steps that wait for it
+  are at most `MAX_PARKED` (256), beyond which the store thread takes no further job and the
+  queue holds callers back as before; lines among them return no credit, so the window bounds
+  them too. The flush thread holds a handle of each chunk file of that one commit.
+- **The write-ahead log:** checkpointed while the daemon is idle, as a step of its own, once it
+  holds 32 frames; while a session prints, SQLite checkpoints it inside the commit that takes
+  it to 256 frames (`wal_autocheckpoint`, 1,000 before round 1 of the review), so the first
+  idle checkpoint after the output stops copies fewer than 256 frames and one commit's. A
+  checkpoint that fails is reported and tried again after the next job; it never stops the
+  daemon.
 - **Disk not counted by the budgets:** none after an open. Until then, frames after a recorded
   prefix (a crash or a stop after a write) are at most the rest of one 4 MiB chunk per stream.
 - **Reads:** a chunk is up to 4 MiB (it was up to about 1.1 MiB): reading one line of distant
@@ -117,6 +166,28 @@ it reaches 50 MB/s is unknown until measured, and the session host alone runs at
 50 MB/s end to end also needs the host side. The likely next lever after the measurement is an
 I/O thread that flushes while the store thread keeps writing (M2-11 step 3), so that writes,
 and with them credit, no longer wait behind a commit.
+
+## Measured (M2-14; `docs/progress/bench.md`, "M2-14")
+
+Windows reference builder (c7i.2xlarge, exclusive, `bench` profile). With decision 7 the
+store's work for the flood through the store thread moves 80–84 MB/s (commits of about 2.2 MB,
+the flush thread flushing while writes and credit go on); called in order on one thread it
+moves 21–24 MB/s at 256 KB commits and 51–53 MB/s at 1 MiB ones. The store is no longer what
+limits M-08. The session host is: 45–48 MB/s through the host stage, of which its own work on
+one thread (emulator, logical lines, wire encoding) would allow 74–78 MB/s. End to end the flood
+reached 33.2 MB/s on a volume that was not slow (quarters 39.9, 32.6, 24.7, 40.9; the third is
+where retention starts removing chunk files), and 45.1 and 43.5 MB/s in the last quarters of a
+run whose volume recovered during the flood (the host stage alone: 48.9). On new builders whose
+volume was still restored
+lazily from its image, chunk-file flushes of 1 MB took 150–900 ms and the flood fell to 4 MB/s,
+whatever the code did: M-08 needs a reference builder whose volume is not restored lazily.
+
+After review 1: a write through the writer's handle while 4 MiB of the file were flushed
+through a duplicate of that handle took as long as the flush (p50 9.6 ms; on Windows the
+duplicate shares the file object), and 0.06 ms with the file opened again, which the flush now
+uses. With `wal_autocheckpoint` at 256 the first idle checkpoint after the store stage copied
+181 frames in 13.4 ms (with 1,000: 732–993 frames, 99–545 ms), and the stage's commits cost the
+same. End to end 34.8 MB/s (run 20261121-140121-551a), still limited by the session host.
 
 ## Deviations from the spec text (proposed wording; the text changes after approval)
 

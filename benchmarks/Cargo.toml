@@ -43,7 +43,9 @@ flood = [
   "dep:console-client",
   "dep:console-integration-tests",
   "dep:console-pty",
+  "dep:console-session",
   "dep:console-store",
+  "dep:console-terminal",
   "dep:consoled",
   "dep:memchr",
 ]
@@ -63,7 +65,10 @@ console-integration-tests = { path = "../integration-tests", optional = true }
 console-platform.workspace = true
 console-protocol.workspace = true
 console-pty = { workspace = true, optional = true }
+# The flood test's profile of a session host's work without its I/O (emulator, logical lines).
+console-session = { workspace = true, optional = true }
 console-store = { workspace = true, optional = true }
+console-terminal = { workspace = true, optional = true }
 consoled = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
 prost.workspace = true

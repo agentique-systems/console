@@ -47,6 +47,14 @@ const OUTPUT_DIR: &str = "output";
 const BACKUPS_DIR: &str = "backups";
 /// How many ids [`RecoveryReport::missing_sample`] holds at most.
 const MISSING_SAMPLE: usize = 16;
+/// Frames of the write-ahead log at which [`Store::checkpoint_if_due`] checkpoints
+/// *(tunable)*: about 128 KiB of pages. A checkpoint writes each page it copies to its place in
+/// the database file and flushes the file, so its cost grows with the pages it copies (up to
+/// about 0.5 ms a page on the reference builder's volume, `docs/progress/bench.md`), and idle
+/// indexing writes the log without waiting for the disk, so the checkpoint after it flushes the
+/// log too. What it starts from is bounded by SQLite's own checkpoints inside commits
+/// (`db::WAL_AUTOCHECKPOINT`).
+pub(crate) const CHECKPOINT_FRAMES: u64 = 32;
 
 /// The directories of a store, all absolute and long-path safe.
 #[derive(Debug)]
@@ -103,22 +111,23 @@ pub enum Failpoint {
     AfterPublish,
     /// `delete_blob`: the row deletion is committed, the file is still there.
     AfterRowDelete,
-    /// `Store::write_output` or `Txn::publish`: a frame is appended in place to an open chunk,
-    /// unflushed and unrecorded.
+    /// `Store::write_output`, or the writing step of a publish (`Store::prepare_publish`,
+    /// `Txn::publish`): a frame is appended in place to an open chunk, unflushed and unrecorded.
     ChunkAppended,
-    /// `Txn::publish`: a new chunk's temporary file is written, the rename has not happened.
+    /// A publish's first step: a new chunk's temporary file is written, the rename has not
+    /// happened.
     ChunkBeforeRename,
-    /// `Txn::publish`: a new chunk is under its final name, not opened again for appends, its
-    /// rows not written.
+    /// A publish's first step: a new chunk is under its final name, not opened again for
+    /// appends, its rows not written.
     ChunkAfterRename,
-    /// `Txn::publish`: opening a chunk again after its publish fails, as when a scanner holds
-    /// it past every retry. Not a stop: the publish goes on without it.
+    /// A publish's first step: opening a chunk again after its publish fails, as when a scanner
+    /// holds it past every retry. Not a stop: the publish goes on without it.
     ChunkReopenFails,
-    /// `Txn::publish`: lines written to a chunk that was removed since are read back and
-    /// written to a new chunk under a temporary name, which is not published yet.
+    /// A publish's first step: lines written to a chunk that was removed since are read back
+    /// and written to a new chunk under a temporary name, which is not published yet.
     ChunkReclaimed,
-    /// `Txn::publish`: the chunk files are durable (published or flushed), their rows are not
-    /// written.
+    /// `Txn::record` or `Txn::publish`: the chunk files are durable (published or flushed),
+    /// their rows are not written.
     ChunkAfterPublish,
     /// `Txn::commit`: every row is written, the commit has not happened.
     BeforeCommit,
@@ -126,7 +135,8 @@ pub enum Failpoint {
     AfterCommit,
     /// A `Txn` operation failed and rolling back its savepoint fails too.
     UndoFails,
-    /// `Store::index_output`: a piece is indexed, the step's transaction is not committed.
+    /// `Store::index_output`: a piece is indexed or the index's segments are merged, the step's
+    /// transaction is not committed.
     IndexStep,
 }
 
@@ -173,6 +183,12 @@ pub struct Store {
     open_chunk_bytes: u64,
     /// Recently read chunk files (spec §10.3 "shared cache"), used by [`Store::read_lines`].
     cache: RefCell<ChunkCache>,
+    /// Segments the search index gained since a merge step last found nothing to do
+    /// ([`Store::index_output`]).
+    unmerged_segments: u32,
+    /// The last merge step merged something: there may be more (at open: a merge an earlier
+    /// process left unfinished).
+    merging: bool,
 }
 
 impl Store {
@@ -246,6 +262,8 @@ impl Store {
             budgets: Budgets::default(),
             open_chunk_bytes: output::OPEN_CHUNK_BYTES as u64,
             cache: RefCell::new(ChunkCache::new(CHUNK_CACHE_BYTES)),
+            unmerged_segments: 0,
+            merging: true,
         };
         store.recovery = store.recover()?;
         let recovery = &store.recovery;
@@ -450,6 +468,31 @@ impl Store {
         writer.write(&self.paths.output_temp, self.failpoints)
     }
 
+    /// Step 1 of a publish (the write path in [`crate::output`]): writes the lines `writer`
+    /// holds in memory, publishes every chunk it started since the last commit under its final
+    /// name (durable), and returns the publication of every line it has written: `None` when
+    /// every line it holds is recorded already. Then
+    /// [`Publication::make_durable`](crate::output::Publication::make_durable) flushes the
+    /// frames appended in place, on any thread, and [`Txn::record`] records the result. The
+    /// writer may take and write more lines meanwhile; the publication records only those
+    /// written now.
+    ///
+    /// Refused with [`StoreError::OutputClosed`] and [`StoreError::StaleWriter`] as
+    /// [`Txn::publish`] is. On any error what the writer wrote, flushed, or published stays so
+    /// (as after a crash), and its next publication records it.
+    pub fn prepare_publish(
+        &self,
+        writer: &mut OutputWriter,
+    ) -> Result<Option<output::Publication>, StoreError> {
+        output::prepare(
+            &self.conn,
+            &self.paths.output,
+            &self.paths.output_temp,
+            self.failpoints,
+            writer,
+        )
+    }
+
     /// Reads the lines of `range` that the stream still holds (spec §7.4 kind 2: fetched by
     /// range, never pushed). The range is clipped to the kept lines; only the chunks that
     /// overlap it are read, through a cache of recently read chunk files bounded in bytes
@@ -496,25 +539,93 @@ impl Store {
     /// A failed step is rolled back ([`IndexError::Step`]): the caller stops indexing. Only a
     /// connection that cannot return to full durability afterwards ([`IndexError::Durability`])
     /// is a failure of the store.
+    ///
+    /// Each step that indexes writes a new segment of the full-text index; segments are merged
+    /// in steps of their own (`crate::search`): once enough segments wait to be merged, and for
+    /// as long as there is merge work, a step merges at most a bounded number of pages instead
+    /// of indexing, so that no level of the index grows to a merge of all its segments at once.
+    /// Either way a step's cost is bounded, by `limits` or by that number of pages.
     pub fn index_output(&mut self, limits: IndexLimits) -> Result<bool, IndexError> {
+        if self.merge_due() {
+            let merged = self.without_waiting_for_the_disk(|store| {
+                search::merge_step(&mut store.conn, store.failpoints)
+            })?;
+            self.merging = merged;
+            if merged {
+                return Ok(true);
+            }
+            self.unmerged_segments = 0;
+        }
+        let total = self.budgets.total;
+        let step = self.without_waiting_for_the_disk(|store| {
+            search::index_step(
+                &mut store.conn,
+                &store.paths.output,
+                store.cache.get_mut(),
+                limits,
+                total,
+                store.failpoints,
+            )
+        })?;
+        if step.is_some() {
+            self.unmerged_segments += 1;
+        }
+        Ok(step.unwrap_or(false) || self.merge_due())
+    }
+
+    /// Whether a merge step is due: a merge goes on, or enough new segments wait for one
+    /// (`search::MERGE_AFTER_SEGMENTS`: FTS5 merges no fewer).
+    fn merge_due(&self) -> bool {
+        self.merging || self.unmerged_segments >= search::MERGE_AFTER_SEGMENTS
+    }
+
+    /// Runs `step` with `synchronous = NORMAL`, then sets the connection back to `FULL`.
+    fn without_waiting_for_the_disk<T>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, IndexError> {
         self.conn
             .pragma_update(None, "synchronous", "NORMAL")
             .map_err(|error| IndexError::Step(error.into()))?;
-        let total = self.budgets.total;
-        let step = search::index_step(
-            &mut self.conn,
-            &self.paths.output,
-            self.cache.get_mut(),
-            limits,
-            total,
-            self.failpoints,
-        );
+        let stepped = step(self);
         let restored = self.conn.pragma_update(None, "synchronous", "FULL");
-        match (step, restored) {
+        match (stepped, restored) {
             (_, Err(error)) => Err(IndexError::Durability(error.into())),
-            (Ok(more), Ok(())) => Ok(more),
+            (Ok(value), Ok(())) => Ok(value),
             (Err(error), Ok(())) => Err(IndexError::Step(error)),
         }
+    }
+
+    /// Checkpoints the write-ahead log when it holds `CHECKPOINT_FRAMES` (32) frames or more
+    /// that are not in the database file yet: copies them there, flushes it, and lets the next
+    /// commit start the log again (`PRAGMA wal_checkpoint(PASSIVE)`). Returns whether it did.
+    ///
+    /// The daemon calls it while it is idle, so that a checkpoint is a step of its own, apart
+    /// from the steps of indexing. The threshold only says when one is worth it: it copies
+    /// every frame the log holds, so what bounds its cost is how far the log grew before. The
+    /// daemon calls it after every step of indexing, so there it copies fewer than 32 frames
+    /// and one step's; while the store is not idle (a session prints), SQLite checkpoints inside
+    /// the commit that takes the log to 256 frames (`db::WAL_AUTOCHECKPOINT`), so the first
+    /// checkpoint after that copies fewer than 256 frames and one commit's. A checkpoint changes
+    /// no data: one that fails leaves the log as it was, as durable, for the next.
+    pub fn checkpoint_if_due(&mut self) -> Result<bool, StoreError> {
+        if self.wal_frames()? < CHECKPOINT_FRAMES {
+            return Ok(false);
+        }
+        // The store's connection holds the database exclusively, so a passive checkpoint
+        // copies every frame; one that copied fewer would only leave them for the next.
+        self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        Ok(true)
+    }
+
+    /// Frames of the write-ahead log not checkpointed into the database file yet: what the next
+    /// [`Store::checkpoint_if_due`] weighs. For reports and tests.
+    pub fn wal_frames(&self) -> Result<u64, StoreError> {
+        let (log, checkpointed): (i64, i64) =
+            self.conn.query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| {
+                Ok((row.get(1)?, row.get(2)?))
+            })?;
+        Ok(u64::try_from(log - checkpointed).unwrap_or(0))
     }
 
     /// Whether the store holds more than its total budget for output: its chunk files and its
@@ -916,6 +1027,23 @@ impl Store {
     /// The store's connection, for tests that look at its tables (tests only).
     pub(crate) fn conn_for_tests(&self) -> &Connection {
         &self.conn
+    }
+
+    /// A step of indexing that never merges first, as the store indexed before merges became
+    /// steps of their own (tests only, to compare).
+    pub(crate) fn index_pieces_only(&mut self, limits: IndexLimits) -> Result<bool, IndexError> {
+        let total = self.budgets.total;
+        let step = self.without_waiting_for_the_disk(|store| {
+            search::index_step(
+                &mut store.conn,
+                &store.paths.output,
+                store.cache.get_mut(),
+                limits,
+                total,
+                store.failpoints,
+            )
+        })?;
+        Ok(step.unwrap_or(false))
     }
 }
 

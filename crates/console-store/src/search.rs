@@ -23,6 +23,17 @@
 //! and the rows whose chunk could not be read, at the next open ([`open_index`]), wait in the
 //! same way.
 //!
+//! Each step writes a new segment of the full-text index. FTS5 merges segments itself, by
+//! default inside the write that adds one ("automerge": every 64 leaf pages written it merges
+//! 64 pages per level of the index) and all at once when a level holds 16 segments
+//! ("crisismerge"), which made a few steps take some 140 ms instead of 4. The store turns
+//! automerge off ([`open_index`]) and merges in steps of their own instead ([`merge_step`]): at
+//! most [`MERGE_PAGES`] pages each, between the steps that index, once a level holds
+//! [`MERGE_AFTER_SEGMENTS`] segments (FTS5's `usermerge`) and for as long as there is merge work.
+//! FTS5's crisis merge is set to twice as many segments, which the merge steps keep a level
+//! from reaching. A deletion (retention, a clear) leaves the merge to these steps too, instead
+//! of a publishing commit.
+//!
 //! # Searching ([`search`])
 //!
 //! A search reads the output streams of its scope in the order of
@@ -123,6 +134,25 @@ const INDEX_BYTES_PER_ROW: u64 = 160;
 
 /// The index's share of the store's total budget for output, in percent *(tunable)*.
 pub const INDEX_SHARE_PERCENT: u64 = 20;
+
+/// Pages of the full-text index one merge step writes at most ([`merge_step`]) *(tunable)*:
+/// FTS5's own unit of incremental merge work is 64 pages per level, done inside an insert.
+pub(crate) const MERGE_PAGES: i64 = 32;
+
+/// Segments of a level that a merge step merges, and new segments after which one is tried
+/// *(tunable)*: FTS5's `usermerge`. The level of new segments is merged once it holds this
+/// many, as FTS5's own crisis merge did by default; a step tried earlier finds nothing to do.
+pub(crate) const MERGE_AFTER_SEGMENTS: u32 = 16;
+
+/// FTS5's settings (module documentation): no merging inside a write (`automerge` 0), merge
+/// steps merge a level of [`MERGE_AFTER_SEGMENTS`] segments (`usermerge`), and a write merges a
+/// level all at once only at twice as many (`crisismerge`), which the merge steps keep a level
+/// from reaching.
+const FTS5_MERGING: [(&str, i64); 3] = [
+    ("automerge", 0),
+    ("usermerge", MERGE_AFTER_SEGMENTS as i64),
+    ("crisismerge", 2 * MERGE_AFTER_SEGMENTS as i64),
+];
 
 /// Most indexed rows one step takes out of the index to keep its share; then the waiting row is
 /// left out instead.
@@ -271,8 +301,28 @@ fn unindex_all(conn: &mut Connection, unicode: Option<&str>) -> Result<(), Store
 /// At open: an index whose text was folded at another Unicode version than this build's is
 /// emptied, and every row waits to be indexed again (client.md "Search": "an index built at
 /// another Unicode version is rebuilt"); rows whose chunk could not be read wait again
-/// (`indexed = 2`: a chunk may be readable again). Writes nothing when there is nothing to do.
+/// (`indexed = 2`: a chunk may be readable again); FTS5 merges only in steps of their own
+/// (`FTS5_MERGING`, settings stored with the index; module documentation). Writes nothing when
+/// there is nothing to do.
 pub(crate) fn open_index(conn: &mut Connection) -> Result<(), StoreError> {
+    let mut differ = false;
+    for (key, value) in FTS5_MERGING {
+        let stored: Option<i64> = conn
+            .prepare_cached("SELECT v FROM output_text_config WHERE k = ?1")?
+            .query_row([key], |row| row.get(0))
+            .optional()?;
+        differ |= stored != Some(value);
+    }
+    if differ {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (key, value) in FTS5_MERGING {
+            tx.execute(
+                "INSERT INTO output_text (output_text, rank) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+    }
     let unreadable: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM output_search WHERE indexed = 2)",
         [],
@@ -401,7 +451,8 @@ fn newest_waiting(conn: &Connection) -> Result<Option<Waiting>, StoreError> {
 
 /// One step of indexing (module documentation): pieces of the newest waiting rows, until
 /// `limits` are spent, in one transaction, with the index kept within its share of the `total`
-/// budget. Returns whether rows still wait. The caller sets the connection's durability for it.
+/// budget. Returns whether rows still wait, or `None` when none waited and the step did
+/// nothing. The caller sets the connection's durability for it.
 pub(crate) fn index_step(
     conn: &mut Connection,
     output: &Path,
@@ -409,11 +460,11 @@ pub(crate) fn index_step(
     limits: IndexLimits,
     total: u64,
     failpoints: Failpoints,
-) -> Result<bool, StoreError> {
+) -> Result<Option<bool>, StoreError> {
     let share = index_share(total);
     // Nothing to do costs two indexed reads and no transaction.
     if newest_waiting(conn)?.is_none() && !readmits(conn, share)? {
-        return Ok(false);
+        return Ok(None);
     }
     let started = Instant::now();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -436,7 +487,27 @@ pub(crate) fn index_step(
         failpoints.check(Failpoint::IndexStep)?;
     };
     tx.commit()?;
-    Ok(more)
+    Ok(Some(more))
+}
+
+/// One step of merging the full-text index's segments (module documentation): at most
+/// [`MERGE_PAGES`] pages written, in one transaction, where a level holds enough segments to
+/// merge (FTS5's `usermerge`, 4) or an earlier step left a merge unfinished. Returns whether it
+/// merged anything: once it did not, no merge is due until more is indexed. The caller sets
+/// the connection's durability for it.
+pub(crate) fn merge_step(
+    conn: &mut Connection,
+    failpoints: Failpoints,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = tx.total_changes();
+    tx.prepare_cached("INSERT INTO output_text (output_text, rank) VALUES ('merge', ?1)")?
+        .execute([MERGE_PAGES])?;
+    // FTS5: the command itself counts one change; a merge writes pages, which count more.
+    let merged = tx.total_changes() - before >= 2;
+    failpoints.check(Failpoint::IndexStep)?;
+    tx.commit()?;
+    Ok(merged)
 }
 
 /// The index's size as counted ([`index_estimate`]).

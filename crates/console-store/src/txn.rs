@@ -22,8 +22,9 @@
 //!
 //! # Ordering against files (spec §10.2)
 //!
-//! * Chunk files are made durable during [`Txn::publish`] (a new one published, frames
-//!   appended in place flushed), before the rows that reference them are committed.
+//! * Chunk files are made durable before [`Txn::publish`] or [`Txn::record`] writes the rows
+//!   that reference them (a new one published, frames appended in place flushed), and so
+//!   before those rows are committed.
 //! * Chunk files of deleted output are removed by [`Txn::commit`], after the commit.
 //!
 //! So a crash at any point leaves at worst files that no row references, which
@@ -1003,7 +1004,10 @@ impl<'s> Txn<'s> {
     /// its final name, frames appended in place flushed), and the rows are part of this
     /// transaction. Returns the stream's size as it will be once committed; the writer takes
     /// it as durable at [`commit`](Self::commit). Lines below `size.lines` may then be
-    /// acknowledged to the session host.
+    /// acknowledged to the session host. The three steps of the write path at once:
+    /// [`Store::prepare_publish`](crate::Store::prepare_publish),
+    /// [`Publication::make_durable`](crate::output::Publication::make_durable), and
+    /// [`Txn::record`].
     ///
     /// Refused with [`StoreError::OutputClosed`] unless the stream's run is running or its
     /// cell is unsealed, and with [`StoreError::StaleWriter`] if another writer published to
@@ -1014,25 +1018,51 @@ impl<'s> Txn<'s> {
     /// orphan, or frames after a recorded prefix, as after a crash), and the writer knows it:
     /// a retry with the same writer, in this transaction or a new one, records it.
     pub fn publish(&mut self, writer: &'s mut OutputWriter) -> Result<OutputSize, StoreError> {
-        self.atomically(move |txn| txn.publish_op(writer))
+        self.atomically(move |txn| {
+            let prepared = output::prepare(
+                &txn.tx,
+                &txn.paths.output,
+                &txn.paths.output_temp,
+                txn.failpoints,
+                writer,
+            )?;
+            match prepared {
+                None => Ok(writer.durable()),
+                Some(publication) => txn.record_op(writer, publication.make_durable()?),
+            }
+        })
     }
 
-    fn publish_op(&mut self, writer: &'s mut OutputWriter) -> Result<OutputSize, StoreError> {
-        let staged = output::publish(
-            &self.tx,
-            &self.paths.output,
-            &self.paths.output_temp,
-            self.failpoints,
-            writer,
-        )?;
-        match staged {
-            None => Ok(writer.durable()),
-            Some(staged) => {
-                let size = staged.size();
-                self.staged.push((writer, staged));
-                Ok(size)
-            }
-        }
+    /// Records a publication of `writer` whose chunk files are durable (step 3 of the write
+    /// path in [`crate::output`]): its chunks' rows and the stream's size are part of this
+    /// transaction, and the writer takes the lines as durable at [`commit`](Self::commit).
+    /// Returns the stream's size as it will be once committed, which covers exactly the lines
+    /// written when the publication was prepared; lines the writer took or wrote since wait for
+    /// its next publication. Lines below `size.lines` may be acknowledged to the session host
+    /// once this transaction commits.
+    ///
+    /// Every byte a row records is checked to be durable under its chunk's final name first;
+    /// a publication that is not the last one prepared for the writer is refused
+    /// ([`StoreError::Invalid`]), as are a stale writer and a closed stream, as for
+    /// [`publish`](Self::publish). On any error nothing of it is in the transaction, and a new
+    /// publication of the same writer records its lines.
+    pub fn record(
+        &mut self,
+        writer: &'s mut OutputWriter,
+        publication: output::DurablePublication,
+    ) -> Result<OutputSize, StoreError> {
+        self.atomically(move |txn| txn.record_op(writer, publication))
+    }
+
+    fn record_op(
+        &mut self,
+        writer: &'s mut OutputWriter,
+        publication: output::DurablePublication,
+    ) -> Result<OutputSize, StoreError> {
+        let staged = output::record(&self.tx, self.failpoints, writer, publication)?;
+        let size = staged.size();
+        self.staged.push((writer, staged));
+        Ok(size)
     }
 
     /// Removes the lines of `source` below `first_line` (spec §3.10 "Clear output" with
