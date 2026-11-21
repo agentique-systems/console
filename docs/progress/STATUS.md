@@ -42,7 +42,7 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 | M2-05 search | reviews CHANGES_REQUIRED ×2 (indexing budget, robustness, page bound, index share) → accepted round 2; built on M2-11; **merged** |
 | M2-11 flood speed (credit on write, chunk v2 append in place) | review APPROVE_WITH_FOLLOWUPS → round 1 accepted; M-08 38.5 MB/s (was 29; target 50); **merged** |
 | M2-12 clipboard and keys end to end | reviews CHANGES_REQUIRED ×3 (type-ahead allow, click hijack, activation click) → accepted round 3; **merged** |
-| M2-04 palette | working (one remote run at a time) |
+| M2-04 palette, keymaps, keyboard operation | **merged** (e24f32b): 53 commands in one registry, Ctrl+Shift+P palette over any focus, `keymap.toml` (bad file → one notice); desktop keyboard-only walk 35/35 (94/94 checks); gui gates win 522, linux 517 |
 | M2-14 store follow-ups (index step bound, M-08 50 MB/s) | working (one remote run at a time) |
 | UI improvements | the human tried trial 3 (2026-11-20): "a good start"; UI improvements to plan later |
 | M2-13 Git Bash Prompt-level fixes | **merged** (f6cb5cd): resizes kept apart from pastes bash has not taken, readline woken (space, backspace) before the first paste after a resize — `[200~` measured 1/32 before, 0 after; a redrawn prompt is no output cell (6 stray cells in 50 runs before, 0 after); Windows 122/122 targeted |
