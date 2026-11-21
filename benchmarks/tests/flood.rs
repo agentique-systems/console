@@ -688,6 +688,10 @@ impl Drop for ChildGuard {
 // Stage: the store
 // ---------------------------------------------------------------------------------------------
 
+/// What a store stage measured: MB/s, where an average commit's time went (with the search
+/// index's build, if any), and the slowest step of indexing and checkpoint of that build.
+type StoreStage = (f64, String, Option<(Duration, Duration)>);
+
 /// The daemon's store work for [`STAGE_BYTES`] of the same lines: lines handed to the run's
 /// writer as host messages bring them (64 KiB at a time), written to the chunk file every
 /// 256 KB (where the daemon returns their output credit, ADR-114), and published (the chunk
@@ -697,11 +701,7 @@ impl Drop for ChildGuard {
 ///
 /// `bytes` of lines. Also returns where the time of an average commit went, with the search
 /// index built afterwards if `index` ([`search_index`]), and the slowest idle steps of that.
-fn stage_store(
-    bytes: u64,
-    commit_bytes: u64,
-    index: bool,
-) -> anyhow::Result<(f64, String, Option<(Duration, Duration)>)> {
+fn stage_store(bytes: u64, commit_bytes: u64, index: bool) -> anyhow::Result<StoreStage> {
     let dir = tempfile::Builder::new().prefix("m08-store").tempdir()?;
     let mut store = Store::open(&dir.path().join("store"))?;
     store.set_budgets(Budgets { surface: STORE_STAGE_BUDGET, total: u64::MAX });
