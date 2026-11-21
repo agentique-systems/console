@@ -226,7 +226,7 @@ fn flood() -> anyhow::Result<()> {
     let host_side = stage_host_side(&pty_stage.captured, pty_stage.read).context("host work")?;
     println!("MEASURE stage.host without its I/O, one thread: {host_side}");
     drop(pty_stage);
-    let (store, breakdown, idle) =
+    let (store, breakdown, idle_steps) =
         stage_store(STAGE_BYTES, console_store::output::FLUSH_BYTES, true)
             .context("stage store")?;
     println!("MEASURE stage.store {store:.1} MB/s; per commit {breakdown}");
@@ -287,7 +287,7 @@ fn flood() -> anyhow::Result<()> {
     if growth > DAEMON_GROWTH_LIMIT {
         problems.push(format!("the daemon grew by {growth} bytes during the flood"));
     }
-    let (indexing, checkpoint) = idle.unwrap_or_default();
+    let (indexing, checkpoint) = idle_steps.unwrap_or_default();
     for (what, met) in [
         (
             format!(
