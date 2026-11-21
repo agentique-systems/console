@@ -771,11 +771,12 @@ public static class Probe {
       if (t - t0 > timeout) return -1;
     }
   }
-  // Copies (x, y) until it is `baseline` again, at most `timeout` ms; whether it is.
-  public static bool Settle(int x, int y, byte[] baseline, double timeout) {
+  // Copies (x, y) until fewer than `need` pixels differ from `baseline` (the glyph is gone; a
+  // blinking cursor changes fewer), at most `timeout` ms; whether they do.
+  public static bool Settle(int x, int y, byte[] baseline, int need, double timeout) {
     double t0 = Now();
     while (Now() - t0 < timeout) {
-      if (Diff(Grab(x, y), baseline) == 0) return true;
+      if (Diff(Grab(x, y), baseline) < need) return true;
       System.Threading.Thread.Sleep(5);
     }
     return false;
@@ -878,7 +879,7 @@ public static class Probe {
       if ($t -lt 0) { $lost++ } else { [void]$ms.Add($t) }
       Start-Sleep -Milliseconds 120
       [M215.Probe]::Key(0x08)
-      [void][M215.Probe]::Settle($setup.x, $setup.y, $empty, 1000)
+      [void][M215.Probe]::Settle($setup.x, $setup.y, $empty, $setup.need, 1000)
       Start-Sleep -Milliseconds 150
     }
     [M215.Probe]::Close()
@@ -908,6 +909,9 @@ public static class Probe {
   Check 'H' "the flood ($FloodMb MB, $lineCount lines) runs in a cell" ($null -ne $running)
   $peakDaemon = $baselineDaemon; $peakGui = $baselineGui
   # First the screen probe alone (no UI Automation call while it samples), then the polling.
+  # The keyboard goes back to the Python prompt (it went to the flood's notebook to start it).
+  $typeScreen = LiveOf $typePane
+  if ($typeScreen) { ClickCenter $typeScreen; Front }
   $busyProbe = if ($probe) { ProbeSamples $probe 40 } else { $null }
   $probeSeconds = ((Get-Date) - $floodStart).TotalSeconds
   $during = @()
