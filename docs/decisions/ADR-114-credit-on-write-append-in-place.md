@@ -1,12 +1,13 @@
 # ADR-114: Output credit returns when lines are written; chunk files grow by appending
 
-Status: Proposed 2026-11-20 (M2-11; review 1 APPROVE_WITH_FOLLOWUPS, round 1 applied). Built
-and checked (clippy); tests and the M-08 measurement are pending on EC2. The spec text changes
+Status: Proposed 2026-11-20 (M2-11; review 1 APPROVE_WITH_FOLLOWUPS, round 1 applied); decision
+7 added 2026-11-21 (M2-14), with the measurements below ("Measured"). The spec text changes
 below wait for the human's approval (STATUS question 6).
 Spec: §1.5 M-08, §6.3, §6.5, §10.1, §10.2, §10.3, §10.4, §15.1
 Code: `crates/console-store/src/output/` (`mod.rs` writer, publish, and `truncate_tails`,
 `chunk.rs` format, `cache.rs`, `crc.rs`), `crates/console-store/src/store.rs`
-(`Store::write_output`, recovery), `apps/consoled/src/storage.rs` (`Step::Write`),
+(`Store::write_output`, `Store::prepare_publish`, recovery), `crates/console-store/src/txn.rs`
+(`Txn::record`), `apps/consoled/src/storage.rs` (`Step::Write`, the flush thread),
 `apps/consoled/src/notebook/kernels.rs` (`OutputBook`, `Notebook::write_out`),
 `apps/consoled/src/notebook/mod.rs` (`HostRequest::Credit`), `apps/consoled/src/hosts/supervisor.rs`;
 `docs/protocols/host.md` "Flow control"; evidence `docs/progress/bench.md` "M-08: the output
@@ -149,6 +150,19 @@ it reaches 50 MB/s is unknown until measured, and the session host alone runs at
 50 MB/s end to end also needs the host side. The likely next lever after the measurement is an
 I/O thread that flushes while the store thread keeps writing (M2-11 step 3), so that writes,
 and with them credit, no longer wait behind a commit.
+
+## Measured (M2-14; `docs/progress/bench.md`, "M2-14")
+
+Windows reference builder (c7i.2xlarge, exclusive, `bench` profile). With decision 7 the
+store's work for the flood through the store thread moves 80–84 MB/s (commits of about 2.2 MB,
+the flush thread flushing while writes and credit go on); called in order on one thread it
+moves 21–24 MB/s at 256 KB commits and 51–53 MB/s at 1 MiB ones. The store is no longer what
+limits M-08. The session host is: 45–48 MB/s through the host stage, of which its own work on
+one thread (emulator, logical lines, wire encoding) would allow 74–78 MB/s. End to end the flood
+reached 33.2 MB/s on a volume that was not slow (quarters 39.9, 32.6, 24.7, 40.9; the third is
+where retention starts removing chunk files). On new builders whose volume was still restored
+lazily from its image, chunk-file flushes of 1 MB took 150–900 ms and the flood fell to 4 MB/s,
+whatever the code did: M-08 needs a reference builder whose volume is not restored lazily.
 
 ## Deviations from the spec text (proposed wording; the text changes after approval)
 
