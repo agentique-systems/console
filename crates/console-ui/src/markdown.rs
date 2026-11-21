@@ -526,9 +526,10 @@ mod tests {
     #[test]
     fn headings_paragraphs_and_emphasis() {
         let rendered = render("# Deploy\n\nRun **after** the *build*.\n\n## Then\nok", 80);
-        assert_eq!(texts(&rendered), ["Deploy", "", "Run after the build.", "", "Then", "ok"]);
+        assert_eq!(texts(&rendered), ["Deploy", "", "Run after the build.", "", "Then", "", "ok"]);
         assert_eq!(rendered.rows[0].kind, RowKind::Heading(1));
         assert_eq!(rendered.rows[4].kind, RowKind::Heading(2));
+        assert_eq!(rendered.rows[5].kind, RowKind::Blank);
         let strong = &rendered.rows[2].spans[1];
         assert_eq!(strong.text, "after");
         assert!(strong.style.strong && !strong.style.emphasis);

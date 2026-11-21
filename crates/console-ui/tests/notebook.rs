@@ -20,7 +20,7 @@ use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
     KernelCompletion,
 };
-use console_domain::document::{CellKind, Delta, Document, NewCell, OutputCell, SystemNotice};
+use console_domain::document::{CellKind, Delta, Document, OutputCell, SystemNotice};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::HistoryEntry;
 use console_domain::ids::{

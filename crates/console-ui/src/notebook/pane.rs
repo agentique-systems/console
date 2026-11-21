@@ -643,13 +643,19 @@ impl NotebookPane {
         }
     }
 
-    /// Whether the keyboard focus is in this pane (its editor, its live cell, or a control).
-    /// The editor and the live cell are asked directly: one that just got the focus may not be
-    /// in the last frame yet.
+    /// Whether the keyboard focus is in this pane (its editor, its live cell, a cell, a cell's
+    /// editor, the comparison, or a control). The pane's own focus handles are asked directly:
+    /// one that just got the focus may not be in the last frame yet.
     #[must_use]
     pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.editor.focus_handle(cx).is_focused(window)
             || self.live.focus_handle(cx).is_focused(window)
+            || self
+                .editing
+                .as_ref()
+                .is_some_and(|edit| edit.field.focus_handle(cx).is_focused(window))
+            || self.compare_focus.is_focused(window)
+            || self.cell_focus.values().any(|(handle, _)| handle.is_focused(window))
             || self.focus.contains_focused(window, cx)
     }
 
