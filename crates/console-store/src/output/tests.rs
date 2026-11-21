@@ -746,6 +746,29 @@ fn an_earlier_publication_of_the_same_writer_is_refused() {
     h.check_all();
 }
 
+/// A publication that appends to a chunk recorded before is refused when that chunk's row was
+/// removed after it was prepared: recording it would bring the row of a removed chunk back.
+/// Nothing changes, and the next publication moves the lines out of the removed chunk.
+#[test]
+fn a_publication_whose_chunk_was_removed_meanwhile_is_refused() {
+    let mut h = harness_with_open_chunk();
+    h.append(0, 2);
+    let prepared = h.store.as_ref().unwrap().prepare_publish(&mut h.writers[0]).unwrap().unwrap();
+    // Retention removes the chunk the publication appends to, before it is recorded.
+    h.remove(0, 10);
+    let durable = prepared.make_durable().unwrap();
+    let mut txn = h.store.as_mut().unwrap().begin().unwrap();
+    let err = txn.record(&mut h.writers[0], durable).unwrap_err();
+    assert!(matches!(err, StoreError::StaleWriter { .. }), "{err:?}");
+    drop(txn);
+    h.check_all();
+    assert_eq!(h.store().output_size(h.source(0)).unwrap().lines, 10);
+    h.publish(1, None);
+    assert_eq!(h.model.committed[0], 12);
+    h.check_all();
+    h.check_read(0, 10, 2);
+}
+
 /// A crash while lines written to a removed chunk move to a new one loses only those lines,
 /// which were never acknowledged: the new chunk is a temporary file the open removes.
 #[test]

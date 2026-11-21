@@ -433,7 +433,11 @@ impl ChunkFile {
 
     /// What step 2 must flush of this chunk before a row records everything written to it:
     /// `None` when that is durable already. The flush goes through a second handle of the file,
-    /// so the writer may append through its own meanwhile.
+    /// so the writer may append through its own meanwhile. A flush covers what any handle of
+    /// the file wrote (it flushes the file, not the handle), so the second handle is the file
+    /// opened again: on Windows a duplicated handle shares the writer's file object, whose
+    /// writes then wait for the flush. If the file cannot be opened again (a scanner holds
+    /// it), the handle is duplicated instead.
     fn pending_flush(&self) -> Result<Option<PendingFlush>, StoreError> {
         if self.flushed >= self.written.len {
             return Ok(None);
@@ -441,7 +445,11 @@ impl ChunkFile {
         let Some(file) = self.file.as_ref() else {
             return Err(StoreError::corrupt("output chunk", "lines written to a closed chunk"));
         };
-        let file = file.try_clone().map_err(|err| StoreError::io("open", &self.path, err))?;
+        let file = retry_transient(&RetryPolicy::DEFAULT, || {
+            OpenOptions::new().write(true).open(&self.path)
+        })
+        .or_else(|_| file.try_clone())
+        .map_err(|err| StoreError::io("open", &self.path, err))?;
         Ok(Some(PendingFlush {
             seq: self.seq,
             file,
@@ -714,13 +722,7 @@ impl OutputWriter {
     ) -> Result<(), StoreError> {
         let Some(open) = self.chunks.first() else { return Ok(()) };
         let Some(stored) = open.stored else { return Ok(()) };
-        let row: Option<(u64, u64, u64)> = tx
-            .prepare_cached(
-                "SELECT first_line, lines, file_len FROM output_chunks WHERE stream = ?1 AND seq = ?2",
-            )?
-            .query_row(params![self.stream, open.seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-        match row {
+        match chunk_row(tx, self.stream, open.seq)? {
             Some(row) if row == (open.first_line, stored.lines, stored.len) => return Ok(()),
             Some(_) => return Err(StoreError::StaleWriter { stream: self.source }),
             None => {}
@@ -1000,6 +1002,21 @@ pub(crate) fn burst(conn: &Connection, cell: CellId) -> Result<Option<u64>, Stor
 // Publish
 // ---------------------------------------------------------------------------------------------
 
+/// What the row of chunk `seq` of `stream` records, if it has one: its first line, its lines,
+/// and its length.
+fn chunk_row(
+    conn: &Connection,
+    stream: i64,
+    seq: u64,
+) -> Result<Option<(u64, u64, u64)>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT first_line, lines, file_len FROM output_chunks WHERE stream = ?1 AND seq = ?2",
+        )?
+        .query_row(params![stream, seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?)
+}
+
 /// The stream's row for a publish of `writer`, refused unless the writer is the stream's only
 /// one ([`StoreError::StaleWriter`]) and the stream takes lines ([`StoreError::OutputClosed`]).
 fn publishing_row(conn: &Connection, writer: &OutputWriter) -> Result<StreamRow, StoreError> {
@@ -1065,7 +1082,8 @@ pub(crate) fn prepare(
 
 /// Step 3 of the write path (module documentation): the rows of a durable publication of
 /// `writer`, its last one, in the transaction `tx`. Every byte a row records is checked to be
-/// durable first.
+/// durable first, and a chunk recorded before to have the row it had when the publication was
+/// prepared ([`StoreError::StaleWriter`] if it was removed or changed meanwhile).
 pub(crate) fn record(
     tx: &Connection,
     failpoints: Failpoints,
@@ -1098,6 +1116,15 @@ pub(crate) fn record(
         let Some(chunk) = writer.chunks.iter().find(|chunk| chunk.seq == planned.seq) else {
             return Err(StoreError::corrupt("output chunk", "a row for a chunk the writer left"));
         };
+        // A chunk recorded before must still have the row it had when the publication was
+        // prepared (`OutputWriter::reclaim`): the upsert would otherwise bring back the row of a
+        // chunk removed meanwhile, whose file is gone.
+        if let Some(stored) = planned.stored
+            && chunk_row(tx, writer.stream, planned.seq)?
+                != Some((planned.first_line, stored.lines, stored.len))
+        {
+            return Err(StoreError::StaleWriter { stream: writer.source });
+        }
         chunk.check_durable(planned.extent)?;
         upsert.execute(params![
             writer.stream,

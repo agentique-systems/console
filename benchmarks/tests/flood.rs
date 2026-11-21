@@ -295,17 +295,20 @@ fn flood() -> anyhow::Result<()> {
     if growth > DAEMON_GROWTH_LIMIT {
         problems.push(format!("the daemon grew by {growth} bytes during the flood"));
     }
-    let (indexing, checkpoint) = idle_steps.unwrap_or_default();
+    let steps = idle_steps.unwrap_or_default();
     for (what, met) in [
         (
             format!(
                 "slowest idle step of indexing {:.2} ms <= {} ms (checkpoints, which wait for \
-                 the disk, up to {:.2} ms)",
-                indexing.as_secs_f64() * 1e3,
+                 the disk, up to {:.2} ms; the first after the store stage's commits {:.2} ms, \
+                 {} frames)",
+                steps.indexing.as_secs_f64() * 1e3,
                 UPKEEP_STEP_BOUND.as_millis(),
-                checkpoint.as_secs_f64() * 1e3
+                steps.checkpoint.as_secs_f64() * 1e3,
+                steps.after_commits.as_secs_f64() * 1e3,
+                steps.after_commits_frames
             ),
-            indexing <= UPKEEP_STEP_BOUND,
+            steps.indexing <= UPKEEP_STEP_BOUND,
         ),
         (
             format!("ingestion {overall:.1} MB/s >= {TARGET_MB_PER_S} MB/s"),
@@ -689,8 +692,23 @@ impl Drop for ChildGuard {
 // ---------------------------------------------------------------------------------------------
 
 /// What a store stage measured: MB/s, where an average commit's time went (with the search
-/// index's build, if any), and the slowest step of indexing and checkpoint of that build.
-type StoreStage = (f64, String, Option<(Duration, Duration)>);
+/// index's build, if any), and the idle steps of that build.
+type StoreStage = (f64, String, Option<IdleSteps>);
+
+/// The idle steps after a store stage ([`search_index`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct IdleSteps {
+    /// The slowest step of indexing.
+    indexing: Duration,
+    /// The slowest checkpoint between them.
+    checkpoint: Duration,
+    /// The first checkpoint, of what the stage's commits left in the write-ahead log (SQLite
+    /// checkpoints inside a commit at `wal_autocheckpoint` frames, so that bounds it): a job
+    /// that comes right after a session printed may wait for it.
+    after_commits: Duration,
+    /// The frames that first checkpoint copied.
+    after_commits_frames: u64,
+}
 
 /// The daemon's store work for [`STAGE_BYTES`] of the same lines: lines handed to the run's
 /// writer as host messages bring them (64 KiB at a time), written to the chunk file every
@@ -777,14 +795,14 @@ fn stage_store(bytes: u64, commit_bytes: u64, index: bool) -> anyhow::Result<Sto
         per(3),
         per(4)
     );
-    let mut slowest = None;
+    let mut steps = None;
     if index {
-        let (report, indexing, checkpoint) = search_index(&mut store)?;
+        let (report, idle) = search_index(&mut store)?;
         breakdown.push_str("; ");
         breakdown.push_str(&report);
-        slowest = Some((indexing, checkpoint));
+        steps = Some(idle);
     }
-    Ok(((next * LINE_BYTES) as f64 / MB / elapsed.as_secs_f64(), breakdown, slowest))
+    Ok(((next * LINE_BYTES) as f64 / MB / elapsed.as_secs_f64(), breakdown, steps))
 }
 
 /// Most one idle step of indexing may take: a job that arrives meanwhile waits for it (M2-14:
@@ -814,11 +832,12 @@ fn step_times(steps: &mut [Duration]) -> String {
 /// the daemon's idle store thread does (`consoled::storage`: a checkpoint of the write-ahead
 /// log when one is due, else a step of indexing, which merges the index's segments when that
 /// is due), and reports its size beside the chunk files and how long its steps take. Also
-/// returns the slowest step of indexing and the slowest checkpoint.
-fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration, Duration)> {
-    // What the stage's commits left in the write-ahead log: SQLite checkpoints it inside a
-    // commit every thousand frames; the daemon's idle store thread checkpoints it in steps of
-    // its own while a session prints. Not part of the indexing's steps.
+/// returns the slowest of them, and the first checkpoint after the stage.
+fn search_index(store: &mut Store) -> anyhow::Result<(String, IdleSteps)> {
+    // What the stage's commits left in the write-ahead log: SQLite checkpoints it inside the
+    // commit that takes it to `wal_autocheckpoint` frames, which bounds it; the daemon's idle
+    // store thread checkpoints it as a step of its own once the session stops printing. Not
+    // part of the indexing's steps.
     let left = store.wal_frames()?;
     let started = Instant::now();
     store.checkpoint_if_due()?;
@@ -868,8 +887,12 @@ fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration, Duration
             indexing_times,
             checkpoint_times,
         ),
-        percentile(&indexing, 1.0),
-        percentile(&checkpoints, 1.0),
+        IdleSteps {
+            indexing: percentile(&indexing, 1.0),
+            checkpoint: percentile(&checkpoints, 1.0),
+            after_commits: flood_checkpoint,
+            after_commits_frames: left,
+        },
     ))
 }
 

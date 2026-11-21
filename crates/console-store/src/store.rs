@@ -49,9 +49,10 @@ const BACKUPS_DIR: &str = "backups";
 const MISSING_SAMPLE: usize = 16;
 /// Frames of the write-ahead log at which [`Store::checkpoint_if_due`] checkpoints
 /// *(tunable)*: about 128 KiB of pages. A checkpoint writes each page it copies to its place in
-/// the database file and flushes the file, so its cost grows with the pages it copies (about
-/// 0.4 ms a page on the reference builder's volume, M2-14), and idle indexing writes the log
-/// without waiting for the disk, so the checkpoint after it flushes the log too.
+/// the database file and flushes the file, so its cost grows with the pages it copies (up to
+/// about 0.5 ms a page on the reference builder's volume, M2-14), and idle indexing writes the
+/// log without waiting for the disk, so the checkpoint after it flushes the log too. What it
+/// starts from is bounded by SQLite's own checkpoints inside commits (`db::WAL_AUTOCHECKPOINT`).
 pub(crate) const CHECKPOINT_FRAMES: u64 = 32;
 
 /// The directories of a store, all absolute and long-path safe.
@@ -598,11 +599,14 @@ impl Store {
     /// that are not in the database file yet: copies them there, flushes it, and lets the next
     /// commit start the log again (`PRAGMA wal_checkpoint(PASSIVE)`). Returns whether it did.
     ///
-    /// The daemon calls it while it is idle, so that a checkpoint is a step of its own whose
-    /// cost is bounded by that threshold: SQLite would otherwise checkpoint inside the commit
-    /// that takes the log to 1,000 frames (`wal_autocheckpoint`), whatever that commit is, which
-    /// stays the backstop while the store is never idle. A checkpoint changes no data and only
-    /// fails when the database file cannot be written; that is a failure of the store.
+    /// The daemon calls it while it is idle, so that a checkpoint is a step of its own, apart
+    /// from the steps of indexing. The threshold only says when one is worth it: it copies
+    /// every frame the log holds, so what bounds its cost is how far the log grew before. The
+    /// daemon calls it after every step of indexing, so there it copies fewer than 32 frames
+    /// and one step's; while the store is not idle (a session prints), SQLite checkpoints inside
+    /// the commit that takes the log to 256 frames (`db::WAL_AUTOCHECKPOINT`), so the first
+    /// checkpoint after that copies fewer than 256 frames and one commit's. A checkpoint changes
+    /// no data: one that fails leaves the log as it was, as durable, for the next.
     pub fn checkpoint_if_due(&mut self) -> Result<bool, StoreError> {
         if self.wal_frames()? < CHECKPOINT_FRAMES {
             return Ok(false);

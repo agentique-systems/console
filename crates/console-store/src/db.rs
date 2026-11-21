@@ -11,6 +11,10 @@ use crate::StoreError;
 /// How long a connection waits for a lock held by another process before giving up.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Frames of the write-ahead log at which SQLite checkpoints it inside the commit that reached
+/// them (`wal_autocheckpoint`, 1,000 by default) *(tunable)*. See [`open_database`].
+pub(crate) const WAL_AUTOCHECKPOINT: u32 = 256;
+
 /// Opens the store's read-write connection and configures it.
 ///
 /// # Pragmas, and why
@@ -36,6 +40,14 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 ///   store single-owner, which the startup orphan sweep depends on: a second process could
 ///   otherwise delete a file that the first has published but not yet recorded. It also lets
 ///   SQLite keep the WAL index in memory instead of a shared-memory file.
+/// * `wal_autocheckpoint = 256` ([`WAL_AUTOCHECKPOINT`]) — SQLite checkpoints the log inside
+///   the commit that takes it to that many frames (by default 1,000). The daemon checkpoints it
+///   while idle, as a step of its own, once it holds 32 frames
+///   ([`Store::checkpoint_if_due`]), but not while a session prints: then this bounds the log,
+///   and with it the first idle checkpoint after the output stops, which a job may wait for. A
+///   checkpoint's cost grows with the pages it copies: logs of 730–990 frames took 0.1–0.55 s on
+///   the reference builder (M2-14). A step of indexing starts below 32 frames and writes fewer
+///   than the 224 to this threshold, so it contains no checkpoint (`search_tests` checks it).
 ///
 ///
 /// A database whose schema version is above `supported` is refused with
@@ -43,6 +55,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// a database from a newer build is left byte-for-byte as it was (spec §10.2).
 ///
 /// [`Store::delete_blob`]: crate::Store::delete_blob
+/// [`Store::checkpoint_if_due`]: crate::Store::checkpoint_if_due
 pub(crate) fn open_database(db: &Path, supported: u32) -> Result<Connection, StoreError> {
     let path = sqlite_path(db)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -58,6 +71,7 @@ pub(crate) fn open_database(db: &Path, supported: u32) -> Result<Connection, Sto
     conn.pragma_update(None, "synchronous", "FULL").map_err(busy)?;
     conn.pragma_update(None, "fullfsync", "ON").map_err(busy)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(busy)?;
+    conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT).map_err(busy)?;
 
     // The first read takes the lock: a second owner is refused here.
     let found = match schema_version(&conn) {
@@ -131,6 +145,7 @@ mod tests {
         assert_eq!(pragma::<i64>(&conn, "foreign_keys"), 1);
         assert_eq!(pragma::<i64>(&conn, "busy_timeout"), BUSY_TIMEOUT.as_millis() as i64);
         assert_eq!(pragma::<String>(&conn, "locking_mode"), "exclusive");
+        assert_eq!(pragma::<i64>(&conn, "wal_autocheckpoint"), i64::from(WAL_AUTOCHECKPOINT));
     }
 
     #[test]

@@ -40,12 +40,13 @@
 //! (`console_store::Store::index_output`, `IndexLimits::DEFAULT`): a job that arrives meanwhile
 //! waits for one step at most. Upkeep pauses for [`INDEX_PAUSE`] after output is written or
 //! published, so that output is never slowed by it (spec §1.5 M-08): while a session prints,
-//! SQLite checkpoints the log inside a commit every thousand frames, as it always did, which
-//! costs the output less than many small checkpoints, each of which flushes the database file.
-//! Indexing stops for good after a step fails (searches stay exact, reading what is not
-//! indexed). The index counts
-//! against the total disk budget up to its share: a step that takes the store past it is
-//! followed by a transaction that removes the oldest output, reported as after a commit.
+//! SQLite checkpoints the log inside the commit that takes it to 256 frames, which costs the
+//! output less than many small checkpoints, each of which flushes the database file, and bounds
+//! the first checkpoint after the output stops. Indexing stops for good after a step fails
+//! (searches stay exact, reading what is not indexed); a checkpoint that fails is tried again
+//! after the next job. The index counts against the total disk budget up to its share: a step
+//! that takes the store past it is followed by a transaction that removes the oldest output,
+//! reported as after a commit.
 //!
 //! Because the queue is in order, a reply never overtakes the commit of its change, and a run
 //! is committed before its `submit_run` goes out (C-2.0 host protocol). Callers reserve a place
@@ -350,6 +351,8 @@ struct Upkeep {
     stopped: bool,
     /// When output was last written or published.
     last_output: Option<Instant>,
+    /// The last checkpoint failed (it was reported; the next failure in a row is not).
+    checkpoint_failed: bool,
 }
 
 /// What the thread does while no job waits.
@@ -365,10 +368,22 @@ enum Idle {
 }
 
 impl Upkeep {
+    /// At the start, the log may hold frames and output may wait to be indexed (an older
+    /// store).
+    fn at_start() -> Self {
+        Upkeep {
+            checkpoint: true,
+            waiting: true,
+            stopped: false,
+            last_output: None,
+            checkpoint_failed: false,
+        }
+    }
+
     /// Upkeep waits for the pause after output, checkpoints too: each checkpoint flushes the
     /// database file whatever it copies, so while a session prints, fewer and larger ones
-    /// (SQLite's, inside a commit every thousand frames) cost its output less than many small
-    /// ones.
+    /// (SQLite's, inside the commit that takes the log to 256 frames) cost its output less than
+    /// many small ones.
     fn idle(&self, now: Instant) -> Idle {
         if !self.checkpoint && (!self.waiting || self.stopped) {
             return Idle::Sleep;
@@ -484,23 +499,31 @@ fn run(
         tracing::warn!(%error, "the store thread has no timer; it indexes output only between jobs");
     }
     let timer = timer.ok();
-    let mut thread = StoreThread {
-        store,
-        writers: Writers::new(),
-        done,
-        flushes,
-        flushing: None,
-        parked: VecDeque::new(),
-        upkeep: Upkeep { checkpoint: true, waiting: true, stopped: false, last_output: None },
-        slow: SlowCommits::default(),
-    };
+    let mut thread = StoreThread::new(store, done, flushes);
     if let Err(error) = thread.run(&mut queue, timer.as_ref()) {
         tracing::error!(%error, "the store failed; the daemon stops");
         let _ = done.send(Done::Failed(error.to_string()));
     }
 }
 
-impl StoreThread<'_> {
+impl<'d> StoreThread<'d> {
+    fn new(
+        store: Store,
+        done: &'d mpsc::UnboundedSender<Done>,
+        flushes: std::sync::mpsc::Sender<FlushJob>,
+    ) -> Self {
+        StoreThread {
+            store,
+            writers: Writers::new(),
+            done,
+            flushes,
+            flushing: None,
+            parked: VecDeque::new(),
+            upkeep: Upkeep::at_start(),
+            slow: SlowCommits::default(),
+        }
+    }
+
     /// Takes jobs until the queue is closed and everything queued is done, or the store fails.
     fn run(
         &mut self,
@@ -509,12 +532,7 @@ impl StoreThread<'_> {
     ) -> Result<(), StoreError> {
         let mut closed = false;
         loop {
-            // The steps that waited for a commit, until one is a commit that waits in turn.
-            while self.flushing.is_none()
-                && let Some(step) = self.parked.pop_front()
-            {
-                self.execute(step)?;
-            }
+            self.run_parked()?;
             if self.flushing.is_some() {
                 let take_jobs = self.parked.len() < MAX_PARKED && !closed;
                 match self.while_flushing(queue, timer, take_jobs) {
@@ -533,9 +551,7 @@ impl StoreThread<'_> {
                 Err(TryRecvError::Empty) => {
                     let limit = match self.upkeep.idle(Instant::now()) {
                         Idle::Checkpoint => {
-                            if !self.store.checkpoint_if_due()? {
-                                self.upkeep.checkpoint = false;
-                            }
+                            self.checkpoint_step();
                             continue;
                         }
                         Idle::Index => {
@@ -554,6 +570,17 @@ impl StoreThread<'_> {
             };
             self.take(job)?;
         }
+    }
+
+    /// Runs the steps that waited for a commit, in order, until one is a commit that waits in
+    /// turn.
+    fn run_parked(&mut self) -> Result<(), StoreError> {
+        while self.flushing.is_none()
+            && let Some(step) = self.parked.pop_front()
+        {
+            self.execute(step)?;
+        }
+        Ok(())
     }
 
     /// Takes a job: its steps run now, or wait for the commit being flushed (module
@@ -580,10 +607,12 @@ impl StoreThread<'_> {
     /// * lines for a writer the thread has, which that commit keeps open, unless lines or a
     ///   commit wait: the commit publishes what was written when it was prepared, and a commit
     ///   that waits must publish what its plan counted, no line more;
-    /// * a write: it only moves lines a writer holds into its chunk file, which every publish
-    ///   does first anyway;
-    /// * effects that only return output credit, unless lines wait: credit means written
-    ///   (`docs/protocols/host.md` "Flow control"), and every write before them ran.
+    /// * a write, unless lines wait: it only moves lines a writer holds into its chunk file,
+    ///   which every publish does first anyway, but the credit after it returns the lines
+    ///   before it, so it must not overtake any of them;
+    /// * effects that only return output credit, unless lines or a write wait: credit means
+    ///   written (`docs/protocols/host.md` "Flow control", "Consumed"), so it follows every
+    ///   line before it and the write that took them out of memory.
     ///
     /// Every other step (a commit, a read, any other effect) waits, in order.
     fn runs_now(&self, step: &Step) -> bool {
@@ -595,13 +624,13 @@ impl StoreThread<'_> {
                     && !flushing.commit.close.contains(source)
                     && !waiting(|step| matches!(step, Step::Append { .. } | Step::Commit(_)))
             }
-            Step::Write { .. } => true,
+            Step::Write { .. } => !waiting(|step| matches!(step, Step::Append { .. })),
             Step::Effects(effects) => {
                 !effects.is_empty()
                     && effects.iter().all(|effect| {
                         matches!(effect, Effect::Host { request: HostRequest::Credit { .. }, .. })
                     })
-                    && !waiting(|step| matches!(step, Step::Append { .. }))
+                    && !waiting(|step| matches!(step, Step::Append { .. } | Step::Write { .. }))
             }
             Step::Commit(_) | Step::Read(_) => false,
         }
@@ -791,6 +820,30 @@ impl StoreThread<'_> {
             let _ = self.done.send(Done::Pruned(pruned));
         }
         Ok(())
+    }
+
+    /// A checkpoint of the write-ahead log while no job waits, if it holds enough frames
+    /// (module documentation). One that fails never stops the daemon: it is reported, the first
+    /// of a row of failures only, and tried again after the next job. The log stays as durable as
+    /// before (a checkpoint copies committed pages, it commits nothing), and SQLite's own
+    /// checkpoints inside commits still keep it small.
+    fn checkpoint_step(&mut self) {
+        match self.store.checkpoint_if_due() {
+            Ok(more) => {
+                self.upkeep.checkpoint = more;
+                self.upkeep.checkpoint_failed = false;
+            }
+            Err(error) => {
+                if !self.upkeep.checkpoint_failed {
+                    tracing::warn!(
+                        %error,
+                        "a checkpoint of the store's log failed; it is tried again after the next job"
+                    );
+                }
+                self.upkeep.checkpoint = false;
+                self.upkeep.checkpoint_failed = true;
+            }
+        }
     }
 
     /// One step of indexing while no job waits (module documentation).
@@ -1303,38 +1356,16 @@ mod tests {
         fx.thread.join().unwrap();
     }
 
-    /// A store thread started by the test, whose flush thread is the test: it holds each flush
-    /// until the test lets it go.
-    struct Held {
-        _dir: tempfile::TempDir,
-        handle: StoreHandle,
-        reports: mpsc::UnboundedReceiver<Done>,
-        flush_jobs: std::sync::mpsc::Receiver<FlushJob>,
-        thread: JoinHandle<()>,
+    /// The steps for the output of the seeded run, its lines counted as the daemon counts them.
+    struct RunOutput {
         kernel: KernelSessionId,
         source: OutputSource,
         counted: StreamSize,
     }
 
-    impl Held {
-        fn new() -> Held {
-            let dir = tempfile::tempdir().expect("a temporary directory");
-            let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
-            let (kernel, run) = seed(&mut store);
-            let (jobs, queue) = mpsc::channel(JOB_QUEUE);
-            let (done, reports) = mpsc::unbounded_channel();
-            let (flushes, flush_jobs) = std::sync::mpsc::channel();
-            let thread = std::thread::spawn(move || super::run(store, queue, &done, flushes));
-            Held {
-                _dir: dir,
-                handle: StoreHandle { jobs },
-                reports,
-                flush_jobs,
-                thread,
-                kernel,
-                source: OutputSource::Run(run),
-                counted: StreamSize::default(),
-            }
+    impl RunOutput {
+        fn new(kernel: KernelSessionId, run: RunId) -> Self {
+            RunOutput { kernel, source: OutputSource::Run(run), counted: StreamSize::default() }
         }
 
         /// The next `count` lines of the run.
@@ -1362,6 +1393,47 @@ mod tests {
             (steps, durable)
         }
 
+        /// The write of the lines in memory, and their output credit after it (the daemon's
+        /// `write_out`).
+        fn write_and_credit(&self, credit: u64) -> [Step; 2] {
+            let credit = HostRequest::Credit { credit };
+            [
+                Step::Write { kernel: self.kernel },
+                Step::Effects(vec![Effect::Host { kernel: self.kernel, request: credit }]),
+            ]
+        }
+    }
+
+    /// A store thread started by the test, whose flush thread is the test: it holds each flush
+    /// until the test lets it go.
+    struct Held {
+        _dir: tempfile::TempDir,
+        handle: StoreHandle,
+        reports: mpsc::UnboundedReceiver<Done>,
+        flush_jobs: std::sync::mpsc::Receiver<FlushJob>,
+        thread: JoinHandle<()>,
+        out: RunOutput,
+    }
+
+    impl Held {
+        fn new() -> Held {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+            let (kernel, run) = seed(&mut store);
+            let (jobs, queue) = mpsc::channel(JOB_QUEUE);
+            let (done, reports) = mpsc::unbounded_channel();
+            let (flushes, flush_jobs) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || super::run(store, queue, &done, flushes));
+            Held {
+                _dir: dir,
+                handle: StoreHandle { jobs },
+                reports,
+                flush_jobs,
+                thread,
+                out: RunOutput::new(kernel, run),
+            }
+        }
+
         async fn send(&self, steps: Vec<Step>) {
             self.handle.reserve().await.unwrap().send(Job { steps });
         }
@@ -1376,7 +1448,7 @@ mod tests {
         /// What the run holds and the acknowledged sequence number, read in order with the
         /// jobs before.
         async fn stored(&self) -> (Vec<String>, u64) {
-            let (source, kernel) = (self.source, self.kernel);
+            let (source, kernel) = (self.out.source, self.out.kernel);
             self.handle
                 .read(move |store| {
                     let lines = store.read_lines(source, 0..u64::MAX).unwrap();
@@ -1409,23 +1481,21 @@ mod tests {
     async fn writes_and_their_credit_go_ahead_while_a_commit_waits_for_its_flush() {
         let mut held = Held::new();
         // The first commit starts a chunk: published at once, nothing to flush.
-        let mut steps = vec![held.append(3)];
-        let (commit, first) = held.commit(1);
+        let mut steps = vec![held.out.append(3)];
+        let (commit, first) = held.out.commit(1);
         steps.extend(commit);
         held.send(steps).await;
         carry_out_next_effects(&mut held.reports).await;
         first.await.unwrap();
 
         // The second appends to it: its flush is handed over, and held.
-        let mut steps = vec![held.append(3)];
-        let (commit, mut second) = held.commit(2);
+        let mut steps = vec![held.out.append(3)];
+        let (commit, mut second) = held.out.commit(2);
         steps.extend(commit);
         held.send(steps).await;
         let flush = held.held_flush();
-        let credit =
-            Effect::Host { kernel: held.kernel, request: HostRequest::Credit { credit: 300 } };
-        let steps =
-            vec![held.append(3), Step::Write { kernel: held.kernel }, Step::Effects(vec![credit])];
+        let mut steps = vec![held.out.append(3)];
+        steps.extend(held.out.write_and_credit(300));
         held.send(steps).await;
         match held.reports.recv().await {
             Some(Done::Effects(effects)) => assert!(
@@ -1439,7 +1509,7 @@ mod tests {
         }
         assert!(second.try_recv().is_err(), "not acknowledged before its commit");
         let handle = held.handle.clone();
-        let (source, kernel) = (held.source, held.kernel);
+        let (source, kernel) = (held.out.source, held.out.kernel);
         let mut read = tokio::spawn(async move {
             handle
                 .read(move |store| {
@@ -1459,7 +1529,7 @@ mod tests {
         assert_eq!(read.await.unwrap(), (6, 2), "the commit holds the lines prepared, no more");
 
         // The next commit records the lines written while the one before was flushed.
-        let (steps, third) = held.commit(3);
+        let (steps, third) = held.out.commit(3);
         held.send(steps).await;
         release(held.held_flush());
         carry_out_next_effects(&mut held.reports).await;
@@ -1473,14 +1543,14 @@ mod tests {
     #[tokio::test]
     async fn a_flush_that_fails_fails_the_store() {
         let mut held = Held::new();
-        let mut steps = vec![held.append(2)];
-        let (commit, first) = held.commit(1);
+        let mut steps = vec![held.out.append(2)];
+        let (commit, first) = held.out.commit(1);
         steps.extend(commit);
         held.send(steps).await;
         carry_out_next_effects(&mut held.reports).await;
         first.await.unwrap();
-        let mut steps = vec![held.append(2)];
-        let (commit, second) = held.commit(2);
+        let mut steps = vec![held.out.append(2)];
+        let (commit, second) = held.out.commit(2);
         steps.extend(commit);
         held.send(steps).await;
         let flush = held.held_flush();
@@ -1490,6 +1560,131 @@ mod tests {
         assert!(held.reports.recv().await.is_none(), "the thread ended");
         assert!(second.await.is_err(), "never acknowledged");
         held.thread.join().unwrap();
+    }
+
+    /// What made the lines of [`a_write_and_its_credit_wait_behind_lines_that_wait`] wait.
+    #[derive(Debug, Clone, Copy)]
+    enum Waits {
+        /// A commit that waits for the one being flushed.
+        Commit,
+        /// The commit being flushed closes their writer, so a new one takes them after it.
+        NewWriter,
+    }
+
+    /// The store thread, driven by the test a step at a time, as its flush thread too: hands the
+    /// flush of the commit in flight over, and runs the steps that waited for it.
+    fn release_driven(
+        thread: &mut StoreThread<'_>,
+        flush_jobs: &std::sync::mpsc::Receiver<FlushJob>,
+    ) {
+        let job = flush_jobs.try_recv().expect("the commit handed its flush over");
+        let flushed = job
+            .publications
+            .into_iter()
+            .map(|(source, publication)| publication.make_durable().map(|d| (source, d)))
+            .collect();
+        thread.flushed(flushed).unwrap();
+        thread.run_parked().unwrap();
+    }
+
+    /// What the thread reported since the last call: the effects, in order.
+    fn reported_effects(reports: &mut mpsc::UnboundedReceiver<Done>) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        while let Ok(done) = reports.try_recv() {
+            match done {
+                Done::Effects(more) => effects.extend(more),
+                other => panic!("expected effects, got {other:?}"),
+            }
+        }
+        effects
+    }
+
+    fn is_credit(effect: &Effect) -> bool {
+        matches!(effect, Effect::Host { request: HostRequest::Credit { .. }, .. })
+    }
+
+    /// Review 1 of M2-14: lines that wait for the commit being flushed (behind a commit that
+    /// waits, or for a writer that commit closes) hold back the write after them, and with it
+    /// their credit: credit means written (`docs/protocols/host.md` "Consumed"), so it comes only
+    /// once the writer holds no line in memory. Lines that wait behind a commit that waits are
+    /// not part of it (its plan counted them out; the store fails on a difference).
+    #[test]
+    fn a_write_and_its_credit_wait_behind_lines_that_wait() {
+        for waits in [Waits::Commit, Waits::NewWriter] {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+            let (kernel, run) = seed(&mut store);
+            let mut out = RunOutput::new(kernel, run);
+            let (done, mut reports) = mpsc::unbounded_channel();
+            let (flushes, flush_jobs) = std::sync::mpsc::channel();
+            let mut thread = StoreThread::new(store, &done, flushes);
+
+            // The first commit starts a chunk, published at once; the second appends to it, and
+            // its flush is held.
+            let mut steps = vec![out.append(3)];
+            steps.extend(out.commit(1).0);
+            thread.take(Job { steps }).unwrap();
+            assert!(thread.flushing.is_none());
+            let mut steps = vec![out.append(3)];
+            let (mut commit, _) = out.commit(2);
+            if let (Waits::NewWriter, Step::Commit(commit)) = (waits, &mut commit[0]) {
+                commit.close.push(out.source);
+            }
+            steps.extend(commit);
+            thread.take(Job { steps }).unwrap();
+            assert!(thread.flushing.is_some(), "{waits:?}: the second commit is flushed");
+
+            // Lines that wait, then the write and the credit the daemon plans after them.
+            let mut steps = Vec::new();
+            if let Waits::Commit = waits {
+                // These go ahead (a writer the commit keeps open, nothing waits): the commit
+                // that waits publishes them.
+                steps.push(out.append(2));
+                steps.extend(out.commit(3).0);
+            }
+            steps.push(out.append(3));
+            steps.extend(out.write_and_credit(300));
+            thread.take(Job { steps }).unwrap();
+            let waiting: Vec<&str> = thread
+                .parked
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Append { .. } => Some("append"),
+                    Step::Write { .. } => Some("write"),
+                    Step::Effects(effects) if effects.iter().any(is_credit) => Some("credit"),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(waiting, ["append", "write", "credit"], "{waits:?}");
+            assert!(!reported_effects(&mut reports).iter().any(is_credit), "{waits:?}");
+
+            // The flush is done: the steps that waited run in order (the commit that waited
+            // hands its own flush over first).
+            release_driven(&mut thread, &flush_jobs);
+            if thread.flushing.is_some() {
+                release_driven(&mut thread, &flush_jobs);
+            }
+            assert!(thread.flushing.is_none() && thread.parked.is_empty(), "{waits:?}");
+            let effects = reported_effects(&mut reports);
+            assert!(effects.last().is_some_and(is_credit), "{waits:?}: {effects:?}");
+            for (owner, writer) in thread.writers.values() {
+                assert_eq!(*owner, kernel);
+                assert_eq!(writer.pending_lines(), 0, "{waits:?}: credit only once written");
+            }
+
+            // The next commit records every line.
+            let (steps, _) = out.commit(4);
+            thread.take(Job { steps }).unwrap();
+            if thread.flushing.is_some() {
+                release_driven(&mut thread, &flush_jobs);
+            }
+            let lines = out.counted.next_line();
+            let stored = thread.store.read_lines(out.source, 0..u64::MAX).unwrap();
+            let stored: Vec<String> =
+                stored.lines.iter().map(|l| l.text.text().to_owned()).collect();
+            assert_eq!(stored, texts(0..lines), "{waits:?}");
+            assert_eq!(thread.store.acked_seq(kernel).unwrap(), 4, "{waits:?}");
+        }
     }
 
     // --- kill during overlapped writes and commits ------------------------------------------

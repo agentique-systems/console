@@ -71,15 +71,17 @@ one).
    `Store::prepare_publish` (store thread: the lines in memory written, chunks started since
    the last commit published atomically, as before) returns a `Publication` of exactly what
    is written at that moment; `Publication::make_durable` flushes the frames appended in place
-   through a second handle of each chunk file, on the daemon's flush thread
-   (`consoled::storage`); `Txn::record` (store thread) checks that every byte a row will record
+   through a handle of its own of each chunk file (the file opened again: on Windows a
+   duplicated handle shares the writer's file object, whose writes would wait for the flush),
+   on the daemon's flush thread (`consoled::storage`); `Txn::record` (store thread) checks that every byte a row will record
    is durable, writes the rows, and the commit adds the acknowledged sequence number as before
    (`Txn::publish` does the three at once). While a commit waits for its flush, the store
    thread runs the steps after it that need only the writers' memory and their file handles:
    `Step::Write`, `Step::Append` to a writer it has and that commit keeps open, and effects that
    only return output credit, each only where nothing it would overtake depends on it (no lines
-   and no commit wait before an append, no lines before a credit). Every other step (a commit, a
-   read, a reply, an acknowledgement) waits, in order. A publication carries the writer's
+   and no commit wait before an append, no lines before a write, no lines and no write before
+   a credit: credit returns the lines before it, so they must be written when it goes). Every
+   other step (a commit, a read, a reply, an acknowledgement) waits, in order. A publication carries the writer's
    generation; one that is not the writer's last is refused. Lines written after a
    publication was prepared stay the writer's, unrecorded, for its next publication.
 
@@ -95,7 +97,13 @@ one).
   flush covers every byte written before it started, and `Txn::record` takes only a
   `DurablePublication`, which only `make_durable` makes, and checks each extent against the
   flushed length the flush reported. Frames written while the flush runs lie after the
-  recorded prefix, as after any write. A crash after a write or an append leaves frames after the recorded prefix, which are
+  recorded prefix, as after any write. A row also needs the row its chunk had when the
+  publication was prepared: one removed meanwhile is refused (`StaleWriter`), never brought
+  back. The kill tests cannot catch a row recorded before its flush: a killed process's
+  written bytes stay in the operating system's cache and reach the file anyway, and only a
+  power loss would lose them. The guard against that is the types and the check above:
+  `Txn::record` takes only a `DurablePublication`, which only `make_durable` makes, and
+  `check_durable` compares each extent with the flushed length before its row. A crash after a write or an append leaves frames after the recorded prefix, which are
   never read and which the next open cuts off; a crash after the rename of a new chunk leaves
   an orphan, which `Store::open` removes; a new chunk only written (also one a reclaim
   started) is a temporary file, which `Store::open` removes. A row without its file is never
@@ -112,8 +120,10 @@ one).
   written past, flushed on another thread, and recorded, among the property test's operations
   with every failpoint; a publication that is not the writer's last refused; the store thread
   with its flush held (`consoled::storage` tests: a write and its credit go ahead, a read and
-  the acknowledgement wait, the commit holds only the lines prepared; a failed flush fails the
-  store); and a kill test of the daemon's store thread itself, killed sixteen times while
+  the acknowledgement wait, the commit holds only the lines prepared; a write and its credit
+  wait behind lines that wait, so credit comes only once the writer holds no line; lines that
+  wait behind a commit that waits are not part of it; a failed flush fails the store); a
+  publication whose chunk was removed after it was prepared refused; and a kill test of the daemon's store thread itself, killed sixteen times while
   writes and credit go ahead of a commit being flushed (8 KiB chunks, a 64 KB budget, so kills
   land in rollovers and pruning too), which checks after every kill that the store opens, no
   row lacks its chunk, every kept line reads back exactly, and the acknowledged sequence number
@@ -130,7 +140,13 @@ one).
 - **While a commit is flushed:** one commit at a time is in flight; the steps that wait for it
   are at most `MAX_PARKED` (256), beyond which the store thread takes no further job and the
   queue holds callers back as before; lines among them return no credit, so the window bounds
-  them too. The flush thread holds a second handle of each chunk file of that one commit.
+  them too. The flush thread holds a handle of each chunk file of that one commit.
+- **The write-ahead log:** checkpointed while the daemon is idle, as a step of its own, once it
+  holds 32 frames; while a session prints, SQLite checkpoints it inside the commit that takes
+  it to 256 frames (`wal_autocheckpoint`, 1,000 before round 1 of the review), so the first
+  idle checkpoint after the output stops copies fewer than 256 frames and one commit's. A
+  checkpoint that fails is reported and tried again after the next job; it never stops the
+  daemon.
 - **Disk not counted by the budgets:** none after an open. Until then, frames after a recorded
   prefix (a crash or a stop after a write) are at most the rest of one 4 MiB chunk per stream.
 - **Reads:** a chunk is up to 4 MiB (it was up to about 1.1 MiB): reading one line of distant

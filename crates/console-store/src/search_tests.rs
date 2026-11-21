@@ -743,7 +743,8 @@ fn index_as_before(automerge: i64, autocheckpoint: i64) -> Steps {
 /// its log inside the commit that took it to 1,000 frames. Now neither happens inside a step of
 /// indexing: FTS5 never merges inside a write, merges are steps of their own, and the log is
 /// checkpointed as a step of its own before it holds `CHECKPOINT_FRAMES`, as the daemon's idle
-/// store thread does (`consoled::storage`). Prints the step times of each way (a test build:
+/// store thread does (`consoled::storage`), so a step never reaches SQLite's own threshold
+/// (`db::WAL_AUTOCHECKPOINT`, 256 frames). Prints the step times of each way (a test build:
 /// indicative; the M-08 benchmark measures and bounds them on the reference builder).
 #[test]
 fn merges_and_checkpoints_are_steps_of_their_own() {
