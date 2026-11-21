@@ -61,9 +61,13 @@ pub(super) struct EditorLayout {
     pub(super) bounds: Bounds<Pixels>,
     line_height: Pixels,
     prompt: ShapedLine,
+    /// One row that scrolls sideways; what lies outside the element is not painted.
+    single_line: bool,
     /// How far the row of a single-line editor is scrolled sideways (0 otherwise): the prompt
     /// and the text start this much to the left.
     pub(super) scroll_x: Pixels,
+    /// Where the last paint drew the prompt and the text, in window coordinates.
+    pub(super) painted: Bounds<Pixels>,
     /// Where the text's rows start horizontally, scrolled.
     indent: Pixels,
     /// Where the text's first row starts vertically.
@@ -252,7 +256,9 @@ fn shape(input: &ShapeInput, width: Pixels, window: &Window) -> EditorLayout {
         bounds: Bounds::default(),
         line_height: lh,
         prompt,
+        single_line: input.single_line,
         scroll_x: Pixels::ZERO,
+        painted: Bounds::default(),
         indent,
         text_top,
         wrap_width,
@@ -472,11 +478,20 @@ impl Element for EditorElement {
     ) {
         let focus = self.editor.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
-        let Some(layout) = prepaint.layout.take() else {
+        let Some(mut layout) = prepaint.layout.take() else {
             return;
         };
-        // A row scrolled sideways shows only what lies inside the element.
-        let mask = (layout.scroll_x > Pixels::ZERO).then_some(ContentMask { bounds });
+        // A single row, which is never wrapped, shows only what lies inside the element.
+        let mask = layout.single_line.then_some(ContentMask { bounds });
+        let widest =
+            layout.lines.iter().map(|laid| laid.line.width()).fold(Pixels::ZERO, |a, b| a.max(b));
+        let left = bounds.left() - layout.scroll_x;
+        let right = (left + layout.prompt.width()).max(bounds.left() + layout.indent + widest);
+        let drawn = Bounds::from_corners(
+            point(left, bounds.top()),
+            point(right, bounds.top() + layout.height),
+        );
+        layout.painted = mask.as_ref().map_or(drawn, |mask| drawn.intersect(&mask.bounds));
         window.with_content_mask(mask, |window| {
             for quad in prepaint.selection.drain(..) {
                 window.paint_quad(quad);

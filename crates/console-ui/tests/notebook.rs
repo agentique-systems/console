@@ -969,11 +969,13 @@ fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
 /// A find in a narrow pane (Scenario H on a desktop: a pane about 290 px wide). The text to
 /// find stays one row however long it is, nothing covers it, and the bar stays short; the line
 /// of the match the pane goes to is inside the pane, below the bar, although the lines above it
-/// wrap into several rows each once they are fetched (spec §3.8).
+/// wrap into several rows each once they are fetched (spec §3.8). With the caret at the start
+/// of a text longer than the field, the text is painted inside the field only; a new text to
+/// find lets the earlier match go.
 #[gpui::test]
 fn a_find_in_a_narrow_pane_keeps_one_row_and_shows_its_match(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
-    let needle = "needle-near-the-end-of-a-flood";
+    let needle = "needle-near-the-end-of-a-flood-of-output";
     let filler = "x".repeat(150);
     let lines: Vec<String> = (0..3_000)
         .map(|n| match n {
@@ -1018,6 +1020,27 @@ fn a_find_in_a_narrow_pane_keeps_one_row_and_shows_its_match(cx: &mut TestAppCon
     assert!(body.top() >= bar.bottom() - px(0.5), "the output {body:?} is below the bar {bar:?}");
     let shown = cx.update(|_, cx| pane.read(cx).current_match_in_view());
     assert_eq!(shown, Some(true), "the line of the match is in the pane");
+
+    cx.simulate_keystrokes("home");
+    settle(&mut cx, &daemon);
+    let text = cx
+        .update(|_, cx| {
+            let field = pane.read(cx).find_field()?;
+            field.read(cx).painted_text_bounds()
+        })
+        .expect("the field was painted");
+    let field = painted(&mut cx, find_id::FIELD.to_owned());
+    let inside = text.left() >= field.left() - px(0.5) && text.right() <= field.right() + px(0.5);
+    assert!(inside, "the text {text:?} reaches out of the field {field:?}");
+    assert!(!overlap(text, case), "the text {text:?} is painted over the case toggle {case:?}");
+
+    assert!(cx.update(|_, cx| pane.read(cx).model().keeps_revealed()), "the match is kept");
+    cx.simulate_input("zzz");
+    cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert_eq!(status, "No matches");
+    assert!(!cx.update(|_, cx| pane.read(cx).model().keeps_revealed()), "the match is let go");
 }
 
 /// M2-05 round 2, decision 3: a find whose page the daemon answers with `BUSY` (a newer search

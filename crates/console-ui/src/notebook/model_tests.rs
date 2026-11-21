@@ -795,3 +795,24 @@ fn a_revealed_line_stays_in_view_while_the_rows_above_it_are_counted() {
     serve_frames(&mut model, 10_000, text);
     assert!(!model.line_in_view(flood, source, 9_900), "scrolled away, the pane stays there");
 }
+
+/// Spec §3.8: a line find went to that the cell no longer shows (retention removed it) is let
+/// go, and a line of a run the cell does not show is gone to once and not kept: the pane is not
+/// pinned to the start of the cell's output.
+#[test]
+fn a_revealed_line_that_is_gone_is_let_go() {
+    let (mut daemon, mut model, flood, run) = long_output();
+    let source = OutputSource::Run(run);
+    let text = |i: u64| format!("{i:05} {}", "x".repeat(200));
+    assert!(model.reveal(flood, source, 9_900));
+    serve_frames(&mut model, 10_000, text);
+    assert!(model.keeps_revealed());
+
+    let removed = daemon.document.remove_output(source, 9_950).expect("retention");
+    model.apply(DaemonEvent::Delta(removed));
+    model.frame(VIEWPORT);
+    assert!(!model.keeps_revealed(), "the line is gone");
+
+    assert!(model.reveal(flood, OutputSource::Run(RunId::new()), 5));
+    assert!(!model.keeps_revealed(), "a run the cell does not show");
+}
