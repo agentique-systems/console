@@ -46,6 +46,8 @@ use console_pty::{InheritedPipe, Pty, PtyBackend, PtyError, PtySize, SpawnSpec};
 use console_session::{Integration, KernelChannel, WriteCredit};
 use tokio::sync::mpsc;
 
+use crate::profile;
+
 /// Largest chunk the reader hands over.
 pub const READ_CHUNK: usize = 64 * 1024;
 
@@ -465,6 +467,7 @@ pub fn spawn(
 
 fn read_loop(mut reader: console_pty::PtyReader, output: &mpsc::Sender<Output>) {
     let mut first = true;
+    let mut timer = profile::Timer::start();
     loop {
         let mut buffer = vec![0u8; READ_CHUNK];
         let read = match reader.read(&mut buffer) {
@@ -476,6 +479,11 @@ fn read_loop(mut reader: console_pty::PtyReader, output: &mpsc::Sender<Output>) 
                 break;
             }
         };
+        timer.lap(profile::Counter::ReadNs);
+        profile::read_ended();
+        profile::add(profile::Counter::Reads, 1);
+        profile::add(profile::Counter::ReadBytes, read as u64);
+        profile::add(profile::Counter::FullReads, u64::from(read == READ_CHUNK));
         // Spec §1.5 M-04 "timestamps at each hop": the moment bytes left the pseudoterminal.
         tracing::trace!(target: "console_host::hop", hop = "pty_read", bytes = read);
         if first {
@@ -490,6 +498,7 @@ fn read_loop(mut reader: console_pty::PtyReader, output: &mpsc::Sender<Output>) 
         if output.blocking_send(Output::Bytes(buffer)).is_err() {
             return;
         }
+        timer.lap(profile::Counter::HandNs);
     }
     let _ = output.blocking_send(Output::End);
 }

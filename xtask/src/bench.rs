@@ -27,8 +27,10 @@
 //! * **M-08 runs alone** (`--metric M-08`): the output flood goes through the real daemon and
 //!   session hosts, which must start detached, so it is the test `console-benchmarks/tests/
 //!   flood.rs` run by `cargo-nextest` directly (`remote run --direct-nextest`), in the bench
-//!   profile, after the `consoled` and `console-host` binaries of that profile are built. It
-//!   writes its results and baseline candidates where the bench targets do.
+//!   profile, after the `consoled` and `console-host` binaries of that profile are built. Its
+//!   stores go on a new, empty volume of the builder (`remote run --scratch-volume`), not on the
+//!   root volume, which a new builder restores lazily from its image. It writes its results and
+//!   baseline candidates where the bench targets do.
 
 use std::fs;
 use std::io::{BufRead as _, BufReader};
@@ -87,6 +89,10 @@ const TARGETS: [&str; 4] = ["suite", "m04", "m05", "vt"];
 
 /// The metric family that runs on its own ([`flood_args`]).
 const FLOOD: &str = "M-08";
+
+/// The flood's scratch volume, in GiB (`remote run --scratch-volume`): its stores keep at most
+/// about 600 MB at a time (the 500 MB surface budget, the database, the stages' 64 MB).
+const FLOOD_SCRATCH_GIB: &str = "20";
 
 /// Whether `id` selects the flood's metrics: `M-08` or an ID below it.
 fn is_flood(id: &str) -> bool {
@@ -171,6 +177,11 @@ fn flood_args(args: &Args) -> Vec<String> {
             "--exclusive",
             "--instance-type",
             reference_type(os).unwrap_or_default(),
+            // The flood's stores go on a new, empty volume (`CONSOLE_SCRATCH_DIR`): the root
+            // volume of a new builder is restored lazily from its image, and writes that wait
+            // for that made the flood's chunk flushes take up to a second.
+            "--scratch-volume",
+            FLOOD_SCRATCH_GIB,
             "--direct-nextest",
             "--prepare",
             "build --profile bench -p consoled -p console-host",
@@ -482,7 +493,7 @@ mod tests {
         let line = out.join(" ");
         assert!(
             line.starts_with(
-                "remote run --os windows --wp bench --exclusive --instance-type c7i.2xlarge --direct-nextest --prepare"
+                "remote run --os windows --wp bench --exclusive --instance-type c7i.2xlarge --scratch-volume 20 --direct-nextest --prepare"
             ),
             "{line}"
         );

@@ -18,12 +18,27 @@
 //! | hydration at boot (script, log) | (none) | `C:\console\hydrate.ps1`, `C:\console\hydrate.log` |
 //! | a run's directory (new for each run) | [`LINUX_RUNS`]`/<run>` | [`WINDOWS_RUNS`]`\<run>` |
 //! | the run files SYSTEM reads | (root's own `/var/console/out-<run>`) | [`WINDOWS_RUN_FILES`]`\<run>` |
+//! | the run's directory on its scratch volume ([`SCRATCH_DIR_VAR`]) | [`LINUX_SCRATCH_MOUNT`]`/<run>` | [`WINDOWS_SCRATCH_DRIVE`]`:\<run>` |
 //! | Rust | `/opt/rustup`, `/opt/cargo` | `C:\rust\rustup`, `C:\rust\cargo` |
 //! | developer cache (`CONSOLE_DEV_CACHE`) | [`LINUX_DEV_CACHE`] | [`WINDOWS_DEV_CACHE`] |
 //!
 //! A builder runs one command at a time (its lease, see `lease.rs`). Each run gets a new
 //! directory named after the run, so `sccache` hits across runs for the dependencies (their
 //! paths in `CARGO_HOME` stay the same) but not for the workspace's own crates.
+//!
+//! # Scratch volume
+//!
+//! A builder's root volume is restored from its image lazily: the first access of each block
+//! fetches it, at a few MiB/s, so writes that land on such blocks wait (M-08's flood met chunk
+//! flushes of 150–900 ms that way). `remote run --scratch-volume <GiB>` (a builder of the run's
+//! own) attaches a new, empty gp3 volume at launch, which has its full performance from the
+//! first block. Before the command, root or SYSTEM finds it (the one disk of exactly that size
+//! that is neither the boot disk nor holds a partition or file system), formats it (Linux:
+//! ext4 with its inode tables written at once, so no background initialisation runs while the
+//! command measures; Windows: NTFS), mounts it ([`LINUX_SCRATCH_MOUNT`],
+//! [`WINDOWS_SCRATCH_DRIVE`]), and makes the run's directory on it, given to the user while it is
+//! empty, as with the run's directory. The command finds that directory in
+//! [`SCRATCH_DIR_VAR`]. The volume is deleted with the builder.
 //!
 //! # What an image holds besides the tools
 //!
@@ -258,6 +273,30 @@ pub const WINDOWS_RUNS: &str = r"C:\r";
 
 /// The parent of the directories with the two files SYSTEM reads of each Windows run.
 pub const WINDOWS_RUN_FILES: &str = r"C:\console\runs";
+
+/// Where root mounts the scratch volume of `remote run --scratch-volume` on Linux; the run's
+/// directory on it is `<mount>/<run>`.
+pub const LINUX_SCRATCH_MOUNT: &str = "/mnt/console-scratch";
+
+/// The drive letter SYSTEM gives the scratch volume of `remote run --scratch-volume` on
+/// Windows; the run's directory on it is `S:\<run>`.
+pub const WINDOWS_SCRATCH_DRIVE: char = 'S';
+
+/// The largest scratch volume a run may ask for, in GiB.
+pub const MAX_SCRATCH_GIB: u32 = 200;
+
+/// The variable that names a run's directory on its scratch volume, in the command's
+/// environment.
+pub const SCRATCH_DIR_VAR: &str = "CONSOLE_SCRATCH_DIR";
+
+/// The run's directory on its scratch volume.
+pub fn scratch_dir(os: Os, run_id: &str) -> String {
+    if os.is_windows() {
+        format!(r"{WINDOWS_SCRATCH_DRIVE}:\{run_id}")
+    } else {
+        format!("{LINUX_SCRATCH_MOUNT}/{run_id}")
+    }
+}
 
 /// A Windows job reports a builder with less free disk than this (GiB) on a line starting with
 /// [`BUILDER_FULL`]; the run's client then retires it (no later run takes it).
@@ -656,6 +695,10 @@ pub struct Job<'a> {
     pub desktop: bool,
     /// The command timeout; on Windows also the limit of the user's scheduled task.
     pub timeout_minutes: u32,
+    /// The builder has a scratch volume of this many GiB (`--scratch-volume`): the job formats
+    /// and mounts it before the command and names the run's directory on it in
+    /// [`SCRATCH_DIR_VAR`] (see "Scratch volume" in the module documentation).
+    pub scratch_gib: Option<u32>,
 }
 
 /// PowerShell's `$true` or `$false`.
@@ -670,6 +713,15 @@ pub fn job(job: &Job<'_>) -> String {
     let cache_prefix = format!("cache/{}/", job.os.name());
     let sccache_port = if job.as_system { "4227" } else { "4226" };
     let direct = job.program == Program::Nextest;
+    let scratch_dir = scratch_dir(job.os, job.run_id);
+    // The disk's size in bytes, which is how the job tells the scratch volume from the others.
+    let scratch_values = |gib: u32, dir: String| {
+        [
+            ("SCRATCH_GIB", gib.to_string()),
+            ("SCRATCH_BYTES", (u64::from(gib) << 30).to_string()),
+            ("SCRATCH_DIR", dir),
+        ]
+    };
     if job.os.is_windows() {
         let common = [
             ("RUN", ps_quote(job.run_id)),
@@ -694,9 +746,23 @@ pub fn job(job: &Job<'_>) -> String {
             ("AS_USER", ps_bool(!job.as_system)),
             ("SCREEN_LOOP", PS_SCREEN_LOOP.to_string()),
             ("FINISH_RUN", PS_FINISH_RUN.to_string()),
+            (
+                "SCRATCH_ENV",
+                job.scratch_gib.map_or_else(String::new, |_| {
+                    format!("$env:{SCRATCH_DIR_VAR} = {}", ps_quote(&scratch_dir))
+                }),
+            ),
         ]);
         let mut values = common.to_vec();
         values.extend([
+            (
+                "SCRATCH_VOLUME",
+                job.scratch_gib.map_or_else(String::new, |gib| {
+                    let mut scratch = scratch_values(gib, ps_quote(&scratch_dir)).to_vec();
+                    scratch.push(("SCRATCH_DRIVE", WINDOWS_SCRATCH_DRIVE.to_string()));
+                    fill(PS_SCRATCH_VOLUME, &scratch)
+                }),
+            ),
             ("AS_SYSTEM", ps_bool(job.as_system)),
             ("KEEP", ps_quote("")),
             ("TIMEOUT_MIN", job.timeout_minutes.to_string()),
@@ -733,6 +799,15 @@ pub fn job(job: &Job<'_>) -> String {
             ("PROGRAM", job.program.path(job.os)),
             ("PROGRAM_NAME", job.program.name().to_string()),
             ("STOP_RUNNER", SH_STOP_RUNNER.to_string()),
+            (
+                "SCRATCH_VOLUME",
+                job.scratch_gib.map_or_else(String::new, |gib| {
+                    let mut scratch = scratch_values(gib, sh_quote(&scratch_dir)).to_vec();
+                    scratch.push(("SCRATCH_MOUNT", sh_quote(LINUX_SCRATCH_MOUNT)));
+                    scratch.push(("SCRATCH_VAR", SCRATCH_DIR_VAR.to_string()));
+                    fill(SH_SCRATCH_VOLUME, &scratch)
+                }),
+            ),
         ];
         wrap_bash(&format!("job-{}", job.run_id), &fill(LINUX_JOB, &values))
     }
@@ -1336,6 +1411,7 @@ chmod 0644 "$out/src.bundle"
 rm -f "$out/src.bundle"
 echo "== commit $("${as_user[@]}" git -C "$work" rev-parse --short HEAD)"
 "${as_user[@]}" bash -c "$junit" junit "$work" || exit
+@SCRATCH_VOLUME@
 cd "$work" || exit
 # The command timeout bounds both commands together; SSM's own limit is a few minutes longer,
 # so finish always runs.
@@ -1356,6 +1432,59 @@ code=${PIPESTATUS[0]}
 echo "== @PROGRAM_NAME@ exited with $code after $(( $(date +%s) - started )) s"
 exit "$code"
 "##;
+
+/// Bash, root's part of a Linux job with `--scratch-volume` (see "Scratch volume" in the module
+/// documentation): finds the empty volume, formats and mounts it, makes the run's directory on
+/// it, and names that directory in the command's environment.
+const SH_SCRATCH_VOLUME: &str = r##"# The scratch volume: the empty gp3 volume attached at launch, the one whole disk of exactly
+# @SCRATCH_GIB@ GiB without a partition or a file system. Its inode tables are written now, so no
+# background initialisation runs while the command measures. The run's directory on it is given
+# to the user while it is empty, like the run's directory; the volume ends with the builder.
+echo "== scratch volume"
+scratch_dev=
+for disk in $(lsblk -dnpo NAME,TYPE | awk '$2 == "disk" { print $1 }'); do
+  if [ "$(lsblk -dnbo SIZE "$disk" | tr -d ' ')" = @SCRATCH_BYTES@ ] \
+    && [ "$(lsblk -nro NAME "$disk" | wc -l)" = 1 ] && ! blkid -p "$disk" > /dev/null 2>&1; then
+    if [ -n "$scratch_dev" ]; then echo "error: more than one empty disk of @SCRATCH_GIB@ GiB"; exit 1; fi
+    scratch_dev=$disk
+  fi
+done
+if [ -z "$scratch_dev" ]; then echo "error: no empty disk of @SCRATCH_GIB@ GiB"; exit 1; fi
+mkfs.ext4 -q -F -L console-scratch -E lazy_itable_init=0,lazy_journal_init=0,nodiscard "$scratch_dev" || exit
+install -d -m 0755 @SCRATCH_MOUNT@ || exit
+mount -o noatime "$scratch_dev" @SCRATCH_MOUNT@ || exit
+scratch=@SCRATCH_DIR@
+mkdir -m 0700 "$scratch" || exit
+if [ "${#as_user[@]}" -gt 0 ]; then chown runner:runner "$scratch" || exit; fi
+build_env+=("@SCRATCH_VAR@=$scratch")
+echo "== scratch volume: $scratch_dev, @SCRATCH_GIB@ GiB, ext4; the run's directory $scratch""##;
+
+/// PowerShell, the SYSTEM part of a Windows job with `--scratch-volume` (see "Scratch volume" in
+/// the module documentation): finds the empty volume, formats it, gives it its drive, and makes
+/// the run's directory on it, given to the user while it is empty like the run's directory.
+const PS_SCRATCH_VOLUME: &str = r##"  # The scratch volume: the empty gp3 volume attached at launch, the one disk of exactly
+  # @SCRATCH_GIB@ GiB that is neither the boot nor the system disk. The builder is the run's own,
+  # so nothing was ever written to it; EC2Launch may have initialized it at boot, so a disk that is
+  # not raw is cleared first. The volume ends with the builder.
+  Write-Output '== scratch volume'
+  $scratchDisks = @(Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.Size -eq @SCRATCH_BYTES@ })
+  if ($scratchDisks.Count -ne 1) { throw "expected one data disk of @SCRATCH_GIB@ GiB, found $($scratchDisks.Count)" }
+  $scratchDisk = $scratchDisks[0].Number
+  if ($scratchDisks[0].IsOffline) { Set-Disk -Number $scratchDisk -IsOffline $false }
+  if ($scratchDisks[0].IsReadOnly) { Set-Disk -Number $scratchDisk -IsReadOnly $false }
+  if ($scratchDisks[0].PartitionStyle -ne 'RAW') { Clear-Disk -Number $scratchDisk -RemoveData -RemoveOEM -Confirm:$false }
+  Initialize-Disk -Number $scratchDisk -PartitionStyle GPT
+  $scratchPartition = New-Partition -DiskNumber $scratchDisk -UseMaximumSize -DriveLetter @SCRATCH_DRIVE@
+  $null = Format-Volume -Partition $scratchPartition -FileSystem NTFS -NewFileSystemLabel 'console-scratch' -Confirm:$false
+  $scratchDir = @SCRATCH_DIR@
+  New-Item -ItemType Directory -Path $scratchDir | Out-Null
+  if (-not $asSystem) {
+    & "$system\icacls.exe" $scratchDir /setowner 'console-runner' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /setowner $scratchDir exited with $LASTEXITCODE" }
+    & "$system\icacls.exe" $scratchDir /grant 'console-runner:(OI)(CI)M' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /grant $scratchDir exited with $LASTEXITCODE" }
+  }
+  Write-Output "== scratch volume: disk $scratchDisk, @SCRATCH_GIB@ GiB, NTFS; the run's directory $scratchDir""##;
 
 /// The SYSTEM part of a Windows job: markers, hygiene (no process of the user from an earlier
 /// run; a fresh desktop session), the run's two files that SYSTEM reads (in a directory of
@@ -1496,6 +1625,7 @@ try {
   # The run's own directory: new for every run, under C:\r (SYSTEM's). SYSTEM never deletes,
   # re-permissions, or walks it once the user has had access; the user's next run deletes it.
   New-Item -ItemType Directory -Path $runDir | Out-Null
+@SCRATCH_VOLUME@
   Set-Content -Path $taskScript -Value $body -Encoding UTF8
   # Git reads this empty file as its global configuration, not one in the user's profile.
   [System.IO.File]::WriteAllText('C:\console\tasks\empty.gitconfig', '')
@@ -1642,6 +1772,8 @@ $env:SCCACHE_SERVER_PORT = @SCCACHE_PORT@
 $env:CONSOLE_DEV_CACHE = @DEV_CACHE@
 $env:CONSOLE_REQUIRE_PINNED_CONPTY = '1'
 if (@REQUIRE_DETACHMENT@) { $env:CONSOLE_REQUIRE_DETACHMENT = '1' }
+# The run's directory on its scratch volume (--scratch-volume), if it has one.
+@SCRATCH_ENV@
 $run = @RUN@
 $bucket = @BUCKET@
 $runDir = @RUN_DIR@
@@ -2760,6 +2892,7 @@ mod tests {
             as_system: false,
             desktop: true,
             timeout_minutes: 60,
+            scratch_gib: None,
         })
     }
 
@@ -3049,6 +3182,7 @@ mod tests {
             as_system,
             desktop: false,
             timeout_minutes: 60,
+            scratch_gib: None,
         })
     }
 
@@ -3068,7 +3202,71 @@ mod tests {
             as_system,
             desktop: false,
             timeout_minutes: 45,
+            scratch_gib: None,
         })
+    }
+
+    /// The job of a run with a scratch volume of 20 GiB.
+    fn scratch_job(os: Os, as_system: bool) -> String {
+        job(&Job {
+            os,
+            run_id: "20261121-120000-ab12",
+            bucket: "b",
+            region: "eu-north-1",
+            program: Program::Nextest,
+            cargo_args: &args(&["nextest", "run", "-p", "console-benchmarks"]),
+            prepare: &[],
+            as_system,
+            desktop: false,
+            timeout_minutes: 60,
+            scratch_gib: Some(20),
+        })
+    }
+
+    /// `--scratch-volume` (see "Scratch volume"): root or SYSTEM finds the empty disk of exactly
+    /// the size asked for, formats and mounts it, and gives the run's new directory on it to the
+    /// user while it is empty; the command finds it in `CONSOLE_SCRATCH_DIR`. Without the option
+    /// the job has none of it.
+    #[test]
+    fn a_scratch_volume_is_formatted_mounted_and_named_to_the_command() {
+        let linux = scratch_job(Os::LinuxArm64, false);
+        no_placeholder_left(&linux);
+        let bytes = (20u64 << 30).to_string();
+        assert!(
+            linux.contains(&format!("[ \"$(lsblk -dnbo SIZE \"$disk\" | tr -d ' ')\" = {bytes} ]"))
+        );
+        assert!(linux.contains("! blkid -p \"$disk\""), "only a disk without a file system");
+        assert!(linux.contains("lazy_itable_init=0,lazy_journal_init=0"));
+        assert!(linux.contains("mount -o noatime \"$scratch_dev\" '/mnt/console-scratch' || exit"));
+        assert!(linux.contains("scratch='/mnt/console-scratch/20261121-120000-ab12'\n"));
+        assert!(linux.contains("chown runner:runner \"$scratch\""));
+        assert!(linux.contains("build_env+=(\"CONSOLE_SCRATCH_DIR=$scratch\")"));
+        // Before the command, after the checkout, in root's part.
+        let at = |needle: &str| linux.find(needle).unwrap();
+        assert!(at("== scratch volume") > at("bash -c \"$junit\""));
+        assert!(at("== scratch volume") < at("cd \"$work\" || exit"));
+
+        let windows = scratch_job(Os::Windows, false);
+        no_placeholder_left(&windows);
+        assert!(windows.contains(&format!(
+            "-not $_.IsBoot -and -not $_.IsSystem -and $_.Size -eq {bytes} }})"
+        )));
+        assert!(windows.contains("Initialize-Disk -Number $scratchDisk -PartitionStyle GPT"));
+        assert!(windows.contains("-UseMaximumSize -DriveLetter S\n"));
+        assert!(windows.contains("$scratchDir = 'S:\\20261121-120000-ab12'\n"));
+        assert!(
+            windows.contains("& \"$system\\icacls.exe\" $scratchDir /setowner 'console-runner'")
+        );
+        assert!(windows.contains("$env:CONSOLE_SCRATCH_DIR = 'S:\\20261121-120000-ab12'\n"));
+        // SYSTEM prepares it before the user's task exists.
+        let at = |needle: &str| windows.find(needle).unwrap();
+        assert!(at("== scratch volume") > at("New-Item -ItemType Directory -Path $runDir"));
+        assert!(at("== scratch volume") < at("Register-ScheduledTask"));
+
+        for plain in [linux_job(false), windows_job(false, &["check"])] {
+            assert!(!plain.contains("== scratch volume"), "no scratch volume without the option");
+            assert!(!plain.contains("CONSOLE_SCRATCH_DIR"));
+        }
     }
 
     /// The words of a line of single-quoted shell words (`'a' 'b'\''c'`).
@@ -4270,18 +4468,21 @@ mod tests {
             scripts.push(user_data(os, true));
             scripts.push(bake(os, &toolchain(), &source()));
             for as_system in [false, true] {
-                scripts.push(job(&Job {
-                    os,
-                    run_id: "r",
-                    bucket: "b",
-                    region: "x",
-                    program: Program::Cargo,
-                    cargo_args: &cargo,
-                    prepare: &[],
-                    as_system,
-                    desktop: false,
-                    timeout_minutes: 60,
-                }));
+                for scratch_gib in [None, Some(20)] {
+                    scripts.push(job(&Job {
+                        os,
+                        run_id: "r",
+                        bucket: "b",
+                        region: "x",
+                        program: Program::Cargo,
+                        cargo_args: &cargo,
+                        prepare: &[],
+                        as_system,
+                        desktop: false,
+                        timeout_minutes: 60,
+                        scratch_gib,
+                    }));
+                }
             }
         }
         for script in scripts {
@@ -4304,6 +4505,7 @@ mod tests {
             as_system: false,
             desktop: false,
             timeout_minutes: 30,
+            scratch_gib: None,
         })
     }
 

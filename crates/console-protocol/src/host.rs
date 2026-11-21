@@ -17,6 +17,9 @@ use console_domain::output::LogicalLine;
 use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
 
+use bytes::{BufMut as _, Bytes, BytesMut};
+use prost::Message as _;
+
 use crate::common::MAX_FRAME_LEN;
 use crate::common::convert::{
     ConvertError, WireId, clipboard_verdict_from_wire, clipboard_verdict_to_wire,
@@ -27,6 +30,7 @@ use crate::common::convert::{
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
+use crate::frame::{FrameError, HEADER_LEN};
 use crate::version::ProtocolVersion;
 
 /// Generated types of package `console.host.v1`.
@@ -172,6 +176,73 @@ pub fn is_reliable(body: &HostBody) -> bool {
 #[must_use]
 pub fn host_message_uses_credit(body: &HostBody) -> bool {
     matches!(body, HostBody::Output(_) | HostBody::Screen(_) | HostBody::ClipboardWrite(_))
+}
+
+/// Field numbers of `HostMessage` and `OutputLines` (`host.proto`) that [`output_frame`] writes
+/// itself. The tests check its frames against the codec's, byte for byte.
+const HOST_MESSAGE_SEQ: u32 = 1;
+const HOST_MESSAGE_OUTPUT: u32 = 33;
+const OUTPUT_STREAM: u32 = 1;
+const OUTPUT_FIRST_LINE: u32 = 2;
+const OUTPUT_LINES: u32 = 3;
+const OUTPUT_AT_MS: u32 = 4;
+
+/// Appends `line` to `lines`, the encoded lines of an `output` message ([`output_frame`]), as
+/// one element of its `lines` field.
+pub fn push_output_line(line: &crate::common::pb::Line, lines: &mut BytesMut) {
+    prost::encoding::message::encode(OUTPUT_LINES, line, lines);
+}
+
+/// The frame of the reliable `output` message `seq` (a `HostMessage` whose body is
+/// `OutputLines` with `stream`, `first_line`, the lines encoded in `lines` by
+/// [`push_output_line`], and `at_ms`), with its payload length (what credit and the budget
+/// count): byte for byte the frame `common::codec` makes of that message, but each line is
+/// encoded once, as it was added, instead of being measured and encoded again with the whole
+/// message (every byte of output passes here, spec §1.5 M-08). A message beyond the frame limit
+/// is refused, as the codec refuses it.
+pub fn output_frame(
+    seq: u64,
+    stream: &pb::OutputStream,
+    first_line: u64,
+    lines: &[u8],
+    at_ms: u64,
+) -> Result<(Bytes, u64), FrameError> {
+    use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
+    // A field of a varint, which proto3 leaves out when it is zero.
+    let varint_len = |tag: u32, value: u64| {
+        if value == 0 { 0 } else { key_len(tag) + encoded_len_varint(value) }
+    };
+    let put_varint = |tag: u32, value: u64, frame: &mut BytesMut| {
+        if value != 0 {
+            encode_key(tag, WireType::Varint, frame);
+            encode_varint(value, frame);
+        }
+    };
+    let stream_len = stream.encoded_len();
+    let body = key_len(OUTPUT_STREAM)
+        + encoded_len_varint(stream_len as u64)
+        + stream_len
+        + varint_len(OUTPUT_FIRST_LINE, first_line)
+        + lines.len()
+        + varint_len(OUTPUT_AT_MS, at_ms);
+    let payload = varint_len(HOST_MESSAGE_SEQ, seq)
+        + key_len(HOST_MESSAGE_OUTPUT)
+        + encoded_len_varint(body as u64)
+        + body;
+    if payload > MAX_FRAME_LEN {
+        return Err(FrameError::TooLarge { len: payload, max: MAX_FRAME_LEN });
+    }
+    let mut frame = BytesMut::with_capacity(HEADER_LEN + payload);
+    // At most `MAX_FRAME_LEN`, so the cast is lossless.
+    frame.put_u32(payload as u32);
+    put_varint(HOST_MESSAGE_SEQ, seq, &mut frame);
+    encode_key(HOST_MESSAGE_OUTPUT, WireType::LengthDelimited, &mut frame);
+    encode_varint(body as u64, &mut frame);
+    prost::encoding::message::encode(OUTPUT_STREAM, stream, &mut frame);
+    put_varint(OUTPUT_FIRST_LINE, first_line, &mut frame);
+    frame.extend_from_slice(lines);
+    put_varint(OUTPUT_AT_MS, at_ms, &mut frame);
+    Ok((frame.freeze(), payload as u64))
 }
 
 /// True when a daemon message counts against the credit the host granted: only `input`.

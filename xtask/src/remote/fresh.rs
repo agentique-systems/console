@@ -175,6 +175,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 // interruption (two checks were).
                 spot: false,
                 instance_type: None,
+                scratch_gib: None,
             };
             (builder::launch(ctx, &infra, &launch)?, true)
         }
@@ -423,6 +424,7 @@ mod tests {
             desktop: true,
             spot: true,
             instance_type: None,
+            scratch_gib: None,
         };
         assert_eq!(builder::reuse_tag(&launch), "no");
     }

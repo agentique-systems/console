@@ -161,6 +161,8 @@ pub fn job(job: &TrialJob<'_>) -> String {
     ]);
     let mut values = common.to_vec();
     values.extend([
+        // A trial build has no scratch volume.
+        ("SCRATCH_VOLUME", String::new()),
         ("AS_SYSTEM", ps_bool(false)),
         ("KEEP", ps_quote(KEPT_LIST)),
         ("TIMEOUT_MIN", job.timeout_minutes.to_string()),
@@ -460,6 +462,7 @@ mod tests {
             as_system: false,
             desktop: false,
             timeout_minutes: 30,
+            scratch_gib: None,
         });
         assert!(plain.contains("$keep = ''\n"));
         // The client reads it through SSM: a short SYSTEM script, its file SYSTEM's own.

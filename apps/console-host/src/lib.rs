@@ -69,8 +69,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub mod kernel;
+mod profile;
 
 use kernel::{CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext};
+use profile::Counter;
 
 /// The emulator library of this build (spec §5.7): libghostty-vt (ADR-103).
 pub type Screen = console_terminal::DefaultScreen;
@@ -379,6 +381,7 @@ fn start_link(
     // and are written as they are.
     let writer = tokio::spawn(async move {
         while let Some(frame) = from_loop.recv().await {
+            let mut timer = profile::Timer::start();
             let written = async {
                 write.write_all(&frame).await?;
                 write.flush().await
@@ -388,6 +391,9 @@ fn start_link(
                 let _ = closed.send((epoch, Incoming::Closed)).await;
                 return;
             }
+            timer.lap(Counter::WriteNs);
+            profile::add(Counter::Frames, 1);
+            profile::add(Counter::FrameBytes, frame.len() as u64);
         }
     });
     (incoming, Outgoing { sender, tasks: Tasks { reader, writer } })
@@ -558,8 +564,15 @@ pub async fn serve(
     let mut exited = false;
     let mut grace = ExitGrace::default();
     let mut accept_retry = AcceptRetry::default();
+    // Where the loop's time goes (feature `profile` only, `profile`).
+    let mut timer = profile::Timer::start();
+    let woke = |timer: &mut profile::Timer, wake: Counter, waited: Counter| {
+        timer.lap(waited);
+        profile::add(wake, 1);
+    };
 
     loop {
+        profile::add(Counter::Turns, 1);
         // Output taken now may produce replies and lines; actions run right after it.
         if let Some((bytes, offset)) = pending.as_mut() {
             while *offset < bytes.len() && engine.wants_pty_output() {
@@ -569,10 +582,12 @@ pub async fn serve(
                 pending = None;
             }
         }
+        timer.lap(Counter::FeedNs);
         act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
         engine.tick(origin.elapsed());
         // Timers may have produced actions (a fallback closes the channel).
         act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
+        timer.lap(Counter::ActNs);
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
                 let Ok(permit) = outgoing.sender.try_reserve() else { break };
@@ -581,6 +596,7 @@ pub async fn serve(
                 }
             }
         }
+        timer.lap(Counter::QueueNs);
         if engine.is_done() || (stopping && (exited || kernel.is_none())) {
             break;
         }
@@ -589,22 +605,30 @@ pub async fn serve(
         let output_cut = grace.deadline(Instant::now(), engine.wants_pty_output());
         let can_send = outgoing.is_some() && engine.has_message();
         tokio::select! {
-            accepted = listener.accept(), if accept_retry.paused_until.is_none() => match accepted {
-                Ok(connection) => {
-                    accept_retry.succeeded();
-                    epoch += 1;
-                    tracing::info!(peer_pid = ?connection.peer_pid(), "a new connection");
-                    let greeting = greet(connection, engine.hello(), epoch, answered_tx.clone());
-                    // Replaces a connection that has not answered yet, never the daemon's.
-                    candidate = Some(Candidate { epoch, task: tokio::spawn(greeting) });
-                }
-                Err(error) => {
-                    let pause = accept_retry.failed(Instant::now());
-                    tracing::warn!(%error, ?pause, "accepting a connection failed");
+            accepted = listener.accept(), if accept_retry.paused_until.is_none() => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                match accepted {
+                    Ok(connection) => {
+                        accept_retry.succeeded();
+                        epoch += 1;
+                        tracing::info!(peer_pid = ?connection.peer_pid(), "a new connection");
+                        let hello = engine.hello();
+                        let greeting = greet(connection, hello, epoch, answered_tx.clone());
+                        // Replaces a connection that has not answered yet, never the daemon's.
+                        candidate = Some(Candidate { epoch, task: tokio::spawn(greeting) });
+                    }
+                    Err(error) => {
+                        let pause = accept_retry.failed(Instant::now());
+                        tracing::warn!(%error, ?pause, "accepting a connection failed");
+                    }
                 }
             },
-            () = sleep_until(accept_retry.paused_until) => accept_retry.resume(),
+            () = sleep_until(accept_retry.paused_until) => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                accept_retry.resume();
+            },
             Some(answered) = answered_rx.recv() => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
                 if candidate.as_ref().is_some_and(|waiting| waiting.epoch == answered.epoch) {
                     candidate = None;
                     let Answered { epoch: accepted, answer, reader, write } = answered;
@@ -624,64 +648,79 @@ pub async fn serve(
                     }
                 }
             },
-            received = receive(&mut incoming) => match received {
-                Some((from, Incoming::Message(message, len))) if from == current => {
-                    if let Err(error) = engine.receive(message, len, now()) {
-                        tracing::warn!(%error, "the daemon broke the protocol; disconnecting");
+            received = receive(&mut incoming) => {
+                woke(&mut timer, Counter::WakeDaemon, Counter::WaitDaemonNs);
+                match received {
+                    Some((from, Incoming::Message(message, len))) if from == current => {
+                        if let Err(error) = engine.receive(message, len, now()) {
+                            tracing::warn!(%error, "the daemon broke the protocol; disconnecting");
+                            (incoming, outgoing) = (None, None);
+                            engine.disconnected();
+                        }
+                    }
+                    Some((from, Incoming::Closed)) if from == current => {
+                        tracing::info!("the daemon disconnected");
+                        (incoming, outgoing) = (None, None);
+                        engine.disconnected();
+                    }
+                    Some(_) => {}
+                    None => {
                         (incoming, outgoing) = (None, None);
                         engine.disconnected();
                     }
                 }
-                Some((from, Incoming::Closed)) if from == current => {
-                    tracing::info!("the daemon disconnected");
-                    (incoming, outgoing) = (None, None);
-                    engine.disconnected();
-                }
-                Some(_) => {}
-                None => {
-                    (incoming, outgoing) = (None, None);
-                    engine.disconnected();
-                }
             },
             permit = reserve(outgoing.as_ref().map(|link| link.sender.clone())), if can_send => {
+                woke(&mut timer, Counter::WakeRoom, Counter::WaitRoomNs);
                 if let (Some(permit), Some(frame)) = (permit, engine.poll_message()) {
                     permit.send(frame);
                 }
             },
-            chunk = output_rx.recv(), if take_output => match chunk {
-                Some(Output::TransportStart(bytes)) => engine.transport_start(&bytes),
-                Some(Output::Bytes(bytes)) => pending = Some((bytes, 0)),
-                Some(Output::End) | None => {
-                    grace.stop();
-                    engine.pty_closed(now());
-                }
-            },
-            Some(line) = lines_rx.recv() => match line {
-                ChannelEvent::Line(_, line) => engine.channel_line(line),
-                ChannelEvent::Closed(generation) => {
-                    // Only the newest channel's end counts: the first one of a kernel that
-                    // moved to a second one ends by design (K-0 `rebind`).
-                    if kernel.as_ref().and_then(Kernel::channel_generation) == Some(generation) {
-                        engine.channel_closed();
+            chunk = output_rx.recv(), if take_output => {
+                woke(&mut timer, Counter::WakeChunk, Counter::WaitChunkNs);
+                match chunk {
+                    Some(Output::TransportStart(bytes)) => engine.transport_start(&bytes),
+                    Some(Output::Bytes(bytes)) => pending = Some((bytes, 0)),
+                    Some(Output::End) | None => {
+                        grace.stop();
+                        engine.pty_closed(now());
                     }
                 }
             },
-            Some(event) = event_rx.recv() => match event {
-                Event::Written(credit) => engine.written(credit),
-                Event::Exited(exit) => {
-                    tracing::info!(?exit, "the kernel exited");
-                    exited = true;
-                    engine.kernel_exited(exit, now());
-                    // Ends the output stream of an exited kernel (Windows: closes the
-                    // pseudoconsole; POSIX: hangs up what is left of its process group).
-                    if let Some(kernel) = kernel.as_ref() {
-                        kernel.terminate();
+            Some(line) = lines_rx.recv() => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                match line {
+                    ChannelEvent::Line(_, line) => engine.channel_line(line),
+                    ChannelEvent::Closed(generation) => {
+                        // Only the newest channel's end counts: the first one of a kernel that
+                        // moved to a second one ends by design (K-0 `rebind`).
+                        let newest = kernel.as_ref().and_then(Kernel::channel_generation);
+                        if newest == Some(generation) {
+                            engine.channel_closed();
+                        }
                     }
-                    grace.start();
                 }
             },
-            () = sleep_until(screen_due) => {},
+            Some(event) = event_rx.recv() => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                match event {
+                    Event::Written(credit) => engine.written(credit),
+                    Event::Exited(exit) => {
+                        tracing::info!(?exit, "the kernel exited");
+                        exited = true;
+                        engine.kernel_exited(exit, now());
+                        // Ends the output stream of an exited kernel (Windows: closes the
+                        // pseudoconsole; POSIX: hangs up what is left of its process group).
+                        if let Some(kernel) = kernel.as_ref() {
+                            kernel.terminate();
+                        }
+                        grace.start();
+                    }
+                }
+            },
+            () = sleep_until(screen_due) => woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs),
             () = sleep_until(output_cut) => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
                 tracing::warn!(
                     grace = ?EXIT_GRACE,
                     "the kernel exited and its terminal stays open (a process outside its \
@@ -695,6 +734,7 @@ pub async fn serve(
                 engine.pty_closed(now());
             },
             Some(()) = shutdown.recv(), if !stopping => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
                 tracing::info!("asked to stop; ending the kernel");
                 stopping = true;
                 if let Some(kernel) = kernel.as_ref() {
@@ -702,7 +742,9 @@ pub async fn serve(
                 }
             },
         }
+        timer.lap(Counter::BranchNs);
     }
+    profile::log();
     tracing::info!(done = engine.is_done(), "session host exiting");
     drop((candidate, incoming, listener, kernel));
     if let Some(outgoing) = outgoing {

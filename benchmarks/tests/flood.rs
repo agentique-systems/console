@@ -130,7 +130,26 @@ fn main() {
             _ => 2,
         });
     }
+    use_scratch_volume();
     console_integration_tests::runner::main(&[("m08_output_flood", flood)]);
+}
+
+/// The run's directory on the builder's scratch volume (`remote run --scratch-volume`,
+/// `docs/infra/remote.md`): a new, empty volume, unlike the builder's root volume, which is
+/// restored lazily from its image and made the flood's chunk flushes wait for it.
+const SCRATCH_DIR: &str = "CONSOLE_SCRATCH_DIR";
+
+/// Puts every temporary directory of the test on the scratch volume when the builder has one:
+/// the stores of the store stages, the daemon's data directory (its store), and the session
+/// hosts' registry and logs, here and in the daemon and hosts it starts, which inherit the
+/// variables.
+fn use_scratch_volume() {
+    let Some(dir) = std::env::var_os(SCRATCH_DIR) else { return };
+    for name in ["TMP", "TEMP", "TMPDIR"] {
+        // SAFETY: the first thing `main` does on the test's path, before this process starts
+        // any thread, so nothing reads or writes the environment at the same time.
+        unsafe { std::env::set_var(name, &dir) };
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -223,12 +242,20 @@ fn flood() -> anyhow::Result<()> {
     let machine = MachineInfo::collect();
     let ctx = Ctx { machine: &machine };
     let mut problems: Vec<String> = Vec::new();
+    let on = if std::env::var_os(SCRATCH_DIR).is_some() {
+        "the scratch volume"
+    } else {
+        "the system's temporary directory (no scratch volume: a new builder's root volume can be \
+         slow at first)"
+    };
+    println!("MEASURE stores in {} ({on})", std::env::temp_dir().display());
 
     let pty_stage = stage_pty().context("stage pty")?;
     let pty = pty_stage.rate;
     println!("MEASURE stage.pty {pty:.1} MB/s");
-    let host = stage_host(&profile).context("stage host")?;
-    println!("MEASURE stage.host {host:.1} MB/s");
+    let host_stage = stage_host(&profile).context("stage host")?;
+    let host = host_stage.rate;
+    println!("MEASURE stage.host {host:.1} MB/s; {}", host_stage.inside);
     let host_side = stage_host_side(&pty_stage.captured, pty_stage.read).context("host work")?;
     println!("MEASURE stage.host without its I/O, one thread: {host_side}");
     drop(pty_stage);
@@ -526,47 +553,93 @@ fn stage_pty() -> anyhow::Result<PtyStage> {
 /// I/O, on `captured` (the start of the flood as the pseudoterminal gave it, `read` bytes of
 /// it for [`STAGE_BYTES`] of the kernel's): the emulator alone, fed in 64 KiB writes with its
 /// output and replies taken as the host takes them (`console_session::engine`); then also the
-/// emulator's lines turned into logical lines (`console_session::convert`); then also those
-/// encoded in their wire form, as the host's `output` messages carry them. MB/s of the
-/// kernel's bytes each, the better of two passes.
+/// emulator's lines turned into their wire form (`console_session::convert::wire_segments`);
+/// then also those encoded, as the host's `output` messages carry them; and the real engine
+/// ([`stage_engine`]). MB/s of the kernel's bytes each, the better of two passes.
 fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
-    use console_terminal::{DefaultEmulator, OutputEvent, ScreenOptions};
+    use bytes::BytesMut;
+    use console_protocol::common::STREAM_TARGET_LEN;
+    use console_protocol::host::pb as host_pb;
+    use console_terminal::{Chunk, DefaultEmulator, MarkerScanner, OutputEvent, ScreenOptions};
     use prost::Message as _;
     #[derive(Clone, Copy, PartialEq)]
     enum Part {
         Emulator,
         Lines,
         Encoded,
+        Framed,
     }
+    /// The encoded `lines` as one `output` message's frame, as the engine frames it.
+    fn frame(lines: &[u8], run: &[u8]) -> anyhow::Result<bytes::Bytes> {
+        let stream = host_pb::output_stream::Stream::Run(run.to_vec());
+        let stream = host_pb::OutputStream { stream: Some(stream) };
+        Ok(console_protocol::host::output_frame(1, &stream, 1, lines, 1)?.0)
+    }
+    let run = RunId::new().to_wire();
     let pass = |part: Part| -> anyhow::Result<(Duration, usize)> {
         let mut emulator = DefaultEmulator::new(80, 24, ScreenOptions::default())
             .map_err(|error| anyhow!("{error}"))?;
+        let mut scanner = MarkerScanner::default();
         let mut lines = 0usize;
         let mut encoded: Vec<u8> = Vec::with_capacity(128 * 1024);
-        let take = |events: Vec<OutputEvent>, lines: &mut usize, encoded: &mut Vec<u8>| {
+        let mut wire = Vec::new();
+        let mut take = |events: Vec<OutputEvent>, lines: &mut usize, encoded: &mut Vec<u8>| {
+            // As the engine batches them: messages of about 64 KiB, the last one of each feed
+            // shorter.
+            let (mut batch, mut batch_len) = (BytesMut::new(), 0usize);
             for event in events {
                 let OutputEvent::Line(line) = event else { continue };
                 if part == Part::Emulator {
                     *lines += 1;
                     continue;
                 }
-                for logical in console_session::convert::segments(&line) {
-                    *lines += 1;
-                    if part == Part::Encoded {
-                        let wire = console_protocol::common::pb::Line::from(&logical);
+                // The lines in their wire form, as the engine makes them.
+                wire.clear();
+                console_session::convert::wire_segments(line, &mut wire);
+                *lines += wire.len();
+                if part == Part::Encoded {
+                    for line in &wire {
                         if encoded.len() > 64 * 1024 {
                             encoded.clear();
                         }
-                        wire.encode_length_delimited(encoded)
+                        line.encode_length_delimited(encoded)
                             .map_err(|error| anyhow!("encode: {error}"))?;
                     }
                 }
+                if part == Part::Framed {
+                    for line in wire.drain(..) {
+                        let len = line.encoded_len() + 4;
+                        if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
+                            drop(frame(&batch, &run)?);
+                            batch.clear();
+                            batch_len = 0;
+                        }
+                        console_protocol::host::push_output_line(&line, &mut batch);
+                        batch_len += len;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                drop(frame(&batch, &run)?);
             }
             anyhow::Ok(())
         };
         let started = Instant::now();
         for write in captured.chunks(64 * 1024) {
-            let mut rest = write;
+            // The engine scans for its markers first and keeps the bytes in a piece of its own.
+            let scanned;
+            let mut rest = if part == Part::Framed {
+                let mut piece = Vec::new();
+                for chunk in scanner.feed(write) {
+                    if let Chunk::Vt(bytes) = chunk {
+                        piece.extend_from_slice(bytes);
+                    }
+                }
+                scanned = piece;
+                &scanned[..]
+            } else {
+                write
+            };
             while !rest.is_empty() {
                 let used = emulator.feed(rest);
                 ensure!(used > 0, "the emulator took no input");
@@ -587,8 +660,9 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
     );
     for (part, name) in [
         (Part::Emulator, "emulator"),
-        (Part::Lines, "+ logical lines"),
-        (Part::Encoded, "+ wire encoding"),
+        (Part::Lines, "+ lines in their wire form"),
+        (Part::Encoded, "+ their encoding"),
+        (Part::Framed, "the emulator and lines, scanned before and framed as messages"),
     ] {
         let mut best = Duration::MAX;
         let mut lines = 0;
@@ -602,17 +676,134 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
             kernel_bytes / MB / best.as_secs_f64()
         ));
     }
+    let (mut engine, mut daemon) = (Duration::MAX, Duration::MAX);
+    for _ in 0..2 {
+        let (engine_time, daemon_time) = stage_engine(captured)?;
+        (engine, daemon) = (engine.min(engine_time), daemon.min(daemon_time));
+    }
+    report.push_str(&format!(
+        " the session host's engine {:.1} MB/s; the daemon's decoding of its frames {:.1} MB/s",
+        kernel_bytes / MB / engine.as_secs_f64(),
+        kernel_bytes / MB / daemon.as_secs_f64()
+    ));
     Ok(report)
+}
+
+/// The session host's engine itself (`console_session::Engine`, the libghostty-vt screen) on
+/// one thread, fed `captured` 64 KiB at a time as the host feeds it, with a daemon's link in
+/// memory that acknowledges every reliable message and returns its credit at once
+/// (`consoled::hosts::Link`, as the engine's tests drive it). Returns the engine's time
+/// (scanner, emulator, lines in their wire form, framing, budget and credit) and the
+/// daemon's (each frame decoded as its reader decodes it, then `Link::receive`, which turns its
+/// lines into the domain's types).
+fn stage_engine(captured: &[u8]) -> anyhow::Result<(Duration, Duration)> {
+    use bytes::BytesMut;
+    use console_protocol::common::codec;
+    use console_protocol::frame::HEADER_LEN;
+    use console_protocol::host::pb as host_pb;
+    use console_session::{Action, Engine};
+    use consoled::hosts::Link;
+    use prost::Message as _;
+
+    type HostEngine = Engine<console_terminal::DefaultScreen>;
+
+    /// Moves every frame of the engine to the daemon's link and every answer back until
+    /// neither has anything left; returns the daemon's share of the time.
+    fn pump(engine: &mut HostEngine, link: &mut Link) -> anyhow::Result<Duration> {
+        let at = Timestamp(1);
+        let mut daemon = Duration::ZERO;
+        loop {
+            let mut moved = false;
+            while let Some(frame) = engine.poll_message() {
+                moved = true;
+                let started = Instant::now();
+                let mut buf = BytesMut::from(&frame[..]);
+                let message = codec()
+                    .decode::<host_pb::HostMessage>(&mut buf)?
+                    .context("a frame of the engine is whole")?;
+                let event = link.receive(message, (frame.len() - HEADER_LEN) as u64)?;
+                let (status, acked) = match &event {
+                    Some(FromHost::Status(_)) => (true, None),
+                    Some(FromHost::Event { seq, credit, .. }) => (false, Some((*seq, *credit))),
+                    _ => (false, None),
+                };
+                // The daemon is done with the message's lines (dropping them is its work too).
+                drop(event);
+                daemon += started.elapsed();
+                if status {
+                    link.resume(0)?;
+                }
+                if let Some((seq, credit)) = acked {
+                    link.ack(seq)?;
+                    link.consumed(credit);
+                }
+            }
+            while let Some(message) = link.poll_message() {
+                moved = true;
+                let len = message.encoded_len() as u64;
+                engine.receive(message, len, at)?;
+            }
+            if !moved {
+                return Ok(daemon);
+            }
+        }
+    }
+
+    let channel = Channel::new("f-m08-engine")?;
+    let kernel_session = KernelSessionId::new();
+    let mut engine: HostEngine = Engine::new(kernel_session, channel.clone(), "m08");
+    let mut link = Link::new(DaemonIdentity::new("m08", channel), Some(kernel_session));
+    let hello = engine.hello();
+    let len = (hello.len() - HEADER_LEN) as u64;
+    let mut buf = BytesMut::from(&hello[..]);
+    let hello = codec().decode::<host_pb::HostMessage>(&mut buf)?.context("the hello")?;
+    link.receive(hello, len)?;
+    engine.hello_answered(link.poll_message().context("the daemon's answer")?)?;
+    pump(&mut engine, &mut link)?;
+    let launch = role_launch("flood", 0)?;
+    let size = TerminalSize::new(80, 24)?;
+    link.command(&HostCommand::Launch { launch, size, raw_run: Some(RunId::new()) })?;
+    pump(&mut engine, &mut link)?;
+    while let Some(action) = engine.poll_action() {
+        if let Action::Spawn { .. } = action {
+            engine.spawned(Timestamp(1), None);
+        }
+    }
+    pump(&mut engine, &mut link)?;
+    let mut daemon = Duration::ZERO;
+    let started = Instant::now();
+    for chunk in captured.chunks(64 * 1024) {
+        let mut offset = 0;
+        while offset < chunk.len() {
+            ensure!(engine.wants_pty_output(), "the engine takes no output with nothing unsent");
+            offset += engine.pty_output(&chunk[offset..], Timestamp(2));
+            engine.tick(Duration::from_secs(1));
+            while engine.poll_action().is_some() {}
+            daemon += pump(&mut engine, &mut link)?;
+        }
+    }
+    let elapsed = started.elapsed();
+    Ok((elapsed.saturating_sub(daemon), daemon))
 }
 
 // ---------------------------------------------------------------------------------------------
 // Stage: a session host and a daemon that acknowledges at once
 // ---------------------------------------------------------------------------------------------
 
+/// What the host stage measured.
+struct HostStage {
+    /// MB/s of the kernel's bytes.
+    rate: f64,
+    /// The host's CPU time over that span, and its own timing counters when it was built with
+    /// them (`console-host` feature `profile`).
+    inside: String,
+}
+
 /// The `console-host` binary of this profile, a child of this test (not detached), launches the
 /// kernel; this test is its daemon and acknowledges and returns the credit of every message at
-/// once. MB/s of the kernel's bytes from the first `output` message to the last.
-fn stage_host(profile: &Path) -> anyhow::Result<f64> {
+/// once. MB/s of the kernel's bytes from the first `output` message to the last, with the
+/// host's CPU time (all its threads) over that span.
+fn stage_host(profile: &Path) -> anyhow::Result<HostStage> {
     let dir = tempfile::Builder::new().prefix("m08-host").tempdir()?;
     let registry = dir.path().join("registry");
     let channel = Channel::new(format!("f-m08-{}", std::process::id() % 100_000))?;
@@ -638,6 +829,7 @@ fn stage_host(profile: &Path) -> anyhow::Result<f64> {
         .stderr(std::fs::File::create(dir.path().join("host.log"))?);
     console_integration_tests::os::quiet(&mut command);
     let host = ChildGuard(command.spawn().context("start console-host")?);
+    let cpu = || console_integration_tests::os::child_stats(&host.0).cpu_time;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let measured = runtime.block_on(async {
         let identity = DaemonIdentity::new("m08-bench", channel.clone());
@@ -647,7 +839,10 @@ fn stage_host(profile: &Path) -> anyhow::Result<f64> {
         let launch = role_launch("flood", STAGE_BYTES)?;
         let size = TerminalSize::new(80, 24)?;
         conn.send(&HostCommand::Launch { launch, size, raw_run: Some(RunId::new()) }).await?;
-        let (mut first, mut last): (Option<Instant>, Option<Instant>) = (None, None);
+        // When the first and the last output arrived, with the host's CPU time then.
+        let mut first: Option<(Instant, Option<Duration>)> = None;
+        let mut last: Option<(Instant, Option<Duration>)> = None;
+        let (mut messages, mut bytes) = (0u64, 0u64);
         let deadline = tokio::time::Instant::now() + STAGE_LIMIT;
         loop {
             let next = tokio::time::timeout_at(deadline, conn.next())
@@ -656,9 +851,11 @@ fn stage_host(profile: &Path) -> anyhow::Result<f64> {
             match next {
                 Some(FromHost::Event { seq, event, credit }) => {
                     if matches!(event, HostEvent::Output { .. }) {
-                        let now = Instant::now();
+                        let now = (Instant::now(), cpu());
                         first.get_or_insert(now);
                         last = Some(now);
+                        messages += 1;
+                        bytes += credit;
                     }
                     conn.ack(seq).await?;
                     conn.consumed(credit).await?;
@@ -667,11 +864,31 @@ fn stage_host(profile: &Path) -> anyhow::Result<f64> {
                 None => break,
             }
         }
-        anyhow::Ok(first.zip(last))
+        anyhow::Ok(first.zip(last).map(|(first, last)| (first, last, messages, bytes)))
     });
     drop(host);
-    let (first, last) = measured?.context("the host sent no output")?;
-    Ok(STAGE_BYTES as f64 / MB / (last - first).as_secs_f64())
+    let ((first, cpu_first), (last, cpu_last), messages, bytes) =
+        measured?.context("the host sent no output")?;
+    let seconds = (last - first).as_secs_f64();
+    let cpu = match (cpu_first, cpu_last) {
+        (Some(from), Some(to)) => format!(
+            "the host's CPU time over the span {:.0} ms of {:.0} ms ({:.2} cores)",
+            (to - from).as_secs_f64() * 1e3,
+            seconds * 1e3,
+            (to - from).as_secs_f64() / seconds
+        ),
+        _ => "the host's CPU time unknown".to_owned(),
+    };
+    let log = std::fs::read_to_string(dir.path().join("host.log")).unwrap_or_default();
+    let counters: Vec<&str> =
+        log.lines().filter(|line| line.contains("console_host::profile")).collect();
+    let inside = format!(
+        "{cpu}; {messages} output messages of {:.1} KiB on average{}{}",
+        bytes as f64 / 1024.0 / messages.max(1) as f64,
+        if counters.is_empty() { "" } else { "; the host's counters: " },
+        counters.join(" | ")
+    );
+    Ok(HostStage { rate: STAGE_BYTES as f64 / MB / seconds, inside })
 }
 
 /// A child process, killed and reaped on drop unless it has exited.
@@ -1328,7 +1545,9 @@ fn run_end_to_end(harness: &mut DaemonHarness, seeded: &Seeded) -> anyhow::Resul
     )?;
 
     client.subscribe_document(seeded.flood_document, None)?;
-    let memory_before = harness.stats().and_then(|s| s.working_set).unwrap_or(0);
+    let before = harness.stats();
+    let memory_before = before.and_then(|s| s.working_set).unwrap_or(0);
+    let cpu_before = before.and_then(|s| s.cpu_time);
     let mut memory_peak = memory_before;
     let flood = start_kernel(&client, seeded.flood)?;
     let started = Instant::now();
@@ -1352,6 +1571,8 @@ fn run_end_to_end(harness: &mut DaemonHarness, seeded: &Seeded) -> anyhow::Resul
         )?
     };
     let complete = watch.finished.is_some();
+    let cpu_after = harness.stats().and_then(|s| s.cpu_time);
+    let daemon_cpu = cpu_before.zip(cpu_after).map(|(from, to)| (to - from, started.elapsed()));
     if !complete {
         end_kernel(&client, flood.id)?;
     }
@@ -1377,7 +1598,28 @@ fn run_end_to_end(harness: &mut DaemonHarness, seeded: &Seeded) -> anyhow::Resul
     let stored = store.output_size(source)?;
     let disk = store.output_disk_bytes(Some(seeded.flood_document))?;
     drop(store);
-    let diagnosis = diagnose(harness, &progress)?;
+    let mut diagnosis = diagnose(harness, &progress)?;
+    // The flood's session host's own counters, when it was built with them (`console-host`
+    // feature `profile`): its log is `<kernel session>.log` below the daemon's data directory.
+    if let Some(log) = find_file(harness.data_dir(), &format!("{}.log", flood.id), 6) {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        for line in text.lines().filter(|line| line.contains("console_host::profile")) {
+            diagnosis.push_str("\n  the flood's session host: ");
+            diagnosis.push_str(line);
+        }
+    }
+    if let Some((cpu, wall)) = daemon_cpu {
+        diagnosis.insert_str(
+            0,
+            &format!(
+                "the daemon's CPU time from the flood's start to its end {:.0} ms of {:.0} ms \
+                 ({:.2} cores); ",
+                cpu.as_secs_f64() * 1e3,
+                wall.as_secs_f64() * 1e3,
+                cpu.as_secs_f64() / wall.as_secs_f64().max(1e-9)
+            ),
+        );
+    }
     Ok(EndToEnd {
         diagnosis,
         idle,
@@ -1556,6 +1798,24 @@ impl Watch {
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
+
+/// The first file named `name` below `dir`, at most `depth` directories down.
+fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirectories = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() && entry.file_name() == name => return Some(path),
+            Ok(kind) if kind.is_dir() => subdirectories.push(path),
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    subdirectories.iter().find_map(|subdirectory| find_file(subdirectory, name, depth - 1))
+}
 
 /// The directory Cargo puts the profile's executables in.
 fn profile_dir() -> anyhow::Result<PathBuf> {

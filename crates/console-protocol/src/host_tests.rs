@@ -919,3 +919,77 @@ fn a_long_answer_is_cut_to_fit_a_frame() {
     assert!(!wire.items.is_empty() && wire.items.len() < reply.completions.items.len());
     assert!(CompletionReply::try_from(wire).is_ok());
 }
+
+/// A line of `text` for [`output_frame`]'s tests: plain or bold, or a "cleared here" marker.
+fn output_line(text: &str, bold: bool, marker: bool, continues: bool) -> crate::common::pb::Line {
+    use console_domain::output::{Style, StyleFlags, StyleRun};
+    if marker {
+        return (&LogicalLine::cleared()).into();
+    }
+    let styles = if bold && !text.is_empty() {
+        let style = Style { flags: StyleFlags::BOLD, ..Style::default() };
+        vec![StyleRun { len: text.len() as u32, style }]
+    } else {
+        Vec::new()
+    };
+    let styled = StyledText::new(text.to_owned(), styles, Vec::new()).unwrap();
+    (&LogicalLine::segment(styled, text.chars().count() as u32, continues)).into()
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 256,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    /// An `output` frame built from lines encoded one at a time is the frame the codec makes of
+    /// the same message, byte for byte, with the same payload length; zero sequence numbers,
+    /// line indexes, and times included (proto3 leaves those fields out).
+    #[test]
+    fn an_output_frame_of_encoded_lines_is_the_codecs(
+        lines in proptest::collection::vec(
+            ("[ -~]{0,90}|\u{e9}\u{4e2d}{0,4}", proptest::bool::ANY, proptest::bool::weighted(0.1), proptest::bool::ANY),
+            0..40,
+        ),
+        seq in proptest::prop_oneof![proptest::strategy::Just(0u64), proptest::prelude::any::<u64>()],
+        first_line in proptest::prop_oneof![proptest::strategy::Just(0u64), 0u64..1 << 40],
+        at_ms in proptest::prop_oneof![proptest::strategy::Just(0u64), proptest::prelude::any::<u64>()],
+        kind in 0u8..3,
+    ) {
+        use pb::output_stream::Stream;
+        let stream = pb::OutputStream {
+            stream: Some(match kind {
+                0 => Stream::Run(RunId::new().to_wire()),
+                1 => Stream::Startup(true),
+                _ => Stream::BackgroundBurst(first_line % 1000),
+            }),
+        };
+        let wire: Vec<crate::common::pb::Line> = lines
+            .iter()
+            .map(|(text, bold, marker, continues)| output_line(text, *bold, *marker, *continues))
+            .collect();
+        let mut encoded = BytesMut::new();
+        for line in &wire {
+            push_output_line(line, &mut encoded);
+        }
+        let (frame, len) = output_frame(seq, &stream, first_line, &encoded, at_ms).unwrap();
+        let output =
+            pb::OutputLines { stream: Some(stream), first_line, lines: wire, at_ms };
+        let message = pb::HostMessage { seq, body: Some(HostBody::Output(output)) };
+        let mut expected = BytesMut::new();
+        crate::common::codec().encode(&message, &mut expected).unwrap();
+        proptest::prop_assert_eq!(&frame[..], &expected[..]);
+        proptest::prop_assert_eq!(len, (expected.len() - HEADER_LEN) as u64);
+    }
+}
+
+/// Lines beyond the frame limit are refused, as the codec refuses them.
+#[test]
+fn an_output_frame_beyond_the_frame_limit_is_refused() {
+    let stream = pb::OutputStream { stream: Some(pb::output_stream::Stream::Startup(true)) };
+    let lines = vec![b'x'; MAX_FRAME_LEN];
+    assert!(matches!(
+        output_frame(1, &stream, 0, &lines, 0),
+        Err(FrameError::TooLarge { max: MAX_FRAME_LEN, .. })
+    ));
+}

@@ -15,6 +15,9 @@
 //! builder (which only desktop runs use, one at a time), so that windows,
 //! input methods, UI Automation, and screenshots work; the job saves screenshots of that
 //! desktop in `screenshots/` of the results.
+//!
+//! `--scratch-volume <GiB>` attaches a new, empty data volume to the run's own builder and
+//! names the run's directory on it in `CONSOLE_SCRATCH_DIR` (see `scripts`, "Scratch volume").
 
 use std::ffi::OsStr;
 use std::fs;
@@ -88,6 +91,17 @@ pub struct Args {
     /// `--exclusive`: a shared builder is never a reference.
     #[arg(long, value_name = "TYPE", requires = "exclusive")]
     instance_type: Option<String>,
+    /// Attach a new, empty gp3 volume of this many GiB at launch, format and mount it, and name
+    /// the run's directory on it in `CONSOLE_SCRATCH_DIR` (Windows `S:\<run>`, Linux
+    /// `/mnt/console-scratch/<run>`). Unlike the root volume it is not restored lazily from a
+    /// snapshot, so its first writes are not slow. Deleted with the builder, which serves this
+    /// run alone (`--exclusive` on Windows).
+    #[arg(
+        long,
+        value_name = "GIB",
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(scripts::MAX_SCRATCH_GIB))
+    )]
+    scratch_volume: Option<u32>,
     /// Arguments of `cargo` (or of `cargo-nextest`) on the builder, after `--`.
     #[arg(last = true, required = true, value_name = "CARGO ARGS")]
     cargo_args: Vec<String>,
@@ -109,6 +123,10 @@ impl Args {
     fn check(&self) -> Result<(), String> {
         if self.desktop && !self.os.is_windows() {
             return Err("--desktop needs --os windows".into());
+        }
+        if self.scratch_volume.is_some() && !exclusive(self) {
+            // The volume is attached when the builder is launched, and the job formats it.
+            return Err("--scratch-volume needs a builder of the run's own: add --exclusive".into());
         }
         if let Some(itype) = &self.instance_type
             && !prices::candidates(self.os).contains(&itype.as_str())
@@ -414,6 +432,7 @@ fn acquire(
         desktop: args.desktop,
         spot: true,
         instance_type: args.instance_type.as_deref(),
+        scratch_gib: args.scratch_volume,
     };
     let requested = Instant::now();
     let new = builder::launch(ctx, infra, &launch)?;
@@ -476,6 +495,7 @@ fn execute(
         as_system: args.as_system,
         desktop: args.desktop,
         timeout_minutes: args.timeout,
+        scratch_gib: args.scratch_volume,
     });
     let started = Instant::now();
     let comment = format!("console remote run {run_id}");
@@ -520,6 +540,28 @@ mod tests {
         assert!(other.check().is_err());
         let huge = parse(&["--exclusive", "--instance-type", "c7i.48xlarge"]).unwrap();
         assert!(huge.check().is_err());
+    }
+
+    /// The scratch volume is attached at launch, so it needs a builder of the run's own: every
+    /// Linux builder, a Windows one with `--exclusive`; its size is bounded.
+    #[test]
+    fn a_scratch_volume_needs_a_builder_of_the_runs_own_and_is_bounded() {
+        let parse = |os: &str, extra: &[&str]| {
+            let mut words = vec!["run", "--os", os];
+            words.extend_from_slice(extra);
+            words.extend_from_slice(&["--", "nextest", "run"]);
+            Cli::try_parse_from(words).map(|cli| cli.args)
+        };
+        let windows = parse("windows", &["--exclusive", "--scratch-volume", "20"]).unwrap();
+        assert_eq!(windows.scratch_volume, Some(20));
+        assert_eq!(windows.check(), Ok(()));
+        let shared = parse("windows", &["--scratch-volume", "20"]).unwrap();
+        assert!(shared.check().unwrap_err().contains("--exclusive"));
+        let linux = parse("linux-arm64", &["--scratch-volume", "8"]).unwrap();
+        assert_eq!(linux.check(), Ok(()), "a Linux builder is the run's own");
+        assert!(parse("linux-arm64", &["--scratch-volume", "0"]).is_err());
+        assert!(parse("linux-arm64", &["--scratch-volume", "201"]).is_err());
+        assert_eq!(parse("linux-arm64", &[]).unwrap().scratch_volume, None);
     }
 
     #[test]

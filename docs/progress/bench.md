@@ -53,12 +53,16 @@ and M-03 are measured on an EC2 desktop, see below, and not gated. M-08 runs on 
 
 `cargo xtask bench --os windows --metric M-08 [--save-baseline]` runs
 `benchmarks/tests/flood.rs` (feature `flood`) on the reference builder: `remote run --exclusive
---instance-type <reference> --direct-nextest --prepare "build --profile bench -p consoled -p
-console-host" -- nextest run --cargo-profile bench --profile ci -p console-benchmarks --features
-console-benchmarks/flood --test flood`. It cannot be a `cargo bench` target: the daemon starts
-session hosts detached, which cargo's job forbids on Windows. It runs alone (`--metric M-08`
-only, no `--slow`), writes its results like the bench targets, always offers them as baseline
-candidates (collected with `--save-baseline`), and judges them when baselines of M-08 exist.
+--instance-type <reference> --scratch-volume 20 --direct-nextest --prepare "build --profile bench
+-p consoled -p console-host" -- nextest run --cargo-profile bench --profile ci -p
+console-benchmarks --features console-benchmarks/flood --test flood`. It cannot be a `cargo
+bench` target: the daemon starts session hosts detached, which cargo's job forbids on Windows.
+It runs alone (`--metric M-08` only, no `--slow`), writes its results like the bench targets,
+always offers them as baseline candidates (collected with `--save-baseline`), and judges them
+when baselines of M-08 exist. Its temporary directories (the store stages' stores, the daemon's
+data directory) are on the builder's scratch volume (`CONSOLE_SCRATCH_DIR`, since M2-16): a new
+builder's root volume is restored lazily from its image, and 5 of 8 M2-14 runs met chunk-file
+flushes of 150–900 ms that way.
 
 | Id | What |
 |---|---|
@@ -69,9 +73,13 @@ candidates (collected with `--save-baseline`), and judges them when baselines of
 | `M-08.stage.host` | the kernel through a `console-host` binary to a stand-in daemon that acknowledges at once (pseudoterminal, scanner, emulator, line conversion, framing), MB/s |
 | `M-08.stage.store` | the store's work for the same lines: writer, the lines written to the chunk file every 256 KB (ADR-114), a transaction (chunk files flushed, rows, size delta, budget check, acknowledged sequence) every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, called in order on one thread, MB/s; a second line with 1 MiB commits; since M2-14 each stops after 12 s and reports the rate over what it did |
 
-Printed besides (M2-14, not metrics): the session host's work without its I/O on the first
-32 MiB the pseudoterminal gave (emulator alone, then with logical lines, then with their wire
-encoding; one thread); the store's work through the daemon's store thread with its flush
+Printed besides (M2-14, M2-16; not metrics): the session host's work without its I/O on the
+first 32 MiB the pseudoterminal gave, one thread: the emulator alone, then with the lines in
+their wire form, then with their encoding, then with the engine's marker scanning and framing
+into messages, and the real engine (`console_session::Engine` with a daemon `Link` in memory)
+beside the daemon's decoding of its frames; the host stage's CPU time and, for a `console-host`
+built with its feature `profile`, its timing counters (reader, loop, writer), also those of
+the end-to-end flood's session host; the daemon's CPU time during the flood; the store's work through the daemon's store thread with its flush
 thread and the daemon's flush policy, the host instant within its credit window; the idle steps
 that build the search index after the 256 KB stage, p50/p99/slowest of the indexing steps and
 of the checkpoints apart, and the first checkpoint, of what the stage's commits left in the
@@ -328,6 +336,60 @@ idle checkpoints up to 6.8 and 12.7 s):
 * **End to end** 34.8 MB/s (quarters 39.7, 40.0, 39.1, 25.5; 551a), as before; b6d1's flood
   did not finish in 90 s on its slow volume. M-08 is still limited by the session host, and its
   measurement by the volume (follow-up: an empty data volume for the flood).
+
+### M2-16: where the session host's time goes
+
+Measured with the host's timing counters (`console-host` feature `profile`, `src/profile.rs`,
+off in shipped builds) and two new one-thread passes of the host-side stage: the real engine
+(`console_session::Engine` fed the captured output, a daemon `Link` in memory that acknowledges
+at once) and the daemon's decoding of its frames. Windows c7i.2xlarge, exclusive, `bench`
+profile, root volume (no scratch volume yet).
+
+| Run (commit) | host stage | loop feeding the engine | host CPU | engine alone, one thread | its parts alone: emulator / + lines / + encoding | daemon's decoding |
+|---|---:|---:|---:|---:|---|---:|
+| 20261121-162117-be67 (c1fd208) | 43.7 MB/s | 5,644 of 5,875 ms (22.0 ms/MB) | 1.04 cores | – | 114.9 / 80.9 / 70.9 MB/s | – |
+| 20261121-163901-7fdc (fae66d7) | 45.2 MB/s | 5,433 of 5,675 ms (21.2 ms/MB) | 1.03 cores | 49.9 MB/s | 112.6 / 77.9 / 69.5 MB/s | 255 MB/s |
+| 20261121-170958-8191 (72a14da = 5d513c6 + docs), scratch volume | 62.8 MB/s | 3,865 of 4,085 ms (15.1 ms/MB) | 1.01 cores | 79.8 MB/s | 123.9 / 111.1 / 107.2 MB/s; with the engine's scanning and framing 95.2 | 272 MB/s |
+| 20261121-172655-5baf (cd1c433), scratch volume | 62.4 MB/s | 3,904 of 4,118 ms (15.2 ms/MB) | 1.04 cores | 86.7 MB/s | 122.7 / 112.9 / 110.5 MB/s; with the engine's scanning and framing 104.1 | 271 MB/s |
+
+* **The loop thread is saturated by the engine**, not by I/O: over the stage it spent 96 % of
+  its time feeding the engine, under 4 % waiting for chunks, the daemon, or room in the
+  writer's queue (4,966, 17,747, and 2,933 waits; 37, 129, and 60 ms). The pseudoterminal is
+  not the limit: the reader spent 92 ms reading and 5,795 ms waiting to hand chunks over (4,964
+  reads of 51 KiB on average, 3,907 of them full 64 KiB). Frames averaged 31.4 KiB (8,871 in
+  256 MB: one or two per 64 KiB read, the second short). Moving the connection's I/O to a
+  thread of its own would gain at most those 4 %.
+* **The engine costs more than its parts.** On one thread with nothing else running the real
+  engine moves 49.9 MB/s (20.0 ms/MB), its parts measured alone 69.5 MB/s (14.4 ms/MB). In the
+  host it costs 21.2 ms/MB, so contention with the pseudoterminal and the daemon adds little.
+* **Step 1 (fae66d7): the shown-text tracker** (Prompt level's `Shown`) ran a per-byte state
+  machine with a deque push and pop on every byte of output; it now takes the text between
+  escape sequences a run at a time (property test against the per-byte rules): feeding 22.0 →
+  21.2 ms/MB, host stage 43.7 → 45.2 MB/s.
+* **Step 2 (5d513c6): plain lines straight to their wire form** (printable ASCII, one cell per
+  byte, one segment: the text is moved, not copied through the domain's types and back;
+  property test that the result equals the general path's). The detour through `LogicalLine`
+  (sanitizing and counting each line's characters, validating it, several allocations and two
+  copies of its text) cost about 6 ms/MB: feeding 21.2 → 15.1 ms/MB, the engine alone 49.9 →
+  79.8 MB/s, the host stage 45.2 → 62.8 MB/s. Scanning and framing as the engine does cost
+  1.2 ms/MB over the lines' plain encoding (95.2 against 107.2 MB/s).
+* The end-to-end flood of runs be67 and 7fdc met the slow root volume (23.0 MB/s with a 4.8 s
+  stall; 4.6 MB/s, not finished in 90 s). Run 8191, the first on a scratch volume
+  (`S:\<run>`): **51.4 MB/s** (quarters 50.8, 54.2, 51.4, 49.5), commits every 17.6 ms (p50,
+  slowest 61 ms), no warning in the daemon's log, the daemon 0.50 cores, its working set 14 →
+  24 MiB, the live cell p95 0.27 ms idle and 0.91 ms during the flood.
+* **Step 3 (cd1c433): each line encoded once.** Lines are encoded into their message's buffer
+  as they join it and the `output` frame is built around them (`host::output_frame`, byte for
+  byte the codec's frame, property test), instead of prost measuring every line three more
+  times with the whole message: the engine alone 79.8 → 86.7 MB/s, the framed pass 95.2 →
+  104.1; the host stage unchanged (62.4, within noise). End to end (5baf) **52.9 MB/s**
+  (quarters 52.7, 54.3, 53.1, 51.5).
+* **What bounds the end-to-end flood now: the daemon's output credit.** The flood's own session
+  host (counters printed by the flood since cd1c433) fed its engine 72 % of the 18.9 s and
+  waited for the daemon 26 % (5,267 waits, 5.0 s): the 1 MB window (spec §10.3) returns 256 KB
+  at a time once the store thread has written those lines (ADR-114), about 19 ms after they
+  were sent. More end-to-end headroom needs that round trip shorter (the store thread's order
+  of work) or the window or write size changed; the host has about a quarter to spare.
 
 ## Noise and gating
 

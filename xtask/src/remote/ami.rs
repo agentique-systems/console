@@ -260,6 +260,7 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
         // A bake runs for up to an hour; a spot interruption would lose all of it.
         spot: false,
         instance_type: None,
+        scratch_gib: None,
     };
     let bake_instance = builder::launch(ctx, &infra, &launch)?;
     let store = S3Store::new(&ctx.aws, ctx.bucket());

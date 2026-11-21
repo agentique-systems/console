@@ -503,38 +503,79 @@ enum Escape {
 /// How many shown bytes [`Shown`] keeps.
 const SHOWN_TAIL: usize = 32;
 
+/// Whether `byte`, outside an escape sequence, is shown text: a printable character (or a byte
+/// of one), a line break, a tab, a backspace.
+fn is_shown(byte: u8) -> bool {
+    matches!(byte, 0x08..=0x0a | 0x0d | 0x20..=0x7e | 0x80..=0xff)
+}
+
 impl Shown {
     /// Takes the next bytes of the stream; whether any of them is shown text (a printable
     /// character, a line break, a tab, a backspace).
+    ///
+    /// Text between escape sequences is taken a run at a time (every byte of output passes
+    /// here): the run's shown bytes are counted, and its last ones join the tail. Escape
+    /// sequences go byte by byte.
     fn feed(&mut self, bytes: &[u8]) -> bool {
         let mut shown = false;
-        for &byte in bytes {
-            self.state = match (self.state, byte) {
-                (Escape::Ground, 0x1b) => Escape::Esc,
-                (Escape::Ground, 0x08..=0x0a | 0x0d | 0x20..=0x7e | 0x80..=0xff) => {
-                    shown = true;
-                    self.count += 1;
-                    self.tail.push_back(byte);
-                    if self.tail.len() > SHOWN_TAIL {
-                        self.tail.pop_front();
-                    }
-                    Escape::Ground
+        let mut at = 0;
+        while at < bytes.len() {
+            if self.state == Escape::Ground {
+                let end = bytes[at..]
+                    .iter()
+                    .position(|&byte| byte == 0x1b)
+                    .map_or(bytes.len(), |n| at + n);
+                shown |= self.take_text(&bytes[at..end]);
+                if end < bytes.len() {
+                    self.state = Escape::Esc;
+                    at = end + 1;
+                } else {
+                    at = end;
                 }
-                (Escape::Ground, _) => Escape::Ground,
-                (Escape::Esc, b'[') => Escape::Csi,
-                (Escape::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Escape::Text,
-                (Escape::Esc | Escape::Intermediate, 0x20..=0x2f) => Escape::Intermediate,
-                (Escape::Esc | Escape::Intermediate, _) => Escape::Ground,
-                (Escape::Csi, 0x40..=0x7e) => Escape::Ground,
-                (Escape::Csi, _) => Escape::Csi,
-                (Escape::Text, 0x07) => Escape::Ground,
-                (Escape::Text, 0x1b) => Escape::TextEsc,
-                (Escape::Text, _) => Escape::Text,
-                (Escape::TextEsc, b'\\') => Escape::Ground,
-                (Escape::TextEsc, _) => Escape::Text,
-            };
+                continue;
+            }
+            self.state = Self::step(self.state, bytes[at]);
+            at += 1;
         }
         shown
+    }
+
+    /// A run of bytes outside escape sequences, without ESC: whether any of them is shown.
+    fn take_text(&mut self, run: &[u8]) -> bool {
+        let count = run.iter().filter(|&&byte| is_shown(byte)).count();
+        if count == 0 {
+            return false;
+        }
+        self.count += count as u64;
+        // The run's last shown bytes, at most a tail's worth, in order.
+        let mut last: Vec<u8> =
+            run.iter().rev().copied().filter(|&byte| is_shown(byte)).take(SHOWN_TAIL).collect();
+        last.reverse();
+        self.tail.extend(last);
+        while self.tail.len() > SHOWN_TAIL {
+            self.tail.pop_front();
+        }
+        true
+    }
+
+    /// The state after `byte` inside an escape sequence (not [`Escape::Ground`], which
+    /// [`Shown::feed`] takes a run at a time).
+    fn step(state: Escape, byte: u8) -> Escape {
+        match (state, byte) {
+            (Escape::Ground, 0x1b) => Escape::Esc,
+            (Escape::Ground, _) => Escape::Ground,
+            (Escape::Esc, b'[') => Escape::Csi,
+            (Escape::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Escape::Text,
+            (Escape::Esc | Escape::Intermediate, 0x20..=0x2f) => Escape::Intermediate,
+            (Escape::Esc | Escape::Intermediate, _) => Escape::Ground,
+            (Escape::Csi, 0x40..=0x7e) => Escape::Ground,
+            (Escape::Csi, _) => Escape::Csi,
+            (Escape::Text, 0x07) => Escape::Ground,
+            (Escape::Text, 0x1b) => Escape::TextEsc,
+            (Escape::Text, _) => Escape::Text,
+            (Escape::TextEsc, b'\\') => Escape::Ground,
+            (Escape::TextEsc, _) => Escape::Text,
+        }
     }
 
     /// Whether the last shown bytes are `text`, blanks at the end of either aside (the console
@@ -1512,6 +1553,13 @@ impl<S: VtScreen> Engine<S> {
         let data = host::host_message_uses_credit(&body);
         let seq = self.next_seq;
         let (frame, len) = frame(&pb::HostMessage { seq, body: Some(body) });
+        self.push_frame(seq, frame, len, data);
+    }
+
+    /// Queues the frame of the reliable message `seq` (the next one), of `len` payload bytes;
+    /// `data` when it counts against the daemon's credit.
+    fn push_frame(&mut self, seq: u64, frame: Frame, len: u64, data: bool) {
+        debug_assert_eq!(seq, self.next_seq);
         self.next_seq += 1;
         self.unacked_bytes += len;
         self.unsent_bytes += len;
@@ -1896,6 +1944,9 @@ impl<S: VtScreen> Engine<S> {
     /// the start of a run or of the start-up output it says that rows were erased before they
     /// became output; before the first line of a background burst it marks nothing (a burst of
     /// a clear alone would be noise).
+    ///
+    /// Each line goes to its wire form at once (`convert::wire_segments`: a plain line is moved
+    /// there without a copy).
     fn push_lines(&mut self, events: Vec<OutputEvent>) {
         // While a Prompt-level shell draws its prompt the lines wait (`engine_prompt.rs`).
         if let Some(held) = self.held.as_mut() {
@@ -1918,18 +1969,18 @@ impl<S: VtScreen> Engine<S> {
                         self.emit_lines(std::mem::take(&mut lines));
                         self.set_sink(Sink::Run(run));
                     }
-                    lines.extend(convert::segments(&rest));
+                    convert::wire_segments(rest, &mut lines);
                     self.after_marker = false;
                     continue;
                 }
             }
             match event {
                 OutputEvent::Line(line) => {
-                    lines.extend(convert::segments(&line));
+                    convert::wire_segments(line, &mut lines);
                     self.after_marker = false;
                 }
                 OutputEvent::Cleared if !self.after_marker => {
-                    lines.push(LogicalLine::cleared());
+                    lines.push(common_pb::Line::from(&LogicalLine::cleared()));
                     self.after_marker = true;
                 }
                 OutputEvent::Cleared => {}
@@ -1945,8 +1996,9 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// `lines` as `output` messages of the current stream (see [`Engine::push_lines`]).
-    fn emit_lines(&mut self, lines: Vec<LogicalLine>) {
+    /// `lines`, in their wire form, as `output` messages of the current stream (see
+    /// [`Engine::push_lines`]).
+    fn emit_lines(&mut self, lines: Vec<common_pb::Line>) {
         if lines.is_empty() {
             return;
         }
@@ -1965,24 +2017,26 @@ impl<S: VtScreen> Engine<S> {
                 OutputStream::Background(burst)
             }
         };
-        let mut batch: Vec<common_pb::Line> = Vec::new();
+        // The lines of the message being filled, each encoded once as it joins
+        // (`host::push_output_line`); the message's frame is built around them.
+        let mut batch = BytesMut::with_capacity(STREAM_TARGET_LEN + 1024);
         let mut batch_len = 0usize;
         let mut first = self.next_line;
-        for line in &lines {
-            let wire = common_pb::Line::from(line);
+        for wire in lines {
             // The line, its field tag, and its length prefix.
             let len = wire.encoded_len() + 4;
             if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
-                self.push_output(stream, first, std::mem::take(&mut batch));
+                self.push_output(stream, first, &batch);
+                batch.clear();
                 first = self.next_line;
                 batch_len = 0;
             }
-            batch.push(wire);
+            host::push_output_line(&wire, &mut batch);
             batch_len += len;
             self.next_line += 1;
         }
         if !batch.is_empty() {
-            self.push_output(stream, first, batch);
+            self.push_output(stream, first, &batch);
         }
     }
 
@@ -2046,16 +2100,23 @@ impl<S: VtScreen> Engine<S> {
         fate
     }
 
-    fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: Vec<common_pb::Line>) {
+    /// A reliable `output` message of `stream` from line `first_line` on, whose lines are
+    /// encoded in `lines` (`host::push_output_line`).
+    fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: &[u8]) {
         use pb::output_stream::Stream;
         let stream = match stream {
             OutputStream::Run(run) => Stream::Run(run.to_wire()),
             OutputStream::Startup => Stream::Startup(true),
             OutputStream::Background(burst) => Stream::BackgroundBurst(burst),
         };
-        let stream = Some(pb::OutputStream { stream: Some(stream) });
+        let stream = pb::OutputStream { stream: Some(stream) };
         let at_ms = self.now.0;
-        self.push_reliable(HostBody::Output(pb::OutputLines { stream, first_line, lines, at_ms }));
+        let seq = self.next_seq;
+        // The message fits one frame (see `frame`): it closes before the line that would take it
+        // past `STREAM_TARGET_LEN`, and a single line is far below the limit.
+        let (frame, len) = host::output_frame(seq, &stream, first_line, lines, at_ms)
+            .expect("an output message fits one frame");
+        self.push_frame(seq, frame, len, true);
     }
 
     // --- timers and the live screen -----------------------------------------------------------

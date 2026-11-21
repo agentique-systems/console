@@ -1668,3 +1668,68 @@ proptest! {
         }
     }
 }
+
+/// [`Shown`] fed one byte at a time by the rules of its states: the reference for its runs.
+fn shown_by_bytes(bytes: &[u8]) -> (Escape, Vec<u8>, u64, bool) {
+    let (mut state, mut tail, mut count, mut any) = (Escape::Ground, Vec::new(), 0u64, false);
+    for &byte in bytes {
+        state = match state {
+            Escape::Ground if byte == 0x1b => Escape::Esc,
+            Escape::Ground => {
+                if is_shown(byte) {
+                    any = true;
+                    count += 1;
+                    tail.push(byte);
+                    if tail.len() > SHOWN_TAIL {
+                        tail.remove(0);
+                    }
+                }
+                Escape::Ground
+            }
+            other => Shown::step(other, byte),
+        };
+    }
+    (state, tail, count, any)
+}
+
+/// Bytes of terminal output: text, controls, and escape sequences of every kind.
+fn shown_bytes() -> impl Strategy<Value = Vec<u8>> {
+    let piece = prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..80),
+        Just(b"\x1b[2J".to_vec()),
+        Just(b"\x1b]0;title\x07".to_vec()),
+        Just(b"\x1b]8;;x\x1b\\".to_vec()),
+        Just(b"\x1b(B".to_vec()),
+        Just(b"\x1bP1$r\x1b\\".to_vec()),
+        Just(b"0123456789 abcdefghijklmnopqrstuvwxyz\r\n".to_vec()),
+        Just("\u{e9}\u{4e2d}\t\x08\x07\x0b".as_bytes().to_vec()),
+    ];
+    proptest::collection::vec(piece, 0..24).prop_map(|pieces| pieces.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    /// The shown-text tracker of Prompt-level kernels counts, keeps, and parses exactly as its
+    /// rules taken one byte at a time say, however the stream is cut into feeds (it takes the
+    /// text between escape sequences a run at a time).
+    #[test]
+    fn shown_text_is_tracked_alike_however_the_stream_is_cut(
+        bytes in shown_bytes(),
+        cuts in proptest::collection::vec(any::<prop::sample::Index>(), 0..6),
+    ) {
+        let (state, tail, count, any_shown) = shown_by_bytes(&bytes);
+        let mut at: Vec<usize> = cuts.iter().map(|cut| cut.index(bytes.len() + 1)).collect();
+        at.extend([0, bytes.len()]);
+        at.sort_unstable();
+        let mut shown = Shown::default();
+        let mut reported = false;
+        for pair in at.windows(2) {
+            reported |= shown.feed(&bytes[pair[0]..pair[1]]);
+        }
+        prop_assert_eq!(shown.state, state);
+        prop_assert_eq!(shown.tail.iter().copied().collect::<Vec<u8>>(), tail);
+        prop_assert_eq!(shown.count, count);
+        prop_assert_eq!(reported, any_shown);
+    }
+}
