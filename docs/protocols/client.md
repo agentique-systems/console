@@ -542,9 +542,14 @@ Three kinds of data, one mechanism each. No message lays text out for a client's
    changes: cell inserted / updated / moved / deleted, run updated / removed. Applying them to
    a snapshot with `console_domain::document::Document::apply` reproduces the daemon's
    document. Run metadata carries the output size: line segments, bytes, longest logical line
-   in cells, and the first line still kept; and (2.1) the bytes of type-ahead the kernel
-   discarded right before the run (spec §4.4 item 4), set when it starts, for the client to
-   report with that run.
+   in cells, and the first line still kept (2.3: and why lines were removed); and (2.1) the
+   bytes of type-ahead the kernel discarded right before the run (spec §4.4 item 4), set when it
+   starts, for the client to report with that run. Since 2.3 the metadata also holds run marks,
+   imported cells, and typed output item descriptors (item added / removed changes, snapshot
+   `items`); item contents and assets are fetched (`fetch_item`, `fetch_asset`), never pushed.
+   The workbench records (workspaces, views, surfaces, profiles, settings) are metadata of the
+   same kind: the paged lists are their snapshot and the workbench stream their ordered deltas
+   (see "The workbench stream"). No fourth kind of data exists.
 2. **Output lines.** `fetch_output` by `(source, first_line, max_lines)`, where the source is a
    run, or the cell holding background or startup output. Lines are immutable (text, style
    runs by byte length, OSC 8 link annotations, width in cells) and may be cached forever by
@@ -566,12 +571,14 @@ After `subscribe_kernel_sessions` the daemon sends `kernel_session_changed` for 
 session it holds, one per frame, then one for each change, in the order the changes happened;
 a client that falls behind may get only the latest state of a session (never one session's
 change before another session's earlier one: a restarted kernel's end comes before its
-successor's start). `unsubscribed` tells a client that
+successor's start). Since 2.3 each carries the session's last input for the typing indicator
+("Typing indicator"), and `kernel_session_removed` says that the daemon no longer holds a
+session (a deleted surface's). `unsubscribed` tells a client that
 the daemon ended a subscription (deleted, run finished, or the client fell behind its bounded
 queue: subscribe again).
 
 ## Not in this version
 
 Additive later (new minor): search across surfaces (§3.8, P1) and by regular expression,
-activity and notifications (§3.11), rich output and assets (§9), agents (§11), `is_complete`
-and the user's own prompt (§3.3, P1).
+activity and notifications (§3.11), kitty graphics (§9.4), agents (§11), `is_complete` and the
+user's own prompt (§3.3, P1).

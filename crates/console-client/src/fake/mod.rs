@@ -7,9 +7,11 @@
 //!
 //! * [`FakeDaemon`] answers every frame the client sends as its [`Script`] says: for tests of
 //!   the protocol's corner cases.
-//! * [`NotebookDaemon`] serves one notebook surface the way `consoled` does: document snapshot
+//! * [`NotebookDaemon`] serves notebook surfaces the way `consoled` does: document snapshot
 //!   and deltas, output lines, live screens, input, resize, completion, history, kernel
-//!   session status; the test changes its state and sees what the client sent.
+//!   session status, and every request of client protocol 2.3 (run marks and batches, runbook
+//!   import, items and assets, workspace settings, the workbench stream, profiles, paths and
+//!   links); the test changes its state and sees what the client sent.
 
 mod notebook;
 
