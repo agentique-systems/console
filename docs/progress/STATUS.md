@@ -56,14 +56,13 @@ or a second restart during a restart stopped the daemon) and M2-13's Git Bash fi
 building. The PC ran short of memory (the human was using it): at most two local watchers, no
 local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
-## Trial build (current): 3 (2026-11-20)
+## Trial build (current): 4 (2026-11-21)
 
-`%LOCALAPPDATA%\console-dev\try\20261120-223228-f047\` (main f6cb5cd, release build on its own
-builder, 6 files verified; start line and stop line in its README.txt). New since trial 2: the
-workbench (sidebar of workspaces and views, split panes with resize, several notebooks with any
-detected shell, lifecycle dialogs, restart kernel), find (Ctrl+F / Ctrl+Shift+F), the clipboard
-question for programs' OSC 52 writes, output budgets, shells that survive a daemon crash, Git
-Bash fixes. Built with the 07:08 xtask (no build marker: programs run without the in-use lock).
+`%LOCALAPPDATA%\console-dev\try\20261121-151300-2248\` (main c0df6a0, release build on its own
+builder, 6 files verified; start and stop lines in its README.txt). New since trial 3: the command
+palette (Ctrl+Shift+P, 53 commands with their keys), `keymap.toml`, full keyboard operation, the
+store's flush thread and bounded upkeep. Trial 3 (`try61120-223228-f047`) was tried by the
+human: "a good start; UI improvements later".
 
 ## M1 planned (2026-11-19)
 
