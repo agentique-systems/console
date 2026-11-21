@@ -902,6 +902,14 @@ fn items_attach_to_started_runs_and_output_cells_and_go_with_them() {
     assert!(d.item(table.id).is_none());
 }
 
+/// Appends a command whose run ran as execution `n` and succeeded (one run at a time, spec
+/// §3.6); items still attach to it.
+fn ran(d: &mut Document, kernel: KernelSessionId, n: u64) -> RunId {
+    let (_, run) = started(d, kernel, n);
+    d.finish_run(run, RunStatus::Succeeded, Timestamp(10 * n + 5), cwd(), false).unwrap();
+    run
+}
+
 /// Adds `item` and applies every delta to `replica`; returns how many deltas made room first.
 fn add_to_both(d: &mut Document, replica: &mut Document, item: OutputItem) -> usize {
     let deltas = d.add_item(item).unwrap();
@@ -946,7 +954,7 @@ fn a_full_document_removes_unmarked_items_first() {
     // their count and bytes (spec §7.4: a snapshot of a few megabytes).
     let mut d = doc();
     let kernel = KernelSessionId::new();
-    let runs: Vec<RunId> = (1..=5).map(|n| started(&mut d, kernel, n).1).collect();
+    let runs: Vec<RunId> = (1..=5).map(|n| ran(&mut d, kernel, n)).collect();
     let mut replica = Document::from_snapshot(d.snapshot()).unwrap();
     let per_run = MAX_ITEMS_PER_DOCUMENT / 4;
     for run in &runs[..4] {
@@ -968,7 +976,7 @@ fn a_full_document_removes_unmarked_items_first() {
 
     // By bytes: items with the longest preview fill the budget before the count does.
     let mut d = doc();
-    let runs: Vec<RunId> = (1..=5).map(|n| started(&mut d, kernel, n).1).collect();
+    let runs: Vec<RunId> = (1..=5).map(|n| ran(&mut d, kernel, n)).collect();
     let mut replica = Document::from_snapshot(d.snapshot()).unwrap();
     let preview = "x".repeat(crate::limits::MAX_ITEM_PREVIEW_BYTES);
     let big = |run: RunId| OutputItem {
