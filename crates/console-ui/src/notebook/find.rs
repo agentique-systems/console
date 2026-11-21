@@ -18,6 +18,10 @@
 //!   searching" (F3, Shift+F3 and Enter go on too). A page the daemon answers with
 //!   `BUSY` (a newer search of the same scope on this connection, from another pane) is asked
 //!   for again after [`FIND_RETRY`], never shown as a failure.
+//! * **A narrow pane.** The text to find is one row that scrolls sideways
+//!   (`InputEditor::set_single_line`), at least [`FIELD_MIN_WIDTH`] wide. Case matching, what
+//!   the bar says and "Keep searching" follow it on the same row while they fit, else on a
+//!   second row, where what the bar says is cut short rather than wrapped: nothing overlaps.
 //! * **Highlights.** The rows on screen mark every match of the text in them in inverse video
 //!   ([`highlight`]), found again in the whole logical line each row belongs to with the
 //!   daemon's rule ([`SearchQuery::find`]), once per line and frame ([`line_matches`]); the
@@ -34,7 +38,7 @@ use console_client::find::{Find, FindStatus, MAX_EMPTY_PAGES};
 use console_domain::search::{SearchQuery, SearchScope};
 use gpui::{
     AnyElement, App, ClickEvent, Entity, KeyBinding, Role, SharedString, Subscription, Task,
-    Toggled, Window, actions, div, prelude::*, rgb,
+    Toggled, Window, actions, div, prelude::*, px, rgb,
 };
 
 use crate::cell::format_number;
@@ -64,6 +68,13 @@ pub const FIND_DEBOUNCE: Duration = Duration::from_millis(150);
 /// replacing each other's page at once.
 pub const FIND_RETRY: Duration = Duration::from_millis(100);
 
+/// The narrowest the find field gets, in pixels *(tunable)*: in a narrower bar the controls
+/// move to a second row.
+pub const FIELD_MIN_WIDTH: f32 = 120.;
+
+/// The width the find field takes before the bar's room is shared out, in pixels *(tunable)*.
+const FIELD_BASIS: f32 = 160.;
+
 /// Logical lines up to this long are searched whole for the highlights of their rows
 /// *(tunable)*; a longer one only around each row.
 pub const HIGHLIGHT_SCAN_BYTES: usize = 64 * 1024;
@@ -81,6 +92,8 @@ const FOCUSED: u32 = 0x89b4fa;
 pub mod find_id {
     /// The bar.
     pub const BAR: &str = "console.pane.find";
+    /// The field the text to find is typed in.
+    pub const FIELD: &str = "console.pane.find.field";
     /// What the bar says about the matches.
     pub const STATUS: &str = "console.pane.find.status";
     /// The toggle of case matching.
@@ -188,7 +201,8 @@ pub fn status_text(find: Option<&Find>, text: &str, excerpt: Option<&str>) -> St
     }
 }
 
-/// The bar: the field, case matching, what was found, and "Keep searching" while paused.
+/// The bar: the field, case matching, what was found, and "Keep searching" while paused
+/// (module documentation, "A narrow pane").
 pub fn bar_element(
     bar: &FindBar,
     status: String,
@@ -198,6 +212,26 @@ pub fn bar_element(
     let paused = bar.find.as_ref().is_some_and(|find| *find.status() == FindStatus::Paused);
     let toggled = if bar.ignore_case { Toggled::False } else { Toggled::True };
     let more = paused.then(|| button(find_id::MORE, "Keep searching", None, on_more));
+    let field = div()
+        .id(find_id::FIELD)
+        .debug_selector(|| find_id::FIELD.to_owned())
+        .flex_grow(1.)
+        .flex_shrink(1.)
+        .flex_basis(px(FIELD_BASIS))
+        .min_w(px(FIELD_MIN_WIDTH))
+        .child(bar.field.clone());
+    // What the bar says and "Keep searching" go together: on the field's row while they fit,
+    // else on a row of their own, as wide as the bar, the text cut short.
+    let said = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .flex_grow(1.)
+        .flex_shrink(1.)
+        .min_w_0()
+        .overflow_hidden()
+        .child(text_node(find_id::STATUS, status))
+        .children(more);
     div()
         .id(find_id::BAR)
         .accessibility_id(find_id::BAR)
@@ -207,15 +241,15 @@ pub fn bar_element(
         .key_context(FIND_CONTEXT)
         .flex_none()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .pr_2()
         .border_b_1()
         .border_color(rgb(BORDER))
-        .child(div().flex_1().min_w_0().child(bar.field.clone()))
+        .child(field)
         .child(button(find_id::CASE, "Match case", Some(toggled), on_case))
-        .child(text_node(find_id::STATUS, status))
-        .children(more)
+        .child(said)
         .into_any_element()
 }
 
@@ -263,7 +297,9 @@ fn text_node(id: &'static str, text: String) -> AnyElement {
         .debug_selector(move || id.to_owned())
         .role(Role::Label)
         .aria_value(text.clone())
-        .flex_none()
+        .min_w_0()
+        .flex_shrink(1.)
+        .truncate()
         .text_xs()
         .text_color(rgb(MUTED))
         .child(text)

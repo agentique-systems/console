@@ -63,6 +63,11 @@ pub const MAX_FETCH_RETRIES: u32 = 5;
 /// Rows shown above a line that find scrolls to ([`NotebookModel::reveal`], *tunable*).
 pub const REVEAL_CONTEXT_ROWS: u64 = 2;
 
+/// Times one frame lays the view out again to keep a revealed line where it goes, as the rows
+/// it counted move it ([`NotebookModel::frame`], *tunable*). Each pass counts only lines that
+/// came before the frame, so few are needed.
+const REVEAL_PASSES: u32 = 3;
+
 /// Bytes of a match's segment before it that the find bar reads out with it *(tunable)*.
 const MATCH_EXCERPT_BEFORE: usize = 20;
 
@@ -242,6 +247,9 @@ pub struct NotebookModel {
     asked: Option<Asked>,
     /// Runs that started since [`Self::take_started`] was last called, in order.
     started: Vec<RunId>,
+    /// The line find went to ([`NotebookModel::reveal`]): kept in view while the rows above
+    /// it are counted, until the pane is moved otherwise.
+    revealed: Option<(CellId, OutputSource, u64)>,
 }
 
 impl Default for NotebookModel {
@@ -270,6 +278,7 @@ impl NotebookModel {
             failed: HashMap::new(),
             asked: None,
             started: Vec::new(),
+            revealed: None,
         }
     }
 
@@ -434,6 +443,7 @@ impl NotebookModel {
             self.live_cells.clear();
             self.failed.clear();
             self.started.clear();
+            self.revealed = None;
         }
         self.placement = placement;
     }
@@ -724,6 +734,7 @@ impl NotebookModel {
     /// as head and tail is shown whole; output shown whole goes back to head and tail when it
     /// is long, and is hidden otherwise.
     pub fn toggle_collapsed(&mut self, cell: CellId) {
+        self.revealed = None;
         if self.is_hidden(cell) {
             self.view.set_output_hidden(cell, false);
         } else if self.view.is_collapsed(cell) {
@@ -762,23 +773,27 @@ impl NotebookModel {
     /// A user scroll by `delta` layout units, negative up (spec §8.2: scrolling up stops
     /// following output).
     pub fn scroll_by(&mut self, delta: i64) {
+        self.revealed = None;
         self.view.scroll_by(self.viewport, delta);
     }
 
     /// Scrolls to the end and follows output again (spec §8.2).
     pub fn scroll_to_end(&mut self) {
+        self.revealed = None;
         self.view.scroll_to_end(self.viewport);
     }
 
     /// Scrolls to the start of the notebook. The pane no longer follows output, unless the
     /// whole notebook fits in it (its start is then also its end).
     pub fn go_to_notebook_start(&mut self) {
+        self.revealed = None;
         self.view.scroll_to_offset(self.viewport, 0);
     }
 
     /// Scrolls so that the cell at the top of the pane starts at the top, or, when it already
     /// does, the cell before it (Ctrl+Home, spec §8.2). Follow mode ends unless this is the end.
     pub fn go_to_cell_start(&mut self) {
+        self.revealed = None;
         let index = self.view.index();
         let Some(viewport) = self.view.viewport(self.viewport) else { return };
         let Some(hit) = index.cell_at(viewport.top(index)) else { return };
@@ -794,6 +809,7 @@ impl NotebookModel {
     /// is above the bottom already, the end of the next cell that ends below it (Ctrl+End, spec
     /// §8.2). At the end of the notebook the pane follows output again.
     pub fn go_to_cell_end(&mut self) {
+        self.revealed = None;
         let index = self.view.index();
         let Some(viewport) = self.view.viewport(self.viewport) else { return };
         let (top, height) = (viewport.top(index), viewport.height);
@@ -861,13 +877,14 @@ impl NotebookModel {
     /// middle, is shown first; the lines there are fetched by the next frame like any others
     /// (spec §7.4 "viewport-sized IPC"). The rows above the line are the wrapped rows the view
     /// has counted at the pane's width, one row each for lines it has not fetched yet
-    /// (`DocumentView::output_row_of`). A cell shows only its latest run: a line of an earlier
-    /// run scrolls to the cell. Returns `false` when the document does not hold the cell.
+    /// (`DocumentView::output_row_of`); as the lines that come are counted, each frame scrolls
+    /// to the line again, until the pane is moved otherwise ([`Self::forget_reveal`], a scroll,
+    /// a move through the notebook). A cell shows only its latest run: a line of an earlier run
+    /// scrolls to the cell. Returns `false` when the document does not hold the cell.
     pub fn reveal(&mut self, cell: CellId, source: OutputSource, line: u64) -> bool {
         if self.view.index().offset_of(cell).is_none() {
             return false;
         }
-        let mut rows_above = 0;
         if self.output_of(cell).is_some_and(|(shown, _)| shown == source) {
             if self.is_hidden(cell) {
                 self.view.set_output_hidden(cell, false);
@@ -877,16 +894,65 @@ impl NotebookModel {
                 self.expanded.insert(cell);
                 self.view.set_expanded(cell, true);
             }
-            rows_above = self.view.output_row_of(cell, source, line).unwrap_or(0);
         }
-        let Some(top) = self.view.index().offset_of(cell) else { return false };
+        self.revealed = Some((cell, source, line));
+        self.keep_revealed();
+        true
+    }
+
+    /// The line find went to stays where it is now: a later frame does not scroll to it again
+    /// (the find bar closed, or a command was submitted).
+    pub fn forget_reveal(&mut self) {
+        self.revealed = None;
+    }
+
+    /// Scrolls to the line find went to ([`Self::reveal`]) where the rows counted so far put
+    /// it; returns whether the pane moved. Forgets it once its cell is gone.
+    fn keep_revealed(&mut self) -> bool {
+        let Some((cell, source, line)) = self.revealed else { return false };
+        let Some(top) = self.view.index().offset_of(cell) else {
+            self.revealed = None;
+            return false;
+        };
+        let rows_above = self.view.output_row_of(cell, source, line).unwrap_or(0);
         let row = self.geometry.row_height;
         let target = top
             .saturating_add(self.chrome_of(cell))
             .saturating_add(rows_above.saturating_mul(row))
             .saturating_sub(REVEAL_CONTEXT_ROWS.saturating_mul(row));
+        let index = self.view.index();
+        let Some(viewport) = self.view.viewport(self.viewport) else { return false };
+        if target.min(viewport.max_top(index)) == viewport.top(index) {
+            return false;
+        }
         self.view.scroll_to_offset(self.viewport, target);
         true
+    }
+
+    /// Whether line `line` of `source` starts inside the pane, in `cell`'s output (spec
+    /// §3.8: the line of a match find went to is shown).
+    #[must_use]
+    pub fn line_in_view(&self, cell: CellId, source: OutputSource, line: u64) -> bool {
+        self.view
+            .output_row_of(cell, source, line)
+            .is_some_and(|row| self.output_row_in_view(cell, row))
+    }
+
+    /// Whether output row `row` of `cell`, counted as [`Self::output_rows`] counts rows, lies
+    /// wholly inside the pane.
+    #[must_use]
+    pub fn output_row_in_view(&self, cell: CellId, row: u64) -> bool {
+        let index = self.view.index();
+        let (Some(viewport), Some(top)) =
+            (self.view.viewport(self.viewport), index.offset_of(cell))
+        else {
+            return false;
+        };
+        let height = self.geometry.row_height;
+        let at =
+            top.saturating_add(self.chrome_of(cell)).saturating_add(row.saturating_mul(height));
+        let shown = viewport.top(index);
+        at >= shown && at.saturating_add(height) <= shown.saturating_add(viewport.height)
     }
 
     /// Where a find in `scope` starts, and which way it searches first (spec §3.8): in a pane
@@ -958,12 +1024,25 @@ impl NotebookModel {
     }
 
     /// The visible cells for this frame, with `overdraw` layout units above and below the
-    /// viewport, and the output lines to fetch for them (spec §7.4 "viewport-sized IPC").
+    /// viewport, and the output lines to fetch for them (spec §7.4 "viewport-sized IPC"). A line
+    /// find went to is scrolled to again first ([`Self::reveal`]).
     pub fn frame(&mut self, overdraw: u64) -> PaneFrame {
         self.give_live_rows();
-        let Some(frame) = self.view.frame(self.viewport, overdraw) else {
+        self.keep_revealed();
+        let Some(mut frame) = self.view.frame(self.viewport, overdraw) else {
             return PaneFrame::default();
         };
+        // The rows the frame counted move a line find went to: the pane goes with it, and the
+        // lines it shows there are counted and asked for in this frame too.
+        for _ in 0..REVEAL_PASSES {
+            if !self.keep_revealed() {
+                break;
+            }
+            let Some(again) = self.view.frame(self.viewport, overdraw) else { break };
+            frame.fetch.extend(again.fetch);
+            frame.visible = again.visible;
+            frame.live_runs = again.live_runs;
+        }
         let mut requests = Vec::new();
         for fetch in frame.fetch {
             let size = self.size_of(fetch.source);

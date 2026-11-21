@@ -46,8 +46,8 @@ use console_ui::daemon::{
 };
 use console_ui::keys::ESCAPE_DOUBLE_PRESS;
 use console_ui::notebook::{
-    DRAFT_SAVE_DELAY, FIND_DEBOUNCE, FIND_RETRY, NotebookPane, PaneText, find_id, live_screen_id,
-    local_time, output_id, pane_id,
+    DRAFT_SAVE_DELAY, FIELD_MIN_WIDTH, FIND_DEBOUNCE, FIND_RETRY, NotebookPane, PaneText, find_id,
+    live_screen_id, local_time, output_id, pane_id,
 };
 use console_ui::terminal::{CellMetrics, default_terminal_font};
 use console_ui::workbench::AnswerClipboardQuestion;
@@ -959,6 +959,65 @@ fn find_goes_to_a_match_in_output_not_loaded(cx: &mut TestAppContext) {
     settle(&mut cx, &daemon);
     assert_eq!(cx.update(|_, cx| pane.read(cx).find_status(cx)), None);
     assert_eq!(focus(&pane, &mut cx), (true, false), "the editor has the keyboard again");
+}
+
+/// Whether two painted boxes share any area (touching edges do not).
+fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
+}
+
+/// A find in a narrow pane (Scenario H on a desktop: a pane about 290 px wide). The text to
+/// find stays one row however long it is, nothing covers it, and the bar stays short; the line
+/// of the match the pane goes to is inside the pane, below the bar, although the lines above it
+/// wrap into several rows each once they are fetched (spec §3.8).
+#[gpui::test]
+fn a_find_in_a_narrow_pane_keeps_one_row_and_shows_its_match(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let needle = "needle-near-the-end-of-a-flood";
+    let filler = "x".repeat(150);
+    let lines: Vec<String> = (0..3_000)
+        .map(|n| match n {
+            2_900 => format!("{n:05} {needle} {filler}"),
+            _ => format!("{n:05} {filler}"),
+        })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (_cell, run) = daemon.command("python flood.py", &lines);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    cx.simulate_resize(size(px(520.), px(600.)));
+    settle(&mut cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let width = painted(&mut cx, pane_id::CELLS.to_owned()).size.width;
+    assert!(width < px(330.), "a narrow pane: {width:?}");
+
+    cx.simulate_keystrokes("ctrl-f");
+    settle(&mut cx, &daemon);
+    let empty = painted(&mut cx, find_id::FIELD.to_owned());
+    cx.simulate_input(needle);
+    cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+
+    let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
+    assert!(status.starts_with("1 of 1"), "{status}");
+    let field = painted(&mut cx, find_id::FIELD.to_owned());
+    assert_close(field.size.height, empty.size.height);
+    assert!(field.size.width >= px(FIELD_MIN_WIDTH - 1.), "{field:?}");
+    let case = painted(&mut cx, find_id::CASE.to_owned());
+    let said = painted(&mut cx, find_id::STATUS.to_owned());
+    assert!(!overlap(field, case), "the case toggle {case:?} covers the field {field:?}");
+    assert!(!overlap(field, said), "the status {said:?} covers the field {field:?}");
+    assert!(!overlap(case, said), "{case:?} and {said:?}");
+    let bar = painted(&mut cx, find_id::BAR.to_owned());
+    assert!(bar.size.height < field.size.height * 2.5, "{bar:?}, the field {field:?}");
+    let body = painted(&mut cx, pane_id::CELLS.to_owned());
+    assert!(body.top() >= bar.bottom() - px(0.5), "the output {body:?} is below the bar {bar:?}");
+    let shown = cx.update(|_, cx| pane.read(cx).current_match_in_view());
+    assert_eq!(shown, Some(true), "the line of the match is in the pane");
 }
 
 /// M2-05 round 2, decision 3: a find whose page the daemon answers with `BUSY` (a newer search

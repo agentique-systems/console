@@ -1,15 +1,16 @@
 //! The editor's element: shapes the prompt and the text (wrapped at the editor's width, the
-//! text indented past the prompt), paints selection, text, and caret, registers the input
+//! text indented past the prompt; or, for a single-line editor, on one row that scrolls
+//! sideways to keep the caret in view), paints selection, text, and caret, registers the input
 //! handler, and keeps the layout for movement, clicks, and the input method's candidate
 //! window. Also the editor's accessibility subtree (spec §8.5).
 
 use std::ops::Range;
 
 use gpui::{
-    A11ySubtreeBuilder, App, AvailableSpace, Bounds, Element, ElementId, ElementInputHandler,
-    Entity, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, PaintQuad,
-    Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window,
-    WrappedLine, accesskit, fill, point, px, relative, size,
+    A11ySubtreeBuilder, App, AvailableSpace, Bounds, ContentMask, Element, ElementId,
+    ElementInputHandler, Entity, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UnderlineStyle, Window, WrappedLine, accesskit, fill, point, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -35,6 +36,10 @@ pub(super) struct ShapeInput {
     pub(super) font_size: Pixels,
     pub(super) line_height: Pixels,
     pub(super) revision: u64,
+    /// One row that scrolls sideways, never wrapped.
+    pub(super) single_line: bool,
+    /// How far the row of a single-line editor was scrolled in the last frame.
+    pub(super) scroll_x: Pixels,
 }
 
 /// One line of the text (between line breaks), wrapped into rows.
@@ -56,7 +61,10 @@ pub(super) struct EditorLayout {
     pub(super) bounds: Bounds<Pixels>,
     line_height: Pixels,
     prompt: ShapedLine,
-    /// Where the text's rows start horizontally.
+    /// How far the row of a single-line editor is scrolled sideways (0 otherwise): the prompt
+    /// and the text start this much to the left.
+    pub(super) scroll_x: Pixels,
+    /// Where the text's rows start horizontally, scrolled.
     indent: Pixels,
     /// Where the text's first row starts vertically.
     text_top: Pixels,
@@ -127,9 +135,33 @@ impl EditorLayout {
     /// The end of the prompt, in window coordinates (the caret of a history search).
     pub(super) fn prompt_end(&self) -> Bounds<Pixels> {
         Bounds::new(
-            self.bounds.origin + point(self.prompt.width(), Pixels::ZERO),
+            self.bounds.origin + point(self.prompt.width() - self.scroll_x, Pixels::ZERO),
             size(px(2.), self.line_height),
         )
+    }
+
+    /// Scrolls the row of a single-line editor sideways, from where it was (`previous`), as
+    /// little as keeps the caret at `offset` inside `width`; never past the end of the text.
+    fn scroll_to_caret(&mut self, offset: usize, width: Pixels, previous: Pixels) {
+        let caret = px(2.);
+        let Some(at) = self.position(offset).map(|p| p.x) else { return };
+        let end = self
+            .lines
+            .iter()
+            .map(|laid| self.indent + laid.line.width())
+            .fold(Pixels::ZERO, |widest, end| widest.max(end));
+        let most = (end + caret - width).max(Pixels::ZERO);
+        let mut scroll = previous.min(most);
+        if at + caret > scroll + width {
+            scroll = at + caret - width;
+        }
+        if at < scroll {
+            // Going left past the start of the row: a quarter of the width before the caret.
+            scroll = (at - width * 0.25).max(Pixels::ZERO);
+        }
+        let scroll = scroll.clamp(Pixels::ZERO, most);
+        self.scroll_x = scroll;
+        self.indent -= scroll;
     }
 
     /// Quads behind the selected text; a selected line break shows as a short extension.
@@ -192,14 +224,15 @@ fn shape(input: &ShapeInput, width: Pixels, window: &Window) -> EditorLayout {
     };
     let prompt =
         window.text_system().shape_line(input.prompt.clone(), input.font_size, &[prompt_run], None);
-    let own_row = prompt.width() > width * PROMPT_MAX_SHARE;
+    let own_row = !input.single_line && prompt.width() > width * PROMPT_MAX_SHARE;
     let indent = if own_row { Pixels::ZERO } else { prompt.width() };
     let text_top = if own_row { lh } else { Pixels::ZERO };
     let wrap_width = (width - indent).max(lh);
+    let wrap = (!input.single_line).then_some(wrap_width);
     let runs = text_runs(input);
     let shaped = window
         .text_system()
-        .shape_text(input.text.clone(), input.font_size, &runs, Some(wrap_width), None)
+        .shape_text(input.text.clone(), input.font_size, &runs, wrap, None)
         .unwrap_or_default();
     let mut lines = Vec::with_capacity(shaped.len());
     let (mut start, mut top) = (0, Pixels::ZERO);
@@ -219,6 +252,7 @@ fn shape(input: &ShapeInput, width: Pixels, window: &Window) -> EditorLayout {
         bounds: Bounds::default(),
         line_height: lh,
         prompt,
+        scroll_x: Pixels::ZERO,
         indent,
         text_top,
         wrap_width,
@@ -418,6 +452,9 @@ impl Element for EditorElement {
         let caret_color: Hsla = editor.theme.caret.into();
         let mut layout = shape(&input, bounds.size.width, window);
         layout.bounds = bounds;
+        if input.single_line {
+            layout.scroll_to_caret(head, bounds.size.width, input.scroll_x);
+        }
         let selection = layout.selection_quads(selection, selection_color);
         let caret = if searching { Some(layout.prompt_end()) } else { layout.caret_bounds(head) };
         Prepaint { layout: Some(layout), selection, caret, caret_color }
@@ -435,25 +472,30 @@ impl Element for EditorElement {
     ) {
         let focus = self.editor.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
-        for quad in prepaint.selection.drain(..) {
-            window.paint_quad(quad);
-        }
         let Some(layout) = prepaint.layout.take() else {
             return;
         };
-        let lh = layout.line_height;
-        let _ = layout.prompt.paint(bounds.origin, lh, TextAlign::Left, None, window, cx);
-        for laid in &layout.lines {
-            let origin =
-                point(bounds.left() + layout.indent, bounds.top() + layout.text_top + laid.top);
-            let _ = laid.line.paint(origin, lh, TextAlign::Left, None, window, cx);
-        }
-        if focus.is_focused(window)
-            && let Some(caret) = prepaint.caret
-        {
-            crate::keys::place_system_caret(caret, window);
-            window.paint_quad(fill(caret, prepaint.caret_color));
-        }
+        // A row scrolled sideways shows only what lies inside the element.
+        let mask = (layout.scroll_x > Pixels::ZERO).then_some(ContentMask { bounds });
+        window.with_content_mask(mask, |window| {
+            for quad in prepaint.selection.drain(..) {
+                window.paint_quad(quad);
+            }
+            let lh = layout.line_height;
+            let prompt_origin = bounds.origin - point(layout.scroll_x, Pixels::ZERO);
+            let _ = layout.prompt.paint(prompt_origin, lh, TextAlign::Left, None, window, cx);
+            for laid in &layout.lines {
+                let origin =
+                    point(bounds.left() + layout.indent, bounds.top() + layout.text_top + laid.top);
+                let _ = laid.line.paint(origin, lh, TextAlign::Left, None, window, cx);
+            }
+            if focus.is_focused(window)
+                && let Some(caret) = prepaint.caret
+            {
+                crate::keys::place_system_caret(caret, window);
+                window.paint_quad(fill(caret, prepaint.caret_color));
+            }
+        });
         self.editor.update(cx, |editor, _| editor.layout = Some(layout));
     }
 }

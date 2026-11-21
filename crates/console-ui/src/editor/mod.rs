@@ -336,6 +336,8 @@ pub struct InputEditor {
     goal_x: Option<Pixels>,
     /// A left-button drag selects.
     mouse_selecting: bool,
+    /// The text is one row that scrolls sideways, never wrapped ([`InputEditor::set_single_line`]).
+    single_line: bool,
 }
 
 impl EventEmitter<EditorEvent> for InputEditor {}
@@ -363,6 +365,7 @@ impl InputEditor {
             layout: None,
             goal_x: None,
             mouse_selecting: false,
+            single_line: false,
         }
     }
 
@@ -415,6 +418,16 @@ impl InputEditor {
     pub fn set_prompt(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
         if self.prompt != prompt {
             self.prompt = prompt;
+            self.revision += 1;
+            cx.notify();
+        }
+    }
+
+    /// Shows the text on one row, after the prompt, that scrolls sideways to keep the caret in
+    /// view instead of wrapping: a field in a bar that may be narrow (the find bar).
+    pub fn set_single_line(&mut self, cx: &mut Context<Self>) {
+        if !self.single_line {
+            self.single_line = true;
             self.revision += 1;
             cx.notify();
         }
@@ -706,6 +719,8 @@ impl InputEditor {
             font_size: style.font_size.to_pixels(window.rem_size()),
             line_height: window.line_height(),
             revision: self.revision,
+            single_line: self.single_line,
+            scroll_x: self.layout.as_ref().map_or(Pixels::ZERO, |layout| layout.scroll_x),
         }
     }
 

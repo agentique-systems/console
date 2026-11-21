@@ -800,6 +800,9 @@ mod tests {
     /// The length of every line of the fake daemon's streams, in bytes.
     const LINE_BYTES: u32 = 10;
 
+    /// Which lines of a fake stream hold a match.
+    type Hits = fn(u64) -> bool;
+
     /// One output stream the fake daemon searches: lines `first..lines` of `source`, in
     /// `cell`, with a match at the start of each line `hits` picks.
     struct Stream {
@@ -807,10 +810,10 @@ mod tests {
         source: OutputSource,
         first: u64,
         lines: u64,
-        hits: fn(u64) -> bool,
+        hits: Hits,
     }
 
-    fn stream(cell: CellId, source: OutputSource, lines: u64, hits: fn(u64) -> bool) -> Stream {
+    fn stream(cell: CellId, source: OutputSource, lines: u64, hits: Hits) -> Stream {
         Stream { cell, source, first: 0, lines, hits }
     }
 
@@ -1005,7 +1008,7 @@ mod tests {
     fn a_window_of_several_pages_is_held_once_searched() {
         let lines = 1_000_000;
         let (mut find, cell, source) = from_the_end(lines);
-        let hits: fn(u64) -> bool = |line| line == 800_000 || line == 850_000;
+        let hits: Hits = |line| line == 800_000 || line == 850_000;
         let daemon = Daemon::new(vec![stream(cell, source, lines, hits)], 40_000);
         let (mut far, mut pages) = (None, 0);
         while find.count() == 0 {
@@ -1073,8 +1076,7 @@ mod tests {
         }
         let (cell, source) = (CellId::new(), OutputSource::Run(RunId::new()));
         let origin = Origin { cell, at: at(source, 0), lines: 100_000, first_line: 0 };
-        let cases: [(fn(u64) -> bool, usize, u64); 2] =
-            [(first_byte, 1, 3_996), (nowhere, 0, 2_997)];
+        let cases: [(Hits, usize, u64); 2] = [(first_byte, 1, 3_996), (nowhere, 0, 2_997)];
         for (hits, count, end) in cases {
             let scope = SearchScope::Cell(cell);
             let mut find = Find::starting_at(scope, query(), origin, Direction::Forward);
@@ -1151,7 +1153,7 @@ mod tests {
     fn the_next_match_goes_round_once_nothing_is_left_ahead() {
         let lines = 1_000_000;
         let (mut find, cell, source) = from_the_end(lines);
-        let hits: fn(u64) -> bool = |line| line == 999_000 || line == 999_500;
+        let hits: Hits = |line| line == 999_000 || line == 999_500;
         let daemon = Daemon::new(vec![stream(cell, source, lines, hits)], lines);
         assert!(step(&mut find, &daemon));
         assert_eq!(find.status(), &FindStatus::Searching, "windows behind are still to come");

@@ -963,25 +963,30 @@ public static class Probe {
   # Ctrl+Home: the start of the cell, with its collapsed head and the notices (spec §3.4, §10.3).
   [void](FocusEditor $floodPane)
   Keys '^{HOME}'
-  $collapsed = if ($cell) { WaitFor { $e = Within (PaneById $floodPane).Element "console.cell.$cell.collapsed"; if ($e) { $e } } 10 }
-  if ($null -eq $collapsed) {
-    # Further down the head: three notches of the wheel over the pane.
-    $p = (PaneById $floodPane).Element.Current.BoundingRectangle
-    [void][M203.Native]::SetCursorPos([int]($p.X + $p.Width / 2), [int]($p.Y + $p.Height / 2))
-    for ($i = 0; $i -lt 3; $i++) { [M203.Native]::mouse_event(0x0800, 0, 0, [uint32]4294967176, [System.UIntPtr]::Zero); Start-Sleep -Milliseconds 200 }
-    $collapsed = if ($cell) { WaitFor { $e = Within (PaneById $floodPane).Element "console.cell.$cell.collapsed"; if ($e) { $e } } 10 }
-  }
-  Check 'H' 'Ctrl+Home: the collapsed cell says how many lines are hidden' ($null -ne $collapsed) "$(if ($collapsed) { $collapsed.Current.Name })"
   # The head's lines are fetched once they are in the window.
   $text = WaitFor { $t = OutputText; if ($t -match '(?m)^flood \d{11} ') { $t } } 15
   if ($null -eq $text) { $text = OutputText }
   if ($FloodMb -gt 500) {
-    Check 'H' 'and shows "earlier output removed" above its head (surface budget)' ($text -match 'earlier output removed') "$($text.Length) characters of output text"
+    Check 'H' 'Ctrl+Home: the cell shows "earlier output removed" above its head (surface budget)' ($text -match 'earlier output removed') "$($text.Length) characters of output text"
   } else {
     Log "flood of $FloodMb MB is under the surface budget (500 MB): no earlier output removed is expected"
   }
   $head = @(($text -split "`n") | Where-Object { $_ -match '^flood \d{11} ' } | Select-Object -First 1)
-  Check 'H' 'and its head: the first kept lines' ($head.Count -eq 1) "$(if ($head.Count) { ([string]$head[0]).Substring(0, [Math]::Min(60, ([string]$head[0]).Length)) })"
+  Check 'H' 'Ctrl+Home: and its head, the first kept lines' ($head.Count -eq 1) "$(if ($head.Count) { ([string]$head[0]).Substring(0, [Math]::Min(60, ([string]$head[0]).Length)) })"
+  # The row that says how many lines are hidden follows the head, which in a narrow pane is
+  # taller than the pane (each line wraps): down the head with the wheel over the pane, five
+  # notches at a time, at most 25 times (some 375 rows), until the row is there.
+  $collapsedOf = { if ($cell) { Within (PaneById $floodPane).Element "console.cell.$cell.collapsed" } }
+  $collapsed = WaitFor { & $collapsedOf } 5
+  $notches = 0
+  for ($round = 0; $null -eq $collapsed -and $cell -and $round -lt 25; $round++) {
+    $p = (PaneById $floodPane).Element.Current.BoundingRectangle
+    [void][M203.Native]::SetCursorPos([int]($p.X + $p.Width / 2), [int]($p.Y + $p.Height / 2))
+    for ($i = 0; $i -lt 5; $i++) { [M203.Native]::mouse_event(0x0800, 0, 0, [uint32]4294967176, [System.UIntPtr]::Zero); Start-Sleep -Milliseconds 100 }
+    $notches += 5
+    $collapsed = WaitFor { & $collapsedOf } 2
+  }
+  Check 'H' 'and below the head, the collapsed cell says how many lines are hidden' ($null -ne $collapsed) "$(if ($collapsed) { $collapsed.Current.Name }); $notches notches of the wheel"
   Shot 'h-3-collapsed'
 
   # Ctrl+End: the end of the cell again, where the pane follows output.

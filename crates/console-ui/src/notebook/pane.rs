@@ -645,6 +645,14 @@ impl NotebookPane {
         Some(find::status_text(bar.find.as_ref(), bar.field.read(cx).text(), excerpt))
     }
 
+    /// Whether the line of the find's current match is inside the pane (spec §3.8: going to a
+    /// match shows it); `None` while there is no current match or its line is not fetched.
+    #[must_use]
+    pub fn current_match_in_view(&self) -> Option<bool> {
+        let place = self.current_place()?;
+        Some(self.model.output_row_in_view(place.cell, place.row))
+    }
+
     /// Where the find's current match is among the rows, once its line is fetched.
     fn current_place(&self) -> Option<MatchPlace> {
         let find = self.find.as_ref()?.find.as_ref()?;
@@ -815,6 +823,8 @@ impl NotebookPane {
         let document = self.model.document().map(Document::id);
         match document.filter(|_| self.requests.is_some() && self.model.takes_submissions()) {
             Some(document) => {
+                // The pane no longer keeps a match find went to in view.
+                self.model.forget_reveal();
                 self.last_submission = Some(text.to_owned());
                 self.send(vec![DaemonRequest::Submit { document, text: text.to_owned() }]);
             }
@@ -1181,7 +1191,10 @@ impl NotebookPane {
         if self.find.is_none() {
             let field = cx.new(InputEditor::new);
             let prompt = Prompt { kernel: "Find".to_owned(), cwd: String::new() };
-            field.update(cx, |field, cx| field.set_prompt(prompt, cx));
+            field.update(cx, |field, cx| {
+                field.set_prompt(prompt, cx);
+                field.set_single_line(cx);
+            });
             let subscription = cx.subscribe_in(&field, window, Self::on_find_field);
             self.find = Some(FindBar {
                 field,
@@ -1207,6 +1220,7 @@ impl NotebookPane {
     /// Closes the find bar; the keyboard goes back to the input editor.
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.take().is_some() {
+            self.model.forget_reveal();
             self.focus_editor(window, cx);
             cx.notify();
         }
