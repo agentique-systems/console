@@ -11,6 +11,10 @@ publish.workspace = true
 # The Spike H load and measurement tests (`tests/load.rs`): 20 busy hosts, hop cost, memory,
 # start-up time, idle cost. They generate load and run on EC2 builders only.
 load-tests = []
+# Timing counters of the data path (pseudoterminal reader, the loop, the daemon link's writer),
+# logged when the host exits (`src/profile.rs`); M-08's host stage prints them. No shipped build
+# has it.
+profile = []
 
 [dependencies]
 clap.workspace = true

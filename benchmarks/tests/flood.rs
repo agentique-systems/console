@@ -253,8 +253,9 @@ fn flood() -> anyhow::Result<()> {
     let pty_stage = stage_pty().context("stage pty")?;
     let pty = pty_stage.rate;
     println!("MEASURE stage.pty {pty:.1} MB/s");
-    let host = stage_host(&profile).context("stage host")?;
-    println!("MEASURE stage.host {host:.1} MB/s");
+    let host_stage = stage_host(&profile).context("stage host")?;
+    let host = host_stage.rate;
+    println!("MEASURE stage.host {host:.1} MB/s; {}", host_stage.inside);
     let host_side = stage_host_side(&pty_stage.captured, pty_stage.read).context("host work")?;
     println!("MEASURE stage.host without its I/O, one thread: {host_side}");
     drop(pty_stage);
@@ -635,10 +636,20 @@ fn stage_host_side(captured: &[u8], read: u64) -> anyhow::Result<String> {
 // Stage: a session host and a daemon that acknowledges at once
 // ---------------------------------------------------------------------------------------------
 
+/// What the host stage measured.
+struct HostStage {
+    /// MB/s of the kernel's bytes.
+    rate: f64,
+    /// The host's CPU time over that span, and its own timing counters when it was built with
+    /// them (`console-host` feature `profile`).
+    inside: String,
+}
+
 /// The `console-host` binary of this profile, a child of this test (not detached), launches the
 /// kernel; this test is its daemon and acknowledges and returns the credit of every message at
-/// once. MB/s of the kernel's bytes from the first `output` message to the last.
-fn stage_host(profile: &Path) -> anyhow::Result<f64> {
+/// once. MB/s of the kernel's bytes from the first `output` message to the last, with the
+/// host's CPU time (all its threads) over that span.
+fn stage_host(profile: &Path) -> anyhow::Result<HostStage> {
     let dir = tempfile::Builder::new().prefix("m08-host").tempdir()?;
     let registry = dir.path().join("registry");
     let channel = Channel::new(format!("f-m08-{}", std::process::id() % 100_000))?;
@@ -664,6 +675,7 @@ fn stage_host(profile: &Path) -> anyhow::Result<f64> {
         .stderr(std::fs::File::create(dir.path().join("host.log"))?);
     console_integration_tests::os::quiet(&mut command);
     let host = ChildGuard(command.spawn().context("start console-host")?);
+    let cpu = || console_integration_tests::os::child_stats(&host.0).cpu_time;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let measured = runtime.block_on(async {
         let identity = DaemonIdentity::new("m08-bench", channel.clone());
@@ -673,7 +685,10 @@ fn stage_host(profile: &Path) -> anyhow::Result<f64> {
         let launch = role_launch("flood", STAGE_BYTES)?;
         let size = TerminalSize::new(80, 24)?;
         conn.send(&HostCommand::Launch { launch, size, raw_run: Some(RunId::new()) }).await?;
-        let (mut first, mut last): (Option<Instant>, Option<Instant>) = (None, None);
+        // When the first and the last output arrived, with the host's CPU time then.
+        let mut first: Option<(Instant, Option<Duration>)> = None;
+        let mut last: Option<(Instant, Option<Duration>)> = None;
+        let (mut messages, mut bytes) = (0u64, 0u64);
         let deadline = tokio::time::Instant::now() + STAGE_LIMIT;
         loop {
             let next = tokio::time::timeout_at(deadline, conn.next())
@@ -682,9 +697,11 @@ fn stage_host(profile: &Path) -> anyhow::Result<f64> {
             match next {
                 Some(FromHost::Event { seq, event, credit }) => {
                     if matches!(event, HostEvent::Output { .. }) {
-                        let now = Instant::now();
+                        let now = (Instant::now(), cpu());
                         first.get_or_insert(now);
                         last = Some(now);
+                        messages += 1;
+                        bytes += credit;
                     }
                     conn.ack(seq).await?;
                     conn.consumed(credit).await?;
@@ -693,11 +710,31 @@ fn stage_host(profile: &Path) -> anyhow::Result<f64> {
                 None => break,
             }
         }
-        anyhow::Ok(first.zip(last))
+        anyhow::Ok(first.zip(last).map(|(first, last)| (first, last, messages, bytes)))
     });
     drop(host);
-    let (first, last) = measured?.context("the host sent no output")?;
-    Ok(STAGE_BYTES as f64 / MB / (last - first).as_secs_f64())
+    let ((first, cpu_first), (last, cpu_last), messages, bytes) =
+        measured?.context("the host sent no output")?;
+    let seconds = (last - first).as_secs_f64();
+    let cpu = match (cpu_first, cpu_last) {
+        (Some(from), Some(to)) => format!(
+            "the host's CPU time over the span {:.0} ms of {:.0} ms ({:.2} cores)",
+            (to - from).as_secs_f64() * 1e3,
+            seconds * 1e3,
+            (to - from).as_secs_f64() / seconds
+        ),
+        _ => "the host's CPU time unknown".to_owned(),
+    };
+    let log = std::fs::read_to_string(dir.path().join("host.log")).unwrap_or_default();
+    let counters: Vec<&str> =
+        log.lines().filter(|line| line.contains("console_host::profile")).collect();
+    let inside = format!(
+        "{cpu}; {messages} output messages of {:.1} KiB on average{}{}",
+        bytes as f64 / 1024.0 / messages.max(1) as f64,
+        if counters.is_empty() { "" } else { "; the host's counters: " },
+        counters.join(" | ")
+    );
+    Ok(HostStage { rate: STAGE_BYTES as f64 / MB / seconds, inside })
 }
 
 /// A child process, killed and reaped on drop unless it has exited.
@@ -1354,7 +1391,9 @@ fn run_end_to_end(harness: &mut DaemonHarness, seeded: &Seeded) -> anyhow::Resul
     )?;
 
     client.subscribe_document(seeded.flood_document, None)?;
-    let memory_before = harness.stats().and_then(|s| s.working_set).unwrap_or(0);
+    let before = harness.stats();
+    let memory_before = before.and_then(|s| s.working_set).unwrap_or(0);
+    let cpu_before = before.and_then(|s| s.cpu_time);
     let mut memory_peak = memory_before;
     let flood = start_kernel(&client, seeded.flood)?;
     let started = Instant::now();
@@ -1378,6 +1417,8 @@ fn run_end_to_end(harness: &mut DaemonHarness, seeded: &Seeded) -> anyhow::Resul
         )?
     };
     let complete = watch.finished.is_some();
+    let cpu_after = harness.stats().and_then(|s| s.cpu_time);
+    let daemon_cpu = cpu_before.zip(cpu_after).map(|(from, to)| (to - from, started.elapsed()));
     if !complete {
         end_kernel(&client, flood.id)?;
     }
@@ -1403,7 +1444,19 @@ fn run_end_to_end(harness: &mut DaemonHarness, seeded: &Seeded) -> anyhow::Resul
     let stored = store.output_size(source)?;
     let disk = store.output_disk_bytes(Some(seeded.flood_document))?;
     drop(store);
-    let diagnosis = diagnose(harness, &progress)?;
+    let mut diagnosis = diagnose(harness, &progress)?;
+    if let Some((cpu, wall)) = daemon_cpu {
+        diagnosis.insert_str(
+            0,
+            &format!(
+                "the daemon's CPU time from the flood's start to its end {:.0} ms of {:.0} ms \
+                 ({:.2} cores); ",
+                cpu.as_secs_f64() * 1e3,
+                wall.as_secs_f64() * 1e3,
+                cpu.as_secs_f64() / wall.as_secs_f64().max(1e-9)
+            ),
+        );
+    }
     Ok(EndToEnd {
         diagnosis,
         idle,
