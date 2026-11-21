@@ -112,6 +112,7 @@ mod real {
                 path.display()
             );
         }
+        install_pinned_conpty(&console);
         let channel = Channel::new(format!("{}-{}", results.replace('-', ""), std::process::id()))
             .expect("a channel");
         let scratch = tempfile::tempdir().expect("a scratch directory");
@@ -157,6 +158,25 @@ mod real {
         assert!(status.success(), "the workbench scenarios failed: {status}");
         if let Some(Err(why)) = held {
             panic!("the daemon's copy of the output is wrong: {why}");
+        }
+    }
+
+    /// Puts the pinned ConPTY pair beside the session host, as an installation does: an
+    /// optimised build loads it only from there (spec §13.2), a debug build also from the
+    /// developer cache (`--prepare "xtask conpty"`, or a builder's image).
+    fn install_pinned_conpty(console: &Path) {
+        use console_pty::pin;
+        let (Some(files), Some(root)) = (pin::for_host(), pin::dev_cache_root()) else { return };
+        let (from, Some(dir)) = (pin::dir_under(&root, files), console.parent()) else { return };
+        if !from.is_dir() {
+            return;
+        }
+        let to = pin::dir_under(dir, files);
+        std::fs::create_dir_all(&to).expect("the ConPTY directory beside the programs");
+        for name in [pin::DLL_NAME, pin::HOST_NAME] {
+            if !to.join(name).is_file() {
+                std::fs::copy(from.join(name), to.join(name)).expect("the pinned ConPTY copied");
+            }
         }
     }
 

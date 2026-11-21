@@ -27,6 +27,9 @@ console-ui.workspace = true
 console-client.workspace = true
 # `tests/workbench.rs` reads a run's output from the daemon (history and output fetch).
 console-domain.workspace = true
+# `tests/workbench.rs` puts the pinned ConPTY pair beside an optimised session host
+# (`console_pty::pin`: paths only).
+console-pty.workspace = true
 tempfile.workspace = true
 
 [lints]
