@@ -25,6 +25,14 @@
 #      leaves PowerShell detached.
 #   P  persistence: the closed view is reopened, the Git Bash pane focused, the window closed and
 #      opened again: the same view, panes, widths, and focused pane come back.
+#   K  the keyboard alone (spec §3.1, §8.3, §8.5, F-018), no click from here on: the command
+#      palette (Ctrl+Shift+P) lists commands with their keys; a workspace and a view are created
+#      from it; PowerShell and Git Bash notebooks open from Ctrl+Shift+N, a split with
+#      Alt+Shift+S; the focus moves (Alt+arrows, Shift+F6, F6), a pane is resized, a command
+#      runs; a running program takes the keyboard, Escape leaves it, Ctrl+Shift+Up enters it
+#      again, the palette opens over it and "Send the next key to the program" gives it an
+#      Escape; the view is closed through its dialog. Then a keymap file: one notice for its
+#      bad entry, its keys apply (F1 opens the palette, which shows Ctrl+Alt+W for Close view).
 #
 # Output: one line per check (CHECK <tab> scenario <tab> ok|FAIL <tab> what <tab> detail), and
 # in -Out: results.json and shots/<name>.json (the window as PNG, base64). Exit code: 0 = every
@@ -600,6 +608,198 @@ Check 'P' 'and the same focused pane' ([bool](WaitFor { EditorFocusedIn $bash } 
 $alive = WaitFor { $p = PaneById $pwsh; if ($p -and $p.Header -match 'pwsh|powershell' -and $p.Header -notmatch 'ended|lost') { $p.Header } } 30
 Check 'P' 'the kernels kept running while no window was open' ($null -ne $alive) "$((PaneById $pwsh).Header)"
 Shot 'p-2-restored'
+
+# ---- K: the keyboard alone (spec §3.1, §8.3, §8.5, F-018) -----------------------------------------
+# Every step from here on is a key: nothing is clicked.
+function PaletteOpen { return $null -ne (ById 'console.palette') }
+function PaletteItem([string] $name) { return ById "console.palette.item.$name" }
+function PaletteItemName([string] $name) {
+  $item = PaletteItem $name
+  if ($item) { return $item.Current.Name } else { return '' }
+}
+function OpenPalette {
+  Keys '^+p'
+  return [bool](WaitFor { PaletteOpen } 10)
+}
+# Ctrl+Shift+P, what is typed, Enter: the palette closes and the command runs.
+function RunCommand([string] $query) {
+  if (-not (OpenPalette)) { Log "the palette did not open for '$query'"; return $false }
+  TypeText $query
+  Start-Sleep -Milliseconds 300
+  Keys '{ENTER}'
+  return [bool](WaitFor { -not (PaletteOpen) } 10)
+}
+function DialogTitle {
+  $title = ById 'console.dialog.title'
+  if ($title) { return $title.Current.Name } else { return '' }
+}
+# In the open "New notebook" dialog, the arrow keys to the profile whose name matches, then Enter.
+function ChooseProfile([string] $pattern) {
+  $buttons = @(Matching $script:win '^console\.dialog\.profile\.')
+  $index = -1
+  for ($i = 0; $i -lt $buttons.Count; $i++) {
+    if ($buttons[$i].Current.Name -match $pattern) { $index = $i; break }
+  }
+  if ($index -lt 0) { Log "no profile matches $pattern"; return $false }
+  for ($i = 0; $i -lt $index; $i++) { Keys '{RIGHT}' }
+  Keys '{ENTER}'
+  return $true
+}
+function NameInDialog([string] $name) {
+  [void](WaitFor { ById 'console.dialog.name' } 10)
+  Keys '^a'
+  TypeText $name
+  Keys '{ENTER}'
+  [void](WaitFor { if ($null -eq (ById 'console.dialog')) { $true } } 10)
+}
+function WorkspaceNamed([string] $name) {
+  foreach ($element in (Matching $script:win '^console\.sidebar\.workspace\.[0-9a-f-]+$')) {
+    if ($element.Current.Name -eq $name) { return $element }
+  }
+  return $null
+}
+function FieldFocused {
+  $field = Within (ById 'console.palette') 'console.input-editor'
+  return ($null -ne $field) -and $field.Current.HasKeyboardFocus
+}
+
+# The palette over the Git Bash editor (P left the focus there).
+[void](WaitFor { EditorFocusedIn $bash } 10)
+Check 'K' 'Ctrl+Shift+P opens the command palette' (OpenPalette)
+$paletteName = if (ById 'console.palette') { (ById 'console.palette').Current.Name } else { '' }
+Check 'K' 'the palette is a dialog named Command palette, its field has the keyboard' (($paletteName -eq 'Command palette') -and (FieldFocused)) "$paletteName"
+Check 'K' 'commands are listed with their keys' ((PaletteItemName 'workbench::SplitRight') -eq 'Split right, Alt+Shift+D') "$(PaletteItemName 'workbench::SplitRight')"
+Check 'K' 'the clipboard question command shows Ctrl+Shift+F6' ((PaletteItemName 'workbench::AnswerClipboardQuestion') -match 'Ctrl\+Shift\+F6') "$(PaletteItemName 'workbench::AnswerClipboardQuestion')"
+Shot 'k-1-palette'
+TypeText 'split'
+Start-Sleep -Milliseconds 500
+$firstItem = @(Matching (ById 'console.palette.list') '^console\.palette\.item\.') | Select-Object -First 1
+Check 'K' 'typing narrows the list' ($firstItem -and $firstItem.Current.Name -match '^Split') "$(if ($firstItem) { $firstItem.Current.Name })"
+Shot 'k-2-filtered'
+Keys '{ESC}'
+Check 'K' 'Escape closes the palette and gives the focus back' ([bool](WaitFor { if (-not (PaletteOpen) -and (EditorFocusedIn $bash)) { $true } } 10))
+
+# A workspace and a view, from the palette.
+$madeWorkspace = RunCommand 'new workspace'
+Check 'K' 'New workspace asks for a name' ($madeWorkspace -and (DialogTitle) -eq 'New workspace') "$(DialogTitle)"
+NameInDialog 'Keys'
+Check 'K' 'the workspace is created with an empty view, shown' ([bool](WaitFor { if ((WorkspaceNamed 'Keys') -and (ById 'console.content.empty')) { $true } } 20))
+$madeView = RunCommand 'new view'
+Check 'K' 'New view asks for a name' ($madeView -and (DialogTitle) -eq 'New view') "$(DialogTitle)"
+NameInDialog 'Walk'
+$walk = WaitFor { ViewIdNamed 'Walk' } 20
+Check 'K' 'the view is created and shown' (($null -ne $walk) -and $null -ne (ById 'console.content.empty'))
+
+# Notebooks with two profiles, and a split.
+Keys '^+n'
+[void](WaitFor { ById 'console.dialog' } 10)
+Check 'K' 'Ctrl+Shift+N, the arrows and Enter choose PowerShell' (ChooseProfile 'PowerShell')
+$kPwsh = WaitFor { $p = @(Panes); if ($p.Count -eq 1 -and $p[0].Header -match 'pwsh|powershell' -and $p[0].Header -notmatch 'starting') { $p[0].Id } } 120
+Check 'K' 'a PowerShell notebook fills the view' ($null -ne $kPwsh) "$(@(Panes) | ForEach-Object { $_.Header })"
+[void](WaitFor { EditorFocusedIn $kPwsh } 15)
+Keys '^+n'
+[void](WaitFor { ById 'console.dialog' } 10)
+Check 'K' 'and Git Bash beside it' (ChooseProfile 'Git Bash')
+$kBash = WaitFor { $p = @(Panes); if ($p.Count -eq 2 -and $p[1].Header -match 'bash' -and $p[1].Header -notmatch 'starting') { $p[1].Id } } 120
+Check 'K' 'a Git Bash notebook opens to the right' ($null -ne $kBash) "$(@(Panes) | ForEach-Object { $_.Header })"
+[void](WaitFor { EditorFocusedIn $kBash } 15)
+Keys '%+s'
+$three = WaitFor { $p = @(Panes); if ($p.Count -eq 3) { $p } } 120
+$below = if ($three) { $three | Where-Object { $_.Id -ne $kPwsh -and $_.Id -ne $kBash } | Select-Object -First 1 }
+$top = PaneById $kBash
+Check 'K' 'Alt+Shift+S splits Git Bash downwards' (($null -ne $below) -and $top -and ($below.Rect.Y -ge ($top.Rect.Y + $top.Rect.Height - 2)) -and [Math]::Abs($below.Rect.X - $top.Rect.X) -le 2) "$(@(Panes) | ForEach-Object { "$($_.Header) $($_.Rect)" })"
+$kDown = if ($below) { $below.Id }
+[void](WaitFor { $p = PaneById $kDown; if ($p -and $p.Header -notmatch 'starting') { $true } } 120)
+Shot 'k-3-three-panes'
+
+# The focus moves by keyboard.
+Check 'K' 'the new pane below has the focus' ([bool](WaitFor { EditorFocusedIn $kDown } 15))
+Keys '%{UP}'
+Check 'K' 'Alt+Up moves the focus to the pane above' ([bool](WaitFor { EditorFocusedIn $kBash } 10))
+Keys '%{LEFT}'
+Check 'K' 'Alt+Left moves it to PowerShell' ([bool](WaitFor { EditorFocusedIn $kPwsh } 10))
+Keys '+{F6}'
+Check 'K' 'Shift+F6 from the first pane reaches the sidebar' ([bool](WaitFor { $t = ById 'console.sidebar.tree'; if ($t -and $t.Current.HasKeyboardFocus) { $true } } 10))
+Keys '{F6}'
+Check 'K' 'F6 goes back to the first pane' ([bool](WaitFor { EditorFocusedIn $kPwsh } 10))
+
+# Resize, and run a command.
+$narrow = (PaneById $kPwsh).Rect.Width
+Keys '%+{RIGHT}'
+Keys '%+{RIGHT}'
+Keys '%+{RIGHT}'
+$widened = WaitFor { $w = (PaneById $kPwsh).Rect.Width; if ($w -gt $narrow + 30) { $w } } 10
+Check 'K' 'Alt+Shift+Right widens the PowerShell pane' ($null -ne $widened) "$narrow -> $((PaneById $kPwsh).Rect.Width)"
+$ran = RunIn $kPwsh 'Write-Output k-walk-ran'
+$ranOut = if ($ran) { WaitFor { $o = OutputIn $kPwsh $ran.Cell; if ($o -match 'k-walk-ran') { $o } } 15 }
+Check 'K' 'a command runs' ($null -ne $ranOut) "$(if ($ran) { $ran.Label })"
+
+# A running program: it takes the keyboard; Escape leaves it, Ctrl+Shift+Up enters it again;
+# the palette opens over it and its "Send the next key" gives the program an Escape.
+$liveCommand = '$k = [Console]::ReadLine(); Write-Output k-got-$k'
+[void](WaitFor { EditorFocusedIn $kPwsh } 10)
+TypeText $liveCommand
+Keys '{ENTER}'
+$running = WaitFor { $h = HeaderIn $kPwsh $liveCommand; if ($h -and $h.Label -match '(^|, )running(,|$)') { $h } } 30
+Check 'K' 'a running program takes the keyboard' (($null -ne $running) -and [bool](WaitFor { if (-not (EditorFocusedIn $kPwsh)) { $true } } 10)) "$(if ($running) { $running.Label })"
+Keys '{ESC}'
+Check 'K' 'Escape gives the keyboard to the editor' ([bool](WaitFor { EditorFocusedIn $kPwsh } 5))
+Keys '^+{UP}'
+Check 'K' 'Ctrl+Shift+Up gives it back to the program' ([bool](WaitFor { if (-not (EditorFocusedIn $kPwsh)) { $true } } 5))
+$overLive = OpenPalette
+Check 'K' 'the palette opens over the running program, with its commands' ($overLive -and $null -ne (PaletteItem 'notebook::SendEscape') -and $null -ne (PaletteItem 'notebook::SendNextKey'))
+Shot 'k-4-palette-over-program'
+TypeText 'send the next key'
+Start-Sleep -Milliseconds 300
+Keys '{ENTER}'
+[void](WaitFor { -not (PaletteOpen) } 10)
+Keys '{ESC}'
+Start-Sleep -Milliseconds 1200
+Check 'K' 'after Send the next key, Escape is the program''s: the live cell keeps the keyboard' (-not (EditorFocusedIn $kPwsh))
+TypeText 'answer'
+Keys '{ENTER}'
+$finished = WaitFor { $h = HeaderIn $kPwsh $liveCommand; if ($h -and $h.Label -notmatch '(^|, )(running|queued)(,|$)') { $h } } 30
+$answer = if ($finished) { WaitFor { $o = OutputIn $kPwsh $finished.Cell; if ($o -match 'k-got-answer') { $o } } 15 }
+Check 'K' 'the program read its line and ended; the editor has the keyboard again' (($null -ne $answer) -and [bool](WaitFor { EditorFocusedIn $kPwsh } 10)) "$(if ($finished) { OutputIn $kPwsh $finished.Cell })"
+Shot 'k-5-program-done'
+
+# Close the view through its dialog: its three kernels keep running, detached.
+$closing = RunCommand 'close view'
+[void](WaitFor { ById 'console.dialog' } 10)
+$rows = @(Matching $script:win '^console\.dialog\.kernel\.[0-9a-f-]+$')
+$closeTitle = 'Close view ' + [char]0x201C + 'Walk' + [char]0x201D + '?'
+Check 'K' 'Close view asks, listing the three kernels' ($closing -and (DialogTitle) -eq $closeTitle -and $rows.Count -eq 3) "$(DialogTitle) | $($rows.Count) rows"
+Shot 'k-6-close-view'
+Keys '{ENTER}'
+$detachedK = WaitFor { $k = KernelsText; if ($k -match '3 detached') { $k } } 20
+Check 'K' 'Enter keeps them running, detached, and the view closes' (($null -ne $detachedK) -and $null -eq (ById 'console.dialog') -and $null -eq (ViewIdNamed 'Walk')) "$(KernelsText)"
+Shot 'k-7-closed'
+
+# A keymap file (spec §10.6): its bad entry is one notice; its keys apply.
+$configDir = Join-Path $env:APPDATA "Console-$Channel"
+New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+$keymap = @'
+[bindings]
+"palette::Toggle" = ["ctrl-shift-p", "f1"]
+"workbench::CloseView" = "ctrl-alt-w"
+"workbench::NoSuchCommand" = "f9"
+'@
+[IO.File]::WriteAllText((Join-Path $configDir 'keymap.toml'), $keymap)
+Check 'K' 'the window closes by itself' (CloseConsole)
+Start-Sleep -Seconds 3
+if (-not (StartConsole)) { Check 'K' 'the window opens again with a keymap file' $false; Finish 2 }
+$notice = WaitFor { $t = ById 'console.toast'; if ($t -and $t.Current.Name -match 'NoSuchCommand') { $t.Current.Name } } 30
+Check 'K' 'a keymap file with a bad entry is one notice; the window opens' ($null -ne $notice) "$notice"
+Shot 'k-8-keymap-notice'
+Start-Sleep -Seconds 2
+Keys '{F1}'
+Check 'K' 'the file''s key F1 opens the palette' ([bool](WaitFor { PaletteOpen } 10))
+TypeText 'close view'
+Start-Sleep -Milliseconds 500
+Check 'K' 'the palette shows the file''s key for Close view' ((PaletteItemName 'workbench::CloseView') -eq 'Close view, Ctrl+Alt+W') "$(PaletteItemName 'workbench::CloseView')"
+Shot 'k-9-keymap-keys'
+Keys '{ESC}'
+Remove-Item -Path (Join-Path $configDir 'keymap.toml') -Force -ErrorAction SilentlyContinue
 
 [void](CloseConsole)
 Finish 0

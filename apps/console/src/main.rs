@@ -13,9 +13,15 @@ use console_protocol::Channel;
 use console_ui::clipboard::KEY_GRACE;
 use console_ui::{AppOptions, DaemonLaunch, WindowPlacement};
 
+/// Where the key bindings are, for `--help` (spec §10.6).
+const KEYMAP_HELP: &str = "Key bindings: keymap.toml in Console's configuration directory \
+(Windows: %APPDATA%\\Console, macOS: ~/Library/Application Support/Console, Linux: \
+$XDG_CONFIG_HOME/console; another channel than stable: Console-<channel>). Ctrl+Shift+P \
+(Cmd+Shift+P on macOS) lists every command with its keys.";
+
 /// Console: a terminal-born development environment.
 #[derive(Debug, Parser)]
-#[command(name = "console", version, about)]
+#[command(name = "console", version, about, after_help = KEYMAP_HELP)]
 struct Cli {
     /// Release channel whose daemon this window belongs to (spec §6.8).
     #[arg(long, value_name = "NAME", default_value_t = Channel::stable())]
@@ -77,6 +83,8 @@ impl From<Cli> for AppOptions {
             clipboard_grace: cli
                 .clipboard_grace_ms
                 .map_or(KEY_GRACE, |ms| Duration::from_millis(ms).max(KEY_GRACE)),
+            // Found by `main` (`keymap_file`): it reads the environment.
+            keymap: None,
         }
     }
 }
@@ -91,7 +99,16 @@ fn main() -> anyhow::Result<()> {
     init_log();
     let mut options = AppOptions::from(Cli::parse());
     options.cache_dir = gui_cache_dir(&options);
+    options.keymap = keymap_file(&options);
     console_ui::run(options).context("Console could not start its window")
+}
+
+/// The user's keymap file (spec §10.6): [`console_ui::keymap::FILE_NAME`] in the channel's
+/// configuration directory (spec §10.1). It need not exist; nothing is created. `None` when the
+/// directory cannot be found: the default keys apply.
+fn keymap_file(options: &AppOptions) -> Option<PathBuf> {
+    let dirs = console_platform::dirs::Dirs::for_channel(&options.channel).ok()?;
+    Some(dirs.config.join(console_ui::keymap::FILE_NAME))
 }
 
 /// Writes the log to the file [`GUI_LOG_VARIABLE`] names, if it names one. A file that cannot
@@ -186,6 +203,7 @@ mod tests {
                 data_dir: None,
                 cache_dir: None,
                 clipboard_grace: KEY_GRACE,
+                keymap: None,
             }
         );
         assert_eq!(AppOptions::default().daemon, DaemonLaunch::Offline);
@@ -266,5 +284,7 @@ mod tests {
         assert!(!summary.contains("--no-activate"));
         assert!(!summary.contains("--avoid-primary-display"));
         assert!(summary.contains("--no-daemon"));
+        // Spec §10.6: the keymap file's documented location.
+        assert!(summary.contains("keymap.toml"), "{summary}");
     }
 }

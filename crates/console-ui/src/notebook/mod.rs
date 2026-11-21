@@ -7,15 +7,23 @@
 //! | [`NotebookPane`] | the GPUI view: pane header with its buttons ([`PaneAction`]), the visible cells with their chrome and output rows, live screens, full-screen programs, the input editor, and where the keyboard focus goes |
 //! | [`pane_header`], [`kernel_label`], [`editor_prompt`], [`local_time`] | the words the pane shows about its surface and kernel |
 //! | [`OpenFind`], [`FindInCell`], [`FindNext`], [`FindPrevious`], [`CloseFind`], [`highlight`] | find in the pane's output (spec §3.8, F-019), output no client has loaded included |
+//! | [`SendEscape`], [`SendNextKey`], [`RunLastAgain`], [`CopyLastOutput`], … | the pane's commands for the command palette (spec §3.4, §3.5, §8.3, F-018) |
 //!
 //! The pane is a projection (spec §2.2): it holds the document as the daemon sent it, and only
 //! the window's own state besides (which cells are collapsed, scroll position, caches).
 //! Closing it ends nothing (spec §3.10).
 
+mod commands;
 mod find;
 mod model;
 mod pane;
 mod text;
+
+pub use commands::{
+    COPY_MAX_BYTES, COPY_PAGE_LINES, CopyLastCommand, CopyLastOutput, FocusEditor,
+    FocusRunningProgram, InterruptRun, OutputCopy, RunLastAgain, SendEscape, SendNextKey,
+    ToggleLastOutput,
+};
 
 pub use find::{
     CloseFind, FIELD_KEYS, FIND_CONTEXT, FIND_DEBOUNCE, FIND_RETRY, FindInCell, FindNext,

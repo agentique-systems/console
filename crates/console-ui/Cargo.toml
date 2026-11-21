@@ -49,6 +49,10 @@ async-channel.workspace = true
 # client protocol's own encoding. Not a new package in the build: console-protocol depends on it.
 prost.workspace = true
 
+# The user's keymap file (`src/keymap.rs`, spec §10.6 "Keymaps are a separate TOML file using
+# action names"). Already in the workspace's lock file (xtask reads TOML with it).
+toml.workspace = true
+
 # Linux: the windowing backends. They are also what compiles the AccessKit AT-SPI adapter
 # (`accesskit_unix` is optional in `gpui_linux` and enabled only by `wayland` or `x11`), so a
 # Linux build without them has neither windows nor an accessibility tree (spec §8.5).

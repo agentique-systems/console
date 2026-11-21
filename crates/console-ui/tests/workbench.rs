@@ -346,6 +346,18 @@ fn apply(
                 Err(_) => Err(refused(ErrorCode::StaleRevision)),
             }
         }
+        WorkbenchOp::CreateWorkspace { name } => {
+            let workspace = Workspace::new(WorkspaceId::new(), name.clone(), Vec::new()).unwrap();
+            state.workbench.workspaces.push(workspace.clone());
+            Ok(WorkbenchReply::Workspace(workspace))
+        }
+        WorkbenchOp::CreateView { workspace, name, layout } => {
+            let view = View::new(ViewId::new(), *workspace, name.clone(), layout.clone()).unwrap();
+            state.workbench.views.push(view.clone());
+            let owner = state.workbench.workspaces.iter_mut().find(|w| w.id == *workspace).unwrap();
+            owner.views.push(view.id);
+            Ok(WorkbenchReply::View(view))
+        }
         _ => Err(refused(ErrorCode::Unsupported)),
     };
     (result, changed)
@@ -997,4 +1009,261 @@ fn a_question_is_shown_in_each_pane_of_its_notebook_and_marked_elsewhere(cx: &mu
     settle(&mut cx, &daemon);
     assert_eq!(bars(window, &cx), 2);
     assert_eq!(shown(window, &cx).clipboard, "");
+}
+
+// --- the command palette and the keyboard alone (spec §3.1, §8.3, §8.5, F-018) --------------------
+
+/// The titles and the keys the open palette lists, in order.
+fn palette_rows(
+    window: WindowHandle<RootView>,
+    cx: &VisualTestContext,
+) -> Option<Vec<(String, Option<String>)>> {
+    window
+        .read_with(cx, |root, _| {
+            root.palette().map(|palette| {
+                palette
+                    .rows()
+                    .iter()
+                    .map(|row| {
+                        let entry = palette.entry(row);
+                        (entry.title.to_owned(), entry.shortcut.clone())
+                    })
+                    .collect()
+            })
+        })
+        .expect("open")
+}
+
+/// Runs a command from the palette by what is typed: Ctrl+Shift+P, `query`, Enter.
+fn run_command(cx: &mut VisualTestContext, daemon: &Daemon, query: &str) {
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(cx, daemon);
+    cx.simulate_input(query);
+    settle(cx, daemon);
+    cx.simulate_keystrokes("enter");
+    settle(cx, daemon);
+}
+
+/// The palette lists the commands with the keys that run them where the focus is, narrows
+/// them as the user types, and runs the chosen one where the focus was (spec §3.1, F-018).
+#[gpui::test]
+fn the_palette_lists_commands_with_their_keys_and_runs_one(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let first = shown(window, &cx).panes[0];
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    let rows = palette_rows(window, &cx).expect("Ctrl+Shift+P opens the palette");
+    let keys_of = |title: &str| {
+        rows.iter()
+            .find(|(t, _)| t == title)
+            .unwrap_or_else(|| panic!("{title} in {rows:?}"))
+            .1
+            .clone()
+    };
+    if !cfg!(target_os = "macos") {
+        assert_eq!(keys_of("Split right").as_deref(), Some("Alt+Shift+D"));
+        assert_eq!(keys_of("Close pane").as_deref(), Some("Ctrl+Shift+W"));
+        assert_eq!(keys_of("Find in notebook").as_deref(), Some("Ctrl+F"));
+        assert_eq!(keys_of("Answer the clipboard question").as_deref(), Some("Ctrl+Shift+F6"));
+    }
+    assert_eq!(keys_of("Close view"), None, "a command without keys is listed all the same");
+    for title in ["New workspace…", "New view…", "Rename view…", "Restart kernel"] {
+        keys_of(title);
+    }
+    // Nothing runs and no find is open: their commands are not offered.
+    for absent in ["Send Escape to the program", "Find next", "Copy the last output"] {
+        assert!(!rows.iter().any(|(t, _)| t == absent), "{absent} in {rows:?}");
+    }
+    assert!(!editor_focused(window, &mut cx, first), "the palette's field has the keyboard");
+    painted(&mut cx, console_ui::palette::palette_id::PALETTE.to_owned());
+    painted(&mut cx, console_ui::palette::item_id("workbench::SplitRight"));
+
+    // Typing narrows the list; the keys of the window are the field's meanwhile.
+    cx.simulate_input("split right");
+    settle(&mut cx, &daemon);
+    let rows = palette_rows(window, &cx).unwrap();
+    assert_eq!(rows[0].0, "Split right", "{rows:?}");
+    cx.simulate_keystrokes("alt-left");
+    settle(&mut cx, &daemon);
+    assert!(palette_rows(window, &cx).is_some(), "the palette stays open");
+
+    // Enter runs it where the focus was: a new notebook right of the focused pane.
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    let text = shown(window, &cx);
+    assert_eq!(text.palette, None);
+    assert_eq!(text.panes.len(), 2, "{text:?}");
+    assert_eq!(text.panes[0], first);
+    assert!(editor_focused(window, &mut cx, text.panes[1]), "the new notebook has the focus");
+
+    // Escape closes it and gives the focus back; so does the same key again.
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert_eq!(palette_rows(window, &cx), None);
+    assert!(editor_focused(window, &mut cx, text.panes[1]));
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    assert_eq!(palette_rows(window, &cx), None);
+    assert!(editor_focused(window, &mut cx, text.panes[1]));
+
+    // A modal dialog keeps the keyboard: the palette does not open over it.
+    cx.simulate_keystrokes("ctrl-shift-n");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    assert_eq!(palette_rows(window, &cx), None);
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("New notebook"));
+}
+
+/// The keyboard walk (spec §8.5 "Everything works from the keyboard", F-018): create a
+/// workspace and a view, open notebooks with two profiles, split, move the focus, resize, run a
+/// command, and close the view through its dialog, without the mouse.
+#[gpui::test]
+fn the_workbench_is_used_from_the_keyboard_alone(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+
+    // A workspace, named in its dialog.
+    run_command(&mut cx, &daemon, "new workspace");
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("New workspace"));
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Keys");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    let text = shown(window, &cx);
+    assert!(text.sidebar.iter().any(|item| item == "Keys"), "{:?}", text.sidebar);
+    assert_eq!(text.empty.as_deref(), Some("This view has no notebooks."));
+
+    // A second view of it.
+    run_command(&mut cx, &daemon, "new view");
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("New view"));
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Second");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    let second = active_view(window, &cx);
+    assert_eq!(daemon.view_of(second).name, "Second");
+
+    // A PowerShell notebook (the first profile, the dialog's default), then Git Bash beside it.
+    cx.simulate_keystrokes("ctrl-shift-n");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    let pwsh = shown(window, &cx).panes;
+    assert_eq!(pwsh.len(), 1);
+    assert!(header_of(window, &cx, pwsh[0]).starts_with("PowerShell 7"));
+    cx.simulate_keystrokes("ctrl-shift-n");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("right enter");
+    settle(&mut cx, &daemon);
+    let panes = shown(window, &cx).panes;
+    assert_eq!(panes.len(), 2);
+    assert!(header_of(window, &cx, panes[1]).starts_with("Git Bash"));
+
+    // Split: another Git Bash below the focused one.
+    cx.simulate_keystrokes("alt-shift-s");
+    settle(&mut cx, &daemon);
+    let panes = shown(window, &cx).panes;
+    assert_eq!(panes.len(), 3);
+    let (top, bottom) =
+        (painted(&mut cx, pane_node_id(panes[1])), painted(&mut cx, pane_node_id(panes[2])));
+    assert!(bottom.top() >= top.bottom() - px(1.), "{top:?} / {bottom:?}");
+
+    // Move the focus, resize, run a command.
+    cx.simulate_keystrokes("alt-left");
+    settle(&mut cx, &daemon);
+    assert!(editor_focused(window, &mut cx, pwsh[0]));
+    let before = layouts(&daemon);
+    cx.simulate_keystrokes("alt-shift-right");
+    settle(&mut cx, &daemon);
+    assert_eq!(layouts(&daemon), before + 1);
+    cx.simulate_input("Get-Date");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert!(
+        daemon
+            .received()
+            .iter()
+            .any(|r| matches!(r, DaemonRequest::Submit { text, .. } if text == "Get-Date"))
+    );
+
+    // Close the view through its dialog: its three kernels keep running, detached.
+    run_command(&mut cx, &daemon, "close view");
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("Close view \u{201c}Second\u{201d}?"));
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    let closed = daemon.workbench_ops().into_iter().any(|op| {
+        matches!(op, WorkbenchOp::CloseView { view, end_kernels, .. } if view == second && end_kernels.is_empty())
+    });
+    assert!(closed, "{:?}", daemon.workbench_ops());
+    let text = shown(window, &cx);
+    assert_eq!(text.dialog, None);
+    assert!(text.kernels.ends_with("3 detached"), "{}", text.kernels);
+    assert_ne!(active_view(window, &cx), second);
+}
+
+/// Spec §10.6: the keymap file gives commands other keys in place of their defaults; a file
+/// with problems is one notice, and the rest of it applies.
+#[gpui::test]
+fn a_keymap_file_replaces_default_keys_and_its_problems_are_one_notice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(console_ui::keymap::FILE_NAME);
+    std::fs::write(
+        &file,
+        "[bindings]\n\"workbench::SplitRight\" = \"ctrl-alt-d\"\n\"workbench::NoSuch\" = \"f9\"\n",
+    )
+    .unwrap();
+    let daemon = Daemon::new();
+    let options = AppOptions { activate: false, keymap: Some(file), ..AppOptions::default() };
+    let window = cx
+        .update(|cx| open_main_window(cx, &options, Some(daemon.connector())))
+        .expect("the test platform can always open a window");
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    settle(&mut cx, &daemon);
+
+    let toast = shown(window, &cx).toast.unwrap_or_default();
+    assert!(toast.contains("\u{201c}workbench::NoSuch\u{201d} is not a command"), "{toast}");
+    // The default key no longer splits; the file's key does.
+    cx.simulate_keystrokes("alt-shift-d");
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).panes.len(), 1);
+    cx.simulate_keystrokes("ctrl-alt-d");
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).panes.len(), 2);
+    // The palette shows the key that applies.
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    let rows = palette_rows(window, &cx).unwrap();
+    let split = rows.iter().find(|(title, _)| title == "Split right").unwrap();
+    if !cfg!(target_os = "macos") {
+        assert_eq!(split.1.as_deref(), Some("Ctrl+Alt+D"));
+    }
+}
+
+/// A keymap file that is not TOML changes nothing: the window opens with every default key
+/// and says why once.
+#[gpui::test]
+fn a_keymap_file_that_does_not_parse_leaves_the_defaults(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(console_ui::keymap::FILE_NAME);
+    std::fs::write(&file, "[bindings\n\"workbench::SplitRight\" = \"ctrl-alt-d\"\n").unwrap();
+    let daemon = Daemon::new();
+    let options = AppOptions { activate: false, keymap: Some(file), ..AppOptions::default() };
+    let window = cx
+        .update(|cx| open_main_window(cx, &options, Some(daemon.connector())))
+        .expect("the test platform can always open a window");
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    settle(&mut cx, &daemon);
+
+    let toast = shown(window, &cx).toast.unwrap_or_default();
+    assert!(toast.starts_with("Key bindings: ") && toast.contains("line "), "{toast}");
+    cx.simulate_keystrokes("alt-shift-d");
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).panes.len(), 2, "the default key splits");
 }

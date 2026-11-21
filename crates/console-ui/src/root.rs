@@ -18,7 +18,9 @@
 //! pane shows it). A one-pane view shows no split UI (spec §3.1).
 //!
 //! Dialogs are modal (spec §8.3): while one is open it has the keyboard focus and covers the
-//! window. A program's clipboard question (spec §12.2) is no dialog: each pane of its notebook
+//! window. The command palette ([`crate::palette`]) opens over any other focus and gives it back:
+//! the command chosen runs where the focus was. A program's clipboard question (spec §12.2) is
+//! no dialog: each pane of its notebook
 //! shows a bar at the bottom of its output that never takes the focus; F6, Ctrl+Shift+F6 or
 //! *Answer clipboard question* reaches it. The status bar counts the questions no shown pane
 //! displays, and the sidebar marks the views that show them.
@@ -31,7 +33,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
-use console_domain::ids::{KernelSessionId, PaneId, SurfaceId, ViewId};
+use console_domain::ids::{KernelSessionId, PaneId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::KernelSessionInfo;
 use console_domain::workspace::{Axis, Edge, LayoutNode};
 use console_protocol::Channel;
@@ -49,11 +51,13 @@ use crate::daemon::{
 };
 use crate::editor::{EditorEvent, HistoryPage, InputEditor, Prompt};
 use crate::notebook::{NotebookPane, PaneAction, PaneChrome, PaneEvent, editor_request_tag};
+use crate::palette::{self, Palette, palette_element};
 use crate::terminal::{CellMetrics, default_terminal_font};
 use crate::workbench::{
     self, Answer, Dialog, DialogInput, Direction, Purpose, SidebarItem, Toast, Workbench, cache,
     dialog_element, layout, toast_id,
 };
+use crate::{commands, keymap};
 
 /// Writes a clipboard write the daemon let through to the selections it names (spec §12.2,
 /// §8.4: the clipboard, and on Linux the primary selection; elsewhere a write of the primary
@@ -189,6 +193,8 @@ pub struct ShellText {
     pub dialog: Option<String>,
     /// The toast's text.
     pub toast: Option<String>,
+    /// The titles of the commands the open command palette lists, in order.
+    pub palette: Option<Vec<String>>,
 }
 
 impl ShellText {
@@ -233,6 +239,15 @@ struct OpenDialog {
     _subscription: Option<Subscription>,
 }
 
+/// The open command palette, with its field.
+struct OpenPalette {
+    palette: Palette,
+    field: Entity<InputEditor>,
+    /// Where the focus was: it goes back there, and the chosen command runs there.
+    returns_to: Option<FocusHandle>,
+    _subscription: Subscription,
+}
+
 /// Root view of the main window: sidebar, content region and status bar (spec §3.1).
 ///
 /// The view is a projection of daemon state (spec §2.2). It owns no process and nothing of the
@@ -255,6 +270,8 @@ pub struct RootView {
     sidebar_cursor: Option<SidebarItem>,
     dialog_focus: FocusHandle,
     dialog: Option<OpenDialog>,
+    /// The command palette, while it is open (spec §3.1).
+    palette: Option<OpenPalette>,
     /// Programs' clipboard writes and the questions about them (spec §12.2).
     clipboard: ClipboardPrompts,
     /// The question's bar of each pane of the shown view whose notebook's kernel asks.
@@ -358,6 +375,7 @@ impl RootView {
             sidebar_cursor: None,
             dialog_focus: cx.focus_handle(),
             dialog: None,
+            palette: None,
             clipboard: ClipboardPrompts::new(),
             clipboard_bars: BTreeMap::new(),
             clipboard_grace,
@@ -378,7 +396,17 @@ impl RootView {
             _subscriptions: subscriptions,
         };
         root.after_change(window, cx);
+        // Spec §10.6: a keymap file with problems is one notice; the window opens all the same.
+        if let Some(text) = keymap::take_notice(cx) {
+            root.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+        }
         root
+    }
+
+    /// The open command palette, if any (spec §3.1).
+    #[must_use]
+    pub fn palette(&self) -> Option<&Palette> {
+        self.palette.as_ref().map(|open| &open.palette)
     }
 
     /// The release channel whose daemon this window belongs to (spec §6.8).
@@ -733,10 +761,11 @@ impl RootView {
     }
 
     /// Keeps the keyboard focus in the view's focused pane (spec §3.3: the input editor is
-    /// focused when a notebook opens; a new notebook gets the focus). The sidebar and a dialog
-    /// keep it while they have it.
+    /// focused when a notebook opens; a new notebook gets the focus). The sidebar, a dialog and
+    /// the command palette keep it while they have it.
     fn sync_focus(&self, view: ViewId, window: &mut Window, cx: &mut App) {
         if self.dialog.is_some()
+            || self.palette.is_some()
             || self.sidebar_focus.contains_focused(window, cx)
             || self.clipboard_bar_focused(window, cx)
         {
@@ -999,6 +1028,10 @@ impl RootView {
         };
         match event {
             PaneEvent::Action(action) => self.pane_action(pane, *action, window, cx),
+            PaneEvent::Notice(text) => {
+                let toast = Toast { text: text.clone(), undo: None, end_kernel: None };
+                self.show_toast(toast, cx);
+            }
         }
     }
 
@@ -1053,6 +1086,173 @@ impl RootView {
         let Some(view) = self.workbench.active_view() else { return };
         let dialog = Dialog::new_notebook(view, Edge::Right, self.workbench.profiles());
         self.open_dialog(dialog, window, cx);
+    }
+
+    /// Asks for the name of a new workspace (spec §3.1).
+    fn new_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.workbench.workspaces().len() + 1;
+        let dialog = Dialog::name_prompt(
+            Purpose::CreateWorkspace,
+            "New workspace",
+            &format!("Workspace {count}"),
+            "Create",
+        );
+        self.open_dialog(dialog, window, cx);
+    }
+
+    /// Asks for the name of a new view of `workspace` (spec §3.1).
+    fn new_view_dialog(
+        &mut self,
+        workspace: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.workbench.open_views(workspace).len() + 1;
+        let dialog = Dialog::name_prompt(
+            Purpose::CreateView(workspace),
+            "New view",
+            &format!("View {count}"),
+            "Create",
+        );
+        self.open_dialog(dialog, window, cx);
+    }
+
+    /// The workspace of the shown view, else the first one.
+    fn current_workspace(&self) -> Option<WorkspaceId> {
+        self.workbench
+            .active_workspace()
+            .or_else(|| self.workbench.workspaces().first().map(|workspace| workspace.id))
+    }
+
+    // ---- the command palette (spec §3.1, §8.3, F-018) ----------------------------------------
+
+    /// Opens the palette over the focus with the commands that can run there, each with the
+    /// keys that run it there; or closes it. Not over a dialog, which is modal.
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.dismiss_palette(window, cx);
+            return;
+        }
+        if self.dialog.is_some() {
+            return;
+        }
+        let returns_to = window.focused(cx);
+        let mut root_context = gpui::KeyContext::default();
+        root_context.add(workbench::KEY_CONTEXT);
+        let entries: Vec<palette::Entry> = commands::commands()
+            .into_iter()
+            .filter(|command| command.listed)
+            .filter(|command| window.is_action_available(command.action.as_ref(), cx))
+            .map(|command| {
+                let action = command.action.as_ref();
+                // The keys that run it where the focus is; without a focus, at the root.
+                let binding = returns_to
+                    .as_ref()
+                    .and_then(|focus| {
+                        window.highest_precedence_binding_for_action_in(action, focus)
+                    })
+                    .or_else(|| {
+                        window.highest_precedence_binding_for_action_in_context(
+                            action,
+                            root_context.clone(),
+                        )
+                    });
+                palette::Entry {
+                    title: command.title,
+                    description: command.description,
+                    shortcut: binding.map(|binding| palette::shortcut_text(&binding)),
+                    action: command.action,
+                }
+            })
+            .collect();
+        let field = cx.new(InputEditor::new);
+        field.update(cx, |field, cx| {
+            field.set_prompt(Prompt { kernel: "Command".to_owned(), cwd: String::new() }, cx);
+        });
+        let subscription = cx.subscribe_in(&field, window, Self::on_palette_field);
+        window.focus(&field.focus_handle(cx), cx);
+        self.palette = Some(OpenPalette {
+            palette: Palette::new(entries),
+            field,
+            returns_to,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn on_palette_field(
+        &mut self,
+        field: &Entity<InputEditor>,
+        event: &EditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            EditorEvent::DraftChanged => {
+                let text = field.read(cx).text().to_owned();
+                if let Some(open) = &mut self.palette {
+                    open.palette.set_query(&text);
+                    cx.notify();
+                }
+            }
+            // Enter is the palette's; should a submission get here, it runs the chosen command.
+            EditorEvent::Submit(_) => self.run_palette_choice(None, window, cx),
+            // The field has no completion and no history.
+            EditorEvent::CompletionRequested { id, .. } => {
+                let id = *id;
+                field.update(cx, |field, cx| {
+                    let none = console_domain::completion::Completions {
+                        items: Vec::new(),
+                        truncated: false,
+                        kernel: console_domain::completion::KernelCompletion::Unavailable,
+                    };
+                    field.supply_completions(id, none, window, cx);
+                });
+            }
+            EditorEvent::HistoryRequested(request) => {
+                let id = request.id;
+                field.update(cx, |field, cx| {
+                    field.supply_history(id, HistoryPage::default(), window, cx);
+                });
+            }
+            EditorEvent::Interrupt => {}
+        }
+    }
+
+    /// Closes the palette and runs the command of row `row` (else the cursor's) where the
+    /// focus was: the focus goes back there first.
+    fn run_palette_choice(
+        &mut self,
+        row: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut open) = self.palette.take() else { return };
+        if let Some(row) = row {
+            open.palette.set_cursor(row);
+        }
+        let returns_to = open.returns_to.clone();
+        let action = open.palette.into_chosen();
+        self.return_focus(returns_to, window, cx);
+        if let Some(action) = action {
+            window.dispatch_action(action, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the palette; the focus goes back where it was.
+    fn dismiss_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.palette.take() {
+            self.return_focus(open.returns_to, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn move_palette_cursor(&mut self, rows: isize, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.palette {
+            open.palette.move_cursor(rows);
+            cx.notify();
+        }
     }
 
     // ---- dialogs (spec §3.10, §8.3) ----------------------------------------------------------
@@ -1438,16 +1638,7 @@ impl RootView {
                 let requests = self.workbench.reopen_view(view);
                 self.send(requests);
             }
-            SidebarItem::NewWorkspace => {
-                let count = self.workbench.workspaces().len() + 1;
-                let dialog = Dialog::name_prompt(
-                    Purpose::CreateWorkspace,
-                    "New workspace",
-                    &format!("Workspace {count}"),
-                    "Create",
-                );
-                self.open_dialog(dialog, window, cx);
-            }
+            SidebarItem::NewWorkspace => self.new_workspace_dialog(window, cx),
             SidebarItem::NewNotebook => self.new_notebook_dialog(window, cx),
         }
         self.after_change(window, cx);
@@ -1464,14 +1655,7 @@ impl RootView {
     ) {
         match (item, button) {
             (SidebarItem::Workspace(workspace), "new-view") => {
-                let count = self.workbench.open_views(workspace).len() + 1;
-                let dialog = Dialog::name_prompt(
-                    Purpose::CreateView(workspace),
-                    "New view",
-                    &format!("View {count}"),
-                    "Create",
-                );
-                self.open_dialog(dialog, window, cx);
+                self.new_view_dialog(workspace, window, cx);
             }
             (SidebarItem::Workspace(_) | SidebarItem::View(_), "rename") => {
                 self.rename(item, window, cx)
@@ -1840,6 +2024,75 @@ impl RootView {
                     Some(answer) => root.answer_dialog(answer, None, window, cx),
                     None => cx.notify(),
                 }
+            }))
+    }
+
+    /// The command palette's actions, and the workbench commands it added (spec §3.1, F-018).
+    fn register_palette_actions(
+        &self,
+        element: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        use workbench::{
+            DeleteWorkspace, NewView, NewWorkspace, ReloadKeyBindings, RenameView, RenameWorkspace,
+            ShowInView,
+        };
+        element
+            .on_action(
+                cx.listener(|root, _: &palette::Toggle, window, cx| {
+                    root.toggle_palette(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|root, _: &palette::SelectNext, _, cx| root.move_palette_cursor(1, cx)),
+            )
+            .on_action(cx.listener(|root, _: &palette::SelectPrevious, _, cx| {
+                root.move_palette_cursor(-1, cx)
+            }))
+            .on_action(cx.listener(|root, _: &palette::SelectNextPage, _, cx| {
+                root.move_palette_cursor(palette::VISIBLE_ROWS as isize, cx)
+            }))
+            .on_action(cx.listener(|root, _: &palette::SelectPreviousPage, _, cx| {
+                root.move_palette_cursor(-(palette::VISIBLE_ROWS as isize), cx)
+            }))
+            .on_action(cx.listener(|root, _: &palette::Confirm, window, cx| {
+                root.run_palette_choice(None, window, cx)
+            }))
+            .on_action(cx.listener(|root, _: &palette::Dismiss, window, cx| {
+                root.dismiss_palette(window, cx)
+            }))
+            .on_action(cx.listener(|root, _: &NewWorkspace, window, cx| {
+                root.new_workspace_dialog(window, cx)
+            }))
+            .on_action(cx.listener(|root, _: &NewView, window, cx| {
+                if let Some(workspace) = root.current_workspace() {
+                    root.new_view_dialog(workspace, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|root, _: &RenameView, window, cx| {
+                if let Some(view) = root.workbench.active_view() {
+                    root.rename(SidebarItem::View(view), window, cx);
+                }
+            }))
+            .on_action(cx.listener(|root, _: &RenameWorkspace, window, cx| {
+                if let Some(workspace) = root.current_workspace() {
+                    root.rename(SidebarItem::Workspace(workspace), window, cx);
+                }
+            }))
+            .on_action(cx.listener(|root, _: &DeleteWorkspace, window, cx| {
+                if let Some(workspace) = root.current_workspace() {
+                    root.delete(SidebarItem::Workspace(workspace), window, cx);
+                }
+            }))
+            .on_action(cx.listener(|root, _: &ShowInView, window, cx| {
+                let view = root.workbench.active_view();
+                if let Some(pane) = view.and_then(|view| root.workbench.focused_pane(view)) {
+                    root.pane_action(pane, PaneAction::ShowInView, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|root, _: &ReloadKeyBindings, _, cx| {
+                let text = keymap::reload(cx);
+                root.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
             }))
     }
 
@@ -2329,6 +2582,22 @@ impl Render for RootView {
                 },
             )
         });
+        shown.palette = self.palette.as_ref().map(|open| open.palette.titles());
+        let palette = self.palette.as_ref().map(|open| {
+            let (choose, dismiss) = (cx.weak_entity(), cx.weak_entity());
+            palette_element(
+                &open.palette,
+                &open.field,
+                move |row, window, cx| {
+                    choose
+                        .update(cx, |root, cx| root.run_palette_choice(Some(row), window, cx))
+                        .ok();
+                },
+                move |window, cx| {
+                    dismiss.update(cx, |root, cx| root.dismiss_palette(window, cx)).ok();
+                },
+            )
+        });
         let status = status_bar(&shown);
         self.shown = shown;
 
@@ -2358,8 +2627,10 @@ impl Render for RootView {
             .child(div().flex().flex_1().min_h_0().child(sidebar).child(content))
             .child(status)
             .children(toast)
-            .children(dialog);
-        self.register_actions(root, cx)
+            .children(dialog)
+            .children(palette);
+        let root = self.register_actions(root, cx);
+        self.register_palette_actions(root, cx)
     }
 }
 

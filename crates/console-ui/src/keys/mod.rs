@@ -36,10 +36,10 @@
 //!   "send Escape to program" and "send next key to program"; with
 //!   [`LiveInput::set_passthrough`] Escape is the program's.
 //! * Alt+F4 and Alt+Space stay the window's (close, window menu).
-//! * Paste (Ctrl+Shift+V, Shift+Insert, bound by [`init`]) sends [`PastePart`]s of at most
-//!   [`PASTE_PART_MAX_BYTES`]; text with a line break while the program has not turned on
-//!   bracketed paste is first offered to the owner for confirmation (§12.2), going by the
-//!   screen's `ScreenModes` ([`LiveInput::set_modes`]).
+//! * Paste (Ctrl+Shift+V, Shift+Insert: the command *Paste into the program*, [`Paste`]) sends
+//!   [`PastePart`]s of at most [`PASTE_PART_MAX_BYTES`]; text with a line break while the
+//!   program has not turned on bracketed paste is first offered to the owner for confirmation
+//!   (§12.2), going by the screen's `ScreenModes` ([`LiveInput::set_modes`]).
 //! * The mouse goes to the program while it asked for reports and Shift is up; the wheel also
 //!   on the alternate screen ([`LiveInput::set_alternate_screen`]), where the session host
 //!   applies alternate scroll.
@@ -96,13 +96,14 @@ actions!(
     ]
 );
 
-/// Binds the capture's keys (paste). Call once at start-up.
+/// The default keys of [`Paste`] on Windows and Linux.
+pub const PASTE_KEYS: &[&str] = &["ctrl-shift-v", "shift-insert"];
+
+/// Binds the capture's keys ([`PASTE_KEYS`]) for an application of its own. The window binds
+/// them as a command instead ([`crate::commands`]), where the keymap file can change them.
 pub fn init(cx: &mut App) {
     let context = Some(KEY_CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("ctrl-shift-v", Paste, context),
-        KeyBinding::new("shift-insert", Paste, context),
-    ]);
+    cx.bind_keys(PASTE_KEYS.iter().map(|keys| KeyBinding::new(*keys, Paste, context)));
 }
 
 /// What a live cell's capture tells its owner.

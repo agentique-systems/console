@@ -102,16 +102,10 @@ actions!(
     ]
 );
 
-/// Binds the find keys. Call once at start-up, after the input editor's keys: the field's
-/// bindings take precedence over the editor's because they are bound later in a deeper context.
+/// Binds the find field's own keys. Call after the input editor's keys: the field's bindings
+/// take precedence over the editor's because they are bound later in a deeper context. Ctrl+F,
+/// Ctrl+Shift+F, F3 and Shift+F3 in the pane are commands ([`crate::commands`]).
 pub fn init(cx: &mut App) {
-    let pane = Some(PANE_KEYS);
-    cx.bind_keys([
-        KeyBinding::new("ctrl-f", OpenFind, pane),
-        KeyBinding::new("ctrl-shift-f", FindInCell, pane),
-        KeyBinding::new("f3", FindNext, pane),
-        KeyBinding::new("shift-f3", FindPrevious, pane),
-    ]);
     let field = Some(FIELD_KEYS);
     cx.bind_keys([
         KeyBinding::new("enter", FindNext, field),

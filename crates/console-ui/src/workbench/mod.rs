@@ -7,24 +7,27 @@
 //! | [`layout`] | layout operations ([`LayoutOp`]) and geometry: neighbours, keyboard resize, divider drags, minimum pane size |
 //! | [`Dialog`] | the lifecycle and naming dialogs and their element |
 //! | [`cache`] | the window's own cache of the workbench, shown before the daemon answers (spec §10.4) |
-//! | actions | every workbench command as a named GPUI action, so the command palette can list it; [`init`] binds their keys |
+//! | actions | every workbench command as a named GPUI action, so the command palette can list it |
 //!
 //! The root view ([`crate::RootView`]) puts them together: it renders the sidebar and the
 //! shown view, hands the connection's messages to the model and to the notebook panes, and
 //! carries out what the user does.
 //!
-//! # Keys (Windows and Linux; all rebindable later, spec §3.1)
+//! # Keys (Windows and Linux)
 //!
-//! Chords that a program in a live cell rarely uses: Alt with the arrows moves the focus
-//! between panes, Alt+Shift with the arrows resizes the focused pane, Ctrl+Alt+Shift with the
-//! arrows swaps it with its neighbour; Alt+Shift+D and Alt+Shift+S split it to the right and
-//! downwards with a new notebook; Ctrl+Shift+N asks for the new notebook's profile;
-//! Ctrl+Shift+W closes the pane; Alt+Shift+M maximizes or restores it; Alt+Shift+U and
-//! Alt+Shift+Y undo and redo layout changes; Ctrl+Shift+E focuses the sidebar; F6 and Shift+F6
-//! move between the sidebar, the panes, and their open clipboard questions (spec §8.5 focus
-//! order); Ctrl+Shift+F6, also from a running program, moves the focus to the focused pane's
-//! clipboard question (spec §12.2). None of them applies while a dialog is open or passthrough
-//! is on (spec §8.3).
+//! The commands' keys are in the command registry ([`crate::commands`]), which binds them and
+//! lets the keymap file change them (spec §3.1, §10.6): chords that a program in a live cell
+//! rarely uses. Alt with the arrows moves the focus between panes, Alt+Shift with the arrows
+//! resizes the focused pane, Ctrl+Alt+Shift with the arrows swaps it with its neighbour;
+//! Alt+Shift+D and Alt+Shift+S split it to the right and downwards with a new notebook;
+//! Ctrl+Shift+N asks for the new notebook's profile; Ctrl+Shift+W closes the pane; Alt+Shift+M
+//! maximizes or restores it; Alt+Shift+U and Alt+Shift+Y undo and redo layout changes;
+//! Ctrl+Shift+E focuses the sidebar; F6 and Shift+F6 move between the sidebar, the panes, and
+//! their open clipboard questions (spec §8.5 focus order); Ctrl+Shift+F6, also from a running
+//! program, moves the focus to the focused pane's clipboard question (spec §12.2). None of them
+//! applies while a dialog or the command palette is open or passthrough is on (spec §8.3).
+//!
+//! [`init`] binds the keys that move in the sidebar's tree and in a dialog.
 
 pub mod cache;
 pub mod dialog;
@@ -110,6 +113,20 @@ actions!(
         /// (spec §12.2), which never takes it by itself. It answers nothing; F6 reaches the
         /// questions too.
         AnswerClipboardQuestion,
+        /// Asks for a name and creates a workspace with a first view, and shows it.
+        NewWorkspace,
+        /// Asks for a name and adds an empty view to the shown view's workspace.
+        NewView,
+        /// Renames the shown view.
+        RenameView,
+        /// Renames the shown view's workspace.
+        RenameWorkspace,
+        /// Deletes the shown view's workspace (always asks).
+        DeleteWorkspace,
+        /// Shows the focused pane's notebook in another view of the workspace as well.
+        ShowInView,
+        /// Reads the keymap file again (spec §10.6).
+        ReloadKeyBindings,
     ]
 );
 
@@ -148,41 +165,9 @@ actions!(
     ]
 );
 
-/// Binds the workbench's keys (see the module documentation). Called once by
-/// [`crate::init`].
+/// Binds the keys that move in the sidebar's tree and in a dialog; the commands' keys are the
+/// registry's ([`crate::commands`]).
 pub fn init(cx: &mut App) {
-    let workbench = Some("Workbench && !Dialog && !passthrough");
-    let regions = Some("Workbench && !Dialog && !LiveInput");
-    // The clipboard question takes Tab itself: it answers nothing, and the focus stays.
-    let controls = Some("Workbench && !Dialog && !InputEditor && !LiveInput && !ClipboardQuestion");
-    cx.bind_keys([
-        KeyBinding::new("ctrl-shift-n", NewNotebook, workbench),
-        KeyBinding::new("alt-shift-d", SplitRight, workbench),
-        KeyBinding::new("alt-shift-s", SplitDown, workbench),
-        KeyBinding::new("ctrl-shift-w", ClosePane, workbench),
-        KeyBinding::new("alt-shift-m", ToggleMaximize, workbench),
-        KeyBinding::new("alt-shift-u", UndoLayout, workbench),
-        KeyBinding::new("alt-shift-y", RedoLayout, workbench),
-        KeyBinding::new("alt-left", FocusPaneLeft, workbench),
-        KeyBinding::new("alt-right", FocusPaneRight, workbench),
-        KeyBinding::new("alt-up", FocusPaneUp, workbench),
-        KeyBinding::new("alt-down", FocusPaneDown, workbench),
-        KeyBinding::new("ctrl-alt-shift-left", SwapPaneLeft, workbench),
-        KeyBinding::new("ctrl-alt-shift-right", SwapPaneRight, workbench),
-        KeyBinding::new("ctrl-alt-shift-up", SwapPaneUp, workbench),
-        KeyBinding::new("ctrl-alt-shift-down", SwapPaneDown, workbench),
-        KeyBinding::new("alt-shift-left", ResizePaneLeft, workbench),
-        KeyBinding::new("alt-shift-right", ResizePaneRight, workbench),
-        KeyBinding::new("alt-shift-up", ResizePaneUp, workbench),
-        KeyBinding::new("alt-shift-down", ResizePaneDown, workbench),
-        KeyBinding::new("ctrl-shift-e", FocusSidebar, workbench),
-        // Spec §3.1: Ctrl+Shift for the application's chords during live input.
-        KeyBinding::new("ctrl-shift-f6", AnswerClipboardQuestion, workbench),
-        KeyBinding::new("f6", NextRegion, regions),
-        KeyBinding::new("shift-f6", PreviousRegion, regions),
-        KeyBinding::new("tab", FocusNextControl, controls),
-        KeyBinding::new("shift-tab", FocusPreviousControl, controls),
-    ]);
     let sidebar = Some(SIDEBAR_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("up", SelectPrevious, sidebar),

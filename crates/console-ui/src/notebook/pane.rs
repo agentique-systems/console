@@ -70,7 +70,8 @@ use console_domain::document::{CellKind, Document, SystemNotice};
 use console_domain::history::HistoryQuery;
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId, SurfaceId};
 use console_domain::kernel::TerminalSize;
-use console_domain::run::RunStatus;
+use console_domain::output::{LogicalLine, OutputSource};
+use console_domain::run::{Run, RunStatus};
 use console_domain::screen::ScreenModes;
 use console_domain::search::{SearchPage, SearchQuery, SearchScope};
 use console_domain::time::Timestamp;
@@ -81,6 +82,10 @@ use gpui::{
     rgb, size,
 };
 
+use super::commands::{
+    COPY_MAX_BYTES, CopyLastCommand, CopyLastOutput, FocusEditor, FocusRunningProgram,
+    InterruptRun, OutputCopy, RunLastAgain, SendEscape, SendNextKey, ToggleLastOutput,
+};
 use super::find::{
     self, CloseFind, FindBar, FindInCell, FindNext, FindPrevious, OpenFind, ToggleFindCase,
 };
@@ -244,10 +249,12 @@ pub struct PaneChrome {
 }
 
 /// What a pane tells the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEvent {
     /// A header button was pressed.
     Action(PaneAction),
+    /// Something to say in a notice: what a command of the pane did (copied, or could not).
+    Notice(String),
 }
 
 /// The id of the live screen of `run`.
@@ -386,6 +393,8 @@ pub struct NotebookPane {
     clipboard_inset: Rc<StdCell<Pixels>>,
     /// The find bar, while it is open (spec §3.8, `super::find`).
     find: Option<FindBar>,
+    /// *Copy the last output* in progress (`super::commands`).
+    copy: Option<OutputCopy>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -440,6 +449,7 @@ impl NotebookPane {
             clipboard_bar: None,
             clipboard_inset: Rc::new(StdCell::new(px(0.))),
             find: None,
+            copy: None,
             _subscriptions: subscriptions,
         }
     }
@@ -689,6 +699,18 @@ impl NotebookPane {
                 if let Some(text) = self.last_submission.take() {
                     self.give_back(&text, cx);
                 }
+            }
+            // Lines are the model's, and the output copy's when they continue it.
+            DaemonEvent::Lines(lines) => {
+                self.copy_lines(lines.source, lines.first_line, &lines.lines, cx);
+                let requests = self.model.apply(DaemonEvent::Lines(lines));
+                self.send(requests);
+            }
+            DaemonEvent::Failed { request: RequestKind::Fetch { source, first_line }, error } => {
+                self.copy_failed(source, first_line, cx);
+                let request = RequestKind::Fetch { source, first_line };
+                let requests = self.model.apply(DaemonEvent::Failed { request, error });
+                self.send(requests);
             }
             event => {
                 let requests = self.model.apply(event);
@@ -1008,6 +1030,132 @@ impl NotebookPane {
         }
         self.send(requests);
         cx.notify();
+    }
+
+    // ---- the pane's commands (spec §3.4, §3.5, §8.3; `super::commands`) -------------------
+
+    /// Whether a live cell takes keys now: the running program's commands apply.
+    fn takes_keys(&self) -> bool {
+        self.attached.is_some() && self.live_setup.is_some()
+    }
+
+    /// The notebook's last command cell, with its latest run.
+    fn last_command(&self) -> Option<(CellId, Option<&Run>)> {
+        let document = self.model.document()?;
+        let cell =
+            document.cells().iter().rev().find(|cell| matches!(cell.kind, CellKind::Command(_)))?;
+        let CellKind::Command(command) = &cell.kind else { return None };
+        Some((cell.id, command.runs.last().and_then(|run| document.run(*run))))
+    }
+
+    fn focus_running_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.takes_keys() {
+            window.focus(&self.live.focus_handle(cx), cx);
+        }
+    }
+
+    /// "Send Escape to program" (spec §3.5, §8.3).
+    fn send_escape(&mut self, cx: &mut Context<Self>) {
+        if self.takes_keys() {
+            self.live.update(cx, |live, cx| live.send_escape(cx));
+        }
+    }
+
+    /// "Send next key to program" (spec §8.3): the live cell gets the keyboard, and its next
+    /// key goes to the program whatever it is.
+    fn send_next_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.takes_keys() {
+            self.live.update(cx, |live, cx| live.send_next_key(cx));
+            window.focus(&self.live.focus_handle(cx), cx);
+        }
+    }
+
+    fn interrupt_run(&mut self) {
+        if let (Some(run), Some(document)) =
+            (self.model.running_run(), self.model.document().map(Document::id))
+        {
+            self.send(vec![DaemonRequest::Interrupt { document, run }]);
+        }
+    }
+
+    /// One of the cell actions on the last command.
+    fn last_command_action(&mut self, action: CellAction, cx: &mut Context<Self>) {
+        if let Some((cell, _)) = self.last_command() {
+            self.on_cell_action(cell, action, cx);
+            if action == CellAction::CopyCommand {
+                cx.emit(PaneEvent::Notice("Command copied.".to_owned()));
+            }
+        }
+    }
+
+    /// Copies the whole output of the last command's latest run: asks the daemon for it a page
+    /// at a time.
+    fn copy_last_output(&mut self, cx: &mut Context<Self>) {
+        let Some((cell, _)) = self.last_command() else { return };
+        let Some((source, size)) = self.model.output_of(cell) else { return };
+        self.copy = Some(OutputCopy::new(source, size.first_line, size.lines));
+        if self.copy.as_ref().is_some_and(OutputCopy::is_done) {
+            self.finish_copy(cx);
+        } else {
+            self.ask_copy(cx);
+        }
+    }
+
+    fn ask_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(copy) = &self.copy else { return };
+        let request = DaemonRequest::Fetch {
+            source: copy.source,
+            first_line: copy.next,
+            max_lines: copy.page(),
+        };
+        let sent = self.requests.as_ref().is_some_and(|sender| sender.try_send(request).is_ok());
+        if !sent {
+            self.copy = None;
+            cx.emit(PaneEvent::Notice("The output could not be copied.".to_owned()));
+        }
+    }
+
+    /// Lines `first..` of `source` arrived: the copy takes them when they continue it.
+    fn copy_lines(
+        &mut self,
+        source: OutputSource,
+        first: u64,
+        lines: &[LogicalLine],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(copy) = self.copy.as_mut() else { return };
+        if copy.source != source || copy.next != first {
+            return;
+        }
+        // No lines where more were: the rest was removed meanwhile; the copy has what there is.
+        let done = lines.is_empty() || (copy.append(first, lines) && copy.is_done());
+        if done {
+            self.finish_copy(cx);
+        } else {
+            self.ask_copy(cx);
+        }
+    }
+
+    fn copy_failed(&mut self, source: OutputSource, first: u64, cx: &mut Context<Self>) {
+        if self.copy.as_ref().is_some_and(|copy| copy.source == source && copy.next == first) {
+            self.copy = None;
+            cx.emit(PaneEvent::Notice("The output could not be copied.".to_owned()));
+        }
+    }
+
+    /// The copy is complete (or cut at its bound): its text goes to the clipboard.
+    fn finish_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(copy) = self.copy.take() else { return };
+        let lines = copy.lines;
+        let text = if copy.cut {
+            format!("Copied the first {lines} lines of the output ({} MiB).", COPY_MAX_BYTES >> 20)
+        } else if lines == 1 {
+            "Output copied (1 line).".to_owned()
+        } else {
+            format!("Output copied ({lines} lines).")
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(copy.text));
+        cx.emit(PaneEvent::Notice(text));
     }
 
     // ---- find (spec §3.8, F-019; `super::find`) -------------------------------------------
@@ -1423,6 +1571,18 @@ impl Render for NotebookPane {
             let on_more = cx.listener(|pane, _: &ClickEvent, _, cx| pane.keep_searching(cx));
             find::bar_element(bar, status, on_case, on_more)
         });
+        // The pane's commands are handled while they apply, so that the palette lists them
+        // only then (`super::commands`).
+        let find_open = self.find.is_some();
+        let takes_keys = self.takes_keys();
+        let running = self.model.running_run().is_some();
+        let last = self.last_command().map(|(cell, run)| (cell, run.is_some_and(Run::is_finished)));
+        let last_output = last
+            .and_then(|(cell, _)| self.model.output_of(cell))
+            .is_some_and(|(_, size)| size.lines > size.first_line);
+        let last_finished = last.is_some_and(|(_, finished)| finished);
+        let run_again = last_finished && self.model.can_run();
+        let copy_output = last_finished && last_output;
         div()
             .id(node_id.clone())
             .accessibility_id(node_id)
@@ -1441,10 +1601,55 @@ impl Render for NotebookPane {
                     pane.open_find(scope, window, cx);
                 }
             }))
-            .on_action(cx.listener(|pane, _: &FindNext, _, cx| pane.find_step(true, cx)))
-            .on_action(cx.listener(|pane, _: &FindPrevious, _, cx| pane.find_step(false, cx)))
-            .on_action(cx.listener(|pane, _: &CloseFind, window, cx| pane.close_find(window, cx)))
-            .on_action(cx.listener(|pane, _: &ToggleFindCase, _, cx| pane.toggle_find_case(cx)))
+            .when(find_open, |element| {
+                element
+                    .on_action(cx.listener(|pane, _: &FindNext, _, cx| pane.find_step(true, cx)))
+                    .on_action(
+                        cx.listener(|pane, _: &FindPrevious, _, cx| pane.find_step(false, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|pane, _: &CloseFind, window, cx| pane.close_find(window, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|pane, _: &ToggleFindCase, _, cx| pane.toggle_find_case(cx)),
+                    )
+            })
+            .on_action(
+                cx.listener(|pane, _: &FocusEditor, window, cx| pane.focus_editor(window, cx)),
+            )
+            .when(takes_keys, |element| {
+                element
+                    .on_action(cx.listener(|pane, _: &FocusRunningProgram, window, cx| {
+                        pane.focus_running_program(window, cx)
+                    }))
+                    .on_action(cx.listener(|pane, _: &SendEscape, _, cx| pane.send_escape(cx)))
+                    .on_action(cx.listener(|pane, _: &SendNextKey, window, cx| {
+                        pane.send_next_key(window, cx)
+                    }))
+            })
+            .when(running, |element| {
+                element.on_action(cx.listener(|pane, _: &InterruptRun, _, _| pane.interrupt_run()))
+            })
+            .when(last.is_some(), |element| {
+                element.on_action(cx.listener(|pane, _: &CopyLastCommand, _, cx| {
+                    pane.last_command_action(CellAction::CopyCommand, cx)
+                }))
+            })
+            .when(run_again, |element| {
+                element.on_action(cx.listener(|pane, _: &RunLastAgain, _, cx| {
+                    pane.last_command_action(CellAction::RunAgain, cx)
+                }))
+            })
+            .when(copy_output, |element| {
+                element.on_action(
+                    cx.listener(|pane, _: &CopyLastOutput, _, cx| pane.copy_last_output(cx)),
+                )
+            })
+            .when(last_output, |element| {
+                element.on_action(cx.listener(|pane, _: &ToggleLastOutput, _, cx| {
+                    pane.last_command_action(CellAction::ToggleCollapse, cx)
+                }))
+            })
             .size_full()
             .min_w_0()
             .min_h_0()

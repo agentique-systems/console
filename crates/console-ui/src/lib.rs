@@ -14,8 +14,12 @@
 //! and views, and the shown view as a split layout of notebook panes ([`notebook`], spec §3.2).
 //! Each pane shows a notebook surface: its cells with their chrome ([`cell`]), finished output
 //! and live screens on the terminal grid ([`terminal`]), the input editor below them ([`editor`],
-//! spec §3.3), and the key capture of the live cell ([`keys`], spec §3.5, §8.3). [`init`] binds
-//! their keys.
+//! spec §3.3), and the key capture of the live cell ([`keys`], spec §3.5, §8.3).
+//!
+//! Every command of the window is a named action in one registry ([`commands`], spec §3.1,
+//! F-018), with its default keys per platform; the user's keymap file replaces those it names
+//! ([`keymap`], spec §10.6), and the command palette lists them ([`palette`]). [`init`] binds
+//! the keys.
 //!
 //! # The daemon
 //!
@@ -54,10 +58,13 @@
 
 pub mod cell;
 pub mod clipboard;
+pub mod commands;
 pub mod daemon;
 pub mod editor;
+pub mod keymap;
 pub mod keys;
 pub mod notebook;
+pub mod palette;
 mod root;
 pub mod terminal;
 pub mod workbench;
@@ -69,7 +76,7 @@ use std::time::Duration;
 
 use console_protocol::Channel;
 use gpui::{
-    App, AppContext as _, Bounds, DisplayId, Global, TitlebarOptions, WindowBounds, WindowHandle,
+    App, AppContext as _, Bounds, DisplayId, TitlebarOptions, WindowBounds, WindowHandle,
     WindowOptions, px, size,
 };
 
@@ -141,6 +148,9 @@ pub struct AppOptions {
     /// focus (spec §12.2): [`clipboard::KEY_GRACE`], or longer for tests on a desktop that
     /// must click within it; a shorter value counts as [`clipboard::KEY_GRACE`].
     pub clipboard_grace: Duration,
+    /// The user's keymap file ([`keymap`], spec §10.6), read when the window opens; it need not
+    /// exist. `None`: the default keys only.
+    pub keymap: Option<PathBuf>,
 }
 
 impl Default for AppOptions {
@@ -155,6 +165,7 @@ impl Default for AppOptions {
             data_dir: None,
             cache_dir: None,
             clipboard_grace: clipboard::KEY_GRACE,
+            keymap: None,
         }
     }
 }
@@ -265,22 +276,12 @@ pub fn main_window_options(cx: &App, options: &AppOptions) -> Result<WindowOptio
     })
 }
 
-/// Binds the keys of the input editor, of live cells, of the workbench, and of find (spec
-/// §3.3, §3.8, §3.9, §8.3) for the whole application. [`open_main_window`] calls it; calling it again does
-/// nothing.
+/// Binds the default keys of the whole application: the input editor's, the sidebar's, the
+/// dialogs', the find field's and the palette's own, and every command's (spec §3.1, §3.3,
+/// §3.8, §3.9, §8.3; [`keymap::install`] without a keymap file). Binding again replaces what
+/// was bound. [`open_main_window`] binds the keys with the user's keymap file instead.
 pub fn init(cx: &mut App) {
-    /// Marks an application whose keys are bound.
-    struct KeysBound;
-    impl Global for KeysBound {}
-    if cx.has_global::<KeysBound>() {
-        return;
-    }
-    cx.set_global(KeysBound);
-    editor::init(cx);
-    keys::init(cx);
-    workbench::init(cx);
-    // After the editor's: the find field's keys take precedence over the editor's own.
-    notebook::init_find(cx);
+    keymap::install(cx, None);
 }
 
 /// Opens the main window with a [`RootView`] for the channel in `options` (spec §3.1), with
@@ -303,7 +304,8 @@ pub fn open_main_window(
     let cache_dir = options.cache_dir.clone();
     let clipboard_grace = options.clipboard_grace;
     let window_options = main_window_options(cx, options)?;
-    init(cx);
+    // The window shows the keymap file's notice, if it has one (spec §10.6).
+    keymap::install(cx, options.keymap.as_deref());
     cx.open_window(window_options, |window, cx| {
         // The platform has the title from the window options already. Setting it here as well
         // gives it to the accessibility tree, and to the test platform, which keeps no other.
@@ -345,6 +347,7 @@ mod tests {
         assert_eq!(options.placement, WindowPlacement::Default);
         assert_eq!(options.data_dir, None);
         assert_eq!(options.cache_dir, None);
+        assert_eq!(options.keymap, None);
         assert!(options.activate);
         assert!(client_connector(&options).is_none());
     }

@@ -1376,3 +1376,166 @@ fn the_live_cursor_row_stays_above_the_bar(cx: &mut TestAppContext) {
     assert!(live.bottom() <= bar.top(), "the last row {live:?} is under the bar {bar:?}");
     assert_eq!(painted(&mut cx, bar_id::BAR.to_owned()), bar, "the bar does not move");
 }
+
+// --- the command palette (spec §3.1, §3.4, §3.5, §8.3, F-018) --------------------------------------
+
+fn palette_titles(window: WindowHandle<RootView>, cx: &VisualTestContext) -> Option<Vec<String>> {
+    window.read_with(cx, |root, _| root.palette().map(|palette| palette.titles())).expect("open")
+}
+
+/// Runs a command from the palette by what is typed: Ctrl+Shift+P, `query`, Enter.
+fn run_command(cx: &mut VisualTestContext, daemon: &Daemon, query: &str) {
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(cx, daemon);
+    cx.simulate_input(query);
+    settle(cx, daemon);
+    cx.simulate_keystrokes("enter");
+    settle(cx, daemon);
+}
+
+/// The Escape keys the program of `run` got.
+fn escapes(daemon: &Daemon, run: RunId) -> usize {
+    daemon
+        .received()
+        .into_iter()
+        .filter(|request| match request {
+            DaemonRequest::Input { run: to, event: InputEvent::Key(key) } => {
+                *to == run
+                    && key.key == Key::Named(NamedKey::Escape)
+                    && key.action == KeyAction::Press
+            }
+            _ => false,
+        })
+        .count()
+}
+
+/// Spec §3.1, §8.3: the palette opens over a running program (Ctrl+Shift+P is reserved there),
+/// offers the program's commands, and runs them in its live cell: *Send Escape to the program*,
+/// *Send the next key to the program* (Escape, reserved otherwise, then goes to it), and
+/// *Interrupt*. Ctrl+Shift+Up goes back into the live cell from the editor.
+#[gpui::test]
+fn the_palette_opens_over_a_running_program_and_reaches_it(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    let titles = palette_titles(window, &cx).expect("the palette is open");
+    assert!(!titles.iter().any(|t| t == "Send Escape to the program"), "nothing runs: {titles:?}");
+    assert_eq!(focus(&pane, &mut cx), (false, false), "the palette's field has the keyboard");
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert_eq!(palette_titles(window, &cx), None);
+    assert_eq!(focus(&pane, &mut cx), (true, false), "the focus is back in the editor");
+
+    let (cell, run) = (CellId::new(), RunId::new());
+    let kernel = daemon.lock().kernel.id;
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> ")]));
+    daemon
+        .change(|d| d.append_command(cell, run, kernel, "python".into(), RunOrigin::User).unwrap());
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    let titles = palette_titles(window, &cx).expect("the palette opens over the live cell");
+    for title in [
+        "Send Escape to the program",
+        "Send the next key to the program",
+        "Interrupt the running command",
+        "Paste into the program",
+        "Go to the input editor",
+    ] {
+        assert!(titles.iter().any(|t| t == title), "{title} in {titles:?}");
+    }
+    let typed_p = daemon.received().into_iter().any(|request| {
+        matches!(request, DaemonRequest::Input { event: InputEvent::Key(key), .. } if key.key == Key::Char('p'))
+    });
+    assert!(!typed_p, "Ctrl+Shift+P did not reach the program");
+
+    // Send Escape: the live cell has the keyboard again and the program got one Escape.
+    cx.simulate_input("send escape");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    assert_eq!(palette_titles(window, &cx), None);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+    assert_eq!(escapes(&daemon, run), 1);
+
+    // Send the next key: Escape goes to the program, and the live cell keeps the keyboard.
+    run_command(&mut cx, &daemon, "send the next key");
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+    cx.simulate_keystrokes("escape");
+    cx.executor().advance_clock(ESCAPE_DOUBLE_PRESS + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(escapes(&daemon, run), 2);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+
+    // Escape alone goes to the editor; Ctrl+Shift+Up back into the live cell.
+    cx.simulate_keystrokes("escape");
+    cx.executor().advance_clock(ESCAPE_DOUBLE_PRESS + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    assert_eq!(escapes(&daemon, run), 2);
+    cx.simulate_keystrokes("ctrl-shift-up");
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+
+    // Interrupt from the palette.
+    run_command(&mut cx, &daemon, "interrupt");
+    let document = daemon.lock().surface.document;
+    assert!(daemon.received().contains(&DaemonRequest::Interrupt { document, run }));
+}
+
+/// Spec §3.4: the last command's actions are offered once it finished. *Copy the last output*
+/// copies every line, lines no client loaded included, a page at a time.
+#[gpui::test]
+fn the_last_commands_actions_copy_its_whole_output(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let lines: Vec<String> = (0..5_000).map(|i| format!("line {i}")).collect();
+    let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (cell, run) = daemon.command("Get-Content big.txt", &texts);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    settle(&mut cx, &daemon);
+    let titles = palette_titles(window, &cx).unwrap();
+    for title in [
+        "Run the last command again",
+        "Copy the last command",
+        "Copy the last output",
+        "Collapse or expand the last output",
+    ] {
+        assert!(titles.iter().any(|t| t == title), "{title} in {titles:?}");
+    }
+    assert!(!titles.iter().any(|t| t == "Interrupt the running command"), "{titles:?}");
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+
+    run_command(&mut cx, &daemon, "copy the last output");
+    assert_eq!(clipboard_text(&cx).as_deref(), Some(lines.join("\n").as_str()));
+    let source = OutputSource::Run(run);
+    for first_line in [0, u64::from(console_ui::notebook::COPY_PAGE_LINES)] {
+        let asked = daemon.received().into_iter().any(|request| {
+            matches!(request, DaemonRequest::Fetch { source: s, first_line: f, .. } if s == source && f == first_line)
+        });
+        assert!(asked, "a fetch from line {first_line}");
+    }
+    let toast = window.read_with(&cx, |root, _| root.shown().toast.clone()).unwrap();
+    assert_eq!(toast.as_deref(), Some("Output copied (5000 lines)."));
+
+    run_command(&mut cx, &daemon, "copy the last command");
+    assert_eq!(clipboard_text(&cx).as_deref(), Some("Get-Content big.txt"));
+
+    run_command(&mut cx, &daemon, "run the last command again");
+    let document = daemon.lock().surface.document;
+    let revision = daemon.lock().document.cell(cell).map(|c| c.revision).unwrap();
+    assert!(daemon.received().contains(&DaemonRequest::RunAgain { document, cell, revision }));
+}

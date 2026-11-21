@@ -12,8 +12,12 @@
 //! directory; the new kernel session asks again and Ctrl+Shift+F6 from its running program
 //! reaches the question, Alt+A allows), Scenario L
 //! (closing a view with an exclusive and a shared kernel: the dialog lists them, *Keep running*
-//! leaves the exclusive one detached), and a GUI restart that restores the layout and the
-//! focused pane. Screenshots of each step are saved.
+//! leaves the exclusive one detached), a GUI restart that restores the layout and the
+//! focused pane, and the keyboard alone (spec §3.1, §8.3, §8.5, F-018: the command palette, a
+//! workspace and a view created from it, notebooks with two profiles, a split, focus moves, a
+//! resize, a command, a running program entered and left, "Send the next key to the program",
+//! a view closed through its dialog, and a keymap file's notice and keys). Screenshots of each
+//! step are saved.
 //!
 //! # Where it runs
 //!
@@ -22,10 +26,10 @@
 //! captures the window). It is ignored unless asked for, and it refuses any other user:
 //!
 //! ```text
-//! xtask remote run --os windows --desktop --direct-nextest --prepare "xtask conpty" --wp M2-03 -- \
+//! xtask remote run --os windows --desktop --direct-nextest --prepare "xtask conpty" --wp M2-04 -- \
 //!     nextest run \
 //!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled \
-//!     -p console-host --run-ignored only --no-capture the_workbench_on_a_desktop
+//!     -p console-host --run-ignored only --no-capture --no-fail-fast the_workbench_on_a_desktop
 //! ```
 
 /// Ignored unless asked for; see the top of this file.
