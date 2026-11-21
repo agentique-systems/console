@@ -11,6 +11,9 @@ publish.workspace = true
 # `console_client::fake`: stand-in daemons in the test process, for the tests of this crate's
 # users (the GUI). Never enabled in a shipped build.
 fake = ["dep:tokio"]
+# `tests/flood.rs`: what a window costs an output flood, through the real daemon; 1 GB per phase,
+# so it runs only when asked for (see the top of that file). Never enabled in a shipped build.
+flood = []
 
 [dependencies]
 console-domain.workspace = true
@@ -24,6 +27,17 @@ tracing.workspace = true
 # The tests play the daemon in-process, and the daemon side of the endpoint is async.
 tokio = { workspace = true, features = ["rt", "time", "sync", "io-util", "macros"] }
 tempfile.workspace = true
+# `tests/flood.rs` (feature `flood`): a real daemon and session host through the integration
+# harness, the store it seeds, and the window's document model as the stand-in pane's.
+anyhow.workspace = true
+console-document-view.workspace = true
+console-integration-tests = { path = "../../integration-tests" }
+console-store.workspace = true
+
+[[test]]
+name = "flood"
+harness = false
+required-features = ["flood"]
 
 [lints]
 workspace = true

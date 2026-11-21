@@ -1044,9 +1044,13 @@ dependencies = [
 name = "console-client"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "console-document-view",
  "console-domain",
+ "console-integration-tests",
  "console-platform",
  "console-protocol",
+ "console-store",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
