@@ -146,8 +146,8 @@ pub struct GridSnapshot {
     /// The cursor, if the region has one.
     pub cursor: Option<GridCursor>,
     /// Revision of the region this snapshot was taken at (spec §8.2: cached by revision). Two
-    /// snapshots of one region with the same revision must have the same rows: the
-    /// accessibility text of a region is cached by it.
+    /// snapshots of one region with the same revision must have rows of the same text and wrap
+    /// flags (their styles may differ): the accessibility text of a region is cached by it.
     pub revision: u64,
 }
 

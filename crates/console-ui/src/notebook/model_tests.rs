@@ -759,3 +759,39 @@ fn a_find_starts_where_the_user_is() {
     assert_eq!(origin.at.line + REVEAL_CONTEXT_ROWS, 5_000);
     assert_eq!(direction, Direction::Forward);
 }
+
+/// Serves every fetch the frames ask for, with lines of `text`, until a frame asks for none.
+fn serve_frames(model: &mut NotebookModel, total: u64, text: impl Fn(u64) -> String) {
+    for _ in 0..100 {
+        let asked = fetches(&model.frame(VIEWPORT).requests);
+        if asked.is_empty() {
+            return;
+        }
+        for (source, first_line, count) in asked {
+            let end = (first_line + u64::from(count)).min(total);
+            let lines = (first_line..end).map(|i| line(&text(i))).collect();
+            let size = OutputSize::default();
+            model.apply(DaemonEvent::Lines(OutputLines { source, first_line, lines, size }));
+        }
+    }
+    panic!("the frames never stopped asking");
+}
+
+/// Spec §3.8: the line a find goes to stays in the pane while the lines around it arrive and
+/// are counted into rows at the pane's width (three rows each here), and a scroll of the
+/// user's ends that.
+#[test]
+fn a_revealed_line_stays_in_view_while_the_rows_above_it_are_counted() {
+    let (_daemon, mut model, flood, run) = long_output();
+    let source = OutputSource::Run(run);
+    let text = |i: u64| format!("{i:05} {}", "x".repeat(200));
+    serve_frames(&mut model, 10_000, text);
+    assert!(model.reveal(flood, source, 9_900));
+    serve_frames(&mut model, 10_000, text);
+    assert!(model.line_in_view(flood, source, 9_900), "the line find went to is in the pane");
+    assert!(!model.line_in_view(flood, source, 9_899), "two rows of context: the line before");
+
+    model.scroll_by(-(50 * i64::try_from(ROW).unwrap()));
+    serve_frames(&mut model, 10_000, text);
+    assert!(!model.line_in_view(flood, source, 9_900), "scrolled away, the pane stays there");
+}
