@@ -19,6 +19,12 @@
 //! a view closed through its dialog, and a keymap file's notice and keys). Screenshots of each
 //! step are saved.
 //!
+//! The second test, `the_workflow_on_a_desktop`, is Scenario W: the realistic workflow of spec
+//! §17 M2 (an API server, a test loop, a plain shell, and notes in four notebooks) across a
+//! close and reopen of the window and a kill of the daemon (`tests/workbench.ps1 -Scenario W`).
+//! The third, `the_flood_on_a_desktop`, is the window's part of Scenario H, the huge output
+//! (`-Scenario H`).
+//!
 //! # Where it runs
 //!
 //! Only on an EC2 desktop builder, as its standard user `console-runner`, for the reasons and in
@@ -36,12 +42,28 @@
 #[test]
 #[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
 fn the_workbench_on_a_desktop() {
-    real::run();
+    real::run("", "m2-03");
+}
+
+/// Scenario W; ignored unless asked for, see the top of this file.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_workflow_on_a_desktop() {
+    real::run("W", "m2-10");
+}
+
+/// Scenario H in the window: a flood of `CONSOLE_FLOOD_MB` MB (default 1000), collapse with head
+/// and tail, "earlier output removed", search near the end, typing in another notebook; ignored
+/// unless asked for, see the top of this file.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_flood_on_a_desktop() {
+    real::run("H", "m2-10h");
 }
 
 #[cfg(not(windows))]
 mod real {
-    pub(super) fn run() {
+    pub(super) fn run(_scenario: &str, _results: &str) {
         eprintln!("SKIP: the desktop scenarios run on Windows (UI Automation) only");
     }
 }
@@ -53,6 +75,9 @@ mod real {
     use std::time::Duration;
 
     use console_client::{Client, ClientOptions};
+    use console_domain::history::HistoryQuery;
+    use console_domain::ids::RunId;
+    use console_domain::output::{OutputSize, OutputSource};
     use console_protocol::Channel;
     use console_protocol::common::handshake::ClientKind;
 
@@ -69,7 +94,9 @@ mod real {
         }
     }
 
-    pub(super) fn run() {
+    /// Runs `tests/workbench.ps1` for `scenario` (empty: the workbench scenarios) and keeps its
+    /// results under `target/criterion/<results>`.
+    pub(super) fn run(scenario: &str, results: &str) {
         let user = std::env::var("USERNAME").unwrap_or_default();
         assert!(
             user.eq_ignore_ascii_case(DESKTOP_USER),
@@ -85,11 +112,12 @@ mod real {
                 path.display()
             );
         }
-        let channel = Channel::new(format!("m203-{}", std::process::id())).expect("a channel");
+        let channel = Channel::new(format!("{}-{}", results.replace('-', ""), std::process::id()))
+            .expect("a channel");
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let data_dir = scratch.path().join("data");
         let repo = scratch.path().join("repo");
-        let out = results_dir(&console);
+        let out = results_dir(&console, results);
         std::fs::create_dir_all(out.join("logs")).expect("the results directory");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("workbench.ps1");
         let daemon = StopDaemon(channel.clone());
@@ -106,21 +134,132 @@ mod real {
             .arg(&repo)
             .arg("-Out")
             .arg(&out)
+            .args(["-Scenario", scenario])
+            .args(["-FloodMb", &flood_mb()])
             .status();
         // The daemon is asked what it holds before it is stopped: the exclusive kernel of
         // Scenario L kept running (spec §3.10).
         report_kernels(&channel);
+        // What the window cannot read through UI Automation, only the daemon holds whole: the
+        // output of the cells that Scenarios W and H are about.
+        let held = match scenario {
+            "W" => Some(workflow_output(&channel)),
+            "H" => Some(flood_output(&channel, flood_mb().parse().unwrap_or(1000))),
+            _ => None,
+        };
+        if let Some(held) = &held {
+            println!("output as the daemon holds it: {held:?}");
+        }
         drop(daemon);
         let status = status.expect("powershell.exe starts");
         let results = std::fs::read_to_string(out.join("results.json")).unwrap_or_default();
         println!("results ({}):\n{results}", out.display());
         assert!(status.success(), "the workbench scenarios failed: {status}");
+        if let Some(Err(why)) = held {
+            panic!("the daemon's copy of the output is wrong: {why}");
+        }
     }
 
-    /// `target/criterion/m2-03`: where `remote run` collects JSON results from.
-    fn results_dir(console: &Path) -> PathBuf {
+    /// How many ticks the test loop of Scenario W (`tests/workbench.ps1`) makes.
+    const WORKFLOW_TICKS: u64 = 200;
+
+    /// Scenario W: the test loop's output as the daemon holds it has every tick, once, in order,
+    /// each answered 200: nothing was lost or repeated across the two restarts.
+    fn workflow_output(channel: &Channel) -> Result<String, String> {
+        let client = client(channel).ok_or_else(|| "no daemon to ask".to_owned())?;
+        let run = run_of(&client, ".\\loop.ps1")?;
+        let (lines, size) = served(&client, run, 0)?;
+        let mut expected = 1_u64;
+        for line in lines.iter().map(|line| line.trim()).filter(|line| !line.is_empty()) {
+            let prefix = format!("tick {expected} 200 ");
+            if !line.starts_with(&prefix) {
+                return Err(format!("{line:?} where a line starting {prefix:?} belongs"));
+            }
+            expected += 1;
+        }
+        if expected - 1 != WORKFLOW_TICKS {
+            return Err(format!("{} tick lines, {WORKFLOW_TICKS} expected", expected - 1));
+        }
+        Ok(format!(
+            "{} lines (size {} lines from line {}): ticks 1 to {WORKFLOW_TICKS}, each once, in order, all answered 200",
+            lines.len(),
+            size.lines,
+            size.first_line
+        ))
+    }
+
+    /// Scenario H: the flood's output as the daemon holds it: all of it was counted, the
+    /// retention removed lines from the front when the flood passed the surface's budget, and
+    /// the last lines (the needle 100 lines before the end, the closing line) are there.
+    fn flood_output(channel: &Channel, flood_mb: u64) -> Result<String, String> {
+        let client = client(channel).ok_or_else(|| "no daemon to ask".to_owned())?;
+        let run = run_of(&client, "python flood.py")?;
+        let size = client
+            .fetch_output(OutputSource::Run(run), 0, 1)
+            .map_err(|error| format!("fetch: {error}"))?
+            .size;
+        let sent = flood_mb * 1_000_000 / 80 + 1;
+        if size.lines < sent {
+            return Err(format!("{} lines held, {sent} written", size.lines));
+        }
+        let (tail, _) = served(&client, run, size.lines.saturating_sub(300))?;
+        let needle = tail.iter().any(|line| line.starts_with("needle-near-the-end "));
+        let done = tail.iter().any(|line| line.starts_with("flood-done "));
+        if !(needle && done) {
+            return Err(format!("the last lines lack the needle ({needle}) or the end ({done})"));
+        }
+        Ok(format!(
+            "{} lines counted ({sent} written), {} bytes, first kept line {}: the needle and the closing line are there",
+            size.lines, size.bytes, size.first_line
+        ))
+    }
+
+    /// The run of the daemon's history whose command starts with `command`.
+    fn run_of(client: &Client, command: &str) -> Result<RunId, String> {
+        let mut after = None;
+        loop {
+            let page = client
+                .query_history(&HistoryQuery::default(), after, 0)
+                .map_err(|error| format!("history: {error}"))?;
+            if let Some(entry) = page.entries.iter().find(|entry| entry.text.starts_with(command)) {
+                return Ok(entry.run);
+            }
+            match page.entries.last() {
+                Some(last) if page.more => after = Some(last.run),
+                _ => return Err(format!("no run of {command:?} in the history")),
+            }
+        }
+    }
+
+    /// The lines of a run's output from `from` (or the first one kept), as the daemon serves
+    /// them, and the output's size.
+    fn served(client: &Client, run: RunId, from: u64) -> Result<(Vec<String>, OutputSize), String> {
+        let mut lines = Vec::new();
+        let mut next = from;
+        loop {
+            let page = client
+                .fetch_output(OutputSource::Run(run), next, 0)
+                .map_err(|error| format!("fetch: {error}"))?;
+            if page.lines.is_empty() {
+                return Ok((lines, page.size));
+            }
+            next = page.first_line + page.lines.len() as u64;
+            lines.extend(page.lines.iter().map(|line| line.text.text().to_owned()));
+            if next >= page.size.lines {
+                return Ok((lines, page.size));
+            }
+        }
+    }
+
+    /// The size of Scenario H's flood in MB: `CONSOLE_FLOOD_MB`, else 1000 (spec §18 H: 1 GB).
+    fn flood_mb() -> String {
+        std::env::var("CONSOLE_FLOOD_MB").unwrap_or_else(|_| "1000".to_owned())
+    }
+
+    /// `target/criterion/<name>`: where `remote run` collects JSON results from.
+    fn results_dir(console: &Path, name: &str) -> PathBuf {
         let target = console.parent().and_then(Path::parent).expect("target/<profile>/console.exe");
-        target.join("criterion").join("m2-03")
+        target.join("criterion").join(name)
     }
 
     fn client(channel: &Channel) -> Option<Client> {
