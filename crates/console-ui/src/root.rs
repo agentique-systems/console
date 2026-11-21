@@ -572,8 +572,16 @@ impl RootView {
                 let event = DaemonEvent::Lines(lines);
                 self.hand_to_panes(|pane| pane.model().has_source(source), &event, window, cx);
             }
-            event @ (DaemonEvent::Screen(_) | DaemonEvent::ScreenEnded(_)) => {
-                self.hand_to_panes(|_| true, &event, window, cx);
+            // Only to the panes that watch the run: a flood's screen updates (up to 250 a
+            // second) do not draw the other panes again.
+            DaemonEvent::Screen(update) => {
+                let run = update.run;
+                let event = DaemonEvent::Screen(update);
+                self.hand_to_panes(|pane| pane.model().watches_screen(run), &event, window, cx);
+            }
+            DaemonEvent::ScreenEnded(run) => {
+                let event = DaemonEvent::ScreenEnded(run);
+                self.hand_to_panes(|pane| pane.model().watches_screen(run), &event, window, cx);
             }
             event @ (DaemonEvent::Completions { id, .. }
             | DaemonEvent::History { id, .. }
