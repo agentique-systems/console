@@ -24,12 +24,23 @@ fix the M1 scenarios pass headless (7/7) and on the desktop (0 failed checks, in
 former screen-reader gap in A); full Windows baselines re-saved from one commit (M-05 end to end
 p95 5.3–6.6 ms).
 
-## M3 planned (2026-11-21)
+## M3 started (2026-11-21)
 
-Plan: `docs/progress/m3-plan.md` (18 WPs in two EC2 lanes, five phases, trial builds 5–8). Starts when M2-15b
-merges. Questions 7–10 below.
+Plan: `docs/progress/m3-plan.md` (18 WPs in two EC2 lanes, five phases, trial builds 5–8).
 
-## M2 started (2026-11-20)
+| M3 WP | State |
+|---|---|
+| M3-01 contract C-2.3 (client 2.3, host 1.3), ADR-115 | done (gates linux 2584, windows 2792); review APPROVE WITH FIXES (F1 `resolve_link` must refuse network paths; F2 CROP below host 1.3; F3 item budgets; F4 clipboard Allow-by-setting; F5–F11, nits) → **M3-01b** fixing all of them |
+
+## M2 complete (2026-11-21): met with one named shortfall
+
+`docs/progress/m2-exit.md`: all P0 on Windows (23/24, F-004 not Windows); L, M, O, R, W pass;
+Scenario H passes headless and in the window (desktop 20261121-222449-34a3, every check: typing
+during a 1 GB flood ratio 1.79, find near the end of 5.3 M lines in 0.6 s, head, hidden and
+removed rows). Shortfall: M-08 median 47.6 of 50 MB/s (43.7 / 52.2 / 47.6), carried to M3
+(M3-07, Spike S). Linux M-08 32.3 MB/s (pty reader).
+
+## M2 history (2026-11-20 … 21)
 
 Plan: `docs/progress/m2-plan.md`. Phase 1 dispatched while M1-11 finishes M1's exit evidence:
 M2-01 (contract C-2.2), M2-02 (daemon workbench), M2-06 (budgets, flood), M2-07 (upgrade
@@ -50,7 +61,7 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 | M2-04 palette, keymaps, keyboard operation | **merged** (e24f32b): 53 commands in one registry, Ctrl+Shift+P palette over any focus, `keymap.toml` (bad file → one notice); desktop keyboard-only walk 35/35 (94/94 checks); gui gates win 522, linux 517 |
 | M2-14 store follow-ups | **merged** (via lead-int4, linux 2529 / windows 2737): flush thread (writes no longer wait behind commits), idle index steps ≤ ~12 ms (was 143), checkpoint after a flood 13 ms (was up to 545), store alone ~80 MB/s; review CHANGES_REQUIRED (write ordering) → fixed. M-08 end to end ~35–40 MB/s: the session host (≈ 47 MB/s alone) is the limit; builder volumes restored lazily distort runs |
 | M2-10 M2 exit | merged (fdbd87e): `docs/progress/m2-exit.md` verdict **not met** — L, M, O, R, W pass; P0 21/24; Scenario H headless passes except M-08 (38.0 MB/s, host-limited); the window under a 1 GB flood fails (ingestion ~2 MB/s with a window, typing p95 567 ms, find stops before the end, head/removed rows unverifiable) |
-| M2-15 window under a flood | review APPROVE WITH FIXES (three find bugs) → **M2-15b** fixing; in lead-int6 with gates linux 2544, windows 2752, win --gui 525. The "19×" slowdown was a debug build; a subscribed, fast or never-reading client costs ingestion −5 % to +4 % (Linux, within noise). Find starts where the user is (backward from the end), Ctrl+Home/End, the finished cell shows its end. Desktop H (8a3c): typing in the flood ratio 1.77 (pass), memory, end, head, "removed", find pass; find bar layout in a narrow pane and the "N hidden" check → M2-15b |
+| M2-15 window under a flood | **merged** with M2-15b (lead-int6): a client never slows ingestion (−5 % to +4 %); typing in the flood ratio 1.79; find starts where the user is; Ctrl+Home/End; the finished cell shows its end; the narrow-pane find bar. Reviews: APPROVE WITH FIXES ×2 → fixed. Gates linux 2554, win --gui 528; desktop H 34a3 all checks pass |
 | M2-16 M-08 host data path + scratch volume | review APPROVE; **merged** (b2f8fbb; linux 2538, windows 2746). Host stage 47.5 → 53–61 MB/s. Three confirming M-08 runs **43.7 / 52.2 / 47.6 MB/s** (median 47.6; each stage moves ~15 % with the builder, the CPU-only emulator too); the margin goes to M3 (M3-07, Spike S) |
 | UI improvements | the human tried trial 3 (2026-11-20): "a good start"; UI improvements → M3-16, built on the human's list (question 7) |
 | M2-13 Git Bash Prompt-level fixes | **merged** (f6cb5cd): resizes kept apart from pastes bash has not taken, readline woken (space, backspace) before the first paste after a resize — `[200~` measured 1/32 before, 0 after; a redrawn prompt is no output cell (6 stray cells in 50 runs before, 0 after); Windows 122/122 targeted |
