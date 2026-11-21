@@ -175,6 +175,12 @@ C-2.3 adds:
   - this matters most on arm64.
 - **Then Spike S:** 10,000 cells and 1,000,000 lines in one surface, and 20 surfaces × 100 MB, measuring M-06, M-08 and M-10 on both platforms.
 - **[added]** Day 0: the lead runs one Linux M-08 now (`xtask bench --os linux-arm64 --metric M-08`, about $0.3) to size the Linux gap.
+- **Day-0 result (lead, run 20261121-202401-c99a at b2f8fbb, c7g.4xlarge, scratch volume):** Linux end
+  to end **32.3 MB/s**. The pseudoterminal stage is the slowest (53.5 MB/s, against 169 on Windows),
+  and the session host sends 221,698 messages of 1.3 KiB on average (Windows: ~8,800 of 31 KiB): it
+  frames each small pty read alone. The engine alone runs at 87–101 MB/s and the store thread at
+  107, so M3-07's Linux half is the pty reader (larger reads, fewer wake-ups) and batching reads into
+  full messages, then the credit round trip.
 
 ### 4. A UI-improvement work package (M3-16)
 

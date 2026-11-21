@@ -406,6 +406,11 @@ profile, root volume (no scratch volume yet).
   the host's ~25 % between its engine alone and its stage) goes to M3 with Spike S, which meets
   M-08 on Windows and Linux. Baselines are not registered: they come from one full
   `--save-baseline` run at one commit.
+* **Linux after M2-16 (lead, 20261121-202401-c99a at b2f8fbb; c7g.4xlarge, exclusive, the scratch
+  volume's first Linux run: `/dev/nvme1n1`, ext4):** end to end **32.3 MB/s** (quarters 32.3, 31.8,
+  32.3, 32.8); pty 53.5, host stage 37.3 (221,698 messages of 1.3 KiB: one per small pty read),
+  engine alone 86.8–101.4, store thread 107.4; live cell p95 1.24 ms in the flood; daemon 8 → 14 MiB.
+  The Linux limit is the pty reader and per-read framing (M3-07).
 * **Running `xtask bench` with the shared binary** (not through `cargo xtask`): the binary takes
   the checkout it was built from unless `CARGO_MANIFEST_DIR` names one (`hygiene::workspace_root`),
   so these runs were sent from M2-16's worktree. Set `$env:CARGO_MANIFEST_DIR` to the checkout's
