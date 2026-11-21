@@ -1009,6 +1009,7 @@ dependencies = [
  "console-domain",
  "console-platform",
  "console-protocol",
+ "console-pty",
  "console-ui",
  "tempfile",
  "tracing-subscriber",
@@ -1044,9 +1045,14 @@ dependencies = [
 name = "console-client"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "console-document-view",
  "console-domain",
+ "console-integration-tests",
  "console-platform",
  "console-protocol",
+ "console-pty",
+ "console-store",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

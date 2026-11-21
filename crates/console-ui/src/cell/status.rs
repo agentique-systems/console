@@ -190,10 +190,10 @@ pub fn spoken_duration(ms: u64, whole_seconds: bool) -> String {
     }
 }
 
-/// A count with thousands separators and its noun: `1 line`, `5,000 lines`.
+/// A number with thousands separators: `5,000`.
 #[must_use]
-pub fn format_count(count: u64, singular: &str, plural: &str) -> String {
-    let digits = count.to_string();
+pub fn format_number(number: u64) -> String {
+    let digits = number.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
         if index > 0 && (digits.len() - index).is_multiple_of(3) {
@@ -201,8 +201,14 @@ pub fn format_count(count: u64, singular: &str, plural: &str) -> String {
         }
         grouped.push(digit);
     }
+    grouped
+}
+
+/// A count with thousands separators and its noun: `1 line`, `5,000 lines`.
+#[must_use]
+pub fn format_count(count: u64, singular: &str, plural: &str) -> String {
     let noun = if count == 1 { singular } else { plural };
-    format!("{grouped} {noun}")
+    format!("{} {noun}", format_number(count))
 }
 
 /// A line count with thousands separators: `1 line`, `5,000 lines`.

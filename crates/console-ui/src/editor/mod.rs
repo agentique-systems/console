@@ -770,12 +770,24 @@ impl InputEditor {
         self.move_caret(target, false, window, cx);
     }
 
+    /// Ctrl+Home: to the start of the text; already there, the key goes on to the element
+    /// around the editor (a notebook pane goes to the start of its cell).
     fn move_text_start(&mut self, _: &MoveTextStart, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.head() == 0 && self.model.selection().is_empty() {
+            cx.propagate();
+            return;
+        }
         self.move_caret(0, false, window, cx);
     }
 
+    /// Ctrl+End: to the end of the text; already there, the key goes on to the element around
+    /// the editor (a notebook pane goes to the end of its cell).
     fn move_text_end(&mut self, _: &MoveTextEnd, window: &mut Window, cx: &mut Context<Self>) {
         let end = self.model.text().len();
+        if self.model.head() == end && self.model.selection().is_empty() {
+            cx.propagate();
+            return;
+        }
         self.move_caret(end, false, window, cx);
     }
 

@@ -680,3 +680,82 @@ fn a_raw_level_kernel_takes_no_submissions_from_the_editor() {
     model.apply(daemon.kernel_info(KernelState::Idle, KernelLevel::Full));
     assert!(model.takes_submissions());
 }
+
+/// A daemon whose notebook holds a finished command of 10,000 lines (collapsed: head and tail),
+/// and a model following it, laid out.
+fn long_output() -> (Daemon, NotebookModel, CellId, RunId) {
+    let mut daemon = Daemon::new();
+    let (cell, run, _) = daemon.submit("flood");
+    daemon.start(run, 1);
+    daemon.grow(run, 10_000);
+    daemon.finish(run, RunStatus::Succeeded);
+    let mut model = connected(&daemon);
+    model.frame(VIEWPORT);
+    (daemon, model, cell, run)
+}
+
+/// Ctrl+Home and Ctrl+End (spec §8.2): the start of the cell at the top of the pane with its
+/// head and the "hidden lines" row, its end with its tail, then the end of the next cell, where
+/// the pane follows output again.
+#[test]
+fn the_cell_keys_go_to_the_start_and_the_end_of_a_long_cell_and_on() {
+    let (mut daemon, mut model, flood, _) = long_output();
+    let (short, _, queued) = daemon.submit("ls");
+    model.apply(DaemonEvent::Delta(queued));
+    model.frame(VIEWPORT);
+    assert!(model.is_collapsed(flood));
+
+    model.go_to_cell_start();
+    assert!(!model.follows_output());
+    let frame = model.frame(VIEWPORT);
+    let first = &frame.cells[0];
+    assert_eq!((first.id, first.top), (flood, 0), "the cell starts at the top of the pane");
+    // The head and the row of the hidden lines are drawn (one viewport of overdraw below).
+    assert!(first.output_rows.contains(&0) && first.output_rows.contains(&50));
+    assert_eq!(model.output_rows(flood, 50..51), vec![OutputRow::Hidden { lines: 9_900 }]);
+    // Again at its start: the cell before it, which is none; it stays.
+    model.go_to_cell_start();
+    assert_eq!(model.frame(VIEWPORT).cells[0].top, 0);
+
+    model.go_to_cell_end();
+    let frame = model.frame(0);
+    let shown = frame.cells.iter().find(|c| c.id == flood).expect("the cell is in view");
+    let bottom = i64::try_from(VIEWPORT).unwrap();
+    let end = shown.top + i64::try_from(shown.height).unwrap();
+    assert_eq!(end, bottom, "its end at the bottom of the pane");
+    assert!(!model.follows_output(), "a cell follows it");
+    // Again: the end of the next cell, which is the end of the notebook.
+    model.go_to_cell_end();
+    assert!(model.follows_output(), "at the end the pane follows output again");
+    assert_eq!(model.frame(0).cells.last().map(|c| c.id), Some(short));
+
+    model.go_to_notebook_start();
+    assert!(!model.follows_output());
+    assert_eq!(model.frame(0).cells[0].top, 0);
+    model.scroll_to_end();
+    assert!(model.follows_output());
+}
+
+/// Spec §3.8, Scenario H: a find in a pane that follows output starts at the end of the last
+/// output, backward; in a pane scrolled elsewhere, at the line at its top, forward.
+#[test]
+fn a_find_starts_where_the_user_is() {
+    let (daemon, mut model, flood, run) = long_output();
+    let source = OutputSource::Run(run);
+    let surface = SearchScope::Surface(daemon.surface.id);
+    let (origin, direction) = model.find_origin(surface).expect("an origin");
+    assert_eq!((origin.cell, origin.at.source, origin.at.line), (flood, source, 10_000));
+    assert_eq!((origin.lines, direction), (10_000, Direction::Backward));
+    assert_eq!(model.find_origin(SearchScope::Cell(flood)), Some((origin, direction)));
+
+    model.go_to_notebook_start();
+    let (origin, direction) = model.find_origin(surface).expect("an origin");
+    assert_eq!((origin.cell, origin.at.line, direction), (flood, 0, Direction::Forward));
+
+    // Scrolled to a line in the middle (find's own move: two rows of context above it).
+    assert!(model.reveal(flood, source, 5_000));
+    model.frame(VIEWPORT);
+    let (origin, direction) = model.find_origin(surface).expect("an origin");
+    assert_eq!(origin.at.line + REVEAL_CONTEXT_ROWS, 5_000);
+    assert_eq!(direction, Direction::Forward);
+}

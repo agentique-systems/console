@@ -651,11 +651,24 @@ impl DocumentView {
                     measured_height(map, &shape, &self.layout, chrome)
                         .map(|height| height.saturating_add(extra))
                 };
-                if let Some(height) = height {
-                    let before = self.index.height_of(cell.id);
-                    self.index.set_measured(cell.id, visible.revision, self.layout.key(), height);
-                    changed |= before != self.index.height_of(cell.id);
+                let before = self.index.height_of(cell.id);
+                match height {
+                    Some(height) => {
+                        self.index.set_measured(
+                            cell.id,
+                            visible.revision,
+                            self.layout.key(),
+                            height,
+                        );
+                    }
+                    // Not every line it shows is counted: its estimate takes the rows counted
+                    // so far ([`DocumentView::estimate`]), at the same revision.
+                    None => {
+                        let estimate = self.estimate(document, cell);
+                        self.index.update(cell.id, visible.revision, estimate);
+                    }
                 }
+                changed |= before != self.index.height_of(cell.id);
             }
         }
         let fetch = self.requests(wanted);
@@ -677,12 +690,26 @@ impl DocumentView {
         chrome: u64,
         span: &Range<u64>,
     ) -> Vec<Range<u64>> {
-        if let Some((head, tail)) = &shape.collapsed {
-            return vec![head.clone(), tail.clone()];
-        }
         let row_height = self.layout.row_height.max(1);
         let from = (span.start.saturating_sub(chrome) / row_height).saturating_sub(shape.notice);
         let to = span.end.saturating_sub(chrome).div_ceil(row_height).saturating_sub(shape.notice);
+        if let Some((head, tail)) = &shape.collapsed {
+            // The head or the tail when any of its rows is in the window: a pane at the end of
+            // a long output does not fetch its head again each time retention moves it.
+            let head_rows = self
+                .rows
+                .get(&source)
+                .map_or(head.end - head.start, |map| map.rows_or_one_each(head));
+            let mut wanted = Vec::new();
+            if from < head_rows {
+                wanted.push(head.clone());
+            }
+            // The row after the head is the "hidden lines" row.
+            if to > head_rows.saturating_add(1) {
+                wanted.push(tail.clone());
+            }
+            return wanted;
+        }
         if to <= from || shape.kept.is_empty() {
             return Vec::new();
         }
@@ -820,6 +847,40 @@ impl DocumentView {
         Some(shape.notice + above)
     }
 
+    /// The line of `cell`'s output that row `row` shows, counted as
+    /// [`DocumentView::output_rows`] counts rows (the inverse of
+    /// [`DocumentView::output_row_of`]): the "earlier output removed" row stands for the first
+    /// kept line, the "hidden lines" row of a collapsed output for the first line of its tail,
+    /// and a row past the end for the last line. The rows of each line are those the view has
+    /// counted at the pane's width, one row each for lines it has not fetched yet. `None` when
+    /// the cell shows no output.
+    #[must_use]
+    pub fn line_at_row(&self, cell: CellId, row: u64) -> Option<(OutputSource, u64)> {
+        let document = self.model.document()?;
+        let cell = document.cell(cell)?;
+        if self.is_output_hidden(cell.id) {
+            return None;
+        }
+        let display = display_of(document, cell);
+        let source = display.source?;
+        let shape = self.shape(cell.id, &display);
+        let map = self.rows.get(&source);
+        let at = |first: u64, row: u64| map.map_or(first + row, |map| map.at_row(first, row).line);
+        let row = row.saturating_sub(shape.notice);
+        let line = match &shape.collapsed {
+            None => at(shape.kept.start, row),
+            Some((head, tail)) => {
+                let head_rows = map.map_or(head.end - head.start, |map| map.rows_or_one_each(head));
+                match row.checked_sub(head_rows) {
+                    None => at(head.start, row),
+                    Some(0) => tail.start,
+                    Some(below) => at(tail.start, below - 1),
+                }
+            }
+        };
+        Some((source, line.min(shape.kept.end.saturating_sub(1)).max(shape.kept.start)))
+    }
+
     /// Emits rows of the segments in `lines`, skipping `skip` rows of the first logical line,
     /// until `limit` rows or the range ends.
     fn emit(
@@ -902,9 +963,20 @@ impl DocumentView {
             return CellEstimate { rows: extra, chrome };
         }
         let shape = self.shape(cell.id, &display);
+        // The rows counted so far, one row for each line not counted yet: also a lower bound,
+        // and one whose last rows are the last lines (`RowMap::at_row` counts the same way),
+        // so a pane at the end of a tall cell shows its end before every line of it is
+        // fetched (spec §8.2 "Follow mode").
+        let counted = |lines: &Range<u64>| {
+            display
+                .source
+                .and_then(|source| self.rows.get(&source))
+                .map_or(lines.end - lines.start, |map| map.rows_or_one_each(lines))
+        };
         let rows = match &shape.collapsed {
             Some((head, tail)) => {
-                (head.end - head.start) + (tail.end - tail.start) + 1 + shape.notice
+                let lines = (head.end - head.start) + (tail.end - tail.start);
+                lines.max(counted(head).saturating_add(counted(tail))) + 1 + shape.notice
             }
             None => CellEstimate::for_output(
                 shape.kept.end - shape.kept.start,
@@ -913,6 +985,7 @@ impl DocumentView {
                 0,
             )
             .rows
+            .max(counted(&shape.kept))
             .saturating_add(shape.notice),
         };
         CellEstimate { rows: rows.saturating_add(extra), chrome }

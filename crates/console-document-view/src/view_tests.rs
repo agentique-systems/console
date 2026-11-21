@@ -303,6 +303,30 @@ fn the_row_of_a_line_counts_the_wrapped_rows_above_it() {
     assert_eq!(world.view.output_row_of(cell, OutputSource::Run(RunId::new()), 0), None);
 }
 
+/// The line a row shows is the inverse of the row a line starts at, the "hidden lines" row
+/// (the first line of the tail) and the "earlier output removed" row (the first kept line)
+/// included; a row past the end is the last line.
+#[test]
+fn the_line_at_a_row_is_the_inverse_of_the_row_of_a_line() {
+    let mut world = World::standard();
+    let (cell, run) = world.command();
+    world.grow(run, 5_000, 10);
+    let at = |world: &World, row: u64| world.view.line_at_row(cell, row);
+    assert_eq!(at(&world, 0), Some((source(run), 0)));
+    assert_eq!(at(&world, 49), Some((source(run), 49)));
+    assert_eq!(at(&world, 50), Some((source(run), 4_950)), "the hidden lines row");
+    assert_eq!(at(&world, 100), Some((source(run), 4_999)));
+    assert_eq!(at(&world, 500), Some((source(run), 4_999)), "past the end");
+    for line in [0, 49, 4_950, 4_999] {
+        let row = world.view.output_row_of(cell, source(run), line).unwrap();
+        assert_eq!(at(&world, row), Some((source(run), line)), "line {line}");
+    }
+    let delta = world.daemon.remove_output(source(run), 1_000).unwrap();
+    world.push(&delta);
+    assert_eq!(at(&world, 0), Some((source(run), 1_000)), "the removed row");
+    assert_eq!(at(&world, 1), Some((source(run), 1_000)));
+}
+
 #[test]
 fn only_the_lines_of_a_tall_cell_that_are_visible_are_asked_for() {
     let config = ViewConfig {
@@ -323,6 +347,48 @@ fn only_the_lines_of_a_tall_cell_that_are_visible_are_asked_for() {
         frame.fetch,
         vec![LineRequest { source: source(run), first_line: 498, max_lines: 14 }]
     );
+}
+
+/// A pane that follows a finished output whose lines wrap shows its last line (spec §8.2
+/// "Follow mode"), although only the lines near its end are ever fetched: the rows counted so
+/// far correct the cell's estimate, so its last rows are its last lines.
+#[test]
+fn a_followed_output_whose_lines_wrap_ends_with_its_last_line() {
+    let config = ViewConfig { fetch_margin_lines: 2, ..ViewConfig::default() };
+    let mut world = World::new(10, config);
+    let (cell, run) = world.command();
+    // 200 lines of 25 cells each: 3 rows apiece at 10 columns.
+    world.grow(run, 200, 25);
+    world.finish(run);
+    let viewport = world.view.add_viewport(10 * ROW, ScrollAnchor::default(), true);
+    let line = |n: u64| seg(&format!("{n:>25}"));
+    let mut asked = 0;
+    for _ in 0..10 {
+        let frame = world.view.frame(viewport, 0).unwrap();
+        for fetch in frame.fetch {
+            asked += u64::from(fetch.max_lines);
+            let lines = (fetch.first_line..fetch.first_line + u64::from(fetch.max_lines)).map(line);
+            world.view.receive_lines(fetch.source, fetch.first_line, lines.collect());
+        }
+    }
+    assert!(asked < 50, "only lines near the end are fetched, not {asked}");
+    let frame = world.view.frame(viewport, 0).unwrap();
+    let shown = frame.visible.cells.iter().find(|c| c.id == cell).expect("the cell is in view");
+    let chrome = CHROME + ROW;
+    let rows = shown.span.start.saturating_sub(chrome) / ROW
+        ..shown.span.end.saturating_sub(chrome).div_ceil(ROW);
+    let texts: Vec<String> = world
+        .view
+        .output_rows(cell, rows)
+        .iter()
+        .map(|row| match row {
+            OutputRow::Text { line, .. } => line.text().trim().to_owned(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(texts.last().map(String::as_str), Some("199"), "{texts:?}");
+    assert!(world.view.viewport(viewport).unwrap().follow_output);
+    assert!(!world.height(cell).1, "not every line is counted");
 }
 
 #[test]

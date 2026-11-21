@@ -105,8 +105,8 @@ output shown). "Desktop 4" is 20261121-112938-a2e8 at `b587b69`: notebook window
 | F-016 | Lifecycle actions (§3.10) | Scenario L; `workbench::{closing_a_view…, deleting_a_workspace…, a_deleted_surface…, a_view_archived…}`; the §3.10 property test (96 cases) in `consoled` (run 1) | Pass. The kernel manager is P1: "visible in the kernel manager" is shown by the status bar's "1 detached" count (`l-2-closed`) |
 | F-017 | Kernel restart on the same surface | Scenario M (above) | Pass |
 | F-018 | Command palette and full keyboard operation | Window K 35/35 (palette, 53 commands with keys, workspace and view from the palette, notebooks, split, focus, resize, running program entered and left, keymap file; shots `k-1-palette`) | Pass on Windows. macOS keys untested (M4); no key leaves a pass-through program (spec silent) |
-| F-019 | Search in a cell and a surface, including output not loaded | Store and daemon: `hub::search_tests`, store search tests (run 1; M2-05); window: Ctrl+F on the 1 GB flood (desktop 152535-cd58) | **Partial.** Daemon passes; in the window the search paused with "No match in the last 3 pages" before reaching the needle line near the end |
-| F-020 | Output budgets, pruning, memory model | Store budget tests; headless flood 151300-ea10 (kept 476 MB under 500 MB, daemon 14 to 25 MiB); window flood 152535-cd58 (daemon peak 94 MiB) | **Partial.** Budgets and memory pass; the window under a flood fails typing within 2x idle and its collapsed head and "removed" rows were not verified |
+| F-019 | Search in a cell and a surface, including output not loaded | Store and daemon: `hub::search_tests`, store search tests (run 1; M2-05); window: Ctrl+F on the 1 GB flood (desktop 152535-cd58); M2-15: a find starts where the user is, backward from the end of a followed pane (`console-client::find` tests on 5,000,000 lines, `console-ui` GPUI find tests; Linux 20261121-164911-7bae) | **Partial.** Daemon passes; the window's find now searches back from the end first and says how far it got when it pauses; not yet re-run in the window on the 1 GB flood (see "Scenario H", M2-15) |
+| F-020 | Output budgets, pruning, memory model | Store budget tests; headless flood 151300-ea10 (kept 476 MB under 500 MB, daemon 14 to 25 MiB); window flood 152535-cd58 (daemon peak 94 MiB); M2-15 stand-in window and never-reading client (`console-client/tests/flood.rs`: daemon 89 to 91 MiB with a fetching window, the 64 MB chunk cache; 19 MiB with a client that never reads) | **Partial.** Budgets and memory pass; a subscribed client costs ingestion −5.4 % to +4.0 % against the headless median (Linux 20261121-183153-f081, store in memory: within the noise); the window's own typing latency and its head and "removed" rows (Ctrl+Home now reaches them) are not yet measured in the window |
 | F-021 | Daemon autostart, detachment, single instance, idle exit | `scenarios::*` platform contract tests (run 1: sixteen daemons leave one, crashed daemon replaced, detachment from a job with and without breakaway, idle exit, 2,000 connect cycles leak nothing); W (the window starts the daemon again) | Pass |
 | F-022 | SSH and nested shells as live cells | Scenario O (above) | Pass; the injection proof is Linux (Windows' ConPTY swallows input sequences, M2-08) |
 | F-023 | Pinned ConPTY, Job Object containment, named-pipe IPC | Windows jobs run with `CONSOLE_REQUIRE_PINNED_CONPTY=1`: `console-pty`, `console-session`, `console-host` suites and the platform tests (run 1, `windows ci 2727/2727`); every desktop and headless scenario runs through the pinned ConPTY | Pass |
@@ -138,6 +138,83 @@ Window part, desktop run 20261121-152535-cd58 at `c0df6a0` (`the_flood_on_a_desk
 | Search finds a line near the end | **FAIL**: after 120 s the find bar said "No match in the last 3 pages" (paused; "Keep searching" would continue) on 5.2 million kept lines (`h-4-search`). The daemon-side search test on a 16 MB flood passes (M2-05); on a full flood the window gives up before the end |
 
 Screenshots: `h-1-flood-running`, `h-2-flood-done`, `h-3-collapsed`, `h-4-search`.
+
+### The window under a flood again (M2-15)
+
+**The 2 MB/s above was a debug build.** Run 152535-cd58 built `console`, `consoled` and
+`console-host` in the `test` profile (its log: "Finished `test` profile [unoptimized +
+debuginfo]"); the headless 38.0 MB/s is the `bench` profile. The two are not comparable, and
+nothing showed that a subscribed window costs ingestion 19×.
+
+**A client never slows ingestion, measured headless.** `crates/console-client/tests/flood.rs`
+(feature `flood`) floods 1 GB against a fresh daemon per phase, with headless phases first,
+between, and last. `window` is a stand-in for a pane on `console-client` and
+`console-document-view`: the document followed, the running run's live screen subscribed, a
+frame every 16.7 ms whose fetches go one at a time to a request thread, as `console-ui` does;
+`fetch-only` and `screens-only` split it; `unread` subscribes and never reads.
+
+Linux arm64 reference builder (c7g.4xlarge, exclusive, `bench`), the phases' stores in
+`/dev/shm` so that no disk stalls them, run **20261121-183153-f081** (at `42d8bad`): every phase
+finished its 12,500,001 lines without a stall, and the test's check passed (a client costs at
+most 10 % of the median headless rate, 41.6 MB/s):
+
+| Phase, in order | MB/s | Against headless | Daemon peak | The client |
+|---|---|---|---|---|
+| headless | 42.8 | | 14 MiB | |
+| window | 39.4 | −5.4 % | 89 MiB | 1,522 frames, 4,300 deltas, 6,293 screen updates, 1,520 fetches (p50 0.9 ms, p95 1.6 ms) |
+| headless | 41.4 | | 13 MiB | |
+| window | 42.4 | +2.0 % | 88 MiB | 1,412 frames, 1,410 fetches (p50 1.2 ms, p95 2.3 ms) |
+| fetch-only | 43.3 | +4.0 % | 92 MiB | 1,404 fetches |
+| screens-only | 40.4 | −2.9 % | 13 MiB | 6,123 screen updates |
+| unread (never reads) | 43.0 | +3.4 % | 14 MiB | |
+| headless | 41.6 | | 13 MiB | |
+
+The spread of the headless phases (41.4–42.8) is as large as any client's difference: a
+subscribed window, fast or never reading, does not slow ingestion. Nothing in the daemon's
+client path needed a change for it.
+
+On the Windows reference builder (c7i.2xlarge, `bench`, run 20261121-162059-dc77, before the
+fetch change below) the disk decided every rate: commits waited 0.1 to 5.6 s for their chunk
+files in every phase, headless included (the volume restored lazily from its image, M2-14), so
+headless itself gave 28.0 and 11.6 MB/s and the window 20.7 (fetch-only 34.1). The daemon's CPU
+for the whole flood: 13.0 s headless, 14.5 s with the window. The window's daemon working set
+peaked at 91 MiB (the 64 MB chunk cache its fetches fill, spec §10.3) against 25 MiB headless;
+the never-reading client's at 19 MiB.
+
+What the window does less per frame now (spec §8.2): a collapsed output fetches its head and
+tail only when they are in the window (a pane at the end of a flood no longer fetches its head
+again each time retention moves it); an output stretch's accessibility text is built again only
+when its text changes (it was every frame); a live screen's updates go only to the panes that
+watch its run (the other notebook was notified up to 250 times a second).
+
+What a pane does now (each with unit or GPUI tests in the gates): a find starts where the user
+is, in a pane that follows output at the end and backward, over the daemon's forward pages in
+windows of 4,096, 16,384, … lines before the end, so a line near the end of a long output is
+found by the first page (`console-client::find`: on 5,000,000 lines); F3 and Shift+F3 go on in
+their directions; the pause after three empty pages stays and says which lines it searched
+("No match in lines 913,985–1,000,000, paused"). Ctrl+Home and Ctrl+End go to the start and end
+of the cell at the top of the pane (again: the cell before, the next one), and "Go to the
+start/end of the notebook" joined them in the palette (`console-ui` model tests: the head and
+the "hidden lines" row at the top after Ctrl+Home; following again after Ctrl+End at the end). A
+followed output whose lines wrap shows its last line (`console-document-view`: 200 lines of three
+rows each), the cause of Scenario W's `w-w7-loop-done`.
+
+**The window part was not run again.** The desktop run of `the_flood_on_a_desktop` in the
+`bench` profile with the new driver (20261121-165414-1366: typing timed with
+`latency.ps1`'s screen probe besides UI Automation polling, Ctrl+Home and Ctrl+End, search from
+the end) never started its job: its local watcher was stopped by the agent harness for low
+memory on the lead's PC before the builder's desktop session took the command, and the harness
+forbids starting it again unasked. Until it runs, the window's checks stand as in 152535-cd58
+above. The command: `xtask remote run --os windows --desktop --direct-nextest --prepare "build
+--profile bench -p consoled -p console-host" -- nextest run --cargo-profile bench --config-file
+apps/console/tests/scenarios.nextest.toml -p console --run-ignored only --no-capture
+the_flood_on_a_desktop` (the test installs the pinned ConPTY beside the optimised programs).
+
+Gates at `9979cc3`: Linux `xtask ci` 2,535/2,535 (20261121-183822-efdd); Linux `--gpui xtask ci
+--gui` fmt, hygiene, clippy, nextest 520/520 (20261121-184428-a15c; its cross checks fail as on
+every Linux GUI gate, the image lacks the other platforms' libraries); Windows `xtask ci`
+2,743/2,743 (20261121-184944-5709); Windows `--gpui xtask ci --gui` 525/525, passed
+(20261121-190927-df7d).
 
 ## Metrics against targets
 

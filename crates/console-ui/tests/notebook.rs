@@ -33,7 +33,7 @@ use console_domain::kernel::{
 use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
-use console_domain::search::{SearchPage, comes_after};
+use console_domain::search::{SearchPage, SearchPosition, SearchRequest, comes_after};
 use console_domain::time::Timestamp;
 use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
 use console_protocol::client::ClipboardSettled;
@@ -933,12 +933,18 @@ fn find_goes_to_a_match_in_output_not_loaded(cx: &mut TestAppContext) {
     );
     cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
     settle(&mut cx, &daemon);
-    let searches = daemon
+    let searches: Vec<(u64, Option<SearchPosition>)> = daemon
         .received()
         .iter()
-        .filter(|request| matches!(request, DaemonRequest::Search { .. }))
-        .count();
-    assert_eq!(searches, 1, "typing a word asks once");
+        .filter_map(|request| match request {
+            DaemonRequest::Search { id, request } => Some((*id, request.after)),
+            _ => None,
+        })
+        .collect();
+    // One find (one request id): the pane follows the end, so it searches back from the end
+    // first (here the whole output, from its start), then ahead of the end (spec §3.8).
+    assert!(searches.iter().all(|(id, _)| *id == searches[0].0), "typing a word asks once");
+    assert_eq!(searches.first().map(|(_, after)| *after), Some(None), "{searches:?}");
     assert!(daemon.received().iter().any(|request| matches!(
         request,
         DaemonRequest::Search { request, .. }
@@ -973,6 +979,16 @@ fn a_find_answered_busy_asks_again_and_never_fails(cx: &mut TestAppContext) {
     let searches = |daemon: &Daemon| {
         daemon.received().iter().filter(|r| matches!(r, DaemonRequest::Search { .. })).count()
     };
+    let pages = |daemon: &Daemon| -> Vec<SearchRequest> {
+        daemon
+            .received()
+            .iter()
+            .filter_map(|r| match r {
+                DaemonRequest::Search { request, .. } => Some(request.clone()),
+                _ => None,
+            })
+            .collect()
+    };
     cx.simulate_keystrokes("ctrl-f");
     cx.simulate_input("needle");
     cx.executor().advance_clock(FIND_DEBOUNCE + Duration::from_millis(50));
@@ -983,7 +999,8 @@ fn a_find_answered_busy_asks_again_and_never_fails(cx: &mut TestAppContext) {
     for asked in 2..=3 {
         cx.executor().advance_clock(FIND_RETRY + Duration::from_millis(20));
         settle(&mut cx, &daemon);
-        assert_eq!(searches(&daemon), asked, "the same page again after a moment");
+        assert!(searches(&daemon) >= asked, "asked again after a moment");
+        assert_eq!(pages(&daemon)[asked - 1], pages(&daemon)[0], "the same page again");
     }
     let status = cx.update(|_, cx| pane.read(cx).find_status(cx)).expect("the bar is open");
     assert_eq!(status, "1 of 1: the NEEDLE");
