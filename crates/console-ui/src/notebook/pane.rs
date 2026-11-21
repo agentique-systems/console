@@ -3174,8 +3174,12 @@ impl Painter<'_> {
         let id = cell_editor_id(cell);
         let selector = id.clone();
         div()
-            .id(SharedString::from(id))
+            .id(SharedString::from(id.clone()))
+            .accessibility_id(id)
             .debug_selector(move || selector)
+            .role(Role::Group)
+            .aria_label("Cell editor")
+            .aria_description("Enter runs a command or keeps a note; Escape keeps the text; Shift+Enter breaks the line.")
             .on_action(move |_: &Cancel, window, cx| {
                 this.update(cx, |pane, cx| pane.commit_edit(None, false, window, cx)).ok();
             })

@@ -1110,11 +1110,15 @@ mod tests {
   Check 'B' 'the default view shows one PowerShell notebook' ($null -ne $pane) "$(@(Panes) | ForEach-Object { $_.Header })"
   if ($null -eq $pane) { [void](CloseConsole); Finish 1 }
 
-  # The kernel works in the fixture with the builder's toolchain.
-  $setup = "Set-Location '$fixture'"
-  if ($RustupHome) { $setup = "`$env:RUSTUP_HOME = '$RustupHome'; $setup" }
-  if ($CargoHome) { $setup = "`$env:CARGO_HOME = '$CargoHome'; `$env:Path = '$CargoHome\bin;' + `$env:Path; $setup" }
-  $ready = RunIn $pane $setup
+  # The kernel finds the builder's toolchain, and works in the fixture.
+  $toolchain = @()
+  if ($RustupHome) { $toolchain += "`$env:RUSTUP_HOME = '$RustupHome'" }
+  if ($CargoHome) { $toolchain += "`$env:Path = '$CargoHome\bin;' + `$env:Path" }
+  if ($toolchain.Count -gt 0) {
+    $found = RunIn $pane ($toolchain -join '; ')
+    Check 'B' "the notebook's kernel is given the builder's toolchain" ($found -and $found.Label -match 'succeeded') "$(if ($found) { $found.Label })"
+  }
+  $ready = RunIn $pane "Set-Location '$fixture'"
   Check 'B' 'the notebook works in the fixture crate' ($ready -and $ready.Label -match 'succeeded') "$(if ($ready) { $ready.Label })"
 
   # 1. `cargo test` fails.
