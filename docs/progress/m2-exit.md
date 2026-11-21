@@ -205,7 +205,16 @@ rows each), the cause of Scenario W's `w-w7-loop-done`.
 the end) never started its job: its local watcher was stopped by the agent harness for low
 memory on the lead's PC before the builder's desktop session took the command, and the harness
 forbids starting it again unasked. Until it runs, the window's checks stand as in 152535-cd58
-above.
+above. The command: `xtask remote run --os windows --desktop --direct-nextest --prepare "build
+--profile bench -p consoled -p console-host" -- nextest run --cargo-profile bench --config-file
+apps/console/tests/scenarios.nextest.toml -p console --run-ignored only --no-capture
+the_flood_on_a_desktop` (the test installs the pinned ConPTY beside the optimised programs).
+
+Gates at `9979cc3`: Linux `xtask ci` 2,535/2,535 (20261121-183822-efdd); Linux `--gpui xtask ci
+--gui` fmt, hygiene, clippy, nextest 520/520 (20261121-184428-a15c; its cross checks fail as on
+every Linux GUI gate, the image lacks the other platforms' libraries); Windows `xtask ci`
+2,743/2,743 (20261121-184944-5709); Windows `--gpui xtask ci --gui` 525/525, passed
+(20261121-190927-df7d).
 
 ## Metrics against targets
 
