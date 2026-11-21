@@ -9,9 +9,13 @@
 //!   stay the program's.
 //! * **Matches** come from the daemon a page at a time (`search`, client.md "Search";
 //!   [`console_client::find::Find`]), output no client has loaded included, and are visited in
-//!   document order. Going to one scrolls the pane there (`NotebookModel::reveal`); the lines
-//!   there are fetched like any others. After a few pages without a match the find pauses and
-//!   the bar offers "Keep searching" (F3 and Enter go on too). A page the daemon answers with
+//!   document order. A find starts where the user is (`NotebookModel::find_origin`): in a pane
+//!   that follows output, at the end, searching backward first, so a line near the end of a
+//!   long output is found at once; otherwise at the first line at the top of the pane,
+//!   forward. F3 and Shift+F3 go on in their directions. Going to one scrolls the pane there
+//!   (`NotebookModel::reveal`); the lines there are fetched like any others. After a few pages
+//!   without a match the find pauses, says which lines it searched, and the bar offers "Keep
+//!   searching" (F3, Shift+F3 and Enter go on too). A page the daemon answers with
 //!   `BUSY` (a newer search of the same scope on this connection, from another pane) is asked
 //!   for again after [`FIND_RETRY`], never shown as a failure.
 //! * **Highlights.** The rows on screen mark every match of the text in them in inverse video
@@ -33,6 +37,7 @@ use gpui::{
     Toggled, Window, actions, div, prelude::*, rgb,
 };
 
+use crate::cell::format_number;
 use crate::daemon::display_line;
 use crate::editor::InputEditor;
 use crate::terminal::{CellAttrs, GridRow, StyleRun};
@@ -160,7 +165,15 @@ pub fn status_text(find: Option<&Find>, text: &str, excerpt: Option<&str>) -> St
         FindStatus::Searching if find.count() == 0 => return "Searching…".to_owned(),
         FindStatus::Done if find.count() == 0 => return "No matches".to_owned(),
         FindStatus::Paused if find.count() == 0 => {
-            return format!("No match in the last {MAX_EMPTY_PAGES} pages");
+            return match find.searched_lines().filter(|lines| !lines.is_empty()) {
+                // As people count lines: from 1, both ends included.
+                Some(lines) => format!(
+                    "No match in lines {}–{}, paused",
+                    format_number(lines.start + 1),
+                    format_number(lines.end)
+                ),
+                None => format!("No match in the last {MAX_EMPTY_PAGES} pages, paused"),
+            };
         }
         FindStatus::Searching => " so far",
         FindStatus::Paused => " so far, paused",
@@ -454,5 +467,32 @@ mod tests {
         let scope = SearchScope::Surface(console_domain::ids::SurfaceId::new());
         let find = Find::new(scope, query("x"));
         assert_eq!(status_text(Some(&find), "x", None), "Searching…");
+    }
+
+    /// A find paused after pages without a match says which lines it searched, as people
+    /// count them.
+    #[test]
+    fn a_paused_find_says_which_lines_it_searched() {
+        use console_client::find::{Direction, Origin};
+        use console_domain::ids::{CellId, RunId};
+        use console_domain::output::OutputSource;
+        use console_domain::search::{SearchPage, SearchPosition};
+
+        let (cell, source) = (CellId::new(), OutputSource::Run(RunId::new()));
+        let at = |line| SearchPosition { source, line, offset: 0 };
+        let origin = Origin { cell, at: at(1_000_000), lines: 1_000_000 };
+        let scope = SearchScope::Cell(cell);
+        let mut find = Find::starting_at(scope, query("x"), origin, Direction::Backward);
+        for _ in 0..MAX_EMPTY_PAGES {
+            assert!(find.next_request().is_some());
+            let empty =
+                SearchPage { matches: Vec::new(), next: Some(at(1_000_000)), unsearchable: false };
+            find.answer(empty, |_| Some(0));
+        }
+        assert_eq!(*find.status(), FindStatus::Paused);
+        assert_eq!(
+            status_text(Some(&find), "x", None),
+            "No match in lines 913,985–1,000,000, paused"
+        );
     }
 }

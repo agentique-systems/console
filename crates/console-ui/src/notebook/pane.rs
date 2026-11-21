@@ -63,7 +63,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use console_client::find::{Find, FindStatus};
+use console_client::find::{Direction, Find, FindStatus};
 use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
 use console_domain::document::{CellKind, Document, SystemNotice};
@@ -73,7 +73,7 @@ use console_domain::kernel::TerminalSize;
 use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::run::{Run, RunStatus};
 use console_domain::screen::ScreenModes;
-use console_domain::search::{SearchPage, SearchQuery, SearchScope};
+use console_domain::search::{SearchMatch, SearchPage, SearchQuery, SearchScope};
 use console_domain::time::Timestamp;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
@@ -83,8 +83,9 @@ use gpui::{
 };
 
 use super::commands::{
-    COPY_MAX_BYTES, CopyLastCommand, CopyLastOutput, FocusEditor, FocusRunningProgram,
-    InterruptRun, OutputCopy, RunLastAgain, SendEscape, SendNextKey, ToggleLastOutput,
+    COPY_MAX_BYTES, CopyLastCommand, CopyLastOutput, FocusEditor, FocusRunningProgram, GoToCellEnd,
+    GoToCellStart, GoToNotebookEnd, GoToNotebookStart, InterruptRun, OutputCopy, RunLastAgain,
+    SendEscape, SendNextKey, ToggleLastOutput,
 };
 use super::find::{
     self, CloseFind, FindBar, FindInCell, FindNext, FindPrevious, OpenFind, ToggleFindCase,
@@ -99,7 +100,7 @@ use crate::cell::{
 };
 use crate::clipboard::bar::ClipboardBar;
 use crate::daemon::{DaemonEvent, DaemonRequest, Placement, RequestKind, display_line};
-use crate::editor::{EditorEvent, HistoryPage, InputEditor, Prompt};
+use crate::editor::{EditorEvent, HistoryPage, InputEditor, MoveTextEnd, MoveTextStart, Prompt};
 use crate::keys::{GridGeometry, LiveInput, LiveInputEvent};
 use crate::terminal::{
     CellAttrs, CellMetrics, GridCache, GridOptions, GridRow, GridSnapshot, StyleRun, TerminalTheme,
@@ -1213,10 +1214,16 @@ impl NotebookPane {
     /// Starts the find of the field's text afresh: the text, the case, the scope, or the
     /// connection changed. Answers to the earlier find are ignored from now on.
     fn restart_find(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self.find.as_ref().map(|bar| bar.scope) else { return };
+        // Where the user is: the end of a pane that follows output, else the top of the pane.
+        let origin = self.model.find_origin(scope);
         let Some(bar) = self.find.as_mut() else { return };
         bar.generation = bar.generation.wrapping_add(1);
         let text = bar.field.read(cx).text().to_owned();
-        bar.find = find::query_of(&text, bar.ignore_case).map(|query| Find::new(bar.scope, query));
+        bar.find = find::query_of(&text, bar.ignore_case).map(|query| match origin {
+            Some((origin, direction)) => Find::starting_at(scope, query, origin, direction),
+            None => Find::new(scope, query),
+        });
         self.ask_find();
         cx.notify();
     }
@@ -1286,9 +1293,10 @@ impl NotebookPane {
             Ok(page) => find.answer(page, |cell| model.place_of(cell)),
             Err(error) => find.failed(error),
         }
-        let first = find.current().is_none() && find.count() > 0;
-        if first {
-            self.find_step(true, cx);
+        // The first match found the find's way from where it started is gone to at once.
+        let first = if find.current().is_none() { find.first_match() } else { None };
+        if let Some(found) = first {
+            self.reveal_match(found, cx);
         }
         self.ask_find();
         cx.notify();
@@ -1319,24 +1327,44 @@ impl NotebookPane {
         cx.notify();
     }
 
-    /// Goes to the next or the previous match and scrolls the pane to it. Going on from a
-    /// find that paused on pages without a match also goes on searching.
+    /// Goes to the next or the previous match and scrolls the pane to it. The find asks its
+    /// pages that way first from now on (F3 and Shift+F3 go on in their directions); going on
+    /// from a find that paused on pages without a match also goes on searching.
     fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(find) = self.find.as_mut().and_then(|bar| bar.find.as_mut()) else { return };
+        find.set_direction(if forward { Direction::Forward } else { Direction::Backward });
         let paused = *find.status() == FindStatus::Paused;
         let found = if forward { find.next_match() } else { find.previous_match() };
-        if forward && paused {
+        if paused {
             self.keep_searching(cx);
+        } else {
+            self.ask_find();
         }
-        if let Some(found) = found
-            && self.model.reveal(found.cell, found.at.source, found.at.line)
-        {
+        if let Some(found) = found {
+            self.reveal_match(found, cx);
+        }
+        cx.notify();
+    }
+
+    /// Moves the pane's view with `go`, one of [`NotebookModel`]'s moves through the notebook
+    /// (spec §8.2), and saves the scroll position.
+    fn navigate(&mut self, go: fn(&mut NotebookModel), cx: &mut Context<Self>) {
+        go(&mut self.model);
+        self.draft.scroll_dirty = true;
+        if !self.draft.pending {
+            self.schedule_draft_save(cx);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls the pane to a match.
+    fn reveal_match(&mut self, found: SearchMatch, cx: &mut Context<Self>) {
+        if self.model.reveal(found.cell, found.at.source, found.at.line) {
             self.draft.scroll_dirty = true;
             if !self.draft.pending {
                 self.schedule_draft_save(cx);
             }
         }
-        cx.notify();
     }
 
     /// The find field: a change of its text starts a new find. It has no completion and no
@@ -1617,6 +1645,26 @@ impl Render for NotebookPane {
             .on_action(
                 cx.listener(|pane, _: &FocusEditor, window, cx| pane.focus_editor(window, cx)),
             )
+            .on_action(cx.listener(|pane, _: &GoToCellStart, _, cx| {
+                pane.navigate(NotebookModel::go_to_cell_start, cx);
+            }))
+            .on_action(cx.listener(|pane, _: &GoToCellEnd, _, cx| {
+                pane.navigate(NotebookModel::go_to_cell_end, cx);
+            }))
+            .on_action(cx.listener(|pane, _: &GoToNotebookStart, _, cx| {
+                pane.navigate(NotebookModel::go_to_notebook_start, cx);
+            }))
+            .on_action(cx.listener(|pane, _: &GoToNotebookEnd, _, cx| {
+                pane.navigate(NotebookModel::scroll_to_end, cx);
+            }))
+            // Ctrl+Home and Ctrl+End in an input editor (the pane's, or the find field) that is
+            // already at the start or end of its text come here (the editor passes them on).
+            .on_action(cx.listener(|pane, _: &MoveTextStart, _, cx| {
+                pane.navigate(NotebookModel::go_to_cell_start, cx);
+            }))
+            .on_action(cx.listener(|pane, _: &MoveTextEnd, _, cx| {
+                pane.navigate(NotebookModel::go_to_cell_end, cx);
+            }))
             .when(takes_keys, |element| {
                 element
                     .on_action(cx.listener(|pane, _: &FocusRunningProgram, window, cx| {

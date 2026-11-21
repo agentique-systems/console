@@ -713,6 +713,76 @@ print("flood-done", lines)
     $index = [Math]::Min($sorted.Count - 1, [int][Math]::Ceiling($p * $sorted.Count) - 1)
     return $sorted[[Math]::Max(0, $index)]
   }
+  # The screen probe (latency.ps1's): keys through keybd_event, timed with the performance
+  # counter, and copies of a small box of the composed desktop.
+  Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace M215 {
+public static class Probe {
+  [DllImport("kernel32.dll")] static extern bool QueryPerformanceCounter(out long c);
+  [DllImport("kernel32.dll")] static extern bool QueryPerformanceFrequency(out long f);
+  [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  static long freq; static int cw, ch;
+  static System.Drawing.Bitmap gb; static System.Drawing.Graphics gg;
+  public static void Open(int w, int h) {
+    QueryPerformanceFrequency(out freq);
+    gb = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+    gg = System.Drawing.Graphics.FromImage(gb);
+    cw = w; ch = h;
+  }
+  public static void Close() { gg.Dispose(); gb.Dispose(); }
+  public static byte[] Grab(int x, int y) {
+    gg.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(cw, ch));
+    System.Drawing.Imaging.BitmapData bd = gb.LockBits(new System.Drawing.Rectangle(0, 0, cw, ch),
+      System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+    byte[] data = new byte[cw * ch * 4];
+    Marshal.Copy(bd.Scan0, data, 0, data.Length);
+    gb.UnlockBits(bd);
+    return data;
+  }
+  public static int[] DiffBox(byte[] a, byte[] b, int w) {
+    int n = 0, x0 = int.MaxValue, y0 = int.MaxValue, x1 = -1, y1 = -1;
+    for (int i = 0; i < a.Length; i += 4) {
+      if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) {
+        n++; int p = i / 4, x = p % w, y = p / w;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+    }
+    return new int[] { n, x0, y0, x1, y1 };
+  }
+  public static int Diff(byte[] a, byte[] b) {
+    int n = 0;
+    for (int i = 0; i < a.Length; i += 4)
+      if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) n++;
+    return n;
+  }
+  public static double Now() { long c; QueryPerformanceCounter(out c); return c * 1000.0 / freq; }
+  public static void Key(byte vk) { keybd_event(vk, 0, 0u, UIntPtr.Zero); keybd_event(vk, 0, 2u, UIntPtr.Zero); }
+  // Presses `vk`, then copies (x, y) until at least `need` pixels differ from `baseline`.
+  // Milliseconds, or -1 after `timeout` ms.
+  public static double Sample(byte vk, int x, int y, byte[] baseline, int need, double timeout) {
+    double t0 = Now();
+    Key(vk);
+    while (true) {
+      byte[] now = Grab(x, y);
+      double t = Now();
+      if (Diff(now, baseline) >= need) return t - t0;
+      if (t - t0 > timeout) return -1;
+    }
+  }
+  // Copies (x, y) until it is `baseline` again, at most `timeout` ms; whether it is.
+  public static bool Settle(int x, int y, byte[] baseline, double timeout) {
+    double t0 = Now();
+    while (Now() - t0 < timeout) {
+      if (Diff(Grab(x, y), baseline) == 0) return true;
+      System.Threading.Thread.Sleep(5);
+    }
+    return false;
+  }
+}
+}
+'@
   if (-not (StartConsole)) { Log 'no window'; Finish 2 }
   $floodPane = WaitFor {
     $p = @(Panes)
@@ -735,7 +805,13 @@ print("flood-done", lines)
   Check 'H' 'the second notebook runs a Python prompt in a live cell' ($null -ne $prompt)
   if ($null -eq $prompt) { Shot 'h-0-failed'; [void](CloseConsole); Finish 1 }
 
-  # Typing into the Python prompt, idle: the reference.
+  # Typing into the Python prompt, measured two ways (spec §1.5 M-03, M-08):
+  # * the screen probe: the key is sent with keybd_event and the composed desktop is copied in a
+  #   tight loop until the glyph shows (crates/console-ui/examples/m1_scenarios/latency.ps1's
+  #   method); no UI Automation call is made while a sample is taken, so the window's own cost
+  #   is measured;
+  # * UI Automation polling of the live screen's text (the earlier method), whose calls load the
+  #   window too: compared with itself only.
   function TypeSamples([int] $count, [int] $pauseMs) {
     $times = @()
     $screen = LiveOf $typePane
@@ -754,10 +830,72 @@ print("flood-done", lines)
     }
     return $times
   }
-  $idle = TypeSamples 40 150
+  # Calibrates the screen probe on the Python prompt's live screen: types the key five times,
+  # finds the box of pixels it changes, and returns where to copy and how many pixels must change.
+  function ProbeSetup {
+    $screen = LiveOf $typePane
+    if ($null -eq $screen) { return $null }
+    ClickCenter $screen
+    Front
+    $s = $screen.Current.BoundingRectangle
+    $cx = [int]$s.X; $cy = [int]$s.Y
+    $cw = [int][Math]::Min($s.Width, 400); $ch = [int][Math]::Min($s.Height, 120)
+    [M215.Probe]::Open($cw, $ch)
+    $counts = @(); $box = $null
+    for ($i = 0; $i -lt 5; $i++) {
+      $empty = [M215.Probe]::Grab($cx, $cy)
+      [M215.Probe]::Key(0x4D)
+      Start-Sleep -Milliseconds 500
+      $with = [M215.Probe]::Grab($cx, $cy)
+      $b = [M215.Probe]::DiffBox($with, $empty, $cw)
+      $counts += $b[0]
+      if ($b[0] -gt 0) {
+        if ($null -eq $box) { $box = @($b[1], $b[2], $b[3], $b[4]) }
+        else { $box = @([Math]::Min($box[0], $b[1]), [Math]::Min($box[1], $b[2]), [Math]::Max($box[2], $b[3]), [Math]::Max($box[3], $b[4])) }
+      }
+      [M215.Probe]::Key(0x08)
+      Start-Sleep -Milliseconds 500
+    }
+    [M215.Probe]::Close()
+    $glyph = ($counts | Sort-Object)[2]
+    Log "probe calibration in ($cx, $cy, ${cw}x${ch}): the glyph changes $glyph pixels (counts $($counts -join ',')), box $($box -join ',')"
+    if ($glyph -lt 16 -or $null -eq $box) { return $null }
+    $px = [Math]::Max(0, $box[0] - 4); $py = [Math]::Max(0, $box[1] - 4)
+    return [pscustomobject]@{
+      x = $cx + $px; y = $cy + $py
+      w = [Math]::Max(16, $box[2] - $box[0] + 9); h = [Math]::Max(16, $box[3] - $box[1] + 9)
+      need = [Math]::Max(8, [int]($glyph / 2))
+    }
+  }
+  # Probe samples: the key, the time to its glyph, Backspace, a pause. -1 counts as lost.
+  function ProbeSamples($setup, [int] $count) {
+    $ms = New-Object System.Collections.ArrayList
+    $lost = 0
+    [M215.Probe]::Open($setup.w, $setup.h)
+    for ($i = 0; $i -lt $count; $i++) {
+      $empty = [M215.Probe]::Grab($setup.x, $setup.y)
+      $t = [M215.Probe]::Sample(0x4D, $setup.x, $setup.y, $empty, $setup.need, 2000)
+      if ($t -lt 0) { $lost++ } else { [void]$ms.Add($t) }
+      Start-Sleep -Milliseconds 120
+      [M215.Probe]::Key(0x08)
+      [void][M215.Probe]::Settle($setup.x, $setup.y, $empty, 1000)
+      Start-Sleep -Milliseconds 150
+    }
+    [M215.Probe]::Close()
+    return [pscustomobject]@{ ms = @($ms); lost = $lost }
+  }
+  function Summary($values) {
+    if (@($values).Count -eq 0) { return 'no sample' }
+    "p50 $([Math]::Round((Percentile $values 0.5), 1)) ms, p95 $([Math]::Round((Percentile $values 0.95), 1)) ms, max $([Math]::Round(($values | Measure-Object -Maximum).Maximum, 1)) ms, n=$(@($values).Count)"
+  }
+
+  $probe = ProbeSetup
+  Check 'H' 'the screen probe finds the typed glyph on the live screen' ($null -ne $probe)
+  $idleProbe = if ($probe) { ProbeSamples $probe 40 } else { $null }
+  $idle = TypeSamples 20 150
   $idleP50 = Percentile $idle 0.5
   $idleP95 = Percentile $idle 0.95
-  Check 'H' 'idle: typed characters in the Python prompt appear' ($idleP95 -lt 3000) "p50 $([Math]::Round($idleP50)) ms, p95 $([Math]::Round($idleP95)) ms, max $([Math]::Round(($idle | Measure-Object -Maximum).Maximum)) ms (UI Automation polling)"
+  Check 'H' 'idle: typed characters in the Python prompt appear' ($idleP95 -lt 3000) "screen probe: $(if ($idleProbe) { Summary $idleProbe.ms }); UI Automation polling: $(Summary $idle)"
 
   # The flood.
   $baselineDaemon = ProcStat 'consoled'
@@ -769,6 +907,9 @@ print("flood-done", lines)
   $running = WaitFor { $h = HeaderIn $floodPane "python flood.py $FloodMb"; if ($h -and $h.Label -match '(^|, )running(,|$)') { $h } } 30
   Check 'H' "the flood ($FloodMb MB, $lineCount lines) runs in a cell" ($null -ne $running)
   $peakDaemon = $baselineDaemon; $peakGui = $baselineGui
+  # First the screen probe alone (no UI Automation call while it samples), then the polling.
+  $busyProbe = if ($probe) { ProbeSamples $probe 40 } else { $null }
+  $probeSeconds = ((Get-Date) - $floodStart).TotalSeconds
   $during = @()
   $shotTaken = $false
   $deadline = (Get-Date).AddSeconds(600)
@@ -777,9 +918,9 @@ print("flood-done", lines)
     if ($h -and -not ($h.Label -match '(^|, )(running|queued)(,|$)')) { break }
     $peakDaemon = [Math]::Max($peakDaemon, (ProcStat 'consoled'))
     $peakGui = [Math]::Max($peakGui, (ProcStat 'console'))
-    if ($during.Count -lt 60) {
+    if ($during.Count -lt 20) {
       $during += TypeSamples 1 0
-      if (-not $shotTaken -and $during.Count -ge 10) { Shot 'h-1-flood-running'; $shotTaken = $true }
+      if (-not $shotTaken -and $during.Count -ge 5) { Shot 'h-1-flood-running'; $shotTaken = $true }
     }
     Start-Sleep -Milliseconds 300
   }
@@ -788,51 +929,72 @@ print("flood-done", lines)
   Check 'H' 'the flood finishes and its cell succeeded' ($done -and $done.Label -match 'succeeded') "$(if ($done) { $done.Label }); $([Math]::Round($floodSeconds, 1)) s, $([Math]::Round($FloodMb / [Math]::Max($floodSeconds, 0.1), 1)) MB/s through the window"
   $peakDaemon = [Math]::Max($peakDaemon, (ProcStat 'consoled'))
   $peakGui = [Math]::Max($peakGui, (ProcStat 'console'))
-  Log "samples during the flood: $($during.Count)"
-  if ($during.Count -ge 5) {
-    $p50 = Percentile $during 0.5
-    $p95 = Percentile $during 0.95
-    $max = ($during | Measure-Object -Maximum).Maximum
-    Check 'H' 'typing in the other notebook during the flood: p95 within twice the idle p95 (M-08, UI Automation polling)' ($p95 -le (2 * [Math]::Max($idleP95, 1))) "during: p50 $([Math]::Round($p50)) ms, p95 $([Math]::Round($p95)) ms, max $([Math]::Round($max)) ms, n=$($during.Count); idle: p50 $([Math]::Round($idleP50)) ms, p95 $([Math]::Round($idleP95)) ms"
+  Log "probe samples during the flood: $(if ($busyProbe) { $busyProbe.ms.Count }) in the first $([Math]::Round($probeSeconds, 1)) s; UI Automation samples: $($during.Count)"
+  if ($busyProbe -and $idleProbe -and $busyProbe.ms.Count -ge 10 -and $idleProbe.ms.Count -ge 10) {
+    $idleP95Probe = Percentile $idleProbe.ms 0.95
+    $busyP95Probe = Percentile $busyProbe.ms 0.95
+    Check 'H' 'typing in the other notebook during the flood: p95 within twice the idle p95 (M-08, screen probe)' ($busyP95Probe -le 2 * $idleP95Probe) "during: $(Summary $busyProbe.ms), $($busyProbe.lost) lost; idle: $(Summary $idleProbe.ms), $($idleProbe.lost) lost; ratio $([Math]::Round($busyP95Probe / [Math]::Max($idleP95Probe, 0.1), 2))"
   } else {
-    Check 'H' 'typing in the other notebook during the flood was sampled' $false "only $($during.Count) samples: the flood was over too soon"
+    Check 'H' 'typing in the other notebook during the flood was sampled with the screen probe' $false "idle $(if ($idleProbe) { $idleProbe.ms.Count }), during $(if ($busyProbe) { $busyProbe.ms.Count }) samples"
+  }
+  if ($during.Count -ge 5) {
+    Log "typing during the flood, UI Automation polling (its calls load the window): during $(Summary $during); idle $(Summary $idle)"
   }
   $daemonGrowth = [int](($peakDaemon - $baselineDaemon) / 1MB)
   Check 'H' 'the daemon stays within its memory model (peak working set grew by less than 128 MiB)' ($daemonGrowth -lt 128) "daemon $([int]($baselineDaemon / 1MB)) -> peak $([int]($peakDaemon / 1MB)) MiB; window $([int]($baselineGui / 1MB)) -> peak $([int]($peakGui / 1MB)) MiB"
   Shot 'h-2-flood-done'
 
-  # Afterwards: the cell is collapsed with head and tail.
-  [void](FocusEditor $floodPane)
-  $p = PaneById $floodPane
+  # The finished cell follows the end: its last line is shown.
   $cell = if ($done) { $done.Cell }
-  $collapsed = if ($cell) { WaitFor { $e = Within (PaneById $floodPane).Element "console.cell.$cell.collapsed"; if ($e) { $e } } 30 }
-  Check 'H' 'the finished cell is collapsed: a notice says how many lines are hidden' ($null -ne $collapsed) "$(if ($collapsed) { $collapsed.Current.Name })"
-  $parts = @()
-  if ($cell) {
-    foreach ($element in (Matching (PaneById $floodPane).Element "^console\.cell\.$cell\.output\.\d+$")) { $parts += (ValueOf $element) }
+  function OutputText {
+    $parts = @()
+    if ($cell) {
+      foreach ($element in (Matching (PaneById $floodPane).Element "^console\.cell\.$cell\.output\.\d+$")) { $parts += (ValueOf $element) }
+    }
+    return ($parts -join "`n")
   }
-  $text = ($parts -join "`n")
-  Check 'H' 'its tail is shown: the last line is there' ($text -match 'flood-done') "$($parts.Count) output parts, $($text.Length) characters"
+  $tail = WaitFor { $t = OutputText; if ($t -match 'flood-done') { $t } } 20
+  Check 'H' 'the finished cell shows its end: the last line is there' ($null -ne $tail) "$(if ($tail) { $tail.Length } else { 0 }) characters of output text"
+
+  # Ctrl+Home: the start of the cell, with its collapsed head and the notices (spec §3.4, §10.3).
+  [void](FocusEditor $floodPane)
+  Keys '^{HOME}'
+  $collapsed = if ($cell) { WaitFor { $e = Within (PaneById $floodPane).Element "console.cell.$cell.collapsed"; if ($e) { $e } } 10 }
+  if ($null -eq $collapsed) {
+    # Further down the head: three notches of the wheel over the pane.
+    $p = (PaneById $floodPane).Element.Current.BoundingRectangle
+    [void][M203.Native]::SetCursorPos([int]($p.X + $p.Width / 2), [int]($p.Y + $p.Height / 2))
+    for ($i = 0; $i -lt 3; $i++) { [M203.Native]::mouse_event(0x0800, 0, 0, [uint32]4294967176, [System.UIntPtr]::Zero); Start-Sleep -Milliseconds 200 }
+    $collapsed = if ($cell) { WaitFor { $e = Within (PaneById $floodPane).Element "console.cell.$cell.collapsed"; if ($e) { $e } } 10 }
+  }
+  Check 'H' 'Ctrl+Home: the collapsed cell says how many lines are hidden' ($null -ne $collapsed) "$(if ($collapsed) { $collapsed.Current.Name })"
+  $text = OutputText
   if ($FloodMb -gt 500) {
-    Check 'H' 'earlier output beyond the surface budget shows "earlier output removed"' ($text -match 'earlier output removed') "$($text.Length) characters of output text"
+    Check 'H' 'and shows "earlier output removed" above its head (surface budget)' ($text -match 'earlier output removed') "$($text.Length) characters of output text"
   } else {
     Log "flood of $FloodMb MB is under the surface budget (500 MB): no earlier output removed is expected"
   }
-  $head = @($parts | Where-Object { $_ -match '^flood \d{11} ' } | Select-Object -First 1)
-  Check 'H' 'its head is shown: the first kept lines' ($head.Count -eq 1) "$(if ($head.Count) { ([string]$head[0]).Substring(0, [Math]::Min(60, ([string]$head[0]).Length)) })"
+  $head = @(($text -split "`n") | Where-Object { $_ -match '^flood \d{11} ' } | Select-Object -First 1)
+  Check 'H' 'and its head: the first kept lines' ($head.Count -eq 1) "$(if ($head.Count) { ([string]$head[0]).Substring(0, [Math]::Min(60, ([string]$head[0]).Length)) })"
   Shot 'h-3-collapsed'
 
-  # Search finds a line near the end, in output the window never loaded.
+  # Ctrl+End: the end of the cell again, where the pane follows output.
+  Keys '^{END}'
+  $end = WaitFor { $t = OutputText; if ($t -match 'flood-done') { $t } } 10
+  Check 'H' 'Ctrl+End: the end of the cell again' ($null -ne $end)
+
+  # Search from the end finds a line near the end, in output the window never loaded.
   Keys '^f'
   $field = WaitFor { Within (Within (PaneById $floodPane).Element 'console.pane.find') 'console.input-editor' } 10
   Check 'H' 'Ctrl+F opens the find bar' ($null -ne $field)
+  $searchStart = Get-Date
   TypeText 'needle-near-the-end'
   $status = WaitFor {
     $s = Within (PaneById $floodPane).Element 'console.pane.find.status'
-    if ($s -and $s.Current.Name -match '^1 of 1( so far)?:?') { $s.Current.Name }
+    if ($s -and $s.Current.Name -match '^1 of 1( so far)?(, paused)?:?') { $s.Current.Name }
   } 120
-  Check 'H' 'search finds the line near the end' ($null -ne $status) "$(if ($status) { $status } else { (Within (PaneById $floodPane).Element 'console.pane.find.status').Current.Name })"
-  Keys '{ENTER}'
+  $searchSeconds = ((Get-Date) - $searchStart).TotalSeconds
+  Check 'H' 'search finds the line near the end' ($null -ne $status) "$(if ($status) { $status } else { (Within (PaneById $floodPane).Element 'console.pane.find.status').Current.Name }); $([Math]::Round($searchSeconds, 1)) s after the text was typed"
   Start-Sleep -Seconds 2
   $shown = ''
   foreach ($element in (Matching (PaneById $floodPane).Element "^console\.cell\.$cell\.output\.\d+$")) { $shown += (ValueOf $element) + "`n" }

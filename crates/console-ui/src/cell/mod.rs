@@ -51,7 +51,8 @@ pub use notice::{
 };
 pub use status::{
     ColorRole, RUNNING_STEPS, StatusIcon, StatusPresentation, format_count, format_duration,
-    format_lines, format_running_time, running_glyph, spoken_duration, status_presentation,
+    format_lines, format_number, format_running_time, running_glyph, spoken_duration,
+    status_presentation,
 };
 pub use text::{
     CLUSTER_CUT_MARK, DisplayCommand, MAX_CLUSTER_CODE_POINTS, MAX_LABEL_BYTES, MAX_LINE_BYTES,

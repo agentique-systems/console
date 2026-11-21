@@ -140,8 +140,9 @@ pub fn commands() -> Vec<Command> {
     use Scope::{Controls, Live, Pane, Regions, Window};
     use notebook::{
         CloseFind, CopyLastCommand, CopyLastOutput, FindInCell, FindNext, FindPrevious,
-        FocusEditor, FocusRunningProgram, InterruptRun, OpenFind, RunLastAgain, SendEscape,
-        SendNextKey, ToggleFindCase, ToggleLastOutput,
+        FocusEditor, FocusRunningProgram, GoToCellEnd, GoToCellStart, GoToNotebookEnd,
+        GoToNotebookStart, InterruptRun, OpenFind, RunLastAgain, SendEscape, SendNextKey,
+        ToggleFindCase, ToggleLastOutput,
     };
     use workbench::{
         AnswerClipboardQuestion, ClosePane, CloseView, DeleteNotebook, DeleteWorkspace, EndKernel,
@@ -521,6 +522,40 @@ pub fn commands() -> Vec<Command> {
             &[],
             &[],
         ),
+        // Moving through the notebook (spec §8.2). In the input editor Ctrl+Home and Ctrl+End
+        // move to the start and end of its text first, and go on to these once there.
+        command(
+            GoToCellStart,
+            "Go to the start of the cell",
+            "Scrolls to the start of the cell at the top of the pane, again to the one before",
+            Pane,
+            &["ctrl-home"],
+            &["cmd-up"],
+        ),
+        command(
+            GoToCellEnd,
+            "Go to the end of the cell",
+            "Scrolls to the end of the cell at the top of the pane, again to the next one",
+            Pane,
+            &["ctrl-end"],
+            &["cmd-down"],
+        ),
+        command(
+            GoToNotebookStart,
+            "Go to the start of the notebook",
+            "Scrolls to the notebook's first cell",
+            Pane,
+            &[],
+            &[],
+        ),
+        command(
+            GoToNotebookEnd,
+            "Go to the end of the notebook",
+            "Scrolls to the end and follows new output",
+            Pane,
+            &[],
+            &[],
+        ),
         // Find (spec §3.8).
         command(
             OpenFind,
@@ -741,6 +776,10 @@ mod tests {
             "notebook::CopyLastCommand",
             "notebook::CopyLastOutput",
             "notebook::ToggleLastOutput",
+            "notebook::GoToCellStart",
+            "notebook::GoToCellEnd",
+            "notebook::GoToNotebookStart",
+            "notebook::GoToNotebookEnd",
             "live_input::Paste",
         ] {
             assert!(names.contains(name), "{name} is not in the registry");

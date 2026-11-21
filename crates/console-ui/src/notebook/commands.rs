@@ -35,6 +35,16 @@ actions!(
         CopyLastOutput,
         /// Collapses or expands the output of the notebook's last command.
         ToggleLastOutput,
+        /// Scrolls to the start of the cell at the top of the pane, or of the cell before it
+        /// when the pane shows that one from its start (spec §8.2).
+        GoToCellStart,
+        /// Scrolls to the end of the cell at the top of the pane, or of the next cell whose end
+        /// is below the pane (spec §8.2); at the end of the notebook the pane follows output.
+        GoToCellEnd,
+        /// Scrolls to the start of the notebook.
+        GoToNotebookStart,
+        /// Scrolls to the end of the notebook and follows output (spec §8.2 "Follow mode").
+        GoToNotebookEnd,
     ]
 );
 

@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
+use console_client::find::{Direction, Origin};
 use console_document_view::{
     DocumentView, Layout, OutputRow, ScrollAnchor, ViewConfig, ViewportId,
 };
@@ -41,7 +42,7 @@ use console_domain::kernel::{KernelLevel, KernelSessionInfo};
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::run::{Run, RunStatus};
 use console_domain::screen::{Screen, ScreenUpdate};
-use console_domain::search::SearchMatch;
+use console_domain::search::{SearchMatch, SearchPosition, SearchScope};
 use console_domain::workspace::ScrollAnchor as PaneAnchor;
 
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
@@ -769,6 +770,44 @@ impl NotebookModel {
         self.view.scroll_to_end(self.viewport);
     }
 
+    /// Scrolls to the start of the notebook; the pane no longer follows output.
+    pub fn go_to_notebook_start(&mut self) {
+        self.view.scroll_to_offset(self.viewport, 0);
+    }
+
+    /// Scrolls so that the cell at the top of the pane starts at the top, or, when it already
+    /// does, the cell before it (Ctrl+Home, spec §8.2). Follow mode ends unless this is the end.
+    pub fn go_to_cell_start(&mut self) {
+        let index = self.view.index();
+        let Some(viewport) = self.view.viewport(self.viewport) else { return };
+        let Some(hit) = index.cell_at(viewport.top(index)) else { return };
+        let target = if hit.offset_in_cell > 0 {
+            hit.top
+        } else {
+            hit.index.checked_sub(1).and_then(|before| index.get(before)).map_or(0, |cell| cell.top)
+        };
+        self.view.scroll_to_offset(self.viewport, target);
+    }
+
+    /// Scrolls so that the end of the cell at the top of the pane is at the bottom, or, when it
+    /// is above the bottom already, the end of the next cell that ends below it (Ctrl+End, spec
+    /// §8.2). At the end of the notebook the pane follows output again.
+    pub fn go_to_cell_end(&mut self) {
+        let index = self.view.index();
+        let Some(viewport) = self.view.viewport(self.viewport) else { return };
+        let (top, height) = (viewport.top(index), viewport.height);
+        let Some(hit) = index.cell_at(top) else { return };
+        let bottom = top.saturating_add(height);
+        let end = index
+            .iter_from(hit.index)
+            .map(|cell| cell.top.saturating_add(cell.height))
+            .find(|end| *end > bottom);
+        match end {
+            Some(end) => self.view.scroll_to_offset(self.viewport, end.saturating_sub(height)),
+            None => self.view.scroll_to_end(self.viewport),
+        }
+    }
+
     /// The place of `cell` in the document, from 0; `None` when the document does not hold
     /// it. Find visits matches in this order (spec §3.8).
     #[must_use]
@@ -847,6 +886,49 @@ impl NotebookModel {
             .saturating_sub(REVEAL_CONTEXT_ROWS.saturating_mul(row));
         self.view.scroll_to_offset(self.viewport, target);
         true
+    }
+
+    /// Where a find in `scope` starts, and which way it searches first (spec §3.8): in a pane
+    /// that follows output, at the end of the scope's last output, backward, so a line near
+    /// the end of a long output is found at once; otherwise at the line at the top of the
+    /// pane, forward (at the start of the cell's output for a cell that is not at the top).
+    /// `None` when there is no such output: the find starts at the start of its scope.
+    #[must_use]
+    pub fn find_origin(&self, scope: SearchScope) -> Option<(Origin, Direction)> {
+        let document = self.view.document()?;
+        let output = |cell: CellId| self.output_of(cell).map(|(source, size)| (cell, source, size));
+        let origin = |cell: CellId, source: OutputSource, line: u64, size: OutputSize| Origin {
+            cell,
+            at: SearchPosition { source, line, offset: 0 },
+            lines: size.lines,
+        };
+        // The cell at the top edge of the pane and how far into it the edge is.
+        let index = self.view.index();
+        let top = self
+            .view
+            .viewport(self.viewport)
+            .filter(|viewport| !viewport.follow_output)
+            .and_then(|viewport| index.cell_at(viewport.top(index)));
+        let Some(top) = top else {
+            let (cell, source, size) = match scope {
+                SearchScope::Cell(cell) => output(cell)?,
+                SearchScope::Surface(_) => {
+                    document.cells().iter().rev().find_map(|cell| output(cell.id))?
+                }
+            };
+            return Some((origin(cell, source, size.lines, size), Direction::Backward));
+        };
+        if let SearchScope::Cell(cell) = scope
+            && cell != top.id
+        {
+            let (cell, source, size) = output(cell)?;
+            return Some((origin(cell, source, 0, size), Direction::Forward));
+        }
+        let (_, _, size) = output(top.id)?;
+        let below_chrome = top.offset_in_cell.saturating_sub(self.chrome_of(top.id));
+        let output_row = below_chrome / self.geometry.row_height.max(1);
+        let (source, line) = self.view.line_at_row(top.id, output_row)?;
+        Some((origin(top.id, source, line, size), Direction::Forward))
     }
 
     /// Whether the pane follows new output (spec §8.2 "Follow mode").

@@ -7,7 +7,8 @@
 //! from its deltas, as `benchmarks/tests/flood.rs` times M-08. Each phase starts a fresh daemon
 //! and floods once, for at most [`PHASE_LIMIT`]; what differs is who else is connected:
 //!
-//! * `headless`: nobody (the M-08 setup); run first and last, so a drift of the machine shows;
+//! * `headless`: nobody (the M-08 setup); run first, between, and last, so a drift of the
+//!   machine shows;
 //! * `window`: a stand-in for a window's pane that follows the flood (below);
 //! * `fetch-only` and `screens-only`: the stand-in without its live-screen subscription, and
 //!   without its fetches, to tell the two apart;
@@ -27,13 +28,20 @@
 //!
 //! What it reports per phase (`MEASURE` lines): MB/s of the kernel's bytes from the run's first
 //! growth to its end (or to the phase limit) as the observer saw it, per quarter of the lines
-//! it got through; the daemon's CPU time and peak working set; the stand-in's frames, fetches
-//! (with their latency), deltas, screen updates, and new subscriptions; the daemon's warnings.
-//! It fails when a phase with a client ingests more than [`ALLOWED_COST`] slower than the
-//! headless phases, or when a phase did not finish.
+//! it got through, and without the gaps longer than [`STALL`] (commits waiting for the disk);
+//! the daemon's CPU time and peak working set; the stand-in's frames, fetches (with their
+//! latency), deltas, screen updates, and new subscriptions; the daemon's warnings. It fails
+//! when a phase with a client ingests, without stalls, more than [`ALLOWED_COST`] slower than
+//! the median headless phase, or when a phase did not finish.
+//!
+//! **The disk.** A builder's volume is restored from its image lazily, and a commit then waits
+//! up to seconds for its chunk files: that drowns what a client costs. Where the platform has a
+//! file system in memory ([`MEMORY_DIR`], Linux) the phases' stores go there; on Windows the
+//! rate without stalls is the comparison.
 //!
 //! Run it on purpose only (it floods 1 GB per phase; session hosts start detached, so
-//! `--direct-nextest` on Windows), on the M-08 reference builder:
+//! `--direct-nextest` on Windows), on the M-08 reference builder (`--os linux-arm64` and
+//! `--instance-type c7g.4xlarge` on Linux):
 //!
 //! ```text
 //! xtask remote run --os windows --exclusive --instance-type c7i.2xlarge --direct-nextest \
@@ -217,7 +225,10 @@ impl Company {
     }
 }
 
+/// Headless first, between, and last, so that a drift of the machine shows.
 const PHASES: &[Company] = &[
+    Company::Headless,
+    Company::Window { fetch: true, screens: true },
     Company::Headless,
     Company::Window { fetch: true, screens: true },
     Company::Window { fetch: true, screens: false },
@@ -225,6 +236,15 @@ const PHASES: &[Company] = &[
     Company::Unread,
     Company::Headless,
 ];
+
+/// A gap between two growths of the run longer than this is a stall of the disk (a commit
+/// waiting for its chunk files to be flushed) and is left out of [`Phase::steady`].
+const STALL: Duration = Duration::from_millis(250);
+
+/// Where the stores of the phases go where the platform has a file system in memory: the disk's
+/// latency (a volume restored lazily from its image stalls commits for up to seconds) would
+/// drown what a client costs.
+const MEMORY_DIR: &str = "/dev/shm";
 
 /// The directory Cargo puts the profile's executables in (`consoled`, `console-host`).
 fn profile_dir() -> anyhow::Result<PathBuf> {
@@ -262,16 +282,29 @@ fn install_pinned_conpty() -> anyhow::Result<()> {
 
 fn a_window_costs_a_flood_nothing() -> anyhow::Result<()> {
     install_pinned_conpty()?;
+    let memory = std::path::Path::new(MEMORY_DIR).is_dir();
+    if memory {
+        // SAFETY: this runs on the scenario's thread before it starts any thread or process of
+        // its own; no other thread reads the environment meanwhile.
+        unsafe { std::env::set_var("TMPDIR", MEMORY_DIR) };
+    }
+    println!(
+        "MEASURE stores in {}",
+        if memory { MEMORY_DIR } else { "the system's temporary directory (on disk)" }
+    );
     let mut measured = Vec::new();
     for company in PHASES {
         let phase = phase(*company).with_context(|| format!("phase {}", company.name()))?;
         phase.print();
         measured.push(phase);
     }
-    let headless: Vec<f64> =
-        measured.iter().filter(|m| m.company == Company::Headless).map(|m| m.rate).collect();
-    let reference = headless.iter().sum::<f64>() / headless.len().max(1) as f64;
-    println!("MEASURE headless reference {reference:.1} MB/s (mean of {headless:.1?})");
+    let mut headless: Vec<f64> =
+        measured.iter().filter(|m| m.company == Company::Headless).map(|m| m.steady).collect();
+    headless.sort_by(f64::total_cmp);
+    let reference = headless.get(headless.len() / 2).copied().unwrap_or(0.0);
+    println!(
+        "MEASURE headless reference {reference:.1} MB/s without stalls (median of {headless:.1?})"
+    );
     let mut problems = Vec::new();
     for phase in &measured {
         if !phase.complete {
@@ -281,12 +314,14 @@ fn a_window_costs_a_flood_nothing() -> anyhow::Result<()> {
         if phase.company == Company::Headless {
             continue;
         }
-        let cost = 1.0 - phase.rate / reference;
+        let cost = 1.0 - phase.steady / reference;
         let met = cost <= ALLOWED_COST;
         println!(
-            "TARGET {}: {}: {:.1} MB/s, {:+.1} % against headless (allowed: {:.0} % slower)",
+            "TARGET {}: {}: {:.1} MB/s without stalls ({:.1} with), {:+.1} % against headless \
+             (allowed: {:.0} % slower)",
             if met { "met" } else { "NOT met" },
             phase.name(),
+            phase.steady,
             phase.rate,
             -cost * 100.0,
             ALLOWED_COST * 100.0
@@ -309,6 +344,10 @@ struct Phase {
     complete: bool,
     /// MB/s from the first growth to the end (or the phase limit).
     rate: f64,
+    /// The same without the gaps longer than [`STALL`] between growths.
+    steady: f64,
+    /// Those gaps, together.
+    stalled: Duration,
     quarters: Vec<f64>,
     lines: u64,
     first_kept: u64,
@@ -326,11 +365,14 @@ impl Phase {
 
     fn print(&self) {
         println!(
-            "MEASURE {}: {:.1} MB/s (quarters {:.1?}), {} lines (first kept {}), complete {}; \
-             daemon CPU {:.1} s, working set {} MiB before, {} MiB peak",
+            "MEASURE {}: {:.1} MB/s (quarters {:.1?}), {:.1} MB/s without {:.1} s of stalls, {} \
+             lines (first kept {}), complete {}; daemon CPU {:.1} s, working set {} MiB before, \
+             {} MiB peak",
             self.name(),
             self.rate,
             self.quarters,
+            self.steady,
+            self.stalled.as_secs_f64(),
             self.lines,
             self.first_kept,
             self.complete,
@@ -447,6 +489,7 @@ fn run_phase(
     ensure!(complete || status.is_finished(), "the flood run is {status:?}");
     let lines = size.lines;
     let (rate, quarters) = watch.rates();
+    let (steady, stalled) = watch.steady_rate();
     drop(watch);
     drop(observer);
     harness.stop()?;
@@ -454,6 +497,8 @@ fn run_phase(
         company,
         complete,
         rate,
+        steady,
+        stalled,
         quarters,
         lines,
         first_kept: size.first_line,
@@ -529,6 +574,28 @@ impl Watch {
             self.receive(SAMPLE_EVERY)?;
         }
         Ok(())
+    }
+
+    /// MB/s of the kernel's bytes from the first growth seen to the last line counted, with the
+    /// gaps between growths longer than [`STALL`] left out, and those gaps together.
+    fn steady_rate(&self) -> (f64, Duration) {
+        let mut busy = Duration::ZERO;
+        let mut stalled = Duration::ZERO;
+        for pair in self.progress.windows(2) {
+            let gap = pair[1].0 - pair[0].0;
+            if gap > STALL {
+                stalled += gap;
+            } else {
+                busy += gap;
+            }
+        }
+        let lines = match (self.progress.first(), self.progress.last()) {
+            (Some(first), Some(last)) => last.1 - first.1,
+            _ => 0,
+        };
+        let seconds = busy.as_secs_f64();
+        let rate = if seconds <= 0.0 { 0.0 } else { (lines * LINE_BYTES) as f64 / MB / seconds };
+        (rate, stalled)
     }
 
     /// MB/s of the kernel's bytes from the first growth seen to the last line counted, overall
