@@ -39,14 +39,14 @@ shared `xtask.exe`.
 | Command | Does |
 |---|---|
 | `remote setup` | Creates or verifies the bucket, the IAM role, instance profile, and agent policy, the security group, the log group (and the region's default VPC if it has none). A second run prints `setup: nothing changed`. |
-| `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--desktop] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--exclusive [--instance-type <type>]] [--scratch-volume <GiB>] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`; with `--desktop` also `screenshots/*.png`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below); with `--desktop` it runs in the standard user's desktop session on a Windows desktop builder (see "Desktop builders"). |
+| `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--desktop [--sway] [--gpu]] [--user-manager] [--wsl [--bare-metal]] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--exclusive [--instance-type <type>]] [--scratch-volume <GiB>] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`; with `--desktop` also `screenshots/*.png`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below); with `--desktop` it runs in a desktop: the standard user's session on a Windows desktop builder, or an X server in memory (`--sway`: a headless sway) on Linux (see "Desktop builders"); `--user-manager` gives the Linux build user a systemd user manager; `--wsl` runs on a Windows builder with WSL2 (see "WSL builders"); `--gpu` runs a Windows desktop run on an NVIDIA GPU (see "GPU builders"). |
 | `remote fresh [--wp <id>] [--from <step>] [--until <step>] [--keep] [--instance <id>]` | The M0 fresh-machine check: the README's steps on a new Windows Server from the base image (see "Fresh machine"). Exits with the first failing step's status. |
 | `remote try [--wp <id>] [--timeout <min>]` | A trial build for the developer's PC: a Windows release build of `console`, `consoled`, and `console-host` from `HEAD` on a builder of its own, without the compiler cache, packaged and downloaded to `%LOCALAPPDATA%\console-dev\try\<run>\` with every file checked against the list SSM reports from that builder (see "Trial builds"). Runs nothing locally; exits with the build's status. |
 | `remote launch --os <os> [--lifetime <min>] [--wait]` | Starts an idle builder: pre-warm a Windows builder before a session, or test the self-destruct with a short lifetime (10 to 180 minutes). |
-| `remote status` | Every live resource tagged `Project=console`: instances (with their kind, `windows+desktop` for a desktop builder, and the runs holding them, or `unknown` when the leases cannot be read), volumes, spot requests, images (one current per OS) and snapshots, bucket size, log group size, and the free infrastructure (default VPC, security group, IAM role with its policies, instance profile, agent policy); estimated cost; and the line `summary: running instances: N, unattached volumes: N, open spot requests: N`. |
+| `remote status` | Every live resource tagged `Project=console`: instances (with their kind: the OS, `+desktop` for a desktop builder, and `+nested`, `+metal`, or `+gpu` for their hardware, as in `windows+desktop+gpu`; their cost per hour, spot or on demand; and the runs holding them, or `unknown` when the leases cannot be read), volumes, spot requests, images (one current per OS and kind: `windows`, `windows-wsl`) and snapshots, bucket size, log group size, and the free infrastructure (default VPC, security group, IAM role with its policies, instance profile, agent policy); estimated cost; and the line `summary: running instances: N, unattached volumes: N, open spot requests: N`. |
 | `remote sweep [--dry-run] [--all]` | Terminates idle builders (a builder whose leases cannot be read counts as busy); with `--all` (the kill switch) every builder, without reading anything from S3. Then cancels open spot requests, deletes unattached volumes, images older than the current one per OS with their snapshots (except an image a live builder runs from), and orphan snapshots, and verifies and prints the three counts. Fails if anything billable is left. |
-| `remote ami build\|list\|prune --os <os>` | Bakes an image from the checkout's `HEAD` (pinned tools and libraries, see below; refused with uncommitted changes), lists images, deregisters older images and deletes their snapshots, except an image a live builder (another agent's, say) still runs from, which a later `prune` or `sweep` removes. `build` ends with `prune`: one current image per OS replaces the previous one. A bake's ID, and the name of its image (`console-<os>-<bake ID>`), is the time plus a random part, so two bakes started in the same second do not collide. |
-| `remote prices [--os <os>] [--gpui]` | The candidate table (spot price per vCPU-hour, memory floor) and the choice per OS. |
+| `remote ami build\|list\|prune --os <os> [--wsl]` | Bakes an image from the checkout's `HEAD` (pinned tools and libraries, see below; refused with uncommitted changes), lists images, deregisters older images and deletes their snapshots, except an image a live builder (another agent's, say) still runs from, which a later `prune` or `sweep` removes. `build` ends with `prune`: one current image per OS and kind replaces the previous one. `build --os windows --wsl` bakes the `windows-wsl` image (see "WSL builders"). A bake's ID, and the name of its image (`console-<os>[-wsl]-<bake ID>`), is the time plus a random part, so two bakes started in the same second do not collide. |
+| `remote prices [--os <os>] [--gpui] [--hardware <standard\|nested\|metal\|gpu>]` | The candidate table (spot price per vCPU-hour, memory floor) and the choice per OS, for standard builders or the given hardware. |
 | `remote cost` | Month-to-date spend of the budget and its share of the limit. |
 
 Examples:
@@ -61,6 +61,11 @@ cargo xtask remote run --os windows -- nextest run -p console-terminal
 cargo xtask remote run --os windows --gpui -- build -p console
 cargo xtask remote run --os windows --direct-nextest -- nextest run -p console-host
 cargo xtask remote run --os windows --desktop -- run -p console-ui --example grid_demo -- --mode idle --seconds 30
+cargo xtask remote run --os linux-arm64 --desktop -- test -p console --test linux_smoke -- --nocapture
+cargo xtask remote run --os linux-arm64 --desktop --sway -- test -p console --test linux_smoke -- --nocapture
+cargo xtask remote run --os linux-arm64 --user-manager -- nextest run -p console-platform
+cargo xtask remote run --os windows --wsl -- nextest run -p console-wsl
+cargo xtask remote run --os windows --desktop --gpu -- test -p console --test linux_smoke -- --nocapture
 ```
 
 **What every run finds.** The images carry the pinned libraries that `cargo xtask conpty` and
@@ -135,8 +140,8 @@ stores there.
   set for the same deadline: by the Linux user data (`shutdown -P +<minutes>`), and on Windows
   by the user data and the guard at every start (`shutdown /s /t <seconds>`; the guard cancels
   it before a shutdown of its own, since Windows refuses a second pending one).
-- **Sharing.** Linux builders, image bakes, and the builders of `--as-system` runs serve one run
-  and are terminated after it (`ConsoleReuse=no`). Windows builders are reused, one run at a
+- **Sharing.** Linux builders, image bakes, and the builders of `--as-system`, bare-metal, and
+  GPU runs serve one run and are terminated after it (`ConsoleReuse=no`). Windows builders are reused, one run at a
   time (`ConsoleReuse=serial`): a run takes the lease of an idle warm builder that runs the
   current image and has enough memory and lifetime left (`leases/<instance>/0` in the bucket,
   S3 conditional writes), or launches a new one. Older versions of the tool shared builders
@@ -160,7 +165,8 @@ stores there.
 - **Spot first.** The cheapest spot price per vCPU that meets the memory floor (Linux: 2 GiB per
   vCPU; Windows: 16 GiB, 32 GiB with `--gpui` or `--desktop`); up to six spot offers (cheapest first, one per
   type and zone, so usually the two cheapest types in every zone), then on-demand. Never GPU,
-  bare metal, Mac hosts, or more than 64 vCPUs. A run whose builder disappears (spot
+  bare metal, Mac hosts, or more than 64 vCPUs, except where a run asks for them explicitly
+  (`--gpu`, `--wsl --bare-metal`; see "WSL builders" and "GPU builders"). A run whose builder disappears (spot
   interruption) is retried once on a new instance. The shutdown of a reclaimed builder ends the
   build first (on Windows the task ends with result 0x00041306, "the job stopped without an exit
   code"), and SSM may deliver that failure before the instance is gone; the job therefore reads
@@ -309,6 +315,29 @@ compromised release could turn against the farm). Within that, the farm protects
   `ConsoleReuse=no` (no later run takes it) and terminated after it, so the only code that ever
   ran on it as `console-runner` is the trial's own (`trial_launch`, tested).
 
+- **Nested virtualization and WSL (`--wsl`).** A WSL builder's hypervisor is Hyper-V inside the
+  EC2 instance (AWS's Nitro hypervisor below it isolates the instance, as for every builder;
+  enabling nested virtualization is a launch option of the instance, not a grant to the guest).
+  The WSL VM runs under the WSL service (SYSTEM) on behalf of `console-runner`: what runs in the
+  distribution has `console-runner`'s rights on Windows (through `/mnt/c` and interop), no more.
+  Root inside the distribution is `console-runner`'s to take (`wsl -u root`), as on any PC: the
+  distribution is the user's, not a boundary. The distribution is imported by the user's own
+  task from the image's pinned root file system, which the user cannot change (the developer
+  cache); SYSTEM never starts WSL. With nested virtualization on, Windows turns Credential Guard
+  and VSM off; no builder holds a credential they would protect (no domain, and the only stored
+  password is the desktop builder's auto-logon secret, which LSA keeps as before).
+- **GPU drivers' source.** A GPU builder installs NVIDIA's GRID driver from AWS's driver bucket
+  for EC2 (`ec2-windows-nvidia-drivers`), pinned by its S3 object version (which never changes)
+  in `pins.rs`. The builders' role cannot read that bucket; the run's client copies that exact
+  version (only while it has the pinned ETag) into the farm's bucket under `bundles/`, which
+  builders may read but not write, and the builder's user data checks its size and that it is
+  validly signed by NVIDIA (Authenticode) before SYSTEM installs it, before any run's code is
+  on the builder.
+- **The cost limits of costly hardware.** Bare-metal and GPU builders are launched only when a
+  run asks for them, serve that run alone, are terminated after it, and live only its timeout
+  plus 30 minutes. Bare-metal launches are capped at 240 minutes of builder lifetime per UTC
+  day, recorded under the launch lock; the budget guard and the builder limit apply as always.
+
 It does not protect:
 
 - **A trial build against its own builder.** The commit's own code and its dependencies'
@@ -388,6 +417,89 @@ standard user `console-runner` is logged on to the console session by Winlogon's
   kind (no RDP, no SSH, no inbound rule), the guard (3-hour lifetime, 20 minutes idle), spot
   first, terminated by `sweep`. No process of a desktop run outlives it (the logoff); what the
   user's profile starts at logon runs in each fresh session (see the threat model).
+- **The command's environment.** `CONSOLE_DESKTOP=windows`, and `CONSOLE_SCREENSHOTS` names the
+  screenshot directory, where a test may save named screenshots of its own.
+
+### Desktop builders (Linux, `--desktop`)
+
+A Linux builder serves one run, so its desktop is made by the run's job, as the standard user
+`runner`, and ends with it:
+
+- **The display.** An X server in memory (Xvfb, display `:99`, 1920×1080×24), or with `--sway` a
+  headless sway (Wayland; wlroots' headless backend with the pixman renderer; no Xwayland).
+  GPUI renders through Vulkan; the builders have no GPU, so the job points the Vulkan loader at
+  Mesa's software rasterizer lavapipe (`VK_ICD_FILENAMES`), and the job log names the device
+  (`llvmpipe`).
+- **D-Bus and AT-SPI.** The session runs in a D-Bus session of its own (`dbus-run-session`), and
+  the job switches the AT-SPI bus on (`org.a11y.Status.IsEnabled`), so a GPUI window exposes its
+  accessibility tree, as it does for Orca; `gdbus` reads it.
+- **Screenshots.** Every 5 seconds when the screen changed, at most 100 (ImageMagick's `import`,
+  or `grim` on sway), in `screenshots/` of the results; the command finds the directory in
+  `CONSOLE_SCREENSHOTS` and its desktop in `CONSOLE_DESKTOP` (`x11` or `sway`). Root only makes
+  the empty directory (`/var/console/runs/<run>.screenshots`) and gives it to `runner`; `runner`'s
+  own upload sends it.
+- **Input.** `xdotool` (XTEST) on X11, `wtype` on sway; IBus with Mozc (Japanese) is installed,
+  not started.
+- **User manager (`--user-manager`, with or without `--desktop`).** Root lets `runner` linger
+  (`loginctl enable-linger runner`), so logind starts its systemd user manager; the command gets
+  its runtime directory and session bus (`XDG_RUNTIME_DIR=/run/user/<uid>`,
+  `DBUS_SESSION_BUS_ADDRESS`), and with `--desktop` the desktop uses that bus. At the end of the
+  run the job turns lingering off and ends the user's session before its hygiene. It is a user
+  manager without a graphical login: evidence from it is labelled so.
+
+### WSL builders (Windows, `--wsl`)
+
+WSL2 needs a hypervisor. Since February 2026 EC2 offers nested virtualization on virtual
+instances of the 7i and 8i families (not on 6i, which the standard choice usually picks):
+
+- **The builder.** The cheapest Windows candidate whose type reports `nested-virtualization`
+  (`describe-instance-types`; in eu-north-1 c7i.2xlarge and m7i.2xlarge, and with `--desktop`'s
+  32 GiB floor m7i.2xlarge), launched with `CpuOptions.NestedVirtualization=enabled` (a dry-run
+  launch on 2026-11-21 confirmed that spot accepts it for c7i and m7i, and that EC2 refuses it
+  for c6i). Spot first, as every run; tagged `ConsoleHardware=nested`, so only WSL runs take it
+  warm, one at a time. There is no extra charge for nested virtualization.
+- **The image** `windows-wsl` (`remote ami build --os windows --wsl`, tag `ConsoleImage=wsl`):
+  the Windows image plus the features Microsoft-Windows-Subsystem-Linux and
+  VirtualMachinePlatform, the pinned WSL package (`pins::WSL`, MSI from Microsoft's GitHub
+  releases), and the pinned Ubuntu 24.04 root file system (Canonical's WSL image, checked
+  against Canonical's `SHA256SUMS`) in `C:\console-dev\wsl\` (read-only for the user). It is
+  baked on a nested-capable builder in two parts: the first installs everything and restarts the
+  instance (the features need it); the second checks that the features are on, that a
+  hypervisor runs, that `wsl.exe` is the pinned version and the root file system the pinned one,
+  then resets EC2Launch as every Windows bake does.
+- **Each run.** WSL distributions belong to a Windows user, so the run's own task, as
+  `console-runner` (batch logon, or the desktop session with `--desktop`), unregisters every
+  distribution an earlier run registered (deleting its disk), imports a fresh `Ubuntu` into the
+  run's directory, adds the default user `runner` (not root, no sudo; `/etc/wsl.conf`), logs `id`
+  and `uname -a` from it, and names it in `CONSOLE_WSL_DISTRO`; the run ends with `wsl --shutdown`.
+- **Bare metal (`--wsl --bare-metal`).** The fallback if WSL2 fails under nested virtualization:
+  c7i.metal-24xl or m7i.metal-24xl (96 vCPUs; about $4.9 an hour on spot and $8–9 on demand for
+  Windows in eu-north-1), from the same image. Never chosen otherwise. The builder serves the run
+  alone and lives its timeout plus 30 minutes; bare-metal launches may take at most 240 minutes
+  of builder lifetime per UTC day together (each launch is charged its whole lifetime when it is
+  made, in `leases/metal-<date>/` of the bucket, under the launch lock); a launch beyond that is
+  refused.
+- **The musl targets** of the WSL agent (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`)
+  are in every Windows image.
+
+### GPU builders (Windows, `--desktop --gpu`)
+
+For the frame-time measurements on real graphics hardware (M-02, M-03, M-06; the human approved
+about 3 hours in total):
+
+- **The builder.** A Windows desktop builder on g4dn.2xlarge, g5.2xlarge, or g6.2xlarge (NVIDIA
+  T4, A10G, L4; 8 vCPUs, 32 GiB), the cheapest on spot first (g4dn.2xlarge, about $0.45 an hour on
+  spot and $1.17 on demand in eu-north-1). Never chosen otherwise. It serves the run alone, is
+  terminated after it, and lives its timeout plus 30 minutes; the budget guard and the builder
+  limit apply. `remote status` shows its kind (`windows+desktop+gpu`) and its cost per hour.
+- **The driver.** NVIDIA's GRID driver for Windows Server 2025 from AWS's driver bucket for EC2,
+  pinned by object version in `pins::NVIDIA_GRID` (grid-20.2, 596.86). The run's client copies
+  that version into the farm's bucket (`bundles/nvidia/<version>/`, once every three days); the
+  builder's user data downloads it, checks its size and NVIDIA's Authenticode signature,
+  installs it silently, turns GRID's license page off (AWS licenses GRID on EC2), and switches the
+  Microsoft Basic Display Adapter off, so that the GPU is the desktop's adapter (GPUI renders on
+  the first DXGI adapter and logs it: `Using GPU: …`); the desktop setup's restart then starts
+  the driver. A failure fails the desktop probe with the reason.
 
 ### Trial builds (Windows, `remote try`)
 
@@ -493,8 +605,9 @@ The instance profile `console-builder-<region>` carries two policies, nothing el
 
 | OS | Base | Baked in |
 |---|---|---|
-| `linux-arm64`, `linux-x64` | Ubuntu 24.04 LTS (Canonical's SSM parameter) | build-essential, pkg-config, git, bash, zsh, fish, musl-tools, the cross C compiler for the other architecture (configured as its linker), GPUI's build dependencies (fontconfig, FreeType, Wayland, xkbcommon with X11, X11/XCB, the Vulkan loader and headers), AWS CLI, Rust from `rust-toolchain.toml` with its components and the §13.5 Linux and toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; libghostty-vt for `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` in `/opt/console-dev`; user `runner`; the guard |
-| `windows` | Latest Windows Server 2025 base (`ami-windows-latest`), SSM preinstalled | AWS CLI, Git for Windows (Git Bash), PowerShell 7, Neovim and Python 3 on the machine Path (the programs of Scenarios D and E; Git Bash is that of F and G), Visual Studio Build Tools (MSVC x64 and ARM64, Windows 11 SDK), Rust with `aarch64-pc-windows-msvc` and the toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; the pinned ConPTY pair and libghostty-vt for `x86_64-pc-windows-msvc` in `C:\console-dev`; user `console-runner` with the input methods and desktop settings above; the guard; the hydration task |
+| `linux-arm64`, `linux-x64` | Ubuntu 24.04 LTS (Canonical's SSM parameter) | build-essential, pkg-config, git, bash, zsh, fish, musl-tools, the cross C compiler for the other architecture (configured as its linker), GPUI's build dependencies (fontconfig, FreeType, Wayland, xkbcommon with X11, X11/XCB, the Vulkan loader and headers), the desktop runs' packages (Xvfb, x11-utils, xdotool, ImageMagick, sway, wtype, grim, Mesa's Vulkan drivers with lavapipe, vulkan-tools, dbus with the user session bus, at-spi2-core, gdbus, IBus with Mozc, Noto CJK and colour emoji fonts), Neovim and Python 3 (Scenarios D and E), PowerShell 7 (pinned release archive, `/opt/microsoft/powershell/7`, `pwsh` on the PATH), AWS CLI, Rust from `rust-toolchain.toml` with its components and the §13.5 Linux and toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; libghostty-vt for `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` in `/opt/console-dev`; user `runner`; the guard. The bake fails unless lavapipe is a Vulkan device. |
+| `windows` | Latest Windows Server 2025 base (`ami-windows-latest`), SSM preinstalled | AWS CLI, Git for Windows (Git Bash), PowerShell 7, Neovim and Python 3 on the machine Path (the programs of Scenarios D and E; Git Bash is that of F and G), Visual Studio Build Tools (MSVC x64 and ARM64, Windows 11 SDK), Rust with `aarch64-pc-windows-msvc`, the musl targets of the WSL agent, and the toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; the pinned ConPTY pair and libghostty-vt for `x86_64-pc-windows-msvc` in `C:\console-dev`; user `console-runner` with the input methods and desktop settings above; the guard; the hydration task |
+| `windows-wsl` (`--wsl`) | The same | Everything of `windows`, plus the WSL features, the pinned WSL package, and the pinned Ubuntu 24.04 root file system (see "WSL builders") |
 
 Every downloaded tool is pinned by version and SHA-256 in `xtask/src/remote/pins.rs`; a
 mismatch fails the bake. To update a tool, change its version, URL, and hash there and rebake.
@@ -581,7 +694,8 @@ in the console's VPC page ("Delete VPC" removes its subnets and internet gateway
   target an image does not carry fails on a builder.
 - Linux GPUI crates build natively on the Linux images; a cross check of them for the other
   Linux architecture needs that architecture's GPUI libraries, which the images do not carry.
-- Costs printed by `status` are estimates (on-demand prices are not queried).
+- Costs printed by `status` are estimates (spot prices now; on-demand prices from the Price
+  List API, without the public IPv4 address's share of free tier or discounts).
 
 ## Reference builders and `cargo xtask bench`
 

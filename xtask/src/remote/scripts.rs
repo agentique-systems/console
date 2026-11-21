@@ -191,6 +191,49 @@
 //! screenshot of the desktop every [`SCREENSHOT_EVERY_SECS`] seconds when it changed, at most
 //! [`SCREENSHOT_MAX`], in `screenshots/` of the results.
 //!
+//! # Desktop builders (Linux)
+//!
+//! A Linux builder serves one run, so its desktop is made by the job, not by user data
+//! ([`SH_DESKTOP`], [`SH_DESKTOP_SESSION`]): as `runner`, in a D-Bus session of the run's own
+//! (`dbus-run-session`), an X server in memory (Xvfb, display [`LINUX_X_DISPLAY`]) or with
+//! `--sway` a headless sway (pixman renderer, no Xwayland), Mesa's software Vulkan (lavapipe)
+//! for GPUI's renderer (the image has no GPU), the AT-SPI bus switched on, and a screenshot every
+//! [`SCREENSHOT_EVERY_SECS`] seconds when the screen changed; then the command. Root makes only
+//! the empty screenshot directory and gives it to `runner`; `runner`'s collection uploads it.
+//! With `--user-manager` root lets `runner` linger ([`SH_USER_MANAGER`]): logind starts its
+//! systemd user manager, whose runtime directory and session bus the command (and a desktop)
+//! then use; the job ends both when the run ends. The image carries the displays, their input
+//! and screenshot tools, lavapipe, AT-SPI, IBus with Mozc, and CJK and emoji fonts
+//! ([`LINUX_DESKTOP_PACKAGES`]).
+//!
+//! # WSL builders (Windows)
+//!
+//! `remote run --wsl` runs on a Windows builder whose type supports nested virtualization,
+//! launched with it enabled (Hyper-V as the guest's hypervisor; Windows then turns off
+//! Credential Guard and VSM itself), from the `windows-wsl` image: the Windows image plus the
+//! WSL features ([`WSL_FEATURES`]), the pinned WSL package, and the pinned Ubuntu 24.04 root
+//! file system in the developer cache ([`WSL_ROOTFS`], read-only for the user). Its bake needs
+//! one restart for the features: the first part ends by requesting it ([`PS_WSL_RESTART`]), and
+//! after it [`bake_wsl_finish`] checks the features, the hypervisor, and the package and
+//! completes the image. Distributions are per Windows user, so each run's own task, as
+//! `console-runner`, unregisters what an earlier run registered and imports a fresh
+//! [`WSL_DISTRO`] into its run directory with a default user that is not root
+//! ([`PS_WSL_SETUP`]); the run ends with `wsl --shutdown`. Root inside the distribution is
+//! `console-runner`'s to take (`wsl -u root`), as on any developer's PC: the distribution is
+//! the user's, not a boundary. With `--bare-metal` the same image runs on a bare-metal type,
+//! which needs no nested virtualization.
+//!
+//! # GPU builders (Windows)
+//!
+//! `remote run --desktop --gpu` runs on a desktop builder with an NVIDIA GPU, which serves the
+//! run alone. Its user data installs the NVIDIA GRID driver before the desktop setup's restart
+//! ([`WINDOWS_GPU_SETUP`]): the run's client copies the pinned object version of AWS's driver
+//! bucket ([`pins::NVIDIA_GRID`]) into the farm's bucket under `bundles/` (which builders may
+//! read but not write; the builders' role cannot read AWS's bucket), and the builder downloads
+//! it with its role, checks its size and that NVIDIA's Authenticode signature is valid, installs
+//! it silently, and switches the basic display adapter off, so that GPUI (which renders on the
+//! first DXGI adapter) uses the GPU.
+//!
 //! # Self-destruct
 //!
 //! Every builder's shutdown behaviour is `terminate`, and its user data installs a guard that
@@ -336,6 +379,35 @@ pub const GPUI_LINUX_PACKAGES: &[&str] = &[
     "libvulkan1",
 ];
 
+/// What a Linux desktop run needs (see "Desktop builders"): the X server in memory and a
+/// headless Wayland compositor with their input and screenshot tools, Mesa's software Vulkan
+/// (lavapipe) and `vulkaninfo`, the D-Bus session and user manager buses with AT-SPI and its
+/// command-line client (`gdbus`), the IBus input method with Mozc (Japanese, Spike I), and fonts
+/// for CJK text and emoji.
+pub const LINUX_DESKTOP_PACKAGES: &[&str] = &[
+    "xvfb",
+    "x11-utils",
+    "xdotool",
+    "imagemagick",
+    "sway",
+    "wtype",
+    "grim",
+    "mesa-vulkan-drivers",
+    "vulkan-tools",
+    "dbus",
+    "dbus-user-session",
+    "at-spi2-core",
+    "libglib2.0-bin",
+    "ibus",
+    "ibus-mozc",
+    "fonts-noto-cjk",
+    "fonts-noto-color-emoji",
+];
+
+/// The programs of the acceptance scenarios on Linux (spec §18: Neovim for D, Python for E),
+/// and the library PowerShell (installed from its pinned release, not a package) needs.
+pub const LINUX_SCENARIO_PACKAGES: &[&str] = &["neovim", "python3", "libicu74"];
+
 /// The input methods and keyboard layouts in `console-runner`'s language list on the Windows
 /// image (Spike I, spec §19.2): (language tag, input method as Windows names it:
 /// `<LANGID>:<KLID>` for a layout, `<LANGID>:{TIP}{profile}` for an IME). English (US) comes
@@ -392,6 +464,8 @@ pub fn hydrate_trees() -> Vec<String> {
         r"C:\rust\cargo\bin",
         r"C:\Program Files\Git",
         r"C:\Program Files\Neovim",
+        // The windows-wsl image only (the bake leaves out a tree that does not exist).
+        r"C:\Program Files\WSL",
     ]
     .into_iter()
     .map(str::to_string)
@@ -411,6 +485,76 @@ pub const SCREENSHOT_EVERY_SECS: u32 = 5;
 
 /// The most screenshots one desktop job saves.
 pub const SCREENSHOT_MAX: u32 = 100;
+
+/// The desktop a run's command runs in (`remote run --desktop`). The command finds its kind in
+/// [`DESKTOP_VAR`] and the directory the screenshots go to in [`SCREENSHOTS_VAR`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Desktop {
+    /// Windows: the standard user's interactive session on a desktop builder.
+    Windows,
+    /// Linux: an X server in memory (Xvfb), in a D-Bus session of the run's own with the AT-SPI
+    /// bus switched on, rendered by Mesa's software Vulkan (lavapipe).
+    X11,
+    /// Linux: a headless sway (Wayland, pixman renderer), otherwise as [`Desktop::X11`].
+    Sway,
+}
+
+impl Desktop {
+    /// The value of [`DESKTOP_VAR`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Desktop::Windows => "windows",
+            Desktop::X11 => "x11",
+            Desktop::Sway => "sway",
+        }
+    }
+}
+
+/// The variable that tells a desktop run's command which desktop it runs in ([`Desktop::name`]);
+/// unset outside desktop runs. Tests that open windows run only where it is set.
+pub const DESKTOP_VAR: &str = "CONSOLE_DESKTOP";
+
+/// The variable that names the directory a desktop run's screenshots go to (`screenshots/` of
+/// the results); a command may save named screenshots there too.
+pub const SCREENSHOTS_VAR: &str = "CONSOLE_SCREENSHOTS";
+
+/// The X display of a Linux desktop run (the builder serves that run alone).
+pub const LINUX_X_DISPLAY: &str = ":99";
+
+/// The size of a Linux desktop run's screen.
+pub const LINUX_SCREEN: (u32, u32) = (1920, 1080);
+
+/// The WSL distribution a `--wsl` run imports for its standard user (Scenario P's "Ubuntu").
+pub const WSL_DISTRO: &str = "Ubuntu";
+
+/// The default user of [`WSL_DISTRO`]: not root, without sudo, like `runner` on Linux builders.
+pub const WSL_USER: &str = "runner";
+
+/// The variable that names [`WSL_DISTRO`] to a `--wsl` run's command.
+pub const WSL_DISTRO_VAR: &str = "CONSOLE_WSL_DISTRO";
+
+/// Where the `windows-wsl` image keeps the pinned Ubuntu root file system each `--wsl` run
+/// imports: in the developer cache, read-only for `console-runner`.
+pub const WSL_ROOTFS: &str = r"C:\console-dev\wsl\ubuntu-24.04-rootfs.tar.gz";
+
+/// `wsl.exe` of the pinned WSL package (`Program Files`: only SYSTEM, TrustedInstaller, and
+/// Administrators may change it).
+pub const WSL_EXE: &str = r"C:\Program Files\WSL\wsl.exe";
+
+/// The Windows features WSL2 needs; the `windows-wsl` bake enables them and restarts once.
+pub const WSL_FEATURES: &[&str] = &["Microsoft-Windows-Subsystem-Linux", "VirtualMachinePlatform"];
+
+/// Where a GPU builder's user data gets the NVIDIA driver (see "GPU builders" in the module
+/// documentation): the copy of [`pins::NVIDIA_GRID`] in the farm's bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuDriver<'a> {
+    /// `s3://<bucket>/bundles/…`.
+    pub url: &'a str,
+    /// The bucket's region.
+    pub region: &'a str,
+    /// The size in bytes the builder checks.
+    pub size: u64,
+}
 
 /// How long one desktop probe waits for the user's desktop session (seconds).
 const DESKTOP_PROBE_WAIT_SECS: u32 = 120;
@@ -477,7 +621,16 @@ impl Toolchain {
                     "aarch64-unknown-linux-musl",
                 ],
             ),
-            Os::Windows => ("x86_64-pc-windows-msvc", &["aarch64-pc-windows-msvc"]),
+            // The musl targets: the WSL agent, a static Linux binary the Windows session host
+            // installs into a distribution (spec §13.5, `apps/console-wsl-agent`).
+            Os::Windows => (
+                "x86_64-pc-windows-msvc",
+                &[
+                    "aarch64-pc-windows-msvc",
+                    "x86_64-unknown-linux-musl",
+                    "aarch64-unknown-linux-musl",
+                ],
+            ),
         };
         let mut targets: Vec<String> = Vec::new();
         for target in extra.iter().map(|t| t.to_string()).chain(self.targets.iter().cloned()) {
@@ -581,11 +734,23 @@ fn left_placeholder(script: &str) -> Option<String> {
 
 /// User data: installs the guard (see "Self-destruct" in the module documentation) and, for a
 /// Windows desktop builder (`desktop`), sets up the auto-logon and restarts once (see "Desktop
-/// builders"). It holds no instance-specific value, so an image baked from a builder carries a
-/// guard that is correct for every instance launched from it. Linux has no desktop builders.
-pub fn user_data(os: Os, desktop: bool) -> String {
+/// builders"); a GPU desktop builder (`gpu`) installs the NVIDIA driver before that restart (see
+/// "GPU builders"). The guard holds no instance-specific value, so an image baked from a
+/// builder carries a guard that is correct for every instance launched from it. A Linux
+/// builder's desktop is made by its job, not its user data.
+pub fn user_data(os: Os, desktop: bool, gpu: Option<&GpuDriver<'_>>) -> String {
     let desktop_setup = if desktop && os.is_windows() {
-        fill(WINDOWS_DESKTOP_SETUP, &[("NEW_PASSWORD", PS_NEW_PASSWORD.to_string())])
+        let driver = gpu.map_or_else(String::new, |driver| {
+            fill(
+                WINDOWS_GPU_SETUP,
+                &[
+                    ("DRIVER_URL", ps_quote(driver.url)),
+                    ("REGION", ps_quote(driver.region)),
+                    ("DRIVER_SIZE", driver.size.to_string()),
+                ],
+            )
+        });
+        driver + &fill(WINDOWS_DESKTOP_SETUP, &[("NEW_PASSWORD", PS_NEW_PASSWORD.to_string())])
     } else {
         String::new()
     };
@@ -690,9 +855,16 @@ pub struct Job<'a> {
     pub prepare: &'a [String],
     /// Run as root / SYSTEM instead of the builder's standard user.
     pub as_system: bool,
-    /// Windows: run in the standard user's desktop session (a desktop builder's interactive
-    /// task) and save screenshots of the desktop.
-    pub desktop: bool,
+    /// Run in a desktop ([`Desktop`]; Windows: the standard user's session on a desktop
+    /// builder, through an interactive task; Linux: one the job starts for the command) and
+    /// save screenshots of it.
+    pub desktop: Option<Desktop>,
+    /// Linux: the standard user gets a systemd user manager for the run (`loginctl
+    /// enable-linger`), and the command its runtime directory and D-Bus session bus.
+    pub user_manager: bool,
+    /// Windows: before the command, the standard user imports a fresh [`WSL_DISTRO`] (the
+    /// `windows-wsl` image; see "WSL builders" in the module documentation).
+    pub wsl: bool,
     /// The command timeout; on Windows also the limit of the user's scheduled task.
     pub timeout_minutes: u32,
     /// The builder has a scratch volume of this many GiB (`--scratch-volume`): the job formats
@@ -727,10 +899,23 @@ pub fn job(job: &Job<'_>) -> String {
             ("RUN", ps_quote(job.run_id)),
             ("RUN_DIR", ps_quote(&format!(r"{WINDOWS_RUNS}\{}", job.run_id))),
             ("RUN_FILES", ps_quote(&format!(r"{WINDOWS_RUN_FILES}\{}", job.run_id))),
-            ("DESKTOP", ps_bool(job.desktop)),
+            ("DESKTOP", ps_bool(job.desktop.is_some())),
         ];
         let mut body_values = common.to_vec();
+        let wsl_values = [
+            ("WSL_EXE", ps_quote(WSL_EXE)),
+            ("DISTRO", ps_quote(WSL_DISTRO)),
+            ("ROOTFS", ps_quote(WSL_ROOTFS)),
+            ("WSL_USER", WSL_USER.to_string()),
+            ("DISTRO_VAR", WSL_DISTRO_VAR.to_string()),
+        ];
         body_values.extend([
+            ("WSL", ps_bool(job.wsl)),
+            ("WSL_SETUP", if job.wsl { fill(PS_WSL_SETUP, &wsl_values) } else { String::new() }),
+            ("WSL_EXE", ps_quote(WSL_EXE)),
+            ("DESKTOP_VAR", DESKTOP_VAR.to_string()),
+            ("SCREENSHOTS_VAR", SCREENSHOTS_VAR.to_string()),
+            ("DESKTOP_NAME", ps_quote(Desktop::Windows.name())),
             ("BUCKET", ps_quote(job.bucket)),
             ("REGION", ps_quote(job.region)),
             ("CACHE_PREFIX", ps_quote(&cache_prefix)),
@@ -781,6 +966,28 @@ pub fn job(job: &Job<'_>) -> String {
         let prepare: Vec<String> = job.prepare.iter().map(|a| sh_quote(a)).collect();
         let as_user = if job.as_system { "" } else { "sudo -u runner -H" };
         let detachment = if direct { "CONSOLE_REQUIRE_DETACHMENT=1" } else { "" };
+        let user_manager = if job.user_manager { SH_USER_MANAGER } else { "" };
+        let desktop = match job.desktop {
+            Some(desktop @ (Desktop::X11 | Desktop::Sway)) => {
+                let (width, height) = LINUX_SCREEN;
+                let session = [
+                    ("X_DISPLAY", LINUX_X_DISPLAY.to_string()),
+                    ("SCREEN", format!("{width}x{height}")),
+                    ("SHOT_EVERY", SCREENSHOT_EVERY_SECS.to_string()),
+                    ("SHOT_MAX", SCREENSHOT_MAX.to_string()),
+                    ("DESKTOP_VAR", DESKTOP_VAR.to_string()),
+                    ("SCREENSHOTS_VAR", SCREENSHOTS_VAR.to_string()),
+                ];
+                fill(
+                    SH_DESKTOP,
+                    &[
+                        ("DESKTOP_SESSION", fill(SH_DESKTOP_SESSION, &session)),
+                        ("MODE", desktop.name().to_string()),
+                    ],
+                )
+            }
+            Some(Desktop::Windows) | None => String::new(),
+        };
         let values = [
             ("RUN", sh_quote(job.run_id)),
             ("BUCKET", sh_quote(job.bucket)),
@@ -808,6 +1015,8 @@ pub fn job(job: &Job<'_>) -> String {
                     fill(SH_SCRATCH_VOLUME, &scratch)
                 }),
             ),
+            ("USER_MANAGER", user_manager.to_string()),
+            ("DESKTOP", desktop),
         ];
         wrap_bash(&format!("job-{}", job.run_id), &fill(LINUX_JOB, &values))
     }
@@ -861,8 +1070,10 @@ fn conpty_files() -> Vec<(String, &'static str)> {
 
 /// The image bake: installs the pinned tools; has the standard user fetch the dependencies and
 /// build the pinned libraries of `source`, then copies and checks them as root/SYSTEM; checks
-/// what the user's builds can touch, and leaves the instance ready for `create-image`.
-pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
+/// what the user's builds can touch, and leaves the instance ready for `create-image`. For the
+/// `windows-wsl` image (`wsl`) it also installs WSL and the Ubuntu root file system and ends by
+/// restarting the instance; [`bake_wsl_finish`] then completes the bake (see "WSL builders").
+pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>, wsl: bool) -> String {
     let pins = pins::for_os(os);
     let rustup = [
         vec!["-y", "--no-modify-path", "--profile", "minimal"],
@@ -949,6 +1160,29 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
                 ("RUN_FILE", PS_RUN_FILE.to_string()),
                 ("NEW_PASSWORD", PS_NEW_PASSWORD.to_string()),
             ]);
+            let wsl_values = [
+                ("WSL_VERSION", pins::WSL.msi.version.to_string()),
+                ("WSL_URL", pins::WSL.msi.url.to_string()),
+                ("WSL_SHA", pins::WSL.msi.sha256.to_string()),
+                ("ROOTFS_VERSION", pins::WSL.rootfs.version.to_string()),
+                ("ROOTFS_URL", pins::WSL.rootfs.url.to_string()),
+                ("ROOTFS_SHA", pins::WSL.rootfs.sha256.to_string()),
+                ("ROOTFS", ps_quote(WSL_ROOTFS)),
+                (
+                    "FEATURES",
+                    ps_array(&WSL_FEATURES.iter().map(|f| f.to_string()).collect::<Vec<_>>()),
+                ),
+            ];
+            values.extend([
+                (
+                    "WSL_INSTALL",
+                    if wsl { fill(PS_WSL_INSTALL, &wsl_values) } else { String::new() },
+                ),
+                (
+                    "FINISH",
+                    if wsl { PS_WSL_RESTART.to_string() } else { PS_BAKE_FINISH.to_string() },
+                ),
+            ]);
             fill(WINDOWS_BAKE, &values)
         }
         None => {
@@ -973,12 +1207,23 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
                     format!("install_vt {} {} {}", sh_quote(&name), sh_quote(&stamp), sh_quote(lib))
                 })
                 .collect();
+            let pwsh = pins.linux_pwsh.unwrap_or(pins::Download {
+                name: "",
+                version: "",
+                url: "",
+                sha256: "",
+            });
             values.extend([
                 ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
                 ("CROSS_PACKAGES", cross_packages.to_string()),
                 ("CROSS_GCC", cross_gcc.to_string()),
                 ("CROSS_TARGET", cross_target.to_string()),
                 ("GPUI_PACKAGES", GPUI_LINUX_PACKAGES.join(" ")),
+                ("DESKTOP_PACKAGES", LINUX_DESKTOP_PACKAGES.join(" ")),
+                ("SCENARIO_PACKAGES", LINUX_SCENARIO_PACKAGES.join(" ")),
+                ("PWSH_VERSION", pwsh.version.to_string()),
+                ("PWSH_URL", pwsh.url.to_string()),
+                ("PWSH_SHA", pwsh.sha256.to_string()),
                 ("RUSTUP_ARGS", quoted.join(" ")),
                 ("BUNDLE_URL", sh_quote(&format!("s3://{}/{}", source.bucket, source.bundle))),
                 ("REGION", sh_quote(source.region)),
@@ -990,6 +1235,43 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
             wrap_bash("bake", &fill(LINUX_BAKE, &values))
         }
     }
+}
+
+/// The exit status of [`bake_wsl_restarted`] while the instance has not restarted since the first
+/// part of the `windows-wsl` bake asked it to.
+pub const NOT_RESTARTED: i32 = 75;
+
+/// A short SYSTEM script for the `windows-wsl` bake: exits 0 once the instance has booted again
+/// since the first part of the bake recorded its boot time ([`PS_WSL_RESTART`]), else
+/// [`NOT_RESTARTED`].
+pub fn bake_wsl_restarted() -> String {
+    fill(
+        r##"$ErrorActionPreference = 'Stop'
+$before = (Get-Content -LiteralPath 'C:\console\bake-boot' -Raw).Trim()
+$now = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
+if ($now -eq $before) { Write-Output "not restarted yet (booted $now)"; exit @NOT_RESTARTED@ }
+Write-Output "restarted: booted $now, before $before"
+"##,
+        &[("NOT_RESTARTED", NOT_RESTARTED.to_string())],
+    )
+}
+
+/// The second part of the `windows-wsl` bake, after the restart that turns the WSL features on:
+/// checks that they are on, that the hypervisor runs (nested virtualization), and that the WSL
+/// package is the pinned one, then leaves the instance ready for `create-image` as the first
+/// part does for the other images.
+pub fn bake_wsl_finish() -> String {
+    fill(
+        PS_WSL_FINISH,
+        &[
+            ("FEATURES", ps_array(&WSL_FEATURES.iter().map(|f| f.to_string()).collect::<Vec<_>>())),
+            ("WSL_EXE", ps_quote(WSL_EXE)),
+            ("WSL_VERSION", pins::WSL.msi.version.to_string()),
+            ("ROOTFS", ps_quote(WSL_ROOTFS)),
+            ("ROOTFS_SHA", pins::WSL.rootfs.sha256.to_string()),
+            ("FINISH", PS_BAKE_FINISH.to_string()),
+        ],
+    )
 }
 
 /// `AWS-RunShellScript` runs its commands with `sh`; this writes the bash script to a file
@@ -1124,6 +1406,39 @@ Register-ScheduledTask -TaskName 'console-guard' -Action $action -Trigger @($eve
 # The first run of the guard now: it sets the backstop even if the task never starts.
 & $powershell -NoProfile -NonInteractive -File 'C:\console\guard.ps1'
 @DESKTOP_SETUP@</powershell>
+"##;
+
+/// The part of a GPU desktop builder's user data before the desktop setup (see "GPU builders"):
+/// the NVIDIA driver, downloaded from the farm's bucket with the instance's role, checked (its
+/// size, NVIDIA's valid Authenticode signature), and installed silently; GRID's license page
+/// off (AWS licenses GRID on EC2); and the basic display adapter switched off, so that the
+/// NVIDIA GPU is the desktop's adapter (GPUI renders on the first DXGI adapter). The desktop
+/// setup's restart then starts the driver. Once per instance (the marker `C:\console\gpu`); a
+/// failure is recorded in `C:\console\desktop-failed` for the desktop probe.
+const WINDOWS_GPU_SETUP: &str = r##"# GPU builder: the NVIDIA driver, before the restart of the desktop setup.
+if (-not (Test-Path -LiteralPath 'C:\console\gpu')) {
+  $ErrorActionPreference = 'Stop'
+  try {
+    New-Item -ItemType Directory -Force -Path 'C:\console\dl' | Out-Null
+    $driver = 'C:\console\dl\nvidia-driver.exe'
+    & 'C:\Program Files\Amazon\AWSCLIV2\aws.exe' s3 cp @DRIVER_URL@ $driver --region @REGION@ --only-show-errors
+    if ($LASTEXITCODE -ne 0) { throw "downloading the driver exited with $LASTEXITCODE" }
+    $size = (Get-Item -LiteralPath $driver).Length
+    if ($size -ne @DRIVER_SIZE@) { throw "the driver has $size bytes, not @DRIVER_SIZE@" }
+    $signature = Get-AuthenticodeSignature -LiteralPath $driver
+    $signer = "$($signature.SignerCertificate.Subject)"
+    if ($signature.Status -ne 'Valid' -or $signer -notmatch '(^|, )O=NVIDIA Corporation(,|$)') { throw "the driver is not validly signed by NVIDIA: $($signature.Status), $signer" }
+    $setup = Start-Process -FilePath $driver -ArgumentList @('-s', '-noreboot') -PassThru -Wait
+    if (@(0, 1, 3010) -notcontains $setup.ExitCode) { throw "the driver's installer exited with $($setup.ExitCode)" }
+    New-Item -Path 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\GridLicensing' -Force | Out-Null
+    Set-ItemProperty -Path 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\GridLicensing' -Name 'NvCplDisableManageLicensePage' -Value 1 -Type DWord
+    Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like 'Microsoft Basic Display*' } | Disable-PnpDevice -Confirm:$false
+    Remove-Item -LiteralPath $driver -Force
+    Set-Content -Path 'C:\console\gpu' -Value "NVIDIA driver installed, signed by $signer"
+  } catch {
+    Set-Content -Path 'C:\console\desktop-failed' -Value "GPU driver: $_"
+  }
+}
 "##;
 
 /// The part of a desktop builder's user data after the guard (see "Desktop builders"): the
@@ -1344,9 +1659,14 @@ build_env=(env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin
 # The user's arguments, one single-quoted word each; they are never parsed by a shell again.
 cargo_args=(@CARGO_ARGS@)
 prepare_args=(@PREPARE_ARGS@)
+# What the command runs in: nothing, or a desktop session (--desktop) that then runs it.
+session=()
+# A desktop run's screenshots (runner's directory), and whether runner has a user manager.
+shots=
+user_manager=
 # Build results are collected and uploaded by the user that made them, so root never reads a
 # file the build could have replaced with a link. A fixed text: $1 is the work directory, $2
-# the destination.
+# the destination, $3 a desktop run's screenshot directory (or empty).
 collect='cd "$1" 2>/dev/null || exit 0
 stage=$(mktemp -d) || exit 1
 if [ -d target/nextest ]; then
@@ -1355,6 +1675,7 @@ fi
 if [ -d target/criterion ]; then
   (cd target && find criterion -type f -name "*.json" -exec cp --parents {} "$stage/" \;)
 fi
+if [ -n "${3:-}" ] && [ -d "$3" ]; then cp -R -P "$3" "$stage/screenshots"; fi
 aws s3 cp "$stage" "$2" --recursive --no-follow-symlinks --only-show-errors
 status=$?
 rm -rf "$stage"
@@ -1383,12 +1704,17 @@ finish() {
   fi
   echo "$code" > "$out/exit-code"
   "${as_user[@]}" "${build_env[@]}" /opt/cargo/bin/sccache --show-stats > "$out/sccache.txt" 2>&1
-  "${as_user[@]}" "${build_env[@]}" bash -c "$collect" collect "$work" "s3://$bucket/results/$run/" \
+  "${as_user[@]}" "${build_env[@]}" bash -c "$collect" collect "$work" "s3://$bucket/results/$run/" "$shots" \
     || echo "warning: uploading the build results failed"
   # Root's own files only.
   aws s3 cp "$out" "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors \
     || echo "warning: uploading the results failed"
   cd /
+  # runner's user manager goes with the run (it would otherwise start runner's units again).
+  if [ -n "$user_manager" ]; then
+    loginctl disable-linger runner > /dev/null 2>&1
+    loginctl terminate-user runner > /dev/null 2>&1
+  fi
   # Hygiene: no process of the run outlives it (as far as stop_runner gets).
   stop_runner || true
   rm -rf "$out" "/var/console/active/$run"
@@ -1412,6 +1738,8 @@ rm -f "$out/src.bundle"
 echo "== commit $("${as_user[@]}" git -C "$work" rev-parse --short HEAD)"
 "${as_user[@]}" bash -c "$junit" junit "$work" || exit
 @SCRATCH_VOLUME@
+@USER_MANAGER@
+@DESKTOP@
 cd "$work" || exit
 # The command timeout bounds both commands together; SSM's own limit is a few minutes longer,
 # so finish always runs.
@@ -1426,7 +1754,7 @@ if [ "${#prepare_args[@]}" -gt 0 ]; then
 fi
 echo "== @PROGRAM_NAME@ ${cargo_args[*]}"
 started=$(date +%s)
-"${as_user[@]}" "${build_env[@]}" timeout -k 60 "$(left)" @PROGRAM@ "${cargo_args[@]}" 2>&1 \
+"${as_user[@]}" "${build_env[@]}" timeout -k 60 "$(left)" "${session[@]}" @PROGRAM@ "${cargo_args[@]}" 2>&1 \
   | tee "$out/cargo.log"
 code=${PIPESTATUS[0]}
 echo "== @PROGRAM_NAME@ exited with $code after $(( $(date +%s) - started )) s"
@@ -1458,6 +1786,130 @@ mkdir -m 0700 "$scratch" || exit
 if [ "${#as_user[@]}" -gt 0 ]; then chown runner:runner "$scratch" || exit; fi
 build_env+=("@SCRATCH_VAR@=$scratch")
 echo "== scratch volume: $scratch_dev, @SCRATCH_GIB@ GiB, ext4; the run's directory $scratch""##;
+
+/// Bash, root's part of a Linux job with `--user-manager` (see "Desktop builders"): `runner` may
+/// linger, so logind starts its systemd user manager with its runtime directory and session bus,
+/// which the command gets; the job ends both when the run ends.
+const SH_USER_MANAGER: &str = r##"# runner's systemd user manager for this run (--user-manager), for the command's user units.
+echo "== user manager of runner (loginctl enable-linger runner)"
+loginctl enable-linger runner || exit
+user_manager=$(id -u runner) || exit
+for _ in $(seq 60); do
+  if systemctl is-active --quiet "user@$user_manager.service" && [ -S "/run/user/$user_manager/bus" ]; then break; fi
+  sleep 1
+done
+systemctl is-active --quiet "user@$user_manager.service" || { echo "error: runner's user manager did not start"; exit 1; }
+[ -S "/run/user/$user_manager/bus" ] || { echo "error: runner's user manager has no session bus"; exit 1; }
+build_env+=("XDG_RUNTIME_DIR=/run/user/$user_manager" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$user_manager/bus")
+echo "== user manager: user@$user_manager.service, runtime directory /run/user/$user_manager""##;
+
+/// Bash, root's part of a Linux job with `--desktop` (see "Desktop builders"): a new directory of
+/// `runner`'s for the screenshots (made empty, like the run's directory), and the session the
+/// command runs in: [`SH_DESKTOP_SESSION`] as `runner`, in a D-Bus session of its own
+/// (`dbus-run-session`), or in the user manager's with `--user-manager`.
+const SH_DESKTOP: &str = r##"# The command's desktop (--desktop, @MODE@), made by the session below as runner.
+echo "== desktop: @MODE@"
+shots="$runs/$run.screenshots"
+mkdir -m 0700 "$shots" || exit
+chown runner:runner "$shots" || exit
+desktop=$(cat <<'CONSOLE_DESKTOP_EOF'
+@DESKTOP_SESSION@
+CONSOLE_DESKTOP_EOF
+)
+if [ -n "$user_manager" ]; then
+  session=(bash -c "$desktop" desktop "$shots" @MODE@)
+else
+  session=(dbus-run-session -- bash -c "$desktop" desktop "$shots" @MODE@)
+fi"##;
+
+/// Bash, as `runner`, the session of a Linux desktop run (`bash -c` with the screenshot
+/// directory, the mode `x11` or `sway`, then the command): starts the display (Xvfb, or a headless
+/// sway with the pixman renderer and no Xwayland) with Mesa's software Vulkan (lavapipe) for
+/// GPUI's renderer, switches the AT-SPI bus on in the D-Bus session it runs in, saves a screenshot
+/// every few seconds when the screen changed (ImageMagick's `import`, or `grim`), runs the
+/// command, and returns its status. The command finds the desktop's kind and the screenshot
+/// directory in its environment.
+const SH_DESKTOP_SESSION: &str = r##"set -u
+shots=$1
+mode=$2
+shift 2
+export @DESKTOP_VAR@="$mode" @SCREENSHOTS_VAR@="$shots"
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+  XDG_RUNTIME_DIR=$(mktemp -d) || exit 1
+  export XDG_RUNTIME_DIR
+fi
+log="$XDG_RUNTIME_DIR/display.log"
+# GPUI renders through Vulkan; with no GPU, through Mesa's software rasterizer lavapipe.
+lavapipe=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2> /dev/null | head -n 1)
+if [ -n "$lavapipe" ]; then export VK_ICD_FILENAMES="$lavapipe"; fi
+device=$(vulkaninfo --summary 2> /dev/null | grep -m 1 deviceName | sed 's/.*= *//')
+if [ "$mode" = sway ]; then
+  unset DISPLAY
+  export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+  printf 'xwayland disable\noutput HEADLESS-1 resolution @SCREEN@\n' > "$XDG_RUNTIME_DIR/sway.config"
+  sway --config "$XDG_RUNTIME_DIR/sway.config" > "$log" 2>&1 &
+  display=$!
+  ready() {
+    local socket
+    socket=$(ls "$XDG_RUNTIME_DIR" 2> /dev/null | grep -E '^wayland-[0-9]+$' | head -n 1)
+    [ -n "$socket" ] || return 1
+    export WAYLAND_DISPLAY="$socket"
+    SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock 2> /dev/null | head -n 1)
+    [ -n "$SWAYSOCK" ] || return 1
+    export SWAYSOCK
+    swaymsg -t get_outputs > /dev/null 2>&1
+  }
+  shoot() { grim "$1"; }
+else
+  unset WAYLAND_DISPLAY
+  Xvfb @X_DISPLAY@ -screen 0 @SCREEN@x24 -nolisten tcp -noreset > "$log" 2>&1 &
+  display=$!
+  export DISPLAY=@X_DISPLAY@
+  ready() { xdotool getdisplaygeometry > /dev/null 2>&1; }
+  shoot() { import -window root "png:$1"; }
+fi
+for _ in $(seq 60); do
+  if ready; then break; fi
+  sleep 0.5
+done
+if ! ready; then
+  echo "desktop: the $mode display did not start:"
+  cat "$log"
+  kill "$display" 2> /dev/null
+  exit 1
+fi
+# AT-SPI for the window's accessibility tree (the drivers read it, as Orca does).
+if dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
+  org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true > /dev/null 2>&1; then
+  atspi=on
+else
+  atspi="off (the AT-SPI bus could not be switched on)"
+fi
+(
+  count=0
+  last=
+  start=$(date +%s)
+  while [ "$count" -lt @SHOT_MAX@ ]; do
+    if shoot "$shots/.next.png" 2>> "$shots/.errors"; then
+      sum=$(sha256sum "$shots/.next.png" | cut -d ' ' -f 1)
+      if [ "$sum" != "$last" ]; then
+        count=$((count + 1))
+        last=$sum
+        mv "$shots/.next.png" "$(printf '%s/%03d-%05ds.png' "$shots" "$count" "$(( $(date +%s) - start ))")"
+      fi
+    fi
+    sleep @SHOT_EVERY@
+  done
+) &
+shooter=$!
+echo "== desktop: $mode on ${WAYLAND_DISPLAY:-${DISPLAY:-}}, Vulkan ${device:-no device} (${lavapipe:-no lavapipe}), AT-SPI $atspi, a screenshot every @SHOT_EVERY@ s"
+"$@"
+status=$?
+kill "$shooter" "$display" 2> /dev/null
+wait 2> /dev/null
+rm -f "$shots/.next.png"
+if [ -s "$shots/.errors" ]; then mv "$shots/.errors" "$shots/error.txt"; else rm -f "$shots/.errors"; fi
+exit "$status""##;
 
 /// PowerShell, the SYSTEM part of a Windows job with `--scratch-volume` (see "Scratch volume" in
 /// the module documentation): finds the empty volume, formats it, gives it its drive, and makes
@@ -1779,6 +2231,7 @@ $bucket = @BUCKET@
 $runDir = @RUN_DIR@
 $files = @RUN_FILES@
 $desktop = @DESKTOP@
+$wsl = @WSL@
 # The checkout and what the run uploads, in the run's own directory; the log and the status
 # are SYSTEM's two run files.
 $work = Join-Path $runDir 'work'
@@ -1792,6 +2245,9 @@ if ($desktop) {
   $screens = [PowerShell]::Create()
   $null = $screens.AddScript($screenLoop).AddArgument("$results\screenshots").AddArgument(@SHOT_EVERY@).AddArgument(@SHOT_MAX@)
   $null = $screens.BeginInvoke()
+  # The command's desktop, and where its screenshots go (it may save named ones there too).
+  $env:@DESKTOP_VAR@ = @DESKTOP_NAME@
+  $env:@SCREENSHOTS_VAR@ = "$results\screenshots"
 }
 function Invoke-Logged([string]$File, [string[]]$Arguments) {
   $ErrorActionPreference = 'Continue'
@@ -1827,6 +2283,7 @@ try {
   Invoke-Step "$env:SystemRoot\System32\whoami.exe" @('/user', '/groups')
   $log.WriteLine("profile: $env:USERPROFILE")
   if ($asUser) { $log.WriteLine("logon environment (replaced): $logonEnvironment") }
+@WSL_SETUP@
   $log.WriteLine("== fetch $run")
   Invoke-Step $aws @('s3', 'cp', "s3://$bucket/bundles/$run.bundle", "$results\src.bundle", '--only-show-errors')
   Invoke-Step $git @('init', '-q', $work)
@@ -1861,6 +2318,12 @@ try {
     $screens.Dispose()
     $shots = @(Get-ChildItem -Path "$results\screenshots" -Filter '*.png' -ErrorAction SilentlyContinue).Count
     $log.WriteLine("== screenshots of the desktop: $shots")
+  }
+  # No process of the run's WSL distribution outlives it (they are not console-runner's
+  # processes, which the job ends, but the WSL VM's).
+  if ($wsl) {
+    $status = Invoke-Logged @WSL_EXE@ @('--shutdown')
+    $log.WriteLine("== wsl --shutdown at the end of the run: exit $status")
   }
   Set-Location -Path 'C:\'
   Copy-Results 'nextest' 'junit.xml'
@@ -1942,6 +2405,104 @@ const PS_FINISH_RUN: &str = r##"  # exit-code is a run file: SYSTEM made it and 
     $log.Close()
   }"##;
 
+/// PowerShell, a Windows job's body as `console-runner`, with `--wsl` (see "WSL builders"): every
+/// distribution the user registered in an earlier run is unregistered (which deletes its disk,
+/// in that run's directory), and this run imports a fresh [`WSL_DISTRO`] from the image's pinned
+/// root file system into its own directory, adds the default user [`WSL_USER`] (not root, no
+/// sudo), and names the distribution to the command in [`WSL_DISTRO_VAR`].
+const PS_WSL_SETUP: &str = r##"  if ($wsl) {
+    # WSL2 (--wsl): a fresh distribution for this run, imported by this user.
+    $env:WSL_UTF8 = '1'
+    $wslExe = @WSL_EXE@
+    $log.WriteLine('== WSL: a fresh ' + @DISTRO@ + ' for this run')
+    Invoke-Step $wslExe @('--version')
+    # The user's distributions (none: wsl.exe says so and exits non-zero); a name has no space.
+    $registered = & {
+      $ErrorActionPreference = 'Continue'
+      $global:LASTEXITCODE = 1
+      $names = @(& $wslExe --list --quiet 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ -and $_ -notmatch '\s' })
+      if ($LASTEXITCODE -eq 0) { $names }
+    }
+    foreach ($name in @($registered)) { Invoke-Step $wslExe @('--unregister', $name) }
+    Invoke-Step $wslExe @('--import', @DISTRO@, "$runDir\wsl", @ROOTFS@, '--version', '2')
+    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--user', 'root', '--exec', 'useradd', '--create-home', '--shell', '/bin/bash', '@WSL_USER@')
+    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--user', 'root', '--exec', 'sh', '-c', 'printf ''\n[user]\ndefault=@WSL_USER@\n'' >> /etc/wsl.conf')
+    Invoke-Step $wslExe @('--terminate', @DISTRO@)
+    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--exec', 'id')
+    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--exec', 'uname', '-a')
+    $env:@DISTRO_VAR@ = @DISTRO@
+  }"##;
+
+/// PowerShell, SYSTEM, the `windows-wsl` image's part of the bake (after the developer cache is
+/// made): the pinned Ubuntu root file system into the developer cache (read-only for the user),
+/// the WSL features, and the pinned WSL package. The features take effect at the next boot
+/// ([`PS_WSL_RESTART`]).
+const PS_WSL_INSTALL: &str = r##"Write-Output '== WSL @WSL_VERSION@ and Ubuntu 24.04 (@ROOTFS_VERSION@) for --wsl runs (the windows-wsl image)'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent @ROOTFS@) | Out-Null
+Get-Pinned '@ROOTFS_URL@' '@ROOTFS_SHA@' @ROOTFS@
+foreach ($feature in @FEATURES@) {
+  $enabled = Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart
+  Write-Output "feature ${feature}: enabled, restart needed $($enabled.RestartNeeded)"
+}
+Get-Pinned '@WSL_URL@' '@WSL_SHA@' "$dl\wsl.msi"
+Install-Package "$system\msiexec.exe" @('/i', "$dl\wsl.msi", '/qn', '/norestart')"##;
+
+/// PowerShell, SYSTEM, the end of the first part of the `windows-wsl` bake: records the boot
+/// time and restarts the instance in 30 seconds (after this command has reported), so that the
+/// WSL features take effect; [`bake_wsl_restarted`] tells the client when it has, and
+/// [`bake_wsl_finish`] completes the bake.
+const PS_WSL_RESTART: &str = r##"Write-Output '== restart: the WSL features take effect at the next boot; the bake continues after it'
+$boot = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
+Set-Content -Path 'C:\console\bake-boot' -Value $boot
+# Windows refuses a restart while the guard's backstop shutdown is pending; it is cancelled (the
+# guard sets it again after the restart).
+& { $ErrorActionPreference = 'Continue'; & "$system\shutdown.exe" /a 2>&1 | Out-Null }
+& "$system\shutdown.exe" /r /t 30 /c 'console bake: restart for the WSL features'
+Write-Output "== restart requested (booted $boot)"
+"##;
+
+/// PowerShell, SYSTEM, the second part of the `windows-wsl` bake ([`bake_wsl_finish`]).
+const PS_WSL_FINISH: &str = r##"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$system = "$env:SystemRoot\System32"
+function Invoke-Native([string]$File, [string[]]$Arguments) {
+  $ErrorActionPreference = 'Continue'
+  $global:LASTEXITCODE = 1
+  & $File @Arguments 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
+  if ($LASTEXITCODE -ne 0) { throw "$File exited with $LASTEXITCODE" }
+}
+Write-Output '== WSL after the restart: the features are on, the hypervisor runs, the package is the pinned one'
+foreach ($feature in @FEATURES@) {
+  $state = "$((Get-WindowsOptionalFeature -Online -FeatureName $feature).State)"
+  Write-Output "feature ${feature}: $state"
+  if ($state -ne 'Enabled') { throw "the feature $feature is $state after the restart" }
+}
+$hypervisor = (Get-CimInstance -ClassName Win32_ComputerSystem).HypervisorPresent
+Write-Output "hypervisor present: $hypervisor"
+if (-not $hypervisor) { throw 'no hypervisor runs: nested virtualization is not enabled on this instance' }
+$version = (Get-Item -LiteralPath @WSL_EXE@).VersionInfo.ProductVersion
+Write-Output "wsl.exe: $version"
+if ("$version" -ne '@WSL_VERSION@') { throw "wsl.exe is $version, not the pinned @WSL_VERSION@" }
+$rootfs = (Get-FileHash -Algorithm SHA256 -LiteralPath @ROOTFS@).Hash.ToLowerInvariant()
+if ($rootfs -ne '@ROOTFS_SHA@') { throw "the root file system has sha256 $rootfs, not the pinned one" }
+Write-Output "root file system: @ROOTFS_SHA@ (pinned)"
+Remove-Item -Force -LiteralPath 'C:\console\bake-boot'
+@FINISH@"##;
+
+/// PowerShell, SYSTEM, the end of every Windows bake: EC2Launch reset (so that user data runs
+/// on every builder launched from the image), the downloads deleted, the markers as a builder
+/// expects them, the volume's cache written.
+const PS_BAKE_FINISH: &str = r##"Write-Output '== EC2Launch reset (user data runs again on instances launched from the image)'
+Invoke-Native "$env:ProgramFiles\Amazon\EC2Launch\EC2Launch.exe" @('reset', '-c')
+# SYSTEM's downloads (a directory only SYSTEM and Administrators can change).
+& { $ErrorActionPreference = 'Continue'; & "$system\cmd.exe" /d /c rmdir /s /q 'C:\console\dl' 2>&1 | Out-Null }
+if (Test-Path -LiteralPath 'C:\console\dl') { throw 'C:\console\dl could not be deleted' }
+Remove-Item -Force -Path 'C:\console\active\bake'
+Set-Content -Path 'C:\console\last-activity' -Value 'bake'
+Write-VolumeCache -DriveLetter C
+Write-Output '== image ready'
+"##;
+
 const LINUX_BAKE: &str = r##"set -euo pipefail
 # One output stream: SSM logs stdout and stderr separately, which would reorder lines.
 exec 2>&1
@@ -1968,6 +2529,19 @@ apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends \
   @CROSS_PACKAGES@
 echo "== GPUI build dependencies"
 apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends @GPUI_PACKAGES@
+echo "== desktop runs: displays, lavapipe, AT-SPI, input methods, fonts"
+apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends @DESKTOP_PACKAGES@
+echo "== scenario programs"
+apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends @SCENARIO_PACKAGES@
+echo "== PowerShell @PWSH_VERSION@"
+fetch '@PWSH_URL@' '@PWSH_SHA@' "$dl/pwsh.tar.gz"
+# Root's, read-only for runner: the archive's own owners and modes are not kept.
+install -d -m 0755 /opt/microsoft /opt/microsoft/powershell /opt/microsoft/powershell/7
+tar -xzf "$dl/pwsh.tar.gz" -C /opt/microsoft/powershell/7 --no-same-owner --no-same-permissions
+chown -R -h root:root /opt/microsoft
+chmod -R go-w /opt/microsoft
+chmod 0755 /opt/microsoft/powershell/7/pwsh
+ln -sfn /opt/microsoft/powershell/7/pwsh /usr/local/bin/pwsh
 echo "== AWS CLI @AWS_VERSION@"
 fetch '@AWS_URL@' '@AWS_SHA@' "$dl/awscli.zip"
 unzip -q "$dl/awscli.zip" -d "$dl"
@@ -2006,6 +2580,15 @@ zsh --version
 fish --version
 @CROSS_GCC@ --version
 rustup target list --installed
+pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+nvim --version | sed -n 1p
+python3 --version
+sway --version
+Xvfb -version 2>&1 | sed -n '/X.Org X Server/p'
+# GPUI's renderer on the desktop runs: Mesa's software Vulkan must be a device.
+devices=$(vulkaninfo --summary 2> /dev/null | grep deviceName || true)
+echo "$devices"
+echo "$devices" | grep -q 'deviceName *= *llvmpipe' || { echo "no lavapipe (llvmpipe) Vulkan device"; exit 1; }
 echo "== guard (installed by the user data; enabled, so it runs on every boot)"
 systemctl is-enabled console-guard.timer
 systemctl list-timers console-guard.timer --no-pager
@@ -2100,12 +2683,12 @@ for dir in $(echo '@ROOT_PATH@' | tr ':' ' ') /var/console /var/console/active @
 done
 # Every entry root's, its group root, and no file or directory writable by group or others (a
 # symbolic link's own mode is always rwxrwxrwx and means nothing).
-bad=$(find @DEV_CACHE@ /opt/rustup /opt/cargo/bin /opt/cargo/config /opt/cargo/config.toml \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit)
+bad=$(find @DEV_CACHE@ /opt/rustup /opt/cargo/bin /opt/cargo/config /opt/cargo/config.toml /opt/microsoft \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit)
 if [ -n "$bad" ]; then
   echo "unsafe: $bad is not root's or is writable by its group or others"
   exit 1
 fi
-echo "ok: everything in @DEV_CACHE@, /opt/rustup, /opt/cargo/bin, and the cargo configuration is root's and not writable by others"
+echo "ok: everything in @DEV_CACHE@, /opt/rustup, /opt/cargo/bin, the cargo configuration, and PowerShell (/opt/microsoft) is root's and not writable by others"
 [ "$(stat -c '%U %a' /opt/cargo)" = 'root 1775' ] || { echo "unsafe: /opt/cargo is not root's and sticky"; exit 1; }
 if sudo -u runner mv /opt/cargo/config.toml /opt/cargo/moved.toml 2> /dev/null; then
   echo "unsafe: runner can rename /opt/cargo/config.toml"
@@ -2416,6 +2999,7 @@ New-Item -ItemType Directory -Force -Path $devCache | Out-Null
 # Read-only for the builds before anything is put in it: only SYSTEM and Administrators may
 # change what the runs load and link.
 Invoke-Native "$system\icacls.exe" @($devCache, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
+@WSL_INSTALL@
 # SYSTEM's files of the build (the bundle; the build's log and status, which SYSTEM reads
 # through the handles it opens now) live in a directory only SYSTEM can change. console-runner
 # builds in a new directory of its own, which SYSTEM never deletes or walks: console-runner
@@ -2833,14 +3417,7 @@ if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', '
 $runnerTasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { ($_.Principal.UserId -match '(^|\\)console-runner$') -or ($_.Principal.UserId -eq $sid) })
 if ($runnerTasks.Count -gt 0) { throw ('console-runner has scheduled tasks: ' + (($runnerTasks | ForEach-Object { $_.TaskPath + $_.TaskName }) -join ', ')) }
 Write-Output 'ok: console-runner has no process and no scheduled task'
-Write-Output '== EC2Launch reset (user data runs again on instances launched from the image)'
-Invoke-Native "$env:ProgramFiles\Amazon\EC2Launch\EC2Launch.exe" @('reset', '-c')
-Remove-SystemDirectory $dl
-Remove-Item -Force -Path 'C:\console\active\bake'
-Set-Content -Path 'C:\console\last-activity' -Value 'bake'
-Write-VolumeCache -DriveLetter C
-Write-Output '== image ready'
-"##;
+@FINISH@"##;
 
 #[cfg(test)]
 mod tests {
@@ -2890,7 +3467,9 @@ mod tests {
             cargo_args: &args(&["run", "-p", "console-ui", "--example", "grid_demo"]),
             prepare: &[],
             as_system: false,
-            desktop: true,
+            desktop: Some(Desktop::Windows),
+            user_manager: false,
+            wsl: false,
             timeout_minutes: 60,
             scratch_gib: None,
         })
@@ -2898,8 +3477,8 @@ mod tests {
 
     #[test]
     fn a_desktop_builder_logs_its_user_on_with_a_password_only_lsa_holds() {
-        let plain = user_data(Os::Windows, false);
-        let desktop = user_data(Os::Windows, true);
+        let plain = user_data(Os::Windows, false, None);
+        let desktop = user_data(Os::Windows, true, None);
         no_placeholder_left(&desktop);
         // The guard comes first and is the same; the desktop part follows it.
         assert!(desktop.starts_with(plain.strip_suffix("</powershell>\n").unwrap()));
@@ -2934,7 +3513,7 @@ mod tests {
         assert!(abort < desktop.find("& \"$system\\shutdown.exe\" /r /t 5").unwrap());
         assert!(desktop.contains("Set-Content -Path 'C:\\console\\desktop-failed' -Value \"$_\""));
         // Linux has no desktop builders.
-        assert_eq!(user_data(Os::LinuxArm64, true), user_data(Os::LinuxArm64, false));
+        assert_eq!(user_data(Os::LinuxArm64, true, None), user_data(Os::LinuxArm64, false, None));
     }
 
     #[test]
@@ -3059,7 +3638,13 @@ mod tests {
         );
         assert_eq!(
             t.targets_for(Os::Windows),
-            ["aarch64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+            [
+                "aarch64-pc-windows-msvc",
+                "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-musl",
+                "x86_64-unknown-linux-gnu",
+                "aarch64-apple-darwin"
+            ]
         );
         assert!(Toolchain::parse("[toolchain]\nchannel = \"1.97; rm -rf /\"").is_err());
         assert!(Toolchain::parse("[other]").is_err());
@@ -3067,7 +3652,7 @@ mod tests {
 
     #[test]
     fn user_data_installs_a_guard_that_survives_reboots_and_holds_no_instance_value() {
-        let linux = user_data(Os::LinuxArm64, false);
+        let linux = user_data(Os::LinuxArm64, false, None);
         assert!(linux.starts_with("#!/bin/bash\n"));
         assert!(linux.contains("systemctl enable --now console-guard.timer"));
         assert!(linux.contains("/etc/systemd/system/console-guard.timer"));
@@ -3085,7 +3670,7 @@ mod tests {
         );
         no_placeholder_left(&linux);
 
-        let windows = user_data(Os::Windows, false);
+        let windows = user_data(Os::Windows, false, None);
         assert!(windows.starts_with("<powershell>\n") && windows.ends_with("</powershell>\n"));
         assert!(windows.contains("$startup = New-ScheduledTaskTrigger -AtStartup"));
         assert!(windows.contains("$startup.Repetition = $every.Repetition"));
@@ -3116,26 +3701,26 @@ mod tests {
         no_placeholder_left(&windows);
 
         // Nothing depends on the launch, so an image baked from a builder carries a correct guard.
-        assert_eq!(user_data(Os::LinuxArm64, false), linux);
+        assert_eq!(user_data(Os::LinuxArm64, false, None), linux);
         assert!(!linux.contains("2026") && !windows.contains("2026"));
     }
 
     #[test]
     fn the_guard_deadline_is_the_earlier_of_the_tag_and_boot_plus_the_maximum_lifetime() {
-        let linux = user_data(Os::LinuxArm64, false);
+        let linux = user_data(Os::LinuxArm64, false, None);
         assert!(linux.contains("deadline=$(( boot + 180 * 60 ))"));
         assert!(linux.contains("if [ \"$tagged\" -lt \"$deadline\" ]; then deadline=$tagged; fi"));
-        let windows = user_data(Os::Windows, false);
+        let windows = user_data(Os::Windows, false, None);
         assert!(windows.contains("$deadline = $boot.AddMinutes(180)"));
         assert!(windows.contains("if ($tagged -lt $deadline) { $deadline = $tagged }"));
     }
 
     #[test]
     fn the_guard_uses_system_programs_by_full_path_or_a_fixed_path() {
-        let linux = user_data(Os::LinuxArm64, false);
+        let linux = user_data(Os::LinuxArm64, false, None);
         assert_eq!(linux.matches(&format!("export PATH={LINUX_ROOT_PATH}\n")).count(), 2);
         assert!(!linux.contains("/opt/cargo"));
-        let windows = user_data(Os::Windows, false);
+        let windows = user_data(Os::Windows, false, None);
         assert!(windows.contains("$shutdown = \"$env:SystemRoot\\System32\\shutdown.exe\""));
         assert!(
             windows.contains("$powershell = \"$system\\WindowsPowerShell\\v1.0\\powershell.exe\"")
@@ -3180,7 +3765,9 @@ mod tests {
             cargo_args: &args(cargo),
             prepare: &[],
             as_system,
-            desktop: false,
+            desktop: None,
+            user_manager: false,
+            wsl: false,
             timeout_minutes: 60,
             scratch_gib: None,
         })
@@ -3200,7 +3787,9 @@ mod tests {
             cargo_args: &args(cargo),
             prepare: &[],
             as_system,
-            desktop: false,
+            desktop: None,
+            user_manager: false,
+            wsl: false,
             timeout_minutes: 45,
             scratch_gib: None,
         })
@@ -3217,7 +3806,9 @@ mod tests {
             cargo_args: &args(&["nextest", "run", "-p", "console-benchmarks"]),
             prepare: &[],
             as_system,
-            desktop: false,
+            desktop: None,
+            user_manager: false,
+            wsl: false,
             timeout_minutes: 60,
             scratch_gib: Some(20),
         })
@@ -3267,6 +3858,249 @@ mod tests {
             assert!(!plain.contains("== scratch volume"), "no scratch volume without the option");
             assert!(!plain.contains("CONSOLE_SCRATCH_DIR"));
         }
+    }
+
+    /// The job of a run with the given desktop, user manager, and WSL options.
+    fn session_job(os: Os, desktop: Option<Desktop>, user_manager: bool, wsl: bool) -> String {
+        job(&Job {
+            os,
+            run_id: "20261122-090000-cd34",
+            bucket: "b",
+            region: "eu-north-1",
+            program: Program::Cargo,
+            cargo_args: &args(&["test", "-p", "console", "--test", "linux_smoke"]),
+            prepare: &[],
+            as_system: false,
+            desktop,
+            user_manager,
+            wsl,
+            timeout_minutes: 30,
+            scratch_gib: None,
+        })
+    }
+
+    #[test]
+    fn a_linux_desktop_run_starts_its_display_as_the_user_and_runs_the_command_in_it() {
+        let plain = linux_job(false);
+        for absent in ["Xvfb", "dbus-run-session", "enable-linger", "CONSOLE_DESKTOP_EOF"] {
+            assert!(!plain.contains(absent), "{absent}");
+        }
+        assert!(plain.contains("timeout -k 60 \"$(left)\" \"${session[@]}\" /opt/cargo/bin/cargo"));
+        assert!(plain.contains("\nsession=()\n"));
+        let x11 = session_job(Os::LinuxArm64, Some(Desktop::X11), false, false);
+        no_placeholder_left(&x11);
+        // Root makes only the empty screenshot directory and gives it to runner.
+        let root = x11.split("desktop=$(cat <<'CONSOLE_DESKTOP_EOF'").next().unwrap();
+        assert!(root.contains("shots=\"$runs/$run.screenshots\"\nmkdir -m 0700 \"$shots\" || exit\nchown runner:runner \"$shots\" || exit\n"));
+        // The session runs as runner (the command's own prefix), in a D-Bus session of its own.
+        assert!(x11.contains(
+            "  session=(dbus-run-session -- bash -c \"$desktop\" desktop \"$shots\" x11)\n"
+        ));
+        assert!(x11.contains(
+            "\"${as_user[@]}\" \"${build_env[@]}\" timeout -k 60 \"$(left)\" \"${session[@]}\""
+        ));
+        let session = x11
+            .split("<<'CONSOLE_DESKTOP_EOF'\n")
+            .nth(1)
+            .unwrap()
+            .split("\nCONSOLE_DESKTOP_EOF\n")
+            .next()
+            .unwrap();
+        assert!(session.contains("Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp -noreset"));
+        assert!(session.contains("export DISPLAY=:99"));
+        assert!(
+            session.contains("export CONSOLE_DESKTOP=\"$mode\" CONSOLE_SCREENSHOTS=\"$shots\"")
+        );
+        assert!(session.contains("ls /usr/share/vulkan/icd.d/lvp_icd.*.json"));
+        assert!(session.contains("export VK_ICD_FILENAMES=\"$lavapipe\""));
+        assert!(session.contains("string:org.a11y.Status string:IsEnabled variant:boolean:true"));
+        assert!(session.contains("shoot() { import -window root \"png:$1\"; }"));
+        assert!(session.contains("shoot() { grim \"$1\"; }"));
+        assert!(session.contains("WLR_BACKENDS=headless WLR_RENDERER=pixman"));
+        assert!(session.contains("xwayland disable"));
+        assert!(session.contains(&format!("while [ \"$count\" -lt {SCREENSHOT_MAX} ]; do")));
+        assert!(session.contains(&format!("sleep {SCREENSHOT_EVERY_SECS}\n")));
+        assert!(session.contains("\"$@\"\nstatus=$?\n"));
+        assert!(session.ends_with("exit \"$status\""));
+        // The user's collection uploads the screenshots (root never reads them).
+        assert!(x11.contains(
+            "bash -c \"$collect\" collect \"$work\" \"s3://$bucket/results/$run/\" \"$shots\""
+        ));
+        assert!(x11.contains("cp -R -P \"$3\" \"$stage/screenshots\""));
+        let sway = session_job(Os::LinuxX64, Some(Desktop::Sway), false, false);
+        assert!(sway.contains(
+            "  session=(dbus-run-session -- bash -c \"$desktop\" desktop \"$shots\" sway)\n"
+        ));
+    }
+
+    #[test]
+    fn a_user_manager_lingers_for_the_run_and_ends_with_it() {
+        let job = session_job(Os::LinuxArm64, None, true, false);
+        no_placeholder_left(&job);
+        assert!(job.contains("loginctl enable-linger runner || exit\n"));
+        assert!(job.contains("systemctl is-active --quiet \"user@$user_manager.service\""));
+        assert!(job.contains("build_env+=(\"XDG_RUNTIME_DIR=/run/user/$user_manager\" \"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$user_manager/bus\")"));
+        // Ended before the hygiene that kills runner's processes.
+        let finish = job.split("finish() {").nth(1).unwrap();
+        let ended = finish.find("loginctl terminate-user runner").unwrap();
+        assert!(finish.find("loginctl disable-linger runner").unwrap() < ended);
+        assert!(ended < finish.find("stop_runner || true").unwrap());
+        // With a desktop, the session uses the user manager's bus instead of one of its own.
+        let both = session_job(Os::LinuxArm64, Some(Desktop::X11), true, false);
+        assert!(
+            both.find("loginctl enable-linger runner").unwrap()
+                < both.find("== desktop: x11").unwrap()
+        );
+        assert!(both.contains("  session=(bash -c \"$desktop\" desktop \"$shots\" x11)\n"));
+    }
+
+    #[test]
+    fn a_wsl_run_imports_a_fresh_distribution_as_the_user_and_shuts_wsl_down_after() {
+        let plain = windows_job(false, &["check"]);
+        assert!(plain.contains("$wsl = $false\n"));
+        assert!(!plain.contains("--import"));
+        let job = session_job(Os::Windows, None, false, true);
+        no_placeholder_left(&job);
+        let body = here_string(&job, "body");
+        assert!(body.contains("$wsl = $true\n"));
+        // As the user (the body), never SYSTEM: the job's SYSTEM part has no WSL.
+        let system = job.split("$body = @'\n").next().unwrap();
+        assert!(!system.contains("wsl.exe"));
+        let setup = body.split("  if ($wsl) {\n").nth(1).unwrap();
+        let unregister = setup.find("Invoke-Step $wslExe @('--unregister', $name)").unwrap();
+        let import = setup
+            .find("Invoke-Step $wslExe @('--import', 'Ubuntu', \"$runDir\\wsl\", 'C:\\console-dev\\wsl\\ubuntu-24.04-rootfs.tar.gz', '--version', '2')")
+            .unwrap();
+        assert!(unregister < import);
+        assert!(
+            setup.contains(
+                "'--exec', 'useradd', '--create-home', '--shell', '/bin/bash', 'runner')"
+            )
+        );
+        assert!(setup.contains("'printf ''\\n[user]\\ndefault=runner\\n'' >> /etc/wsl.conf'"));
+        assert!(setup.contains(
+            "Invoke-Step $wslExe @('--distribution', 'Ubuntu', '--exec', 'uname', '-a')"
+        ));
+        assert!(setup.contains("$env:CONSOLE_WSL_DISTRO = 'Ubuntu'"));
+        assert!(setup.contains("$wslExe = 'C:\\Program Files\\WSL\\wsl.exe'"));
+        // No argument has a double quote (Windows PowerShell 5.1 would mangle it).
+        for line in setup.lines().filter(|l| l.contains("Invoke-Step $wslExe")) {
+            assert!(!line.contains("\"") || line.contains("\"$runDir\\wsl\""), "{line}");
+        }
+        assert!(
+            body.contains(
+                "$status = Invoke-Logged 'C:\\Program Files\\WSL\\wsl.exe' @('--shutdown')"
+            )
+        );
+    }
+
+    #[test]
+    fn a_windows_desktop_run_tells_the_command_its_desktop_and_screenshot_directory() {
+        let body = here_string(&desktop_job(), "body").to_string();
+        assert!(body.contains("  $env:CONSOLE_DESKTOP = 'windows'\n"));
+        assert!(body.contains("  $env:CONSOLE_SCREENSHOTS = \"$results\\screenshots\"\n"));
+    }
+
+    #[test]
+    fn the_wsl_image_bakes_in_two_parts_with_a_restart_and_checks_what_it_made() {
+        let plain = bake(Os::Windows, &toolchain(), &source(), false);
+        assert!(!plain.contains("wsl.msi") && !plain.contains("VirtualMachinePlatform"));
+        assert!(plain.contains("EC2Launch.exe\" @('reset', '-c')"));
+        assert!(plain.trim_end().ends_with("Write-Output '== image ready'"));
+        let wsl = bake(Os::Windows, &toolchain(), &source(), true);
+        no_placeholder_left(&wsl);
+        let pins::WslPins { msi, rootfs } = pins::WSL;
+        for pinned in [msi.url, msi.sha256, rootfs.url, rootfs.sha256] {
+            assert!(wsl.contains(pinned), "{pinned}");
+        }
+        // The root file system into the developer cache after its permissions are set (so it is
+        // read-only for the user and checked with it).
+        let locked = wsl
+            .find("Invoke-Native \"$system\\icacls.exe\" @($devCache, '/inheritance:r'")
+            .unwrap();
+        assert!(locked < wsl.find(rootfs.url).unwrap());
+        assert!(wsl.contains(
+            "Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart"
+        ));
+        assert!(wsl.contains("@('Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform')"));
+        // The first part ends with a restart, not with the image's EC2Launch reset.
+        assert!(!wsl.contains("EC2Launch.exe"));
+        assert!(wsl.contains("& \"$system\\shutdown.exe\" /r /t 30"));
+        let abort = wsl.find("shutdown.exe\" /a").unwrap();
+        assert!(abort < wsl.find("shutdown.exe\" /r /t 30").unwrap());
+        // The second part checks the features, the hypervisor, the package, and the root file
+        // system, then ends as every Windows bake does.
+        let finish = bake_wsl_finish();
+        no_placeholder_left(&finish);
+        assert!(finish.contains("if ($state -ne 'Enabled') { throw"));
+        assert!(finish.contains("if (-not $hypervisor) { throw"));
+        assert!(finish.contains(&format!("if (\"$version\" -ne '{}') {{ throw", msi.version)));
+        assert!(finish.contains(&format!("if ($rootfs -ne '{}') {{ throw", rootfs.sha256)));
+        assert!(finish.contains("EC2Launch.exe\" @('reset', '-c')"));
+        assert!(finish.trim_end().ends_with("Write-Output '== image ready'"));
+        let probe = bake_wsl_restarted();
+        assert!(probe.contains(&format!("exit {NOT_RESTARTED}")));
+        // Every Windows image gets the musl targets of the WSL agent.
+        assert!(plain.contains("x86_64-unknown-linux-musl,aarch64-unknown-linux-musl"));
+    }
+
+    #[test]
+    fn linux_images_carry_the_desktop_the_scenario_programs_and_powershell() {
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source(), false);
+        no_placeholder_left(&linux);
+        for package in LINUX_DESKTOP_PACKAGES.iter().chain(LINUX_SCENARIO_PACKAGES) {
+            assert!(linux.contains(&format!(" {package}")), "{package}");
+        }
+        for package in [
+            "xvfb",
+            "mesa-vulkan-drivers",
+            "at-spi2-core",
+            "ibus-mozc",
+            "sway",
+            "wtype",
+            "grim",
+            "fonts-noto-cjk",
+        ] {
+            assert!(LINUX_DESKTOP_PACKAGES.contains(&package), "{package}");
+        }
+        let pwsh = pins::for_os(Os::LinuxArm64).linux_pwsh.unwrap();
+        assert!(
+            linux.contains(&format!("fetch '{}' '{}' \"$dl/pwsh.tar.gz\"", pwsh.url, pwsh.sha256))
+        );
+        // The bake fails without lavapipe, which GPUI renders through on the desktop runs.
+        assert!(linux.contains("|| { echo \"no lavapipe (llvmpipe) Vulkan device\"; exit 1; }"));
+        let x64 = bake(Os::LinuxX64, &toolchain(), &source(), false);
+        assert!(x64.contains(pins::for_os(Os::LinuxX64).linux_pwsh.unwrap().url));
+    }
+
+    #[test]
+    fn a_gpu_builder_installs_only_a_validly_signed_driver_of_the_pinned_size() {
+        let driver = GpuDriver {
+            url: "s3://bucket-1/bundles/nvidia/v/d.exe",
+            region: "eu-north-1",
+            size: 748_151_912,
+        };
+        let data = user_data(Os::Windows, true, Some(&driver));
+        no_placeholder_left(&data);
+        let gpu = data.split("# GPU builder:").nth(1).unwrap();
+        let gpu = gpu.split("# Desktop builder:").next().unwrap();
+        let download = gpu
+            .find("s3 cp 's3://bucket-1/bundles/nvidia/v/d.exe' $driver --region 'eu-north-1'")
+            .unwrap();
+        let size = gpu.find("if ($size -ne 748151912)").unwrap();
+        let signed = gpu.find("$signature.Status -ne 'Valid'").unwrap();
+        let install = gpu.find("Start-Process -FilePath $driver").unwrap();
+        assert!(download < size && size < signed && signed < install);
+        assert!(gpu.contains("Disable-PnpDevice -Confirm:$false"));
+        assert!(
+            gpu.contains(
+                "Set-Content -Path 'C:\\console\\desktop-failed' -Value \"GPU driver: $_\""
+            )
+        );
+        // Before the desktop setup, whose restart starts the driver.
+        assert!(data.find("# GPU builder:").unwrap() < data.find("# Desktop builder:").unwrap());
+        // Only a desktop builder gets it.
+        assert!(!user_data(Os::Windows, false, Some(&driver)).contains("GPU builder"));
     }
 
     /// The words of a line of single-quoted shell words (`'a' 'b'\''c'`).
@@ -3414,15 +4248,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Bash: syntax only (`-n` reads the script and runs nothing).
         if let Some(bash) = real_bash() {
-            let linux_bake = bake(Os::LinuxArm64, &toolchain(), &source());
+            let linux_bake = bake(Os::LinuxArm64, &toolchain(), &source(), false);
             let plain_job = linux_job(false);
+            let x11 = session_job(Os::LinuxArm64, Some(Desktop::X11), false, false);
+            let sway = session_job(Os::LinuxX64, Some(Desktop::Sway), true, false);
+            let session = x11
+                .split("<<'CONSOLE_DESKTOP_EOF'\n")
+                .nth(1)
+                .unwrap()
+                .split("\nCONSOLE_DESKTOP_EOF\n")
+                .next()
+                .unwrap()
+                .to_string();
             let scripts = [
-                ("user-data.sh", user_data(Os::LinuxArm64, false)),
+                ("user-data.sh", user_data(Os::LinuxArm64, false, None)),
                 ("job.sh", unwrapped(&plain_job).to_string()),
                 (
                     "direct-job.sh",
                     unwrapped(&direct_job(Os::LinuxArm64, &["nextest"], &["x"])).to_string(),
                 ),
+                ("x11-job.sh", unwrapped(&x11).to_string()),
+                ("sway-manager-job.sh", unwrapped(&sway).to_string()),
+                ("desktop-session.sh", session),
                 ("bake.sh", unwrapped(&linux_bake).to_string()),
             ];
             for (name, text) in scripts {
@@ -3450,14 +4297,23 @@ mod tests {
             return;
         }
         let job = windows_job(false, &["nextest", "run"]);
-        let windows_bake = bake(Os::Windows, &toolchain(), &source());
-        let windows_data = user_data(Os::Windows, true);
+        let windows_bake = bake(Os::Windows, &toolchain(), &source(), false);
+        let windows_data = user_data(Os::Windows, true, None);
         let trial_job = trial::job(&trial::TrialJob {
             run_id: "20261119-101500-ab12",
             bucket: "b",
             timeout_minutes: 120,
         });
         let data = windows_data
+            .strip_prefix("<powershell>\n")
+            .unwrap()
+            .strip_suffix("</powershell>\n")
+            .unwrap();
+        let wsl_job = session_job(Os::Windows, Some(Desktop::Windows), false, true);
+        let wsl_bake = bake(Os::Windows, &toolchain(), &source(), true);
+        let driver = GpuDriver { url: "s3://b/bundles/nvidia/v/d.exe", region: "r", size: 1 };
+        let gpu_user_data = user_data(Os::Windows, true, Some(&driver));
+        let gpu_data = gpu_user_data
             .strip_prefix("<powershell>\n")
             .unwrap()
             .strip_suffix("</powershell>\n")
@@ -3481,6 +4337,12 @@ mod tests {
             ("trial-job.ps1", trial_job.clone()),
             ("trial-body.ps1", here_string(&trial_job, "body").to_string()),
             ("read-kept.ps1", read_kept("20261119-101500-ab12")),
+            ("wsl-job.ps1", wsl_job.clone()),
+            ("wsl-body.ps1", here_string(&wsl_job, "body").to_string()),
+            ("wsl-bake.ps1", wsl_bake),
+            ("wsl-restarted.ps1", bake_wsl_restarted()),
+            ("wsl-finish.ps1", bake_wsl_finish()),
+            ("gpu-user-data.ps1", gpu_data.to_string()),
         ];
         for (name, text) in scripts {
             let path = dir.path().join(name);
@@ -3613,7 +4475,7 @@ mod tests {
         assert!(script.contains("if ($code -eq 3010) {"));
         // A merged stderr line is printed as its text, never as a raw error record (an empty one
         // would print as "System.Management.Automation.RemoteException").
-        let bake = bake(Os::Windows, &toolchain(), &source());
+        let bake = bake(Os::Windows, &toolchain(), &source(), false);
         for text in [&script, &bake] {
             assert!(!text.contains("ForEach-Object { \"$_\" }"));
             assert!(!text.contains("ForEach-Object { $log.WriteLine(\"$_\") }"));
@@ -3838,7 +4700,7 @@ mod tests {
         assert!(linux.contains(sh));
         assert!(linux.contains("  stop_runner || true\n"));
         // The bakes end the user's processes before they copy what it built.
-        let windows = bake(Os::Windows, &toolchain(), &source());
+        let windows = bake(Os::Windows, &toolchain(), &source(), false);
         let built =
             windows.find("Unregister-ScheduledTask -TaskName 'console-bake-build'").unwrap();
         let stopped = windows[built..]
@@ -3854,7 +4716,7 @@ mod tests {
                 .unwrap()
                 < windows.find("EC2Launch.exe").unwrap()
         );
-        let linux = bake(Os::LinuxArm64, &toolchain(), &source());
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source(), false);
         assert!(linux.contains(
             "if crontab -l -u runner > /dev/null 2>&1 || [ -e /var/spool/cron/crontabs/runner ]; then"
         ));
@@ -3912,8 +4774,8 @@ mod tests {
         assert!(!body.contains("Invoke-Step 'git'") && !body.contains("& sccache"));
         // Every task's PowerShell runs without profiles.
         let desktop = desktop_job();
-        let data = user_data(Os::Windows, true);
-        let baked = bake(Os::Windows, &toolchain(), &source());
+        let data = user_data(Os::Windows, true, None);
+        let baked = bake(Os::Windows, &toolchain(), &source(), false);
         for text in [&script, &desktop, &data, &baked] {
             let tasks: Vec<&str> = text
                 .lines()
@@ -3930,7 +4792,7 @@ mod tests {
         }
         // The toolchain and the cargo configuration are SYSTEM's / root's; the user may add to
         // CARGO_HOME but not replace or delete what is there.
-        let windows = bake(Os::Windows, &toolchain(), &source());
+        let windows = bake(Os::Windows, &toolchain(), &source(), false);
         assert!(windows.contains(
             "New-Item -ItemType HardLink -Path 'C:\\rust\\cargo\\config' -Value 'C:\\rust\\cargo\\config.toml'"
         ));
@@ -3953,7 +4815,7 @@ mod tests {
         // The user's per-user state is not locked (accepted, see "Threat model"): the bake
         // neither changes its registry nor deletes its profile.
         assert!(!windows.contains("Remove-CimInstance") && !windows.contains("Set-Acl"));
-        let linux = bake(Os::LinuxArm64, &toolchain(), &source());
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source(), false);
         assert!(linux.contains("ln -f /opt/cargo/config.toml /opt/cargo/config\nchown -R -h root:root /opt/rustup /opt/cargo\nchmod -R go-w /opt/rustup /opt/cargo\nchgrp runner /opt/cargo\nchmod 1775 /opt/cargo\n"));
         assert!(
             linux.contains(
@@ -3969,7 +4831,7 @@ mod tests {
 
     #[test]
     fn bakes_lock_down_what_system_and_root_use_and_check_it() {
-        let windows = bake(Os::Windows, &toolchain(), &source());
+        let windows = bake(Os::Windows, &toolchain(), &source(), false);
         assert!(!windows.contains("SetEnvironmentVariable"), "the machine Path is not changed");
         assert!(windows.contains("'C:\\r', '/inheritance:r', '/grant:r'"));
         assert!(windows.contains(
@@ -4015,7 +4877,7 @@ mod tests {
         ] {
             assert!(!windows.contains(bare), "bare call {bare} in the Windows bake");
         }
-        let linux = bake(Os::LinuxArm64, &toolchain(), &source());
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source(), false);
         assert!(linux.contains(&format!(
             "for dir in $(echo '{LINUX_ROOT_PATH}' | tr ':' ' ') /var/console /var/console/active \
              /opt/console-dev /opt/rustup /opt/cargo/bin; do"
@@ -4032,13 +4894,20 @@ mod tests {
         // writable by group or others.
         assert!(linux.contains(
             "find /opt/console-dev /opt/rustup /opt/cargo/bin /opt/cargo/config /opt/cargo/config.toml \
-             \\( ! -user root -o ! -group root -o \\( ! -type l -perm /022 \\) \\) -print -quit"
+             /opt/microsoft \\( ! -user root -o ! -group root -o \\( ! -type l -perm /022 \\) \\) -print -quit"
         ));
+        // PowerShell from its pinned archive: whatever owners and modes the archive recorded, it
+        // is root's and read-only for runner, and checked as such above.
+        let unpacked = linux
+            .find("--no-same-owner --no-same-permissions\nchown -R -h root:root /opt/microsoft\nchmod -R go-w /opt/microsoft\n")
+            .unwrap();
+        assert!(unpacked < linux.find("find /opt/console-dev /opt/rustup").unwrap());
+        assert!(linux.contains("ln -sfn /opt/microsoft/powershell/7/pwsh /usr/local/bin/pwsh"));
     }
 
     #[test]
     fn bakes_build_the_pinned_libraries_as_the_user_and_check_what_they_take() {
-        let linux = bake(Os::LinuxArm64, &toolchain(), &source());
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source(), false);
         no_placeholder_left(&linux);
         assert!(
             linux.contains("aws s3 cp 's3://bucket-1/bundles/bake-1.bundle' \"$dl/src.bundle\"")
@@ -4098,7 +4967,7 @@ mod tests {
         );
         assert!(linux.find("chmod 1775 /opt/cargo").unwrap() < user);
 
-        let windows = bake(Os::Windows, &toolchain(), &source());
+        let windows = bake(Os::Windows, &toolchain(), &source(), false);
         no_placeholder_left(&windows);
         let build =
             windows.split("$buildScript = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
@@ -4200,7 +5069,7 @@ mod tests {
 
     #[test]
     fn the_windows_image_gives_console_runner_the_input_methods_and_a_desktop_for_gui_tests() {
-        let windows = bake(Os::Windows, &toolchain(), &source());
+        let windows = bake(Os::Windows, &toolchain(), &source(), false);
         // Each input method must be registered in the system, then it goes into the user's list.
         assert!(
             windows
@@ -4296,7 +5165,7 @@ mod tests {
     #[test]
     fn bakes_pin_every_download_and_install_the_toolchain_and_the_user() {
         for os in Os::ALL {
-            let script = bake(os, &toolchain(), &source());
+            let script = bake(os, &toolchain(), &source(), false);
             no_placeholder_left(&script);
             let pins = pins::for_os(os);
             let mut all =
@@ -4310,14 +5179,14 @@ mod tests {
             assert!(script.contains("rustfmt,clippy"));
             assert!(script.contains("aarch64-apple-darwin"));
         }
-        let windows = bake(Os::Windows, &toolchain(), &source());
+        let windows = bake(Os::Windows, &toolchain(), &source(), false);
         assert!(windows.contains("'--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'"));
         assert!(windows.contains("EC2Launch.exe\" @('reset', '-c')"));
         assert!(windows.contains("New-LocalUser -Name 'console-runner'"));
         assert!(windows.contains("throw 'console-runner must not be an administrator'"));
         assert!(windows.contains("SeBatchLogonRight = *$sid"));
         assert!(windows.contains("throw 'console-runner does not run at Medium integrity'"));
-        let linux = bake(Os::LinuxArm64, &toolchain(), &source());
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source(), false);
         assert!(linux.contains("gcc-x86-64-linux-gnu"));
         assert!(
             linux.contains("[target.x86_64-unknown-linux-gnu]\nlinker = \"x86_64-linux-gnu-gcc\"")
@@ -4330,7 +5199,7 @@ mod tests {
 
     #[test]
     fn the_windows_image_has_the_scenario_tools_checked_as_system_and_as_the_runner() {
-        let script = bake(Os::Windows, &toolchain(), &source());
+        let script = bake(Os::Windows, &toolchain(), &source(), false);
         let pins::WindowsPins { neovim, python, .. } = pins::for_os(Os::Windows).windows.unwrap();
         // Installed by SYSTEM from the pinned downloads; Neovim and Python on the machine Path.
         assert!(script.contains(&format!(
@@ -4404,7 +5273,7 @@ mod tests {
             );
             assert!(!tree.contains(r"C:\Users"), "{tree}");
         }
-        let script = bake(Os::Windows, &toolchain(), &source());
+        let script = bake(Os::Windows, &toolchain(), &source(), false);
         no_placeholder_left(&script);
         // Each tree is checked entry by entry and left out if console-runner could write in it.
         let section = script.split("== hydration at boot").nth(1).unwrap();
@@ -4457,16 +5326,23 @@ mod tests {
     #[test]
     fn no_script_overrides_the_execution_policy_or_encodes_itself() {
         let cargo = args(&["check"]);
+        let driver = GpuDriver { url: "s3://b/k", region: "r", size: 1 };
         let mut scripts = vec![
             desktop_probe(),
             desktop_job(),
             trial::job(&trial::TrialJob { run_id: "r", bucket: "b", timeout_minutes: 90 }),
             read_kept("r"),
+            session_job(Os::Windows, Some(Desktop::Windows), false, true),
+            session_job(Os::LinuxArm64, Some(Desktop::Sway), true, false),
+            bake(Os::Windows, &toolchain(), &source(), true),
+            bake_wsl_finish(),
+            bake_wsl_restarted(),
+            user_data(Os::Windows, true, Some(&driver)),
         ];
         for os in Os::ALL {
-            scripts.push(user_data(os, false));
-            scripts.push(user_data(os, true));
-            scripts.push(bake(os, &toolchain(), &source()));
+            scripts.push(user_data(os, false, None));
+            scripts.push(user_data(os, true, None));
+            scripts.push(bake(os, &toolchain(), &source(), false));
             for as_system in [false, true] {
                 for scratch_gib in [None, Some(20)] {
                     scripts.push(job(&Job {
@@ -4478,7 +5354,9 @@ mod tests {
                         cargo_args: &cargo,
                         prepare: &[],
                         as_system,
-                        desktop: false,
+                        desktop: None,
+                        user_manager: false,
+                        wsl: false,
                         timeout_minutes: 60,
                         scratch_gib,
                     }));
@@ -4503,7 +5381,9 @@ mod tests {
             cargo_args: &args(cargo),
             prepare: &args(prepare),
             as_system: false,
-            desktop: false,
+            desktop: None,
+            user_manager: false,
+            wsl: false,
             timeout_minutes: 30,
             scratch_gib: None,
         })

@@ -11,10 +11,18 @@
 //! take one run at a time (the builder's lease).
 //! The process exits with cargo's true status, read from the job's `exit-code` result file.
 //!
-//! `--desktop` runs the command in the interactive desktop session of a Windows desktop
-//! builder (which only desktop runs use, one at a time), so that windows,
-//! input methods, UI Automation, and screenshots work; the job saves screenshots of that
-//! desktop in `screenshots/` of the results.
+//! `--desktop` runs the command in a desktop: on Windows the interactive desktop session of a
+//! desktop builder (which only desktop runs use, one at a time), so that windows, input methods,
+//! UI Automation, and screenshots work; on Linux an X server in memory (or with `--sway` a
+//! headless sway) with AT-SPI and software Vulkan, which the job starts for the command. The job
+//! saves screenshots of that desktop in `screenshots/` of the results. `--user-manager` gives the
+//! Linux build user a systemd user manager for the run.
+//!
+//! `--wsl` runs on a Windows builder with nested virtualization from the `windows-wsl` image, and
+//! the job imports a fresh WSL distribution for the build user first; `--bare-metal` runs it on
+//! bare metal instead (explicit only, at most four hours of builder lifetime a day). `--gpu` runs
+//! a Windows desktop run on an NVIDIA GPU builder. Bare-metal and GPU builders serve the run alone
+//! and live only as long as it needs (see `scripts`, "WSL builders", "GPU builders").
 //!
 //! `--scratch-volume <GiB>` attaches a new, empty data volume to the run's own builder and
 //! names the run's directory on it in `CONSOLE_SCRATCH_DIR` (see `scripts`, "Scratch volume").
@@ -28,11 +36,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 
-use super::ami;
+use super::ami::{self, ImageKind};
 use super::builder::{self, Builder, Launch, Outcome};
 use super::lease::{self, Lease, S3Store};
-use super::prices;
-use super::scripts::{self, Job};
+use super::pins;
+use super::prices::{self, Hardware};
+use super::scripts::{self, Desktop, GpuDriver, Job};
 use super::setup::Infra;
 use super::tags;
 use super::{Ctx, Os, clock};
@@ -50,11 +59,35 @@ pub struct Args {
     /// image or setup steps; tests and builds run as the standard user.
     #[arg(long, conflicts_with = "desktop")]
     as_system: bool,
-    /// Windows: run in the standard user's interactive desktop session on a desktop builder
-    /// (GUI tests: windows, input methods, UI Automation). Results include screenshots of the
-    /// desktop (`screenshots/`). Applies the GPUI memory floor.
+    /// Run in a desktop (GUI tests: windows, input methods, accessibility). Windows: the
+    /// standard user's interactive session on a desktop builder (UI Automation); applies the
+    /// GPUI memory floor. Linux: an X server in memory (Xvfb), or a headless sway with
+    /// `--sway`, in a D-Bus session with AT-SPI, rendered by Mesa's software Vulkan. Results
+    /// include screenshots of the desktop (`screenshots/`).
     #[arg(long)]
     desktop: bool,
+    /// Linux, with `--desktop`: a headless sway (Wayland) instead of the X server.
+    #[arg(long, requires = "desktop")]
+    sway: bool,
+    /// Linux: the build user gets a systemd user manager for the run (`loginctl
+    /// enable-linger`), and the command its runtime directory and session bus (user units).
+    #[arg(long, conflicts_with = "as_system")]
+    user_manager: bool,
+    /// Windows: WSL2. A builder with nested virtualization from the `windows-wsl` image; the
+    /// job imports a fresh Ubuntu 24.04 for the build user (`CONSOLE_WSL_DISTRO`) before the
+    /// command.
+    #[arg(long, conflicts_with = "as_system")]
+    wsl: bool,
+    /// With `--wsl`: a bare-metal builder (`c7i`/`m7i.metal-24xl`, about $5 an hour on spot and
+    /// $8–9 on demand) instead of nested virtualization; never chosen otherwise, at most four
+    /// hours of builder lifetime a day, and the builder serves this run alone.
+    #[arg(long, requires = "wsl")]
+    bare_metal: bool,
+    /// Windows, with `--desktop`: a builder with an NVIDIA GPU (about $0.45 an hour on spot,
+    /// $1.17 on demand for g4dn.2xlarge), whose user data installs the pinned NVIDIA driver;
+    /// never chosen otherwise, and the builder serves this run alone.
+    #[arg(long, requires = "desktop", conflicts_with = "wsl")]
+    gpu: bool,
     /// Run although the checkout has uncommitted changes (only `HEAD` is sent).
     #[arg(long)]
     allow_dirty: bool,
@@ -118,23 +151,72 @@ impl Args {
         self.prepare.as_deref().unwrap_or_default().split_whitespace().map(String::from).collect()
     }
 
+    /// What the run's builder needs beyond its OS.
+    fn hardware(&self) -> Hardware {
+        if self.bare_metal {
+            Hardware::Metal
+        } else if self.wsl {
+            Hardware::Nested
+        } else if self.gpu {
+            Hardware::Gpu
+        } else {
+            Hardware::Standard
+        }
+    }
+
+    /// The image the run's builder boots: the `windows-wsl` image for `--wsl`.
+    fn image_kind(&self) -> ImageKind {
+        if self.wsl { ImageKind::Wsl } else { ImageKind::Plain }
+    }
+
+    /// The desktop the command runs in, if any.
+    fn desktop_kind(&self) -> Option<Desktop> {
+        match (self.desktop, self.os.is_windows(), self.sway) {
+            (false, _, _) => None,
+            (true, true, _) => Some(Desktop::Windows),
+            (true, false, false) => Some(Desktop::X11),
+            (true, false, true) => Some(Desktop::Sway),
+        }
+    }
+
+    /// The lifetime of a new builder in minutes: the longest for a standard builder (a warm
+    /// Windows builder may take later runs); for a bare-metal or GPU builder, which serves this
+    /// run alone and costs several times as much, only what the run can need (its timeout, a
+    /// GPU desktop's driver and restart, the results) — also what a bare-metal launch is charged
+    /// against its daily cap.
+    fn lifetime_minutes(&self) -> u32 {
+        if self.hardware().costly() {
+            (self.timeout + COSTLY_MARGIN_MINUTES).min(scripts::MAX_LIFETIME_MINUTES)
+        } else {
+            scripts::MAX_LIFETIME_MINUTES
+        }
+    }
+
     /// Checks the arguments of both commands (see [`scripts::check_args`]); a direct nextest run
     /// starts with `nextest`, the subcommand name `cargo-nextest` expects.
     fn check(&self) -> Result<(), String> {
-        if self.desktop && !self.os.is_windows() {
-            return Err("--desktop needs --os windows".into());
+        if self.sway && self.os.is_windows() {
+            return Err("--sway needs --os linux-arm64 or linux-x64".into());
+        }
+        if self.user_manager && self.os.is_windows() {
+            return Err("--user-manager needs --os linux-arm64 or linux-x64".into());
+        }
+        if (self.wsl || self.gpu) && !self.os.is_windows() {
+            return Err("--wsl and --gpu need --os windows".into());
         }
         if self.scratch_volume.is_some() && !exclusive(self) {
             // The volume is attached when the builder is launched, and the job formats it.
             return Err("--scratch-volume needs a builder of the run's own: add --exclusive".into());
         }
+        let candidates = prices::candidates_for(self.os, self.hardware());
         if let Some(itype) = &self.instance_type
-            && !prices::candidates(self.os).contains(&itype.as_str())
+            && !candidates.contains(&itype.as_str())
         {
             return Err(format!(
-                "--instance-type {itype}: not a candidate for {} ({})",
+                "--instance-type {itype}: not a candidate for {} {} ({})",
                 self.os.name(),
-                prices::candidates(self.os).join(", ")
+                self.hardware().name(),
+                candidates.join(", ")
             ));
         }
         scripts::check_args(self.os, &self.cargo_args)?;
@@ -154,6 +236,10 @@ impl Args {
         self.gpui || self.desktop
     }
 }
+
+/// A bare-metal or GPU builder lives this much longer than its run's timeout: a GPU desktop's
+/// driver install and restart (up to the desktop wait of 15 minutes), SSM's grace, the results.
+const COSTLY_MARGIN_MINUTES: u32 = 30;
 
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     let output = Command::new("git").current_dir(root).args(args).output().context("git")?;
@@ -222,18 +308,38 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Some(prepare) => format!("cargo {prepare}, then "),
         None => String::new(),
     };
+    let hardware = match args.hardware() {
+        Hardware::Standard => String::new(),
+        other => format!(" {}", other.name()),
+    };
     println!(
-        "run {run_id}: {}{} at {head}: {prepare}{} {}",
+        "run {run_id}: {}{}{}{}{} at {head}: {prepare}{} {}",
         args.os.name(),
-        if args.desktop { " desktop" } else { "" },
+        args.desktop_kind().map(|d| format!(" desktop ({})", d.name())).unwrap_or_default(),
+        if args.user_manager { " user-manager" } else { "" },
+        if args.wsl { " wsl" } else { "" },
+        hardware,
         args.program().name(),
         args.cargo_args.join(" ")
     );
 
     let infra = Infra::lookup(ctx)?;
-    let image = ami::current(ctx, args.os)?.with_context(|| {
-        format!("no image for {0}; run `cargo xtask remote ami build --os {0}`", args.os.name())
+    let kind = args.image_kind();
+    let image = ami::current_of(ctx, args.os, kind)?.with_context(|| {
+        let wsl = if kind == ImageKind::Wsl { " --wsl" } else { "" };
+        format!(
+            "no {} image; run `cargo xtask remote ami build --os {}{wsl}`",
+            kind.label(args.os),
+            args.os.name()
+        )
     })?;
+    // A GPU builder's driver: AWS's pinned object version, copied into this farm's bucket.
+    let driver_url = if args.gpu { Some(stage_gpu_driver(ctx)?) } else { None };
+    let driver = driver_url.as_deref().map(|url| GpuDriver {
+        url,
+        region: &ctx.region,
+        size: pins::NVIDIA_GRID.size,
+    });
 
     let (_, size) = upload_bundle(ctx, &run_id, &dir)?;
     println!("run {run_id}: bundle of HEAD uploaded ({} KiB)", size / 1024);
@@ -245,8 +351,18 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let started = Instant::now();
     let mut result = None;
     for attempt in 1..=2 {
-        let (builder, held, ready) =
-            acquire(ctx, &infra, &image, &args, &purpose, &run_id, &store, ttl, attempt == 1)?;
+        let (builder, held, ready) = acquire(
+            ctx,
+            &infra,
+            &image,
+            &args,
+            &purpose,
+            &run_id,
+            &store,
+            ttl,
+            attempt == 1,
+            driver.as_ref(),
+        )?;
         log.flush()?;
         let attempt_from = log.stream_position()?;
         let outcome = execute(ctx, &args, &builder, &run_id, timeout_secs, &mut log);
@@ -392,9 +508,52 @@ fn ssm_timeout_secs(command_secs: u64) -> u64 {
 
 /// A builder that serves this run alone and is terminated after it: every Linux builder, and
 /// the builder of an `--as-system` run (a SYSTEM run can change what later runs execute, so no
-/// later run uses its builder), and the builder of an `--exclusive` run.
+/// later run uses its builder), of an `--exclusive` run, and of a bare-metal or GPU run (they
+/// cost several times a standard builder, so none is kept warm).
 fn exclusive(args: &Args) -> bool {
-    !args.os.reuses_builders() || args.as_system || args.exclusive
+    !args.os.reuses_builders() || args.as_system || args.exclusive || args.hardware().costly()
+}
+
+/// The bucket's copy of the GPU builders' NVIDIA driver ([`pins::NVIDIA_GRID`]), as an
+/// `s3://` URL: `bundles/nvidia/<version>/<file>` (`bundles/` is readable by builders and
+/// written only by clients; it expires after three days). If it is not there with the pinned
+/// size, the pinned object version of AWS's driver bucket is copied there (server side, only if
+/// it is still that version's ETag).
+fn stage_gpu_driver(ctx: &Ctx) -> anyhow::Result<String> {
+    let pin = pins::NVIDIA_GRID;
+    let bucket = ctx.bucket();
+    let key = gpu_driver_key(&pin);
+    let url = format!("s3://{bucket}/{key}");
+    let present = ctx
+        .aws
+        .json(["s3api", "head-object", "--bucket", &bucket, "--key", &key])
+        .ok()
+        .and_then(|head| head.get("ContentLength").and_then(serde_json::Value::as_u64));
+    if present == Some(pin.size) {
+        println!("gpu: driver {} in the bucket already", pin.file_name());
+        return Ok(url);
+    }
+    println!("gpu: copying the driver {} into the bucket", pin.file_name());
+    let source = format!("{}/{}?versionId={}", pin.bucket, pin.key, pin.version_id);
+    let etag = format!("\"{}\"", pin.etag);
+    ctx.aws.json([
+        "s3api",
+        "copy-object",
+        "--copy-source",
+        &source,
+        "--copy-source-if-match",
+        &etag,
+        "--bucket",
+        &bucket,
+        "--key",
+        &key,
+    ])?;
+    Ok(url)
+}
+
+/// The key of the bucket's copy of a pinned driver.
+fn gpu_driver_key(pin: &pins::S3Object) -> String {
+    format!("bundles/nvidia/{}/{}", pin.version_id, pin.file_name())
 }
 
 /// A builder with a held lease; `Some(boot-to-ready)` when it was launched for this run.
@@ -409,12 +568,19 @@ fn acquire(
     store: &S3Store<'_>,
     ttl: u64,
     allow_reuse: bool,
+    gpu_driver: Option<&GpuDriver<'_>>,
 ) -> anyhow::Result<(Builder, Lease, Option<Duration>)> {
     let os = args.os;
+    let hardware = args.hardware();
+    // A Windows desktop is a builder of its own kind (auto-logon); a Linux run makes its
+    // desktop in its job, on a builder of its own.
+    let windows_desktop = args.desktop && os.is_windows();
     if !exclusive(args) && allow_reuse {
         let floor = prices::memory_floor_gib(os, args.gpui_floor(), 0);
         let running = builder::list(ctx, "running")?;
-        let warm = builder::warm(&running, os, args.desktop, &image.id, floor, clock::now(), ttl);
+        let now = clock::now();
+        let warm =
+            builder::warm(&running, os, windows_desktop, hardware, &image.id, floor, now, ttl);
         for candidate in warm {
             if let Some(held) = lease::acquire(store, &candidate.id, run_id, clock::now(), ttl)? {
                 println!("builder: reusing {} ({})", candidate.id, candidate.itype);
@@ -427,12 +593,14 @@ fn acquire(
         gpui: args.gpui_floor(),
         image,
         purpose,
-        lifetime_minutes: scripts::MAX_LIFETIME_MINUTES,
+        lifetime_minutes: args.lifetime_minutes(),
         reusable: !exclusive(args),
-        desktop: args.desktop,
+        desktop: windows_desktop,
         spot: true,
         instance_type: args.instance_type.as_deref(),
         scratch_gib: args.scratch_volume,
+        hardware,
+        gpu_driver,
     };
     let requested = Instant::now();
     let new = builder::launch(ctx, infra, &launch)?;
@@ -444,7 +612,7 @@ fn acquire(
         }
     };
     let ready = builder::wait_online(ctx, &new.id, Duration::from_secs(20 * 60)).and_then(|_| {
-        if args.desktop {
+        if windows_desktop {
             let waited = builder::wait_desktop(ctx, &new)?;
             println!("builder: desktop session of {} ready after {} s", new.id, waited.as_secs());
         }
@@ -493,7 +661,9 @@ fn execute(
         cargo_args: &args.cargo_args,
         prepare: &prepare,
         as_system: args.as_system,
-        desktop: args.desktop,
+        desktop: args.desktop_kind(),
+        user_manager: args.user_manager,
+        wsl: args.wsl,
         timeout_minutes: args.timeout,
         scratch_gib: args.scratch_volume,
     });
@@ -660,19 +830,144 @@ mod tests {
     }
 
     #[test]
-    fn desktop_runs_are_windows_only_one_per_builder_and_never_system() {
+    fn desktop_runs_are_one_per_builder_and_never_system() {
         let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
         let desktop = parse(&["run", "--os", "windows", "--desktop", "--", "test"]).unwrap();
         assert_eq!(desktop.check(), Ok(()));
         assert!(desktop.gpui_floor());
+        assert_eq!(desktop.desktop_kind(), Some(Desktop::Windows));
         assert!(!exclusive(&desktop), "desktop builders are kept warm for desktop runs");
         let plain = parse(&["run", "--os", "windows", "--", "test"]).unwrap();
         assert!(!plain.gpui_floor());
-        let linux = parse(&["run", "--os", "linux-arm64", "--desktop", "--", "test"]).unwrap();
-        assert!(linux.check().unwrap_err().contains("--os windows"));
+        assert_eq!(plain.desktop_kind(), None);
         assert!(
             parse(&["run", "--os", "windows", "--desktop", "--as-system", "--", "x"]).is_err(),
             "a desktop run is always the standard user's"
+        );
+    }
+
+    #[test]
+    fn a_linux_desktop_is_x11_or_sway_and_the_user_manager_is_linux_only() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
+        let x11 = parse(&["run", "--os", "linux-arm64", "--desktop", "--", "test"]).unwrap();
+        assert_eq!(x11.check(), Ok(()));
+        assert_eq!(x11.desktop_kind(), Some(Desktop::X11));
+        assert!(exclusive(&x11), "a Linux builder serves one run");
+        let sway =
+            parse(&["run", "--os", "linux-x64", "--desktop", "--sway", "--", "test"]).unwrap();
+        assert_eq!(sway.desktop_kind(), Some(Desktop::Sway));
+        assert!(
+            parse(&["run", "--os", "linux-arm64", "--sway", "--", "x"]).is_err(),
+            "needs --desktop"
+        );
+        let windows_sway =
+            parse(&["run", "--os", "windows", "--desktop", "--sway", "--", "x"]).unwrap();
+        assert!(windows_sway.check().unwrap_err().contains("--sway"));
+        let manager =
+            parse(&["run", "--os", "linux-arm64", "--user-manager", "--", "test"]).unwrap();
+        assert_eq!(manager.check(), Ok(()));
+        let windows = parse(&["run", "--os", "windows", "--user-manager", "--", "x"]).unwrap();
+        assert!(windows.check().unwrap_err().contains("--user-manager"));
+        assert!(
+            parse(&["run", "--os", "linux-arm64", "--user-manager", "--as-system", "--", "x"])
+                .is_err(),
+            "the user manager is the build user's"
+        );
+    }
+
+    #[test]
+    fn wsl_runs_take_the_wsl_image_on_nested_virtualization_or_bare_metal_when_asked() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
+        let wsl = parse(&["run", "--os", "windows", "--wsl", "--", "test"]).unwrap();
+        assert_eq!(wsl.check(), Ok(()));
+        assert_eq!(wsl.hardware(), Hardware::Nested);
+        assert_eq!(wsl.image_kind(), ImageKind::Wsl);
+        assert!(!exclusive(&wsl), "nested builders are kept warm for WSL runs");
+        assert_eq!(wsl.lifetime_minutes(), scripts::MAX_LIFETIME_MINUTES);
+        let desktop = parse(&["run", "--os", "windows", "--wsl", "--desktop", "--", "t"]).unwrap();
+        assert_eq!(desktop.check(), Ok(()));
+        let linux = parse(&["run", "--os", "linux-arm64", "--wsl", "--", "test"]).unwrap();
+        assert!(linux.check().unwrap_err().contains("--os windows"));
+        assert!(parse(&["run", "--os", "windows", "--wsl", "--as-system", "--", "x"]).is_err());
+        // Bare metal only when asked for, only for WSL, a builder of the run's own, and only
+        // as long as the run needs (that lifetime counts against the daily cap).
+        assert!(parse(&["run", "--os", "windows", "--bare-metal", "--", "x"]).is_err());
+        let metal = parse(&[
+            "run",
+            "--os",
+            "windows",
+            "--wsl",
+            "--bare-metal",
+            "--timeout",
+            "45",
+            "--",
+            "t",
+        ])
+        .unwrap();
+        assert_eq!(metal.check(), Ok(()));
+        assert_eq!(metal.hardware(), Hardware::Metal);
+        assert_eq!(metal.image_kind(), ImageKind::Wsl);
+        assert!(exclusive(&metal));
+        assert_eq!(metal.lifetime_minutes(), 75);
+        // A reference type must be a candidate of the run's hardware.
+        let nested_type = parse(&[
+            "run",
+            "--os",
+            "windows",
+            "--wsl",
+            "--exclusive",
+            "--instance-type",
+            "c7i.2xlarge",
+            "--",
+            "t",
+        ])
+        .unwrap();
+        assert_eq!(nested_type.check(), Ok(()));
+        let metal_type = parse(&[
+            "run",
+            "--os",
+            "windows",
+            "--exclusive",
+            "--instance-type",
+            "c7i.metal-24xl",
+            "--",
+            "t",
+        ])
+        .unwrap();
+        assert!(metal_type.check().is_err(), "bare metal needs --wsl --bare-metal");
+    }
+
+    #[test]
+    fn gpu_runs_are_windows_desktop_runs_on_a_builder_of_their_own() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
+        let gpu = parse(&["run", "--os", "windows", "--desktop", "--gpu", "--", "test"]).unwrap();
+        assert_eq!(gpu.check(), Ok(()));
+        assert_eq!(gpu.hardware(), Hardware::Gpu);
+        assert_eq!(gpu.image_kind(), ImageKind::Plain);
+        assert!(exclusive(&gpu), "never kept warm");
+        assert_eq!(gpu.lifetime_minutes(), 90);
+        assert!(parse(&["run", "--os", "windows", "--gpu", "--", "x"]).is_err(), "needs --desktop");
+        assert!(
+            parse(&["run", "--os", "windows", "--desktop", "--gpu", "--wsl", "--", "x"]).is_err()
+        );
+        let linux = parse(&["run", "--os", "linux-x64", "--desktop", "--gpu", "--", "x"]).unwrap();
+        assert!(linux.check().is_err());
+        // The longest lifetime still bounds a long run.
+        let long =
+            parse(&["run", "--os", "windows", "--desktop", "--gpu", "--timeout", "150", "--", "x"])
+                .unwrap();
+        assert_eq!(long.lifetime_minutes(), scripts::MAX_LIFETIME_MINUTES);
+        assert_eq!(
+            gpu_driver_key(&pins::NVIDIA_GRID),
+            format!(
+                "bundles/nvidia/{}/{}",
+                pins::NVIDIA_GRID.version_id,
+                pins::NVIDIA_GRID.file_name()
+            )
+        );
+        assert!(
+            gpu_driver_key(&pins::NVIDIA_GRID).starts_with("bundles/"),
+            "builders read, not write"
         );
     }
 

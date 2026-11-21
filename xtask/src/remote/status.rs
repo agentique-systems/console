@@ -1,8 +1,9 @@
 //! `remote status` (every live resource tagged `Project=console`, with age and estimated cost)
 //! and `remote sweep` (remove what is billable and not needed, then verify).
 //!
-//! Costs are estimates: running instances at their current spot price (on-demand prices are
-//! not queried) plus the public IPv4 address; storage at the approximate list prices below.
+//! Costs are estimates: running instances at their current spot price, or for an on-demand
+//! instance its on-demand price from the AWS Price List API (shared tenancy, the OS's licence
+//! included), plus the public IPv4 address; storage at the approximate list prices below.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -13,7 +14,8 @@ use serde_json::Value;
 use super::aws::{AwsError, ErrorKind, array_at, is_expired, str_at};
 use super::builder::{self, Builder};
 use super::lease::{self, S3Store};
-use super::{Ctx, LOG_GROUP, SECURITY_GROUP, ami, clock, setup, tags};
+use super::prices::Hardware;
+use super::{Ctx, LOG_GROUP, Os, SECURITY_GROUP, ami, clock, setup, tags};
 
 /// Approximate list prices, USD (us-east-1; other regions differ by a few percent).
 const GP3_GB_MONTH: f64 = 0.08;
@@ -119,6 +121,69 @@ fn spot_price(ctx: &Ctx, b: &Builder) -> Option<f64> {
     str_at(&value, "/SpotPriceHistory/0/SpotPrice")?.parse().ok()
 }
 
+/// The region of the AWS Price List API's endpoint (it serves every region's prices).
+const PRICING_REGION: &str = "us-east-1";
+
+/// The Price List API's operating system of a builder.
+fn pricing_os(os: Os) -> &'static str {
+    if os.is_windows() { "Windows" } else { "Linux" }
+}
+
+/// The filters of a Price List query for the on-demand price of `itype` running `os` in
+/// `region`: shared tenancy, the OS's licence included, no preinstalled software, and only
+/// the product of a running instance (not a capacity reservation).
+pub fn on_demand_filters(region: &str, os: Os, itype: &str) -> Vec<String> {
+    [
+        ("instanceType", itype),
+        ("regionCode", region),
+        ("operatingSystem", pricing_os(os)),
+        ("tenancy", "Shared"),
+        ("preInstalledSw", "NA"),
+        ("licenseModel", "No License required"),
+        ("capacitystatus", "Used"),
+    ]
+    .into_iter()
+    .map(|(field, value)| format!("Type=TERM_MATCH,Field={field},Value={value}"))
+    .collect()
+}
+
+/// The USD price per hour in a `get-products` answer: the first on-demand price dimension of
+/// the first product (its price list entries are JSON documents in strings).
+pub fn parse_on_demand(value: &Value) -> Option<f64> {
+    let product: Value =
+        serde_json::from_str(array_at(value, "/PriceList").first()?.as_str()?).ok()?;
+    let term = product.pointer("/terms/OnDemand")?.as_object()?.values().next()?;
+    let dimension = term.get("priceDimensions")?.as_object()?.values().next()?;
+    str_at(dimension, "/pricePerUnit/USD")?.parse().ok()
+}
+
+/// The on-demand price per hour of a builder's type (the Price List API; `None` when it cannot
+/// be read).
+fn on_demand_price(ctx: &Ctx, b: &Builder) -> Option<f64> {
+    let os = b.os?;
+    let pricing = ctx.aws.in_region(PRICING_REGION);
+    let mut args = vec!["pricing".to_string(), "get-products".into(), "--service-code".into()];
+    args.push("AmazonEC2".into());
+    args.push("--filters".into());
+    args.extend(on_demand_filters(&ctx.region, os, &b.itype));
+    args.extend(["--max-items".to_string(), "1".to_string()]);
+    parse_on_demand(&pricing.json(&args).ok()?)
+}
+
+/// The kind of a builder as `status` shows it: its OS, `+desktop` for a desktop builder, and
+/// its hardware unless standard (`windows+desktop+gpu`, `windows+nested`).
+pub fn kind(b: &Builder) -> String {
+    let mut kind = b.os.map_or_else(|| "?".to_string(), |os| os.name().to_string());
+    if b.desktop {
+        kind.push_str("+desktop");
+    }
+    if b.hardware != Hardware::Standard {
+        kind.push('+');
+        kind.push_str(b.hardware.name());
+    }
+    kind
+}
+
 /// Bytes and object count of the project bucket (`None` when it does not exist).
 fn bucket_usage(ctx: &Ctx) -> anyhow::Result<Option<(f64, u64)>> {
     let result = ctx.aws.json([
@@ -148,22 +213,22 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     println!("instances: {}", instances.len());
     for b in &instances {
         let runs = Holders::read(&store, &b.id, now)?.describe();
-        let price = if b.spot && b.state == "running" { spot_price(ctx, b) } else { None };
+        let price = match (b.state.as_str(), b.spot) {
+            ("running", true) => spot_price(ctx, b),
+            ("running", false) => on_demand_price(ctx, b),
+            _ => None,
+        };
         if b.state == "running" {
             hourly += price.unwrap_or(0.0) + PUBLIC_IPV4_HOUR;
         }
         let cost = match (b.state.as_str(), price) {
             ("running", Some(p)) => format!("~${:.3}/h", p + PUBLIC_IPV4_HOUR),
-            ("running", None) => "on-demand price not queried".to_string(),
+            ("running", None) => "price unknown (the price could not be read)".to_string(),
             _ => "-".to_string(),
         };
-        let kind = match (b.os, b.desktop) {
-            (Some(os), true) => format!("{}+desktop", os.name()),
-            (Some(os), false) => os.name().to_string(),
-            (None, _) => "?".to_string(),
-        };
+        let kind = kind(b);
         println!(
-            "  {} {:<13} {:<12} {:<9} {:<15} purpose={} age={} expires={} runs={} {}",
+            "  {} {:<13} {:<14} {:<9} {:<21} purpose={} age={} expires={} runs={} {}",
             b.id,
             b.state,
             b.itype,
@@ -231,7 +296,7 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
         println!(
             "  {} {:<12} {:<9} {:<7} created={} {}",
             image.id,
-            image.os.map_or("?", |os| os.name()),
+            image.os.map_or_else(|| "?".to_string(), |os| image.kind.label(os)),
             image.state,
             mark,
             clock::format_utc(image.created_at),
@@ -528,7 +593,47 @@ mod tests {
             image: "ami-1".into(),
             reusable: false,
             desktop: false,
+            hardware: Hardware::Standard,
         }
+    }
+
+    #[test]
+    fn the_kind_shows_a_desktop_and_any_hardware_beyond_the_standard() {
+        let mut gpu = b("g", 0);
+        gpu.os = Some(Os::Windows);
+        gpu.desktop = true;
+        gpu.hardware = Hardware::Gpu;
+        assert_eq!(kind(&gpu), "windows+desktop+gpu");
+        let mut wsl = b("w", 0);
+        wsl.os = Some(Os::Windows);
+        wsl.hardware = Hardware::Nested;
+        assert_eq!(kind(&wsl), "windows+nested");
+        assert_eq!(kind(&b("l", 0)), "linux-arm64");
+    }
+
+    #[test]
+    fn the_on_demand_price_of_a_builder_is_read_from_the_price_list() {
+        let filters = on_demand_filters("eu-north-1", Os::Windows, "g4dn.2xlarge");
+        assert!(filters.contains(&"Type=TERM_MATCH,Field=instanceType,Value=g4dn.2xlarge".into()));
+        assert!(filters.contains(&"Type=TERM_MATCH,Field=regionCode,Value=eu-north-1".into()));
+        assert!(filters.contains(&"Type=TERM_MATCH,Field=operatingSystem,Value=Windows".into()));
+        assert!(filters.contains(&"Type=TERM_MATCH,Field=tenancy,Value=Shared".into()));
+        assert!(
+            on_demand_filters("r", Os::LinuxX64, "c7i.4xlarge")
+                .contains(&"Type=TERM_MATCH,Field=operatingSystem,Value=Linux".into())
+        );
+        // The shape `pricing get-products` returns (eu-north-1, 2026-11-21): each product a JSON
+        // document in a string.
+        let product = serde_json::json!({
+            "product": {"attributes": {"instanceType": "g4dn.2xlarge"}},
+            "terms": {"OnDemand": {"X.JRTCKXETXF": {"priceDimensions": {
+                "X.JRTCKXETXF.6YS6EN2CT7": {"unit": "Hrs", "pricePerUnit": {"USD": "1.1660000000"}}
+            }}}}
+        });
+        let answer = serde_json::json!({"PriceList": [product.to_string()]});
+        assert_eq!(parse_on_demand(&answer), Some(1.166));
+        assert_eq!(parse_on_demand(&serde_json::json!({"PriceList": []})), None);
+        assert_eq!(parse_on_demand(&serde_json::json!({"PriceList": ["not json"]})), None);
     }
 
     #[test]
