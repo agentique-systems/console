@@ -4385,9 +4385,9 @@ mod tests {
         assert!(script.contains("trap finish EXIT"));
         // The command timeout (60 minutes here) bounds both commands; SSM's own limit is longer.
         assert!(script.contains("\ndeadline=$(( $(date +%s) + 3600 ))\n"));
-        assert!(
-            script.contains(" timeout -k 60 \"$(left)\" /opt/cargo/bin/cargo \"${cargo_args[@]}\"")
-        );
+        assert!(script.contains(
+            " timeout -k 60 \"$(left)\" \"${session[@]}\" /opt/cargo/bin/cargo \"${cargo_args[@]}\""
+        ));
         assert!(script.contains("\nprepare_args=()\n"), "no command before cargo");
         assert!(script.contains("RUSTC_WRAPPER=/opt/cargo/bin/sccache"));
     }
@@ -5400,8 +5400,9 @@ mod tests {
         assert!(script.contains("\ncargo_args=('nextest' 'run' '-p' 'x')\n"));
         assert!(script.contains("\nprepare_args=('xtask' 'vt')\n"));
         assert!(script.contains("\necho \"== cargo-nextest ${cargo_args[*]}\"\n"));
+        // In the run's session (empty unless --desktop): the prepare command is not.
         assert!(script.contains(
-            " timeout -k 60 \"$(left)\" /opt/cargo/bin/cargo-nextest \"${cargo_args[@]}\""
+            " timeout -k 60 \"$(left)\" \"${session[@]}\" /opt/cargo/bin/cargo-nextest \"${cargo_args[@]}\""
         ));
         assert!(
             script
