@@ -50,7 +50,7 @@ const MISSING_SAMPLE: usize = 16;
 /// Frames of the write-ahead log at which [`Store::checkpoint_if_due`] checkpoints
 /// *(tunable)*: about 512 KiB of pages. Idle indexing writes the log without waiting for the
 /// disk, so the checkpoint after it flushes up to that much of the log and of the database.
-const CHECKPOINT_FRAMES: u64 = 128;
+pub(crate) const CHECKPOINT_FRAMES: u64 = 128;
 
 /// The directories of a store, all absolute and long-path safe.
 #[derive(Debug)]
@@ -1009,6 +1009,23 @@ impl Store {
     /// The store's connection, for tests that look at its tables (tests only).
     pub(crate) fn conn_for_tests(&self) -> &Connection {
         &self.conn
+    }
+
+    /// A step of indexing that never merges first, as the store indexed before merges became
+    /// steps of their own (tests only, to compare).
+    pub(crate) fn index_pieces_only(&mut self, limits: IndexLimits) -> Result<bool, IndexError> {
+        let total = self.budgets.total;
+        let step = self.without_waiting_for_the_disk(|store| {
+            search::index_step(
+                &mut store.conn,
+                &store.paths.output,
+                store.cache.get_mut(),
+                limits,
+                total,
+                store.failpoints,
+            )
+        })?;
+        Ok(step.unwrap_or(false))
     }
 }
 

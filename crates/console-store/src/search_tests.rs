@@ -20,7 +20,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::output::Budgets;
-use crate::store::Failpoint;
+use crate::store::{CHECKPOINT_FRAMES, Failpoint};
 use crate::testing::{Notebook, db_path, notebook, record, start_run};
 use crate::{MIGRATIONS, OutputWriter, Store, StoreError};
 
@@ -662,6 +662,118 @@ fn a_failed_step_changes_nothing_and_searches_stay_exact() {
     h.failed_index_step();
     h.check(1, EAGER);
     h.index_all();
+    h.check_rows();
+}
+
+/// The times of one way of stepping through the same indexing work.
+#[derive(Default)]
+struct Steps {
+    times: Vec<Duration>,
+    /// Steps inside which SQLite checkpointed its log: it held fewer frames after them.
+    checkpointed: usize,
+}
+
+impl Steps {
+    fn print(&mut self, name: &str) {
+        self.times.sort();
+        let at = |share: f64| {
+            let last = self.times.len().saturating_sub(1);
+            self.times.get((last as f64 * share).round() as usize).copied().unwrap_or_default()
+        };
+        let slow = self.times.iter().filter(|t| **t > Duration::from_millis(20)).count();
+        eprintln!(
+            "{name}: {} steps, p50 {:?}, p99 {:?}, slowest {:?}; {slow} over 20 ms, {} with a \
+             checkpoint inside",
+            self.times.len(),
+            at(0.5),
+            at(0.99),
+            at(1.0),
+            self.checkpointed
+        );
+    }
+}
+
+/// A store whose first stream holds 8 MiB of base64-like lines (every piece of it a segment of
+/// many leaf pages), none of it indexed yet.
+fn waiting_base64() -> Harness {
+    let base64: Vec<char> =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".chars().collect();
+    let mut h = Harness::new(2 * 1024 * 1024);
+    for batch in text_lines(&base64, 76, 1, 8 * 1024 * 1024).chunks(2_000) {
+        let writer = h.writers[0].as_mut().unwrap();
+        let next = writer.next_line();
+        writer.append(next, batch).unwrap();
+        h.publish(0b001, None);
+    }
+    h
+}
+
+/// Indexes everything as the store did before merges and checkpoints became steps of their
+/// own, with FTS5's `automerge` and SQLite's `wal_autocheckpoint` as given.
+fn index_as_before(automerge: i64, autocheckpoint: i64) -> Steps {
+    let mut h = waiting_base64();
+    let conn = h.store().conn_for_tests();
+    conn.execute(
+        "INSERT INTO output_text (output_text, rank) VALUES ('automerge', ?1)",
+        [automerge],
+    )
+    .unwrap();
+    conn.pragma_update(None, "wal_autocheckpoint", autocheckpoint).unwrap();
+    let mut steps = Steps::default();
+    loop {
+        let before = h.store().wal_frames().unwrap();
+        let started = Instant::now();
+        let more = h.store_mut().index_pieces_only(IndexLimits::DEFAULT).unwrap();
+        steps.times.push(started.elapsed());
+        if h.store().wal_frames().unwrap() < before {
+            steps.checkpointed += 1;
+        }
+        if !more {
+            break;
+        }
+    }
+    steps
+}
+
+/// M2-14: some steps of indexing took about 140 ms instead of 4 (the M-08 store stage), because
+/// FTS5 merged segments inside the write that added one (`automerge`) and SQLite checkpointed
+/// its log inside the commit that took it to 1,000 frames. Now neither happens inside a step of
+/// indexing: FTS5 never merges inside a write, merges are steps of their own, and the log is
+/// checkpointed as a step of its own before it holds `CHECKPOINT_FRAMES`, as the daemon's idle
+/// store thread does (`consoled::storage`). Prints the step times of each way (a test build:
+/// indicative; the M-08 benchmark measures and bounds them on the reference builder).
+#[test]
+fn merges_and_checkpoints_are_steps_of_their_own() {
+    index_as_before(4, 1_000).print("as before (automerge 4, checkpoints inside commits)");
+    index_as_before(4, 0).print("merges inside writes only");
+    index_as_before(0, 1_000).print("checkpoints inside commits only");
+    index_as_before(0, 0).print("neither");
+
+    let mut h = waiting_base64();
+    let automerge: i64 =
+        count(h.store().conn_for_tests(), "SELECT v FROM output_text_config WHERE k = 'automerge'");
+    assert_eq!(automerge, 0, "FTS5 never merges inside a write");
+    let (mut steps, mut checkpoints) = (Steps::default(), Steps::default());
+    loop {
+        let started = Instant::now();
+        if h.store_mut().checkpoint_if_due().unwrap() {
+            checkpoints.times.push(started.elapsed());
+            continue;
+        }
+        let before = h.store().wal_frames().unwrap();
+        assert!(before < CHECKPOINT_FRAMES, "the log is checkpointed before a step: {before}");
+        let started = Instant::now();
+        let more = h.store_mut().index_output(IndexLimits::DEFAULT).unwrap();
+        steps.times.push(started.elapsed());
+        let after = h.store().wal_frames().unwrap();
+        assert!(after >= before, "a step of indexing never checkpoints: {before} -> {after}");
+        if !more {
+            break;
+        }
+    }
+    steps.print("now: steps of indexing or merging");
+    checkpoints.print("now: checkpoints");
+    assert!(!checkpoints.times.is_empty(), "the work needs checkpoints, so they were tested");
     h.check_rows();
 }
 
