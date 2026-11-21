@@ -188,7 +188,7 @@ fn children(address: &str, (bus, path): &(String, String)) -> Vec<(String, Strin
     };
     // `([(':1.17', objectpath '/org/a11y/atspi/accessible/root'), …],)`
     let parts = quoted(&text);
-    parts.chunks(2).filter(|pair| pair.len() == 2).map(|p| (p[0].clone(), p[1].clone())).collect()
+    parts.chunks_exact(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect()
 }
 
 /// The name of an accessible object.

@@ -162,11 +162,12 @@ pub fn parse_on_demand(value: &Value) -> Option<f64> {
 fn on_demand_price(ctx: &Ctx, b: &Builder) -> Option<f64> {
     let os = b.os?;
     let pricing = ctx.aws.in_region(PRICING_REGION);
-    let mut args = vec!["pricing".to_string(), "get-products".into(), "--service-code".into()];
-    args.push("AmazonEC2".into());
-    args.push("--filters".into());
-    args.extend(on_demand_filters(&ctx.region, os, &b.itype));
-    args.extend(["--max-items".to_string(), "1".to_string()]);
+    let args: Vec<String> = ["pricing", "get-products", "--service-code", "AmazonEC2", "--filters"]
+        .into_iter()
+        .map(str::to_string)
+        .chain(on_demand_filters(&ctx.region, os, &b.itype))
+        .chain(["--max-items".to_string(), "1".to_string()])
+        .collect();
     parse_on_demand(&pricing.json(&args).ok()?)
 }
 

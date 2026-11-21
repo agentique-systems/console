@@ -378,7 +378,7 @@ mod tests {
         assert!(!NVIDIA_GRID.key.starts_with("latest/"), "a versioned folder, not latest/");
         assert!(NVIDIA_GRID.key.contains("server2025"));
         assert_eq!(NVIDIA_GRID.version_id.len(), 32);
-        assert!(NVIDIA_GRID.size > 100 << 20);
+        const { assert!(NVIDIA_GRID.size > 100 << 20) };
         assert_eq!(
             NVIDIA_GRID.file_name(),
             "596.86__grid_win10_win11_server2022_server2025_dch_64bit_international_aws_swl.exe"
