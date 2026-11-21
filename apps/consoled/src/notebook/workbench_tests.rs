@@ -71,7 +71,7 @@ fn running(notebook: &mut Notebook, surface: SurfaceId) -> KernelSessionId {
         last_input_seq: 0,
     };
     notebook.host_connected(info.id, &status, HOST, at(2));
-    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None };
+    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None };
     notebook.host_event(info.id, 1, hello, 0, at(3));
     assert_eq!(notebook.live(info.id).session().state(), KernelState::Idle);
     info.id

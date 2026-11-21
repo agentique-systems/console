@@ -208,6 +208,8 @@ pub fn status(request: &pb::ClientMessage, instance: DaemonInstanceId) -> Act {
         uptime_ms: 1,
         clients: 1,
         kernel_sessions: 0,
+        build: String::new(),
+        build_installed_ms: 0,
     };
     Act::Send(vec![frame(request.request_id, Answer::DaemonStatus(status))])
 }

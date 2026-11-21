@@ -761,6 +761,11 @@ impl Hub {
     fn answer(&mut self, conn: ConnId, request_id: u64, request: &Request) -> Outcome {
         match request {
             Request::DaemonStatus(_) => return Outcome::Now(self.status(), Next::Continue),
+            // A hand-over (client 2.3) is not a stop: refused until this daemon serves it.
+            Request::StopDaemon(stop) if stop.hand_over => {
+                let error = unsupported("this daemon does not hand over yet");
+                return Outcome::Now(Answer::Error(error.into()), Next::Continue);
+            }
             Request::StopDaemon(stop) => {
                 let (answer, next, plan) = self.stop_daemon(stop);
                 return if plan.is_empty() {
@@ -982,6 +987,9 @@ impl Hub {
             uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             clients: count(self.client_count()),
             kernel_sessions: count(kernels),
+            // The daemon does not report its build yet (client 2.3): empty means none.
+            build: String::new(),
+            build_installed_ms: 0,
         })
     }
 

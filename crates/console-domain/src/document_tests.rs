@@ -188,7 +188,7 @@ fn a_finished_run_never_changes_except_by_losing_output() {
     let mut d = doc();
     let kernel = KernelSessionId::new();
     let (_, run) = started(&mut d, kernel, 1);
-    let size = OutputSize { lines: 3, bytes: 30, longest_line_cells: 12, first_line: 0 };
+    let size = OutputSize { lines: 3, bytes: 30, longest_line_cells: 12, ..OutputSize::default() };
     d.grow_output(OutputSource::Run(run), size).unwrap();
     d.finish_run(run, RunStatus::Failed(101), Timestamp(40), cwd(), false).unwrap();
     let finished = d.run(run).unwrap().clone();
@@ -260,6 +260,7 @@ fn a_cell_lists_a_bounded_number_of_runs() {
                 text: "x".into(),
                 draft: None,
                 runs: full.clone(),
+                imported: false,
             }),
             revision: 1,
         }],
@@ -310,7 +311,7 @@ fn background_output_cells_grow_until_sealed() {
     let kernel = KernelSessionId::new();
     let cell = CellId::new();
     d.append_output_cell(cell, kernel, Timestamp(7)).unwrap();
-    let size = OutputSize { lines: 1, bytes: 4, longest_line_cells: 4, first_line: 0 };
+    let size = OutputSize { lines: 1, bytes: 4, longest_line_cells: 4, ..OutputSize::default() };
     d.grow_output(OutputSource::Cell(cell), size).unwrap();
     d.seal_output(cell).unwrap();
     assert!(d.cell(cell).unwrap().output().unwrap().sealed);
@@ -365,7 +366,12 @@ fn snapshots_with_inconsistent_runs_are_refused() {
     let (cell2, run2) = (CellId::new(), RunId::new());
     twice.cells.push(Cell {
         id: cell2,
-        kind: CellKind::Command(CommandCell { text: "y".into(), draft: None, runs: vec![run2] }),
+        kind: CellKind::Command(CommandCell {
+            text: "y".into(),
+            draft: None,
+            runs: vec![run2],
+            imported: false,
+        }),
         revision: 1,
     });
     twice.runs.push(Run {
@@ -517,6 +523,7 @@ impl Model {
                     bytes: old.bytes + 10 * u64::from(k),
                     longest_line_cells: old.longest_line_cells.max(u64::from(k) * 3),
                     first_line: old.first_line,
+                    removed: old.removed,
                 };
                 self.doc.grow_output(OutputSource::Run(run), size)
             }
@@ -625,4 +632,212 @@ proptest! {
         }
         prop_assert_eq!(Document::from_snapshot(model.doc.snapshot()).unwrap(), model.doc.clone());
     }
+}
+
+// --- Contract C-2.3: imported cells, run marks, removals, typed output items --------------------
+
+#[test]
+fn an_imported_runbook_is_a_document_whose_commands_are_marked_and_never_ran() {
+    // Spec §3.7: "creates a new surface whose command cells have no runs. Nothing runs on
+    // open. Cells from an imported file carry an imported marker until the user has run or
+    // edited them."
+    let (a, b, c) = (CellId::new(), CellId::new(), CellId::new());
+    let cells = vec![
+        (a, NewCell::Markdown("# Deploy".into())),
+        (b, NewCell::Command("Get-Date".into())),
+        (c, NewCell::Command("Get-Process".into())),
+    ];
+    let mut d = Document::import(DocumentId::new(), SurfaceId::new(), cells).unwrap();
+    assert_eq!(d.seq(), 0);
+    assert_eq!(d.runs().count(), 0, "nothing ran");
+    assert!(!d.cell(a).unwrap().imported() && d.cell(b).unwrap().imported());
+    // The first run of an imported cell is the runbook's, whatever it was asked as.
+    let kernel = KernelSessionId::new();
+    let run = RunId::new();
+    d.run_cell(b, 1, run, kernel, RunOrigin::User).unwrap();
+    assert_eq!(d.run(run).unwrap().origin, RunOrigin::Runbook);
+    assert!(!d.cell(b).unwrap().imported(), "running clears the marker");
+    let again = RunId::new();
+    d.run_cell(b, 2, again, kernel, RunOrigin::User).unwrap();
+    assert_eq!(d.run(again).unwrap().origin, RunOrigin::User);
+    // An edit clears it too.
+    d.edit_cell(c, 1, "Get-Process pwsh".into()).unwrap();
+    assert!(!d.cell(c).unwrap().imported());
+    // Bounded.
+    let many = (0..=crate::limits::MAX_RUNBOOK_CELLS)
+        .map(|_| (CellId::new(), NewCell::Markdown(String::new())))
+        .collect();
+    assert_eq!(
+        Document::import(DocumentId::new(), SurfaceId::new(), many),
+        Err(DocumentError::TooManyCells)
+    );
+}
+
+#[test]
+fn a_cell_never_becomes_imported_and_an_imported_one_has_no_runs() {
+    let mut d = doc();
+    let cell = CellId::new();
+    d.insert_cell(cell, None, NewCell::Command("ls".into())).unwrap();
+    let mut marked = d.cell(cell).unwrap().clone();
+    if let CellKind::Command(command) = &mut marked.kind {
+        command.imported = true;
+    }
+    marked.revision = 2;
+    let changes = vec![DocumentChange::CellUpdated(marked)];
+    let delta = Delta { document: d.id(), seq: d.seq() + 1, changes };
+    assert_eq!(d.apply(&delta), Err(DocumentError::Inconsistent("a cell became imported")));
+    let ran = Cell {
+        id: CellId::new(),
+        kind: CellKind::Command(CommandCell {
+            text: "ls".into(),
+            draft: None,
+            runs: vec![RunId::new()],
+            imported: true,
+        }),
+        revision: 1,
+    };
+    assert!(ran.validate().is_err());
+}
+
+#[test]
+fn marks_change_on_a_run_of_any_status_and_nothing_else_does() {
+    // Spec §3.4 "pin run, bookmark"; P-06: a finished run is otherwise immutable.
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (_, run) = started(&mut d, kernel, 1);
+    d.finish_run(run, RunStatus::Succeeded, Timestamp(50), cwd(), false).unwrap();
+    let mut replica = Document::from_snapshot(d.snapshot()).unwrap();
+    let pinned = RunMarks { pinned: true, bookmarked: false };
+    let delta = d.set_run_marks(run, pinned).unwrap().expect("a change");
+    assert_eq!(d.run(run).unwrap().marks, pinned);
+    assert_eq!(d.set_run_marks(run, pinned).unwrap(), None, "a repeat changes nothing");
+    replica.apply(&delta).unwrap();
+    assert_eq!(replica, d, "a replica takes the marks of a finished run");
+    // A queued run takes marks too.
+    let (cell, queued) = (CellId::new(), RunId::new());
+    d.append_command(cell, queued, kernel, "ls".into(), RunOrigin::User).unwrap();
+    let both = RunMarks { pinned: true, bookmarked: true };
+    d.set_run_marks(queued, both).unwrap().expect("a change");
+    assert!(d.run(queued).unwrap().marks.any());
+    // With the marks, nothing else of a finished run may change.
+    let tampered = Run { marks: both, status: RunStatus::Failed(1), ..d.run(run).unwrap().clone() };
+    let changes = vec![DocumentChange::RunUpdated(tampered)];
+    let delta = Delta { document: d.id(), seq: d.seq() + 1, changes };
+    assert_eq!(d.apply(&delta), Err(DocumentError::FinishedRun(run)));
+}
+
+#[test]
+fn removals_say_why_and_a_growing_stream_keeps_the_reason() {
+    // Spec §10.3: "earlier output removed" (retention while it runs), "output removed by
+    // retention", and the user's clear are told apart.
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (_, run) = started(&mut d, kernel, 1);
+    let source = OutputSource::Run(run);
+    let size = OutputSize { lines: 10, bytes: 100, longest_line_cells: 9, ..OutputSize::default() };
+    d.grow_output(source, size).unwrap();
+    d.remove_output(source, 4).unwrap();
+    let retained = d.run(run).unwrap().output;
+    assert_eq!((retained.first_line, retained.removed), (4, Some(OutputRemoval::Retention)));
+    // The store reports sizes without a reason: growth keeps it, a raised first line is
+    // retention's.
+    d.grow_output(source, OutputSize { lines: 12, bytes: 120, first_line: 4, ..size }).unwrap();
+    assert_eq!(d.run(run).unwrap().output.removed, Some(OutputRemoval::Retention));
+    d.grow_output(source, OutputSize { lines: 14, bytes: 140, first_line: 6, ..size }).unwrap();
+    assert_eq!(d.run(run).unwrap().output.first_line, 6);
+    d.finish_run(run, RunStatus::Succeeded, Timestamp(60), cwd(), false).unwrap();
+    d.clear_output(source, 14).unwrap();
+    let cleared = d.run(run).unwrap().output;
+    assert_eq!((cleared.first_line, cleared.removed), (14, Some(OutputRemoval::Cleared)));
+    assert!(d.clear_output(source, 14).is_err(), "nothing left to clear");
+}
+
+fn item(target: OutputSource, run: Option<RunId>, kernel: KernelSessionId) -> OutputItem {
+    OutputItem {
+        id: crate::ids::ItemId::new(),
+        target,
+        kind: "console.table".into(),
+        schema_version: 1,
+        fallback_preview: "a b\n1 2".into(),
+        fallback_bytes: 7,
+        state: crate::item::ItemState::Ok,
+        payload_bytes: 40,
+        assets: Vec::new(),
+        provenance: crate::item::Provenance { kernel_session: kernel, run, producer_pid: Some(7) },
+        created_at: Timestamp(20),
+    }
+}
+
+#[test]
+fn items_attach_to_started_runs_and_output_cells_and_go_with_them() {
+    // Spec §2.3, §9.1: typed output is attached to the run that produced it, or to an Output
+    // cell; deleting the cell, or clearing its output, removes it.
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (cell, run) = started(&mut d, kernel, 1);
+    let table = item(OutputSource::Run(run), Some(run), kernel);
+    let mut replica = Document::from_snapshot(d.snapshot()).unwrap();
+    let delta = d.add_item(table.clone()).unwrap();
+    assert!(matches!(delta.changes[0], DocumentChange::RunUpdated(_)), "with its target");
+    replica.apply(&delta).unwrap();
+    assert_eq!(replica, d);
+    // An item change without its target's record is refused: a reader that knows no items
+    // gets the delta without it, which must not be empty (client.md "Versions").
+    let alone = item(OutputSource::Run(run), Some(run), kernel);
+    let changes = vec![DocumentChange::ItemAdded(alone)];
+    let lonely = Delta { document: d.id(), seq: d.seq() + 1, changes };
+    assert_eq!(
+        d.clone().apply(&lonely),
+        Err(DocumentError::Inconsistent("an item change without its target's record"))
+    );
+    // Without the item change, the same delta applies to a replica that knows no items.
+    let mut older =
+        Document::from_snapshot(Snapshot { items: Vec::new(), ..replica.snapshot() }).unwrap();
+    let without = Delta {
+        document: d.id(),
+        seq: older.seq() + 1,
+        changes: vec![DocumentChange::RunUpdated(d.run(run).unwrap().clone())],
+    };
+    older.apply(&without).unwrap();
+    assert_eq!(d.items_of(OutputSource::Run(run)).count(), 1);
+    assert_eq!(d.add_item(table.clone()), Err(DocumentError::DuplicateItem(table.id)));
+    // A snapshot carries items, and a replica built from it equals the document.
+    assert_eq!(Document::from_snapshot(d.snapshot()).unwrap(), d);
+
+    // Not attached to a run that never started, nor to a command cell, nor elsewhere.
+    let (queued_cell, queued) = (CellId::new(), RunId::new());
+    d.append_command(queued_cell, queued, kernel, "ls".into(), RunOrigin::User).unwrap();
+    let early = item(OutputSource::Run(queued), Some(queued), kernel);
+    assert!(matches!(d.add_item(early), Err(DocumentError::InvalidItem { .. })));
+    let command = item(OutputSource::Cell(cell), None, kernel);
+    assert!(matches!(d.add_item(command), Err(DocumentError::InvalidItem { .. })));
+
+    // An Output cell holds items; clearing its output removes them in the same delta.
+    let output = CellId::new();
+    d.append_output_cell(output, kernel, Timestamp(30)).unwrap();
+    let text = item(OutputSource::Cell(output), None, kernel);
+    d.add_item(text.clone()).unwrap();
+    d.seal_output(output).unwrap();
+    let cleared = d.clear_output(OutputSource::Cell(output), 0).unwrap();
+    assert!(cleared.changes.contains(&DocumentChange::ItemRemoved(text.id)));
+    assert!(d.item(text.id).is_none());
+
+    // Deleting a cell removes its runs' items.
+    d.finish_run(run, RunStatus::Succeeded, Timestamp(40), cwd(), false).unwrap();
+    let revision = d.cell(cell).unwrap().revision;
+    d.delete_cell(cell, revision).unwrap();
+    assert!(d.item(table.id).is_none());
+}
+
+#[test]
+fn a_target_holds_a_bounded_number_of_items() {
+    // Bounds a document's metadata (spec §7.4 kind 1).
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (_, run) = started(&mut d, kernel, 1);
+    for _ in 0..crate::limits::MAX_ITEMS_PER_TARGET {
+        d.add_item(item(OutputSource::Run(run), Some(run), kernel)).unwrap();
+    }
+    let one_more = item(OutputSource::Run(run), Some(run), kernel);
+    assert_eq!(d.add_item(one_more), Err(DocumentError::TooManyItems(OutputSource::Run(run))));
 }

@@ -3,7 +3,8 @@
 //! A run moves through `Queued → Running → finished` (`Succeeded`, `Failed`, `Interrupted`,
 //! `Unknown`). A run handed to a kernel that was lost before the run reported its start ends as
 //! `Interrupted` without ever running. A finished run is immutable (spec P-06): only its output
-//! may be removed, by retention or an explicit clear (spec §3.10, §10.3).
+//! may be removed, by retention or an explicit clear (spec §3.10, §10.3), and the user may mark
+//! it ([`RunMarks`]).
 
 use crate::env::{EnvPath, PathError};
 use crate::ids::{CellId, KernelSessionId, RunId};
@@ -17,8 +18,30 @@ use crate::time::Timestamp;
 pub enum RunOrigin {
     /// The user, from the input editor or a cell action.
     User,
-    /// A runbook action ("run all", "run from here", spec §3.6, §3.7).
+    /// The run executes text taken from a runbook that the user neither ran nor edited: the
+    /// first run of an imported cell (spec §3.4 marker, §3.7, §12.2 "imported cells are
+    /// marked"). [`crate::document::Document::run_cell`] gives it to such a run whatever it is
+    /// asked for.
     Runbook,
+}
+
+/// The user's marks on a run (spec §3.4 "pin run, bookmark"). Pinned and bookmarked runs keep
+/// their output longest: retention prunes them last (spec §10.3). The only change a finished run
+/// allows besides removing its output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RunMarks {
+    /// Pinned.
+    pub pinned: bool,
+    /// Bookmarked.
+    pub bookmarked: bool,
+}
+
+impl RunMarks {
+    /// Whether either mark is set: retention prunes the run last.
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.pinned || self.bookmarked
+    }
 }
 
 /// The status of a run (spec §2.5, §3.4).
@@ -118,6 +141,8 @@ pub struct Run {
     /// the previous program never read, which never becomes input to this run (spec §4.4 item
     /// 4). Set when the run starts, so that clients can report it with this run; 0 before.
     pub type_ahead_discarded: u64,
+    /// The user's marks, on a run of any status.
+    pub marks: RunMarks,
 }
 
 impl Run {
@@ -145,6 +170,7 @@ impl Run {
             output: OutputSize::default(),
             interactive: false,
             type_ahead_discarded: 0,
+            marks: RunMarks::default(),
         };
         run.validate()?;
         Ok(run)

@@ -387,7 +387,7 @@ impl World {
         self.events
             .iter()
             .filter_map(|event| match event {
-                HostEvent::KernelHello { level, cwd } => Some((*level, cwd.clone())),
+                HostEvent::KernelHello { level, cwd, .. } => Some((*level, cwd.clone())),
                 _ => None,
             })
             .collect()

@@ -23,7 +23,7 @@ fn layout(width_cols: u32) -> Layout {
 }
 
 fn size(lines: u64, longest: u64) -> OutputSize {
-    OutputSize { lines, bytes: lines * 10, longest_line_cells: longest, first_line: 0 }
+    OutputSize { lines, bytes: lines * 10, longest_line_cells: longest, ..OutputSize::default() }
 }
 
 fn seg(text: &str) -> LogicalLine {

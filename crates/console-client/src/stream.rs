@@ -3,10 +3,9 @@
 
 use console_domain::clipboard::ClipboardRequest;
 use console_domain::document::Delta;
-use console_domain::ids::{DocumentId, RunId};
-use console_domain::kernel::KernelSessionInfo;
+use console_domain::ids::{DocumentId, KernelSessionId, RunId};
 use console_domain::screen::ScreenUpdate;
-use console_protocol::client::{ClipboardSettled, pb};
+use console_protocol::client::{ClipboardSettled, KernelSessionChange, WorkbenchEvent, pb};
 use console_protocol::common::ConvertError;
 use console_protocol::common::convert::id;
 
@@ -21,6 +20,8 @@ pub enum Subscription {
     Screen(RunId),
     /// Kernel session status.
     KernelSessions,
+    /// The workbench stream (client protocol 2.3): subscribe again with `resume_after`.
+    Workbench,
 }
 
 /// Why the daemon ended a subscription.
@@ -58,8 +59,16 @@ pub enum StreamMessage {
     Delta(Delta),
     /// A part of a live screen update.
     Screen(ScreenUpdate),
-    /// A kernel session's status.
-    KernelSession(Box<KernelSessionInfo>),
+    /// A kernel session's status, and (client protocol 2.3) its last input, for the indicator
+    /// "another client typed here" ([`console_protocol::client::LastInput::another_client_typed`],
+    /// spec §4.6).
+    KernelSession(Box<KernelSessionChange>),
+    /// A kernel session the daemon no longer holds: a deleted surface's (client protocol 2.3).
+    /// Forget it.
+    KernelSessionRemoved(KernelSessionId),
+    /// A change of workspaces, views, surfaces, profiles, or workspace settings (client protocol
+    /// 2.3, after [`Client::subscribe_workbench`](crate::Client::subscribe_workbench)).
+    Workbench(Box<WorkbenchEvent>),
     /// The daemon ended a subscription.
     Unsubscribed(Unsubscribed),
     /// A program asked to write the clipboard (OSC 52, client protocol 2.2; client.md
@@ -85,9 +94,12 @@ impl StreamMessage {
             Answer::Delta(delta) => StreamMessage::Delta(delta.try_into()?),
             Answer::Screen(update) => StreamMessage::Screen(update.try_into()?),
             Answer::KernelSessionChanged(changed) => {
-                let info = changed.kernel_session.ok_or(ConvertError::Missing("kernel_session"))?;
-                StreamMessage::KernelSession(Box::new(info.try_into()?))
+                StreamMessage::KernelSession(Box::new(changed.try_into()?))
             }
+            Answer::KernelSessionRemoved(removed) => {
+                StreamMessage::KernelSessionRemoved(id("kernel_session", &removed.kernel_session)?)
+            }
+            Answer::WorkbenchEvent(event) => StreamMessage::Workbench(Box::new(event.try_into()?)),
             Answer::Unsubscribed(notice) => StreamMessage::Unsubscribed(unsubscribed(&notice)?),
             Answer::ClipboardRequest(request) => StreamMessage::Clipboard(request.try_into()?),
             Answer::ClipboardSettled(settled) => {
@@ -109,6 +121,7 @@ fn unsubscribed(notice: &pb::Unsubscribed) -> Result<Unsubscribed, ConvertError>
         Some(Target::Document(document)) => Subscription::Document(id("document", document)?),
         Some(Target::ScreenRun(run)) => Subscription::Screen(id("screen_run", run)?),
         Some(Target::KernelSessions(_)) => Subscription::KernelSessions,
+        Some(Target::Workbench(_)) => Subscription::Workbench,
         None => return Err(ConvertError::Missing("target")),
     };
     let reason = match pb::UnsubscribedReason::try_from(notice.reason) {

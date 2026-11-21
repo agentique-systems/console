@@ -599,7 +599,7 @@ async fn stop_answers_the_requester_and_closes_every_connection() {
     let (mut requester, requester_task) = rig.client().await;
     let (mut bystander, bystander_task) = rig.client().await;
 
-    let stop = Request::StopDaemon(pb::StopDaemon { force: false });
+    let stop = Request::StopDaemon(pb::StopDaemon { force: false, hand_over: false });
     let reply = requester.call(stop).await;
     assert_eq!(reply, Reply::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() }));
     assert_eq!(requester.recv().await, None);

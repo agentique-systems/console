@@ -1096,6 +1096,8 @@ impl DocumentView {
                 }
                 DocumentChange::RunUpdated(run) => self.refresh(run.cell),
                 DocumentChange::RunRemoved(_) => true,
+                // Typed output items take no rows of their own yet: the layout is unchanged.
+                DocumentChange::ItemAdded(_) | DocumentChange::ItemRemoved(_) => true,
             };
             if !consistent {
                 break;

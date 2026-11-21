@@ -158,6 +158,11 @@ fn sources(
                 .ok_or_else(|| not_found("cell"))?;
             (document, Some(cell))
         }
+        // Client protocol 2.3: the fallback text of a typed output item, which this daemon
+        // does not store yet.
+        SearchScope::Item(_) => {
+            return Err(RemoteError::new(ErrorCode::Unsupported, "items are not searched yet"));
+        }
     };
     let mut sources = Vec::new();
     for cell in document.cells().iter().filter(|cell| only.is_none_or(|id| cell.id == id)) {

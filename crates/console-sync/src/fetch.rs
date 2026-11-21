@@ -116,7 +116,13 @@ mod tests {
     use super::*;
 
     fn size(lines: u64, first_line: u64) -> OutputSize {
-        OutputSize { lines, bytes: lines * 10, longest_line_cells: 10, first_line }
+        OutputSize {
+            lines,
+            bytes: lines * 10,
+            longest_line_cells: 10,
+            first_line,
+            ..OutputSize::default()
+        }
     }
 
     fn line(text: &str) -> LogicalLine {

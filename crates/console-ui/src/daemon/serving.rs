@@ -471,9 +471,11 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
         }
         StreamMessage::Delta(delta) => Translated::Event(Box::new(DaemonEvent::Delta(delta))),
         StreamMessage::Screen(update) => Translated::Event(Box::new(DaemonEvent::Screen(update))),
-        StreamMessage::KernelSession(info) => {
-            Translated::Event(Box::new(DaemonEvent::Kernel(*info)))
+        StreamMessage::KernelSession(change) => {
+            Translated::Event(Box::new(DaemonEvent::Kernel(change.info)))
         }
+        // Client protocol 2.3 messages the window does not subscribe to yet.
+        StreamMessage::KernelSessionRemoved(_) | StreamMessage::Workbench(_) => Translated::Nothing,
         StreamMessage::Unsubscribed(ended) => match ended.subscription {
             // Fell behind or deleted: the window subscribes again, resuming (M1-07).
             Subscription::Document(document) => {
@@ -484,6 +486,7 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
             Subscription::KernelSessions => {
                 Translated::End("the daemon ended the kernel status subscription".to_owned())
             }
+            Subscription::Workbench => Translated::Nothing,
         },
         // OSC 52 writes (spec §12.2): the window writes them or asks (`crate::clipboard`).
         StreamMessage::Clipboard(request) => {

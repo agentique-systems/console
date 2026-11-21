@@ -18,6 +18,8 @@
 //! * Case is compared by [`fold_case`]; a search resumes after a position as
 //!   [`SearchQuery::resume_after`] says; [`OutputSearch`] searches a stream of any length in
 //!   bounded memory.
+//! * With an item scope ([`SearchScope::Item`]), the whole fallback text of one typed output
+//!   item (spec §9.1), which document metadata holds only the start of.
 //! * Not the text of cells (commands, drafts, Markdown sources): that is document metadata,
 //!   which every subscribed client holds (spec §7.4 kind 1) and searches itself with
 //!   [`SearchQuery::find`].
@@ -28,7 +30,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use crate::ids::{CellId, SurfaceId};
+use crate::ids::{CellId, ItemId, SurfaceId};
 use crate::limits::{MAX_SEARCH_MATCHES, MAX_SEARCH_TEXT_BYTES, MAX_TEXT_BYTES, has_control_chars};
 use crate::output::{LogicalLine, OutputSource};
 
@@ -461,6 +463,11 @@ pub enum SearchScope {
     Cell(CellId),
     /// Every cell of a surface's document.
     Surface(SurfaceId),
+    /// The whole fallback text of one typed output item (client 2.3; spec §9.1 "used for
+    /// search"), as the lines [`crate::item::fallback_lines`] makes of it. Its matches name the
+    /// item's cell and, as their source, the item's target; their positions are compared only
+    /// with each other.
+    Item(ItemId),
 }
 
 /// A place in the order of search results: output sources in the order of their IDs (UUIDv7:

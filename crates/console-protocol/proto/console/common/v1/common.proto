@@ -7,10 +7,13 @@
 //   * Never move an existing field into a oneof.
 //   * Receivers ignore unknown fields. An unknown enum value or oneof arm in a message a
 //     receiver must act on makes the message invalid (it is never silently defaulted), except
-//     where an enum says how an unknown value reads: `LineKind` (a marker without text) and
-//     `CompletionKind` (UNSPECIFIED), which only choose how something is shown, and `NamedKey`
-//     (a key that produces nothing where it is not known), whose events are passed on as they
-//     are.
+//     where an enum says how an unknown value reads: `LineKind` (a marker without text),
+//     `CompletionKind` and `OutputRemoval` (UNSPECIFIED), which only choose how something is
+//     shown, and `NamedKey` (a key that produces nothing where it is not known), whose events
+//     are passed on as they are.
+//   * Every new field and message of a minor names it ("since 2.3"); a sender of a later minor
+//     never sends a request, stream message, or enum value of its minor on a connection that
+//     negotiated an earlier one.
 //   * Entity IDs are 16-byte UUIDv7 values (spec §2.4). An empty `bytes` ID means "none".
 //   * Times are milliseconds since the Unix epoch, UTC.
 //
@@ -61,6 +64,13 @@ message HelloAck {
   // 16 random bytes chosen when the daemon process started (spec §7.2). A different value on
   // reconnect means every sequence number the client holds is void.
   bytes daemon_instance_id = 6;
+  // The build the daemon runs from (spec §6.8 "versioned paths"; since client 2.3 / host 1.3):
+  // its name, 1 to 64 ASCII letters, digits, `.`, `_`, `-`, not starting with `.`
+  // (console_platform::builds), and when it was installed. Builds of one channel are ordered by
+  // (installed, name). Empty and 0: the daemon runs from no build directory (a developer's
+  // target directory). An earlier receiver ignores both.
+  string build = 7;
+  uint64 build_installed_ms = 8;
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +297,21 @@ message OutputSize {
   uint64 longest_line_cells = 3;
   // Lines below this index were removed (retention or clear).
   uint64 first_line = 4;
+  // Why lines were removed the last time (since 2.3): only with `first_line` above 0. Absent
+  // (UNSPECIFIED) with `first_line` above 0: the reason was not recorded (a daemon of 2.2, or
+  // output removed before 2.3). A value the receiver does not know reads as UNSPECIFIED: it only
+  // chooses which notice is shown.
+  OutputRemoval removed = 5;
+}
+
+// Why lines of an output stream were removed (spec §10.3; since 2.3).
+enum OutputRemoval {
+  OUTPUT_REMOVAL_UNSPECIFIED = 0;
+  // By the retention budgets: "earlier output removed" while it runs, "output removed by
+  // retention" once it has finished (spec §10.3).
+  OUTPUT_REMOVAL_RETENTION = 1;
+  // By the user's clear (spec §3.10 "Clear output").
+  OUTPUT_REMOVAL_CLEARED = 2;
 }
 
 // Where output lines are fetched from.
@@ -377,6 +402,10 @@ message CommandCell {
   string text = 1;
   optional string draft = 2;
   repeated bytes runs = 3;
+  // The cell came from an imported runbook and the user has neither run nor edited it (spec
+  // §3.7, §12.2; since 2.3): never with runs or a draft. Its first run has origin RUNBOOK and
+  // clears it; so does an edit. Only `import_runbook` creates such a cell.
+  bool imported = 4;
 }
 
 message MarkdownCell {
@@ -418,6 +447,8 @@ message Cell {
 enum RunOrigin {
   RUN_ORIGIN_UNSPECIFIED = 0;
   RUN_ORIGIN_USER = 1;
+  // The run executes text the user took from a runbook without running or editing it: the first
+  // run of an imported cell (spec §3.4 marker, §3.7).
   RUN_ORIGIN_RUNBOOK = 2;
 }
 
@@ -452,6 +483,11 @@ message Run {
   // Bytes of type-ahead discarded right before the run started (spec §4.4 item 4; since 2.1):
   // set when the run starts, 0 before.
   uint64 type_ahead_discarded = 16;
+  // The user's marks (spec §3.4 "pin run, bookmark"; since 2.3): set with `set_run_marks` on a
+  // run of any status, the one change a finished run allows besides removing its output. The
+  // retention budgets prune marked runs last (spec §10.3).
+  bool pinned = 17;
+  bool bookmarked = 18;
 }
 
 message CellInserted {
@@ -474,7 +510,101 @@ message DocumentChange {
     bytes cell_deleted = 4;
     Run run_updated = 5;
     bytes run_removed = 6;
+    // Since 2.3: a typed output item was attached to a run or an Output cell, or removed (an
+    // explicit clear of its output). Deleting a cell removes its items, and its runs' items,
+    // without a change of their own. An item change always comes in a delta with its target's
+    // record (`run_updated` of the run, `cell_updated` of the Output cell), and a subscriber of
+    // 2.2 or earlier gets the delta without the item changes (client.md "Versions").
+    OutputItem item_added = 7;
+    bytes item_removed = 8;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Typed output items (spec §9.1, §9.5; since client 2.3 / host 1.3)
+// ---------------------------------------------------------------------------
+
+// What state an item is in. A value the receiver does not know makes the item invalid.
+enum ItemState {
+  ITEM_STATE_UNSPECIFIED = 0;
+  // Its payload passed the daemon's validation: a client renders it with its trusted renderer
+  // for the kind, or shows the fallback text for a kind or schema version it does not know.
+  ITEM_STATE_OK = 1;
+  // An invalid or oversized payload, or an asset over its quota (spec §18 Scenario J): shown as
+  // an error item with its fallback text. `error` says why.
+  ITEM_STATE_ERROR = 2;
+}
+
+// An asset an item refers to (spec §9.1 "larger binaries are uploaded as assets by
+// reference"): fetched in parts with `fetch_asset`. Its bytes are immutable; the store keeps them
+// content-addressed within its quota, least recently used first (spec §10.1), so an asset may be
+// gone (`fetch_asset` NOT_FOUND) while its item stays.
+message AssetRef {
+  bytes id = 1;
+  // A media type such as `image/png`: 1 to 127 bytes of `type/subtype` token characters.
+  string media_type = 2;
+  // At most 100 MB (tunable, spec §9.1).
+  uint64 size = 3;
+}
+
+// Who made an item (spec §9.1 "Every item records its provenance").
+message ItemProvenance {
+  bytes kernel_session = 1;
+  // The run in progress when the producer submitted it; empty: none (an Output cell).
+  bytes run = 2;
+  // The producer's process ID as the session host's endpoint saw it; absent: unknown.
+  optional uint32 producer_pid = 3;
+}
+
+// The descriptor of a typed output item, part of document metadata (spec §7.4 kind 1). Its
+// payload and whole fallback text are fetched with `fetch_item`, its assets with `fetch_asset`.
+// Producers submit data; a client chooses a trusted renderer for the kind and never runs
+// anything an item carries (spec §9.1, §12.1).
+message OutputItem {
+  bytes id = 1;
+  // A run (the run in progress when it was produced) or an Output cell.
+  OutputSource target = 2;
+  // `console.table`, `console.image`, `console.markdown`, `console.text`, or a kind of a later
+  // version: 1 to 64 bytes of lowercase ASCII letters, digits, `.`, `_`, `-`.
+  string kind = 3;
+  uint32 schema_version = 4;
+  // The start of the fallback text (spec §9.1: required, used for search, export,
+  // accessibility, and kinds a client cannot render): at most 4 KiB, cut at a character
+  // boundary, without control characters other than tab and line feed.
+  string fallback_preview = 5;
+  // The length of the whole fallback text in bytes; the preview is all of it when equal.
+  uint64 fallback_bytes = 6;
+  ItemState state = 7;
+  // With ERROR only: why, at most 1 KiB, without control characters. Never payload content.
+  string error = 8;
+  // The payload's length in bytes (JSON text, at most 1 MB with the fallback text).
+  uint64 payload_bytes = 9;
+  // At most 16.
+  repeated AssetRef assets = 10;
+  ItemProvenance provenance = 11;
+  uint64 created_at_ms = 12;
+}
+
+// ---------------------------------------------------------------------------
+// Workspace settings (spec §10.6, §12.2; since client 2.3)
+// ---------------------------------------------------------------------------
+
+// A workspace's OSC 52 clipboard setting (console_domain::clipboard::ClipboardPolicy). A value
+// the receiver does not know makes the message invalid.
+enum ClipboardPolicy {
+  CLIPBOARD_POLICY_UNSPECIFIED = 0;
+  // Ask the user once per kernel session (the default).
+  CLIPBOARD_POLICY_ASK = 1;
+  CLIPBOARD_POLICY_ALLOW = 2;
+  CLIPBOARD_POLICY_DENY = 3;
+}
+
+// The settings the daemon keeps for one workspace, with their own revision: 0 while they are the
+// defaults, then +1 per change. A rename of the workspace does not change it.
+message WorkspaceSettings {
+  bytes workspace = 1;
+  uint64 revision = 2;
+  ClipboardPolicy clipboard = 3;
 }
 
 // ---------------------------------------------------------------------------

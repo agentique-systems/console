@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use console_platform::ipc::Listener;
 use console_protocol::client::{
-    ACCEPTED_KINDS, CLIENT_SUPPORTED, CURRENT, OperationKey, Reply, SequencedId, V2_0, V2_1, pb,
+    ACCEPTED_KINDS, CLIENT_SUPPORTED, CURRENT, OperationKey, Reply, SequencedId, V2_0, V2_1, V2_2,
+    pb,
 };
 use console_protocol::common::handshake::{
     DaemonInstanceId, HandshakeError, accept_hello, hello_ack,
@@ -725,7 +726,9 @@ fn a_repeated_operation_carries_the_same_operation_id_to_the_same_daemon() {
     let seen: Seen = Arc::default();
     let instance = DaemonInstanceId::new();
     let _daemon = operation_daemon(&channel, instance, &seen, true);
-    let operation = Operation::new(Request::StopDaemon(pb::StopDaemon { force: false })).unwrap();
+    let operation =
+        Operation::new(Request::StopDaemon(pb::StopDaemon { force: false, hand_over: false }))
+            .unwrap();
 
     let first = Client::connect(&options(&channel)).unwrap();
     let lost = first.perform(&operation);
@@ -754,7 +757,9 @@ fn an_operation_is_never_repeated_to_another_daemon_process() {
     let channel = unique_channel("opnew");
     let seen: Seen = Arc::default();
     let first_daemon = operation_daemon(&channel, DaemonInstanceId::new(), &seen, true);
-    let operation = Operation::new(Request::StopDaemon(pb::StopDaemon { force: true })).unwrap();
+    let operation =
+        Operation::new(Request::StopDaemon(pb::StopDaemon { force: true, hand_over: false }))
+            .unwrap();
     let first = Client::connect(&options(&channel)).unwrap();
     assert!(matches!(first.perform(&operation), Err(ClientError::Disconnected)));
     drop(first);
@@ -924,6 +929,50 @@ fn a_daemon_of_2_1_gets_no_request_and_no_key_of_2_2() {
     client.request(key(Key::Named(NamedKey::Escape))).unwrap();
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "only the key of 2.0 was sent");
+}
+
+/// Spec §7.2: a 2.3 client keeps working with a 2.2 daemon, which knows no request of 2.3: none
+/// is sent there, each is refused `UNSUPPORTED` on this side, and the daemon names no build.
+#[test]
+fn a_daemon_of_2_2_gets_no_request_of_2_3() {
+    use console_domain::document::NewCell;
+    use console_domain::env::{EnvPath, ExecEnv};
+    use console_domain::ids::{AssetId, CellId, DocumentId, ItemId, KernelSessionId, ProfileId};
+    use console_domain::ids::{RunId, WorkspaceId};
+    use console_domain::run::RunMarks;
+    let channel = unique_channel("old22");
+    let seen = Arc::default();
+    let _daemon = recording_daemon(&channel, V2_2, DaemonInstanceId::new(), &seen, false);
+    let client = Client::connect(&options(&channel)).unwrap();
+    assert_eq!(client.negotiated(), V2_2);
+    assert_eq!(client.daemon().build, None);
+    let unsupported = |result: Result<(), ClientError>| {
+        assert!(
+            matches!(&result, Err(ClientError::Remote(e)) if e.code == ErrorCode::Unsupported),
+            "{result:?}"
+        );
+    };
+    let (document, cell, run) = (DocumentId::new(), CellId::new(), RunId::new());
+    unsupported(client.set_run_marks(document, run, RunMarks::default()).map(drop));
+    unsupported(client.run_cells(document, &[(cell, 1)], false).map(drop));
+    unsupported(
+        client.import_runbook("R", ProfileId::new(), vec![NewCell::Command("ls".into())]).map(drop),
+    );
+    unsupported(client.fetch_item(ItemId::new()).map(drop));
+    unsupported(client.fetch_asset(AssetId::new(), 0, 0).map(drop));
+    unsupported(client.get_workspace_settings(WorkspaceId::new()).map(drop));
+    unsupported(client.subscribe_workbench(None).map(drop));
+    unsupported(client.unsubscribe_workbench());
+    unsupported(client.detect_profiles().map(drop));
+    unsupported(client.set_default_profile(ProfileId::new()));
+    let path = EnvPath::Host(std::env::temp_dir());
+    unsupported(client.translate_path(&path, &ExecEnv::Host).map(drop));
+    unsupported(client.resolve_link(KernelSessionId::new(), "file:///tmp/x").map(drop));
+    unsupported(client.hand_over_daemon().map(drop));
+    // What 2.0 had still goes.
+    client.stop_daemon(false).unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "only the plain stop was sent: {seen:?}");
 }
 
 /// Spec §7.5 with a sequenced operation: after a lost connection the same stream and counter go

@@ -874,6 +874,8 @@ fn stream_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<StreamRow> {
             bytes: row.get(2)?,
             longest_line_cells: row.get(3)?,
             first_line: row.get(4)?,
+            // The store keeps no reason of a removal: it reads as not recorded.
+            removed: None,
         },
         open_cells: row.get(5)?,
         next_seq: row.get(6)?,

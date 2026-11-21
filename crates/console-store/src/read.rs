@@ -43,6 +43,8 @@ fn output_size(row: &Row<'_>, at: usize) -> rusqlite::Result<Option<OutputSize>>
             bytes: row.get(at + 1)?,
             longest_line_cells: row.get(at + 2)?,
             first_line: row.get(at + 3)?,
+            // The store keeps no reason of a removal: it reads as not recorded.
+            removed: None,
         }),
     })
 }
@@ -286,6 +288,14 @@ pub(crate) fn document(conn: &Connection, document: DocumentId) -> Result<Docume
         runs.push(convert("run", wire)?);
     }
 
-    let snapshot = Snapshot { document, surface: id("document", &surface)?, seq, cells, runs };
+    // Typed output items are not stored: a stored document has none.
+    let snapshot = Snapshot {
+        document,
+        surface: id("document", &surface)?,
+        seq,
+        cells,
+        runs,
+        items: Vec::new(),
+    };
     Document::from_snapshot(snapshot).map_err(|err| StoreError::corrupt("document", err))
 }

@@ -399,9 +399,15 @@ mod tests {
             ended_at: Some(Timestamp(STARTED + 12_000)),
             cwd_before: None,
             cwd_after: None,
-            output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 20, first_line: 0 },
+            output: OutputSize {
+                lines: 40,
+                bytes: 400,
+                longest_line_cells: 20,
+                ..OutputSize::default()
+            },
             interactive: false,
             type_ahead_discarded: 0,
+            marks: Default::default(),
         }
     }
 

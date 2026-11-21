@@ -863,6 +863,11 @@ impl<'s> Txn<'s> {
                     .execute([run.to_bytes()])?;
                 self.removals.extend(files);
             }
+            // The store has no table for typed output items: a change of one is refused, and
+            // the transaction with it.
+            DocumentChange::ItemAdded(_) | DocumentChange::ItemRemoved(_) => {
+                return Err(StoreError::invalid("item", "typed output items are not stored"));
+            }
         }
         Ok(())
     }

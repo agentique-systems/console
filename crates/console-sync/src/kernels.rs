@@ -85,6 +85,9 @@ impl<C: Copy + Ord> KernelSessions<C> {
         info.map(|info| {
             pb::server_message::Body::KernelSessionChanged(pb::KernelSessionChanged {
                 kernel_session: Some(info),
+                // The last input is not reported yet (client 2.3): absent means none.
+                last_input_at_ms: None,
+                last_input_here: false,
             })
         })
     }

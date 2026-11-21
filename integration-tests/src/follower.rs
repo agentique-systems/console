@@ -162,6 +162,8 @@ impl Follower {
                 }
             }
             StreamMessage::KernelSession(_)
+            | StreamMessage::KernelSessionRemoved(_)
+            | StreamMessage::Workbench(_)
             | StreamMessage::Clipboard(_)
             | StreamMessage::ClipboardSettled(_) => {}
         }

@@ -80,7 +80,7 @@ impl Peer {
 }
 
 fn stop(force: bool) -> Request {
-    Request::StopDaemon(pb::StopDaemon { force })
+    Request::StopDaemon(pb::StopDaemon { force, hand_over: false })
 }
 
 #[test]

@@ -27,34 +27,55 @@ pub struct OutputSize {
     /// Lines below this index were removed by retention or by a clear (spec §10.3: "earlier
     /// output removed"); `first_line == lines` means no line is left.
     pub first_line: u64,
+    /// Why lines were removed the last time, so that a client shows the right notice (spec
+    /// §10.3 "earlier output removed", "output removed by retention"). Only with `first_line`
+    /// above 0; `None` there means the reason was not recorded (a daemon of client protocol 2.2).
+    pub removed: Option<OutputRemoval>,
+}
+
+/// Why lines of an output stream were removed (spec §10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutputRemoval {
+    /// By the retention budgets (spec §10.3).
+    Retention,
+    /// By the user's clear (spec §3.10 "Clear output").
+    Cleared,
 }
 
 impl OutputSize {
-    /// True when `first_line <= lines`.
+    /// True when `first_line <= lines`, and a reason for a removal only with lines removed.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.first_line <= self.lines
+        self.first_line <= self.lines && (self.removed.is_none() || self.first_line > 0)
     }
 
-    /// True when `next` only appends to or removes from this size: no count goes down.
+    /// True when `next` only appends to or removes from this size: no count goes down, and the
+    /// reason of the last removal changes only with a removal.
     #[must_use]
     pub fn can_become(&self, next: &OutputSize) -> bool {
         next.lines >= self.lines
             && next.bytes >= self.bytes
             && next.longest_line_cells >= self.longest_line_cells
             && next.first_line >= self.first_line
+            && self.removal_follows(next)
             && next.is_valid()
     }
 
-    /// True when `next` differs from this size only by removing lines (a raised `first_line`):
-    /// the one change a finished stream allows (spec P-06, §10.3).
+    /// True when `next` differs from this size only by removing lines (a raised `first_line`,
+    /// with its reason): the one change a finished stream allows (spec P-06, §10.3).
     #[must_use]
     pub fn only_removes(&self, next: &OutputSize) -> bool {
         next.lines == self.lines
             && next.bytes == self.bytes
             && next.longest_line_cells == self.longest_line_cells
             && next.first_line >= self.first_line
+            && self.removal_follows(next)
             && next.is_valid()
+    }
+
+    /// The reason stays unless lines are removed: `next` raises `first_line`.
+    fn removal_follows(&self, next: &OutputSize) -> bool {
+        next.removed == self.removed || next.first_line > self.first_line
     }
 }
 
@@ -439,7 +460,13 @@ mod tests {
 
     #[test]
     fn output_sizes_only_grow_and_finished_ones_only_lose_lines() {
-        let size = OutputSize { lines: 10, bytes: 100, longest_line_cells: 40, first_line: 0 };
+        let size = OutputSize {
+            lines: 10,
+            bytes: 100,
+            longest_line_cells: 40,
+            first_line: 0,
+            removed: None,
+        };
         let grown = OutputSize { lines: 12, bytes: 130, ..size };
         assert!(size.can_become(&grown));
         assert!(!grown.can_become(&size));
@@ -449,6 +476,30 @@ mod tests {
         assert!(!pruned.only_removes(&size), "removed lines never come back");
         assert!(!size.only_removes(&OutputSize { first_line: 11, ..size }));
         assert!(OutputSize { first_line: 10, ..size }.is_valid(), "everything removed");
+    }
+
+    #[test]
+    fn the_reason_of_a_removal_comes_with_the_removal() {
+        // Spec §10.3: "earlier output removed" and "output removed by retention" are told apart
+        // from a clear.
+        let size = OutputSize { lines: 10, bytes: 100, ..OutputSize::default() };
+        let retained =
+            OutputSize { first_line: 4, removed: Some(OutputRemoval::Retention), ..size };
+        assert!(retained.is_valid());
+        assert!(size.only_removes(&retained));
+        assert!(size.can_become(&retained));
+        let cleared = OutputSize { first_line: 10, removed: Some(OutputRemoval::Cleared), ..size };
+        assert!(retained.only_removes(&cleared));
+        // The reason changes only with a removal, and only lines removed have one.
+        assert!(
+            !retained
+                .only_removes(&OutputSize { removed: Some(OutputRemoval::Cleared), ..retained })
+        );
+        assert!(!retained.can_become(&OutputSize { removed: None, lines: 11, ..retained }));
+        assert!(!OutputSize { removed: Some(OutputRemoval::Cleared), ..size }.is_valid());
+        // Not recorded (a daemon of 2.2): lines removed without a reason.
+        assert!(OutputSize { first_line: 3, ..size }.is_valid());
+        assert!(retained.can_become(&OutputSize { lines: 12, bytes: 120, ..retained }));
     }
 
     #[test]

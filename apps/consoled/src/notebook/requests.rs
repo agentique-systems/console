@@ -106,6 +106,23 @@ impl Notebook {
             Request::StartKernel(start) => self.start_kernel_request(start, now),
             Request::RestartKernel(restart) => self.restart_kernel_request(restart, now),
             Request::EndKernel(end) => self.end_kernel_request(end, now),
+            // Client protocol 2.3 (contract C-2.3): not served by this daemon yet. A client of
+            // 2.3 gets UNSUPPORTED, as on a connection of 2.2, and nothing changes.
+            Request::SetRunMarks(_)
+            | Request::RunCells(_)
+            | Request::ImportRunbook(_)
+            | Request::FetchItem(_)
+            | Request::FetchAsset(_)
+            | Request::GetWorkspaceSettings(_)
+            | Request::SetWorkspaceSettings(_)
+            | Request::SubscribeWorkbench(_)
+            | Request::UnsubscribeWorkbench(_)
+            | Request::DetectProfiles(_)
+            | Request::SetDefaultProfile(_)
+            | Request::TranslatePath(_)
+            | Request::ResolveLink(_) => {
+                Err(RemoteError::new(ErrorCode::Unsupported, "this daemon does not serve it yet"))
+            }
             _ => return None,
         };
         Some(served)
@@ -155,7 +172,9 @@ impl Notebook {
         let (profiles, more) = page(items, &list.after, list.limit, |p| {
             common_pb::Profile::try_from(p).map_err(internal)
         })?;
-        Ok((Answer::Profiles(pb::Profiles { profiles, more }), Plan::default()))
+        // No default profile is kept yet (client 2.3): empty means none.
+        let default_profile = Vec::new();
+        Ok((Answer::Profiles(pb::Profiles { profiles, more, default_profile }), Plan::default()))
     }
 
     // --- surfaces and panes -----------------------------------------------------------------
@@ -525,7 +544,7 @@ impl Notebook {
             // Every target was checked above (finished, or sealed); the changes already made
             // must be planned whatever happens to the next one, so a refusal skips its target.
             let removed = self
-                .change_document(&mut plan, document, |doc| doc.remove_output(source, size.lines));
+                .change_document(&mut plan, document, |doc| doc.clear_output(source, size.lines));
             match removed {
                 Ok(()) => plan.write(Write::RemoveOutput(source, size.lines)),
                 Err(error) => tracing::warn!(?source, %error, "output that cannot be cleared"),

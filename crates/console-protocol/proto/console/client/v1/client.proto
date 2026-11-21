@@ -41,7 +41,12 @@
 // clipboard writes (`clipboard_request`, `decide_clipboard`, `clipboard_settled`). On a
 // connection that negotiated 2.0 or 2.1 the daemon answers `search`, `decide_clipboard`, and
 // `input` with a key of 2.2 or later with UNSUPPORTED, and sends no `clipboard_request` or
-// `clipboard_settled`; a client does not send them there.
+// `clipboard_settled`; a client does not send them there. 2.3 (contract C-2.3) adds run marks,
+// run batches, imported cells and runbook import, typed output items and assets, workspace
+// settings, the workbench stream, profiles on demand, paths and links, the typing indicator's
+// data, the daemon's build, and `hand_over`; on a connection that negotiated 2.2 or earlier the
+// daemon answers every request of 2.3 (console_protocol::client::introduced_in) with
+// UNSUPPORTED and sends no stream message of 2.3, and a client does not send them there.
 //
 // Evolution rules: see console/common/v1/common.proto.
 syntax = "proto3";
@@ -68,6 +73,7 @@ message ClientMessage {
     ListProfiles list_profiles = 24;                 // -> profiles
     GetPaneDraft get_pane_draft = 25;                // -> pane_draft
     Search search = 26;                              // -> search_results (since 2.2)
+    GetWorkspaceSettings get_workspace_settings = 27; // -> workspace_settings (since 2.3)
 
     // Workspace, view, and surface operations (spec §3.9, §3.10, §7.3).
     CreateWorkspace create_workspace = 30;           // [op] -> workspace
@@ -82,6 +88,11 @@ message ClientMessage {
     RenameSurface rename_surface = 39;               // [op] -> surface
     DeleteSurface delete_surface = 40;               // [op] -> done
     ReopenView reopen_view = 41;                     // [op] -> view
+    // Since 2.3.
+    SetWorkspaceSettings set_workspace_settings = 42; // [op] -> workspace_settings
+    DetectProfiles detect_profiles = 43;             // [op] -> profiles_detected
+    SetDefaultProfile set_default_profile = 44;      // [op] -> done
+    ImportRunbook import_runbook = 45;               // [op] -> surface
 
     // Document operations (spec §3.6, §3.10, §7.3).
     InsertCell insert_cell = 50;                     // [op] -> cell
@@ -93,6 +104,9 @@ message ClientMessage {
     InterruptRun interrupt_run = 56;                 // [op] -> done
     CancelRun cancel_run = 57;                       // [op] -> done
     ClearOutput clear_output = 58;                   // [op] -> done
+    // Since 2.3.
+    SetRunMarks set_run_marks = 59;                  // [op] -> run
+    RunCells run_cells = 60;                         // [op] -> runs_queued
 
     // Kernel operations (spec §3.10, §7.3, §7.6).
     StartKernel start_kernel = 70;                   // [op] -> kernel_session
@@ -110,9 +124,15 @@ message ClientMessage {
     UnsubscribeScreen unsubscribe_screen = 93;       // -> done
     SubscribeKernelSessions subscribe_kernel_sessions = 94;     // -> done
     UnsubscribeKernelSessions unsubscribe_kernel_sessions = 95; // -> done
+    // Since 2.3.
+    SubscribeWorkbench subscribe_workbench = 96;     // -> workbench_subscribed
+    UnsubscribeWorkbench unsubscribe_workbench = 97; // -> done
 
-    // Fetches (spec §7.4 kind 2).
+    // Fetches (spec §7.3, §7.4 kind 2).
     FetchOutput fetch_output = 100;                  // -> output_lines
+    // Since 2.3.
+    FetchItem fetch_item = 101;                      // -> item_content
+    FetchAsset fetch_asset = 102;                    // -> asset_part
 
     // Daemon control (spec §6.1 `console daemon status|stop`, F-044).
     DaemonStatus daemon_status = 110;                // -> daemon_status
@@ -124,6 +144,10 @@ message ClientMessage {
 
     // OSC 52 clipboard writes (spec §12.2; since 2.2).
     DecideClipboard decide_clipboard = 122;          // -> clipboard_decided
+
+    // Paths and links (spec §13.4; since 2.3).
+    TranslatePath translate_path = 130;              // -> translated_path
+    ResolveLink resolve_link = 131;                  // -> resolved_link
   }
 }
 
@@ -159,6 +183,15 @@ message ServerMessage {
     History history = 40;
     SearchResults search_results = 41;
     ClipboardDecided clipboard_decided = 42;
+    // Since 2.3.
+    RunsQueued runs_queued = 43;
+    ItemContent item_content = 44;
+    AssetPart asset_part = 45;
+    console.common.v1.WorkspaceSettings workspace_settings = 46;
+    WorkbenchSubscribed workbench_subscribed = 47;
+    ProfilesDetected profiles_detected = 48;
+    TranslatedPath translated_path = 49;
+    ResolvedLink resolved_link = 50;
 
     // Streams (request_id 0).
     DocumentSnapshotPage snapshot_page = 100;
@@ -169,6 +202,9 @@ message ServerMessage {
     // Since 2.2.
     ClipboardRequest clipboard_request = 105;
     ClipboardDecided clipboard_settled = 106;
+    // Since 2.3.
+    WorkbenchEvent workbench_event = 107;
+    KernelSessionRemoved kernel_session_removed = 108;
   }
 }
 
@@ -234,6 +270,8 @@ message ListProfiles {
 message Profiles {
   repeated console.common.v1.Profile profiles = 1;
   bool more = 2;
+  // The default profile (spec §10.6; since 2.3), on every page; empty: none.
+  bytes default_profile = 3;
 }
 
 // ---------------------------------------------------------------------------
@@ -261,10 +299,19 @@ message Profiles {
 // length, otherwise at the character after `after`. `limit` caps the count (0: the daemon's
 // choice; at most 4,096, a larger limit is taken as 4,096). The daemon may end a page early,
 // even with no match, to bound the work of one request; it then sets `next`.
+//
+// Since 2.3 the scope may be one typed output item (`item`): its whole fallback text (spec §9.1
+// "used for search"), cut into lines at each line feed and into segments of at most 16 KiB like
+// output (console_domain::item::fallback_lines). A match then names the item's cell, and `at`
+// the item's target (its run, or its Output cell) with the line and offset in the fallback text:
+// positions of an item scope are compared only with each other. NOT_FOUND for an unknown item.
+// A client searches the items it holds descriptors of one scope each.
 message Search {
   oneof scope {
     bytes cell = 1;
     bytes surface = 2;
+    // Since 2.3.
+    bytes item = 7;
   }
   // 1 to 4,096 bytes, without control characters.
   string text = 3;
@@ -413,6 +460,72 @@ message DeleteSurface {
 }
 
 // ---------------------------------------------------------------------------
+// Workspace settings and profiles (spec §10.6, §12.2, F-040; since 2.3)
+// ---------------------------------------------------------------------------
+
+// A workspace's settings (common.proto `WorkspaceSettings`). Not mutating. NOT_FOUND for an
+// unknown workspace.
+message GetWorkspaceSettings {
+  bytes workspace = 1;
+}
+
+// Replaces a workspace's settings at `expected_revision` (the settings' own revision;
+// STALE_REVISION for another one). UNSUPPORTED for an unspecified or unknown clipboard policy.
+// When the new clipboard policy decides an OSC 52 question that is open for a kernel session of
+// a surface the workspace shows (Allow or Deny, as the strictest of the workspaces that show it),
+// the question is settled as an answer would settle it: the asked clients get
+// `clipboard_settled` (client.md "Clipboard", "Settle on a setting change"), and the session host
+// is told. The workbench stream carries the new settings.
+message SetWorkspaceSettings {
+  bytes workspace = 1;
+  uint64 expected_revision = 2;
+  console.common.v1.ClipboardPolicy clipboard = 3;
+}
+
+// Detects the profiles of this machine again (spec §10.6 "auto-detected on first run and on
+// demand", §6.10 WSL distributions, F-040): new shells and distributions become profiles, and a
+// detected profile whose launch changed is updated. Nothing is deleted: a profile no longer
+// detected stays, because surfaces refer to it. Answered once detection has ended (it waits for
+// `wsl.exe` at most 10 s, tunable); BUSY while another detection runs. The workbench stream
+// carries the changes.
+message DetectProfiles {}
+
+// The profiles detection added and changed, by ID: at most 1,024 each.
+message ProfilesDetected {
+  repeated bytes added = 1;
+  repeated bytes changed = 2;
+}
+
+// Makes a profile the default (spec §10.6 "any profile can be made the default"). NOT_FOUND for
+// an unknown profile.
+message SetDefaultProfile {
+  bytes profile = 1;
+}
+
+// One cell of a runbook (spec §3.7), parsed by the client (console_client::runbook).
+message RunbookCell {
+  oneof content {
+    // A fenced block for the profile's kernel: an imported command cell.
+    string command = 1;
+    // Headings, notes, and blocks for other kernels (with the client's notice).
+    string markdown = 2;
+  }
+}
+
+// Opens a runbook (spec §3.7, §12.2): creates a notebook surface titled `title` from `profile`
+// and its document with `cells` in order, in one transaction: all or nothing, also across a
+// crash. Its command cells are `imported` and have no runs; nothing runs and no kernel starts
+// (spec §3.6 "No hidden replay"). The request fits one frame; at most 4,096 cells
+// (console_domain::limits::MAX_RUNBOOK_CELLS), each text at most 256 KiB without NUL. NOT_FOUND
+// for an unknown profile; UNSUPPORTED for a cell without content or of a later minor. The surface
+// is placed nowhere: a client shows it with a layout transaction, as after `create_surface`.
+message ImportRunbook {
+  string title = 1;
+  bytes profile = 2;
+  repeated RunbookCell cells = 3;
+}
+
+// ---------------------------------------------------------------------------
 // Documents
 // ---------------------------------------------------------------------------
 
@@ -473,7 +586,7 @@ message CancelRun {
   bytes run = 2;
 }
 
-// Deletes output (spec §3.10 "Clear output").
+// Deletes output (spec §3.10 "Clear output"): lines, and (2.3) typed output items.
 message ClearOutput {
   oneof scope {
     bytes run = 1;
@@ -481,6 +594,52 @@ message ClearOutput {
     bytes surface = 3;
     bytes workspace = 4;
   }
+}
+
+// Sets the user's marks on a run of any status (spec §3.4 "pin run, bookmark"; since 2.3): the
+// marks given replace the run's. Last writer wins; a repeat changes nothing. The reply is the
+// run with its marks. Pinned and bookmarked runs keep their output longest: retention prunes
+// them last (spec §10.3).
+message SetRunMarks {
+  bytes document = 1;
+  bytes run = 2;
+  bool pinned = 3;
+  bool bookmarked = 4;
+}
+
+// One cell of a batch, at the revision the user confirmed.
+message CellAtRevision {
+  bytes cell = 1;
+  uint64 expected_revision = 2;
+}
+
+// Run all, run from here, run selection (spec §3.6, F-026; since 2.3): queues one run of each
+// cell, in the order given (a client gives document order), on the surface's live kernel, as
+// `run_cell` queues one (the draft, or the text). The client showed the commands for
+// confirmation first, always (spec §3.6, §21 decision 6): each cell must still be at the revision
+// confirmed, so that exactly what the user saw runs.
+//
+// All or nothing: one transaction queues every run, also across a crash, or the request is
+// refused and nothing changes: STALE_REVISION, NOT_FOUND, a cell that is not a command cell or
+// is listed twice (UNSUPPORTED), a full cell (QUOTA_EXCEEDED), no live kernel or a Raw-level one
+// (BUSY). 1 to 1,024 cells (console_domain::limits::MAX_BATCH_CELLS). The transaction is
+// published as consecutive deltas, one per cell (each fits a frame), with nothing in between.
+//
+// Stop at the first failure (console_domain::batch::RunBatch): unless `continue_on_failure`,
+// when a run of the batch ends FAILED or INTERRUPTED, the daemon withdraws every later run of the
+// batch that has not started, in the same transaction as that end: they are removed
+// (`run_removed`), never handed to the kernel, so a client never races the queue. SUCCEEDED and
+// UNKNOWN continue the batch; a run cancelled with `cancel_run` does not stop it. The daemon
+// stores the batch with its runs, so the rule survives a daemon restart.
+message RunCells {
+  bytes document = 1;
+  repeated CellAtRevision cells = 2;
+  bool continue_on_failure = 3;
+}
+
+// The runs a batch queued, in the order of its cells.
+message RunsQueued {
+  repeated bytes runs = 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -596,8 +755,44 @@ message OutputLines {
   console.common.v1.OutputSize size = 4;
 }
 
+// A typed output item's content (spec §9.1; since 2.3): its payload and its whole fallback text,
+// which together fit the CROP message limit of 1 MB and so one frame. Immutable: a client may
+// cache it under the item's ID. NOT_FOUND for an unknown or removed item.
+message FetchItem {
+  bytes item = 1;
+}
+
+message ItemContent {
+  bytes item = 1;
+  // The payload: JSON text the daemon validated for the item's kind and schema version
+  // (console-crop); empty for an ERROR item. Untrusted all the same (spec §12.1): a client
+  // decodes it with its own trusted renderer and under the quotas of spec §9.5.
+  string payload = 2;
+  // The whole fallback text (its start is the descriptor's `fallback_preview`).
+  string fallback_text = 3;
+}
+
+// Bytes [offset, offset + len) of an asset, or fewer: the reply is cut at the asset's end and
+// at 768 KiB (console_domain::limits::MAX_ASSET_PART_BYTES), and holds at least one byte while
+// any remain from `offset` (`len` 0: the daemon's choice). Assets are immutable: parts may be
+// cached forever. NOT_FOUND for an unknown asset, or one the store's quota has evicted; a client
+// then shows the item's fallback text. UNSUPPORTED for an `offset` beyond the asset's size.
+message FetchAsset {
+  bytes asset = 1;
+  uint64 offset = 2;
+  uint32 len = 3;
+}
+
+message AssetPart {
+  bytes asset = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  // The asset's whole size.
+  uint64 size = 4;
+}
+
 // One page of a snapshot (spec §7.4 kind 1). Pages count from 0; the client concatenates
-// `cells` and `runs` of all pages and installs the snapshot when `more` is false.
+// `cells`, `runs`, and (2.3) `items` of all pages and installs the snapshot when `more` is false.
 message DocumentSnapshotPage {
   bytes document = 1;
   bytes surface = 2;
@@ -606,6 +801,55 @@ message DocumentSnapshotPage {
   bool more = 5;
   repeated console.common.v1.Cell cells = 6;
   repeated console.common.v1.Run runs = 7;
+  // Since 2.3: the item descriptors, after every cell and run.
+  repeated console.common.v1.OutputItem items = 8;
+}
+
+// ---------------------------------------------------------------------------
+// The workbench stream (spec §7.3 "Subscriptions"; since 2.3)
+// ---------------------------------------------------------------------------
+
+// Subscribes to changes of workspaces, views, surfaces, profiles, the default profile, and
+// workspace settings. Events carry sequence numbers of their own, +1 per event, per daemon
+// instance (they start again with another `daemon_instance_id`). With `resume_after` (the last
+// event applied, from the same daemon instance) the daemon sends the later events if it still
+// keeps them (at least the last 4,096, tunable); otherwise it starts afresh, and the client lists
+// everything again (`list_workspaces`, `list_views`, `list_surfaces`, `list_profiles`).
+message SubscribeWorkbench {
+  optional uint64 resume_after = 1;
+}
+
+// With `resumed`, events from `seq + 1` follow, where `seq` is `resume_after`. Without, `seq` is
+// the last event so far, events from `seq + 1` follow, and the client lists everything after this
+// reply. The daemon sends events and replies in the order they happen, so a client applies list
+// pages and events in arrival order: an event replaces or removes the record it names, and a
+// record of a lower revision than the one held is ignored.
+message WorkbenchSubscribed {
+  bool resumed = 1;
+  uint64 seq = 2;
+}
+
+message UnsubscribeWorkbench {}
+
+// One change, after it is committed (stream message). A record is sent whole: created or
+// changed. A deleted record never comes back (IDs are never reused). A deleted surface's kernel
+// sessions leave the kernel session subscription with `kernel_session_removed`. Each event fits
+// a frame (every record is bounded).
+message WorkbenchEvent {
+  uint64 seq = 1;
+  oneof event {
+    console.common.v1.Workspace workspace = 10;
+    bytes workspace_deleted = 11;
+    console.common.v1.View view = 12;
+    bytes view_deleted = 13;
+    console.common.v1.Surface surface = 14;
+    bytes surface_deleted = 15;
+    console.common.v1.Profile profile = 16;
+    bytes profile_deleted = 17;
+    // The default profile changed; empty: none.
+    bytes default_profile = 18;
+    console.common.v1.WorkspaceSettings workspace_settings = 19;
+  }
 }
 
 // One document transaction (spec §7.4 kind 1): sequence numbers increase by exactly 1.
@@ -631,14 +875,24 @@ message DaemonStatusReply {
   uint32 clients = 5;
   // Live kernel sessions.
   uint32 kernel_sessions = 6;
+  // The build it runs from, as in `HelloAck` (since 2.3).
+  string build = 7;
+  uint64 build_installed_ms = 8;
 }
 
 // Stops the daemon. While kernel sessions are live it is refused with BUSY unless `force`:
 // the daemon never ends a kernel session without an explicit choice (spec §3.10). With
 // `force`, the reply lists the kernel sessions that end; the daemon then ends them (spec §6.7)
 // and exits.
+//
+// With `hand_over` (since 2.3; spec §6.8 "Daemon upgrade", *Keep it running*) the daemon exits
+// without ending any kernel session, never BUSY: it makes everything it has acknowledged durable,
+// answers with no `ending_kernels`, closes its connections, and exits. Its session hosts keep
+// their kernels and wait for the next daemon, which reconnects to them (host.md "Connection");
+// a client starts that daemon (the newer build) itself. UNSUPPORTED together with `force`.
 message StopDaemon {
   bool force = 1;
+  bool hand_over = 2;
 }
 
 message DaemonStopping {
@@ -727,8 +981,25 @@ message History {
   bool more = 2;
 }
 
+// A kernel session's status. Since 2.3 it also carries what a pane needs for the indicator
+// "another client typed into the session in the last 10 s" (spec §4.6, Scenario K): when the
+// last input event the daemon accepted for the session was (absent: none since this daemon
+// started), and whether it came on this connection. The daemon sends the session again for
+// input only when the last input's connection changed, or its last report of it is older than
+// 2 s (tunable), so typing does not flood its subscribers; a client compares the time with its
+// own clock (one machine, one clock). A reconnected client's earlier input counts as another
+// client's until it types again.
 message KernelSessionChanged {
   console.common.v1.KernelSessionInfo kernel_session = 1;
+  optional uint64 last_input_at_ms = 2;
+  bool last_input_here = 3;
+}
+
+// A kernel session the daemon no longer holds (stream message; since 2.3): the records of a
+// deleted surface's kernel sessions go once its kernel has ended (spec §3.10 "Delete surface").
+// It is never sent again; a subscriber forgets it.
+message KernelSessionRemoved {
+  bytes kernel_session = 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +1066,55 @@ message Unsubscribed {
     bytes document = 1;
     bytes screen_run = 2;
     bool kernel_sessions = 3;
+    // Since 2.3 (OVERRUN: subscribe again with `resume_after`).
+    bool workbench = 5;
   }
   UnsubscribedReason reason = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Paths and links (spec §13.4, F-039; since 2.3)
+// ---------------------------------------------------------------------------
+
+// The same file in another execution environment (spec §13.4 "Translation happens only at
+// explicit, user-visible boundaries": a dropped file, a workspace root applied to a kernel in
+// another environment). Not mutating. Host to host is the path itself. To or from a WSL2
+// distribution, the daemon asks a live kernel session of that distribution, whose session host
+// asks its agent (`wslpath` rules inside the distribution, never string rewriting; host.md
+// "Paths and links (1.3)"): Windows → WSL2 gives `/mnt/<drive>/…` (or the distribution's
+// automount root), WSL2 → Windows `\\wsl.localhost\<distro>\…`. Between two distributions the
+// path goes through its Windows form. The daemon answers within 2 s (tunable).
+//
+// NOT_FOUND when no live kernel session of the distribution can translate (the agent is per
+// session, spec §6.10); UNSUPPORTED for an invalid path, or one without a form in the target
+// environment; BUSY when the agent did not answer in time. Quoting for the target shell is the
+// client's (spec §13.4 "quoted for its shell").
+message TranslatePath {
+  console.common.v1.EnvPath path = 1;
+  console.common.v1.ExecEnv to = 2;
+}
+
+message TranslatedPath {
+  console.common.v1.EnvPath path = 1;
+}
+
+// The file a `file:` URI printed by a kernel session names (OSC 8, a detected link; spec §3.8,
+// §13.4 "OSC 7 and OSC 8 file:// URIs from WSL2 kernels are resolved inside that
+// distribution"). Not mutating; nothing is opened: the client opens `host_path` on the user's
+// action only (spec §12.2 "Links"). The URI is at most 8 KiB without control characters; its
+// host must be empty, `localhost`, or this machine's name (a remote host is UNSUPPORTED: links
+// from nested remote sessions are not local files). For a WSL2 kernel the session host's agent
+// resolves it (within 2 s, tunable; BUSY otherwise). NOT_FOUND for a kernel session the daemon
+// does not hold; UNSUPPORTED for another scheme (a client opens `http`, `https`, `mailto` itself)
+// or an invalid URI.
+message ResolveLink {
+  bytes kernel_session = 1;
+  string uri = 2;
+}
+
+message ResolvedLink {
+  // The path in the kernel's environment.
+  console.common.v1.EnvPath path = 1;
+  // Where the host opens it: the same for a host kernel, `\\wsl.localhost\<distro>\…` for WSL2.
+  console.common.v1.EnvPath host_path = 2;
 }

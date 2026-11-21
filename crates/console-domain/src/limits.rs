@@ -101,6 +101,57 @@ pub const MAX_SEARCH_MATCHES: usize = 4_096;
 /// for the rest of a message (spec §7.2).
 pub const MAX_CLIPBOARD_BYTES: usize = 768 * 1024;
 
+/// Most cells one run batch queues *(tunable)*: run all, run from here, run selection (spec
+/// §3.6). Its reply lists one run ID per cell, far within a frame (spec §7.2).
+pub const MAX_BATCH_CELLS: usize = 1_024;
+
+/// Most cells one runbook import creates *(tunable)* (spec §3.7). The import is one request, so
+/// its cells fit one frame together as well.
+pub const MAX_RUNBOOK_CELLS: usize = 4_096;
+
+/// Largest CROP message, in bytes (spec §9.1 "Messages are JSON, at most 1 MB", §12.2): an
+/// item's payload and fallback text together, so that its content fits one frame (spec §7.2).
+pub const MAX_CROP_MESSAGE_BYTES: usize = 1_000_000;
+
+/// Largest CROP asset, in bytes *(tunable)* (spec §9.1 "at most 100 MB").
+pub const MAX_ASSET_BYTES: u64 = 100_000_000;
+
+/// Largest part of an asset on the wire, in bytes *(tunable)*: a part with its message fits a
+/// frame (spec §7.2).
+pub const MAX_ASSET_PART_BYTES: usize = 768 * 1024;
+
+/// Most assets one item refers to *(tunable)*.
+pub const MAX_ITEM_ASSETS: usize = 16;
+
+/// Most items attached to one run or `Output` cell *(tunable)*: bounds a document's metadata
+/// (spec §7.4 kind 1); a producer's further items become nothing but an error in its log.
+pub const MAX_ITEMS_PER_TARGET: usize = 256;
+
+/// Longest start of an item's fallback text kept in its descriptor, in bytes *(tunable)*: the
+/// whole text is fetched with the item (spec §9.1).
+pub const MAX_ITEM_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// Longest item kind (`console.table`), in bytes *(tunable)*.
+pub const MAX_ITEM_KIND_BYTES: usize = 64;
+
+/// Longest media type of an asset (`image/png`), in bytes: RFC 6838 allows 127 per name.
+pub const MAX_MEDIA_TYPE_BYTES: usize = 127;
+
+/// Longest reason an error item gives, in bytes *(tunable)*.
+pub const MAX_ITEM_ERROR_BYTES: usize = 1024;
+
+/// Most pixels one image is decoded to (spec §9.5 "at most 50 megapixels").
+pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
+
+/// Most bytes one decoded image takes (spec §9.5 "100 MB decoded per image").
+pub const MAX_IMAGE_DECODED_BYTES: u64 = 100_000_000;
+
+/// Most bytes of decoded images per kernel session (spec §9.5 "256 MB per kernel session").
+pub const MAX_SESSION_IMAGE_BYTES: u64 = 256_000_000;
+
+/// Longest WSL user name a session host reports, in bytes *(tunable)*.
+pub const MAX_WSL_USER_BYTES: usize = 256;
+
 /// Smallest terminal width a kernel session is given, in columns (spec §3.9 "minimum of
 /// 20 columns × 4 rows", §7.6 "clamped to the minimum pane size").
 pub const MIN_TERMINAL_COLS: u16 = 20;
@@ -142,6 +193,23 @@ mod tests {
         assert_eq!(MAX_OSC_BYTES, 1 << 20);
         assert_eq!((MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS), (20, 4));
         assert_eq!(COMPLETION_DEADLINE_MS, 150, "spec §4.8");
+        assert_eq!(MAX_CROP_MESSAGE_BYTES, 1_000_000, "spec §9.1, §12.2: 1 MB");
+        assert_eq!(MAX_ASSET_BYTES, 100_000_000, "spec §9.1: 100 MB");
+        assert_eq!(
+            (MAX_IMAGE_PIXELS, MAX_IMAGE_DECODED_BYTES, MAX_SESSION_IMAGE_BYTES),
+            (50_000_000, 100_000_000, 256_000_000),
+            "spec §9.5"
+        );
+    }
+
+    #[test]
+    fn crop_content_and_asset_parts_fit_a_frame() {
+        // Spec §7.2: the frame is 1 MiB; an item's content and an asset part leave room for the
+        // rest of their messages.
+        let frame = 1024 * 1024;
+        assert!(MAX_CROP_MESSAGE_BYTES + 16 * 1024 < frame);
+        assert!(MAX_ASSET_PART_BYTES + 16 * 1024 < frame);
+        assert!(MAX_BATCH_CELLS * 20 < frame / 4, "a batch's run IDs");
     }
 
     #[test]

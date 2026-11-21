@@ -612,7 +612,7 @@ impl<S: VtScreen> Engine<S> {
             "the kernel's integration did not start; the session runs at Raw level"
         );
         let cwd = self.cwd.clone();
-        self.push_event(&HostEvent::KernelHello { level: KernelLevel::Raw, cwd });
+        self.push_event(&HostEvent::KernelHello { level: KernelLevel::Raw, cwd, wsl: None });
         self.start_fallback_run(run);
     }
 
@@ -625,7 +625,7 @@ impl<S: VtScreen> Engine<S> {
         self.cwd = kernel_path(cwd);
         let cwd = self.cwd.clone();
         tracing::info!("the kernel is ready at Full level");
-        self.push_event(&HostEvent::KernelHello { level: KernelLevel::Full, cwd });
+        self.push_event(&HostEvent::KernelHello { level: KernelLevel::Full, cwd, wsl: None });
     }
 
     /// Sends the throw-away completion of [`WARM_UP`] once it is due ([`WARM_UP_IDLE`]).

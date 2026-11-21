@@ -1267,7 +1267,7 @@ impl Notebook {
     fn event(&mut self, id: KernelSessionId, event: HostEvent, plan: &mut Plan, now: Now) {
         let Some(document) = self.document_of_kernel(id) else { return };
         match event {
-            HostEvent::KernelHello { level, cwd } => {
+            HostEvent::KernelHello { level, cwd, .. } => {
                 let Some(kernel) = self.kernel_mut(id) else { return };
                 let applied = match kernel.session.apply(KernelEvent::Hello(level)) {
                     Ok(applied) => applied,

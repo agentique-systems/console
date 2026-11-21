@@ -271,7 +271,7 @@ fn a_raw_kernel_is_one_run_that_ends_unknown_with_its_kernel() {
         commit.expect,
         vec![(
             OutputSource::Run(run),
-            OutputSize { lines: 2, bytes: 10, longest_line_cells: 5, first_line: 0 }
+            OutputSize { lines: 2, bytes: 10, longest_line_cells: 5, ..OutputSize::default() }
         )]
     );
     assert_eq!(durable(&plan), vec![(3, 100)], "acknowledged with the output's credit");
@@ -302,7 +302,7 @@ fn runs_queue_in_order_with_execution_numbers_and_submit_after_their_commit() {
     let plan = notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -384,7 +384,7 @@ fn a_queued_run_is_committed_before_its_submit_run() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -420,7 +420,7 @@ fn startup_and_background_output_get_cells_of_their_own() {
     let plan = notebook.host_event(
         kernel,
         2,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -569,7 +569,7 @@ fn a_kernel_that_exits_interrupts_its_run_and_withdraws_the_queue() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -618,7 +618,7 @@ fn restart_ends_the_kernel_then_starts_a_new_session_numbered_from_one() {
     notebook.host_event(
         old,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -685,7 +685,7 @@ fn restart_ends_the_kernel_then_starts_a_new_session_numbered_from_one() {
     notebook.host_event(
         new,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(9),
     );
@@ -707,7 +707,7 @@ fn ending_a_kernel_escalates_after_each_step() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -733,7 +733,7 @@ fn interrupt_and_cancel_act_only_on_runs_in_the_right_state() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -777,7 +777,7 @@ fn a_lost_host_interrupts_the_run_and_says_why_in_the_document() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -824,7 +824,7 @@ fn after_a_reconnect_runs_wait_until_the_resent_messages_are_handled() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -973,7 +973,7 @@ fn a_live_session_without_its_host_at_start_is_lost() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -1021,7 +1021,7 @@ fn changes_are_taken_in_order_and_the_document_is_at_the_last_one() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -1042,7 +1042,7 @@ fn hello(notebook: &mut Notebook, kernel: KernelSessionId) {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -1229,7 +1229,7 @@ fn a_kernel_that_falls_back_to_raw_is_its_fallback_run() {
     let plan = notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None, wsl: None },
         0,
         at(20),
     );
@@ -1277,7 +1277,7 @@ fn a_session_that_fell_back_is_restored_with_its_fallback_run() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None, wsl: None },
         0,
         at(20),
     );
