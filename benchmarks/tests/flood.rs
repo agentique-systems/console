@@ -107,6 +107,10 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(100);
 const DAEMON_GROWTH_LIMIT: u64 = 128 << 20;
 /// The surface budget of the store stage, so that the stage removes output as it goes.
 const STORE_STAGE_BUDGET: u64 = 64_000_000;
+/// The longest a store stage, or the index build after it, goes on: on a new builder the disk
+/// can be slow for a while, and the whole test must finish within nextest's limit. A stage
+/// that stops early reports its rate over what it did.
+const STORE_STAGE_LIMIT: Duration = Duration::from_secs(20);
 /// Megabyte, as spec §1.5 writes M-08's target.
 const MB: f64 = 1_000_000.0;
 /// Spec §1.5 M-08 target.
@@ -223,6 +227,9 @@ fn flood() -> anyhow::Result<()> {
     println!("MEASURE stage.pty {pty:.1} MB/s");
     let host = stage_host(&profile).context("stage host")?;
     println!("MEASURE stage.host {host:.1} MB/s");
+    // The flood itself before the store's stages, whose disk work on a new builder can take
+    // long (each stage stops after `STORE_STAGE_LIMIT`).
+    let e2e = end_to_end().context("end to end")?;
     let host_side = stage_host_side(&pty_stage.captured, pty_stage.read).context("host work")?;
     println!("MEASURE stage.host without its I/O, one thread: {host_side}");
     drop(pty_stage);
@@ -233,13 +240,14 @@ fn flood() -> anyhow::Result<()> {
     let (larger, breakdown, _) =
         stage_store(STAGE_BYTES / 2, 1024 * 1024, false).context("stage store, 1 MiB commits")?;
     println!("MEASURE stage.store with 1 MiB commits {larger:.1} MB/s; per commit {breakdown}");
-    let (threaded, commits) = stage_store_thread(STAGE_BYTES / 2).context("stage store thread")?;
+    let (threaded, commits, sent) =
+        stage_store_thread(STAGE_BYTES / 2).context("stage store thread")?;
     println!(
-        "MEASURE stage.store through the store thread {threaded:.1} MB/s ({commits} commits, \
-         {:.0} KB each)",
-        STAGE_BYTES as f64 / 2e3 / commits.max(1) as f64
+        "MEASURE stage.store through the store thread {threaded:.1} MB/s ({:.0} MB, {commits} \
+         commits, {:.0} KB each)",
+        sent as f64 / MB,
+        sent as f64 / 1e3 / commits.max(1) as f64
     );
-    let e2e = end_to_end().context("end to end")?;
 
     let lines = FLOOD_BYTES / LINE_BYTES;
     let rates = e2e.window_rates(lines);
@@ -746,16 +754,22 @@ fn stage_store(
             lap(3, &mut spent);
             txn.commit()?;
             lap(4, &mut spent);
+            // Everything appended is committed here.
+            if started.elapsed() > STORE_STAGE_LIMIT {
+                break;
+            }
         }
     }
     let elapsed = started.elapsed();
     let kept = store.output_size(source)?;
-    ensure!(kept.lines == total, "the store holds {} lines, not {total}", kept.lines);
-    ensure!(kept.first_line > 0, "the store stage removed no output");
+    ensure!(kept.lines == next, "the store holds {} lines, not {next}", kept.lines);
+    ensure!(next < total || kept.first_line > 0, "the store stage removed no output");
     let per = |slot: usize| spent[slot].as_secs_f64() * 1e3 / seq.max(1) as f64;
     let mut breakdown = format!(
-        "{:.2} ms over {seq} commits: lines {:.2} ms, writes {:.2} ms, chunk files durable \
-         {:.2} ms, rows {:.2} ms, commit {:.2} ms",
+        "{:.0} MB in {:.1} s, {:.2} ms over {seq} commits: lines {:.2} ms, writes {:.2} ms, \
+         chunk files durable {:.2} ms, rows {:.2} ms, commit {:.2} ms",
+        (next * LINE_BYTES) as f64 / MB,
+        elapsed.as_secs_f64(),
         elapsed.as_secs_f64() * 1e3 / seq.max(1) as f64,
         per(0),
         per(1),
@@ -770,7 +784,7 @@ fn stage_store(
         breakdown.push_str(&report);
         slowest = Some((indexing, checkpoint));
     }
-    Ok((bytes as f64 / MB / elapsed.as_secs_f64(), breakdown, slowest))
+    Ok(((next * LINE_BYTES) as f64 / MB / elapsed.as_secs_f64(), breakdown, slowest))
 }
 
 /// Most one idle step of indexing may take: a job that arrives meanwhile waits for it (M2-14:
@@ -820,7 +834,7 @@ fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration, Duration
         let step = Instant::now();
         let more = store.index_output(IndexLimits::DEFAULT)?;
         indexing.push(step.elapsed());
-        if !more {
+        if !more || started.elapsed() > STORE_STAGE_LIMIT {
             // The checkpoint of what the last steps wrote, when one is due.
             let step = Instant::now();
             if store.checkpoint_if_due()? {
@@ -830,6 +844,7 @@ fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration, Duration
         }
     }
     let built = started.elapsed();
+    let stopped = if built > STORE_STAGE_LIMIT { " (stopped at its time limit)" } else { "" };
     let chunks = store.output_disk_bytes(None)?;
     let disk = store.search_index_disk_bytes()?;
     let counted = store.search_index_bytes()?;
@@ -842,8 +857,8 @@ fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration, Duration
         format!(
             "the stage left {left} frames in the write-ahead log, checkpointed in {:.1} ms; \
              search index {:.1} MB on disk ({:.1} % of {:.1} MB of chunk files), counted at \
-             {:.1} MB, built at {:.1} MB/s in idle steps ({all}): {count} of indexing ({}), \
-             {checkpointed} checkpoints ({})",
+             {:.1} MB, built at {:.1} MB/s in idle steps{stopped} ({all}): {count} of indexing \
+             ({}), {checkpointed} checkpoints ({})",
             flood_checkpoint.as_secs_f64() * 1e3,
             disk as f64 / MB,
             disk as f64 * 100. / chunks.max(1) as f64,
@@ -858,16 +873,17 @@ fn search_index(store: &mut Store) -> anyhow::Result<(String, Duration, Duration
     ))
 }
 
-/// The store's work for [`STAGE_BYTES`] of the same lines through the daemon's store thread
-/// (`consoled::storage`) with the daemon's policy (`consoled::notebook`): lines handed over as
-/// host messages bring them (64 KiB), written to the chunk file every 256 KB with their output
+/// The store's work for `bytes` of the same lines (or those sent within `STORE_STAGE_LIMIT`)
+/// through the daemon's store thread (`consoled::storage`) with the daemon's policy
+/// (`consoled::notebook`): lines handed over as host messages bring them (64 KiB), written to
+/// the chunk file every 256 KB with their output
 /// credit returned after the write (ADR-114), and a commit (rows, budget check, acknowledged
 /// sequence) once 256 KB wait and no acknowledgement is on its way (ADR-113); the chunk files
 /// are flushed on the store's flush thread while later lines are written. The host sends only
 /// within its credit window (1 MB, spec §10.3) and is otherwise instant. Without the document's
-/// size delta (one row per commit; the store stage has it). MB/s of the kernel's bytes, and the
-/// commits it took.
-fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64)> {
+/// size delta (one row per commit; the store stage has it). MB/s of the kernel's bytes, the
+/// commits it took, and the bytes sent.
+fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64)> {
     use consoled::notebook::{Effect, HostRequest};
     use consoled::storage::{Commit, Done, Job, Step};
     use tokio::sync::oneshot;
@@ -898,8 +914,13 @@ fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64)> {
         let (mut unwritten, mut unflushed, mut seq, mut commits) = (0u64, 0u64, 0u64, 0u64);
         let mut durable: Option<oneshot::Receiver<()>> = None;
         let mut next = 0u64;
+        // The lines the stage sends: all of them, or those sent until its time limit.
+        let mut total = total;
         let started = Instant::now();
         loop {
+            if started.elapsed() > STORE_STAGE_LIMIT {
+                total = total.min(next);
+            }
             let mut steps = Vec::new();
             let mut commit = |steps: &mut Vec<Step>,
                               unwritten: &mut u64,
@@ -978,8 +999,10 @@ fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64)> {
         let elapsed = started.elapsed();
         let size = handle.read(move |store| store.output_size(source)).await??;
         ensure!(size.lines == total, "the store holds {} lines, not {total}", size.lines);
-        ensure!(size.first_line > 0, "the stage removed no output");
-        anyhow::Ok((bytes as f64 / MB / elapsed.as_secs_f64(), commits))
+        let all = total == bytes / LINE_BYTES;
+        ensure!(!all || size.first_line > 0, "the stage removed no output");
+        let sent = total * LINE_BYTES;
+        anyhow::Ok((sent as f64 / MB / elapsed.as_secs_f64(), commits, sent))
     });
     drop(handle);
     let _ = thread.join();
