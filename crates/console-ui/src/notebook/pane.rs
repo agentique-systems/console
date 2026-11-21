@@ -58,6 +58,7 @@
 
 use std::cell::Cell as StdCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1486,7 +1487,6 @@ impl Render for NotebookPane {
             metrics,
             row_px: self.row_px,
             cols: self.model.geometry().cols,
-            revision: self.renders,
             grids: &mut self.grids,
             screens: &mut self.screens,
             used_grids: HashSet::new(),
@@ -1804,8 +1804,6 @@ struct Painter<'a> {
     metrics: CellMetrics,
     row_px: f32,
     cols: u32,
-    /// Changes every frame: the accessibility text of an output region is built again.
-    revision: u64,
     grids: &'a mut HashMap<SharedString, GridCache>,
     screens: &'a mut HashMap<(RunId, usize), (u64, Arc<GridSnapshot>)>,
     used_grids: HashSet<SharedString>,
@@ -2053,11 +2051,16 @@ impl Painter<'_> {
         if rows.is_empty() {
             return None;
         }
+        // The revision is the stretch's text: its accessibility text is built again when that
+        // changes, not on every frame the pane is drawn (a flood draws the pane every frame).
+        let mut text = std::hash::DefaultHasher::new();
+        start.hash(&mut text);
+        rows.hash(&mut text);
         let snapshot = GridSnapshot {
             cols: u16::try_from(self.cols.max(1)).unwrap_or(u16::MAX),
             rows,
             cursor: None,
-            revision: self.revision,
+            revision: text.finish(),
         };
         let grid = self.grid(output_id(frame.id, part), "Output", Arc::new(snapshot));
         Some(

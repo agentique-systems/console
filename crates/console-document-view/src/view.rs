@@ -690,12 +690,26 @@ impl DocumentView {
         chrome: u64,
         span: &Range<u64>,
     ) -> Vec<Range<u64>> {
-        if let Some((head, tail)) = &shape.collapsed {
-            return vec![head.clone(), tail.clone()];
-        }
         let row_height = self.layout.row_height.max(1);
         let from = (span.start.saturating_sub(chrome) / row_height).saturating_sub(shape.notice);
         let to = span.end.saturating_sub(chrome).div_ceil(row_height).saturating_sub(shape.notice);
+        if let Some((head, tail)) = &shape.collapsed {
+            // The head or the tail when any of its rows is in the window: a pane at the end of
+            // a long output does not fetch its head again each time retention moves it.
+            let head_rows = self
+                .rows
+                .get(&source)
+                .map_or(head.end - head.start, |map| map.rows_or_one_each(head));
+            let mut wanted = Vec::new();
+            if from < head_rows {
+                wanted.push(head.clone());
+            }
+            // The row after the head is the "hidden lines" row.
+            if to > head_rows.saturating_add(1) {
+                wanted.push(tail.clone());
+            }
+            return wanted;
+        }
         if to <= from || shape.kept.is_empty() {
             return Vec::new();
         }
