@@ -561,7 +561,8 @@ fn search_requests_and_pages_survive_the_wire() {
     let in_item = SearchScope::Item(item);
     let wire = search_results(&page, &in_item);
     assert!(wire.matches.iter().all(|m| m.item == item.to_wire()));
-    assert_eq!(search_page(decoded(&wire), &in_item), Ok(page.clone()));
+    let received = pb::SearchResults::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(search_page(received, &in_item), Ok(page.clone()));
     let output = SearchScope::Surface(SurfaceId::new());
     assert!(search_results(&page, &output).matches.iter().all(|m| m.item.is_empty()));
     assert!(search_page(wire.clone(), &output).is_err(), "an item's matches for output");
