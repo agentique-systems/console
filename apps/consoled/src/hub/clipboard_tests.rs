@@ -187,7 +187,7 @@ impl Fixture {
             last_input_seq: 0,
         };
         let permit = self.permit().await;
-        self.hub.host_connected(info.id, &status, console_protocol::host::CURRENT, permit);
+        self.hub.host_connected(info.id, &status, console_protocol::host::V1_2, permit);
         self.settle().await;
         self.told(info.id);
         info.id

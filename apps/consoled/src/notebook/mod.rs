@@ -537,14 +537,20 @@ impl Notebook {
 pub fn document_error(error: &DocumentError) -> RemoteError {
     let code = match error {
         DocumentError::StaleRevision { .. } => ErrorCode::StaleRevision,
-        DocumentError::CellNotFound(_) | DocumentError::RunNotFound(_) => ErrorCode::NotFound,
+        DocumentError::CellNotFound(_)
+        | DocumentError::RunNotFound(_)
+        | DocumentError::ItemNotFound(_) => ErrorCode::NotFound,
         DocumentError::WrongRunStatus { .. } | DocumentError::OutputChange(_) => ErrorCode::Busy,
-        DocumentError::TooManyRuns(_) => ErrorCode::QuotaExceeded,
+        DocumentError::TooManyRuns(_)
+        | DocumentError::TooManyItems(_)
+        | DocumentError::TooManyCells => ErrorCode::QuotaExceeded,
         DocumentError::WrongCellKind(_)
         | DocumentError::InvalidCell { .. }
-        | DocumentError::InvalidRun { .. } => ErrorCode::Unsupported,
+        | DocumentError::InvalidRun { .. }
+        | DocumentError::InvalidItem { .. } => ErrorCode::Unsupported,
         DocumentError::DuplicateCell(_)
         | DocumentError::DuplicateRun(_)
+        | DocumentError::DuplicateItem(_)
         | DocumentError::ExecutionOrder(_)
         | DocumentError::FinishedRun(_)
         | DocumentError::WrongDocument

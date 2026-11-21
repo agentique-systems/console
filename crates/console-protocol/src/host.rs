@@ -9,11 +9,19 @@ use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionRequest, CompletionSource, Completions, KernelCompletion,
 };
-use console_domain::env::EnvPath;
-use console_domain::ids::{KernelSessionId, RunId};
+use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::ids::{AssetId, ItemId, KernelSessionId, RunId};
 use console_domain::input::InputEvent;
+use console_domain::item::{
+    AssetRef, ERROR_ITEM_KIND, ItemError, ItemState, OutputItem, Provenance, fallback_preview,
+    sanitize_error_reason, sanitize_fallback_text, valid_kind, valid_media_type, validate_content,
+};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
-use console_domain::output::LogicalLine;
+use console_domain::limits::{
+    MAX_ASSET_BYTES, MAX_ASSET_PART_BYTES, MAX_ITEM_ASSETS, MAX_ITEM_ERROR_BYTES,
+    MAX_WSL_USER_BYTES, has_control_chars,
+};
+use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
 
@@ -23,10 +31,10 @@ use prost::Message as _;
 use crate::common::MAX_FRAME_LEN;
 use crate::common::convert::{
     ConvertError, WireId, clipboard_verdict_from_wire, clipboard_verdict_to_wire,
-    completion_items_to_wire, failure_from_wire, failure_to_wire, id, kernel_completion_from_wire,
-    kernel_completion_to_wire, kernel_level_from_wire, kernel_level_to_wire, needs_c2_2_keys,
-    optional_id, optional_id_bytes, optional_path, reported_path, run_status_from_wire,
-    run_status_to_wire,
+    completion_items_to_wire, failure_from_wire, failure_to_wire, id, item_state_from_wire,
+    item_state_to_wire, kernel_completion_from_wire, kernel_completion_to_wire,
+    kernel_level_from_wire, kernel_level_to_wire, needs_c2_2_keys, optional_id, optional_id_bytes,
+    optional_path, reported_path, run_status_from_wire, run_status_to_wire,
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
@@ -52,16 +60,27 @@ pub const V1_1: ProtocolVersion = ProtocolVersion::new(1, 1);
 /// `clipboard_decision`).
 pub const V1_2: ProtocolVersion = ProtocolVersion::new(1, 2);
 
-/// The host protocol version this build implements.
-pub const CURRENT: ProtocolVersion = V1_2;
+/// Host protocol 1.3 (contract C-2.3): CROP items and assets (`crop_item`, `crop_asset_part`),
+/// path and link questions (`translate_path`, `resolve_link` and their answers), and a WSL2
+/// kernel's user and shell in `kernel_hello`.
+pub const V1_3: ProtocolVersion = ProtocolVersion::new(1, 3);
 
-/// Versions a daemon of this build serves: 1.0, 1.1, and 1.2 hosts, by negotiation. A daemon
-/// supports the current and the previous host protocol major, so that it reconnects to the hosts
-/// of the release before (spec §6.8); 1 is the first major, so there is no previous one yet.
-pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[CURRENT];
+/// The newest host protocol version of the contract (C-2.3).
+pub const CURRENT: ProtocolVersion = V1_3;
 
-/// Versions a session host of this build speaks.
-pub const HOST_SUPPORTED: &[ProtocolVersion] = &[CURRENT];
+/// Versions a daemon of this build serves: 1.0 to 1.2 hosts, by negotiation. A daemon supports
+/// the current and the previous host protocol major, so that it reconnects to the hosts of the
+/// release before (spec §6.8); 1 is the first major, so there is no previous one yet.
+///
+/// Not 1.3 yet: a daemon that negotiated 1.3 must store what `crop_item` and `crop_asset_part`
+/// carry, and a host that has them would send them; it offers 1.3 once it does (host.md
+/// "Versions"). Until then a host of 1.3 negotiates 1.2 with it and keeps its items.
+pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[V1_2];
+
+/// Versions a session host of this build speaks: up to 1.2. Not 1.3 yet: a host that negotiated
+/// 1.3 must answer `translate_path` and `resolve_link`, which a daemon of 1.3 may ask at any
+/// time; it offers 1.3 once it does (host.md "Versions").
+pub const HOST_SUPPORTED: &[ProtocolVersion] = &[V1_2];
 
 /// The client kinds a session host's endpoint conversation accepts: the host itself.
 pub const ACCEPTED_KINDS: &[ClientKind] = &[ClientKind::Host];
@@ -119,6 +138,33 @@ pub fn supports_clipboard(negotiated: ProtocolVersion) -> bool {
     negotiated >= V1_2
 }
 
+/// Whether a connection that negotiated `negotiated` carries CROP items and assets (host 1.3):
+/// the host sends `crop_item` and `crop_asset_part` only there. Below 1.3 nothing a producer
+/// submits enters the reliable sequence (which a daemon below 1.3 could not read, and which
+/// must never wait behind a message it cannot send): while its connection, or with none its
+/// last one, is below 1.3, the host's CROP endpoint answers the producer "unavailable". A host
+/// that holds an unacknowledged CROP message accepts only a `hello_ack` of 1.3 or later, as one
+/// that has fallen back to Raw level accepts only 1.1 (host.md "Versions").
+#[must_use]
+pub fn supports_crop(negotiated: ProtocolVersion) -> bool {
+    negotiated >= V1_3
+}
+
+/// Whether a connection that negotiated `negotiated` carries path and link questions (host
+/// 1.3): the daemon asks `translate_path` and `resolve_link` only there.
+#[must_use]
+pub fn supports_paths(negotiated: ProtocolVersion) -> bool {
+    negotiated >= V1_3
+}
+
+/// Most path and link questions the daemon has outstanding on one host connection *(tunable)*:
+/// a client's `translate_path` or `resolve_link` beyond them is answered `BUSY`, so no client
+/// can make a distribution run `wslpath` without bound (spec §10.3).
+pub const MAX_PATH_QUESTIONS: usize = 16;
+
+// A host connection can always take a question.
+const _: () = assert!(MAX_PATH_QUESTIONS > 0);
+
 /// The `clipboard_decision` that tells a host of 1.2 the daemon's verdict: on every connection
 /// of 1.2, when the verdict changes, and after a write dropped for want of a client to ask
 /// ([`ClipboardVerdict::Undecided`]).
@@ -157,7 +203,8 @@ pub fn launch_command(
     Ok(HostCommand::Launch { launch, size, raw_run })
 }
 
-/// True for the host messages that carry a reliable sequence number.
+/// True for the host messages that carry a reliable sequence number: the run events and output
+/// ([`HostEvent`]) and (1.3) the CROP messages ([`CropMessage`]).
 #[must_use]
 pub fn is_reliable(body: &HostBody) -> bool {
     matches!(
@@ -168,14 +215,24 @@ pub fn is_reliable(body: &HostBody) -> bool {
             | HostBody::Output(_)
             | HostBody::KernelExited(_)
             | HostBody::SpawnFailed(_)
+            | HostBody::CropItem(_)
+            | HostBody::CropAssetPart(_)
     )
 }
 
 /// True when a host message counts against the credit the daemon granted: only data, `output`,
-/// `screen`, and (1.2) `clipboard_write`. Control never waits for credit (spec §6.5).
+/// `screen`, (1.2) `clipboard_write`, and (1.3) `crop_item` and `crop_asset_part`. Control never
+/// waits for credit (spec §6.5).
 #[must_use]
 pub fn host_message_uses_credit(body: &HostBody) -> bool {
-    matches!(body, HostBody::Output(_) | HostBody::Screen(_) | HostBody::ClipboardWrite(_))
+    matches!(
+        body,
+        HostBody::Output(_)
+            | HostBody::Screen(_)
+            | HostBody::ClipboardWrite(_)
+            | HostBody::CropItem(_)
+            | HostBody::CropAssetPart(_)
+    )
 }
 
 /// Field numbers of `HostMessage` and `OutputLines` (`host.proto`) that [`output_frame`] writes
@@ -456,23 +513,30 @@ impl Window {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consumption {
     /// At once, on receipt: a `screen` update applied to the relay's screen state, an `output`
-    /// the daemon already has (resent after a reconnect), a `clipboard_write` (passed on or
-    /// dropped, never stored), an `input` the host drops.
+    /// or (1.3) CROP message the daemon already has (resent after a reconnect), a
+    /// `clipboard_write` (passed on or dropped, never stored), an `input` the host drops.
     Now,
-    /// Once the daemon has written the lines of an `output` to their chunk files (not
-    /// necessarily durable, ADR-114; only `ack` says that, spec §10.2).
+    /// Once the daemon has written the lines of an `output`, or (1.3) a `crop_item` or
+    /// `crop_asset_part`, to its files (not necessarily durable, ADR-114; only `ack` says that,
+    /// spec §10.2).
     WhenFlushed,
     /// Once the host has written an `input` to the pseudoterminal.
     WhenWritten,
 }
 
 /// Daemon side: when the credit of a host message returns; `None` for control messages, which
-/// use no credit. `delivery` is how [`ReliableReceiver::receive`] classified an `output`.
+/// use no credit. `delivery` is how [`ReliableReceiver::receive`] classified a reliable one.
 #[must_use]
 pub fn host_data_consumption(body: &HostBody, delivery: Option<Delivery>) -> Option<Consumption> {
     match body {
-        HostBody::Output(_) if delivery == Some(Delivery::Duplicate) => Some(Consumption::Now),
-        HostBody::Output(_) => Some(Consumption::WhenFlushed),
+        HostBody::Output(_) | HostBody::CropItem(_) | HostBody::CropAssetPart(_)
+            if delivery == Some(Delivery::Duplicate) =>
+        {
+            Some(Consumption::Now)
+        }
+        HostBody::Output(_) | HostBody::CropItem(_) | HostBody::CropAssetPart(_) => {
+            Some(Consumption::WhenFlushed)
+        }
         HostBody::Screen(_) | HostBody::ClipboardWrite(_) => Some(Consumption::Now),
         _ => None,
     }
@@ -786,6 +850,9 @@ pub enum HostEvent {
         level: KernelLevel,
         /// The kernel's working directory.
         cwd: Option<EnvPath>,
+        /// For a kernel inside a WSL2 distribution (host 1.3): who it runs as; `None` for a
+        /// host kernel and from a host below 1.3.
+        wsl: Option<WslIdentity>,
     },
     /// A run's start marker arrived.
     RunStarted {
@@ -888,9 +955,15 @@ pub enum HostCommand {
 impl From<&HostEvent> for HostBody {
     fn from(event: &HostEvent) -> Self {
         match event {
-            HostEvent::KernelHello { level, cwd } => HostBody::KernelHello(pb::KernelHello {
+            HostEvent::KernelHello { level, cwd, wsl } => HostBody::KernelHello(pb::KernelHello {
                 level: kernel_level_to_wire(*level),
                 cwd: reported_path(cwd.as_ref()),
+                // What the distribution reported is untrusted: an invalid one is dropped, so the
+                // daemon never refuses the reliable hello because of it.
+                wsl: wsl.as_ref().filter(|wsl| wsl.validate().is_ok()).map(|wsl| pb::WslIdentity {
+                    user: wsl.user.clone(),
+                    shell: wsl.shell.clone(),
+                }),
             }),
             HostEvent::RunStarted { run, at, cwd, type_ahead_discarded } => {
                 HostBody::RunStarted(pb::RunStarted {
@@ -943,6 +1016,10 @@ impl TryFrom<HostBody> for HostEvent {
             HostBody::KernelHello(hello) => HostEvent::KernelHello {
                 level: kernel_level_from_wire(hello.level)?,
                 cwd: optional_path(hello.cwd)?,
+                // Presentation only, and untrusted: an identity this daemon finds invalid (a
+                // host of another build, other limits) reads as absent, so the reliable hello is
+                // never refused for it.
+                wsl: hello.wsl.and_then(|wsl| WslIdentity::try_from(wsl).ok()),
             },
             HostBody::RunStarted(s) => HostEvent::RunStarted {
                 run: id("run", &s.run)?,
@@ -991,12 +1068,20 @@ impl TryFrom<HostBody> for HostEvent {
                 at: Timestamp(e.at_ms),
             },
             HostBody::SpawnFailed(f) => HostEvent::SpawnFailed(failure_from_wire(f.reason)?),
+            HostBody::CropItem(_) | HostBody::CropAssetPart(_) => {
+                return Err(ConvertError::Invalid {
+                    field: "body",
+                    reason: "a CROP message (host 1.3), not a run event".into(),
+                });
+            }
             HostBody::Hello(_)
             | HostBody::Status(_)
             | HostBody::Credit(_)
             | HostBody::Screen(_)
             | HostBody::Completions(_)
-            | HostBody::ClipboardWrite(_) => {
+            | HostBody::ClipboardWrite(_)
+            | HostBody::PathTranslated(_)
+            | HostBody::LinkResolved(_) => {
                 return Err(ConvertError::Invalid {
                     field: "body",
                     reason: "not a reliable host event".into(),
@@ -1079,7 +1164,9 @@ impl TryFrom<DaemonBody> for HostCommand {
             | DaemonBody::Credit(_)
             | DaemonBody::Ack(_)
             | DaemonBody::Complete(_)
-            | DaemonBody::ClipboardDecision(_) => {
+            | DaemonBody::ClipboardDecision(_)
+            | DaemonBody::TranslatePath(_)
+            | DaemonBody::ResolveLink(_) => {
                 return Err(ConvertError::Invalid {
                     field: "body",
                     reason: "not a host command".into(),
@@ -1193,6 +1280,574 @@ impl TryFrom<pb::Completions> for CompletionReply {
         // Kernel items only when the kernel answered.
         completions.validate().map_err(|e| invalid(&e.to_string()))?;
         Ok(CompletionReply { req: reply.req, completions })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host 1.3: a WSL2 kernel's identity, CROP messages, path and link questions
+// ---------------------------------------------------------------------------------------------
+
+/// Who a WSL2 kernel runs as (host 1.3 `kernel_hello`; spec §6.10): the distribution's user and
+/// that user's default shell from `/etc/passwd`, as the agent found them. Untrusted (spec §12.1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WslIdentity {
+    /// The user: 1 to [`MAX_WSL_USER_BYTES`] bytes without control characters.
+    pub user: String,
+    /// The shell: an absolute POSIX path ([`EnvPath::validate`] rules).
+    pub shell: String,
+}
+
+impl WslIdentity {
+    /// Checks the user's bounds and that the shell is an absolute path without control
+    /// characters, at most [`console_domain::limits::MAX_PATH_BYTES`].
+    pub fn validate(&self) -> Result<(), ConvertError> {
+        let invalid = |reason: &str| ConvertError::Invalid { field: "wsl", reason: reason.into() };
+        if self.user.is_empty()
+            || self.user.len() > MAX_WSL_USER_BYTES
+            || has_control_chars(&self.user)
+        {
+            return Err(invalid("invalid user"));
+        }
+        let shell = EnvPath::Wsl { distro: "d".into(), path: self.shell.clone() };
+        shell.validate().map_err(|e| invalid(&e.to_string()))
+    }
+}
+
+/// Checked ([`WslIdentity::validate`]).
+impl TryFrom<pb::WslIdentity> for WslIdentity {
+    type Error = ConvertError;
+
+    fn try_from(wsl: pb::WslIdentity) -> Result<Self, ConvertError> {
+        let wsl = WslIdentity { user: wsl.user, shell: wsl.shell };
+        wsl.validate()?;
+        Ok(wsl)
+    }
+}
+
+/// A CROP item as the session host relays it (host 1.3 `crop_item`; ADR-115).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CropItem {
+    /// Chosen by the host, so that a resent item is recognised.
+    pub id: ItemId,
+    /// The run in progress when the producer submitted it; `None`: an `Output` cell.
+    pub run: Option<RunId>,
+    /// Its kind ([`console_domain::item::valid_kind`]).
+    pub kind: String,
+    /// Its kind's schema version.
+    pub schema_version: u32,
+    /// The whole fallback text.
+    pub fallback_text: String,
+    /// The payload, JSON text; empty for an error item.
+    pub payload: String,
+    /// Valid as far as the host's validation goes, or an error item with its reason.
+    pub state: ItemState,
+    /// Assets the host sent before, complete.
+    pub assets: Vec<AssetRef>,
+    /// The producer's process ID from the endpoint's peer credentials.
+    pub producer_pid: Option<u32>,
+    /// When the producer submitted it.
+    pub at: Timestamp,
+}
+
+impl CropItem {
+    /// Checks what the daemon checks again before it stores an item ([`OutputItem::validate`]
+    /// rules): the kind, the content within the CROP message limit ([`validate_content`]), an
+    /// error item with a bounded reason and no payload, and at most [`MAX_ITEM_ASSETS`] valid
+    /// assets, each listed once.
+    pub fn validate(&self) -> Result<(), ConvertError> {
+        let invalid = |reason: String| ConvertError::Invalid { field: "crop_item", reason };
+        if !valid_kind(&self.kind) {
+            return Err(invalid(ItemError::BadKind.to_string()));
+        }
+        validate_content(&self.payload, &self.fallback_text).map_err(|e| invalid(e.to_string()))?;
+        if let ItemState::Error(reason) = &self.state {
+            let bounded = !reason.is_empty()
+                && reason.len() <= MAX_ITEM_ERROR_BYTES
+                && !has_control_chars(reason);
+            if !bounded || !self.payload.is_empty() {
+                return Err(invalid(ItemError::BadError.to_string()));
+            }
+        }
+        let distinct: std::collections::BTreeSet<AssetId> =
+            self.assets.iter().map(|asset| asset.id).collect();
+        if self.assets.len() > MAX_ITEM_ASSETS || distinct.len() != self.assets.len() {
+            return Err(invalid(ItemError::TooManyAssets.to_string()));
+        }
+        for asset in &self.assets {
+            asset.validate().map_err(|e| invalid(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// The item as the session host may send it (host.md "Rich output (1.3)": the host encodes
+    /// only valid messages): itself when it passes [`CropItem::validate`]; otherwise an ERROR
+    /// item that keeps its ID, run, time, and producer, with the reason (the error item's own
+    /// when it had a valid one), its fallback text made valid ([`sanitize_fallback_text`]), its
+    /// kind when valid and [`ERROR_ITEM_KIND`] otherwise, and no payload and no assets.
+    #[must_use]
+    pub fn sanitized(&self) -> CropItem {
+        let Err(error) = self.validate() else { return self.clone() };
+        let reason = match &self.state {
+            ItemState::Error(reason) => reason.clone(),
+            ItemState::Ok => error.to_string(),
+        };
+        CropItem {
+            kind: if valid_kind(&self.kind) {
+                self.kind.clone()
+            } else {
+                ERROR_ITEM_KIND.to_owned()
+            },
+            fallback_text: sanitize_fallback_text(&self.fallback_text),
+            payload: String::new(),
+            state: ItemState::Error(sanitize_error_reason(&reason)),
+            assets: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// The item as the daemon attaches it, given the assets it holds (`held`, by ID): itself when
+    /// every asset it names was uploaded by `kernel_session` (the host's own) and is complete,
+    /// with the size and media type the item gives. Otherwise an ERROR item without assets or
+    /// payload: an asset that is missing, incomplete, another session's, or of another size or
+    /// media type is never served for it (host.md "Rich output (1.3)").
+    #[must_use]
+    pub fn with_assets_checked(
+        self,
+        kernel_session: KernelSessionId,
+        held: impl Fn(AssetId) -> Option<UploadedAsset>,
+    ) -> CropItem {
+        let usable = |asset: &AssetRef| {
+            held(asset.id).is_some_and(|up| {
+                up.complete
+                    && up.kernel_session == kernel_session
+                    && up.size == asset.size
+                    && up.media_type == asset.media_type
+            })
+        };
+        if self.assets.iter().all(usable) {
+            return self;
+        }
+        CropItem {
+            payload: String::new(),
+            state: ItemState::Error("an asset of the item is missing or incomplete".into()),
+            assets: Vec::new(),
+            ..self
+        }
+    }
+
+    /// The descriptor the daemon keeps of it once attached to `target` (its run, or the
+    /// `Output` cell the daemon chose), for `kernel_session`.
+    #[must_use]
+    pub fn descriptor(&self, kernel_session: KernelSessionId, target: OutputSource) -> OutputItem {
+        OutputItem {
+            id: self.id,
+            target,
+            kind: self.kind.clone(),
+            schema_version: self.schema_version,
+            fallback_preview: fallback_preview(&self.fallback_text).to_owned(),
+            fallback_bytes: u64::try_from(self.fallback_text.len()).unwrap_or(u64::MAX),
+            state: self.state.clone(),
+            payload_bytes: u64::try_from(self.payload.len()).unwrap_or(u64::MAX),
+            assets: self.assets.clone(),
+            provenance: Provenance {
+                kernel_session,
+                run: self.run,
+                producer_pid: self.producer_pid,
+            },
+            created_at: self.at,
+        }
+    }
+}
+
+/// A part of a CROP asset (host 1.3 `crop_asset_part`): parts come in order, each continuing
+/// where the one before ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CropAssetPart {
+    /// Chosen by the host.
+    pub asset: AssetId,
+    /// The sum of the earlier parts' lengths.
+    pub offset: u64,
+    /// 1 byte to [`MAX_ASSET_PART_BYTES`].
+    pub data: Vec<u8>,
+    /// The asset's whole size: at most [`MAX_ASSET_BYTES`], the same in every part.
+    pub size: u64,
+    /// Its media type, the producer's ([`valid_media_type`]), the same in every part.
+    pub media_type: String,
+}
+
+impl CropAssetPart {
+    /// Checks the bounds: a part of 1 byte to [`MAX_ASSET_PART_BYTES`] within an asset of at most
+    /// [`MAX_ASSET_BYTES`], of a valid media type.
+    pub fn validate(&self) -> Result<(), ConvertError> {
+        let len = u64::try_from(self.data.len()).unwrap_or(u64::MAX);
+        let fits = !self.data.is_empty()
+            && self.data.len() <= MAX_ASSET_PART_BYTES
+            && self.size <= MAX_ASSET_BYTES
+            && self.offset.checked_add(len).is_some_and(|end| end <= self.size)
+            && valid_media_type(&self.media_type);
+        if fits { Ok(()) } else { Err(ConvertError::OutOfRange("crop_asset_part")) }
+    }
+
+    /// Whether this part completes its asset.
+    #[must_use]
+    pub fn completes(&self) -> bool {
+        self.offset.saturating_add(u64::try_from(self.data.len()).unwrap_or(u64::MAX)) == self.size
+    }
+}
+
+/// What the daemon holds of an asset a session host sent in parts (host 1.3), as
+/// [`CropItem::with_assets_checked`] needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedAsset {
+    /// The kernel session of the host connection its parts came on.
+    pub kernel_session: KernelSessionId,
+    /// Its media type, as its parts gave it.
+    pub media_type: String,
+    /// Its size, as its parts gave it.
+    pub size: u64,
+    /// Every byte has arrived. The daemon drops an asset that is incomplete when an item naming
+    /// it arrives, or when its kernel session ends; `fetch_asset` never serves one.
+    pub complete: bool,
+}
+
+/// A reliable CROP message of the session host (host 1.3): ordered with the run events in the
+/// one reliable sequence ([`is_reliable`]), credited, consumed once written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CropMessage {
+    /// An item, after the assets it names.
+    Item(CropItem),
+    /// A part of an asset.
+    AssetPart(CropAssetPart),
+}
+
+/// The wire form of `item` as it is, valid or not (the encoder sends only [`CropItem::sanitized`]
+/// items).
+fn crop_item_to_wire(item: &CropItem) -> pb::CropItem {
+    let (state, error) = item_state_to_wire(&item.state);
+    pb::CropItem {
+        id: item.id.to_wire(),
+        run: optional_id_bytes(item.run),
+        kind: item.kind.clone(),
+        schema_version: item.schema_version,
+        fallback_text: item.fallback_text.clone(),
+        payload: item.payload.clone(),
+        state,
+        error,
+        assets: item.assets.iter().map(Into::into).collect(),
+        producer_pid: item.producer_pid,
+        at_ms: item.at.0,
+    }
+}
+
+/// The wire form of `part` as it is, valid or not.
+fn crop_asset_part_to_wire(part: &CropAssetPart) -> pb::CropAssetPart {
+    pb::CropAssetPart {
+        asset: part.asset.to_wire(),
+        offset: part.offset,
+        data: part.data.clone(),
+        size: part.size,
+        media_type: part.media_type.clone(),
+    }
+}
+
+/// Encodes a CROP message as the session host sends it: only valid messages. An item is sent
+/// [`CropItem::sanitized`] (an invalid one becomes an ERROR item); an asset part that fails
+/// [`CropAssetPart::validate`] is refused and never sent (its asset stays incomplete, so an
+/// item naming it becomes an ERROR item, [`CropItem::with_assets_checked`]).
+impl TryFrom<&CropMessage> for HostBody {
+    type Error = ConvertError;
+
+    fn try_from(message: &CropMessage) -> Result<Self, ConvertError> {
+        Ok(match message {
+            CropMessage::Item(item) => HostBody::CropItem(crop_item_to_wire(&item.sanitized())),
+            CropMessage::AssetPart(part) => {
+                part.validate()?;
+                HostBody::CropAssetPart(crop_asset_part_to_wire(part))
+            }
+        })
+    }
+}
+
+/// What the daemon does with a reliable CROP message (host 1.3; host.md "Rich output (1.3)"): it
+/// acknowledges every one in its sequence and never ends the connection for one, so no producer
+/// can wedge its session. A message it finds invalid is dropped; so is an item whose run or cell
+/// is gone (resent after a restart) or not of the host's kernel session, which
+/// `console_domain::document::Document::add_item` refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CropReceipt {
+    /// Valid: store the asset part, or attach the item.
+    Store(CropMessage),
+    /// Invalid (a host of another build or limits, or a bug): acknowledge it, drop it, and log
+    /// why without its content.
+    Drop(ConvertError),
+}
+
+impl CropReceipt {
+    /// Reads the body of a reliable CROP message ([`CropMessage::try_from`]).
+    #[must_use]
+    pub fn read(body: HostBody) -> CropReceipt {
+        match CropMessage::try_from(body) {
+            Ok(message) => CropReceipt::Store(message),
+            Err(error) => CropReceipt::Drop(error),
+        }
+    }
+
+    /// When the message's credit returns: once written for one to store, at once for one
+    /// dropped (a new message; a duplicate's is [`host_data_consumption`]'s `Now`).
+    #[must_use]
+    pub fn consumption(&self) -> Consumption {
+        match self {
+            CropReceipt::Store(_) => Consumption::WhenFlushed,
+            CropReceipt::Drop(_) => Consumption::Now,
+        }
+    }
+}
+
+/// Checked ([`CropItem::validate`], [`CropAssetPart::validate`]): the daemon validates again
+/// what the host validated (spec §12.1).
+impl TryFrom<HostBody> for CropMessage {
+    type Error = ConvertError;
+
+    fn try_from(body: HostBody) -> Result<Self, ConvertError> {
+        Ok(match body {
+            HostBody::CropItem(item) => {
+                if item.assets.len() > MAX_ITEM_ASSETS {
+                    return Err(ConvertError::OutOfRange("assets"));
+                }
+                let item = CropItem {
+                    id: id("id", &item.id)?,
+                    run: optional_id("run", &item.run)?,
+                    kind: item.kind,
+                    schema_version: item.schema_version,
+                    fallback_text: item.fallback_text,
+                    payload: item.payload,
+                    state: item_state_from_wire(item.state, item.error)?,
+                    assets: item.assets.into_iter().map(TryInto::try_into).collect::<Result<
+                        _,
+                        ConvertError,
+                    >>(
+                    )?,
+                    producer_pid: item.producer_pid,
+                    at: Timestamp(item.at_ms),
+                };
+                item.validate()?;
+                CropMessage::Item(item)
+            }
+            HostBody::CropAssetPart(part) => {
+                let part = CropAssetPart {
+                    asset: id("asset", &part.asset)?,
+                    offset: part.offset,
+                    data: part.data,
+                    size: part.size,
+                    media_type: part.media_type,
+                };
+                part.validate()?;
+                CropMessage::AssetPart(part)
+            }
+            _ => {
+                return Err(ConvertError::Invalid {
+                    field: "body",
+                    reason: "not a CROP message".into(),
+                });
+            }
+        })
+    }
+}
+
+/// How a session host answered a path or link question (host 1.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution<T> {
+    /// Answered.
+    Found(T),
+    /// The path or URI has no form there.
+    None,
+    /// This session cannot answer: not a WSL2 session, no agent, or the agent failed.
+    Unavailable,
+}
+
+/// A question for the session host: the path in another environment (host 1.3
+/// `translate_path`). The path is absolute ([`EnvPath::check_absolute`]) in both directions, and
+/// the agent passes it to `wslpath` as data (no shell, after `--`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathQuery {
+    /// Chosen by the daemon: non-zero and unique per connection.
+    pub req: u64,
+    /// The path.
+    pub path: EnvPath,
+    /// The environment wanted.
+    pub to: ExecEnv,
+}
+
+impl TryFrom<&PathQuery> for pb::TranslatePath {
+    type Error = ConvertError;
+
+    fn try_from(query: &PathQuery) -> Result<Self, ConvertError> {
+        absolute(&query.path)?;
+        Ok(pb::TranslatePath {
+            req: query.req,
+            path: Some((&query.path).try_into()?),
+            to: Some((&query.to).into()),
+        })
+    }
+}
+
+impl TryFrom<pb::TranslatePath> for PathQuery {
+    type Error = ConvertError;
+
+    fn try_from(query: pb::TranslatePath) -> Result<Self, ConvertError> {
+        if query.req == 0 {
+            return Err(ConvertError::OutOfRange("req"));
+        }
+        let path: EnvPath = query.path.ok_or(ConvertError::Missing("path"))?.try_into()?;
+        absolute(&path)?;
+        Ok(PathQuery {
+            req: query.req,
+            path,
+            to: query.to.ok_or(ConvertError::Missing("to"))?.try_into()?,
+        })
+    }
+}
+
+/// [`EnvPath::check_absolute`] as a conversion error.
+pub(crate) fn absolute(path: &EnvPath) -> Result<(), ConvertError> {
+    path.check_absolute()
+        .map_err(|e| ConvertError::Invalid { field: "path", reason: e.to_string() })
+}
+
+/// A question for the session host: the file a `file:` URI names (host 1.3 `resolve_link`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkQuery {
+    /// Chosen by the daemon: non-zero and unique per connection.
+    pub req: u64,
+    /// The URI ([`crate::client::is_file_uri`]).
+    pub uri: String,
+}
+
+impl From<&LinkQuery> for pb::ResolveLink {
+    fn from(query: &LinkQuery) -> Self {
+        pb::ResolveLink { req: query.req, uri: query.uri.clone() }
+    }
+}
+
+impl TryFrom<pb::ResolveLink> for LinkQuery {
+    type Error = ConvertError;
+
+    fn try_from(query: pb::ResolveLink) -> Result<Self, ConvertError> {
+        if query.req == 0 {
+            return Err(ConvertError::OutOfRange("req"));
+        }
+        if !crate::client::is_file_uri(&query.uri) {
+            return Err(ConvertError::Invalid { field: "uri", reason: "not a file URI".into() });
+        }
+        Ok(LinkQuery { req: query.req, uri: query.uri })
+    }
+}
+
+fn resolution_to_wire<T>(resolution: &Resolution<T>) -> i32 {
+    let wire = match resolution {
+        Resolution::Found(_) => pb::Resolution::Ok,
+        Resolution::None => pb::Resolution::None,
+        Resolution::Unavailable => pb::Resolution::Unavailable,
+    };
+    wire as i32
+}
+
+/// A value the receiver does not know reads as unavailable.
+fn resolution_from_wire<T>(
+    resolution: i32,
+    found: impl FnOnce() -> Result<T, ConvertError>,
+) -> Result<Resolution<T>, ConvertError> {
+    Ok(match pb::Resolution::try_from(resolution) {
+        Ok(pb::Resolution::Ok) => Resolution::Found(found()?),
+        Ok(pb::Resolution::None) => Resolution::None,
+        Ok(pb::Resolution::Unavailable | pb::Resolution::Unspecified) | Err(_) => {
+            Resolution::Unavailable
+        }
+    })
+}
+
+/// The answer to a [`PathQuery`] (host 1.3 `path_translated`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathAnswer {
+    /// The question's `req`.
+    pub req: u64,
+    /// The path in the environment asked for.
+    pub resolution: Resolution<EnvPath>,
+}
+
+impl TryFrom<&PathAnswer> for pb::PathTranslated {
+    type Error = ConvertError;
+
+    fn try_from(answer: &PathAnswer) -> Result<Self, ConvertError> {
+        let path = match &answer.resolution {
+            Resolution::Found(path) => Some(path.try_into()?),
+            Resolution::None | Resolution::Unavailable => None,
+        };
+        Ok(pb::PathTranslated {
+            req: answer.req,
+            resolution: resolution_to_wire(&answer.resolution),
+            path,
+        })
+    }
+}
+
+impl TryFrom<pb::PathTranslated> for PathAnswer {
+    type Error = ConvertError;
+
+    fn try_from(answer: pb::PathTranslated) -> Result<Self, ConvertError> {
+        if answer.req == 0 {
+            return Err(ConvertError::OutOfRange("req"));
+        }
+        let path = answer.path;
+        let resolution = resolution_from_wire(answer.resolution, || {
+            path.ok_or(ConvertError::Missing("path"))?.try_into()
+        })?;
+        Ok(PathAnswer { req: answer.req, resolution })
+    }
+}
+
+/// The answer to a [`LinkQuery`] (host 1.3 `link_resolved`): the path in the distribution, and
+/// its Windows form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkAnswer {
+    /// The question's `req`.
+    pub req: u64,
+    /// The file the link names.
+    pub resolution: Resolution<crate::client::ResolvedLink>,
+}
+
+/// Encoded as the host sends it: a found link that is not a local file
+/// ([`crate::client::ResolvedLink::validate`]) is sent as NONE, never as a path a click would
+/// open over the network.
+impl TryFrom<&LinkAnswer> for pb::LinkResolved {
+    type Error = ConvertError;
+
+    fn try_from(answer: &LinkAnswer) -> Result<Self, ConvertError> {
+        let (resolution, path, host_path) = match &answer.resolution {
+            Resolution::Found(link) if link.validate().is_ok() => (
+                pb::Resolution::Ok,
+                Some((&link.path).try_into()?),
+                Some((&link.host_path).try_into()?),
+            ),
+            Resolution::Found(_) | Resolution::None => (pb::Resolution::None, None, None),
+            Resolution::Unavailable => (pb::Resolution::Unavailable, None, None),
+        };
+        Ok(pb::LinkResolved { req: answer.req, resolution: resolution as i32, path, host_path })
+    }
+}
+
+impl TryFrom<pb::LinkResolved> for LinkAnswer {
+    type Error = ConvertError;
+
+    fn try_from(answer: pb::LinkResolved) -> Result<Self, ConvertError> {
+        if answer.req == 0 {
+            return Err(ConvertError::OutOfRange("req"));
+        }
+        let (path, host_path) = (answer.path, answer.host_path);
+        let resolution = resolution_from_wire(answer.resolution, || {
+            crate::client::pb::ResolvedLink { path, host_path }.try_into()
+        })?;
+        Ok(LinkAnswer { req: answer.req, resolution })
     }
 }
 

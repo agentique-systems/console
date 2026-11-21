@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
+use console_domain::clipboard::{ClipboardPolicy, ClipboardVerdict, ClipboardWrite};
 use console_domain::completion::{
     CompletionItem, CompletionKind, CompletionSource, KernelCompletion,
 };
@@ -18,28 +18,31 @@ use console_domain::document::{
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::HistoryEntry;
 use console_domain::ids::{
-    AssetId, CellId, DocumentId, IdError, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId,
-    ViewId, WorkspaceId,
+    AssetId, CellId, DocumentId, IdError, ItemId, KernelSessionId, PaneId, ProfileId, RunId,
+    SurfaceId, ViewId, WorkspaceId,
 };
 use console_domain::input::{
     InputEvent, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent,
     NamedKey, PastePart,
 };
+use console_domain::item::{AssetRef, ItemState, OutputItem, Provenance};
 use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, LostReason,
     Profile, TerminalSize,
 };
 use console_domain::limits::sanitize_title;
 use console_domain::output::{
-    Color, LineKind, Link, LogicalLine, OutputSize, OutputSource, Style, StyleFlags, StyleRun,
-    StyledText, Underline,
+    Color, LineKind, Link, LogicalLine, OutputRemoval, OutputSize, OutputSource, Style, StyleFlags,
+    StyleRun, StyledText, Underline,
 };
-use console_domain::run::{Run, RunOrigin, RunStatus};
+use console_domain::run::{Run, RunMarks, RunOrigin, RunStatus};
 use console_domain::screen::{
     Cursor, CursorShape, MouseTracking, ScreenModes, ScreenRow, ScreenUpdate,
 };
 use console_domain::time::Timestamp;
-use console_domain::workspace::{Axis, LayoutNode, Pane, ScrollAnchor, Surface, View, Workspace};
+use console_domain::workspace::{
+    Axis, LayoutNode, Pane, ScrollAnchor, Surface, View, Workspace, WorkspaceSettings,
+};
 
 use super::pb;
 
@@ -114,7 +117,8 @@ wire_id!(
     RunId,
     KernelSessionId,
     AssetId,
-    ProfileId
+    ProfileId,
+    ItemId
 );
 
 /// A required ID field.
@@ -197,6 +201,37 @@ enum_map!(/// [`RunOrigin`] on the wire.
     RunOrigin::User => pb::RunOrigin::User,
     RunOrigin::Runbook => pb::RunOrigin::Runbook,
 });
+
+enum_map!(/// [`ClipboardPolicy`] on the wire (since 2.3): `UNSPECIFIED` and an unknown value are
+    /// refused, never read as a weaker setting.
+    clipboard_policy_to_wire, clipboard_policy_from_wire, ClipboardPolicy, pb::ClipboardPolicy,
+    "clipboard", {
+    ClipboardPolicy::Ask => pb::ClipboardPolicy::Ask,
+    ClipboardPolicy::Allow => pb::ClipboardPolicy::Allow,
+    ClipboardPolicy::Deny => pb::ClipboardPolicy::Deny,
+});
+
+/// An [`OutputRemoval`] on the wire: `UNSPECIFIED` for none.
+#[must_use]
+pub fn removal_to_wire(removed: Option<OutputRemoval>) -> i32 {
+    let wire = match removed {
+        None => pb::OutputRemoval::Unspecified,
+        Some(OutputRemoval::Retention) => pb::OutputRemoval::Retention,
+        Some(OutputRemoval::Cleared) => pb::OutputRemoval::Cleared,
+    };
+    wire as i32
+}
+
+/// An [`OutputRemoval`] from the wire: `UNSPECIFIED`, and a value of a later minor this build does
+/// not know, read as `None` (the reason is unknown; it only chooses a notice).
+#[must_use]
+pub fn removal_from_wire(removed: i32) -> Option<OutputRemoval> {
+    match pb::OutputRemoval::try_from(removed) {
+        Ok(pb::OutputRemoval::Retention) => Some(OutputRemoval::Retention),
+        Ok(pb::OutputRemoval::Cleared) => Some(OutputRemoval::Cleared),
+        Ok(pb::OutputRemoval::Unspecified) | Err(_) => None,
+    }
+}
 
 enum_map!(/// [`Axis`] on the wire.
     axis_to_wire, axis_from_wire, Axis, pb::Axis, "axis", {
@@ -848,19 +883,24 @@ impl From<OutputSize> for pb::OutputSize {
             bytes: size.bytes,
             longest_line_cells: size.longest_line_cells,
             first_line: size.first_line,
+            removed: removal_to_wire(size.removed),
         }
     }
 }
 
+/// The reason of a removal reads as `None` where no line was removed: it only chooses a notice,
+/// so it never makes a size invalid ([`removal_from_wire`]).
 impl TryFrom<pb::OutputSize> for OutputSize {
     type Error = ConvertError;
 
     fn try_from(size: pb::OutputSize) -> Result<Self> {
+        let removed = removal_from_wire(size.removed).filter(|_| size.first_line > 0);
         let size = OutputSize {
             lines: size.lines,
             bytes: size.bytes,
             longest_line_cells: size.longest_line_cells,
             first_line: size.first_line,
+            removed,
         };
         if size.is_valid() { Ok(size) } else { Err(ConvertError::OutOfRange("first_line")) }
     }
@@ -1064,6 +1104,7 @@ impl From<&Cell> for pb::Cell {
                 text: c.text.clone(),
                 draft: c.draft.clone(),
                 runs: c.runs.iter().map(|r| r.to_wire()).collect(),
+                imported: c.imported,
             }),
             CellKind::Markdown { source } => {
                 Kind::Markdown(pb::MarkdownCell { source: source.clone() })
@@ -1101,6 +1142,7 @@ impl TryFrom<pb::Cell> for Cell {
                 text: c.text,
                 draft: c.draft,
                 runs: ids("runs", &c.runs)?,
+                imported: c.imported,
             }),
             Kind::Markdown(m) => CellKind::Markdown { source: m.source },
             Kind::Output(o) => CellKind::Output(output_cell_from_wire(o)?),
@@ -1173,6 +1215,8 @@ impl TryFrom<&Run> for pb::Run {
             output: Some(run.output.into()),
             interactive: run.interactive,
             type_ahead_discarded: run.type_ahead_discarded,
+            pinned: run.marks.pinned,
+            bookmarked: run.marks.bookmarked,
         })
     }
 }
@@ -1197,6 +1241,7 @@ impl TryFrom<pb::Run> for Run {
             output: output_size("output", run.output)?,
             interactive: run.interactive,
             type_ahead_discarded: run.type_ahead_discarded,
+            marks: RunMarks { pinned: run.pinned, bookmarked: run.bookmarked },
         };
         run.validate().map_err(|e| invalid("run", e))?;
         Ok(run)
@@ -1223,6 +1268,8 @@ impl TryFrom<&DocumentChange> for pb::DocumentChange {
             DocumentChange::CellDeleted(cell) => Change::CellDeleted(cell.to_wire()),
             DocumentChange::RunUpdated(run) => Change::RunUpdated(run.try_into()?),
             DocumentChange::RunRemoved(run) => Change::RunRemoved(run.to_wire()),
+            DocumentChange::ItemAdded(item) => Change::ItemAdded(item.into()),
+            DocumentChange::ItemRemoved(item) => Change::ItemRemoved(item.to_wire()),
         };
         Ok(pb::DocumentChange { change: Some(change) })
     }
@@ -1246,6 +1293,143 @@ impl TryFrom<pb::DocumentChange> for DocumentChange {
             Change::CellDeleted(cell) => DocumentChange::CellDeleted(id("cell_deleted", &cell)?),
             Change::RunUpdated(run) => DocumentChange::RunUpdated(run.try_into()?),
             Change::RunRemoved(run) => DocumentChange::RunRemoved(id("run_removed", &run)?),
+            Change::ItemAdded(item) => DocumentChange::ItemAdded(item.try_into()?),
+            Change::ItemRemoved(item) => DocumentChange::ItemRemoved(id("item_removed", &item)?),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed output items (spec §9.1; since 2.3)
+// ---------------------------------------------------------------------------------------------
+
+impl From<&AssetRef> for pb::AssetRef {
+    fn from(asset: &AssetRef) -> Self {
+        pb::AssetRef {
+            id: asset.id.to_wire(),
+            media_type: asset.media_type.clone(),
+            size: asset.size,
+        }
+    }
+}
+
+/// Checked ([`AssetRef::validate`]).
+impl TryFrom<pb::AssetRef> for AssetRef {
+    type Error = ConvertError;
+
+    fn try_from(asset: pb::AssetRef) -> Result<Self> {
+        let asset = AssetRef {
+            id: id("asset.id", &asset.id)?,
+            media_type: asset.media_type,
+            size: asset.size,
+        };
+        asset.validate().map_err(|e| invalid("asset", e))?;
+        Ok(asset)
+    }
+}
+
+/// An [`ItemState`] as its wire state and error reason.
+#[must_use]
+pub fn item_state_to_wire(state: &ItemState) -> (i32, String) {
+    match state {
+        ItemState::Ok => (pb::ItemState::Ok as i32, String::new()),
+        ItemState::Error(reason) => (pb::ItemState::Error as i32, reason.clone()),
+    }
+}
+
+/// An [`ItemState`] from its wire state and error reason: a reason only with `ERROR`;
+/// `UNSPECIFIED` and an unknown state are refused.
+pub fn item_state_from_wire(state: i32, error: String) -> Result<ItemState> {
+    match pb::ItemState::try_from(state) {
+        Ok(pb::ItemState::Ok) if error.is_empty() => Ok(ItemState::Ok),
+        Ok(pb::ItemState::Ok) => Err(ConvertError::Invalid {
+            field: "error",
+            reason: "a reason without an error".into(),
+        }),
+        Ok(pb::ItemState::Error) => Ok(ItemState::Error(error)),
+        Ok(pb::ItemState::Unspecified) | Err(_) => Err(ConvertError::UnknownEnum("state")),
+    }
+}
+
+impl From<&OutputItem> for pb::OutputItem {
+    fn from(item: &OutputItem) -> Self {
+        let (state, error) = item_state_to_wire(&item.state);
+        pb::OutputItem {
+            id: item.id.to_wire(),
+            target: Some(item.target.into()),
+            kind: item.kind.clone(),
+            schema_version: item.schema_version,
+            fallback_preview: item.fallback_preview.clone(),
+            fallback_bytes: item.fallback_bytes,
+            state,
+            error,
+            payload_bytes: item.payload_bytes,
+            assets: item.assets.iter().map(Into::into).collect(),
+            provenance: Some(pb::ItemProvenance {
+                kernel_session: item.provenance.kernel_session.to_wire(),
+                run: optional_id_bytes(item.provenance.run),
+                producer_pid: item.provenance.producer_pid,
+            }),
+            created_at_ms: item.created_at.0,
+        }
+    }
+}
+
+/// Items from the wire are untrusted (spec §12.1 "CROP producers"): checked with
+/// [`OutputItem::validate`]. A list of assets longer than the bound is refused before it is
+/// converted.
+impl TryFrom<pb::OutputItem> for OutputItem {
+    type Error = ConvertError;
+
+    fn try_from(item: pb::OutputItem) -> Result<Self> {
+        if item.assets.len() > console_domain::limits::MAX_ITEM_ASSETS {
+            return Err(ConvertError::OutOfRange("assets"));
+        }
+        let provenance = required("provenance", item.provenance)?;
+        let item = OutputItem {
+            id: id("id", &item.id)?,
+            target: required("target", item.target)?.try_into()?,
+            kind: item.kind,
+            schema_version: item.schema_version,
+            fallback_preview: item.fallback_preview,
+            fallback_bytes: item.fallback_bytes,
+            state: item_state_from_wire(item.state, item.error)?,
+            payload_bytes: item.payload_bytes,
+            assets: item.assets.into_iter().map(TryInto::try_into).collect::<Result<_>>()?,
+            provenance: Provenance {
+                kernel_session: id("provenance.kernel_session", &provenance.kernel_session)?,
+                run: optional_id("provenance.run", &provenance.run)?,
+                producer_pid: provenance.producer_pid,
+            },
+            created_at: Timestamp(item.created_at_ms),
+        };
+        item.validate().map_err(|e| invalid("item", e))?;
+        Ok(item)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace settings (spec §10.6, §12.2; since 2.3)
+// ---------------------------------------------------------------------------------------------
+
+impl From<&WorkspaceSettings> for pb::WorkspaceSettings {
+    fn from(settings: &WorkspaceSettings) -> Self {
+        pb::WorkspaceSettings {
+            workspace: settings.workspace.to_wire(),
+            revision: settings.revision,
+            clipboard: clipboard_policy_to_wire(settings.clipboard),
+        }
+    }
+}
+
+impl TryFrom<pb::WorkspaceSettings> for WorkspaceSettings {
+    type Error = ConvertError;
+
+    fn try_from(settings: pb::WorkspaceSettings) -> Result<Self> {
+        Ok(WorkspaceSettings {
+            workspace: id("workspace", &settings.workspace)?,
+            revision: settings.revision,
+            clipboard: clipboard_policy_from_wire(settings.clipboard)?,
         })
     }
 }

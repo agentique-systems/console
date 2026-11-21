@@ -9,14 +9,19 @@ use std::time::Duration;
 
 use console_domain::clipboard::ClipboardVerdict;
 use console_domain::completion::{CompletionRequest, Completions};
+use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::{HistoryEntry, HistoryQuery};
-use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
+use console_domain::ids::{AssetId, CellId, DocumentId, ItemId, KernelSessionId, RunId, SurfaceId};
 use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::TerminalSize;
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
-use console_domain::run::Run;
+use console_domain::run::{Run, RunMarks};
 use console_domain::search::{SearchPage, SearchRequest};
-use console_protocol::client::{ClipboardSettled, Reply, complete_request, pb};
+use console_protocol::client::{
+    AssetPart, ClipboardSettled, ItemContent, Reply, ResolvedLink, RunCellsRequest, asset_part_len,
+    complete_request, pb, resolve_link_request, runs_queued, search_page, set_run_marks_request,
+    translate_path_request,
+};
 use console_protocol::common::convert::optional_id_bytes;
 use console_protocol::common::{ConvertError, ErrorCode, RemoteError, WireId, pb as common_pb};
 
@@ -342,19 +347,149 @@ impl Client {
         }
     }
 
+    // --- run marks and batches (spec §3.4, §3.6; client protocol 2.3) -------------------------
+
+    /// Sets the user's marks on a run of any status (spec §3.4 "pin run, bookmark"): the run
+    /// with its marks. Pinned and bookmarked runs keep their output longest (spec §10.3).
+    /// `UNSUPPORTED` without sending on a connection of 2.2 or earlier.
+    pub fn set_run_marks(
+        &self,
+        document: DocumentId,
+        run: RunId,
+        marks: RunMarks,
+    ) -> Result<Run, ClientError> {
+        let request = set_run_marks_request(document, run, marks);
+        match self.request(Request::SetRunMarks(request))? {
+            Answer::Run(run) => Run::try_from(run).map_err(ClientError::Malformed),
+            _ => Err(unexpected(Reply::Run)),
+        }
+    }
+
+    /// Run all, run from here, run selection (spec §3.6; client.md "Run batches"): queues one
+    /// run of each cell, in the order given, each at the revision the user confirmed in the
+    /// dialog the caller showed first (always, spec §21 decision 6). All or nothing. Unless
+    /// `continue_on_failure`, the daemon withdraws the rest of the batch when a run of it fails
+    /// or is interrupted. The runs queued, in the order of the cells. Checked first
+    /// ([`RunCellsRequest::validate`]); `UNSUPPORTED` without sending on 2.2 or earlier.
+    pub fn run_cells(
+        &self,
+        document: DocumentId,
+        cells: &[(CellId, u64)],
+        continue_on_failure: bool,
+    ) -> Result<Vec<RunId>, ClientError> {
+        let batch = RunCellsRequest { document, cells: cells.to_vec(), continue_on_failure };
+        batch.validate().map_err(|error| refused(format!("invalid batch: {error}")))?;
+        match self.request(Request::RunCells((&batch).into()))? {
+            Answer::RunsQueued(queued) => runs_queued(&queued).map_err(ClientError::Malformed),
+            _ => Err(unexpected(Reply::RunsQueued)),
+        }
+    }
+
+    // --- typed output items (spec §9.1, §9.5; client protocol 2.3) -----------------------------
+
+    /// An item's payload and whole fallback text (its descriptor is in the document's
+    /// metadata). Immutable: cache it under the item's ID. The payload is untrusted: decode it
+    /// with a trusted renderer under the quotas of spec §9.5. `NOT_FOUND` for an item that was
+    /// removed.
+    pub fn fetch_item(&self, item: ItemId) -> Result<ItemContent, ClientError> {
+        let request = pb::FetchItem { item: item.to_wire() };
+        match self.request(Request::FetchItem(request))? {
+            Answer::ItemContent(content) => {
+                let content = ItemContent::try_from(content).map_err(ClientError::Malformed)?;
+                if content.item != item {
+                    return Err(ClientError::Malformed(ConvertError::Invalid {
+                        field: "item",
+                        reason: "the content of another item".into(),
+                    }));
+                }
+                Ok(content)
+            }
+            _ => Err(unexpected(Reply::ItemContent)),
+        }
+    }
+
+    /// Bytes from `offset` of an asset, at most `len` (0: the daemon's choice) and at most
+    /// [`console_domain::limits::MAX_ASSET_PART_BYTES`]; at least one while any remain. Assets
+    /// are immutable. `NOT_FOUND` for an asset the store evicted: show the item's fallback text.
+    pub fn fetch_asset(
+        &self,
+        asset: AssetId,
+        offset: u64,
+        len: u32,
+    ) -> Result<AssetPart, ClientError> {
+        let request = pb::FetchAsset { asset: asset.to_wire(), offset, len };
+        match self.request(Request::FetchAsset(request))? {
+            Answer::AssetPart(part) => {
+                let part = AssetPart::try_from(part).map_err(ClientError::Malformed)?;
+                let asked = part.asset == asset && part.offset == offset;
+                if !asked || part.data.len() > asset_part_len(len) {
+                    return Err(ClientError::Malformed(ConvertError::OutOfRange("asset_part")));
+                }
+                Ok(part)
+            }
+            _ => Err(unexpected(Reply::AssetPart)),
+        }
+    }
+
+    // --- paths and links (spec §13.4; client protocol 2.3) -------------------------------------
+
+    /// The same file in another execution environment (a dropped file, a workspace root for a
+    /// kernel elsewhere; spec §13.4): translated inside the WSL2 distribution by a live kernel
+    /// session's agent, never by rewriting the string here. Quote it for the target shell
+    /// yourself. `NOT_FOUND` when no live kernel session of the distribution can translate. A
+    /// path that is not absolute is refused without sending
+    /// ([`console_domain::env::EnvPath::check_absolute`]).
+    pub fn translate_path(&self, path: &EnvPath, to: &ExecEnv) -> Result<EnvPath, ClientError> {
+        let request = translate_path_request(path, to)
+            .map_err(|error| refused(format!("invalid path: {error}")))?;
+        match self.request(Request::TranslatePath(request))? {
+            Answer::TranslatedPath(translated) => translated
+                .path
+                .ok_or(ConvertError::Missing("path"))
+                .and_then(EnvPath::try_from)
+                .map_err(ClientError::Malformed),
+            _ => Err(unexpected(Reply::TranslatedPath)),
+        }
+    }
+
+    /// The file a `file:` URI printed in `kernel_session` names (spec §3.8, §13.4): its path
+    /// there and where the host opens it. Opens nothing: the caller opens `host_path` on the
+    /// user's action only (spec §12.2 "Links"). Checked first
+    /// ([`console_protocol::client::is_file_uri`]), and the answer again: a `host_path` that is
+    /// not a local file (a network or device path) is malformed, never returned
+    /// ([`ResolvedLink::validate`]).
+    pub fn resolve_link(
+        &self,
+        kernel_session: KernelSessionId,
+        uri: &str,
+    ) -> Result<ResolvedLink, ClientError> {
+        let request = resolve_link_request(kernel_session, uri)
+            .map_err(|error| refused(format!("invalid link: {error}")))?;
+        match self.request(Request::ResolveLink(request))? {
+            Answer::ResolvedLink(link) => {
+                ResolvedLink::try_from(link).map_err(ClientError::Malformed)
+            }
+            _ => Err(unexpected(Reply::ResolvedLink)),
+        }
+    }
+
     // --- search (spec §3.4, §3.8, F-019; client protocol 2.2) -----------------------------------
 
     /// One page of a search of output (client.md "Search"): the matches of `request` after its
     /// `after`, in the order of [`console_domain::search::SearchPosition`], including output no
     /// client has loaded, checked against the request. Ask again with the page's `next` as
     /// `after` until a page comes without one; a page may hold no match and still have a
-    /// `next`. `UNSUPPORTED` without sending on a 2.0 or 2.1 connection.
+    /// `next`. `UNSUPPORTED` without sending on a 2.0 or 2.1 connection. A page of an item scope
+    /// (2.3) holds only that item's matches, each of which names it on the wire
+    /// ([`console_protocol::client::search_page`]): its positions are in the item's fallback
+    /// text, never output, so a find that merges scopes keeps each page's matches with their
+    /// scope.
     pub fn search(&self, request: &SearchRequest) -> Result<SearchPage, ClientError> {
         request.query.validate().map_err(|error| refused(format!("invalid search: {error}")))?;
         let Answer::SearchResults(reply) = self.request(Request::Search(request.into()))? else {
             return Err(unexpected(Reply::SearchResults));
         };
-        let page = SearchPage::try_from(reply).map_err(ClientError::Malformed)?;
+        let page = search_page(reply, &request.scope).map_err(ClientError::Malformed)?;
         page.validate(request.after.as_ref()).map_err(|error| {
             ClientError::Malformed(ConvertError::Invalid {
                 field: "search_results",

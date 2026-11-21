@@ -32,10 +32,12 @@
 // progress is a protocol error. Input sequence numbers continue from `last_input_seq` (spec
 // §4.6); the host ignores input whose sequence number is not greater than the last applied.
 //
-// Flow control (spec §6.5). Credit bounds data, never control. Only `output`, `screen`, and
-// (1.2) `clipboard_write` count against the credit the daemon grants the host, and only `input`
-// against the credit the host grants the daemon; every other message is exempt. A message counts its encoded length
-// (frame header excluded). Credit is a window, per connection: the first `credit` on a
+// Flow control (spec §6.5). Credit bounds data, never control. Only `output`, `screen`, (1.2)
+// `clipboard_write`, and (1.3) `crop_item` and `crop_asset_part` count against the credit the
+// daemon grants the host, and only `input` against the credit the host grants the daemon; every
+// other message is exempt. A message counts its encoded length (frame header excluded). A
+// `crop_item` or `crop_asset_part` is consumed once the daemon has written it (or found it a
+// duplicate), like `output`. Credit is a window, per connection: the first `credit` on a
 // connection opens it (at least the frame limit, 1 MiB: the daemon grants 1 MB, its §10.3
 // budget of unflushed output per kernel session; the host grants 1 MiB of unwritten input), and
 // every later `credit` returns exactly the bytes the receiver has consumed since, promptly and
@@ -95,6 +97,36 @@
 // clients or drops it and never stores it. A write waiting for credit is held the same way:
 // one, the newest.
 //
+// Rich output (since 1.3; spec §9.1, §9.5; ADR-115). The session host serves its kernel session's
+// CROP endpoint and relays what producers submit: `crop_asset_part` (an asset, in parts, in
+// order) and `crop_item` (an item, after the assets it names). Both are reliable (they carry
+// `seq`, are acknowledged once durable, and are resent after a reconnect, ordered with the run
+// events: an item submitted during a run comes before that run's `run_finished`) and count
+// against the daemon's credit, which returns once the daemon has written them. The host
+// validates first (console-crop) and encodes only valid messages: an invalid or oversized
+// submission becomes an ERROR item with its fallback text, never a refused message
+// (console_protocol::host::CropItem::sanitized). The daemon validates again before it stores;
+// a message it still finds invalid, or whose run or cell is gone, it acknowledges and drops
+// (console_protocol::host::CropReceipt): never a protocol error, so no producer wedges its
+// session. A host sends them only on a connection that negotiated 1.3
+// (console_protocol::host::supports_crop). Below 1.3 nothing a producer submits enters the
+// reliable sequence: the host's endpoint answers the producer "unavailable". A host that holds
+// an unacknowledged CROP message accepts only a `hello_ack` of 1.3 or later.
+//
+// Paths and links (since 1.3; spec §13.4). The daemon asks `translate_path` and `resolve_link`
+// only on a 1.3 connection (console_protocol::host::supports_paths), with a `req` chosen by the
+// daemon, non-zero and unique per connection. The host answers each with exactly one
+// `path_translated` or `link_resolved` of the same `req` on the connection it came from: for a
+// WSL2 session after asking its agent inside the distribution, otherwise at once UNAVAILABLE. The
+// daemon stops waiting at its deadline and drops a later answer by `req`. Not reliable, no credit.
+// A path asked about is absolute, and the agent passes it to `wslpath` as data (no shell, after
+// `--`). The daemon keeps at most 16 questions outstanding per connection
+// (console_protocol::host::MAX_PATH_QUESTIONS). A resolved link's `host_path` is a local file:
+// the host answers NONE rather than send another (console_domain::env::EnvPath::check_local_file).
+//
+// A WSL2 session's `kernel_hello` (1.3) names the distribution's user and that user's default
+// shell (from `/etc/passwd`, spec §6.10), as the agent found them; untrusted (spec §12.1).
+//
 // Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
 // previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
 syntax = "proto3";
@@ -118,6 +150,9 @@ message HostMessage {
     Completions completions = 23;
     // A program asked to write the clipboard (OSC 52; since 1.2; see "Clipboard" above).
     console.common.v1.ClipboardWrite clipboard_write = 24;
+    // The answers to `translate_path` and `resolve_link` (since 1.3).
+    PathTranslated path_translated = 25;
+    LinkResolved link_resolved = 26;
 
     // Reliable.
     KernelHello kernel_hello = 30;
@@ -126,6 +161,9 @@ message HostMessage {
     OutputLines output = 33;
     KernelExited kernel_exited = 34;
     SpawnFailed spawn_failed = 35;
+    // Since 1.3 (see "Rich output" above).
+    CropItem crop_item = 36;
+    CropAssetPart crop_asset_part = 37;
   }
 }
 
@@ -150,6 +188,9 @@ message DaemonMessage {
     Complete complete = 30;
     // Since 1.2.
     ClipboardDecision clipboard_decision = 31;
+    // Since 1.3.
+    TranslatePath translate_path = 32;
+    ResolveLink resolve_link = 33;
   }
 }
 
@@ -279,6 +320,98 @@ message Complete {
 message KernelHello {
   console.common.v1.KernelLevel level = 1;
   console.common.v1.EnvPath cwd = 2;
+  // Since 1.3: for a kernel inside a WSL2 distribution, who it runs as (absent otherwise, and
+  // from a host below 1.3, which an earlier daemon ignores). A daemon reads an identity it finds
+  // invalid as absent: it never refuses the reliable hello for it.
+  WslIdentity wsl = 3;
+}
+
+// The distribution's user a WSL2 kernel runs as, never root unless the profile asks for it (spec
+// §6.10), and that user's default shell from `/etc/passwd`. Untrusted text from the
+// distribution: the user is 1 to 256 bytes without control characters, the shell an absolute
+// POSIX path.
+message WslIdentity {
+  string user = 1;
+  string shell = 2;
+}
+
+// An asset of a CROP submission, in parts in order (since 1.3): `offset` is the sum of the
+// earlier parts' lengths; the part that reaches `size` completes it. A part holds 1 byte to
+// 768 KiB (console_domain::limits::MAX_ASSET_PART_BYTES); `size` is at most 100 MB and
+// `media_type` (`image/png`, the producer's) valid, both the same in every part. The asset ID is
+// chosen by the host (a UUIDv7), so a resent part is recognised. The daemon keeps an asset for
+// the kernel session whose host sent it; an item names it only with the same size and media
+// type, and only once complete.
+message CropAssetPart {
+  bytes asset = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  uint64 size = 4;
+  string media_type = 5;
+}
+
+// A CROP item as the session host relays it (since 1.3). The ID is chosen by the host (a UUIDv7).
+// `run` is the run in progress when the producer submitted it (spec §9.1 "Target"); empty: none,
+// and the daemon attaches the item to an Output cell. `payload` and `fallback_text` come from the
+// producer's message and together are at most 1 MB (the CROP message limit), so the message fits
+// a frame. With ERROR the host found the submission invalid or oversized: `payload` is empty,
+// `fallback_text` is the producer's without control characters but tab and line feed, cut to
+// 1 MB at a character boundary, or empty, `kind` the producer's or `console.error`, no assets,
+// and `error` says why. `assets` name assets whose parts the host sent before, complete. `run`
+// is a run of the host's own kernel session; the daemon attaches the item to it only if so.
+message CropItem {
+  bytes id = 1;
+  bytes run = 2;
+  string kind = 3;
+  uint32 schema_version = 4;
+  string fallback_text = 5;
+  string payload = 6;
+  console.common.v1.ItemState state = 7;
+  string error = 8;
+  repeated console.common.v1.AssetRef assets = 9;
+  // The producer's process ID from the endpoint's peer credentials; absent: unknown.
+  optional uint32 producer_pid = 10;
+  uint64 at_ms = 11;
+}
+
+// Asks for a path in another execution environment (since 1.3; client.md "Paths and links").
+message TranslatePath {
+  uint64 req = 1;
+  console.common.v1.EnvPath path = 2;
+  console.common.v1.ExecEnv to = 3;
+}
+
+// Asks which file a `file:` URI a program in the session printed names (since 1.3).
+message ResolveLink {
+  uint64 req = 1;
+  string uri = 2;
+}
+
+// How a path or link question was answered (since 1.3). A value the receiver does not know
+// reads as UNAVAILABLE.
+enum Resolution {
+  RESOLUTION_UNSPECIFIED = 0;
+  // Answered: the path is in the message.
+  RESOLUTION_OK = 1;
+  // The path or URI has no form there (not a local file, no mapping).
+  RESOLUTION_NONE = 2;
+  // This session cannot answer (not a WSL2 session, no agent, the agent failed).
+  RESOLUTION_UNAVAILABLE = 3;
+}
+
+message PathTranslated {
+  uint64 req = 1;
+  Resolution resolution = 2;
+  // With OK.
+  console.common.v1.EnvPath path = 3;
+}
+
+message LinkResolved {
+  uint64 req = 1;
+  Resolution resolution = 2;
+  // With OK: the path in the distribution, and its Windows form `\\wsl.localhost\…`.
+  console.common.v1.EnvPath path = 3;
+  console.common.v1.EnvPath host_path = 4;
 }
 
 // The run's start marker arrived (spec §4.3, §4.5).

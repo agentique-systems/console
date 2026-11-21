@@ -1006,6 +1006,8 @@ impl NotebookModel {
                 SearchScope::Surface(_) => {
                     document.cells().iter().rev().find_map(|cell| output(cell.id))?
                 }
+                // An item's fallback text has no place in the pane's output to start from.
+                SearchScope::Item(_) => return None,
             };
             return Some((origin(cell, source, size.lines, size), Direction::Backward));
         };

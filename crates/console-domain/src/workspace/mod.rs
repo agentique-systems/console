@@ -16,6 +16,7 @@ pub mod lifecycle;
 
 use std::collections::BTreeMap;
 
+use crate::clipboard::ClipboardPolicy;
 use crate::env::{EnvPath, PathError};
 use crate::ids::{DocumentId, KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId};
 use crate::kernel::{KernelSession, is_valid_name};
@@ -124,6 +125,39 @@ impl Workspace {
             return Err(EditError::Limit("views in the workspace"));
         }
         self.views.push(view);
+        self.revision += 1;
+        Ok(())
+    }
+}
+
+/// The settings the daemon keeps for one workspace (spec §10.6 "Workspace settings are stored in
+/// the metadata database"), with their own revision: 0 while they are the defaults, then +1 per
+/// change. Renaming the workspace does not change them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorkspaceSettings {
+    /// The workspace.
+    pub workspace: WorkspaceId,
+    /// The concurrency token of a change (spec §7.3).
+    pub revision: u64,
+    /// OSC 52 clipboard writes (spec §12.2; default: ask once per kernel session).
+    pub clipboard: ClipboardPolicy,
+}
+
+impl WorkspaceSettings {
+    /// The defaults of a workspace, at revision 0.
+    #[must_use]
+    pub fn defaults(workspace: WorkspaceId) -> Self {
+        Self { workspace, revision: 0, clipboard: ClipboardPolicy::default() }
+    }
+
+    /// Replaces the settings at `expected_revision` (`StaleRevision` for another one).
+    pub fn set(
+        &mut self,
+        expected_revision: u64,
+        clipboard: ClipboardPolicy,
+    ) -> Result<(), EditError> {
+        check_revision(expected_revision, self.revision)?;
+        self.clipboard = clipboard;
         self.revision += 1;
         Ok(())
     }

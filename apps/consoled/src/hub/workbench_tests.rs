@@ -26,7 +26,8 @@ use crate::notebook::{HostRequest, Notebook, Tunables};
 use crate::ops::{Answer, Request};
 use crate::storage::{self, Done, StoreHandle};
 
-const HOST: ProtocolVersion = host::CURRENT;
+// The newest host protocol a daemon of this build negotiates (`host::DAEMON_SUPPORTED`).
+const HOST: ProtocolVersion = host::V1_2;
 
 struct Fixture {
     hub: Hub,

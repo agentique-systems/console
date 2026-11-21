@@ -22,7 +22,8 @@ use crate::storage::Step;
 
 type Request = pb::client_message::Body;
 
-const HOST: console_protocol::ProtocolVersion = console_protocol::host::CURRENT;
+// The newest host protocol a daemon of this build negotiates (`host::DAEMON_SUPPORTED`).
+const HOST: console_protocol::ProtocolVersion = console_protocol::host::V1_2;
 
 fn at(ms: u64) -> Now {
     Now { wall: Timestamp(ms), mono: tokio::time::Instant::now() }
@@ -71,7 +72,7 @@ fn running(notebook: &mut Notebook, surface: SurfaceId) -> KernelSessionId {
         last_input_seq: 0,
     };
     notebook.host_connected(info.id, &status, HOST, at(2));
-    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None };
+    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None };
     notebook.host_event(info.id, 1, hello, 0, at(3));
     assert_eq!(notebook.live(info.id).session().state(), KernelState::Idle);
     info.id

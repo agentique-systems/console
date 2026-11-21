@@ -1053,6 +1053,7 @@ dependencies = [
  "console-protocol",
  "console-pty",
  "console-store",
+ "proptest",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

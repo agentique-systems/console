@@ -99,7 +99,12 @@ impl Daemon {
     }
 
     fn grow(&mut self, run: RunId, lines: u64) -> Delta {
-        let size = OutputSize { lines, bytes: lines * 10, longest_line_cells: 10, first_line: 0 };
+        let size = OutputSize {
+            lines,
+            bytes: lines * 10,
+            longest_line_cells: 10,
+            ..OutputSize::default()
+        };
         self.document.grow_output(OutputSource::Run(run), size).expect("grow")
     }
 
@@ -585,7 +590,7 @@ fn kernel_startup_output_is_hidden_until_shown() {
     let output = OutputCell {
         kernel_session: daemon.kernel,
         started_at: Timestamp(5),
-        output: OutputSize { lines: 3, bytes: 30, longest_line_cells: 10, first_line: 0 },
+        output: OutputSize { lines: 3, bytes: 30, longest_line_cells: 10, ..OutputSize::default() },
         sealed: true,
     };
     daemon.document.append_notice(startup, SystemNotice::StartupOutput(output)).expect("notice");

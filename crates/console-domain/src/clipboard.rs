@@ -4,8 +4,8 @@
 //!
 //! The daemon is the one authority. The session host reports a write ([`ClipboardWrite`]) and
 //! carries no decision of its own; the daemon keeps, per kernel session and in memory only, a
-//! [`ClipboardSession`]: the verdict ([`ClipboardVerdict`]), at most one open question, and at
-//! most one write held behind it. It decides from its own setting for the workspaces that show
+//! [`ClipboardSession`]: the verdict ([`ClipboardVerdict`]), at most one open question, and the
+//! newest write since it opened (the question's own, or one that arrived after it). It decides from its own setting for the workspaces that show
 //! the kernel session's surface ([`ClipboardPolicy::strictest`]) and the user's answer, passes a
 //! write to clients ([`ClipboardRequest`]), which write the text or ask the user first, and
 //! tells the session host the verdict. The text passes through and is never stored. A daemon
@@ -105,9 +105,11 @@ pub enum ClipboardVerdict {
 /// What the daemon does next for a kernel session's writes, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardAction {
-    /// Send the write as allowed (`ask` false) to the kernel session's one writer, the client
-    /// that allowed (client.md "Clipboard": one writer per machine); of a kernel session at
-    /// most two such writes are on their way to it, a newer one replacing the one waiting.
+    /// Send the write as allowed (`ask` false) to the kernel session's one writer (client.md
+    /// "Clipboard": one writer per machine): the client that allowed, or under the setting Allow
+    /// the longest-connected client of 2.2 or later subscribed to the surface's document when
+    /// the write is delivered. Of a kernel session at most two such writes are on their way to
+    /// it, a newer one replacing the one waiting.
     Deliver(ClipboardWrite),
     /// Ask: send the write with `ask` to every such client. The question is open until a client
     /// answers or every asked client is gone.
@@ -120,17 +122,21 @@ pub enum ClipboardAction {
 }
 
 /// The daemon's state for one kernel session's OSC 52 writes, in memory only, for the kernel
-/// session's life: the verdict, at most one open question, and at most one write held while it
-/// is open. Every method returns what to do, in order.
+/// session's life: the verdict, at most one open question, and while it is open the newest write
+/// since it opened. Every method returns what to do, in order.
 ///
-/// Bounds: one question at a time; writes that arrive while it is open replace one held write
+/// Bounds: one question at a time; writes that arrive while it is open replace the one held
 /// and are never asked about; with no client of 2.2 to ask, a write is dropped and the session
 /// stays undecided (the host may ask with its next write), never denied for the session.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClipboardSession {
     verdict: ClipboardVerdict,
     asking: bool,
+    /// While a question is open: the newest write since it opened, the question's own until a
+    /// later one replaces it. An allow, by the user or by the setting, delivers it.
     held: Option<ClipboardWrite>,
+    /// The verdict came from the setting (Allow or Deny), not from the user's answer.
+    by_setting: bool,
 }
 
 impl ClipboardSession {
@@ -170,15 +176,12 @@ impl ClipboardSession {
     ) -> Vec<ClipboardAction> {
         let mut actions = Vec::new();
         match (policy, self.verdict) {
-            (ClipboardPolicy::Deny, _) => {
-                // The setting decides; an open question is moot.
-                self.close_question();
-                actions.extend(self.decide(ClipboardVerdict::Deny));
-            }
-            (ClipboardPolicy::Allow, _) => {
-                self.close_question();
-                actions.extend(self.decide(ClipboardVerdict::Allow));
-                actions.push(ClipboardAction::Deliver(write));
+            (ClipboardPolicy::Deny | ClipboardPolicy::Allow, _) => {
+                // The setting decides, and settles an open question as an answer would.
+                actions.extend(self.policy_changed(policy));
+                if policy == ClipboardPolicy::Allow {
+                    actions.push(ClipboardAction::Deliver(write));
+                }
             }
             (ClipboardPolicy::Ask, ClipboardVerdict::Allow) => {
                 actions.push(ClipboardAction::Deliver(write));
@@ -189,6 +192,7 @@ impl ClipboardSession {
             }
             (ClipboardPolicy::Ask, ClipboardVerdict::Undecided) if can_ask => {
                 self.asking = true;
+                self.held = Some(write.clone());
                 actions.push(ClipboardAction::Ask(write));
             }
             (ClipboardPolicy::Ask, ClipboardVerdict::Undecided) => {
@@ -203,8 +207,11 @@ impl ClipboardSession {
     /// first one for the kernel session decides, and every other one is ignored, which a stale
     /// prompt answered after a reconnect, or after the question closed, therefore is (it can
     /// never make a write happen). Returns the verdict in effect and what to do: after an allow
-    /// the held write is delivered first (so that no client writes older text after newer),
-    /// then the asked clients are settled and the host is told.
+    /// the newest of the question's write and the write held behind it is delivered first (so
+    /// that no client writes older text after newer), then the asked clients are settled and the
+    /// host is told. The daemon applies a change of the surface's setting first
+    /// ([`ClipboardSession::policy_changed`]), so an answer never overrides a Deny that came
+    /// meanwhile: that settled the question, and the answer finds none open.
     pub fn answer(&mut self, allow: bool) -> (ClipboardVerdict, Vec<ClipboardAction>) {
         if self.verdict != ClipboardVerdict::Undecided || !self.asking {
             return (self.verdict, Vec::new());
@@ -217,8 +224,44 @@ impl ClipboardSession {
         }
         actions.push(ClipboardAction::Settle(verdict));
         self.asking = false;
+        self.by_setting = false;
         actions.extend(self.decide(verdict));
         (verdict, actions)
+    }
+
+    /// The clipboard setting for the surface changed (`policy` is the setting now,
+    /// [`ClipboardPolicy::strictest`]): by client 2.3 `set_workspace_settings`, or by a layout
+    /// transaction, view close or reopen, or workspace deletion that changed which workspaces
+    /// show the surface. Allow and Deny decide: an open question is settled as an answer would
+    /// settle it ("Settle on a setting change": after Allow the newest of the question's write
+    /// and the one held behind it is delivered first, then the asked clients are settled), and
+    /// the verdict becomes the setting's (the host is told when it changes). Ask keeps a verdict
+    /// the user gave; a verdict that came from a setting goes back to undecided, so the next
+    /// write asks.
+    pub fn policy_changed(&mut self, policy: ClipboardPolicy) -> Vec<ClipboardAction> {
+        let verdict = match policy {
+            ClipboardPolicy::Ask => {
+                if !self.by_setting {
+                    return Vec::new();
+                }
+                self.by_setting = false;
+                return self.decide(ClipboardVerdict::Undecided).into_iter().collect();
+            }
+            ClipboardPolicy::Allow => ClipboardVerdict::Allow,
+            ClipboardPolicy::Deny => ClipboardVerdict::Deny,
+        };
+        let mut actions = Vec::new();
+        if self.asking {
+            let held = self.held.take();
+            if let (ClipboardVerdict::Allow, Some(held)) = (verdict, held) {
+                actions.push(ClipboardAction::Deliver(held));
+            }
+            actions.push(ClipboardAction::Settle(verdict));
+            self.asking = false;
+        }
+        self.by_setting = true;
+        actions.extend(self.decide(verdict));
+        actions
     }
 
     /// Every client asked is gone without answering: the question closes, the held write is
@@ -325,6 +368,15 @@ mod tests {
         session.write(ask, write("b"), true);
         assert_eq!(session.answer(false), (Deny, vec![Settle(Deny), TellHost(Deny)]));
         assert_eq!(session.write(ask, write("c"), true), Vec::new(), "denied: dropped");
+
+        // With no write behind it, an allow delivers the question's own write.
+        let mut session = ClipboardSession::new();
+        session.write(ask, write("a"), true);
+        let (verdict, actions) = session.answer(true);
+        assert_eq!(
+            (verdict, actions),
+            (Allow, vec![Deliver(write("a")), Settle(Allow), TellHost(Allow)])
+        );
     }
 
     #[test]
@@ -343,7 +395,10 @@ mod tests {
         assert_eq!(session.verdict(), Undecided);
         // The next question is answered as usual.
         assert_eq!(session.write(ask, write("d"), true), [Ask(write("d"))]);
-        assert_eq!(session.answer(true), (Allow, vec![Settle(Allow), TellHost(Allow)]));
+        assert_eq!(
+            session.answer(true),
+            (Allow, vec![Deliver(write("d")), Settle(Allow), TellHost(Allow)])
+        );
     }
 
     #[test]
@@ -372,12 +427,54 @@ mod tests {
         let deny = ClipboardPolicy::Deny;
         assert_eq!(session.write(deny, write("c"), true), [TellHost(Deny)]);
         assert_eq!(session.write(deny, write("d"), true), Vec::new());
-        // Deny closes an open question.
+        // Deny settles an open question: the asked clients close their prompts.
         let mut session = ClipboardSession::new();
         session.write(ClipboardPolicy::Ask, write("a"), true);
         session.write(ClipboardPolicy::Ask, write("b"), true);
-        assert_eq!(session.write(deny, write("c"), true), [TellHost(Deny)]);
+        assert_eq!(session.write(deny, write("c"), true), [Settle(Deny), TellHost(Deny)]);
         assert!(!session.asking());
         assert_eq!(session.answer(true), (Deny, Vec::new()), "the setting's verdict stands");
+    }
+
+    #[test]
+    fn a_setting_change_settles_an_open_question() {
+        // Client 2.3 "Settle on a setting change" (the M2-01 follow-up).
+        let ask = ClipboardPolicy::Ask;
+        let mut session = ClipboardSession::new();
+        session.write(ask, write("a"), true);
+        session.write(ask, write("b"), true);
+        assert_eq!(
+            session.policy_changed(ClipboardPolicy::Allow),
+            [Deliver(write("b")), Settle(Allow), TellHost(Allow)]
+        );
+        assert!(!session.asking());
+        assert_eq!(session.write(ClipboardPolicy::Allow, write("c"), true), [Deliver(write("c"))]);
+        // Back to Ask: a verdict of the setting goes, so the next write asks again.
+        assert_eq!(session.policy_changed(ask), [TellHost(Undecided)]);
+        assert_eq!(session.write(ask, write("d"), true), [Ask(write("d"))]);
+        assert_eq!(session.policy_changed(ClipboardPolicy::Deny), [Settle(Deny), TellHost(Deny)]);
+        // A setting of Allow with only the question's own write: that write is delivered.
+        let mut session = ClipboardSession::new();
+        session.write(ask, write("q"), true);
+        assert_eq!(
+            session.policy_changed(ClipboardPolicy::Allow),
+            [Deliver(write("q")), Settle(Allow), TellHost(Allow)]
+        );
+        // A Deny that came meanwhile (a layout change made the surface's setting Deny) settled
+        // the question: a late allow finds none open and delivers nothing.
+        let mut session = ClipboardSession::new();
+        session.write(ask, write("q"), true);
+        session.policy_changed(ClipboardPolicy::Deny);
+        assert_eq!(session.answer(true), (Deny, Vec::new()));
+        // A verdict the user gave stays when the setting goes back to Ask.
+        let mut session = ClipboardSession::new();
+        session.write(ask, write("a"), true);
+        session.answer(false);
+        assert_eq!(session.policy_changed(ask), Vec::new());
+        assert_eq!(session.verdict(), Deny);
+        // Without a question, nothing is settled; the host hears the new verdict.
+        let mut session = ClipboardSession::new();
+        assert_eq!(session.policy_changed(ClipboardPolicy::Deny), [TellHost(Deny)]);
+        assert_eq!(session.policy_changed(ClipboardPolicy::Deny), Vec::new());
     }
 }

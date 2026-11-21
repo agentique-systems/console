@@ -1,44 +1,79 @@
-//! A stand-in daemon that serves one notebook surface the way `consoled` does (spec §7.3,
-//! §7.4), for tests of clients such as the GUI.
+//! A stand-in daemon that serves notebook surfaces the way `consoled` does (spec §7.3, §7.4),
+//! for tests of clients such as the GUI.
 //!
-//! The test owns the state: it changes the document ([`NotebookDaemon::change`]), appends
-//! output lines, updates live screens and kernel session status, and sets the answers of
-//! completion and history; subscribed clients receive the deltas, screen updates, and status
-//! as stream messages. `search` is answered from the document and the lines appended, with
-//! `console_domain::search`; OSC 52 writes ([`NotebookDaemon::clipboard_write`]) and
-//! `decide_clipboard` as the daemon handles them under the default setting, with
-//! `console_domain::clipboard::ClipboardSession`. Requests are checked as the daemon checks them
-//! (`console_protocol::client::check_request`) and recorded ([`NotebookDaemon::requests`]).
+//! The test owns the state: it changes a document ([`NotebookDaemon::change`]), appends output
+//! lines, updates live screens and kernel session status, ends runs ([`NotebookDaemon::finish_run`],
+//! which follows the rule of run batches), attaches typed output items, and sets the answers of
+//! completion, history, and profile detection; subscribed clients receive the deltas, screen
+//! updates, status, and workbench events as stream messages. `search` is answered from the
+//! documents, the lines appended, and the items' fallback texts, with `console_domain::search`;
+//! OSC 52 writes ([`NotebookDaemon::clipboard_write`]) and `decide_clipboard` as the daemon
+//! handles them under the workspace's clipboard setting, with
+//! `console_domain::clipboard::ClipboardSession`. Requests are checked as the daemon checks them,
+//! against each connection's negotiated version (`console_protocol::client::check_request`), and
+//! recorded ([`NotebookDaemon::requests`]).
+//!
+//! It serves every request of client protocol 2.3 with simple in-memory behaviour, so that GUI
+//! work can build on the contract before the daemon serves it: run marks and batches (stop at
+//! the first failure, `console_domain::batch`), runbook import (a new surface and document),
+//! item contents and assets, the one workspace's settings with Settle, the workbench stream,
+//! profiles with detection and a default, paths and links (by fixed rules: `C:\x` is
+//! `/mnt/c/x` in a distribution, and a distribution's `/x` is `\\wsl.localhost\<distro>\x`; the
+//! daemon asks the distribution's agent instead), the typing indicator's data, the build, and
+//! `hand_over`. Besides the document operations of 2.0 (insert, edit, move, delete, run, cancel,
+//! clear). It serves no workspace, view, or kernel operation.
+//!
+//! Every stream message goes through `console_protocol::client::stream_message_for` on its way
+//! to a connection, as the daemon's must: nothing of a later minor reaches an earlier client,
+//! and a subscriber of 2.2 or earlier gets deltas and snapshot pages without items. Item
+//! contents go with their items (a clear, a deleted cell, room made for newer items).
 //!
 //! It is a model of the protocol, not of the daemon: it never coalesces or holds back stream
-//! messages, keeps every delta for `resume_after`, treats every client as the size authority,
-//! and accepts input for any running run of its document.
+//! messages, keeps every delta and workbench event for `resume_after` (it cannot tell a
+//! sequence number of another daemon instance: a client drops `resume_after` when the instance
+//! changed), treats every client as the size authority, and accepts input for any running run
+//! of its documents.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use console_domain::batch::RunBatch;
 use console_domain::clipboard::{
-    ClipboardAction, ClipboardPolicy, ClipboardRequest, ClipboardSession, ClipboardVerdict,
-    ClipboardWrite,
+    ClipboardAction, ClipboardRequest, ClipboardSession, ClipboardVerdict, ClipboardWrite,
 };
 use console_domain::completion::{CompletionRequest, Completions, KernelCompletion};
-use console_domain::document::{Cell, CellKind, Delta, Document, DocumentChange, DocumentError};
+use console_domain::document::{
+    Cell, CellKind, Delta, Document, DocumentChange, DocumentError, NewCell,
+};
+use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::{HistoryEntry, HistoryQuery};
-use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
+use console_domain::ids::{
+    AssetId, CellId, DocumentId, ItemId, KernelSessionId, ProfileId, RunId, SurfaceId, WorkspaceId,
+};
 use console_domain::input::InputEvent;
-use console_domain::kernel::{KernelSessionInfo, TerminalSize};
+use console_domain::item::OutputItem;
+use console_domain::kernel::{KernelLevel, KernelSessionInfo, LaunchSpec, Profile, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
-use console_domain::run::{RunOrigin, RunStatus};
+use console_domain::run::{RunMarks, RunOrigin, RunStatus};
 use console_domain::screen::{Screen, ScreenError, ScreenUpdate};
 use console_domain::search::{
     SearchPage, SearchPosition, SearchRequest, SearchScope, comes_after, page_limit,
 };
+use console_domain::time::Timestamp;
+use console_domain::workspace::{Surface, Workspace, WorkspaceSettings};
 use console_platform::ipc::{Connection, FrameReader, Listener};
 use console_protocol::client::{
-    self, ACCEPTED_KINDS, CURRENT, ClipboardSettled, DAEMON_SUPPORTED, pb,
+    self, ACCEPTED_KINDS, AssetPart, CURRENT, ClipboardSettled, DAEMON_SUPPORTED, DetectedProfiles,
+    INPUT_REPORT_INTERVAL, ItemContent, KernelSessionChange, LastInput, ResolvedLink,
+    RunCellsRequest, RunbookImport, WorkbenchChange, WorkbenchEvent, asset_part_len, pb,
+    resolve_link_query, translate_path_query,
 };
-use console_protocol::common::convert::{id, optional_id};
-use console_protocol::common::handshake::{ClientKind, DaemonInstanceId, accept_hello, hello_ack};
+use console_protocol::common::convert::{clipboard_policy_from_wire, id, optional_id};
+use console_protocol::common::handshake::{
+    ClientKind, DaemonBuild, DaemonInstanceId, accept_hello, hello_ack, set_build,
+};
 use console_protocol::common::{
     ConvertError, ErrorCode, RemoteError, STREAM_TARGET_LEN, WireId, codec, pb as common_pb,
 };
@@ -56,6 +91,9 @@ const DEFAULT_FETCH_LINES: usize = 1024;
 /// History entries a `query_history` with `limit` 0 gets.
 const DEFAULT_HISTORY_PAGE: usize = 100;
 
+/// The build the stand-in says it runs from.
+const BUILD: &str = "fake-build";
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Every critical section leaves the state consistent.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -69,14 +107,29 @@ fn unsupported(why: &str) -> RemoteError {
     refuse(ErrorCode::Unsupported, why)
 }
 
+fn not_found(what: &str) -> RemoteError {
+    refuse(ErrorCode::NotFound, &format!("no such {what}"))
+}
+
 fn document_error(error: &DocumentError) -> RemoteError {
     let code = match error {
         DocumentError::StaleRevision { .. } => ErrorCode::StaleRevision,
-        DocumentError::CellNotFound(_) | DocumentError::RunNotFound(_) => ErrorCode::NotFound,
-        DocumentError::TooManyRuns(_) => ErrorCode::QuotaExceeded,
+        DocumentError::CellNotFound(_)
+        | DocumentError::RunNotFound(_)
+        | DocumentError::ItemNotFound(_) => ErrorCode::NotFound,
+        DocumentError::TooManyRuns(_) | DocumentError::TooManyItems(_) => ErrorCode::QuotaExceeded,
+        DocumentError::WrongCellKind(_) | DocumentError::InvalidCell { .. } => {
+            ErrorCode::Unsupported
+        }
         _ => ErrorCode::Busy,
     };
     refuse(code, "the document refuses the change")
+}
+
+/// The wall clock, for times the stand-in reports.
+fn now() -> Timestamp {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    Timestamp(u64::try_from(ms).unwrap_or(u64::MAX))
 }
 
 /// One connection.
@@ -87,24 +140,38 @@ struct Peer {
     version: Option<ProtocolVersion>,
 }
 
-/// A kernel session's OSC 52 writes: the daemon's state, the clients its open question went
-/// to, the question's write, and the one client that writes (client.md "Clipboard").
+/// A kernel session's OSC 52 writes: the daemon's state (which keeps the question's write), the
+/// clients its open question went to, and the one client that writes (client.md "Clipboard").
 #[derive(Default)]
 struct Clipboard {
     session: ClipboardSession,
     asked: BTreeSet<u64>,
-    question: Option<ClipboardWrite>,
     writer: Option<u64>,
+}
+
+/// A document the stand-in serves, with every delta from sequence number 1 and its
+/// subscribers.
+struct Hosted {
+    document: Document,
+    deltas: Vec<Delta>,
+    subscribers: BTreeSet<u64>,
+}
+
+/// The last input to a kernel session: when, on which connection, and when it was last reported.
+struct InputSeen {
+    at: Timestamp,
+    peer: u64,
+    reported: Instant,
 }
 
 /// Everything the stand-in holds.
 struct State {
     channel: Channel,
     instance: DaemonInstanceId,
-    document: Document,
+    /// The document of the first surface.
+    primary: DocumentId,
+    documents: BTreeMap<DocumentId, Hosted>,
     kernel: KernelSessionId,
-    /// Every delta, from sequence number 1.
-    deltas: Vec<Delta>,
     lines: BTreeMap<OutputSource, Vec<LogicalLine>>,
     screens: BTreeMap<RunId, Screen>,
     kernel_sessions: BTreeMap<KernelSessionId, KernelSessionInfo>,
@@ -116,17 +183,43 @@ struct State {
     requests: Vec<pb::ClientMessage>,
     peers: BTreeMap<u64, Peer>,
     next_peer: u64,
-    document_subscribers: BTreeSet<u64>,
     screen_watchers: BTreeMap<RunId, BTreeSet<u64>>,
     kernel_subscribers: BTreeSet<u64>,
     /// The OSC 52 writes of each kernel session (client.md "Clipboard").
     clipboards: BTreeMap<KernelSessionId, Clipboard>,
     /// The surface is ephemeral: searches of it are answered unsearchable.
     ephemeral: bool,
+    // Client protocol 2.3.
+    workspace: Workspace,
+    settings: WorkspaceSettings,
+    surfaces: BTreeMap<SurfaceId, Surface>,
+    profiles: BTreeMap<ProfileId, Profile>,
+    default_profile: Option<ProfileId>,
+    /// What the next `detect_profiles` finds.
+    detected: Vec<Profile>,
+    /// Every workbench event, from sequence number 1.
+    workbench_events: Vec<WorkbenchEvent>,
+    workbench_subscribers: BTreeSet<u64>,
+    batches: Vec<RunBatch>,
+    items: BTreeMap<ItemId, ItemContent>,
+    assets: BTreeMap<AssetId, Vec<u8>>,
+    inputs_seen: BTreeMap<KernelSessionId, InputSeen>,
 }
 
 impl State {
-    fn send(&self, peer: u64, message: pb::ServerMessage) {
+    /// Sends `message` to `peer`: a stream message as that connection may get it
+    /// ([`client::stream_message_for`]), or not at all.
+    fn send(&self, peer: u64, mut message: pb::ServerMessage) {
+        let version = self.version(peer);
+        if message.request_id == 0
+            && let Some(body) = &message.body
+        {
+            let sent = client::stream_message_for(body, version).map(std::borrow::Cow::into_owned);
+            match sent {
+                None => return,
+                Some(body) => message.body = Some(body),
+            }
+        }
         if let Some(peer) = self.peers.get(&peer) {
             let _ = peer.frames.send(message);
         }
@@ -138,17 +231,82 @@ impl State {
         }
     }
 
-    fn publish(&mut self, delta: Delta) {
-        if let Ok(wire) = pb::DocumentDelta::try_from(&delta) {
-            self.push(self.document_subscribers.clone(), &Answer::Delta(wire));
+    fn version(&self, peer: u64) -> ProtocolVersion {
+        self.peers.get(&peer).and_then(|p| p.version).unwrap_or(CURRENT)
+    }
+
+    fn primary(&self) -> &Document {
+        &self.hosted(self.primary).document
+    }
+
+    fn hosted(&self, document: DocumentId) -> &Hosted {
+        // The primary document is never removed, and every other ID comes from the map.
+        self.documents.get(&document).unwrap_or_else(|| &self.documents[&self.primary])
+    }
+
+    fn document(&self, document: DocumentId) -> Result<&Document, RemoteError> {
+        self.documents.get(&document).map(|h| &h.document).ok_or_else(|| not_found("document"))
+    }
+
+    /// Applies one document operation and publishes its delta.
+    fn change(
+        &mut self,
+        document: DocumentId,
+        operation: impl FnOnce(&mut Document) -> Result<Delta, DocumentError>,
+    ) -> Result<Delta, DocumentError> {
+        let mut deltas =
+            self.change_all(document, |doc| operation(doc).map(|delta| vec![delta]))?;
+        deltas.pop().ok_or(DocumentError::Inconsistent("no delta"))
+    }
+
+    /// Applies one document operation that makes several deltas and publishes them in order.
+    fn change_all(
+        &mut self,
+        document: DocumentId,
+        operation: impl FnOnce(&mut Document) -> Result<Vec<Delta>, DocumentError>,
+    ) -> Result<Vec<Delta>, DocumentError> {
+        let hosted = self.documents.get_mut(&document).ok_or(DocumentError::WrongDocument)?;
+        let deltas = operation(&mut hosted.document)?;
+        for delta in &deltas {
+            self.publish(document, delta.clone());
         }
-        self.deltas.push(delta);
+        // An item's content goes with it (client.md: `fetch_item` is NOT_FOUND once removed).
+        let documents = &self.documents;
+        self.items.retain(|item, _| documents.values().any(|h| h.document.item(*item).is_some()));
+        Ok(deltas)
+    }
+
+    /// Sends a delta to the document's subscribers ([`State::send`] strips its item changes for
+    /// one of 2.2 or earlier) and keeps it for `resume_after`.
+    fn publish(&mut self, document: DocumentId, delta: Delta) {
+        let Some(hosted) = self.documents.get(&document) else { return };
+        if let Ok(wire) = pb::DocumentDelta::try_from(&delta) {
+            for peer in &hosted.subscribers {
+                self.send(*peer, frame(0, Answer::Delta(wire.clone())));
+            }
+        }
+        if let Some(hosted) = self.documents.get_mut(&document) {
+            hosted.deltas.push(delta);
+        }
+    }
+
+    /// The document that holds `run`.
+    fn document_of_run(&self, run: RunId) -> Option<DocumentId> {
+        self.documents.iter().find_map(|(id, hosted)| hosted.document.run(run).map(|_| *id))
+    }
+
+    /// The document that holds `item`.
+    fn document_of_item(&self, item: ItemId) -> Option<DocumentId> {
+        self.documents.iter().find_map(|(id, hosted)| hosted.document.item(item).map(|_| *id))
     }
 
     fn leave(&mut self, peer: u64) {
         self.peers.remove(&peer);
-        self.document_subscribers.remove(&peer);
+        for hosted in self.documents.values_mut() {
+            hosted.subscribers.remove(&peer);
+        }
         self.kernel_subscribers.remove(&peer);
+        self.workbench_subscribers.remove(&peer);
         for watchers in self.screen_watchers.values_mut() {
             watchers.remove(&peer);
         }
@@ -158,27 +316,24 @@ impl State {
             if clipboard.writer == Some(peer) {
                 *clipboard = Clipboard::default();
             } else if clipboard.asked.remove(&peer) && clipboard.asked.is_empty() {
-                clipboard.question = None;
                 clipboard.session.abandon();
             }
         }
     }
 
-    /// The document's subscribers that speak client protocol 2.2 or later: the clients a
+    /// The primary document's subscribers that speak client protocol 2.2 or later: the clients a
     /// clipboard write may go to.
     fn clipboard_clients(&self) -> BTreeSet<u64> {
-        let speaks = |peer: &u64| {
-            self.peers.get(peer).and_then(|p| p.version).is_some_and(|v| v >= client::V2_2)
-        };
-        self.document_subscribers.iter().copied().filter(speaks).collect()
+        let speaks = |peer: &u64| self.version(*peer) >= client::V2_2;
+        self.hosted(self.primary).subscribers.iter().copied().filter(speaks).collect()
     }
 
     /// Carries out what the daemon's clipboard state says for `kernel`: questions go to the 2.2
     /// subscribers, a question's settlement only to the clients it asked, writes only to the
-    /// one writer (under the setting Allow, the first 2.2 subscriber). Nothing goes to a host
-    /// (the stand-in has none).
+    /// one writer (the client that allowed; under the setting Allow, the longest-connected 2.2
+    /// subscriber, as the daemon chooses). Nothing goes to a host (the stand-in has none).
     fn clipboard_actions(&mut self, kernel: KernelSessionId, actions: Vec<ClipboardAction>) {
-        let surface = self.document.surface();
+        let surface = self.primary().surface();
         let request = |write: ClipboardWrite, ask: bool| {
             Answer::ClipboardRequest(
                 (&ClipboardRequest { kernel_session: kernel, surface, write, ask }).into(),
@@ -197,14 +352,11 @@ impl State {
                 }
                 ClipboardAction::Ask(write) => {
                     let asked = self.clipboard_clients();
-                    self.push(asked.clone(), &request(write.clone(), true));
-                    let state = self.clipboards.entry(kernel).or_default();
-                    state.asked = asked;
-                    state.question = Some(write);
+                    self.push(asked.clone(), &request(write, true));
+                    self.clipboards.entry(kernel).or_default().asked = asked;
                 }
                 ClipboardAction::Settle(verdict) => {
                     let state = self.clipboards.entry(kernel).or_default();
-                    state.question = None;
                     let asked = std::mem::take(&mut state.asked);
                     let settled = ClipboardSettled { kernel_session: kernel, verdict };
                     self.push(asked, &Answer::ClipboardSettled((&settled).into()));
@@ -215,29 +367,56 @@ impl State {
     }
 
     fn output_size(&self, source: OutputSource) -> Option<OutputSize> {
-        match source {
-            OutputSource::Run(run) => self.document.run(run).map(|r| r.output),
+        self.documents.values().find_map(|hosted| match source {
+            OutputSource::Run(run) => hosted.document.run(run).map(|r| r.output),
             OutputSource::Cell(cell) => {
-                self.document.cell(cell).and_then(|c| c.output()).map(|o| o.output)
+                hosted.document.cell(cell).and_then(|c| c.output()).map(|o| o.output)
             }
+        })
+    }
+
+    /// The cell an item belongs to: its run's cell, or its `Output` cell.
+    fn item_cell(document: &Document, item: &OutputItem) -> Option<CellId> {
+        match item.target {
+            OutputSource::Run(run) => document.run(run).map(|run| run.cell),
+            OutputSource::Cell(cell) => Some(cell),
         }
     }
 
     /// One page of a search (client.md "Search"): every match in the lines still kept of the
-    /// output streams in scope, in the order of [`SearchPosition`], cut at the page's limit.
+    /// output streams in scope, or in an item's fallback text, in the order of
+    /// [`SearchPosition`], cut at the page's limit.
     fn search(&self, request: &SearchRequest) -> Result<SearchPage, RemoteError> {
+        let primary = self.primary();
+        if let SearchScope::Item(item) = request.scope {
+            let document = self.document_of_item(item).ok_or_else(|| not_found("item"))?;
+            let document = &self.hosted(document).document;
+            let descriptor = document.item(item).ok_or_else(|| not_found("item"))?;
+            let cell = Self::item_cell(document, descriptor).ok_or_else(|| not_found("item"))?;
+            let text = self.items.get(&item).map_or("", |content| content.fallback_text.as_str());
+            let after = request.after.as_ref();
+            return Ok(request.query.item_page(
+                cell,
+                descriptor.target,
+                text,
+                after,
+                request.limit,
+            ));
+        }
         let cells: Vec<&Cell> = match request.scope {
             SearchScope::Cell(cell) => {
                 vec![
-                    self.document
+                    primary
                         .cell(cell)
                         .ok_or_else(|| refuse(ErrorCode::NotFound, "no such cell"))?,
                 ]
             }
-            SearchScope::Surface(surface) if surface == self.document.surface() => {
-                self.document.cells().iter().collect()
+            SearchScope::Surface(surface) if surface == primary.surface() => {
+                primary.cells().iter().collect()
             }
-            SearchScope::Surface(_) => return Err(refuse(ErrorCode::NotFound, "no such surface")),
+            SearchScope::Surface(_) | SearchScope::Item(_) => {
+                return Err(refuse(ErrorCode::NotFound, "no such surface"));
+            }
         };
         if self.ephemeral {
             return Ok(SearchPage::unsearchable());
@@ -271,6 +450,66 @@ impl State {
         Ok(SearchPage { matches, next, unsearchable: false })
     }
 
+    /// Records a workbench change and sends it to the subscribers.
+    fn workbench(&mut self, change: WorkbenchChange) {
+        let seq = self.workbench_events.len() as u64 + 1;
+        let event = WorkbenchEvent { seq, change };
+        if let Ok(wire) = pb::WorkbenchEvent::try_from(&event) {
+            self.push(self.workbench_subscribers.clone(), &Answer::WorkbenchEvent(wire));
+        }
+        self.workbench_events.push(event);
+    }
+
+    /// A kernel session's status as one subscriber is told it: with the last input, and whether
+    /// that subscriber typed it.
+    fn kernel_change(&self, info: &KernelSessionInfo, peer: u64) -> Option<Answer> {
+        let last_input = self
+            .inputs_seen
+            .get(&info.id)
+            .map(|seen| LastInput { at: seen.at, here: seen.peer == peer });
+        let change = KernelSessionChange { info: info.clone(), last_input };
+        let wire = pb::KernelSessionChanged::try_from(&change).ok()?;
+        Some(Answer::KernelSessionChanged(wire))
+    }
+
+    /// Tells the kernel session subscribers about `info`, each with its own view of the input.
+    fn kernel_changed(&self, info: &KernelSessionInfo) {
+        for peer in &self.kernel_subscribers {
+            if let Some(body) = self.kernel_change(info, *peer) {
+                self.send(*peer, frame(0, body));
+            }
+        }
+    }
+
+    /// Records input of `peer` to the kernel session of `run`, and reports it when the inputting
+    /// connection changed or the last report is older than [`INPUT_REPORT_INTERVAL`].
+    fn input_seen(&mut self, peer: u64, run: RunId) {
+        let Some(kernel) = self
+            .document_of_run(run)
+            .and_then(|doc| self.hosted(doc).document.run(run))
+            .map(|run| run.kernel_session)
+        else {
+            return;
+        };
+        let report = self.inputs_seen.get(&kernel).is_none_or(|seen| {
+            seen.peer != peer || seen.reported.elapsed() >= INPUT_REPORT_INTERVAL
+        });
+        let reported = if report {
+            Instant::now()
+        } else {
+            self.inputs_seen.get(&kernel).map_or_else(Instant::now, |seen| seen.reported)
+        };
+        self.inputs_seen.insert(kernel, InputSeen { at: now(), peer, reported });
+        if report && let Some(info) = self.kernel_sessions.get(&kernel).cloned() {
+            self.kernel_changed(&info);
+        }
+    }
+
+    /// The runs of batches to withdraw now that `run` ended with `status`.
+    fn batch_finished(&mut self, run: RunId, status: RunStatus) -> Vec<RunId> {
+        self.batches.iter_mut().flat_map(|batch| batch.finished(run, status)).collect()
+    }
+
     /// Handles one frame of `peer`: its answer, then the stream messages it starts.
     fn handle(&mut self, peer: u64, message: pb::ClientMessage) {
         let request_id = message.request_id;
@@ -280,20 +519,16 @@ impl State {
                     if let Some(entry) = self.peers.get_mut(&peer) {
                         entry.version = Some(accepted.negotiated);
                     }
-                    Answer::HelloAck(hello_ack(
-                        &accepted,
-                        "fake",
-                        &[],
-                        &self.channel,
-                        self.instance,
-                    ))
+                    let mut ack = hello_ack(&accepted, "fake", &[], &self.channel, self.instance);
+                    set_build(&mut ack, Some(&Self::build()));
+                    Answer::HelloAck(ack)
                 }
                 Err(error) => Answer::Error(unsupported(&error.to_string()).into()),
             };
             self.send(peer, frame(request_id, answer));
             return;
         }
-        if let Err(error) = client::check_request(&message, CURRENT) {
+        if let Err(error) = client::check_request(&message, self.version(peer)) {
             self.send(peer, frame(request_id, Answer::Error(error.into())));
             return;
         }
@@ -308,7 +543,12 @@ impl State {
         }
     }
 
+    fn build() -> DaemonBuild {
+        DaemonBuild { installed: Timestamp(1_700_000_000_000), name: BUILD.to_owned() }
+    }
+
     /// The answer to one checked request; `streams` gets what follows it for this peer.
+    #[allow(clippy::too_many_lines)] // One arm per request, each short.
     fn answer(
         &mut self,
         peer: u64,
@@ -317,18 +557,19 @@ impl State {
     ) -> Result<Answer, RemoteError> {
         let malformed = |error: ConvertError| unsupported(&error.to_string());
         let done = Answer::Done(pb::Done {});
+        let doc_error = |error: DocumentError| document_error(&error);
         Ok(match body {
             Request::SubscribeDocument(subscribe) => {
                 let document: DocumentId =
                     id("document", &subscribe.document).map_err(malformed)?;
-                if document != self.document.id() {
-                    return Err(refuse(ErrorCode::NotFound, "no such document"));
-                }
-                self.document_subscribers.insert(peer);
-                let seq = self.document.seq();
+                let hosted =
+                    self.documents.get_mut(&document).ok_or_else(|| not_found("document"))?;
+                hosted.subscribers.insert(peer);
+                let seq = hosted.document.seq();
+                // `send` strips items for a subscriber of 2.2 or earlier.
                 match subscribe.resume_after.filter(|after| *after <= seq) {
                     Some(after) => {
-                        for delta in self.deltas.iter().filter(|d| d.seq > after) {
+                        for delta in hosted.deltas.iter().filter(|d| d.seq > after) {
                             let wire = pb::DocumentDelta::try_from(delta).map_err(malformed)?;
                             streams.push(Answer::Delta(wire));
                         }
@@ -338,16 +579,20 @@ impl State {
                         })
                     }
                     None => {
-                        let pages =
-                            client::snapshot_pages(&self.document.snapshot(), STREAM_TARGET_LEN)
-                                .map_err(malformed)?;
+                        let snapshot = hosted.document.snapshot();
+                        let pages = client::snapshot_pages(&snapshot, STREAM_TARGET_LEN)
+                            .map_err(malformed)?;
                         streams.extend(pages.into_iter().map(Answer::SnapshotPage));
                         Answer::DocumentSubscribed(pb::DocumentSubscribed { snapshot: true, seq })
                     }
                 }
             }
-            Request::UnsubscribeDocument(_) => {
-                self.document_subscribers.remove(&peer);
+            Request::UnsubscribeDocument(unsubscribe) => {
+                let document: DocumentId =
+                    id("document", &unsubscribe.document).map_err(malformed)?;
+                if let Some(hosted) = self.documents.get_mut(&document) {
+                    hosted.subscribers.remove(&peer);
+                }
                 done
             }
             Request::FetchOutput(fetch) => {
@@ -373,25 +618,301 @@ impl State {
                 })
             }
             Request::SubmitCommand(submit) => {
+                let document: DocumentId = id("document", &submit.document).map_err(malformed)?;
+                let kernel = self.kernel;
                 let delta = self
-                    .document
-                    .append_command(
-                        CellId::new(),
-                        RunId::new(),
-                        self.kernel,
-                        submit.text,
-                        RunOrigin::User,
-                    )
-                    .map_err(|e| document_error(&e))?;
+                    .change(document, |doc| {
+                        doc.append_command(
+                            CellId::new(),
+                            RunId::new(),
+                            kernel,
+                            submit.text,
+                            RunOrigin::User,
+                        )
+                    })
+                    .map_err(doc_error)?;
                 let run = delta.changes.iter().find_map(|change| match change {
                     DocumentChange::RunUpdated(run) => Some(run.clone()),
                     _ => None,
                 });
-                self.publish(delta);
                 let run = run.ok_or_else(|| refuse(ErrorCode::Internal, "no run"))?;
                 Answer::Run(common_pb::Run::try_from(&run).map_err(malformed)?)
             }
+            Request::InsertCell(insert) => {
+                use pb::insert_cell::Content;
+                let document: DocumentId = id("document", &insert.document).map_err(malformed)?;
+                let after: Option<CellId> =
+                    optional_id("after", &insert.after).map_err(malformed)?;
+                let content = match insert.content.ok_or_else(|| unsupported("no content"))? {
+                    Content::Command(text) => NewCell::Command(text),
+                    Content::Markdown(source) => NewCell::Markdown(source),
+                };
+                let cell = CellId::new();
+                self.change(document, |doc| doc.insert_cell(cell, after, content))
+                    .map_err(doc_error)?;
+                self.cell_answer(document, cell)?
+            }
+            Request::EditCell(edit) => {
+                let document: DocumentId = id("document", &edit.document).map_err(malformed)?;
+                let cell: CellId = id("cell", &edit.cell).map_err(malformed)?;
+                self.change(document, |doc| doc.edit_cell(cell, edit.expected_revision, edit.text))
+                    .map_err(doc_error)?;
+                self.cell_answer(document, cell)?
+            }
+            Request::MoveCell(moved) => {
+                let document: DocumentId = id("document", &moved.document).map_err(malformed)?;
+                let cell: CellId = id("cell", &moved.cell).map_err(malformed)?;
+                let after: Option<CellId> =
+                    optional_id("after", &moved.after).map_err(malformed)?;
+                self.change(document, |doc| doc.move_cell(cell, after)).map_err(doc_error)?;
+                done
+            }
+            Request::DeleteCell(delete) => {
+                let document: DocumentId = id("document", &delete.document).map_err(malformed)?;
+                let cell: CellId = id("cell", &delete.cell).map_err(malformed)?;
+                self.change(document, |doc| doc.delete_cell(cell, delete.expected_revision))
+                    .map_err(doc_error)?;
+                done
+            }
+            Request::RunCell(run_cell) => {
+                let document: DocumentId = id("document", &run_cell.document).map_err(malformed)?;
+                let cell: CellId = id("cell", &run_cell.cell).map_err(malformed)?;
+                let (run, kernel) = (RunId::new(), self.kernel);
+                let revision = run_cell.expected_revision;
+                self.change(document, |doc| {
+                    doc.run_cell(cell, revision, run, kernel, RunOrigin::User)
+                })
+                .map_err(doc_error)?;
+                self.run_answer(document, run)?
+            }
+            Request::CancelRun(cancel) => {
+                let document: DocumentId = id("document", &cancel.document).map_err(malformed)?;
+                let run: RunId = id("run", &cancel.run).map_err(malformed)?;
+                self.change(document, |doc| doc.remove_run(run)).map_err(doc_error)?;
+                done
+            }
+            Request::ClearOutput(clear) => {
+                use pb::clear_output::Scope;
+                let sources: Vec<(DocumentId, OutputSource)> =
+                    match clear.scope.ok_or_else(|| unsupported("no scope"))? {
+                        Scope::Run(run) => {
+                            let run: RunId = id("run", &run).map_err(malformed)?;
+                            let document =
+                                self.document_of_run(run).ok_or_else(|| not_found("run"))?;
+                            vec![(document, OutputSource::Run(run))]
+                        }
+                        Scope::Cell(cell) => {
+                            let cell: CellId = id("cell", &cell).map_err(malformed)?;
+                            let (document, held) = self
+                                .documents
+                                .iter()
+                                .find_map(|(id, hosted)| {
+                                    hosted.document.cell(cell).map(|c| (*id, c.clone()))
+                                })
+                                .ok_or_else(|| not_found("cell"))?;
+                            match &held.kind {
+                                CellKind::Command(command) => command
+                                    .runs
+                                    .iter()
+                                    .map(|run| (document, OutputSource::Run(*run)))
+                                    .collect(),
+                                _ => vec![(document, OutputSource::Cell(cell))],
+                            }
+                        }
+                        Scope::Surface(_) | Scope::Workspace(_) => {
+                            return Err(unsupported("the stand-in clears runs and cells only"));
+                        }
+                    };
+                for (document, source) in sources {
+                    let Some(size) = self.output_size(source) else { continue };
+                    // Nothing to clear is no error: the clear covers what there is.
+                    let _ = self.change(document, |doc| doc.clear_output(source, size.lines));
+                }
+                done
+            }
             Request::InterruptRun(_) => done,
+            Request::SetRunMarks(marks) => {
+                let document: DocumentId = id("document", &marks.document).map_err(malformed)?;
+                let run: RunId = id("run", &marks.run).map_err(malformed)?;
+                let wanted = RunMarks { pinned: marks.pinned, bookmarked: marks.bookmarked };
+                let hosted =
+                    self.documents.get_mut(&document).ok_or_else(|| not_found("document"))?;
+                let delta = hosted.document.set_run_marks(run, wanted).map_err(doc_error)?;
+                if let Some(delta) = delta {
+                    self.publish(document, delta);
+                }
+                self.run_answer(document, run)?
+            }
+            Request::RunCells(batch) => {
+                let batch = RunCellsRequest::try_from(&batch).map_err(malformed)?;
+                self.run_cells(&batch)?
+            }
+            Request::ImportRunbook(import) => {
+                let import = RunbookImport::try_from(&import).map_err(malformed)?;
+                if !self.profiles.contains_key(&import.profile) {
+                    return Err(not_found("profile"));
+                }
+                let (surface, document) = (SurfaceId::new(), DocumentId::new());
+                let cells = import.cells.into_iter().map(|cell| (CellId::new(), cell)).collect();
+                let imported = Document::import(document, surface, cells).map_err(doc_error)?;
+                let record = Surface::new(surface, import.title, document, import.profile)
+                    .map_err(|e| unsupported(&e.to_string()))?;
+                self.documents.insert(
+                    document,
+                    Hosted { document: imported, deltas: Vec::new(), subscribers: BTreeSet::new() },
+                );
+                self.surfaces.insert(surface, record.clone());
+                self.workbench(WorkbenchChange::Surface(record.clone()));
+                Answer::Surface((&record).into())
+            }
+            Request::FetchItem(fetch) => {
+                let item: ItemId = id("item", &fetch.item).map_err(malformed)?;
+                let content = self.items.get(&item).ok_or_else(|| not_found("item"))?;
+                Answer::ItemContent(content.into())
+            }
+            Request::FetchAsset(fetch) => {
+                let asset: AssetId = id("asset", &fetch.asset).map_err(malformed)?;
+                let bytes = self.assets.get(&asset).ok_or_else(|| not_found("asset"))?;
+                let size = bytes.len() as u64;
+                if fetch.offset > size {
+                    return Err(unsupported("an offset beyond the asset"));
+                }
+                let start = usize::try_from(fetch.offset).unwrap_or(usize::MAX);
+                let end = start.saturating_add(asset_part_len(fetch.len)).min(bytes.len());
+                let part = AssetPart {
+                    asset,
+                    offset: fetch.offset,
+                    data: bytes[start..end].to_vec(),
+                    size,
+                };
+                Answer::AssetPart((&part).into())
+            }
+            Request::GetWorkspaceSettings(get) => {
+                let workspace: WorkspaceId = id("workspace", &get.workspace).map_err(malformed)?;
+                if workspace != self.workspace.id {
+                    return Err(not_found("workspace"));
+                }
+                Answer::WorkspaceSettings((&self.settings).into())
+            }
+            Request::SetWorkspaceSettings(set) => {
+                let workspace: WorkspaceId = id("workspace", &set.workspace).map_err(malformed)?;
+                if workspace != self.workspace.id {
+                    return Err(not_found("workspace"));
+                }
+                let policy = clipboard_policy_from_wire(set.clipboard).map_err(malformed)?;
+                self.settings
+                    .set(set.expected_revision, policy)
+                    .map_err(|e| refuse(ErrorCode::StaleRevision, &e.to_string()))?;
+                // Settle on a setting change: every open question the setting decides.
+                let kernels: Vec<KernelSessionId> = self.clipboards.keys().copied().collect();
+                for kernel in kernels {
+                    let actions =
+                        self.clipboards.entry(kernel).or_default().session.policy_changed(policy);
+                    self.clipboard_actions(kernel, actions);
+                }
+                let settings = self.settings;
+                self.workbench(WorkbenchChange::Settings(settings));
+                Answer::WorkspaceSettings((&settings).into())
+            }
+            Request::SubscribeWorkbench(subscribe) => {
+                self.workbench_subscribers.insert(peer);
+                let seq = self.workbench_events.len() as u64;
+                match subscribe.resume_after.filter(|after| *after <= seq) {
+                    Some(after) => {
+                        for event in self.workbench_events.iter().filter(|e| e.seq > after) {
+                            let wire = pb::WorkbenchEvent::try_from(event).map_err(malformed)?;
+                            streams.push(Answer::WorkbenchEvent(wire));
+                        }
+                        Answer::WorkbenchSubscribed(pb::WorkbenchSubscribed {
+                            resumed: true,
+                            seq: after,
+                        })
+                    }
+                    None => {
+                        Answer::WorkbenchSubscribed(pb::WorkbenchSubscribed { resumed: false, seq })
+                    }
+                }
+            }
+            Request::UnsubscribeWorkbench(_) => {
+                self.workbench_subscribers.remove(&peer);
+                done
+            }
+            Request::ListWorkspaces(_) => Answer::Workspaces(pb::Workspaces {
+                workspaces: vec![
+                    common_pb::Workspace::try_from(&self.workspace).map_err(malformed)?,
+                ],
+                more: false,
+            }),
+            Request::ListViews(_) => Answer::Views(pb::Views { views: Vec::new(), more: false }),
+            Request::ListSurfaces(_) => Answer::Surfaces(pb::Surfaces {
+                surfaces: self.surfaces.values().map(Into::into).collect(),
+                more: false,
+            }),
+            Request::ListProfiles(_) => Answer::Profiles(pb::Profiles {
+                profiles: self
+                    .profiles
+                    .values()
+                    .map(common_pb::Profile::try_from)
+                    .collect::<Result<_, _>>()
+                    .map_err(malformed)?,
+                more: false,
+                default_profile: self.default_profile.map(|p| p.to_wire()).unwrap_or_default(),
+            }),
+            Request::ListKernelSessions(_) => Answer::KernelSessions(pb::KernelSessions {
+                kernel_sessions: self
+                    .kernel_sessions
+                    .values()
+                    .map(common_pb::KernelSessionInfo::try_from)
+                    .collect::<Result<_, _>>()
+                    .map_err(malformed)?,
+                more: false,
+            }),
+            Request::DetectProfiles(_) => {
+                let mut detected = DetectedProfiles::default();
+                for profile in self.detected.clone() {
+                    match self.profiles.get(&profile.id) {
+                        Some(known) if *known == profile => continue,
+                        Some(_) => detected.changed.push(profile.id),
+                        None => detected.added.push(profile.id),
+                    }
+                    self.profiles.insert(profile.id, profile.clone());
+                    self.workbench(WorkbenchChange::Profile(profile));
+                }
+                Answer::ProfilesDetected((&detected).into())
+            }
+            Request::SetDefaultProfile(set) => {
+                let profile: ProfileId = id("profile", &set.profile).map_err(malformed)?;
+                if !self.profiles.contains_key(&profile) {
+                    return Err(not_found("profile"));
+                }
+                if self.default_profile != Some(profile) {
+                    self.default_profile = Some(profile);
+                    self.workbench(WorkbenchChange::DefaultProfile(Some(profile)));
+                }
+                done
+            }
+            Request::TranslatePath(translate) => {
+                let (path, to) = translate_path_query(&translate).map_err(malformed)?;
+                let path = translate_by_rule(&path, &to)
+                    .ok_or_else(|| unsupported("no form in that environment"))?;
+                let path = common_pb::EnvPath::try_from(&path).map_err(malformed)?;
+                Answer::TranslatedPath(pb::TranslatedPath { path: Some(path) })
+            }
+            Request::ResolveLink(resolve) => {
+                let (kernel, uri) = resolve_link_query(&resolve).map_err(malformed)?;
+                let env = if kernel == self.kernel {
+                    ExecEnv::Host
+                } else {
+                    let info = self
+                        .kernel_sessions
+                        .get(&kernel)
+                        .ok_or_else(|| not_found("kernel session"))?;
+                    info.launch.env.clone()
+                };
+                let link =
+                    resolve_by_rule(&uri, &env).ok_or_else(|| unsupported("not a local file"))?;
+                Answer::ResolvedLink(pb::ResolvedLink::try_from(&link).map_err(malformed)?)
+            }
             Request::SubscribeScreen(subscribe) => {
                 let run: RunId = id("run", &subscribe.run).map_err(malformed)?;
                 let screen = self
@@ -412,10 +933,9 @@ impl State {
             Request::SubscribeKernelSessions(_) => {
                 self.kernel_subscribers.insert(peer);
                 for info in self.kernel_sessions.values() {
-                    let info = common_pb::KernelSessionInfo::try_from(info).map_err(malformed)?;
-                    streams.push(Answer::KernelSessionChanged(pb::KernelSessionChanged {
-                        kernel_session: Some(info),
-                    }));
+                    if let Some(body) = self.kernel_change(info, peer) {
+                        streams.push(body);
+                    }
                 }
                 done
             }
@@ -427,13 +947,18 @@ impl State {
                 let run: RunId = id("run", &input.run).map_err(malformed)?;
                 let event = input.event.ok_or_else(|| unsupported("no event"))?;
                 InputEvent::try_from(event).map_err(malformed)?;
-                if self.document.run(run).is_none_or(|r| r.status != RunStatus::Running) {
+                let running = self
+                    .document_of_run(run)
+                    .and_then(|doc| self.hosted(doc).document.run(run))
+                    .is_some_and(|r| r.status == RunStatus::Running);
+                if !running {
                     return Err(refuse(ErrorCode::Busy, "the run is not running"));
                 }
                 if self.busy_inputs.pop_front() == Some(true) {
                     return Err(refuse(ErrorCode::Busy, "the input is backed up"));
                 }
                 self.input_seq += 1;
+                self.input_seen(peer, run);
                 Answer::InputAccepted(pb::InputAccepted { seq: self.input_seq })
             }
             Request::Resize(resize) => {
@@ -472,14 +997,11 @@ impl State {
                     return Err(refuse(ErrorCode::NotFound, "no such kernel session"));
                 }
                 let state = self.clipboards.entry(kernel).or_default();
-                let (verdict, mut actions) = state.session.answer(decide.allow);
+                let (verdict, actions) = state.session.answer(decide.allow);
                 if verdict == ClipboardVerdict::Allow && !actions.is_empty() {
-                    // One writer per machine: the client that allowed.
+                    // One writer per machine: the client that allowed. The session delivers the
+                    // newest of the question's write and the one held behind it.
                     state.writer = Some(peer);
-                    let held = actions.iter().any(|a| matches!(a, ClipboardAction::Deliver(_)));
-                    if let Some(asked) = state.question.take().filter(|_| !held) {
-                        actions.insert(0, ClipboardAction::Deliver(asked));
-                    }
                 }
                 self.clipboard_actions(kernel, actions);
                 let settled = ClipboardSettled { kernel_session: kernel, verdict };
@@ -487,19 +1009,141 @@ impl State {
             }
             Request::Search(search) => {
                 let request = SearchRequest::try_from(&search).map_err(malformed)?;
-                Answer::SearchResults((&self.search(&request)?).into())
+                let page = self.search(&request)?;
+                Answer::SearchResults(client::search_results(&page, &request.scope))
             }
-            Request::DaemonStatus(_) => Answer::DaemonStatus(pb::DaemonStatusReply {
-                daemon_version: "fake".into(),
-                channel: self.channel.as_str().to_owned(),
-                instance_id: self.instance.to_bytes().to_vec(),
-                uptime_ms: 1,
-                clients: u32::try_from(self.peers.len()).unwrap_or(u32::MAX),
-                kernel_sessions: 1,
-            }),
+            Request::DaemonStatus(_) => {
+                let build = Self::build();
+                Answer::DaemonStatus(pb::DaemonStatusReply {
+                    daemon_version: "fake".into(),
+                    channel: self.channel.as_str().to_owned(),
+                    instance_id: self.instance.to_bytes().to_vec(),
+                    uptime_ms: 1,
+                    clients: u32::try_from(self.peers.len()).unwrap_or(u32::MAX),
+                    kernel_sessions: 1,
+                    build: build.name,
+                    build_installed_ms: build.installed.0,
+                })
+            }
+            Request::StopDaemon(stop) if stop.hand_over => {
+                // The stand-in keeps serving: a test sees the answer a hand-over gets.
+                Answer::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() })
+            }
             _ => return Err(unsupported("the stand-in daemon does not serve this request")),
         })
     }
+
+    /// The answer that reports a cell after its change.
+    fn cell_answer(&self, document: DocumentId, cell: CellId) -> Result<Answer, RemoteError> {
+        let cell = self.document(document)?.cell(cell).ok_or_else(|| not_found("cell"))?;
+        Ok(Answer::Cell(cell.into()))
+    }
+
+    /// The answer that reports a run after its change.
+    fn run_answer(&self, document: DocumentId, run: RunId) -> Result<Answer, RemoteError> {
+        let run = self.document(document)?.run(run).ok_or_else(|| not_found("run"))?;
+        let wire = common_pb::Run::try_from(run).map_err(|e| unsupported(&e.to_string()))?;
+        Ok(Answer::Run(wire))
+    }
+
+    /// `run_cells` (client.md "Run batches"): checked whole on a copy first, so that a refused
+    /// batch changes nothing; then one delta per cell, and the batch is kept for its rule.
+    fn run_cells(&mut self, batch: &RunCellsRequest) -> Result<Answer, RemoteError> {
+        let kernel = self.kernel;
+        let runs: Vec<RunId> = batch.cells.iter().map(|_| RunId::new()).collect();
+        let mut trial = self.document(batch.document)?.clone();
+        for ((cell, revision), run) in batch.cells.iter().zip(&runs) {
+            trial
+                .run_cell(*cell, *revision, *run, kernel, RunOrigin::User)
+                .map_err(|e| document_error(&e))?;
+        }
+        for ((cell, revision), run) in batch.cells.iter().zip(&runs) {
+            self.change(batch.document, |doc| {
+                doc.run_cell(*cell, *revision, *run, kernel, RunOrigin::User)
+            })
+            .map_err(|e| document_error(&e))?;
+        }
+        let rule = RunBatch::new(runs.clone(), batch.continue_on_failure)
+            .map_err(|e| unsupported(&e.to_string()))?;
+        self.batches.push(rule);
+        Ok(Answer::RunsQueued(pb::RunsQueued { runs: runs.iter().map(|r| r.to_wire()).collect() }))
+    }
+}
+
+/// The stand-in's fixed rules for a path in another environment (the daemon asks the
+/// distribution's agent instead, client.md "Paths and links"): host to host and within one
+/// distribution the path itself; a Windows drive path `X:\a\b` is `/mnt/x/a/b` in a
+/// distribution; a distribution's `/a/b` is `\\wsl.localhost\<distro>\a\b` on the host.
+fn translate_by_rule(path: &EnvPath, to: &ExecEnv) -> Option<EnvPath> {
+    match (path, to) {
+        (EnvPath::Host(_), ExecEnv::Host) => Some(path.clone()),
+        (EnvPath::Host(host), ExecEnv::Wsl { distro }) => {
+            let text = host.to_str()?;
+            let mut chars = text.chars();
+            let (drive, colon) = (chars.next()?, chars.next()?);
+            if !drive.is_ascii_alphabetic() || colon != ':' {
+                return None;
+            }
+            let rest = text[2..].replace('\\', "/");
+            let path = format!("/mnt/{}{rest}", drive.to_ascii_lowercase());
+            Some(EnvPath::Wsl { distro: distro.clone(), path })
+        }
+        (EnvPath::Wsl { distro, path }, ExecEnv::Host) => {
+            let windows = path.replace('/', "\\");
+            Some(EnvPath::Host(PathBuf::from(format!("\\\\wsl.localhost\\{distro}{windows}"))))
+        }
+        (EnvPath::Wsl { distro, .. }, ExecEnv::Wsl { distro: to }) if distro == to => {
+            Some(path.clone())
+        }
+        (EnvPath::Wsl { .. }, ExecEnv::Wsl { .. }) => None,
+    }
+}
+
+/// The stand-in's fixed rules for a `file:` URI of a kernel in `env`: a local host (empty or
+/// `localhost`), the path percent-decoded; a drive path loses the slash before its drive. What it
+/// finds must then be a local file, as the daemon's answer must ([`ResolvedLink::check_for`]):
+/// never a network or device path, however the URI spells it (`file:////server/share`,
+/// `file:///%5C%5Cserver%5Cshare`).
+fn resolve_by_rule(uri: &str, env: &ExecEnv) -> Option<ResolvedLink> {
+    let rest = uri.get(5..)?.strip_prefix("//")?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let path = percent_decode(path)?;
+    let link = match env {
+        ExecEnv::Host => {
+            let bytes = path.as_bytes();
+            let drive = bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':';
+            let host_path =
+                EnvPath::Host(PathBuf::from(if drive { &path[1..] } else { path.as_str() }));
+            ResolvedLink { path: host_path.clone(), host_path }
+        }
+        ExecEnv::Wsl { distro } => {
+            let path = EnvPath::Wsl { distro: distro.clone(), path };
+            let host_path = translate_by_rule(&path, &ExecEnv::Host)?;
+            ResolvedLink { path, host_path }
+        }
+    };
+    link.check_for(env).ok()?;
+    Some(link)
+}
+
+/// `%XX` escapes decoded; `None` for a broken escape or text that is not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%' {
+            let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Serves one connection until it ends or the test closes it.
@@ -537,8 +1181,8 @@ async fn serve_peer(connection: Connection, state: Arc<Mutex<State>>) {
     let _ = writer.await;
 }
 
-/// A stand-in daemon that serves one notebook surface; see the module documentation. Dropping
-/// it stops it and closes every connection.
+/// A stand-in daemon that serves notebook surfaces; see the module documentation. Dropping it
+/// stops it and closes every connection.
 pub struct NotebookDaemon {
     channel: Channel,
     state: Arc<Mutex<State>>,
@@ -548,16 +1192,41 @@ pub struct NotebookDaemon {
 
 impl NotebookDaemon {
     /// Serves a new, empty document of a new surface, with a kernel session for submitted
-    /// commands, on a channel of its own (`tag` names it), as a new daemon instance.
+    /// commands, on a channel of its own (`tag` names it), as a new daemon instance. The
+    /// workbench holds one workspace with default settings, that surface, and one profile, the
+    /// default.
     #[must_use]
     pub fn start(tag: &str) -> NotebookDaemon {
         let channel = unique_channel(tag);
+        let (primary, surface_id) = (DocumentId::new(), SurfaceId::new());
+        let profile = Profile {
+            id: ProfileId::new(),
+            name: "Shell".to_owned(),
+            launch: LaunchSpec {
+                env: ExecEnv::Host,
+                program: "sh".to_owned(),
+                args: Vec::new(),
+                cwd: None,
+                env_overrides: Vec::new(),
+                level: KernelLevel::Full,
+            },
+        };
+        // Fixed, valid names: these constructors cannot fail.
+        let surface = Surface::new(surface_id, "Notebook".to_owned(), primary, profile.id)
+            .expect("a valid surface");
+        let workspace =
+            Workspace::new(WorkspaceId::new(), "Workspace".to_owned(), Vec::new()).expect("valid");
+        let hosted = Hosted {
+            document: Document::new(primary, surface_id),
+            deltas: Vec::new(),
+            subscribers: BTreeSet::new(),
+        };
         let state = Arc::new(Mutex::new(State {
             channel: channel.clone(),
             instance: DaemonInstanceId::new(),
-            document: Document::new(DocumentId::new(), SurfaceId::new()),
+            primary,
+            documents: BTreeMap::from([(primary, hosted)]),
             kernel: KernelSessionId::new(),
-            deltas: Vec::new(),
             lines: BTreeMap::new(),
             screens: BTreeMap::new(),
             kernel_sessions: BTreeMap::new(),
@@ -572,11 +1241,22 @@ impl NotebookDaemon {
             requests: Vec::new(),
             peers: BTreeMap::new(),
             next_peer: 1,
-            document_subscribers: BTreeSet::new(),
             screen_watchers: BTreeMap::new(),
             kernel_subscribers: BTreeSet::new(),
             clipboards: BTreeMap::new(),
             ephemeral: false,
+            settings: WorkspaceSettings::defaults(workspace.id),
+            workspace,
+            surfaces: BTreeMap::from([(surface_id, surface)]),
+            default_profile: Some(profile.id),
+            profiles: BTreeMap::from([(profile.id, profile)]),
+            detected: Vec::new(),
+            workbench_events: Vec::new(),
+            workbench_subscribers: BTreeSet::new(),
+            batches: Vec::new(),
+            items: BTreeMap::new(),
+            assets: BTreeMap::new(),
+            inputs_seen: BTreeMap::new(),
         }));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (ready, bound) = std::sync::mpsc::channel();
@@ -623,10 +1303,16 @@ impl NotebookDaemon {
         Client::connect(&self.options())
     }
 
-    /// The document as it is now.
+    /// The first surface's document as it is now.
     #[must_use]
     pub fn document(&self) -> Document {
-        lock(&self.state).document.clone()
+        lock(&self.state).primary().clone()
+    }
+
+    /// A document as it is now: the first surface's, or an imported runbook's.
+    #[must_use]
+    pub fn document_of(&self, document: DocumentId) -> Option<Document> {
+        lock(&self.state).documents.get(&document).map(|hosted| hosted.document.clone())
     }
 
     /// The kernel session that runs submitted commands.
@@ -635,16 +1321,87 @@ impl NotebookDaemon {
         lock(&self.state).kernel
     }
 
-    /// Changes the document with one of its operations and sends the delta to every
-    /// subscriber.
+    /// The one workspace.
+    #[must_use]
+    pub fn workspace(&self) -> Workspace {
+        lock(&self.state).workspace.clone()
+    }
+
+    /// The workspace's settings.
+    #[must_use]
+    pub fn settings(&self) -> WorkspaceSettings {
+        lock(&self.state).settings
+    }
+
+    /// Every surface: the first one and those of imported runbooks.
+    #[must_use]
+    pub fn surfaces(&self) -> Vec<Surface> {
+        lock(&self.state).surfaces.values().cloned().collect()
+    }
+
+    /// Every profile, and the default.
+    #[must_use]
+    pub fn profiles(&self) -> (Vec<Profile>, Option<ProfileId>) {
+        let state = lock(&self.state);
+        (state.profiles.values().cloned().collect(), state.default_profile)
+    }
+
+    /// Changes the first surface's document with one of its operations and sends the delta to
+    /// every subscriber.
     pub fn change(
         &self,
         operation: impl FnOnce(&mut Document) -> Result<Delta, DocumentError>,
     ) -> Result<Delta, DocumentError> {
         let mut state = lock(&self.state);
-        let delta = operation(&mut state.document)?;
-        state.publish(delta.clone());
-        Ok(delta)
+        let primary = state.primary;
+        state.change(primary, operation)
+    }
+
+    /// [`NotebookDaemon::change`] for another document.
+    pub fn change_document(
+        &self,
+        document: DocumentId,
+        operation: impl FnOnce(&mut Document) -> Result<Delta, DocumentError>,
+    ) -> Result<Delta, DocumentError> {
+        lock(&self.state).change(document, operation)
+    }
+
+    /// Ends a run the way the kernel would: started (if it was queued) with the next execution
+    /// number, then finished with `status`. Batches follow their rule (client.md "Run
+    /// batches"): when it stops one, its later runs that never started are withdrawn, each with
+    /// a delta. Returns the runs withdrawn.
+    pub fn finish_run(&self, run: RunId, status: RunStatus) -> Result<Vec<RunId>, DocumentError> {
+        let mut state = lock(&self.state);
+        let document = state.document_of_run(run).ok_or(DocumentError::RunNotFound(run))?;
+        let at = now();
+        let held = &state.hosted(document).document;
+        let queued =
+            held.run(run).filter(|r| r.status == RunStatus::Queued).map(|r| r.kernel_session);
+        if let Some(kernel) = queued {
+            // The next execution number of its kernel session (spec §3.6).
+            let number = held
+                .runs()
+                .filter(|r| r.kernel_session == kernel)
+                .filter_map(|r| r.execution_number)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            state.change(document, |doc| doc.start_run(run, number, at, None, true, 0))?;
+        }
+        state.change(document, |doc| doc.finish_run(run, status, at, None, false))?;
+        let mut withdrawn = Vec::new();
+        for later in state.batch_finished(run, status) {
+            let queued = state
+                .hosted(document)
+                .document
+                .run(later)
+                .is_some_and(|r| r.status == RunStatus::Queued);
+            if queued {
+                state.change(document, |doc| doc.remove_run(later))?;
+                withdrawn.push(later);
+            }
+        }
+        Ok(withdrawn)
     }
 
     /// Appends lines to the output of a running run or an unsealed output cell: the lines
@@ -664,11 +1421,55 @@ impl NotebookDaemon {
                 .map(|l| u64::from(l.cells))
                 .fold(old.longest_line_cells, u64::max),
             first_line: old.first_line,
+            removed: old.removed,
         };
-        let delta = state.document.grow_output(source, size)?;
+        let document = match source {
+            OutputSource::Run(run) => state.document_of_run(run),
+            OutputSource::Cell(cell) => state
+                .documents
+                .iter()
+                .find_map(|(id, hosted)| hosted.document.cell(cell).map(|_| *id)),
+        }
+        .ok_or(DocumentError::OutputChange(source))?;
+        let delta = state.change(document, |doc| doc.grow_output(source, size))?;
         state.lines.entry(source).or_default().extend(lines);
-        state.publish(delta.clone());
         Ok(delta)
+    }
+
+    /// Attaches a typed output item to a started run or an `Output` cell of the kernel session
+    /// its provenance names (client protocol 2.3): the descriptor goes to the subscribers as a
+    /// delta, after those that made room for it by removing the oldest items
+    /// (`Document::add_item`), whose contents go too; `content` is what `fetch_item` and an item
+    /// search answer from. Returns the deltas in order.
+    pub fn add_item(
+        &self,
+        item: OutputItem,
+        content: ItemContent,
+    ) -> Result<Vec<Delta>, DocumentError> {
+        let mut state = lock(&self.state);
+        let document = match item.target {
+            OutputSource::Run(run) => state.document_of_run(run),
+            OutputSource::Cell(cell) => state
+                .documents
+                .iter()
+                .find_map(|(id, hosted)| hosted.document.cell(cell).map(|_| *id)),
+        }
+        .ok_or(DocumentError::OutputChange(item.target))?;
+        let id = item.id;
+        let deltas = state.change_all(document, |doc| doc.add_item(item))?;
+        state.items.insert(id, content);
+        Ok(deltas)
+    }
+
+    /// Stores an asset's bytes for `fetch_asset`.
+    pub fn add_asset(&self, asset: AssetId, bytes: Vec<u8>) {
+        lock(&self.state).assets.insert(asset, bytes);
+    }
+
+    /// What the next `detect_profiles` finds: new profiles are added, known ones with another
+    /// launch are changed.
+    pub fn set_detected_profiles(&self, profiles: Vec<Profile>) {
+        lock(&self.state).detected = profiles;
     }
 
     /// Applies a session host's screen update to a run's live screen (a reset creates it) and
@@ -698,14 +1499,24 @@ impl NotebookDaemon {
     }
 
     /// Adds or changes a kernel session and sends it to the subscribers of kernel session
-    /// status.
+    /// status, each with its own view of the last input.
     pub fn kernel_session_changed(&self, info: KernelSessionInfo) {
         let mut state = lock(&self.state);
-        if let Ok(wire) = common_pb::KernelSessionInfo::try_from(&info) {
-            let changed = pb::KernelSessionChanged { kernel_session: Some(wire) };
-            state.push(state.kernel_subscribers.clone(), &Answer::KernelSessionChanged(changed));
-        }
+        state.kernel_changed(&info);
         state.kernel_sessions.insert(info.id, info);
+    }
+
+    /// The daemon no longer holds a kernel session (a deleted surface's): the subscribers of
+    /// client protocol 2.3 get `kernel_session_removed`.
+    pub fn remove_kernel_session(&self, kernel_session: KernelSessionId) {
+        let mut state = lock(&self.state);
+        state.kernel_sessions.remove(&kernel_session);
+        state.inputs_seen.remove(&kernel_session);
+        let removed = Answer::KernelSessionRemoved(pb::KernelSessionRemoved {
+            kernel_session: kernel_session.to_wire(),
+        });
+        // `send` keeps it from subscribers below 2.3.
+        state.push(state.kernel_subscribers.clone(), &removed);
     }
 
     /// The answer to every `complete` from now on.
@@ -721,16 +1532,19 @@ impl NotebookDaemon {
     }
 
     /// A program of `kernel_session` asked to write the clipboard: handled as the daemon does
-    /// under the default setting, Ask (client.md "Clipboard", `ClipboardSession`). The first
-    /// write asks the subscribers of client protocol 2.2; later ones wait or follow the verdict.
+    /// under the workspace's setting (default Ask; client.md "Clipboard", `ClipboardSession`).
+    /// The first write asks the subscribers of client protocol 2.2; later ones wait or follow
+    /// the verdict.
     pub fn clipboard_write(&self, kernel_session: KernelSessionId, write: ClipboardWrite) {
         let mut state = lock(&self.state);
         let can_ask = !state.clipboard_clients().is_empty();
-        let actions = state.clipboards.entry(kernel_session).or_default().session.write(
-            ClipboardPolicy::Ask,
-            write,
-            can_ask,
-        );
+        let policy = state.settings.clipboard;
+        let actions = state
+            .clipboards
+            .entry(kernel_session)
+            .or_default()
+            .session
+            .write(policy, write, can_ask);
         state.clipboard_actions(kernel_session, actions);
     }
 

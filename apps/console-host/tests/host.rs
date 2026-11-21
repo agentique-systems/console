@@ -661,7 +661,10 @@ fn a_daemon_of_the_next_major_accepts_this_host_and_one_without_its_major_is_ref
         let connection = consoled::hosts::connect_when_listening(kernel_session, &new_daemon, STEP)
             .await
             .unwrap();
-        assert_eq!(connection.link().negotiated(), Some(host::CURRENT));
+        // The newest version both speak: what this build's host speaks of the daemon's offer.
+        let common =
+            console_protocol::version::negotiate(&new_daemon.supported, host::HOST_SUPPORTED);
+        assert_eq!(connection.link().negotiated(), common.ok());
         drop(connection);
         match consoled::hosts::connect(kernel_session, &newer_only).await {
             Err(ConnectionError::Link(LinkError::Refused(HandshakeError::Incompatible(_)))) => {}

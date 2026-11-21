@@ -528,9 +528,15 @@ mod tests {
             ended_at: (status != RunStatus::Running).then_some(Timestamp(13_000)),
             cwd_before: None,
             cwd_after: None,
-            output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 10, first_line: 0 },
+            output: OutputSize {
+                lines: 40,
+                bytes: 400,
+                longest_line_cells: 10,
+                ..OutputSize::default()
+            },
             interactive: false,
             type_ahead_discarded: 0,
+            marks: Default::default(),
         }
     }
 

@@ -1,5 +1,5 @@
-//! The client side of the client protocol (spec §7, contract C-2.1: client protocol 2.1, and
-//! 2.0 with a daemon of the earlier minor), shared by the GUI, the CLI, and tests.
+//! The client side of the client protocol (spec §7, contract C-2.3: client protocol 2.3, and
+//! 2.0 to 2.2 with a daemon of an earlier minor), shared by the GUI, the CLI, and tests.
 //!
 //! Connect to the per-user daemon of a release channel, starting it on demand and detached
 //! (spec §6.8); complete the handshake (spec §7.2); send requests, each of which gets exactly
@@ -61,21 +61,29 @@
 //! [`Client::paste`], [`Client::resize`], [`Client::complete`], [`Client::query_history`],
 //! [`Client::subscribe_kernel_sessions`], …) decode their replies into the domain's types, and
 //! [`StreamMessage::decode`] does the same for what arrives on [`Client::events`] (spec §7.4).
-//! With feature `fake`, `fake::NotebookDaemon` serves one notebook in the test process.
-//! [`find::Find`] keeps one find in output (spec §3.8, F-019) over the pages of
-//! [`Client::search`].
+//! With feature `fake`, `fake::NotebookDaemon` serves a notebook in the test process, and every
+//! request of client protocol 2.3 with simple in-memory behaviour. [`find::Find`] keeps one find
+//! in output (spec §3.8, F-019) over the pages of [`Client::search`]. Since 2.3: run marks and
+//! batches ([`Client::set_run_marks`], [`Client::run_cells`]), typed output items and assets
+//! ([`Client::fetch_item`], [`Client::fetch_asset`]), and paths and links
+//! ([`Client::translate_path`], [`Client::resolve_link`]).
 //!
 //! # The workbench
 //!
 //! Typed requests for workspaces, views, layout transactions, surfaces, and the kernel
 //! lifecycle ([`Client::list_workspaces`], [`Client::apply_layout`], [`Client::close_view`],
 //! [`Client::create_surface`], [`Client::restart_kernel`], …; spec §3.9, §3.10). Lists are read
-//! whole, at most [`MAX_PAGES`] pages each.
+//! whole, at most [`MAX_PAGES`] pages each. Since 2.3: runbook import
+//! ([`Client::import_runbook`]), workspace settings, the workbench stream
+//! ([`Client::subscribe_workbench`]), profiles on demand ([`Client::detect_profiles`],
+//! [`Client::set_default_profile`]), and the daemon's hand-over ([`Client::hand_over_daemon`]).
 
 mod client;
 mod error;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(test)]
+mod features_tests;
 pub mod find;
 mod notebook;
 #[cfg(test)]

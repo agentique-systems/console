@@ -135,6 +135,51 @@ pub struct AcceptedAck {
     pub instance: DaemonInstanceId,
     /// Capabilities the daemon announced.
     pub capabilities: Vec<String>,
+    /// The build the daemon runs from (client 2.3, host 1.3); `None` for a daemon that runs
+    /// from no build directory, or one of an earlier minor.
+    pub build: Option<DaemonBuild>,
+}
+
+/// The longest build name (`console_platform::builds::MAX_NAME_LEN`).
+pub const MAX_BUILD_NAME_LEN: usize = 64;
+
+/// The build a daemon runs from (spec §6.8 "Binaries are installed at versioned paths"; since
+/// client 2.3 / host 1.3): its name and when it was installed. Builds of one channel are ordered
+/// by `(installed, name)`, so a GUI can tell that the daemon it found is older than its own build
+/// and offer *Keep it running* (`stop_daemon` with `hand_over`) or *Restart the engine*.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DaemonBuild {
+    /// When it was installed (milliseconds since the Unix epoch).
+    pub installed: console_domain::time::Timestamp,
+    /// Its name: 1 to [`MAX_BUILD_NAME_LEN`] ASCII letters, digits, `.`, `_`, `-`, not starting
+    /// with `.` ([`valid_build_name`]).
+    pub name: String,
+}
+
+/// Whether `name` is a build name (`console_platform::builds::valid_name`).
+#[must_use]
+pub fn valid_build_name(name: &str) -> bool {
+    (1..=MAX_BUILD_NAME_LEN).contains(&name.len())
+        && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The build named by the `build` fields of a `HelloAck` or `DaemonStatusReply`: `None` when the
+/// name is empty (no build directory, or a daemon of an earlier minor) or not a build name (it is
+/// shown, never acted on).
+#[must_use]
+pub fn daemon_build(name: &str, installed_ms: u64) -> Option<DaemonBuild> {
+    valid_build_name(name).then(|| DaemonBuild {
+        installed: console_domain::time::Timestamp(installed_ms),
+        name: name.to_owned(),
+    })
+}
+
+/// Daemon side: names the build it runs from in its acknowledgement (since 2.3 / 1.3; a peer of
+/// an earlier minor ignores the fields).
+pub fn set_build(ack: &mut pb::HelloAck, build: Option<&DaemonBuild>) {
+    ack.build = build.map(|b| b.name.clone()).unwrap_or_default();
+    ack.build_installed_ms = build.map_or(0, |b| b.installed.0);
 }
 
 fn check_strings(field: &'static str, values: &[String]) -> Result<(), HandshakeError> {
@@ -223,6 +268,8 @@ pub fn hello_ack(
         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
         channel: channel.as_str().to_owned(),
         daemon_instance_id: instance.to_bytes().to_vec(),
+        build: String::new(),
+        build_installed_ms: 0,
     }
 }
 
@@ -254,6 +301,7 @@ pub fn check_ack(
         channel,
         instance: DaemonInstanceId::from_bytes(instance),
         capabilities: ack.capabilities.clone(),
+        build: daemon_build(&ack.build, ack.build_installed_ms),
     })
 }
 

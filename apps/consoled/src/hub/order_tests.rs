@@ -166,11 +166,11 @@ async fn input_waits_only_behind_its_own_sessions_queued_requests() {
             last_input_seq: 0,
         };
         let permit = fx.permit().await;
-        fx.hub.host_connected(kernel, &status, console_protocol::host::CURRENT, permit);
+        fx.hub.host_connected(kernel, &status, console_protocol::host::V1_2, permit);
     }
     fx.settle().await;
     let (k, other) = (kernels[0], kernels[1]);
-    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None };
+    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None };
     let permit = fx.permit().await;
     fx.hub.host_event(k, 1, hello, 0, permit);
     fx.settle().await;

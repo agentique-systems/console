@@ -295,7 +295,7 @@ impl Daemon {
                 lines: lines.len() as u64,
                 bytes: 10,
                 longest_line_cells: lines.iter().map(|l| l.len() as u64).max().unwrap_or(0),
-                first_line: 0,
+                ..OutputSize::default()
             };
             state.document.grow_output(OutputSource::Run(run), size).expect("grow");
             state.lines.insert(OutputSource::Run(run), lines.iter().map(|l| line(l)).collect());
@@ -558,7 +558,12 @@ fn output_and_system_cells_are_shown_with_their_headings(cx: &mut TestAppContext
         let output = |lines: u64| OutputCell {
             kernel_session: kernel,
             started_at: Timestamp(1_700_000_000_000),
-            output: OutputSize { lines, bytes: 10, longest_line_cells: 10, first_line: 0 },
+            output: OutputSize {
+                lines,
+                bytes: 10,
+                longest_line_cells: 10,
+                ..OutputSize::default()
+            },
             sealed: true,
         };
         state.document.append_notice(startup, SystemNotice::StartupOutput(output(3))).unwrap();
@@ -568,7 +573,8 @@ fn output_and_system_cells_are_shown_with_their_headings(cx: &mut TestAppContext
             .document
             .append_output_cell(background, kernel, Timestamp(1_700_000_000_000))
             .unwrap();
-        let grown = OutputSize { lines: 1, bytes: 4, longest_line_cells: 4, first_line: 0 };
+        let grown =
+            OutputSize { lines: 1, bytes: 4, longest_line_cells: 4, ..OutputSize::default() };
         state.document.grow_output(OutputSource::Cell(background), grown).unwrap();
         state.lines.insert(OutputSource::Cell(startup), vec![line("a"), line("b"), line("c")]);
         state.lines.insert(OutputSource::Cell(background), vec![line("done")]);

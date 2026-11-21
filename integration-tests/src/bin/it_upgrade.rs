@@ -347,7 +347,11 @@ impl OldHost {
                     }
                     self.launched = true;
                     if launch.level == KernelLevel::Full {
-                        self.push(&HostEvent::KernelHello { level: KernelLevel::Full, cwd: None });
+                        self.push(&HostEvent::KernelHello {
+                            level: KernelLevel::Full,
+                            cwd: None,
+                            wsl: None,
+                        });
                     } else {
                         self.push(&HostEvent::SpawnFailed(FailureReason::Other));
                     }
