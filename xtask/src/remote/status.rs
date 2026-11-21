@@ -22,6 +22,9 @@ const S3_GB_MONTH: f64 = 0.023;
 const LOGS_GB_MONTH: f64 = 0.03;
 const PUBLIC_IPV4_HOUR: f64 = 0.005;
 
+/// Hours in a month, as AWS prices storage per GB-month.
+const HOURS_PER_MONTH: f64 = 730.0;
+
 /// A builder younger than this without a lease is still being set up, not idle.
 const IDLE_GRACE_SECS: u64 = 5 * 60;
 
@@ -180,16 +183,28 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     for v in &volumes {
         let size = v.get("Size").and_then(Value::as_f64).unwrap_or(0.0);
         let state = str_at(v, "/State").unwrap_or("?");
-        // Only an unattached volume is storage that outlives its instance; an attached one is
-        // deleted with it, and a deleting one is already going.
-        let cost = if state == "available" {
-            monthly += size * GP3_GB_MONTH;
-            format!("~${:.2}/month", size * GP3_GB_MONTH)
-        } else {
-            "-".to_string()
+        // Only an unattached volume is storage that outlives its instance; an attached one
+        // costs while its instance lives (a root volume, or the scratch volume of `remote run
+        // --scratch-volume`) and goes with it when it is deleted on termination, which every
+        // launch sets; a deleting one is already going.
+        let cost = match state {
+            "available" => {
+                monthly += size * GP3_GB_MONTH;
+                format!("~${:.2}/month", size * GP3_GB_MONTH)
+            }
+            "in-use" => {
+                hourly += size * GP3_GB_MONTH / HOURS_PER_MONTH;
+                format!("~${:.4}/h", size * GP3_GB_MONTH / HOURS_PER_MONTH)
+            }
+            _ => "-".to_string(),
+        };
+        let with_instance = match v.pointer("/Attachments/0/DeleteOnTermination") {
+            Some(Value::Bool(true)) => " (deleted with it)",
+            Some(Value::Bool(false)) => " (outlives it)",
+            _ => "",
         };
         println!(
-            "  {} {:<9} {:>4} GiB attached={} {cost}",
+            "  {} {:<9} {:>4} GiB attached={}{with_instance} {cost}",
             str_at(v, "/VolumeId").unwrap_or("?"),
             state,
             size,
@@ -264,7 +279,10 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
 
     infrastructure(ctx)?;
     let counts = counts(ctx)?;
-    println!("estimated: ~${hourly:.3}/h for running instances, ~${monthly:.2}/month for storage");
+    println!(
+        "estimated: ~${hourly:.3}/h for running instances and their volumes, ~${monthly:.2}/month \
+         for storage"
+    );
     println!(
         "summary: running instances: {}, unattached volumes: {}, open spot requests: {}",
         counts.instances, counts.unattached_volumes, counts.open_spot_requests

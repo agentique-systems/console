@@ -130,7 +130,26 @@ fn main() {
             _ => 2,
         });
     }
+    use_scratch_volume();
     console_integration_tests::runner::main(&[("m08_output_flood", flood)]);
+}
+
+/// The run's directory on the builder's scratch volume (`remote run --scratch-volume`,
+/// `docs/infra/remote.md`): a new, empty volume, unlike the builder's root volume, which is
+/// restored lazily from its image and made the flood's chunk flushes wait for it.
+const SCRATCH_DIR: &str = "CONSOLE_SCRATCH_DIR";
+
+/// Puts every temporary directory of the test on the scratch volume when the builder has one:
+/// the stores of the store stages, the daemon's data directory (its store), and the session
+/// hosts' registry and logs, here and in the daemon and hosts it starts, which inherit the
+/// variables.
+fn use_scratch_volume() {
+    let Some(dir) = std::env::var_os(SCRATCH_DIR) else { return };
+    for name in ["TMP", "TEMP", "TMPDIR"] {
+        // SAFETY: the first thing `main` does on the test's path, before this process starts
+        // any thread, so nothing reads or writes the environment at the same time.
+        unsafe { std::env::set_var(name, &dir) };
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -223,6 +242,13 @@ fn flood() -> anyhow::Result<()> {
     let machine = MachineInfo::collect();
     let ctx = Ctx { machine: &machine };
     let mut problems: Vec<String> = Vec::new();
+    let on = if std::env::var_os(SCRATCH_DIR).is_some() {
+        "the scratch volume"
+    } else {
+        "the system's temporary directory (no scratch volume: a new builder's root volume can be \
+         slow at first)"
+    };
+    println!("MEASURE stores in {} ({on})", std::env::temp_dir().display());
 
     let pty_stage = stage_pty().context("stage pty")?;
     let pty = pty_stage.rate;

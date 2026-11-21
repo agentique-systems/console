@@ -217,6 +217,8 @@ pub fn job(job: &FreshJob<'_>) -> String {
     ]);
     let mut values = common.to_vec();
     values.extend([
+        // A fresh machine has no scratch volume.
+        ("SCRATCH_VOLUME", String::new()),
         ("AS_SYSTEM", ps_bool(system)),
         ("KEEP", ps_quote("")),
         ("TIMEOUT_MIN", job.timeout_minutes().to_string()),

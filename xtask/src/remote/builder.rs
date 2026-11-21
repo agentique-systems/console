@@ -11,7 +11,8 @@
 //! two overlapping launches, the one that counts last sees both instances). A launch first
 //! checks the builder limit (`max_builders`, default 6) and the budget. It always sets:
 //! shutdown behaviour `terminate`; IMDSv2 required, with instance tags readable from metadata;
-//! a gp3 root volume deleted on termination and no other volume; the `console-builder`
+//! a gp3 root volume deleted on termination and, only for `remote run --scratch-volume`, one
+//! empty gp3 data volume (no snapshot), also deleted on termination; the `console-builder`
 //! security group (no inbound rules) in a default subnet; the builder instance profile; no key
 //! pair; user data that installs the guard (lifetime and idle check, [`scripts`]) and, on a
 //! desktop builder, the auto-logon; and tags on the instance, its volume, its network
@@ -158,6 +159,18 @@ pub struct Launch<'a> {
     /// Launch only this instance type (the reference builder of `cargo xtask bench`; one of
     /// [`prices::candidates`]); `None`: the cheapest eligible type.
     pub instance_type: Option<&'a str>,
+    /// Attach a fresh, empty gp3 data volume of this many GiB at launch (`remote run
+    /// --scratch-volume`, whose job formats and mounts it): created without a snapshot, so its
+    /// blocks are not restored lazily like the root volume's; deleted with the instance and
+    /// tagged like it.
+    pub scratch_gib: Option<u32>,
+}
+
+/// The device name of the scratch volume in the launch request ([`Launch::scratch_gib`]). On
+/// the Nitro types the builders run on, every EBS volume is an NVMe disk whatever its name, so
+/// the job finds the volume by its size and emptiness, not by this name.
+pub fn scratch_device(os: Os) -> &'static str {
+    if os.is_windows() { "xvdf" } else { "/dev/sdf" }
 }
 
 /// The offers of `instance_type` (every zone it is offered in, cheapest first as in `offers`),
@@ -228,6 +241,21 @@ pub fn run_instances_request(
     if spot {
         resources.push("spot-instances-request");
     }
+    // The tags of resource type `volume` go on every volume created at launch, the scratch
+    // volume included.
+    let mut disks = vec![json!({
+        "DeviceName": launch.image.root_device,
+        "Ebs": {"VolumeSize": launch.os.volume_gib(), "VolumeType": "gp3",
+                "DeleteOnTermination": true},
+    })];
+    if let Some(gib) = launch.scratch_gib {
+        // No `SnapshotId`: a new, empty volume, at gp3's baseline performance from its first
+        // block (3,000 IOPS, 125 MiB/s).
+        disks.push(json!({
+            "DeviceName": scratch_device(launch.os),
+            "Ebs": {"VolumeSize": gib, "VolumeType": "gp3", "DeleteOnTermination": true},
+        }));
+    }
     let mut request = json!({
         "ImageId": launch.image.id,
         "InstanceType": offer.itype,
@@ -240,11 +268,7 @@ pub fn run_instances_request(
         // Tags in instance metadata: the guard reads its deadline from `ExpiresAt`.
         "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled",
                             "HttpPutResponseHopLimit": 1, "InstanceMetadataTags": "enabled"},
-        "BlockDeviceMappings": [{
-            "DeviceName": launch.image.root_device,
-            "Ebs": {"VolumeSize": launch.os.volume_gib(), "VolumeType": "gp3",
-                    "DeleteOnTermination": true},
-        }],
+        "BlockDeviceMappings": disks,
         "TagSpecifications": tags.specifications(&resources),
     });
     if spot {
@@ -902,6 +926,7 @@ pub fn launch_command(ctx: &Ctx, args: LaunchArgs) -> anyhow::Result<()> {
         desktop: false,
         spot: true,
         instance_type: None,
+        scratch_gib: None,
     };
     let started = Instant::now();
     let builder = launch(ctx, &infra, &launch_spec)?;
@@ -972,6 +997,7 @@ mod tests {
             desktop: false,
             spot: true,
             instance_type: None,
+            scratch_gib: None,
         }
     }
 
@@ -1052,6 +1078,31 @@ mod tests {
                 .to_string()
                 .contains(r#"{"Key":"ConsoleReuse","Value":"desktop"}"#)
         );
+    }
+
+    /// `remote run --scratch-volume`: a second gp3 volume, empty (no snapshot), deleted with the
+    /// instance, and tagged by the request's `volume` specification like the root volume.
+    #[test]
+    fn a_scratch_volume_is_empty_gp3_deleted_with_the_instance_and_tagged() {
+        let image = image();
+        let launch = Launch { scratch_gib: Some(20), ..launch_spec(&image, false) };
+        let request = run_instances_request(&launch, &offer(), "s", "g", "r", true, 0);
+        let disks = request["BlockDeviceMappings"].as_array().unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0]["DeviceName"], "/dev/sda1");
+        assert_eq!(disks[1]["DeviceName"], scratch_device(Os::LinuxArm64));
+        assert_eq!(
+            disks[1]["Ebs"],
+            json!({"VolumeSize": 20, "VolumeType": "gp3", "DeleteOnTermination": true})
+        );
+        assert!(disks[1]["Ebs"].get("SnapshotId").is_none(), "never restored from a snapshot");
+        let specs = request["TagSpecifications"].as_array().unwrap();
+        let volume = specs.iter().find(|spec| spec["ResourceType"] == "volume").unwrap();
+        assert!(volume["Tags"].to_string().contains(r#"{"Key":"Project","Value":"console"}"#));
+        assert_ne!(scratch_device(Os::Windows), scratch_device(Os::LinuxArm64));
+        let without =
+            run_instances_request(&launch_spec(&image, false), &offer(), "s", "g", "r", true, 0);
+        assert_eq!(without["BlockDeviceMappings"].as_array().unwrap().len(), 1);
     }
 
     #[test]

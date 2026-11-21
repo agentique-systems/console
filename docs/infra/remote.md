@@ -39,7 +39,7 @@ shared `xtask.exe`.
 | Command | Does |
 |---|---|
 | `remote setup` | Creates or verifies the bucket, the IAM role, instance profile, and agent policy, the security group, the log group (and the region's default VPC if it has none). A second run prints `setup: nothing changed`. |
-| `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--desktop] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`; with `--desktop` also `screenshots/*.png`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below); with `--desktop` it runs in the standard user's desktop session on a Windows desktop builder (see "Desktop builders"). |
+| `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--desktop] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--exclusive [--instance-type <type>]] [--scratch-volume <GiB>] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`; with `--desktop` also `screenshots/*.png`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below); with `--desktop` it runs in the standard user's desktop session on a Windows desktop builder (see "Desktop builders"). |
 | `remote fresh [--wp <id>] [--from <step>] [--until <step>] [--keep] [--instance <id>]` | The M0 fresh-machine check: the README's steps on a new Windows Server from the base image (see "Fresh machine"). Exits with the first failing step's status. |
 | `remote try [--wp <id>] [--timeout <min>]` | A trial build for the developer's PC: a Windows release build of `console`, `consoled`, and `console-host` from `HEAD` on a builder of its own, without the compiler cache, packaged and downloaded to `%LOCALAPPDATA%\console-dev\try\<run>\` with every file checked against the list SSM reports from that builder (see "Trial builds"). Runs nothing locally; exits with the build's status. |
 | `remote launch --os <os> [--lifetime <min>] [--wait]` | Starts an idle builder: pre-warm a Windows builder before a session, or test the self-destruct with a short lifetime (10 to 180 minutes). |
@@ -89,12 +89,37 @@ and start with `nextest`. `--prepare` runs one `cargo` command first in the same
 string, split at whitespace, quoted like the other arguments); a failure ends the run with its
 status. The timeout bounds both commands together.
 
+**`--scratch-volume <GiB>`.** A builder's root volume is restored lazily from its image (see
+"Hydration at boot"): the first access of each block waits for it, so a run that writes much on
+a new builder can meet writes that take hundreds of milliseconds (M-08's flood saw chunk-file
+flushes of 150–900 ms that way, and its rate fell from about 40 to 4 MB/s). This option
+attaches a new, empty gp3 volume of that size (1 to 200 GiB) at launch: created without a
+snapshot, it has gp3's baseline performance (3,000 IOPS, 125 MiB/s) from its first block. Before
+the command, root (Linux) or SYSTEM (Windows) finds it — the one disk of exactly that size that is
+not the boot disk and holds no partition or file system — formats it (ext4 with its inode
+tables written at once, so no background initialisation runs during the command; NTFS on
+Windows), mounts it (`/mnt/console-scratch`, or drive `S:`), and makes the run's directory on it
+(`/mnt/console-scratch/<run>`, `S:\<run>`), given to the user while it is empty, as the run's
+own directory is. The command finds that directory in `CONSOLE_SCRATCH_DIR`; the job log has a
+line `== scratch volume: <disk>, <GiB> GiB, …`. The volume needs a builder of the run's own
+(every Linux run; `--exclusive` on Windows) and is deleted with it (`DeleteOnTermination`). It
+carries the tags of every launch (`Project=console`, …), so the budget counts it, `remote
+status` lists it with its instance (`attached=<instance> (deleted with it)`, its hourly cost in
+the estimate), and `remote sweep` would delete it if it were ever left unattached. A 20 GiB
+volume costs about $0.002 an hour. Fast snapshot restore of the image would also avoid the lazy
+restore, but costs per hour and per zone whether runs use it or not, so it is not used.
+`cargo xtask bench --metric M-08` passes `--scratch-volume 20`, and the flood test keeps its
+stores there.
+
 ## How it works
 
 - **No inbound access.** No SSH, no key pairs, no inbound security-group rules, no Elastic IPs,
   NAT gateways, load balancers, or VPC endpoints. Commands go through SSM Run Command; their
   output goes to the CloudWatch log group `/console/remote` (7-day retention) and is streamed
   from there. Code goes in and results come out through the bucket. IMDSv2 is required.
+- **Volumes.** Every builder has a gp3 root volume from its image, deleted on termination; a
+  `--scratch-volume` run's builder also has an empty data volume, deleted on termination too.
+  Both carry the launch's tags.
 - **Builders destroy themselves.** Shutdown behaviour `terminate`, and a guard installed by the
   user data that survives reboots (an enabled systemd timer on Linux; a SYSTEM scheduled task
   with a startup trigger and an unlimited one-minute repetition on Windows). Every minute it
@@ -574,3 +599,6 @@ always.
 reference types are `c7g.4xlarge` (linux-arm64) and `c7i.2xlarge` (windows), one `cargo bench`
 for the four bench targets, results in `benchmarks/results/<os>/`, baselines in
 `benchmarks/baselines/<os>/`; the gate and the measured spreads are in `docs/progress/bench.md`.
+`--metric M-08` (the output flood, which writes about a gigabyte through the store) also asks
+for a 20 GiB scratch volume and keeps its stores there (see `--scratch-volume` above), so the
+measurement does not depend on how far the builder's root volume has been restored.

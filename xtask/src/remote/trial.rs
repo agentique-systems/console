@@ -246,6 +246,7 @@ pub fn trial_launch<'a>(image: &'a ami::Image, purpose: &'a str) -> Launch<'a> {
         desktop: false,
         spot: false,
         instance_type: None,
+        scratch_gib: None,
     }
 }
 
