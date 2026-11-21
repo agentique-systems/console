@@ -643,7 +643,12 @@ impl StoreThread<'_> {
                     job = queue.recv() => job.map_or(WhileFlushing::Closed, WhileFlushing::Job),
                 }
             }),
-            _ => flushed(flushing.flushed.blocking_recv()),
+            _ => {
+                // Waiting takes the receiver; the commit goes on in `flushed`, which polls it no
+                // more.
+                let (_, gone) = oneshot::channel();
+                flushed(std::mem::replace(&mut flushing.flushed, gone).blocking_recv())
+            }
         }
     }
 

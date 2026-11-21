@@ -66,6 +66,21 @@ one).
 6. Version 1 chunk files (written whole, rewritten in place by earlier builds) stay readable,
    whole, and are never cut. The CRC computes eight bytes per step (slicing-by-8), since every
    byte of output is checksummed on write and on read.
+7. **Chunk files are flushed on a thread of their own (M2-14).** A publish has three steps:
+   `Store::prepare_publish` (store thread: the lines in memory written, chunks started since
+   the last commit published atomically, as before) returns a `Publication` of exactly what
+   is written at that moment; `Publication::make_durable` flushes the frames appended in place
+   through a second handle of each chunk file, on the daemon's flush thread
+   (`consoled::storage`); `Txn::record` (store thread) checks that every byte a row will record
+   is durable, writes the rows, and the commit adds the acknowledged sequence number as before
+   (`Txn::publish` does the three at once). While a commit waits for its flush, the store
+   thread runs the steps after it that need only the writers' memory and their file handles:
+   `Step::Write`, `Step::Append` to a writer it has and that commit keeps open, and effects that
+   only return output credit, each only where nothing it would overtake depends on it (no lines
+   and no commit wait before an append, no lines before a credit). Every other step (a commit, a
+   read, a reply, an acknowledgement) waits, in order. A publication carries the writer's
+   generation; one that is not the writer's last is refused. Lines written after a
+   publication was prepared stay the writer's, unrecorded, for its next publication.
 
 ## Why durability holds
 
@@ -75,7 +90,11 @@ one).
 - **Every row describes a flushed prefix of its file.** Frames are flushed (appended ones with
   one data flush, a new chunk through `publish_atomic`) before the row that records them is
   committed, checked in code before every row, and nothing inside a recorded prefix is written
-  again. A crash after a write or an append leaves frames after the recorded prefix, which are
+  again. With the flush thread (decision 7) a row records the extent prepared, never more: a
+  flush covers every byte written before it started, and `Txn::record` takes only a
+  `DurablePublication`, which only `make_durable` makes, and checks each extent against the
+  flushed length the flush reported. Frames written while the flush runs lie after the
+  recorded prefix, as after any write. A crash after a write or an append leaves frames after the recorded prefix, which are
   never read and which the next open cuts off; a crash after the rename of a new chunk leaves
   an orphan, which `Store::open` removes; a new chunk only written (also one a reclaim
   started) is a temporary file, which `Store::open` removes. A row without its file is never
@@ -88,7 +107,16 @@ one).
   commits, appends in place, and (with 4 KiB open chunks) rolls over and renames, and checks
   after every kill that each row records whole frames of its file and that the acknowledged
   sequence equals the lines stored (`tests/kill.rs`); the store thread's write step; the
-  notebook's credit and acknowledgement order.
+  notebook's credit and acknowledgement order. For decision 7: publications prepared, then
+  written past, flushed on another thread, and recorded, among the property test's operations
+  with every failpoint; a publication that is not the writer's last refused; the store thread
+  with its flush held (`consoled::storage` tests: a write and its credit go ahead, a read and
+  the acknowledgement wait, the commit holds only the lines prepared; a failed flush fails the
+  store); and a kill test of the daemon's store thread itself, killed sixteen times while
+  writes and credit go ahead of a commit being flushed (8 KiB chunks, a 64 KB budget, so kills
+  land in rollovers and pruning too), which checks after every kill that the store opens, no
+  row lacks its chunk, every kept line reads back exactly, and the acknowledged sequence number
+  the child last saw carried out is stored with exactly the lines it covered.
 
 ## What stays bounded
 
@@ -98,6 +126,10 @@ one).
   unrecorded part, under 4 MiB.
 - **Written, not committed:** at most the host's 8 MB of unacknowledged output per session
   (beyond it the host stops reading), so a commit flushes at most a few chunk files.
+- **While a commit is flushed:** one commit at a time is in flight; the steps that wait for it
+  are at most `MAX_PARKED` (256), beyond which the store thread takes no further job and the
+  queue holds callers back as before; lines among them return no credit, so the window bounds
+  them too. The flush thread holds a second handle of each chunk file of that one commit.
 - **Disk not counted by the budgets:** none after an open. Until then, frames after a recorded
   prefix (a crash or a stop after a write) are at most the rest of one 4 MiB chunk per stream.
 - **Reads:** a chunk is up to 4 MiB (it was up to about 1.1 MiB): reading one line of distant

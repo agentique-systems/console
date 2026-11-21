@@ -738,6 +738,8 @@ fn an_earlier_publication_of_the_same_writer_is_refused() {
     let mut txn = h.store.as_mut().unwrap().begin().unwrap();
     let err = txn.record(&mut h.writers[0], earlier.make_durable().unwrap()).unwrap_err();
     assert!(matches!(err, StoreError::Invalid { .. }), "{err:?}");
+    drop(txn);
+    let mut txn = h.store.as_mut().unwrap().begin().unwrap();
     txn.record(&mut h.writers[0], later.make_durable().unwrap()).unwrap();
     txn.commit().unwrap();
     h.model.committed[0] = 14;
