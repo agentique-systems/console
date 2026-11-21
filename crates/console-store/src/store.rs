@@ -50,9 +50,10 @@ const MISSING_SAMPLE: usize = 16;
 /// Frames of the write-ahead log at which [`Store::checkpoint_if_due`] checkpoints
 /// *(tunable)*: about 128 KiB of pages. A checkpoint writes each page it copies to its place in
 /// the database file and flushes the file, so its cost grows with the pages it copies (up to
-/// about 0.5 ms a page on the reference builder's volume, M2-14), and idle indexing writes the
-/// log without waiting for the disk, so the checkpoint after it flushes the log too. What it
-/// starts from is bounded by SQLite's own checkpoints inside commits (`db::WAL_AUTOCHECKPOINT`).
+/// about 0.5 ms a page on the reference builder's volume, `docs/progress/bench.md`), and idle
+/// indexing writes the log without waiting for the disk, so the checkpoint after it flushes the
+/// log too. What it starts from is bounded by SQLite's own checkpoints inside commits
+/// (`db::WAL_AUTOCHECKPOINT`).
 pub(crate) const CHECKPOINT_FRAMES: u64 = 32;
 
 /// The directories of a store, all absolute and long-path safe.

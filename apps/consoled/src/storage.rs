@@ -1603,8 +1603,8 @@ mod tests {
         matches!(effect, Effect::Host { request: HostRequest::Credit { .. }, .. })
     }
 
-    /// Review 1 of M2-14: lines that wait for the commit being flushed (behind a commit that
-    /// waits, or for a writer that commit closes) hold back the write after them, and with it
+    /// ADR-114, the flush thread: lines that wait for the commit being flushed (behind a commit
+    /// that waits, or for a writer that commit closes) hold back the write after them, and with it
     /// their credit: credit means written (`docs/protocols/host.md` "Consumed"), so it comes only
     /// once the writer holds no line in memory. Lines that wait behind a commit that waits are
     /// not part of it (its plan counted them out; the store fails on a difference).

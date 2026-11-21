@@ -74,7 +74,8 @@ Printed besides (M2-14, not metrics): the session host's work without its I/O on
 encoding; one thread); the store's work through the daemon's store thread with its flush
 thread and the daemon's flush policy, the host instant within its credit window; the idle steps
 that build the search index after the 256 KB stage, p50/p99/slowest of the indexing steps and
-of the checkpoints apart; and, for the end-to-end flood, how often and by how much the client
+of the checkpoints apart, and the first checkpoint, of what the stage's commits left in the
+write-ahead log (the frames and its time); and, for the end-to-end flood, how often and by how much the client
 saw the run grow, the chunk files kept, and the daemon log's warnings (among them the store
 thread's report of commits slower than 100 ms, with their time split into preparing, flushing,
 and committing).
@@ -84,7 +85,8 @@ The test also fails on the functional parts of Scenario H and §10.3: the flood 
 (surface budget 500 MB), its surface holds at most 500 MB of chunk files afterwards, and the
 daemon's working set grows by less than 128 MiB. It prints `TARGET met / NOT met` for ≥ 50 MB/s,
 for the live cell's p95 within twice its idle p95, and for the slowest idle step of indexing
-within 25 ms; those are reported, not gated.
+within 25 ms (with the slowest checkpoint and the first after the store stage's commits beside
+it); those are reported, not gated.
 
 Not measured: the GUI's part of M-02/M-03 under the flood (the M-02/M-03 desktop driver of M1-11
 would have to type while this runs), and "search finds a line near the end" (M2-05).

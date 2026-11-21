@@ -46,8 +46,9 @@ pub(crate) const WAL_AUTOCHECKPOINT: u32 = 256;
 ///   ([`Store::checkpoint_if_due`]), but not while a session prints: then this bounds the log,
 ///   and with it the first idle checkpoint after the output stops, which a job may wait for. A
 ///   checkpoint's cost grows with the pages it copies: logs of 730–990 frames took 0.1–0.55 s on
-///   the reference builder (M2-14). A step of indexing starts below 32 frames and writes fewer
-///   than the 224 to this threshold, so it contains no checkpoint (`search_tests` checks it).
+///   the reference builder (`docs/progress/bench.md`). A step of indexing starts below 32 frames
+///   and writes fewer than the 224 to this threshold, so it contains no checkpoint
+///   (`search_tests` checks it).
 ///
 ///
 /// A database whose schema version is above `supported` is refused with
