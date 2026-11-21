@@ -139,6 +139,38 @@ Window part, desktop run 20261121-152535-cd58 at `c0df6a0` (`the_flood_on_a_desk
 
 Screenshots: `h-1-flood-running`, `h-2-flood-done`, `h-3-collapsed`, `h-4-search`.
 
+### The window under a flood again (M2-15)
+
+**The 2 MB/s above was a debug build.** Run 152535-cd58 built `console`, `consoled` and
+`console-host` in the `test` profile (its log: "Finished `test` profile [unoptimized +
+debuginfo]"); the headless 38.0 MB/s is the `bench` profile. The two are not comparable, and
+nothing showed that a subscribed window costs ingestion 19×.
+
+**A client never slows ingestion, measured headless.** `crates/console-client/tests/flood.rs`
+(feature `flood`) floods 1 GB against a fresh daemon per phase, with headless phases first,
+between, and last. `window` is a stand-in for a pane on `console-client` and
+`console-document-view`: the document followed, the running run's live screen subscribed, a
+frame every 16.7 ms whose fetches go one at a time to a request thread, as `console-ui` does;
+`fetch-only` and `screens-only` split it; `unread` subscribes and never reads.
+
+LINUX_TABLE
+
+On the Windows reference builder (c7i.2xlarge, `bench`, run 20261121-162059-dc77, before the
+fetch change below) the disk decided every rate: commits waited 0.1 to 5.6 s for their chunk
+files in every phase, headless included (the volume restored lazily from its image, M2-14), so
+headless itself gave 28.0 and 11.6 MB/s and the window 20.7 (fetch-only 34.1). The daemon's CPU
+for the whole flood: 13.0 s headless, 14.5 s with the window. The window's daemon working set
+peaked at 91 MiB (the 64 MB chunk cache its fetches fill, spec §10.3) against 25 MiB headless;
+the never-reading client's at 19 MiB.
+
+What the window does less per frame now (spec §8.2): a collapsed output fetches its head and
+tail only when they are in the window (a pane at the end of a flood no longer fetches its head
+again each time retention moves it); an output stretch's accessibility text is built again only
+when its text changes (it was every frame); a live screen's updates go only to the panes that
+watch its run (the other notebook was notified up to 250 times a second).
+
+WINDOW_TABLE
+
 ## Metrics against targets
 
 | Metric | Target | Measured | Status |
