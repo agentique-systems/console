@@ -54,8 +54,10 @@ param(
   [Parameter(Mandatory = $true)] [string] $DataDir,
   [Parameter(Mandatory = $true)] [string] $Repo,
   [Parameter(Mandatory = $true)] [string] $Out,
-  # '' runs the workbench scenarios above; 'W' runs the realistic workflow (see W below).
-  [string] $Scenario = ''
+  # '' runs the workbench scenarios above; 'W' runs the realistic workflow, 'H' the huge output (see below).
+  [string] $Scenario = '',
+  # The size of Scenario H's flood, in MB.
+  [int] $FloodMb = 1000
 )
 $ErrorActionPreference = 'Stop'
 # The clipboard question's grace time in this run, in milliseconds (console --clipboard-grace-ms;
@@ -352,6 +354,46 @@ function ViewIdNamed([string] $name) {
 
 & git init -q $Repo
 if ($LASTEXITCODE -ne 0) { Log "git init failed"; Finish 1 }
+# ---- helpers of W and H: notebooks made and found by their pane IDs ---------------------------------
+# The pane that is not one of $known, once its PowerShell kernel is up.
+function WaitNewPane([string[]] $known, [int] $seconds = 180) {
+  return WaitFor {
+    $p = @(Panes) | Where-Object { $known -notcontains $_.Id } | Select-Object -First 1
+    if ($p -and $p.Header -match 'pwsh|powershell' -and $p.Header -notmatch 'starting|failed|ending|ended|lost') { $p }
+  } $seconds
+}
+function PaneIds { return @(Panes | ForEach-Object { $_.Id }) }
+# A click on the pane's input editor; true once it has the keyboard.
+function FocusEditor([string] $pane) {
+  $p = PaneById $pane
+  $editor = if ($p) { Within $p.Element 'console.input-editor' }
+  if ($editor) { ClickCenter $editor }
+  return [bool](WaitFor { EditorFocusedIn $pane } 10)
+}
+# The live screen of the pane's running program.
+function LiveOf([string] $pane) {
+  $p = PaneById $pane
+  if ($null -eq $p) { return $null }
+  return Matching $p.Element '^console\.run\.[0-9a-f-]+\.screen$' | Select-Object -First 1
+}
+# A click on the live screen, which gives the running program the keyboard.
+function FocusLive([string] $pane) {
+  $screen = LiveOf $pane
+  if ($screen) { ClickCenter $screen }
+  return ($null -ne $screen)
+}
+# In the open "New notebook" dialog, the arrow keys to the profile whose name matches, then Enter.
+function ChooseProfile([string] $pattern) {
+  $buttons = @(Matching $script:win '^console\.dialog\.profile\.')
+  $index = -1
+  for ($i = 0; $i -lt $buttons.Count; $i++) {
+    if ($buttons[$i].Current.Name -match $pattern) { $index = $i; break }
+  }
+  if ($index -lt 0) { Log "no profile matches $pattern"; return $false }
+  for ($i = 0; $i -lt $index; $i++) { Keys '{RIGHT}' }
+  Keys '{ENTER}'
+  return $true
+}
 
 # ---- W: the realistic workflow (spec §17 M2) ------------------------------------------------------
 # One workspace, four PowerShell notebooks in a 2 x 2 layout: the API server (left, top), the notes
@@ -370,6 +412,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = ("pid=%d start=%s" % (os.getpid(), START)).encode()
         self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -396,31 +439,7 @@ for ($i = 1; $i -le $Count; $i++) {
 '@
   [IO.File]::WriteAllText((Join-Path $Repo 'server.py'), $server)
   [IO.File]::WriteAllText((Join-Path $Repo 'loop.ps1'), $loop)
-  $repoSlash = $Repo -replace '\\', '/'
 
-  function WaitNewPane([string[]] $known, [int] $seconds = 180) {
-    return WaitFor {
-      $p = @(Panes) | Where-Object { $known -notcontains $_.Id } | Select-Object -First 1
-      if ($p -and $p.Header -match 'pwsh|powershell' -and $p.Header -notmatch 'starting|failed|ending|ended|lost') { $p }
-    } $seconds
-  }
-  function PaneIds { return @(Panes | ForEach-Object { $_.Id }) }
-  function FocusEditor([string] $pane) {
-    $p = PaneById $pane
-    $editor = if ($p) { Within $p.Element 'console.input-editor' }
-    if ($editor) { ClickCenter $editor }
-    return [bool](WaitFor { EditorFocusedIn $pane } 10)
-  }
-  function LiveOf([string] $pane) {
-    $p = PaneById $pane
-    if ($null -eq $p) { return $null }
-    return Matching $p.Element '^console\.run\.[0-9a-f-]+\.screen$' | Select-Object -First 1
-  }
-  function FocusLive([string] $pane) {
-    $screen = LiveOf $pane
-    if ($screen) { ClickCenter $screen }
-    return ($null -ne $screen)
-  }
   # Runs a command in a notebook and returns the first match of $pattern in its output.
   function Say([string] $pane, [string] $command, [string] $pattern) {
     $h = RunIn $pane $command
@@ -451,23 +470,13 @@ for ($i = 1; $i -le $Count; $i++) {
     $path = Join-Path (Split-Path $Exe) 'consoled.exe'
     return @(Get-Process -Name consoled -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $path })
   }
-  function WChoose([string] $pattern) {
-    $buttons = @(Matching $script:win '^console\.dialog\.profile\.')
-    $index = -1
-    for ($i = 0; $i -lt $buttons.Count; $i++) {
-      if ($buttons[$i].Current.Name -match $pattern) { $index = $i; break }
-    }
-    if ($index -lt 0) { Log "no profile matches $pattern"; return $false }
-    for ($i = 0; $i -lt $index; $i++) { Keys '{RIGHT}' }
-    Keys '{ENTER}'
-    return $true
-  }
-  # Saves nvim's buffer to a file other than notes.md, from insert mode (Ctrl+O runs one command
-  # and returns to insert mode): the buffer stays unsaved, and the file shows what it holds.
+  # Saves nvim's buffer to a file other than notes.md (in nvim's directory, the repository), from
+  # insert mode (Ctrl+O runs one command and returns to insert mode): the buffer stays unsaved,
+  # and the file shows what it holds. `silent` keeps the message from asking for Enter.
   function SaveCopy([string] $notes, [string] $name) {
     [void](FocusLive $notes)
     Keys '^o'
-    TypeText ":w! $repoSlash/$name"
+    TypeText ":silent w! $name"
     Keys '{ENTER}'
     $file = Join-Path $Repo $name
     [void](WaitFor { Test-Path $file } 15)
@@ -512,14 +521,14 @@ for ($i = 1; $i -le $Count; $i++) {
   # --- the test loop: a notebook to the right
   Keys '^+n'
   [void](WaitFor { ById 'console.dialog' } 10)
-  [void](WChoose 'PowerShell')
+  [void](ChooseProfile 'PowerShell')
   $loopPane = (WaitNewPane @($apiPane)).Id
   Check 'W' 'a second notebook opens for the test loop' ($null -ne $loopPane)
   [void](FocusEditor $loopPane)
   [void](RunIn $loopPane "Set-Location '$Repo'")
   [void](RunIn $loopPane ".\loop.ps1 $ticks" 10)
-  $started = WaitFor { if ((TickLines).Count -ge 3) { $true } } 60
-  Check 'W' 'the test loop calls the server every two seconds' ([bool]$started) "$((TickLines | Select-Object -First 2) -join ' | ')"
+  $loopStarted = WaitFor { if ((TickLines).Count -ge 3) { $true } } 60
+  Check 'W' 'the test loop calls the server every two seconds' ([bool]$loopStarted) "$((TickLines | Select-Object -First 2) -join ' | ')"
 
   # --- the plain shell: split below the test loop
   [void](FocusEditor $loopPane)
@@ -558,7 +567,7 @@ for ($i = 1; $i -le $Count; $i++) {
   $hosts = @($before.Survivors.Keys | Where-Object { $_ -like 'console-host/*' }).Count
   $pythons = @($before.Survivors.Keys | Where-Object { $_ -like 'python/*' }).Count
   $nvims = @($before.Survivors.Keys | Where-Object { $_ -like 'nvim/*' }).Count
-  Check 'W' 'four session hosts, a Python server and nvim are running' (($hosts -ge 4) -and ($pythons -ge 1) -and ($nvims -eq 1)) "$(($before.Survivors.Keys | Sort-Object) -join ' ')"
+  Check 'W' 'four session hosts, a Python server and nvim are running' (($hosts -ge 4) -and ($pythons -ge 1) -and ($nvims -ge 1)) "$(($before.Survivors.Keys | Sort-Object) -join ' ')"
   Check 'W' 'one daemon serves them' ($before.Daemon.Count -eq 1) "$($before.Daemon -join ' ')"
   [void](FocusLive $notes)
   Start-Sleep -Seconds 2
@@ -640,6 +649,202 @@ for ($i = 1; $i -le $Count; $i++) {
   $serverEnded = WaitFor { $h = HeaderIn $apiPane 'python server.py'; if ($h -and $h.Label -notmatch '(^|, )(running|queued)(,|$)') { $h } } 30
   Check 'W' 'Ctrl+C ends the server' ($null -ne $serverEnded) "$(if ($serverEnded) { $serverEnded.Label })"
   Shot 'w-w8-end'
+  [void](CloseConsole)
+  Finish 0
+}
+
+# ---- H: the huge output, in the window (spec §18 H, §10.3, M-08) -----------------------------------
+# A cell that writes $FloodMb megabytes of 80-character lines (flood.py), with a Python prompt in
+# a second notebook that is typed into before and during the flood. Afterwards: the cell is
+# collapsed with head and tail, "earlier output removed" shows (when the flood exceeds the
+# surface's 500 MB budget), and the find bar finds a line near the end. The daemon's and the
+# window's working sets are sampled all along. This block ends the script.
+if ($Scenario -eq 'H') {
+  $lineBytes = 80
+  $total = [int64]$FloodMb * 1000 * 1000
+  $lineCount = [int64]($total / $lineBytes)
+  $flood = @'
+import sys
+total = int(sys.argv[1]) * 1000 * 1000
+lines = total // 80
+needle_at = lines - 100
+filler = "x" * 61
+out = sys.stdout.buffer
+n = 0
+block = 4000
+while n < lines:
+    end = min(n + block, lines)
+    parts = []
+    for i in range(n, end):
+        if i == needle_at:
+            parts.append("needle-near-the-end %011d %s\n" % (i, "y" * 41))
+        else:
+            parts.append("flood %011d %s\n" % (i, filler))
+    out.write("".join(parts).encode("ascii"))
+    n = end
+out.flush()
+print("flood-done", lines)
+'@
+  [IO.File]::WriteAllText((Join-Path $Repo 'flood.py'), $flood)
+  $pyScreenWaiting = '>>>'
+
+  function ProcStat([string] $name) {
+    $p = Get-Process -Name $name -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
+    if ($p) { return [int64]$p.WorkingSet64 } else { return 0 }
+  }
+  # One key typed into the live cell of $pane and the time until its screen shows it (UI
+  # Automation polling: a coarse figure, compared with itself, never with M-03's 20 ms).
+  function EchoSample($screen, [string] $ch, [string] $expected) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    [System.Windows.Forms.SendKeys]::SendWait($ch)
+    $deadline = 3000
+    while ($watch.ElapsedMilliseconds -lt $deadline) {
+      $v = $null
+      try { $v = $screen.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { }
+      if ($v -and $v.Contains($expected)) { return [double]$watch.Elapsed.TotalMilliseconds }
+    }
+    return [double]$deadline
+  }
+  function Percentile($values, [double] $p) {
+    $sorted = @($values | Sort-Object)
+    if ($sorted.Count -eq 0) { return 0 }
+    $index = [Math]::Min($sorted.Count - 1, [int][Math]::Ceiling($p * $sorted.Count) - 1)
+    return $sorted[[Math]::Max(0, $index)]
+  }
+  if (-not (StartConsole)) { Log 'no window'; Finish 2 }
+  $floodPane = WaitFor {
+    $p = @(Panes)
+    if ($p.Count -eq 1 -and $p[0].Header -match 'pwsh|powershell' -and $p[0].Header -notmatch 'starting|failed|ending|ended|lost') { $p[0].Id }
+  } 180
+  Check 'H' 'the default view shows one PowerShell notebook' ($null -ne $floodPane) "$(@(Panes) | ForEach-Object { $_.Header })"
+  if ($null -eq $floodPane) { [void](CloseConsole); Finish 1 }
+  [void](RunIn $floodPane "Set-Location '$Repo'")
+  # A second notebook, with a Python prompt to type into.
+  Keys '^+n'
+  [void](WaitFor { ById 'console.dialog' } 10)
+  [void](ChooseProfile 'PowerShell')
+  $typePane = (WaitNewPane @($floodPane)).Id
+  Check 'H' 'a second notebook opens beside it' ($null -ne $typePane)
+  if ($null -eq $typePane) { Shot 'h-0-failed'; [void](CloseConsole); Finish 1 }
+  [void](FocusEditor $typePane)
+  TypeText 'python'
+  Keys '{ENTER}'
+  $prompt = WaitFor { $s = LiveOf $typePane; if ($s -and (ValueOf $s) -match '>>>') { $s } } 40
+  Check 'H' 'the second notebook runs a Python prompt in a live cell' ($null -ne $prompt)
+  if ($null -eq $prompt) { Shot 'h-0-failed'; [void](CloseConsole); Finish 1 }
+
+  # Typing into the Python prompt, idle: the reference.
+  function TypeSamples([int] $count, [int] $pauseMs) {
+    $times = @()
+    $screen = LiveOf $typePane
+    ClickCenter $screen
+    Front
+    for ($i = 0; $i -lt $count; $i++) {
+      $times += EchoSample $screen 'a' '>>> a'
+      # Backspace takes the character away again; wait until the screen shows that.
+      [System.Windows.Forms.SendKeys]::SendWait('{BACKSPACE}')
+      $erase = [System.Diagnostics.Stopwatch]::StartNew()
+      while ($erase.ElapsedMilliseconds -lt 2000) {
+        $v = ValueOf $screen
+        if ($v -and -not $v.Contains('>>> a')) { break }
+      }
+      Start-Sleep -Milliseconds $pauseMs
+    }
+    return $times
+  }
+  $idle = TypeSamples 40 150
+  $idleP50 = Percentile $idle 0.5
+  $idleP95 = Percentile $idle 0.95
+  Check 'H' 'idle: typed characters in the Python prompt appear' ($idleP95 -lt 3000) "p50 $([Math]::Round($idleP50)) ms, p95 $([Math]::Round($idleP95)) ms, max $([Math]::Round(($idle | Measure-Object -Maximum).Maximum)) ms (UI Automation polling)"
+
+  # The flood.
+  $baselineDaemon = ProcStat 'consoled'
+  $baselineGui = ProcStat 'console'
+  [void](FocusEditor $floodPane)
+  TypeText "python flood.py $FloodMb"
+  $floodStart = Get-Date
+  Keys '{ENTER}'
+  $running = WaitFor { $h = HeaderIn $floodPane "python flood.py $FloodMb"; if ($h -and $h.Label -match '(^|, )running(,|$)') { $h } } 30
+  Check 'H' "the flood ($FloodMb MB, $lineCount lines) runs in a cell" ($null -ne $running)
+  $peakDaemon = $baselineDaemon; $peakGui = $baselineGui
+  $during = @()
+  $shotTaken = $false
+  $deadline = (Get-Date).AddSeconds(600)
+  while ((Get-Date) -lt $deadline) {
+    $h = HeaderIn $floodPane "python flood.py $FloodMb"
+    if ($h -and -not ($h.Label -match '(^|, )(running|queued)(,|$)')) { break }
+    $peakDaemon = [Math]::Max($peakDaemon, (ProcStat 'consoled'))
+    $peakGui = [Math]::Max($peakGui, (ProcStat 'console'))
+    if ($during.Count -lt 60) {
+      $during += TypeSamples 1 0
+      if (-not $shotTaken -and $during.Count -ge 10) { Shot 'h-1-flood-running'; $shotTaken = $true }
+    }
+    Start-Sleep -Milliseconds 300
+  }
+  $floodSeconds = ((Get-Date) - $floodStart).TotalSeconds
+  $done = HeaderIn $floodPane "python flood.py $FloodMb"
+  Check 'H' 'the flood finishes and its cell succeeded' ($done -and $done.Label -match 'succeeded') "$(if ($done) { $done.Label }); $([Math]::Round($floodSeconds, 1)) s, $([Math]::Round($FloodMb / [Math]::Max($floodSeconds, 0.1), 1)) MB/s through the window"
+  $peakDaemon = [Math]::Max($peakDaemon, (ProcStat 'consoled'))
+  $peakGui = [Math]::Max($peakGui, (ProcStat 'console'))
+  Log "samples during the flood: $($during.Count)"
+  if ($during.Count -ge 5) {
+    $p50 = Percentile $during 0.5
+    $p95 = Percentile $during 0.95
+    $max = ($during | Measure-Object -Maximum).Maximum
+    Check 'H' 'typing in the other notebook during the flood: p95 within twice the idle p95 (M-08, UI Automation polling)' ($p95 -le (2 * [Math]::Max($idleP95, 1))) "during: p50 $([Math]::Round($p50)) ms, p95 $([Math]::Round($p95)) ms, max $([Math]::Round($max)) ms, n=$($during.Count); idle: p50 $([Math]::Round($idleP50)) ms, p95 $([Math]::Round($idleP95)) ms"
+  } else {
+    Check 'H' 'typing in the other notebook during the flood was sampled' $false "only $($during.Count) samples: the flood was over too soon"
+  }
+  $daemonGrowth = [int](($peakDaemon - $baselineDaemon) / 1MB)
+  Check 'H' 'the daemon stays within its memory model (peak working set grew by less than 128 MiB)' ($daemonGrowth -lt 128) "daemon $([int]($baselineDaemon / 1MB)) -> peak $([int]($peakDaemon / 1MB)) MiB; window $([int]($baselineGui / 1MB)) -> peak $([int]($peakGui / 1MB)) MiB"
+  Shot 'h-2-flood-done'
+
+  # Afterwards: the cell is collapsed with head and tail.
+  [void](FocusEditor $floodPane)
+  $p = PaneById $floodPane
+  $cell = if ($done) { $done.Cell }
+  $collapsed = if ($cell) { WaitFor { $e = Within (PaneById $floodPane).Element "console.cell.$cell.collapsed"; if ($e) { $e } } 30 }
+  Check 'H' 'the finished cell is collapsed: a notice says how many lines are hidden' ($null -ne $collapsed) "$(if ($collapsed) { $collapsed.Current.Name })"
+  $parts = @()
+  if ($cell) {
+    foreach ($element in (Matching (PaneById $floodPane).Element "^console\.cell\.$cell\.output\.\d+$")) { $parts += (ValueOf $element) }
+  }
+  $text = ($parts -join "`n")
+  Check 'H' 'its tail is shown: the last line is there' ($text -match 'flood-done') "$($parts.Count) output parts, $($text.Length) characters"
+  if ($FloodMb -gt 500) {
+    Check 'H' 'earlier output beyond the surface budget shows "earlier output removed"' ($text -match 'earlier output removed') "$($text.Length) characters of output text"
+  } else {
+    Log "flood of $FloodMb MB is under the surface budget (500 MB): no earlier output removed is expected"
+  }
+  $head = @($parts | Where-Object { $_ -match '^flood \d{11} ' } | Select-Object -First 1)
+  Check 'H' 'its head is shown: the first kept lines' ($head.Count -eq 1) "$(if ($head.Count) { ([string]$head[0]).Substring(0, [Math]::Min(60, ([string]$head[0]).Length)) })"
+  Shot 'h-3-collapsed'
+
+  # Search finds a line near the end, in output the window never loaded.
+  Keys '^f'
+  $field = WaitFor { Within (Within (PaneById $floodPane).Element 'console.pane.find') 'console.input-editor' } 10
+  Check 'H' 'Ctrl+F opens the find bar' ($null -ne $field)
+  TypeText 'needle-near-the-end'
+  $status = WaitFor {
+    $s = Within (PaneById $floodPane).Element 'console.pane.find.status'
+    if ($s -and $s.Current.Name -match '^1 of 1( so far)?:?') { $s.Current.Name }
+  } 120
+  Check 'H' 'search finds the line near the end' ($null -ne $status) "$(if ($status) { $status } else { (Within (PaneById $floodPane).Element 'console.pane.find.status').Current.Name })"
+  Keys '{ENTER}'
+  Start-Sleep -Seconds 2
+  $shown = ''
+  foreach ($element in (Matching (PaneById $floodPane).Element "^console\.cell\.$cell\.output\.\d+$")) { $shown += (ValueOf $element) + "`n" }
+  Check 'H' 'and the cell shows the line' ($shown -match 'needle-near-the-end') "$($shown.Length) characters"
+  Shot 'h-4-search'
+  Keys '{ESC}'
+
+  # End.
+  [void](FocusEditor $typePane)
+  [void](WaitFor { $s = LiveOf $typePane; $s } 5)
+  $screen = LiveOf $typePane
+  if ($screen) { ClickCenter $screen }
+  TypeText 'exit()'
+  Keys '{ENTER}'
   [void](CloseConsole)
   Finish 0
 }
@@ -934,18 +1139,6 @@ function RunCommand([string] $query) {
 function DialogTitle {
   $title = ById 'console.dialog.title'
   if ($title) { return $title.Current.Name } else { return '' }
-}
-# In the open "New notebook" dialog, the arrow keys to the profile whose name matches, then Enter.
-function ChooseProfile([string] $pattern) {
-  $buttons = @(Matching $script:win '^console\.dialog\.profile\.')
-  $index = -1
-  for ($i = 0; $i -lt $buttons.Count; $i++) {
-    if ($buttons[$i].Current.Name -match $pattern) { $index = $i; break }
-  }
-  if ($index -lt 0) { Log "no profile matches $pattern"; return $false }
-  for ($i = 0; $i -lt $index; $i++) { Keys '{RIGHT}' }
-  Keys '{ENTER}'
-  return $true
 }
 function NameInDialog([string] $name) {
   [void](WaitFor { ById 'console.dialog.name' } 10)

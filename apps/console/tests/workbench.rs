@@ -22,6 +22,8 @@
 //! The second test, `the_workflow_on_a_desktop`, is Scenario W: the realistic workflow of spec
 //! §17 M2 (an API server, a test loop, a plain shell, and notes in four notebooks) across a
 //! close and reopen of the window and a kill of the daemon (`tests/workbench.ps1 -Scenario W`).
+//! The third, `the_flood_on_a_desktop`, is the window's part of Scenario H, the huge output
+//! (`-Scenario H`).
 //!
 //! # Where it runs
 //!
@@ -48,6 +50,15 @@ fn the_workbench_on_a_desktop() {
 #[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
 fn the_workflow_on_a_desktop() {
     real::run("W", "m2-10");
+}
+
+/// Scenario H in the window: a flood of `CONSOLE_FLOOD_MB` MB (default 1000), collapse with head
+/// and tail, "earlier output removed", search near the end, typing in another notebook; ignored
+/// unless asked for, see the top of this file.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_flood_on_a_desktop() {
+    real::run("H", "m2-10h");
 }
 
 #[cfg(not(windows))]
@@ -121,6 +132,7 @@ mod real {
             .arg("-Out")
             .arg(&out)
             .args(["-Scenario", scenario])
+            .args(["-FloodMb", &flood_mb()])
             .status();
         // The daemon is asked what it holds before it is stopped: the exclusive kernel of
         // Scenario L kept running (spec §3.10).
@@ -130,6 +142,11 @@ mod real {
         let results = std::fs::read_to_string(out.join("results.json")).unwrap_or_default();
         println!("results ({}):\n{results}", out.display());
         assert!(status.success(), "the workbench scenarios failed: {status}");
+    }
+
+    /// The size of Scenario H's flood in MB: `CONSOLE_FLOOD_MB`, else 1000 (spec §18 H: 1 GB).
+    fn flood_mb() -> String {
+        std::env::var("CONSOLE_FLOOD_MB").unwrap_or_else(|_| "1000".to_owned())
     }
 
     /// `target/criterion/<name>`: where `remote run` collects JSON results from.
