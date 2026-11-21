@@ -74,13 +74,15 @@ or a second restart during a restart stopped the daemon) and M2-13's Git Bash fi
 building. The PC ran short of memory (the human was using it): at most two local watchers, no
 local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
-## Trial build (current): 4 (2026-11-21)
+## Trial build (current): 5 (2026-11-22)
 
-`%LOCALAPPDATA%\console-dev\try\20261121-151300-2248\` (main c0df6a0, release build on its own
-builder, 6 files verified; start and stop lines in its README.txt). New since trial 3: the command
-palette (Ctrl+Shift+P, 53 commands with their keys), `keymap.toml`, full keyboard operation, the
-store's flush thread and bounded upkeep. Trial 3 (`try\20261120-223228-f047`) was tried by the
-human: "a good start; UI improvements later".
+`%LOCALAPPDATA%\console-dev	ry61121-224935-0d66\` (main 950a594, release build on its own
+builder, 6 files verified; start and stop lines in its README.txt). New since trial 4: a huge output
+no longer slows the window (typing in another notebook stays responsive during a 1 GB flood); find
+starts where you are and searches back from the end of a followed output; Ctrl+Home / Ctrl+End go
+to the start / end of a cell (again: the previous / next cell); "Go to the start/end of the
+notebook" in the palette; a finished long cell shows its end; the find bar fits narrow panes;
+faster ingestion (the session host's output path). Trial 4: `try61121-151300-2248`.
 
 ## M1 planned (2026-11-19)
 
