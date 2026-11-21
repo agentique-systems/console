@@ -245,6 +245,8 @@ fn flood() -> anyhow::Result<()> {
         sent as f64 / MB,
         sent as f64 / 1e3 / commits.max(1) as f64
     );
+    let handles = stage_flush_handle().context("stage flush handle")?;
+    println!("MEASURE a write while another handle of its file is flushed: {handles}");
     // Each store stage stops after `STORE_STAGE_LIMIT`, so the flood starts in time however
     // slow a new builder's disk is for a while.
     let e2e = end_to_end().context("end to end")?;
@@ -894,6 +896,64 @@ fn search_index(store: &mut Store) -> anyhow::Result<(String, IdleSteps)> {
             after_commits_frames: left,
         },
     ))
+}
+
+/// Rounds of [`stage_flush_handle`] per kind of handle.
+const FLUSH_HANDLE_ROUNDS: usize = 12;
+
+/// How long a write through a chunk file's writing handle takes while the file is flushed
+/// through a second handle (ADR-114 decision 7: the flush thread flushes while the store thread
+/// writes): the second handle either the first duplicated (`File::try_clone`; on Windows the
+/// same file object, whose synchronous I/O is serialized) or the file opened again, as
+/// `console_store` does. Each round writes 4 MiB, starts its flush on another thread, writes
+/// 64 KiB more meanwhile, and times that write and the flush. Returns p50 and the slowest of
+/// each, per kind.
+fn stage_flush_handle() -> anyhow::Result<String> {
+    let dir = tempfile::Builder::new().prefix("m08-handle").tempdir()?;
+    let block = vec![b'x'; 4 * 1024 * 1024];
+    let more = vec![b'y'; 64 * 1024];
+    let mut report = Vec::new();
+    for reopened in [false, true] {
+        let (mut writes, mut flushes) = (Vec::new(), Vec::new());
+        for round in 0..FLUSH_HANDLE_ROUNDS {
+            let path = dir.path().join(format!("{reopened}-{round}"));
+            let mut file =
+                std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
+            file.write_all(&block)?;
+            let flusher = if reopened {
+                std::fs::OpenOptions::new().write(true).open(&path)?
+            } else {
+                file.try_clone()?
+            };
+            let (started, flushing) = std::sync::mpsc::channel();
+            let flush = std::thread::spawn(move || {
+                let _ = started.send(());
+                let at = Instant::now();
+                flusher.sync_data().map(|()| at.elapsed())
+            });
+            flushing.recv()?;
+            // The flush is under way once its thread runs; a write of 4 MiB takes milliseconds
+            // to flush even on a fast volume.
+            std::thread::sleep(Duration::from_micros(500));
+            let at = Instant::now();
+            file.write_all(&more)?;
+            writes.push(at.elapsed());
+            let flushed = flush.join().map_err(|_| anyhow!("the flush thread panicked"))??;
+            flushes.push(flushed);
+        }
+        writes.sort();
+        flushes.sort();
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        report.push(format!(
+            "{}: the write p50 {:.3} ms, slowest {:.3} ms; the flush p50 {:.1} ms, slowest {:.1} ms",
+            if reopened { "the file opened again" } else { "a duplicated handle" },
+            ms(percentile(&writes, 0.5)),
+            ms(percentile(&writes, 1.0)),
+            ms(percentile(&flushes, 0.5)),
+            ms(percentile(&flushes, 1.0)),
+        ));
+    }
+    Ok(report.join("; "))
 }
 
 /// The store's work for `bytes` of the same lines (or those sent within `STORE_STAGE_LIMIT`)
