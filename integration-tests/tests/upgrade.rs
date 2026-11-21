@@ -23,6 +23,7 @@ use console_client::{Autostart, Client, ClientError};
 use console_domain::completion::CompletionRequest;
 use console_domain::document::{CellKind, Document, SystemNotice};
 use console_domain::env::ExecEnv;
+use console_domain::history::HistoryQuery;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::InputEvent;
 use console_domain::kernel::{
@@ -317,6 +318,15 @@ fn none_lost(document: &Document) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Waits until everything the daemon changed before is in its store. What a client lists comes
+/// from the daemon's memory, and a change is shown before it is stored (ADR-112); a history
+/// query is a read that the store thread runs after every write queued before it. A scenario
+/// that kills the daemon calls this first, so that the next daemon finds what the test saw.
+fn stored(client: &Client) -> anyhow::Result<()> {
+    client.query_history(&HistoryQuery::default(), None, 1).context("a read behind the writes")?;
+    Ok(())
+}
+
 /// Ends a kernel by the user's explicit choice and waits until it has ended.
 fn end_kernel(client: &Client, kernel: KernelSessionId) -> anyhow::Result<KernelSessionInfo> {
     let end = Request::EndKernel(pb::EndKernel { kernel_session: kernel.to_wire() });
@@ -406,6 +416,7 @@ fn scenario_r() -> anyhow::Result<()> {
             runs.push(run);
         }
         let before = wait_ticks(&client, &runs, &[10; KERNELS], "before the crash")?;
+        stored(&client)?;
         drop(client);
 
         // The daemon crashes; the kernels go on without one.
@@ -415,6 +426,7 @@ fn scenario_r() -> anyhow::Result<()> {
         still_running(&client, &kernels, &runs)?;
         let minimum: Vec<u64> = before.iter().map(|count| count + OUTAGE_LINES).collect();
         let after_crash = wait_ticks(&client, &runs, &minimum, "after the crash")?;
+        stored(&client)?;
         drop(client);
 
         // An upgrade: the older daemon is gone while its hosts live, and the next client, of
@@ -511,6 +523,7 @@ fn previous_protocol() -> anyhow::Result<()> {
         let reading = client.submit_command(seeded.document, "read")?.id;
         wait_kernel(&client, info.id, "reading", |s| s == KernelState::Busy(reading))?;
         let before = typed(&client, reading, "before", 1)?;
+        stored(&client)?;
         drop(client);
 
         daemon.kill()?;
@@ -604,6 +617,7 @@ fn ended_host() -> anyhow::Result<()> {
             return Ok(());
         }
         ensure!(ready.state == KernelState::Idle, "{ready:?}");
+        stored(&client)?;
         drop(client);
         daemon.kill()?;
 
@@ -691,6 +705,7 @@ fn unknown_registrations() -> anyhow::Result<()> {
             }
             ensure!(ready.state == KernelState::Idle, "{ready:?}");
         }
+        stored(&client)?;
         drop(client);
         daemon.kill()?;
 
