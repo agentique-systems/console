@@ -17,12 +17,12 @@ m6i/c6i-class (Windows Server 2025, 8 vCPU); desktop builders have a basic displ
 
 | Criterion | Result | Evidence |
 |---|---|---|
-| All P0 requirements pass on Windows | **Not yet complete.** 21 of the 24 P0 rows pass on Windows; F-004 is not Windows; F-019 (its window part) and F-020 are partial until Scenario H runs | P0 checklist below |
+| All P0 requirements pass on Windows | **Not complete.** 21 of the 24 P0 rows pass on Windows; F-004 is not Windows; F-019 (search in the window on a full flood) and F-020 (window under a flood) are partial | P0 checklist below |
 | Scenario L (close a view) | **Met**, headless and in the window | Headless `workbench::closing_a_view_ends_only_the_kernels_the_user_chose` (windows 20261121-122512-9e6b); window: dialog lists PowerShell with Keep running / End, Git Bash "also shown in another view, not affected", Keep running leaves it detached (`1 detached` in the status bar). Desktop 20261121-112938-a2e8, checks L 5/5, shots `l-1-dialog`, `l-2-closed` |
 | Scenario M (restart kernel) | **Met**, headless and in the window | Headless `workbench::a_kernel_restarted_after_exit_starts_in_the_last_directory` (same run); window: `exit`, notebook menu, Restart kernel; a "Kernel restarted" cell, run numbers start at 1, the last working directory, earlier cells kept. M 7/7, shots `m-1-ended`, `m-3-after` |
 | Scenario O (SSH and untrusted output) | **Met** on Linux with a real `sshd`; on Windows for the PowerShell kinds (see caveat) | Linux arm64 20261121-122958-14e9: `bash` and `zsh` `ssh_stays_live_and_untrusted_output_injects_nothing` — the cell stays live until the connection ends and the remote side received exactly `ESC[2;1R` (its own cursor-report request answered) and `bye\n`: the title-setting sequence and the title-report request injected nothing. Windows 20261121-122512-9e6b: PowerShell 7 and Windows PowerShell 5.1 against the builder's OpenSSH `sshd`: live until the connection ends, remote side received `bye\n`. File-based kitty graphics rejected, OSC 52 asks once: M2-08 engine tests (411/411 on both OSes) |
 | Scenario R (engine crash and update) | **Met** | `upgrade::scenario_r_…` windows 20261121-122512-9e6b: `scenario R: tick lines before the crash [49, 49, 49, 49, 49], after it [201, 201, 201, 201, 201], after the upgrade [376, 389, 389, 389, 391]` (five kernels, every cell complete and in order, daemon killed, new daemon, then a newer build adopting the hosts); linux arm64 20261121-122958-14e9: `[50, 50, 50, 50, 50]`, `[204, 205, 204, 204, 204]`, `[358, 358, 358, 358, 357]`. Also in the window: scenario W's daemon kill |
-| Scenario H (huge output) | **NOT RUN — gap.** Waits for M2-14 (not merged). The window driver is written, untested; the daemon side passed in the gates | see "Scenario H" |
+| Scenario H (huge output) | **Partial.** Daemon side passes (memory, retention, daemon-held output, headless live cell); **M-08 38.0 MB/s, not met (host-limited)**; in the window: typing during the flood, search near the end, and head/"removed" rows fail or are unverified | see "Scenario H" (runs 20261121-151300-ea10, 20261121-152535-cd58) |
 | Realistic workflow W | **Met** | Desktop 20261121-114545-37c6 (one test, 0 failed checks): four notebooks, GUI closed and opened, daemon killed and restarted by the window, no process lost; see "Scenario W" |
 
 ## Scenario W — the realistic workflow
@@ -105,8 +105,8 @@ output shown). "Desktop 4" is 20261121-112938-a2e8 at `b587b69`: notebook window
 | F-016 | Lifecycle actions (§3.10) | Scenario L; `workbench::{closing_a_view…, deleting_a_workspace…, a_deleted_surface…, a_view_archived…}`; the §3.10 property test (96 cases) in `consoled` (run 1) | Pass. The kernel manager is P1: "visible in the kernel manager" is shown by the status bar's "1 detached" count (`l-2-closed`) |
 | F-017 | Kernel restart on the same surface | Scenario M (above) | Pass |
 | F-018 | Command palette and full keyboard operation | Window K 35/35 (palette, 53 commands with keys, workspace and view from the palette, notebooks, split, focus, resize, running program entered and left, keymap file; shots `k-1-palette`) | Pass on Windows. macOS keys untested (M4); no key leaves a pass-through program (spec silent) |
-| F-019 | Search in a cell and a surface, including output not loaded | Store and daemon: `hub::search_tests` and `console-store` search tests (run 1; 173/173 on both OSes at `fac8085`, M2-05) | **Partial.** Pass for the daemon; the window's find on a flood is Scenario H: not run |
-| F-020 | Output budgets, pruning, memory model | `console-store` budget tests, `consoled` storage tests (run 1), the headless flood's functional assertions (M2-06, M2-11) | **Partial.** Daemon and store pass; Scenario H (window, 1 GB) and M-08 50 MB/s: not run / not met |
+| F-019 | Search in a cell and a surface, including output not loaded | Store and daemon: `hub::search_tests`, store search tests (run 1; M2-05); window: Ctrl+F on the 1 GB flood (desktop 152535-cd58) | **Partial.** Daemon passes; in the window the search paused with "No match in the last 3 pages" before reaching the needle line near the end |
+| F-020 | Output budgets, pruning, memory model | Store budget tests; headless flood 151300-ea10 (kept 476 MB under 500 MB, daemon 14 to 25 MiB); window flood 152535-cd58 (daemon peak 94 MiB) | **Partial.** Budgets and memory pass; the window under a flood fails typing within 2x idle and its collapsed head and "removed" rows were not verified |
 | F-021 | Daemon autostart, detachment, single instance, idle exit | `scenarios::*` platform contract tests (run 1: sixteen daemons leave one, crashed daemon replaced, detachment from a job with and without breakaway, idle exit, 2,000 connect cycles leak nothing); W (the window starts the daemon again) | Pass |
 | F-022 | SSH and nested shells as live cells | Scenario O (above) | Pass; the injection proof is Linux (Windows' ConPTY swallows input sequences, M2-08) |
 | F-023 | Pinned ConPTY, Job Object containment, named-pipe IPC | Windows jobs run with `CONSOLE_REQUIRE_PINNED_CONPTY=1`: `console-pty`, `console-session`, `console-host` suites and the platform tests (run 1, `windows ci 2727/2727`); every desktop and headless scenario runs through the pinned ConPTY | Pass |
@@ -114,33 +114,30 @@ output shown). "Desktop 4" is 20261121-112938-a2e8 at `b587b69`: notebook window
 
 ## Scenario H — huge output
 
-**NOT RUN: a named gap, not a pass.** Scenario H waits for M2-14, which had not merged when this
-was written (main `9671f4a`: M2-14 review 1 is CHANGES_REQUIRED). What exists:
+Headless flood, Windows c7i.2xlarge reference builder, `bench` profile, run 20261121-151300-ea10 at `c0df6a0` (M2-14 merged): passes the test's functional assertions (12,500,001 lines, oldest 7,265,296 removed while it ran, 476 MB of chunk files kept under the 500 MB surface budget).
 
-- **The window's part is written but has never run.** `the_flood_on_a_desktop`
-  (`apps/console/tests/workbench.{ps1,rs}`, `-Scenario H`, `CONSOLE_FLOOD_MB` default 1000): a
-  second notebook with a Python prompt is typed into idle (the reference) and during a
-  `python flood.py 1000` (12.5 million 80-byte lines, a needle line 100 lines before the end) in
-  the first; the daemon's and the window's working sets are sampled; afterwards the cell must be
-  collapsed with a "N lines hidden" notice, show its tail, show "earlier output removed" (the
-  flood exceeds the 500 MB surface budget), show its head, and Ctrl+F must find the needle
-  ("1 of 1") and show it; `workbench.rs` then reads the flood back from the daemon (all lines
-  counted, needle and closing line present). The typing check is the ratio during/idle p95 of
-  UI-Automation-polled echo times, a coarse figure: the window's M-03 × 2 cannot be read on this
-  display adapter (see M-03 below), so the GUI part checks "stays responsive and within twice its
-  own idle", not 40 ms. Run it with
-  `xtask remote run --os windows --desktop --direct-nextest --prepare "xtask conpty" --wp M2-10 --timeout 60 -- nextest run --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled -p console-host --run-ignored only --no-capture the_flood_on_a_desktop`
-  (a smaller flood: set `CONSOLE_FLOOD_MB` and note that under 500 MB "earlier output removed" is
-  not expected).
-- **The headless flood** (1 GB, M-08, live cell during the flood, memory, collapse is the window's)
-  is `xtask bench --os windows --metric M-08`, or its `remote run` form in
-  `xtask/src/bench.rs` (`flood_args`) on the c7i.2xlarge reference builder, from this worktree
-  (the installed `xtask bench` builds the checkout of the xtask binary, not the caller's).
-  Last measured before M2-14, at `fac8085` (M2-05/M2-11): 38.5 MB/s end to end (target 50, not
-  met), live cell p95 0.38 ms idle / 0.84 ms during the flood (within twice: met), daemon working
-  set 14 → 25 MiB, 12.5 million lines kept at 487 MB under the 500 MB surface budget.
-- **Daemon side of H** (`consoled` search test on a 16 MB flood, store budget tests, the flood
-  test's functional assertions) passed in the gates; not repeated here.
+| Item | Result |
+|---|---|
+| M-08 ingest, end to end | **38.0 MB/s** (quarters 40.2, 41.9, 31.0, 41.1) against 50: **not met, named gap**. Stages: pty 169.9, host 47.5, store 80.1 through the store thread (26.2 with 256 KB commits, 50.6 with 1 MiB). The session host (47.5 MB/s alone; emulator 124, + logical lines 86, + wire encoding 76 MB/s, one thread) is the limit, as M2-14 explained; carried to M3 as a performance package |
+| Memory (§10.3) | daemon 14 MiB before, 25 MiB peak during the flood (met) |
+| Typing in another surface during the flood (headless, no GUI) | live cell p95 0.74 ms during, 0.25 ms idle (ratio 2.96); within M-03 x 2 less one frame (23.3 ms): met |
+| Index steps | slowest idle step 8.94 ms (target 25 ms): met |
+
+No slow-flush distortion in this run (chunk files durable 4.9 ms per commit), so no rerun.
+
+Window part, desktop run 20261121-152535-cd58 at `c0df6a0` (`the_flood_on_a_desktop`, 1000 MB, m6i.2xlarge desktop, software rendering). 6 checks failed; each stands on its own:
+
+| Item | Result |
+|---|---|
+| Flood finishes, cell succeeded | pass, but **489.8 s, about 2 MB/s through the window** (headless: 38). The window, not the daemon, was the limit: the daemon logged only 15 commit warnings of 100–135 ms (not the 150–900 ms lazy-volume pattern), so no rerun. Cause not isolated (software rendering and the driver's UI Automation polling are both in play) |
+| Daemon holds the output | pass: `12500001 lines counted (12500001 written), 987500013 bytes, first kept line 7299641: the needle and the closing line are there` |
+| Memory | pass: daemon 18 to 94 MiB peak (limit I set: under 128 MiB growth), window 62 to 133 MiB |
+| Typing elsewhere during the flood | **FAIL**: p50 330 ms, p95 567 ms (n 60) against idle p50 22 ms, p95 35 ms (UI Automation polling). The window is sluggish under a flood on this display adapter; M-03 x 2 is not met in the window |
+| Collapsed with head and tail | the cell's accessible label says "output collapsed, 5,200,360 lines" and its tail shows `flood-done 12500000` (`h-3-collapsed`); the driver's check for the "N lines hidden" notice and the head **failed**: the pane was at the end of the cell, so those rows were off screen. Head and notice not verified in the window |
+| "Earlier output removed" | **not verified in the window** (the row is at the top of the cell, off screen); the daemon removed 7,299,641 lines |
+| Search finds a line near the end | **FAIL**: after 120 s the find bar said "No match in the last 3 pages" (paused; "Keep searching" would continue) on 5.2 million kept lines (`h-4-search`). The daemon-side search test on a 16 MB flood passes (M2-05); on a full flood the window gives up before the end |
+
+Screenshots: `h-1-flood-running`, `h-2-flood-done`, `h-3-collapsed`, `h-4-search`.
 
 ## Metrics against targets
 
@@ -148,7 +145,7 @@ was written (main `9671f4a`: M2-14 review 1 is CHANGES_REQUIRED). What exists:
 |---|---|---|---|
 | M-05 submit → run started, p95 (PowerShell 7 / Windows PowerShell 5.1 / Git Bash) | ≤ 15 ms | 5.3–6.6 ms end to end (M1-11 numbers 5.71 / 5.79 / 5.24 ms, baselines re-saved from one commit after M2 phase 2, `docs/progress/bench.md`) | Met. The kernel-level `M-05.pwsh` was re-measured (p95 0.40 ms, gate passed against its baseline, run 20261121-125655-2247, built from the lead's checkout `73af240`, which has the same non-GUI code); the end-to-end numbers are not re-measured at this commit |
 | M-03 key → echo in a live cell (Python prompt), p95 | ≤ 20 ms at 60 Hz | p50 46.9 / **p95 63.0** / max 78.5 ms, n = 100 (desktop 20261121-123336-8d18, `bench` profile, at `664dd81`); M-02 in the input editor 46.9 / 63.9 / 78.4 ms | **Inconclusive, as in M1.** Identical to M1-11's 46.9 / 62.5 ms: the number is the basic display adapter's frame floor (≈ 47 ms, steps of ≈ 16 ms; Windows reports 1 Hz), not Console's. The workbench (sidebar, panes) did not move it. A real answer needs a GPU instance (the question for the human, M1 plan decision 5) or an in-process frame-presented timestamp |
-| M-08 output flood | ≥ 50 MB/s; typing elsewhere within M-03 × 2 | **Not measured at this exit** (Scenario H waits for M2-14). Last: 38.5 MB/s, live cell p95 0.84 ms during vs 0.38 ms idle (`fac8085`, before M2-14) | Target not met at last measurement; 50 MB/s is M2-14's goal |
+| M-08 output flood | ≥ 50 MB/s; typing elsewhere within M-03 x 2 | **38.0 MB/s** (151300-ea10); headless live cell p95 0.74 ms during the flood (met); in the window typing p95 567 ms vs 35 ms idle (fail) | Target not met: host-limited (47.5 MB/s alone), per M2-14; named gap |
 
 ## What M2 gives the human
 
@@ -165,8 +162,7 @@ window can be closed and opened, even the engine killed, with all four still run
 
 ## Open points
 
-1. **Scenario H is not run, so F-019's window part, F-020 and M-08 are open**, and M2's exit is
-   not complete until it is (above). M-03 is inconclusive, as in M1.
+1. **M2 exit is NOT fully met.** Gaps: M-08 38.0 of 50 MB/s (host-limited, M2-14; to M3 as a performance package); in the window under a 1 GB flood, typing is slow (p95 567 ms), search stops before the needle line near the end, and the head and "earlier output removed" rows were not verified. M-03 is inconclusive, as in M1.
 2. **Kernel manager (F-034) is P1**; Scenario L's "visible in the kernel manager" is the
    status bar's "N detached" count.
 3. **A finished cell does not scroll to its end.** In W's shot `w-w7-loop-done` the test loop's
@@ -187,3 +183,6 @@ window can be closed and opened, even the engine killed, with all four still run
 Run again in place, history and compare (B), Markdown and runbooks (I), rich results (J), two
 windows (K), WSL2 (P, Q), profile detection, Linux in the gates, fish at Full, the kernel manager
 and notifications (M4), the open points above.
+## Verdict
+
+M2 exit **not met**. All of Scenarios L, M, O, R and the realistic workflow W pass on Windows, and 21 of 24 P0 rows pass. Open: M-08 (host-limited, performance package for M3), and the window's behaviour under a 1 GB flood (typing latency, search to the end of 5 million kept lines, head and removed rows to verify). M-08 is not the only gap.
