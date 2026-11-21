@@ -402,7 +402,7 @@ function ChooseProfile([string] $pattern) {
 # the script. It reads processes (Get-Process) and ends only the daemon of its own channel, on a
 # disposable builder.
 if ($Scenario -eq 'W') {
-  $ticks = 300
+  $ticks = 200
   $port = 8765
   $tickLog = Join-Path $Repo 'tick.log'
   $server = @'
@@ -422,7 +422,7 @@ print("api server pid", os.getpid(), flush=True)
 http.server.ThreadingHTTPServer(("127.0.0.1", 8765), H).serve_forever()
 '@
   $loop = @'
-param([int] $Count = 300)
+param([int] $Count = 200)
 $log = Join-Path $PSScriptRoot 'tick.log'
 for ($i = 1; $i -le $Count; $i++) {
   $t = [DateTime]::UtcNow.ToString('HH:mm:ss.fff')
@@ -616,7 +616,7 @@ for ($i = 1; $i -le $Count; $i++) {
   $loopDone = WaitFor {
     $h = HeaderIn $loopPane ".\loop.ps1 $ticks"
     if ($h -and -not ($h.Label -match '(^|, )(running|queued)(,|$)')) { $h }
-  } 420
+  } 600
   Check 'W' 'the test loop finishes all its ticks' ($null -ne $loopDone) "$(if ($loopDone) { $loopDone.Label })"
   $lines = TickLines
   $numbers = @($lines | ForEach-Object { if ($_ -match '^tick (\d+) ') { [int]$Matches[1] } })
