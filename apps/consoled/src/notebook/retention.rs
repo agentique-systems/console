@@ -133,7 +133,7 @@ mod tests {
             run: None,
             last_input_seq: 0,
         };
-        notebook.host_connected(kernel, &status, console_protocol::host::CURRENT, at(2));
+        notebook.host_connected(kernel, &status, console_protocol::host::V1_2, at(2));
         let run = notebook.live(kernel).raw_run().expect("the run of a Raw kernel");
         let started =
             HostEvent::RunStarted { run, at: Timestamp(3), cwd: None, type_ahead_discarded: 0 };

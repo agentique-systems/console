@@ -13,8 +13,8 @@ use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{AssetId, ItemId, KernelSessionId, RunId};
 use console_domain::input::InputEvent;
 use console_domain::item::{
-    AssetRef, ItemError, ItemState, OutputItem, Provenance, fallback_preview, valid_kind,
-    validate_content,
+    AssetRef, ERROR_ITEM_KIND, ItemError, ItemState, OutputItem, Provenance, fallback_preview,
+    sanitize_error_reason, sanitize_fallback_text, valid_kind, valid_media_type, validate_content,
 };
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::limits::{
@@ -139,7 +139,12 @@ pub fn supports_clipboard(negotiated: ProtocolVersion) -> bool {
 }
 
 /// Whether a connection that negotiated `negotiated` carries CROP items and assets (host 1.3):
-/// the host sends `crop_item` and `crop_asset_part` only there, and holds them otherwise.
+/// the host sends `crop_item` and `crop_asset_part` only there. Below 1.3 nothing a producer
+/// submits enters the reliable sequence (which a daemon below 1.3 could not read, and which
+/// must never wait behind a message it cannot send): while its connection, or with none its
+/// last one, is below 1.3, the host's CROP endpoint answers the producer "unavailable". A host
+/// that holds an unacknowledged CROP message accepts only a `hello_ack` of 1.3 or later, as one
+/// that has fallen back to Raw level accepts only 1.1 (host.md "Versions").
 #[must_use]
 pub fn supports_crop(negotiated: ProtocolVersion) -> bool {
     negotiated >= V1_3
@@ -151,6 +156,11 @@ pub fn supports_crop(negotiated: ProtocolVersion) -> bool {
 pub fn supports_paths(negotiated: ProtocolVersion) -> bool {
     negotiated >= V1_3
 }
+
+/// Most path and link questions the daemon has outstanding on one host connection *(tunable)*:
+/// a client's `translate_path` or `resolve_link` beyond them is answered `BUSY`, so no client
+/// can make a distribution run `wslpath` without bound (spec §10.3).
+pub const MAX_PATH_QUESTIONS: usize = 16;
 
 /// The `clipboard_decision` that tells a host of 1.2 the daemon's verdict: on every connection
 /// of 1.2, when the verdict changes, and after a write dropped for want of a client to ask
@@ -1003,7 +1013,10 @@ impl TryFrom<HostBody> for HostEvent {
             HostBody::KernelHello(hello) => HostEvent::KernelHello {
                 level: kernel_level_from_wire(hello.level)?,
                 cwd: optional_path(hello.cwd)?,
-                wsl: hello.wsl.map(WslIdentity::try_from).transpose()?,
+                // Presentation only, and untrusted: an identity this daemon finds invalid (a
+                // host of another build, other limits) reads as absent, so the reliable hello is
+                // never refused for it.
+                wsl: hello.wsl.and_then(|wsl| WslIdentity::try_from(wsl).ok()),
             },
             HostBody::RunStarted(s) => HostEvent::RunStarted {
                 run: id("run", &s.run)?,
@@ -1363,6 +1376,62 @@ impl CropItem {
         Ok(())
     }
 
+    /// The item as the session host may send it (host.md "Rich output (1.3)": the host encodes
+    /// only valid messages): itself when it passes [`CropItem::validate`]; otherwise an ERROR
+    /// item that keeps its ID, run, time, and producer, with the reason (the error item's own
+    /// when it had a valid one), its fallback text made valid ([`sanitize_fallback_text`]), its
+    /// kind when valid and [`ERROR_ITEM_KIND`] otherwise, and no payload and no assets.
+    #[must_use]
+    pub fn sanitized(&self) -> CropItem {
+        let Err(error) = self.validate() else { return self.clone() };
+        let reason = match &self.state {
+            ItemState::Error(reason) => reason.clone(),
+            ItemState::Ok => error.to_string(),
+        };
+        CropItem {
+            kind: if valid_kind(&self.kind) {
+                self.kind.clone()
+            } else {
+                ERROR_ITEM_KIND.to_owned()
+            },
+            fallback_text: sanitize_fallback_text(&self.fallback_text),
+            payload: String::new(),
+            state: ItemState::Error(sanitize_error_reason(&reason)),
+            assets: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// The item as the daemon attaches it, given the assets it holds (`held`, by ID): itself when
+    /// every asset it names was uploaded by `kernel_session` (the host's own) and is complete,
+    /// with the size and media type the item gives. Otherwise an ERROR item without assets or
+    /// payload: an asset that is missing, incomplete, another session's, or of another size or
+    /// media type is never served for it (host.md "Rich output (1.3)").
+    #[must_use]
+    pub fn with_assets_checked(
+        self,
+        kernel_session: KernelSessionId,
+        held: impl Fn(AssetId) -> Option<UploadedAsset>,
+    ) -> CropItem {
+        let usable = |asset: &AssetRef| {
+            held(asset.id).is_some_and(|up| {
+                up.complete
+                    && up.kernel_session == kernel_session
+                    && up.size == asset.size
+                    && up.media_type == asset.media_type
+            })
+        };
+        if self.assets.iter().all(usable) {
+            return self;
+        }
+        CropItem {
+            payload: String::new(),
+            state: ItemState::Error("an asset of the item is missing or incomplete".into()),
+            assets: Vec::new(),
+            ..self
+        }
+    }
+
     /// The descriptor the daemon keeps of it once attached to `target` (its run, or the
     /// `Output` cell the daemon chose), for `kernel_session`.
     #[must_use]
@@ -1399,17 +1468,20 @@ pub struct CropAssetPart {
     pub data: Vec<u8>,
     /// The asset's whole size: at most [`MAX_ASSET_BYTES`], the same in every part.
     pub size: u64,
+    /// Its media type, the producer's ([`valid_media_type`]), the same in every part.
+    pub media_type: String,
 }
 
 impl CropAssetPart {
     /// Checks the bounds: a part of 1 byte to [`MAX_ASSET_PART_BYTES`] within an asset of at most
-    /// [`MAX_ASSET_BYTES`].
+    /// [`MAX_ASSET_BYTES`], of a valid media type.
     pub fn validate(&self) -> Result<(), ConvertError> {
         let len = u64::try_from(self.data.len()).unwrap_or(u64::MAX);
         let fits = !self.data.is_empty()
             && self.data.len() <= MAX_ASSET_PART_BYTES
             && self.size <= MAX_ASSET_BYTES
-            && self.offset.checked_add(len).is_some_and(|end| end <= self.size);
+            && self.offset.checked_add(len).is_some_and(|end| end <= self.size)
+            && valid_media_type(&self.media_type);
         if fits { Ok(()) } else { Err(ConvertError::OutOfRange("crop_asset_part")) }
     }
 
@@ -1418,6 +1490,21 @@ impl CropAssetPart {
     pub fn completes(&self) -> bool {
         self.offset.saturating_add(u64::try_from(self.data.len()).unwrap_or(u64::MAX)) == self.size
     }
+}
+
+/// What the daemon holds of an asset a session host sent in parts (host 1.3), as
+/// [`CropItem::with_assets_checked`] needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedAsset {
+    /// The kernel session of the host connection its parts came on.
+    pub kernel_session: KernelSessionId,
+    /// Its media type, as its parts gave it.
+    pub media_type: String,
+    /// Its size, as its parts gave it.
+    pub size: u64,
+    /// Every byte has arrived. The daemon drops an asset that is incomplete when an item naming
+    /// it arrives, or when its kernel session ends; `fetch_asset` never serves one.
+    pub complete: bool,
 }
 
 /// A reliable CROP message of the session host (host 1.3): ordered with the run events in the
@@ -1430,31 +1517,85 @@ pub enum CropMessage {
     AssetPart(CropAssetPart),
 }
 
-impl From<&CropMessage> for HostBody {
-    fn from(message: &CropMessage) -> Self {
-        match message {
-            CropMessage::Item(item) => {
-                let (state, error) = item_state_to_wire(&item.state);
-                HostBody::CropItem(pb::CropItem {
-                    id: item.id.to_wire(),
-                    run: optional_id_bytes(item.run),
-                    kind: item.kind.clone(),
-                    schema_version: item.schema_version,
-                    fallback_text: item.fallback_text.clone(),
-                    payload: item.payload.clone(),
-                    state,
-                    error,
-                    assets: item.assets.iter().map(Into::into).collect(),
-                    producer_pid: item.producer_pid,
-                    at_ms: item.at.0,
-                })
+/// The wire form of `item` as it is, valid or not (the encoder sends only [`CropItem::sanitized`]
+/// items).
+fn crop_item_to_wire(item: &CropItem) -> pb::CropItem {
+    let (state, error) = item_state_to_wire(&item.state);
+    pb::CropItem {
+        id: item.id.to_wire(),
+        run: optional_id_bytes(item.run),
+        kind: item.kind.clone(),
+        schema_version: item.schema_version,
+        fallback_text: item.fallback_text.clone(),
+        payload: item.payload.clone(),
+        state,
+        error,
+        assets: item.assets.iter().map(Into::into).collect(),
+        producer_pid: item.producer_pid,
+        at_ms: item.at.0,
+    }
+}
+
+/// The wire form of `part` as it is, valid or not.
+fn crop_asset_part_to_wire(part: &CropAssetPart) -> pb::CropAssetPart {
+    pb::CropAssetPart {
+        asset: part.asset.to_wire(),
+        offset: part.offset,
+        data: part.data.clone(),
+        size: part.size,
+        media_type: part.media_type.clone(),
+    }
+}
+
+/// Encodes a CROP message as the session host sends it: only valid messages. An item is sent
+/// [`CropItem::sanitized`] (an invalid one becomes an ERROR item); an asset part that fails
+/// [`CropAssetPart::validate`] is refused and never sent (its asset stays incomplete, so an
+/// item naming it becomes an ERROR item, [`CropItem::with_assets_checked`]).
+impl TryFrom<&CropMessage> for HostBody {
+    type Error = ConvertError;
+
+    fn try_from(message: &CropMessage) -> Result<Self, ConvertError> {
+        Ok(match message {
+            CropMessage::Item(item) => HostBody::CropItem(crop_item_to_wire(&item.sanitized())),
+            CropMessage::AssetPart(part) => {
+                part.validate()?;
+                HostBody::CropAssetPart(crop_asset_part_to_wire(part))
             }
-            CropMessage::AssetPart(part) => HostBody::CropAssetPart(pb::CropAssetPart {
-                asset: part.asset.to_wire(),
-                offset: part.offset,
-                data: part.data.clone(),
-                size: part.size,
-            }),
+        })
+    }
+}
+
+/// What the daemon does with a reliable CROP message (host 1.3; host.md "Rich output (1.3)"): it
+/// acknowledges every one in its sequence and never ends the connection for one, so no producer
+/// can wedge its session. A message it finds invalid is dropped; so is an item whose run or cell
+/// is gone (resent after a restart) or not of the host's kernel session, which
+/// `console_domain::document::Document::add_item` refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CropReceipt {
+    /// Valid: store the asset part, or attach the item.
+    Store(CropMessage),
+    /// Invalid (a host of another build or limits, or a bug): acknowledge it, drop it, and log
+    /// why without its content.
+    Drop(ConvertError),
+}
+
+impl CropReceipt {
+    /// Reads the body of a reliable CROP message ([`CropMessage::try_from`]).
+    #[must_use]
+    pub fn read(body: HostBody) -> CropReceipt {
+        match CropMessage::try_from(body) {
+            Ok(message) => CropReceipt::Store(message),
+            Err(error) => CropReceipt::Drop(error),
+        }
+    }
+
+    /// When the message's credit returns: once written for one to store, at once for one
+    /// dropped (a new message; a duplicate's is [`host_data_consumption`]'s `Now`).
+    #[must_use]
+    pub fn consumption(&self) -> Consumption {
+        match self {
+            CropReceipt::Store(_) => Consumption::WhenFlushed,
+            CropReceipt::Drop(_) => Consumption::Now,
         }
     }
 }
@@ -1495,6 +1636,7 @@ impl TryFrom<HostBody> for CropMessage {
                     offset: part.offset,
                     data: part.data,
                     size: part.size,
+                    media_type: part.media_type,
                 };
                 part.validate()?;
                 CropMessage::AssetPart(part)
@@ -1521,7 +1663,8 @@ pub enum Resolution<T> {
 }
 
 /// A question for the session host: the path in another environment (host 1.3
-/// `translate_path`).
+/// `translate_path`). The path is absolute ([`EnvPath::check_absolute`]) in both directions, and
+/// the agent passes it to `wslpath` as data (no shell, after `--`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathQuery {
     /// Chosen by the daemon: non-zero and unique per connection.
@@ -1536,6 +1679,7 @@ impl TryFrom<&PathQuery> for pb::TranslatePath {
     type Error = ConvertError;
 
     fn try_from(query: &PathQuery) -> Result<Self, ConvertError> {
+        absolute(&query.path)?;
         Ok(pb::TranslatePath {
             req: query.req,
             path: Some((&query.path).try_into()?),
@@ -1551,12 +1695,20 @@ impl TryFrom<pb::TranslatePath> for PathQuery {
         if query.req == 0 {
             return Err(ConvertError::OutOfRange("req"));
         }
+        let path: EnvPath = query.path.ok_or(ConvertError::Missing("path"))?.try_into()?;
+        absolute(&path)?;
         Ok(PathQuery {
             req: query.req,
-            path: query.path.ok_or(ConvertError::Missing("path"))?.try_into()?,
+            path,
             to: query.to.ok_or(ConvertError::Missing("to"))?.try_into()?,
         })
     }
+}
+
+/// [`EnvPath::check_absolute`] as a conversion error.
+pub(crate) fn absolute(path: &EnvPath) -> Result<(), ConvertError> {
+    path.check_absolute()
+        .map_err(|e| ConvertError::Invalid { field: "path", reason: e.to_string() })
 }
 
 /// A question for the session host: the file a `file:` URI names (host 1.3 `resolve_link`).
@@ -1661,22 +1813,23 @@ pub struct LinkAnswer {
     pub resolution: Resolution<crate::client::ResolvedLink>,
 }
 
+/// Encoded as the host sends it: a found link that is not a local file
+/// ([`crate::client::ResolvedLink::validate`]) is sent as NONE, never as a path a click would
+/// open over the network.
 impl TryFrom<&LinkAnswer> for pb::LinkResolved {
     type Error = ConvertError;
 
     fn try_from(answer: &LinkAnswer) -> Result<Self, ConvertError> {
-        let (path, host_path) = match &answer.resolution {
-            Resolution::Found(link) => {
-                (Some((&link.path).try_into()?), Some((&link.host_path).try_into()?))
-            }
-            Resolution::None | Resolution::Unavailable => (None, None),
+        let (resolution, path, host_path) = match &answer.resolution {
+            Resolution::Found(link) if link.validate().is_ok() => (
+                pb::Resolution::Ok,
+                Some((&link.path).try_into()?),
+                Some((&link.host_path).try_into()?),
+            ),
+            Resolution::Found(_) | Resolution::None => (pb::Resolution::None, None, None),
+            Resolution::Unavailable => (pb::Resolution::Unavailable, None, None),
         };
-        Ok(pb::LinkResolved {
-            req: answer.req,
-            resolution: resolution_to_wire(&answer.resolution),
-            path,
-            host_path,
-        })
+        Ok(pb::LinkResolved { req: answer.req, resolution: resolution as i32, path, host_path })
     }
 }
 

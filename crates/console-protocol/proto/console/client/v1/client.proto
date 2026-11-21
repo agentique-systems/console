@@ -302,10 +302,11 @@ message Profiles {
 //
 // Since 2.3 the scope may be one typed output item (`item`): its whole fallback text (spec §9.1
 // "used for search"), cut into lines at each line feed and into segments of at most 16 KiB like
-// output (console_domain::item::fallback_lines). A match then names the item's cell, and `at`
-// the item's target (its run, or its Output cell) with the line and offset in the fallback text:
-// positions of an item scope are compared only with each other. NOT_FOUND for an unknown item.
-// A client searches the items it holds descriptors of one scope each.
+// output (console_domain::item::fallback_lines). A match then names the item (`item`), the
+// item's cell, and `at` the item's target (its run, or its Output cell) with the line and offset
+// in the fallback text: positions of an item scope are compared only with each other, and a
+// match without `item` is one in output. NOT_FOUND for an unknown item. A client searches the
+// items it holds descriptors of one scope each.
 message Search {
   oneof scope {
     bytes cell = 1;
@@ -338,6 +339,10 @@ message SearchMatch {
   bytes cell = 1;
   SearchPosition at = 2;
   uint32 len = 3;
+  // Since 2.3: in a page of an item scope, that item on every match (its fallback text holds
+  // the match, not the output `at.source` names); empty in a page of a cell or surface scope.
+  // A page whose matches disagree with its scope is invalid (console_protocol::client::search_page).
+  bytes item = 4;
 }
 
 // One page: matches in order, at most 4,096 and one frame. `next` is present while output
@@ -1085,10 +1090,14 @@ message Unsubscribed {
 // automount root), WSL2 → Windows `\\wsl.localhost\<distro>\…`. Between two distributions the
 // path goes through its Windows form. The daemon answers within 2 s (tunable).
 //
-// NOT_FOUND when no live kernel session of the distribution can translate (the agent is per
-// session, spec §6.10); UNSUPPORTED for an invalid path, or one without a form in the target
-// environment; BUSY when the agent did not answer in time. Quoting for the target shell is the
-// client's (spec §13.4 "quoted for its shell").
+// The path is absolute (console_domain::env::EnvPath::check_absolute: drive-absolute, UNC, or
+// `/…` on the host; `/…` in a distribution): a relative or option-like path (`-u`) is
+// UNSUPPORTED and never reaches the agent, which passes the path to `wslpath` as data (no shell,
+// after `--`). NOT_FOUND when no live kernel session of the distribution can translate (the agent
+// is per session, spec §6.10); UNSUPPORTED for an invalid path, or one without a form in the
+// target environment; BUSY when the agent did not answer in time, or when the session host has
+// 16 path and link questions outstanding already (console_protocol::host::MAX_PATH_QUESTIONS).
+// Quoting for the target shell is the client's (spec §13.4 "quoted for its shell").
 message TranslatePath {
   console.common.v1.EnvPath path = 1;
   console.common.v1.ExecEnv to = 2;
@@ -1104,9 +1113,17 @@ message TranslatedPath {
 // action only (spec §12.2 "Links"). The URI is at most 8 KiB without control characters; its
 // host must be empty, `localhost`, or this machine's name (a remote host is UNSUPPORTED: links
 // from nested remote sessions are not local files). For a WSL2 kernel the session host's agent
-// resolves it (within 2 s, tunable; BUSY otherwise). NOT_FOUND for a kernel session the daemon
-// does not hold; UNSUPPORTED for another scheme (a client opens `http`, `https`, `mailto` itself)
-// or an invalid URI.
+// resolves it (within 2 s, tunable; BUSY otherwise, or with 16 questions outstanding). NOT_FOUND
+// for a kernel session the daemon does not hold; UNSUPPORTED for another scheme (a client opens
+// `http`, `https`, `mailto` itself), an invalid URI, or a file that is not on this machine.
+//
+// `host_path` is always a local file (console_domain::env::EnvPath::check_local_file, checked
+// after percent-decoding by the daemon and again by the client, console_protocol::client::
+// ResolvedLink): drive-absolute or `/…`, never a network or device path (`\\server\…`,
+// `//server/…`, mixed separators, `\\?\UNC\…`, `\\.\…`, `\\?\…`), which a click would open over
+// the network. The one exception is `\\wsl.localhost\<distro>\…` (or `\\wsl$\<distro>\…`) of the
+// kernel's own WSL2 distribution. For a host kernel `path` is `host_path`; for a WSL2 kernel
+// `path` is in the kernel's own distribution.
 message ResolveLink {
   bytes kernel_session = 1;
   string uri = 2;
@@ -1115,6 +1132,7 @@ message ResolveLink {
 message ResolvedLink {
   // The path in the kernel's environment.
   console.common.v1.EnvPath path = 1;
-  // Where the host opens it: the same for a host kernel, `\\wsl.localhost\<distro>\…` for WSL2.
+  // Where the host opens it: the same for a host kernel, `\\wsl.localhost\<distro>\…` for WSL2;
+  // always a local file (see `ResolveLink`).
   console.common.v1.EnvPath host_path = 2;
 }

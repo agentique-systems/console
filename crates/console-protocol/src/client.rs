@@ -9,6 +9,7 @@
 //! high-rate requests of [`uses_sequence`] since 2.1, a [`SequencedId`] whose stream the daemon
 //! remembers instead of every request.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -400,6 +401,7 @@ pub fn reply_kind(answer: &Answer) -> Option<Reply> {
 
 /// The protocol version that introduced a stream message: the daemon sends none on a connection
 /// that negotiated an earlier one (`None` for answers, which are not stream messages).
+/// [`stream_message_for`] applies it to every stream message.
 #[must_use]
 pub fn stream_introduced_in(answer: &Answer) -> Option<ProtocolVersion> {
     Some(match answer {
@@ -780,12 +782,19 @@ impl TryFrom<&pb::Search> for SearchRequest {
     }
 }
 
+/// A match in output: without `item` ([`search_results`] adds it for an item scope).
 impl From<&SearchMatch> for pb::SearchMatch {
     fn from(found: &SearchMatch) -> Self {
-        pb::SearchMatch { cell: found.cell.to_wire(), at: Some((&found.at).into()), len: found.len }
+        pb::SearchMatch {
+            cell: found.cell.to_wire(),
+            at: Some((&found.at).into()),
+            len: found.len,
+            item: Vec::new(),
+        }
     }
 }
 
+/// A match without its `item` (2.3): [`search_page`] checks that against the scope asked.
 impl TryFrom<pb::SearchMatch> for SearchMatch {
     type Error = ConvertError;
 
@@ -810,8 +819,48 @@ impl From<&SearchPage> for pb::SearchResults {
     }
 }
 
+/// The page that answers a search of `scope`, as the daemon sends it: in a page of an item scope
+/// every match names the item (`SearchMatch.item`, 2.3), so that a find that merges the matches
+/// of a surface and of its items never takes one in an item's fallback text for one in output at
+/// the same position (client.md "Search").
+#[must_use]
+pub fn search_results(page: &SearchPage, scope: &SearchScope) -> pb::SearchResults {
+    let mut wire = pb::SearchResults::from(page);
+    if let SearchScope::Item(item) = scope {
+        for found in &mut wire.matches {
+            found.item = item.to_wire();
+        }
+    }
+    wire
+}
+
+/// A page from the wire that answers a search of `scope`, checked: every match of an item scope
+/// names that item, no match of another scope names one, and the page is valid as far as it can
+/// be checked without its `after` (`TryFrom<pb::SearchResults>`). A client keeps the item of
+/// each match with it when it merges scopes.
+pub fn search_page(
+    reply: pb::SearchResults,
+    scope: &SearchScope,
+) -> Result<SearchPage, ConvertError> {
+    let expected = match scope {
+        SearchScope::Item(item) => Some(*item),
+        SearchScope::Cell(_) | SearchScope::Surface(_) => None,
+    };
+    for found in &reply.matches {
+        let item: Option<ItemId> = optional_id("item", &found.item)?;
+        if item != expected {
+            return Err(ConvertError::Invalid {
+                field: "search_results",
+                reason: "a match of another scope".into(),
+            });
+        }
+    }
+    SearchPage::try_from(reply)
+}
+
 /// A page of results from the wire, checked as far as it can be without its request
-/// ([`SearchPage::validate`] without `after`); a client checks it against its `after` as well.
+/// ([`SearchPage::validate`] without `after`); a client checks it against its `after` as well,
+/// and against its scope ([`search_page`]).
 impl TryFrom<pb::SearchResults> for SearchPage {
     type Error = ConvertError;
 
@@ -1387,19 +1436,23 @@ impl TryFrom<pb::KernelSessionChanged> for KernelSessionChange {
 /// How long the daemon waits for a session host's answer about a path or a link *(tunable)*.
 pub const PATH_DEADLINE: Duration = Duration::from_secs(2);
 
-/// A `translate_path` request: `path` in environment `to`.
+/// A `translate_path` request: `path` in environment `to`, after checking that the path is
+/// absolute ([`EnvPath::check_absolute`]).
 pub fn translate_path_request(
     path: &EnvPath,
     to: &ExecEnv,
 ) -> Result<pb::TranslatePath, ConvertError> {
+    crate::host::absolute(path)?;
     Ok(pb::TranslatePath { path: Some(path.try_into()?), to: Some(to.into()) })
 }
 
-/// A `translate_path` request from the wire, checked: a valid path and environment.
+/// A `translate_path` request from the wire, checked: a valid, absolute path
+/// ([`EnvPath::check_absolute`]: never a relative or option-like one) and a valid environment.
 pub fn translate_path_query(
     request: &pb::TranslatePath,
 ) -> Result<(EnvPath, ExecEnv), ConvertError> {
-    let path = request.path.clone().ok_or(ConvertError::Missing("path"))?.try_into()?;
+    let path: EnvPath = request.path.clone().ok_or(ConvertError::Missing("path"))?.try_into()?;
+    crate::host::absolute(&path)?;
     let to = request.to.clone().ok_or(ConvertError::Missing("to"))?.try_into()?;
     Ok((path, to))
 }
@@ -1440,14 +1493,54 @@ pub fn resolve_link_query(
 pub struct ResolvedLink {
     /// The path in the kernel's environment.
     pub path: EnvPath,
-    /// The same file as the host opens it: a host path.
+    /// The same file as the host opens it: a local file of this machine
+    /// ([`ResolvedLink::validate`]).
     pub host_path: EnvPath,
 }
 
+impl ResolvedLink {
+    /// Checks what a click on the link would open (spec §12.2 "Links": `file` links of local
+    /// kernels open without confirmation): valid paths; `host_path` a local file of this machine,
+    /// as decoded from the URI ([`EnvPath::check_local_file`]): never a network or device path
+    /// (`\\server\…`, `//server/…`, mixed separators, `\\?\UNC\…`, `\\.\…`, `\\?\…`), and
+    /// `\\wsl.localhost\<distro>\…` or `\\wsl$\<distro>\…` only for the distribution `path` is in;
+    /// for a host path, `host_path` is `path` itself. The daemon, the session host, the
+    /// stand-in, and the client check it alike.
+    pub fn validate(&self) -> Result<(), ConvertError> {
+        let invalid = |reason: String| ConvertError::Invalid { field: "resolved_link", reason };
+        self.path.validate().map_err(|e| invalid(e.to_string()))?;
+        let own = match &self.path {
+            EnvPath::Wsl { distro, .. } => Some(distro.as_str()),
+            EnvPath::Host(_) => None,
+        };
+        self.host_path.check_local_file(own).map_err(|e| invalid(e.to_string()))?;
+        if matches!(self.path, EnvPath::Host(_)) && self.path != self.host_path {
+            return Err(invalid("a host kernel's file is opened where it is".into()));
+        }
+        Ok(())
+    }
+
+    /// [`ResolvedLink::validate`], and `path` in `kernel`, the environment of the kernel session
+    /// that printed the link: what the daemon checks before it answers (an agent's answer for
+    /// another distribution is refused).
+    pub fn check_for(&self, kernel: &ExecEnv) -> Result<(), ConvertError> {
+        self.validate()?;
+        if self.path.exec_env() != *kernel {
+            return Err(ConvertError::Invalid {
+                field: "resolved_link",
+                reason: "a path of another environment".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Checked ([`ResolvedLink::validate`]): a link that is not a local file is never encoded.
 impl TryFrom<&ResolvedLink> for pb::ResolvedLink {
     type Error = ConvertError;
 
     fn try_from(link: &ResolvedLink) -> Result<Self, ConvertError> {
+        link.validate()?;
         Ok(pb::ResolvedLink {
             path: Some((&link.path).try_into()?),
             host_path: Some((&link.host_path).try_into()?),
@@ -1455,21 +1548,17 @@ impl TryFrom<&ResolvedLink> for pb::ResolvedLink {
     }
 }
 
-/// Checked: valid paths, and `host_path` of the host.
+/// Checked ([`ResolvedLink::validate`]), again by the client: defence in depth against a daemon
+/// or host of another build.
 impl TryFrom<pb::ResolvedLink> for ResolvedLink {
     type Error = ConvertError;
 
     fn try_from(link: pb::ResolvedLink) -> Result<Self, ConvertError> {
         let path = link.path.ok_or(ConvertError::Missing("path"))?.try_into()?;
-        let host_path: EnvPath =
-            link.host_path.ok_or(ConvertError::Missing("host_path"))?.try_into()?;
-        if !matches!(host_path, EnvPath::Host(_)) {
-            return Err(ConvertError::Invalid {
-                field: "host_path",
-                reason: "not a path of the host".into(),
-            });
-        }
-        Ok(ResolvedLink { path, host_path })
+        let host_path = link.host_path.ok_or(ConvertError::Missing("host_path"))?.try_into()?;
+        let link = ResolvedLink { path, host_path };
+        link.validate()?;
+        Ok(link)
     }
 }
 
@@ -1513,6 +1602,33 @@ pub fn without_items(delta: &pb::DocumentDelta) -> pb::DocumentDelta {
         !matches!(change.change, Some(Change::ItemAdded(_) | Change::ItemRemoved(_)))
     });
     delta
+}
+
+/// A stream message as a connection that negotiated `negotiated` gets it (client.md "Versions"),
+/// the one place every stream message goes through: `None` for one of a later version
+/// ([`stream_introduced_in`]: the daemon does not send it); for a connection that takes no items
+/// ([`takes_items`]) a delta without its item changes ([`without_items`]) and a snapshot page
+/// without its `items` (a page that held only items reaches it empty, keeping the pages'
+/// numbers); otherwise the message as it is. Answers pass unchanged.
+#[must_use]
+pub fn stream_message_for(
+    message: &Answer,
+    negotiated: ProtocolVersion,
+) -> Option<Cow<'_, Answer>> {
+    if stream_introduced_in(message).is_some_and(|introduced| negotiated < introduced) {
+        return None;
+    }
+    if takes_items(negotiated) {
+        return Some(Cow::Borrowed(message));
+    }
+    Some(match message {
+        Answer::Delta(delta) => Cow::Owned(Answer::Delta(without_items(delta))),
+        Answer::SnapshotPage(page) => Cow::Owned(Answer::SnapshotPage(pb::DocumentSnapshotPage {
+            items: Vec::new(),
+            ..page.clone()
+        })),
+        _ => Cow::Borrowed(message),
+    })
 }
 
 impl TryFrom<&Delta> for pb::DocumentDelta {

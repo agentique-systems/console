@@ -559,7 +559,10 @@ message ItemProvenance {
 // The descriptor of a typed output item, part of document metadata (spec §7.4 kind 1). Its
 // payload and whole fallback text are fetched with `fetch_item`, its assets with `fetch_asset`.
 // Producers submit data; a client chooses a trusted renderer for the kind and never runs
-// anything an item carries (spec §9.1, §12.1).
+// anything an item carries (spec §9.1, §12.1). Bounded (tunable): 256 items per run or Output
+// cell, 1,024 items and 1 MiB of descriptors per document; a newer item removes the oldest first
+// (`item_removed`), those of pinned or bookmarked runs last (console_domain::document::
+// Document::add_item).
 message OutputItem {
   bytes id = 1;
   // A run (the run in progress when it was produced) or an Output cell.
@@ -569,7 +572,7 @@ message OutputItem {
   string kind = 3;
   uint32 schema_version = 4;
   // The start of the fallback text (spec §9.1: required, used for search, export,
-  // accessibility, and kinds a client cannot render): at most 4 KiB, cut at a character
+  // accessibility, and kinds a client cannot render): at most 1 KiB, cut at a character
   // boundary, without control characters other than tab and line feed.
   string fallback_preview = 5;
   // The length of the whole fallback text in bytes; the preview is all of it when equal.

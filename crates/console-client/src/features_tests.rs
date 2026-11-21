@@ -115,8 +115,9 @@ fn status() -> impl Strategy<Value = RunStatus> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Whatever the runs end with, the cells after the first failure or interrupt are left
-    /// without a run and nothing of them ever started, unless the batch continues on failure.
+    /// Whatever the runs end with, the cells after the first interrupt, or the first failure
+    /// unless the batch continues on failure, are left without a run and nothing of them ever
+    /// started.
     #[test]
     fn a_batch_never_runs_past_its_first_failure(
         statuses in proptest::collection::vec(status(), 1..7),
@@ -136,13 +137,13 @@ proptest! {
                 withdrawn.extend(daemon.finish_run(*run, *status).unwrap());
             }
         }
-        let first_stop = statuses
-            .iter()
-            .position(|s| matches!(s, RunStatus::Failed(_) | RunStatus::Interrupted));
-        let ran = match (continue_on_failure, first_stop) {
-            (false, Some(at)) => at + 1,
-            _ => statuses.len(),
-        };
+        // An interrupt stops the batch always, a failure unless it continues on failure.
+        let first_stop = statuses.iter().position(|s| match s {
+            RunStatus::Interrupted => true,
+            RunStatus::Failed(_) => !continue_on_failure,
+            _ => false,
+        });
+        let ran = first_stop.map_or(statuses.len(), |at| at + 1);
         let done = daemon.document();
         for (i, cell) in cells.iter().enumerate() {
             let CellKind::Command(command) = &done.cell(*cell).unwrap().kind else { panic!() };
@@ -151,6 +152,21 @@ proptest! {
         prop_assert!(done.runs().all(|run| run.started_at.is_some()), "no withdrawn run started");
         prop_assert_eq!(withdrawn.len(), statuses.len() - ran);
     }
+}
+
+#[test]
+fn the_users_interrupt_stops_a_batch_that_continues_on_failure() {
+    // Spec §3.6 "continue on failure" is about failures: Ctrl-C (`interrupt_run`, or a Ctrl-C key
+    // that ends the run) still stops the rest, without a `cancel_run` per queued run.
+    let daemon = NotebookDaemon::start("batchint");
+    let client = daemon.connect().unwrap();
+    let document = daemon.document().id();
+    let cells = commands(&daemon, &["false", "sleep 100", "echo after"]);
+    let batch: Vec<(CellId, u64)> = cells.iter().map(|cell| (*cell, 1)).collect();
+    let runs = client.run_cells(document, &batch, true).unwrap();
+    assert!(daemon.finish_run(runs[0], RunStatus::Failed(1)).unwrap().is_empty(), "it goes on");
+    assert_eq!(daemon.finish_run(runs[1], RunStatus::Interrupted).unwrap(), vec![runs[2]]);
+    assert!(daemon.document().run(runs[2]).is_none(), "withdrawn, never started");
 }
 
 #[test]
@@ -240,7 +256,8 @@ fn items_are_fetched_whole_and_their_fallback_text_is_searched() {
     assert_eq!(fetched, bytes);
     let end = client.fetch_asset(asset, bytes.len() as u64, 0).unwrap();
     assert!(end.data.is_empty(), "nothing remains");
-    // A search of the item scope finds its fallback text, not the output's.
+    // A search of the item scope finds its fallback text, not the output's; on the wire each
+    // match names the item, which the client checks against the scope.
     let search = SearchRequest {
         scope: SearchScope::Item(item.id),
         query: SearchQuery { text: "render".into(), ignore_case: false },
@@ -250,6 +267,88 @@ fn items_are_fetched_whole_and_their_fallback_text_is_searched() {
     let page = client.search(&search).unwrap();
     assert_eq!(page.matches.len(), 1);
     assert_eq!((page.matches[0].cell, page.matches[0].at.line), (cell, 2));
+    let pages = SearchRequest {
+        limit: 1,
+        query: SearchQuery { text: "e".into(), ..search.query },
+        ..search
+    };
+    let first = client.search(&pages).unwrap();
+    assert_eq!((first.matches.len(), first.next), (1, Some(first.matches[0].at)), "paged");
+}
+
+#[test]
+fn a_subscriber_of_2_2_gets_documents_without_items() {
+    // Client.md "Versions": items are new arms of a oneof a 2.2 reader cannot skip, so it gets
+    // snapshot pages and deltas without them, every other change intact.
+    use console_platform::ipc::blocking;
+    use console_protocol::client::{V2_2, pb};
+    use console_protocol::common::codec;
+    use console_protocol::common::handshake::{ClientKind, hello};
+    use console_protocol::common::pb::document_change::Change;
+
+    let daemon = NotebookDaemon::start("older");
+    let kernel = daemon.kernel_session();
+    let (cell, run) = (CellId::new(), RunId::new());
+    daemon.change(|d| d.append_command(cell, run, kernel, "show".into(), RunOrigin::User)).unwrap();
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1), None, true, 0)).unwrap();
+    let item = |text: &str| {
+        let item = OutputItem {
+            id: ItemId::new(),
+            target: OutputSource::Run(run),
+            kind: "console.text".into(),
+            schema_version: 1,
+            fallback_preview: text.into(),
+            fallback_bytes: text.len() as u64,
+            state: ItemState::Ok,
+            payload_bytes: 2,
+            assets: Vec::new(),
+            provenance: Provenance { kernel_session: kernel, run: Some(run), producer_pid: None },
+            created_at: Timestamp(2),
+        };
+        let content =
+            ItemContent { item: item.id, payload: "{}".into(), fallback_text: text.into() };
+        (item, content)
+    };
+    let (before, content) = item("before");
+    daemon.add_item(before, content).unwrap();
+
+    let stream = blocking::connect(daemon.channel()).unwrap();
+    let mut writer = blocking::FrameWriter::new(stream.try_clone().unwrap(), codec());
+    let mut reader = blocking::FrameReader::new(stream, codec());
+    let mut send = |request_id: u64, body: crate::Request| {
+        let message = pb::ClientMessage { request_id, operation_id: Vec::new(), body: Some(body) };
+        writer.write(&message).unwrap();
+    };
+    let mut read = || reader.read::<pb::ServerMessage>().unwrap().expect("a frame").body.unwrap();
+    send(1, crate::Request::Hello(hello(ClientKind::Gui, "0.2.0", &[V2_2], &[])));
+    let crate::client::Answer::HelloAck(ack) = read() else { panic!("an acknowledgement") };
+    let negotiated: Option<console_protocol::ProtocolVersion> = ack.negotiated.map(Into::into);
+    assert_eq!(negotiated, Some(V2_2));
+    let document = console_protocol::common::WireId::to_wire(daemon.document().id());
+    let subscribe = pb::SubscribeDocument { document, resume_after: None };
+    send(2, crate::Request::SubscribeDocument(subscribe));
+    assert!(matches!(read(), crate::client::Answer::DocumentSubscribed(_)));
+    loop {
+        let crate::client::Answer::SnapshotPage(page) = read() else { panic!("a page") };
+        assert!(page.items.is_empty(), "a page without items");
+        if !page.more {
+            break;
+        }
+    }
+    let (after, content) = item("after");
+    daemon.add_item(after, content).unwrap();
+    let crate::client::Answer::Delta(delta) = read() else { panic!("a delta") };
+    let changes: Vec<&Change> = delta.changes.iter().filter_map(|c| c.change.as_ref()).collect();
+    assert!(matches!(changes.as_slice(), [Change::RunUpdated(_)]), "the run alone: {changes:?}");
+    // A stream message of 2.3 never reaches it.
+    send(3, crate::Request::SubscribeKernelSessions(pb::SubscribeKernelSessions {}));
+    assert!(matches!(read(), crate::client::Answer::Done(_)));
+    daemon.remove_kernel_session(kernel);
+    send(4, crate::Request::DaemonStatus(pb::DaemonStatus {}));
+    assert!(
+        matches!(read(), crate::client::Answer::DaemonStatus(_)),
+        "no kernel_session_removed first"
+    );
 }
 
 #[test]
@@ -278,6 +377,24 @@ fn a_setting_that_decides_an_open_question_settles_it() {
     assert_eq!(daemon.clipboard_verdict(kernel), ClipboardVerdict::Deny);
     let stale = client.set_workspace_settings(workspace, 0, ClipboardPolicy::Allow);
     assert_eq!(code(stale), Some(ErrorCode::StaleRevision));
+
+    // Back to Ask, the next write asks again; a setting of Allow then delivers the question's
+    // own write to the one writer (here the only client), before the prompt closes.
+    client.set_workspace_settings(workspace, 1, ClipboardPolicy::Ask).unwrap();
+    let question = ClipboardWrite { run: None, clipboard: true, primary: false, text: "q".into() };
+    daemon.clipboard_write(kernel, question.clone());
+    let surface = document.surface();
+    let request = |ask: bool| ClipboardRequest {
+        kernel_session: kernel,
+        surface,
+        write: question.clone(),
+        ask,
+    };
+    assert_eq!(next(&events), StreamMessage::Clipboard(request(true)));
+    client.set_workspace_settings(workspace, 2, ClipboardPolicy::Allow).unwrap();
+    assert_eq!(next(&events), StreamMessage::Clipboard(request(false)), "the question's write");
+    let allowed = ClipboardSettled { kernel_session: kernel, verdict: ClipboardVerdict::Allow };
+    assert_eq!(next(&events), StreamMessage::ClipboardSettled(allowed));
     let other = client.get_workspace_settings(console_domain::ids::WorkspaceId::new());
     assert_eq!(code(other), Some(ErrorCode::NotFound));
 }
@@ -345,8 +462,11 @@ fn paths_and_links_follow_the_stand_ins_rules() {
         back,
         EnvPath::Host(PathBuf::from(r"\\wsl.localhost\Ubuntu\mnt\c\src\app\file.txt"))
     );
-    let relative = EnvPath::Host(PathBuf::from("notes.md"));
-    assert_eq!(code(client.translate_path(&relative, &ubuntu)), Some(ErrorCode::Unsupported));
+    // Only absolute paths: a relative or option-like one never reaches an agent.
+    for relative in ["notes.md", "-u", r"..\x"] {
+        let relative = EnvPath::Host(PathBuf::from(relative));
+        assert_eq!(code(client.translate_path(&relative, &ubuntu)), Some(ErrorCode::Unsupported));
+    }
     let kernel = daemon.kernel_session();
     let link = client.resolve_link(kernel, "file://localhost/C:/src/app/file.txt").unwrap();
     assert_eq!(link.host_path, EnvPath::Host(PathBuf::from("C:/src/app/file.txt")));
@@ -354,6 +474,48 @@ fn paths_and_links_follow_the_stand_ins_rules() {
     assert_eq!(code(remote), Some(ErrorCode::Unsupported));
     let refused = client.resolve_link(kernel, "https://example.com/");
     assert_eq!(code(refused), Some(ErrorCode::Unsupported), "refused before it is sent");
+    // Spec §12.2: a network or device path is never answered as a local file, however the URI
+    // spells it (four slashes, percent-encoded backslashes or slashes, a device prefix).
+    for network in [
+        "file:////evil/share/doc.pdf",
+        "file:///%5C%5Cevil%5Cshare%5Cdoc.pdf",
+        "file://localhost//evil/share/doc.pdf",
+        "file:///%2F%2Fevil/share/doc.pdf",
+        "file:///%5C%2Fevil/share",
+        "file:///%5C%5C%3F%5CUNC%5Cevil%5Cshare%5Cdoc.pdf",
+        "file:///%5C%5C.%5Cpipe%5Cx",
+        "file://///evil/share",
+    ] {
+        assert_eq!(
+            code(client.resolve_link(kernel, network)),
+            Some(ErrorCode::Unsupported),
+            "{network}"
+        );
+    }
+    // A WSL2 kernel's files open through `\\wsl.localhost\<its distribution>`.
+    let wsl = KernelSessionInfo {
+        id: console_domain::ids::KernelSessionId::new(),
+        surface: daemon.document().surface(),
+        launch: LaunchSpec {
+            env: ubuntu.clone(),
+            program: "bash".into(),
+            args: Vec::new(),
+            cwd: None,
+            env_overrides: Vec::new(),
+            level: KernelLevel::Full,
+        },
+        level: KernelLevel::Full,
+        state: KernelState::Idle,
+        size: TerminalSize::new(80, 24).unwrap(),
+        cwd: None,
+        fallback_run: None,
+    };
+    daemon.kernel_session_changed(wsl.clone());
+    let inside = client.resolve_link(wsl.id, "file:///home/dev/notes.md").unwrap();
+    assert_eq!(
+        inside.host_path,
+        EnvPath::Host(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\notes.md"))
+    );
 }
 
 #[test]
@@ -435,6 +597,23 @@ fn clear_output_removes_lines_and_items_together() {
     );
     daemon.append_output(OutputSource::Run(run), vec![line.clone(), line]).unwrap();
     daemon.finish_run(run, RunStatus::Succeeded).unwrap();
+    let kernel = daemon.kernel_session();
+    let item = OutputItem {
+        id: ItemId::new(),
+        target: OutputSource::Run(run),
+        kind: "console.text".into(),
+        schema_version: 1,
+        fallback_preview: "a".into(),
+        fallback_bytes: 1,
+        state: ItemState::Ok,
+        payload_bytes: 2,
+        assets: Vec::new(),
+        provenance: Provenance { kernel_session: kernel, run: Some(run), producer_pid: None },
+        created_at: Timestamp(2),
+    };
+    let content = ItemContent { item: item.id, payload: "{}".into(), fallback_text: "a".into() };
+    daemon.add_item(item.clone(), content.clone()).unwrap();
+    assert_eq!(client.fetch_item(item.id).unwrap(), content);
     let request = console_protocol::client::pb::ClearOutput {
         scope: Some(console_protocol::client::pb::clear_output::Scope::Run(
             console_protocol::common::WireId::to_wire(run),
@@ -444,4 +623,6 @@ fn clear_output_removes_lines_and_items_together() {
     let output = daemon.document().run(run).unwrap().output;
     assert_eq!(output.first_line, 2);
     assert_eq!(output.removed, Some(console_domain::output::OutputRemoval::Cleared));
+    assert!(daemon.document().item(item.id).is_none(), "the item went with the lines");
+    assert_eq!(code(client.fetch_item(item.id)), Some(ErrorCode::NotFound), "and its content");
 }

@@ -21,10 +21,11 @@ version **2.3** (a daemon of this build also serves 2.0, 2.1, and 2.2 clients; s
   completion items 4 KiB of text and of display text and 1 KiB of description (a reply is cut
   to three quarters of a frame), history entries one command and one path, search texts 4 KiB,
   search pages 4,096 matches of under 100 bytes each, OSC 52 clipboard texts 768 KiB; (2.3) run
-  batches 1,024 cells, runbook imports 4,096 cells and one frame together, item descriptors 4 KiB
-  of fallback preview, 16 assets, and 256 items per run or `Output` cell, item contents 1 MB (the
-  CROP message limit, spec §9.1), asset parts 768 KiB of assets of at most 100 MB, detected
-  profiles 1,024 added and 1,024 changed, link URIs 8 KiB.
+  batches 1,024 cells, runbook imports 4,096 cells and one frame together, item descriptors 1 KiB
+  of fallback preview and 16 assets, 256 items per run or `Output` cell and 1,024 items and
+  1 MiB of descriptors per document (a newer item removes the oldest, see "Typed output items and
+  assets"), item contents 1 MB (the CROP message limit, spec §9.1), asset parts 768 KiB of assets
+  of at most 100 MB, detected profiles 1,024 added and 1,024 changed, link URIs 8 KiB.
 
 ## Handshake
 
@@ -206,11 +207,17 @@ in output, including output no client has loaded (`console_domain::search`). Not
 - *An item's fallback text* (2.3; spec §9.1 "used for search"). With scope `item` a search
   covers the whole fallback text of one typed output item, cut into lines at each line feed and
   into segments of at most 16 KiB like output (`console_domain::item::fallback_lines`; a tab
-  reads as a space). A match names the item's cell, and `at` the item's target (its run or its
-  `Output` cell) with the line and offset in the fallback text: positions of an item scope are
-  compared only with each other. `NOT_FOUND` for an unknown or removed item. The descriptors of
-  a document's items are metadata every subscribed client holds, so a find over a surface asks
-  the surface scope and each item scope.
+  reads as a space), read one line at a time until the page is full
+  (`console_domain::search::SearchQuery::item_page`). A match names the item (`item`, on every
+  match of an item scope and on no other), the item's cell, and `at` the item's target (its run
+  or its `Output` cell) with the line and offset in the fallback text: positions of an item
+  scope are compared only with each other. The daemon sends a page with
+  `console_protocol::client::search_results`, and a client checks it against the scope it asked
+  with `search_page` (a match of the wrong scope makes the page malformed). `NOT_FOUND` for an
+  unknown or removed item. The descriptors of a document's items are metadata every subscribed
+  client holds, so a find over a surface asks the surface scope and each item scope, and keeps
+  each match with its item: a match in an item's fallback text is never one in the output at the
+  same position.
 
 **Clipboard** (spec §5.6, §12.2; 2.2; `console_domain::clipboard`). A program may ask to write
 the clipboard (OSC 52 with data); a read is denied in the session host and never reaches the
@@ -248,7 +255,10 @@ setting decides at once; under Ask:
   and so the writer, only after the settlement. The other asked clients only close their
   prompts. When the writer's connection ends, the kernel session is undecided again: the
   session host is told, and its next write asks again. A deny stays when the client that
-  answered leaves.
+  answered leaves. Under the setting Allow (2.3, "Workspace settings") nobody answers: the
+  writer is the longest-connected client of 2.2 or later subscribed to the surface's document
+  when a write is delivered; it stays the writer until its connection ends, and the next write
+  delivered then picks again.
 - *`clipboard_request`* (stream message): the kernel session, its surface, the write (the run in
   progress or none, the clipboard and/or primary selection, the text: at most 768 KiB, without
   NUL, empty clears), and `ask`. With `ask` the client asks the user and answers; a later
@@ -340,12 +350,22 @@ cell, in the order given, on the surface's live kernel, as `run_cell` queues one
   twice, no cell or more than 1,024), `QUOTA_EXCEEDED` (a full cell), `BUSY` (no live kernel, or
   a Raw-level one). The transaction is published as consecutive deltas, one per cell (each fits a
   frame; together they might not), with nothing between them.
-- *Stop at the first failure.* Unless `continue_on_failure`, when a run of the batch ends
-  `FAILED` or `INTERRUPTED`, the daemon withdraws every later run of the batch that has not
-  started, in the same transaction as that end: each is removed (`run_removed`, its cell loses
-  it) and is never handed to the kernel, so a client never races the queue to stop it.
-  `SUCCEEDED` and `UNKNOWN` (cmd, Raw level) go on; a run cancelled with `cancel_run` does not
-  stop the batch. Commands submitted after the batch queue behind it, as always.
+- *Stop at the first failure or interrupt.* When a run of the batch ends `INTERRUPTED`, or
+  `FAILED` unless `continue_on_failure`, the daemon withdraws every later run of the batch that
+  has not started, in the same transaction as that end: each is removed (`run_removed`, its cell
+  loses it) and is never handed to the kernel, so a client never races the queue to stop it.
+  `INTERRUPTED` stops the batch even with `continue_on_failure` (`batch::stops_batch`): it is
+  the user's interrupt (`interrupt_run`, or a Ctrl-C key that ended the run, host.md "Interrupt
+  and input"), and spec §3.6's option is about failures; so Ctrl-C ends a "run all" without a
+  `cancel_run` per queued run. `SUCCEEDED` and `UNKNOWN` (cmd, Raw level) go on; a run cancelled
+  with `cancel_run` does not stop the batch. Commands submitted after the batch queue behind it,
+  as always.
+- *Cells while a batch runs.* Deleting a cell whose run is queued or running is `BUSY`, as for
+  any run. Editing a cell whose run is queued makes a draft and leaves the run's text as it was
+  queued (a run keeps the exact text it runs, spec §3.6). The confirmation dialog shows each
+  cell's draft when it has one, otherwise its text: what `run_cell` runs. A kernel's end or
+  restart withdraws every queued run of its session, the rest of a batch with them ("No hidden
+  replay").
 - *Durable.* The daemon stores the batch with its runs, so the rule survives a daemon restart.
   Its origin is the user's (`RunOrigin::User`), except the first run of an imported cell.
 
@@ -369,21 +389,42 @@ Each item's *descriptor* (`OutputItem`) is document metadata (spec §7.4 kind 1)
 snapshot's `items` after its cells and runs. It holds the ID, the
 target (the run in progress when it was produced, or an `Output` cell), the kind (`console.table`,
 `console.image`, `console.markdown`, `console.text`, or one of a later version: lowercase ASCII,
-at most 64 bytes) and schema version, the start of the fallback text (at most 4 KiB) and its
+at most 64 bytes) and schema version, the start of the fallback text (at most 1 KiB) and its
 whole length, the state (OK, or ERROR with a reason: an invalid or oversized payload, an asset
-over its quota), the payload's length, up to 16 asset references (ID, media type, size up to
-100 MB), the provenance (kernel session, run, producer PID when known), and when it was taken.
-At most 256 items per run or `Output` cell. A run's items come before its end (the session host
-orders them with the run events). Deleting a cell removes its items; a clear removes the output's
-items with its lines; retention evicts asset bytes (least recently used, pinned runs' last) but
-keeps descriptors.
+that is missing or over its quota), the payload's length, up to 16 asset references (ID, media
+type, size up to 100 MB), the provenance (kernel session, run, producer PID when known), and when
+it was taken. A run's items come before its end (the session host orders them with the run
+events). Deleting a cell removes its items; a clear removes the output's items with its lines.
 
+- *Where an item goes.* To the run in progress when its producer submitted it, a run of the
+  kernel session whose endpoint took it (the daemon attaches nothing to another session's run).
+  Outside a run, to the document's last cell when that is an `Output` cell of the same kernel
+  session (its latest burst of background output, or a cell made for items before); otherwise
+  the daemon appends a new `Output` cell of that kernel session, sealed and without lines, and
+  attaches the item there (`Document::output_cell_for_item`, `Document::append_item_cell`).
+- *Bounded metadata* (spec §7.4, §10.3; `console_domain::limits`, all *tunable*). At most 256
+  items per run or `Output` cell, and per document at most 1,024 items and 1 MiB of descriptors
+  (each counted as `OutputItem::budget_bytes`, at least its encoded size). An item is never
+  refused for room: a new item for a full target removes that target's oldest item first, and
+  one that would overfill the document removes the document's oldest items first, those of runs
+  neither pinned nor bookmarked (and of `Output` cells) before those of marked runs, as retention
+  prunes output. Each removal is a delta of its own (`item_removed` with its target's record)
+  before the delta that adds the item (`Document::add_item`); `fetch_item` of a removed item is
+  `NOT_FOUND`.
+- *Asset quotas* (spec §9.5, §10.1 "Quota + LRU"; *tunable*). The daemon stores at most 256 MB
+  of assets per kernel session (spec §9.5's per-session number), 512 MB per document, and 1 GB in
+  all. Assets are not output and do not count against the output budgets of spec §10.3. When a
+  quota is full the least recently used assets go first, those of pinned or bookmarked runs'
+  items last; their descriptors stay. An asset that would exceed a quota even then is not stored,
+  and its item becomes an ERROR item ("over its quota").
 - `fetch_item(item)` answers `item_content`: the payload (JSON text the daemon validated for the
   kind; empty for an error item) and the whole fallback text, together at most 1 MB, so one
   frame. Immutable: cache it by item ID. `NOT_FOUND` once removed.
 - `fetch_asset(asset, offset, len)` answers `asset_part`: bytes from `offset`, at most `len` (0:
   the daemon's choice) and 768 KiB, at least one while any remain, with the asset's size.
-  Immutable. `NOT_FOUND` for an evicted asset: the client shows the fallback text.
+  Immutable. `NOT_FOUND` for an evicted asset, and for one that never arrived whole (the daemon
+  serves only complete assets of the session that sent them): the client shows the fallback
+  text.
 - Everything an item carries is untrusted (spec §12.1): a client renders a kind it knows with its
   own trusted renderer, decodes images off the UI thread under the quotas of spec §9.5 (50
   megapixels and 100 MB decoded per image, 256 MB per kernel session), and shows the fallback
@@ -401,9 +442,15 @@ read as a weaker one) and answers the new settings; the workbench stream carries
 *Settle on a setting change:* the daemon applies the new setting to every kernel session of a
 surface the workspace shows, as the strictest of the workspaces that show it
 (`ClipboardSession::policy_changed`). Allow or Deny decides an open question as an answer would:
-the asked clients get `clipboard_settled` and close their prompts (after Allow the held write is
-delivered first), and the session host is told. A verdict that came from a setting goes back to
-undecided when the setting returns to Ask (the next write asks); one the user gave stays.
+the asked clients get `clipboard_settled` and close their prompts (after Allow the newest of the
+question's write and the write held behind it is delivered first, to the writer of "Clipboard":
+under the setting, the longest-connected client of 2.2 or later that shows the surface), and the
+session host is told. A verdict that came from a setting goes back to undecided when the setting
+returns to Ask (the next write asks); one the user gave stays. A layout transaction, a view's
+close or reopen, or a workspace's deletion that changes which workspaces show a surface changes
+its strictest setting too: the daemon applies it the same way, in that change's transaction and
+before any later answer, so an answer that arrives under a setting now Deny finds the question
+settled and delivers nothing.
 
 **The workbench stream** (spec §7.3 "Subscriptions"; 2.3). The workspaces, views, surfaces, and
 profiles, the default profile, and workspace settings are synchronized like document metadata
@@ -415,7 +462,10 @@ answers `workbench_subscribed { resumed, seq }`.
   `daemon_instance_id` voids them). With `resume_after` the daemon sends the later events if it
   still keeps them (at least the last 4,096, `client::WORKBENCH_EVENTS_KEPT`): `resumed`, and
   `seq` is `resume_after`. Otherwise `seq` is the last event so far, events from `seq + 1` follow,
-  and the client lists everything again after the reply.
+  and the client lists everything again after the reply. A client sends `resume_after` only to
+  the daemon instance its events came from: after a reconnect to another `daemon_instance_id` it
+  drops it and subscribes afresh (the daemon cannot tell a number of another instance that
+  happens to be within its own range).
 - An event is one record created or changed, sent whole (workspace, view, surface, profile,
   settings), one deleted (by ID; IDs are never reused), or the new default profile. The daemon
   sends events and replies in the order the changes happen, so a client applies list pages and
@@ -446,17 +496,34 @@ boundaries, inside the distribution, never by rewriting strings in a client.
   session of that distribution, whose session host asks its agent (`wslpath` rules, host.md
   "Paths and links (1.3)"): Windows → WSL2 gives `/mnt/<drive>/…` (or the distribution's
   automount root), WSL2 → Windows `\\wsl.localhost\<distro>\…`; between two distributions through
-  the Windows form. `NOT_FOUND` when no live kernel session of the distribution can translate,
-  `UNSUPPORTED` for an invalid path or one without a form there, `BUSY` when the agent did not
-  answer within 2 s *(tunable)*. Quoting for the target shell is the client's.
+  the Windows form. The path is absolute (`EnvPath::check_absolute`: drive-absolute, UNC, or
+  `/…` on the host; `/…` in a distribution), checked by the client before it sends and by the
+  daemon and the session host again: a relative or option-like path (`-u`) is `UNSUPPORTED` and
+  never reaches the agent, which passes the path to `wslpath` as data (no shell, after `--`).
+  `NOT_FOUND` when no live kernel session of the distribution can translate, `UNSUPPORTED` for an
+  invalid path or one without a form there, `BUSY` when the agent did not answer within 2 s
+  *(tunable)*, or when 16 path and link questions are outstanding on that session host already
+  (`host::MAX_PATH_QUESTIONS`). Quoting for the target shell is the client's.
 - `resolve_link(kernel_session, uri)` answers `resolved_link`: the file a `file:` URI printed in
   that kernel session names (OSC 8 or a detected link), as its path in the kernel's environment
   and as `host_path`, where the host opens it (the same path for a host kernel,
   `\\wsl.localhost\<distro>\…` for WSL2). Only `file:` URIs of at most 8 KiB without control
   characters whose host is empty, `localhost`, or this machine (a remote host is `UNSUPPORTED`);
   a client opens `http`, `https`, and `mailto` itself. For a WSL2 kernel the agent resolves it
-  inside the distribution (within 2 s, `BUSY` otherwise). Nothing is opened: the client opens
-  `host_path` on the user's action only (spec §12.2 "Links").
+  inside the distribution (within 2 s, `BUSY` otherwise, or with 16 questions outstanding).
+  Nothing is opened: the client opens `host_path` on the user's action only (spec §12.2 "Links").
+- *`host_path` is always a file of this machine* (spec §12.2: `file` links of local kernels
+  open without confirmation). After percent-decoding, it is drive-absolute (`C:\…`, `C:/…`) or
+  `/…`, never a network or device path: nothing that starts with two separators of either kind or
+  mixed (`\\server\…`, `//server/…`, `\/server`, `/\server`, `\\?\UNC\…`, `\\.\…`, `\\?\…`),
+  which a click would open over the network (an SMB connection that leaks NTLM credentials) or as
+  a device, so `file:////server/share` and `file:///%5C%5Cserver%5Cshare` are `UNSUPPORTED`. The
+  one exception is `\\wsl.localhost\<distro>\…` and `\\wsl$\<distro>\…` for the kernel's own
+  WSL2 distribution, without a `..` component. For a host kernel `path` is `host_path`; for a WSL2
+  kernel `path` is in the kernel's own distribution (`ResolvedLink::check_for`). The daemon
+  checks this before it answers (`console_domain::env::EnvPath::check_local_file`), the session
+  host answers NONE rather than send another, and the client checks again on receipt
+  (`ResolvedLink::try_from`): a daemon or host of another build cannot make a client open one.
 
 **Typing indicator** (spec §4.6, §7.6, Scenario K; 2.3). `kernel_session_changed` also carries
 the time of the last input event the daemon accepted for the session (`last_input_at_ms`, absent:
@@ -483,7 +550,12 @@ without that explicit choice.
   answers with no `ending_kernels`, closes its connections, and exits. Its session hosts keep
   their kernels and wait for the next daemon, which reconnects to them (host.md "Connection"); the
   client starts that daemon (the newer build). An upgrade without a kill; a daemon of 2.2 would
-  read the field as a plain stop, so a client never sends it there.
+  read the field as a plain stop, so a client never sends it there. *Who starts the next daemon:*
+  a session host that lost its daemon and starts one (spec §6.8, rate-limited) always starts the
+  newest daemon build installed for its channel (builds ordered by (installed, name)), never
+  its own build's when a newer one is installed, so a host of the old build cannot bring the old
+  daemon back during a hand-over: whoever starts first, the newer build runs, and the channel's
+  lock keeps it to one (ADR-115 "Hand-over").
 
 **Paste.** A paste larger than one frame is sent as several `paste` parts in order, the first
 with `first`, the last with `last` (a paste that fits is one part with both). The daemon keeps
@@ -515,15 +587,19 @@ scope, and a `stop_daemon` with `hand_over`; a 2.3 client does not send them the
 there (`client::stream_introduced_in`). The fields added in 2.3 are ignored by an earlier
 receiver and absent from an earlier sender: `OutputSize.removed` (absent: the reason was not
 recorded), `CommandCell.imported` and `Run.pinned`/`bookmarked` (false), the snapshot pages'
-`items`, `Profiles.default_profile`, `KernelSessionChanged.last_input_*`, and the `build`
-fields. The item changes of a delta (`item_added`, `item_removed`) are new arms of a oneof, which
-an earlier reader cannot skip (an unknown change makes its delta invalid): the daemon sends a
-subscriber of 2.2 or earlier each delta without them (`client::without_items`). Every item change
-comes with its target's record in the same delta (the run, or the `Output` cell at its next
-revision; `Document::apply` refuses one without), so what remains is never empty and keeps its
-sequence number. A daemon of this build negotiates 2.3 and answers every request of 2.3
-`UNSUPPORTED` until it serves it (the stand-in daemon `console_client::fake::NotebookDaemon`
-serves all of them).
+`items`, `Profiles.default_profile`, `KernelSessionChanged.last_input_*`, the `build`
+fields, and `SearchMatch.item`. The item changes of a delta (`item_added`, `item_removed`) are new
+arms of a oneof, which an earlier reader cannot skip (an unknown change makes its delta invalid):
+the daemon sends a subscriber of 2.2 or earlier each delta without them (`client::without_items`)
+and each snapshot page without its `items` (a page that held only items reaches it empty). Every
+item change comes with its target's record in the same delta (the run, or the `Output` cell at its
+next revision; `Document::apply` refuses one without), so what remains is never empty and keeps
+its sequence number. Such a client sees an `Output` cell the daemon made only for items as an
+empty `Output` cell. One function applies all of this to every stream message on its way to a
+connection (`client::stream_message_for`: nothing of a later minor, items stripped below 2.3),
+and the daemon sends every stream message through it. A daemon of this build negotiates 2.3 and
+answers every request of 2.3 `UNSUPPORTED` until it serves it (the stand-in daemon
+`console_client::fake::NotebookDaemon` serves all of them).
 ## Errors
 
 Exactly the codes of spec §7.3: `STALE_REVISION`, `NOT_FOUND`, `PERMISSION_DENIED`,

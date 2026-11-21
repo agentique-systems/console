@@ -165,6 +165,40 @@ fn every_request_has_exactly_one_kind_of_reply_or_an_error() {
 }
 
 #[test]
+fn every_stream_message_goes_through_one_gate_by_version() {
+    // Client.md "Versions": a stream message of a later minor never reaches an earlier client,
+    // and one of 2.2 or earlier gets deltas and snapshot pages without items.
+    for answer in every_answer() {
+        for negotiated in [V2_0, V2_1, V2_2, V2_3] {
+            let sent = stream_message_for(&answer, negotiated);
+            match stream_introduced_in(&answer) {
+                Some(introduced) if negotiated < introduced => assert!(sent.is_none()),
+                _ => assert!(sent.is_some(), "{answer:?} on {negotiated:?}"),
+            }
+        }
+    }
+    let (run, kernel) = (RunId::new(), KernelSessionId::new());
+    let mut doc = Document::new(DocumentId::new(), SurfaceId::new());
+    doc.append_command(CellId::new(), run, kernel, "show".into(), RunOrigin::User).unwrap();
+    doc.start_run(run, 1, Timestamp(1), None, true, 0).unwrap();
+    let delta = doc.add_item(table(run, kernel)).unwrap().pop().unwrap();
+    let delta = Answer::Delta(pb::DocumentDelta::try_from(&delta).unwrap());
+    assert_eq!(stream_message_for(&delta, V2_3).as_deref(), Some(&delta), "as it is");
+    let Some(Answer::Delta(older)) = stream_message_for(&delta, V2_2).map(Cow::into_owned) else {
+        panic!("a delta")
+    };
+    assert_eq!(older.changes.len(), 1, "the run's record without the item");
+    let pages = snapshot_pages(&doc.snapshot(), 64 * 1024).unwrap();
+    let page = Answer::SnapshotPage(pages[0].clone());
+    assert!(matches!(&page, Answer::SnapshotPage(p) if p.items.len() == 1));
+    let Some(Answer::SnapshotPage(older)) = stream_message_for(&page, V2_2).map(Cow::into_owned)
+    else {
+        panic!("a page")
+    };
+    assert!(older.items.is_empty() && older.runs.len() == 1, "the page without its items");
+}
+
+#[test]
 fn mutating_requests_and_only_they_carry_an_operation_id() {
     // Spec §7.5: mutating requests carry an operation ID.
     let mutating: Vec<bool> = every_request().iter().map(is_mutating).collect();
@@ -520,6 +554,20 @@ fn search_requests_and_pages_survive_the_wire() {
         unsearchable: false,
     };
     assert_eq!(SearchPage::try_from(no_cell), Err(ConvertError::Missing("cell")));
+
+    // Since 2.3 a match of an item scope names the item, and only such a match does: a find
+    // that merges scopes never takes one for a match in output at the same position.
+    let item = ItemId::new();
+    let in_item = SearchScope::Item(item);
+    let wire = search_results(&page, &in_item);
+    assert!(wire.matches.iter().all(|m| m.item == item.to_wire()));
+    assert_eq!(search_page(decoded(&wire), &in_item), Ok(page.clone()));
+    let output = SearchScope::Surface(SurfaceId::new());
+    assert!(search_results(&page, &output).matches.iter().all(|m| m.item.is_empty()));
+    assert!(search_page(wire.clone(), &output).is_err(), "an item's matches for output");
+    assert!(search_page(wire, &SearchScope::Item(ItemId::new())).is_err(), "another item's");
+    let unnamed = search_results(&page, &output);
+    assert!(search_page(unnamed, &in_item).is_err(), "output matches for an item");
 }
 
 #[test]
@@ -1004,6 +1052,40 @@ fn items_assets_and_their_content_survive_the_wire_within_their_bounds() {
     wire.provenance.as_mut().unwrap().run = RunId::new().to_wire();
     assert!(OutputItem::try_from(wire).is_err());
 
+    // What a descriptor counts against its document's budget is at least its encoded size,
+    // also for the largest one (spec §7.4: a snapshot of a few megabytes).
+    use console_domain::limits::{
+        MAX_ITEM_ASSETS, MAX_ITEM_ERROR_BYTES, MAX_ITEM_KIND_BYTES, MAX_ITEM_PREVIEW_BYTES,
+        MAX_MEDIA_TYPE_BYTES,
+    };
+    let largest = OutputItem {
+        kind: "k".repeat(MAX_ITEM_KIND_BYTES),
+        schema_version: u32::MAX,
+        fallback_preview: "é".repeat(MAX_ITEM_PREVIEW_BYTES / 2),
+        fallback_bytes: 900_000,
+        state: ItemState::Error("e".repeat(MAX_ITEM_ERROR_BYTES)),
+        payload_bytes: 99_999,
+        assets: (0..MAX_ITEM_ASSETS)
+            .map(|_| console_domain::item::AssetRef {
+                id: AssetId::new(),
+                media_type: format!("a/{}", "b".repeat(MAX_MEDIA_TYPE_BYTES - 2)),
+                size: MAX_ASSET_BYTES,
+            })
+            .collect(),
+        provenance: Provenance {
+            kernel_session: kernel,
+            run: Some(run),
+            producer_pid: Some(u32::MAX),
+        },
+        created_at: Timestamp(u64::MAX),
+        ..item.clone()
+    };
+    assert_eq!(largest.validate(), Ok(()));
+    for descriptor in [&item, &largest] {
+        let encoded = crate::common::pb::OutputItem::from(descriptor).encoded_len() as u64;
+        assert!(encoded <= descriptor.budget_bytes(), "{encoded} > {}", descriptor.budget_bytes());
+    }
+
     // The largest content fits a frame.
     let content = ItemContent {
         item: item.id,
@@ -1065,7 +1147,7 @@ fn a_subscriber_of_2_2_gets_deltas_without_item_changes_that_still_apply() {
     doc.append_command(cell, run, kernel, "show".into(), RunOrigin::User).unwrap();
     doc.start_run(run, 1, Timestamp(1), None, true, 0).unwrap();
     let mut older = Document::from_snapshot(doc.snapshot()).unwrap();
-    let delta = doc.add_item(table(run, kernel)).unwrap();
+    let delta = doc.add_item(table(run, kernel)).unwrap().pop().unwrap();
     let wire = pb::DocumentDelta::try_from(&delta).unwrap();
     assert!(takes_items(V2_3) && !takes_items(V2_2));
     let stripped = without_items(&wire);
@@ -1085,6 +1167,7 @@ fn snapshots_carry_items_after_cells_and_runs() {
     for _ in 0..30 {
         doc.add_item(OutputItem { id: ItemId::new(), ..table(run, kernel) }).unwrap();
     }
+    assert!(doc.item_bytes() < 30 * 1024, "descriptors of a few hundred bytes each");
     let snapshot = doc.snapshot();
     let pages = snapshot_pages(&snapshot, 4 * 1024).unwrap();
     let mut assembler = SnapshotAssembler::new();
@@ -1205,8 +1288,18 @@ fn paths_links_and_the_hand_over_are_checked_before_they_are_sent() {
     let host = EnvPath::Host(std::env::temp_dir().join("app"));
     let to = ExecEnv::Wsl { distro: "Ubuntu".into() };
     let request = decoded(&translate_path_request(&host, &to).unwrap());
-    assert_eq!(translate_path_query(&request), Ok((host.clone(), to)));
+    assert_eq!(translate_path_query(&request), Ok((host.clone(), to.clone())));
     assert!(translate_path_query(&pb::TranslatePath::default()).is_err());
+    // Only absolute paths, so the agent is never handed a relative or option-like one.
+    for relative in ["notes.md", "-u", r"..\x", "C:x"] {
+        let relative = EnvPath::Host(std::path::PathBuf::from(relative));
+        assert!(translate_path_request(&relative, &to).is_err(), "{relative:?}");
+        let wire = pb::TranslatePath {
+            path: Some((&relative).try_into().unwrap()),
+            to: Some((&to).into()),
+        };
+        assert!(translate_path_query(&wire).is_err(), "{relative:?}");
+    }
     let kernel = KernelSessionId::new();
     assert!(resolve_link_request(kernel, "file:///home/u/x.txt").is_ok());
     assert!(resolve_link_request(kernel, "FILE://localhost/C:/x").is_ok());
@@ -1214,15 +1307,43 @@ fn paths_links_and_the_hand_over_are_checked_before_they_are_sent() {
     for bad in ["", "https://example.com/", "file:///a\u{7}", "fil", long.as_str()] {
         assert!(resolve_link_request(kernel, bad).is_err(), "{bad:?}");
     }
+    let ubuntu = |path: &str| EnvPath::Wsl { distro: "Ubuntu".into(), path: path.into() };
+    let windows = |path: &str| EnvPath::Host(std::path::PathBuf::from(path));
     let link = ResolvedLink {
-        path: EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home/u/x.txt".into() },
-        host_path: host.clone(),
+        path: ubuntu("/home/u/x.txt"),
+        host_path: windows(r"\\wsl.localhost\Ubuntu\home\u\x.txt"),
     };
     let wire = decoded(&pb::ResolvedLink::try_from(&link).unwrap());
     assert_eq!(ResolvedLink::try_from(wire), Ok(link.clone()));
-    let wsl_host =
-        pb::ResolvedLink::try_from(&ResolvedLink { host_path: link.path.clone(), ..link }).unwrap();
-    assert!(ResolvedLink::try_from(wsl_host).is_err(), "the host opens a host path");
+    assert_eq!(link.check_for(&to), Ok(()));
+    assert!(link.check_for(&ExecEnv::Wsl { distro: "Debian".into() }).is_err(), "not its kernel's");
+    let local = ResolvedLink { path: host.clone(), host_path: host.clone() };
+    assert_eq!(
+        ResolvedLink::try_from(decoded(&pb::ResolvedLink::try_from(&local).unwrap())),
+        Ok(local)
+    );
+    // Spec §12.2 "Links": never a network or device path, nor a foreign or WSL `host_path`,
+    // neither encoded nor decoded (the client checks again whatever a daemon sends).
+    let raw = |path: &EnvPath, host_path: &EnvPath| pb::ResolvedLink {
+        path: Some(path.try_into().unwrap()),
+        host_path: Some(host_path.try_into().unwrap()),
+    };
+    let refused = [
+        (ubuntu("/home/u/x.txt"), ubuntu("/home/u/x.txt")),
+        (ubuntu("//evil/share"), windows(r"\\evil\share")),
+        (windows("//evil/share/doc.pdf"), windows("//evil/share/doc.pdf")),
+        (windows(r"/\\evil\share\doc.pdf"), windows(r"/\\evil\share\doc.pdf")),
+        (windows(r"\\?\UNC\evil\share\x"), windows(r"\\?\UNC\evil\share\x")),
+        (windows(r"\\.\pipe\x"), windows(r"\\.\pipe\x")),
+        (ubuntu("/x"), windows(r"\\wsl.localhost\Debian\x")),
+        (windows(r"C:\x"), windows(r"C:\y")),
+    ];
+    for (path, host_path) in refused {
+        let link = ResolvedLink { path: path.clone(), host_path: host_path.clone() };
+        assert!(link.validate().is_err(), "{link:?}");
+        assert!(pb::ResolvedLink::try_from(&link).is_err(), "never encoded: {link:?}");
+        assert!(ResolvedLink::try_from(raw(&path, &host_path)).is_err(), "never decoded: {link:?}");
+    }
     assert_eq!(
         stop_daemon_request(false, true),
         Ok(pb::StopDaemon { force: false, hand_over: true })

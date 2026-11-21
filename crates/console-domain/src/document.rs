@@ -19,9 +19,11 @@
 //!   (spec P-06, §10.3) and its marks set ([`crate::run::RunMarks`]);
 //! * a command cell lists exactly the runs whose `cell` is that cell;
 //! * a cell becomes imported only when it is inserted (a runbook import), never by an update;
-//! * a typed output item ([`OutputItem`]) is attached to a run of the document or to an `Output`
-//!   cell, at most [`MAX_ITEMS_PER_TARGET`] to one; it goes when its cell is deleted, or with an
-//!   explicit clear of its output.
+//! * a typed output item ([`OutputItem`]) is attached to a started run of the document or to an
+//!   `Output` cell, of the kernel session that produced it; at most [`MAX_ITEMS_PER_TARGET`] to
+//!   one target, and at most [`MAX_ITEMS_PER_DOCUMENT`] and [`MAX_ITEM_BYTES_PER_DOCUMENT`] in the
+//!   document; it goes when its cell is deleted, with an explicit clear of its output, or to make
+//!   room for a newer item ([`Document::add_item`]).
 //!
 //! When [`Document::apply`] fails, the document may hold part of the delta: a replica discards
 //! itself and resubscribes. Daemon operations check everything first, so the deltas they build
@@ -34,7 +36,8 @@ use crate::ids::{CellId, DocumentId, ItemId, KernelSessionId, RunId, SurfaceId};
 use crate::item::{ItemError, OutputItem};
 use crate::kernel::LostReason;
 use crate::limits::{
-    MAX_CELL_TEXT_BYTES, MAX_ITEMS_PER_TARGET, MAX_RUNBOOK_CELLS, MAX_RUNS_PER_CELL,
+    MAX_CELL_TEXT_BYTES, MAX_ITEM_BYTES_PER_DOCUMENT, MAX_ITEMS_PER_DOCUMENT, MAX_ITEMS_PER_TARGET,
+    MAX_RUNBOOK_CELLS, MAX_RUNS_PER_CELL,
 };
 use crate::output::{OutputRemoval, OutputSize, OutputSource};
 use crate::run::{Run, RunError, RunMarks, RunOrigin, RunStatus};
@@ -154,7 +157,8 @@ pub enum DocumentChange {
     RunRemoved(RunId),
     /// A typed output item was attached to a run or an `Output` cell (spec §9.1).
     ItemAdded(OutputItem),
-    /// An item was removed: an explicit clear of its output (spec §3.10).
+    /// An item was removed: an explicit clear of its output (spec §3.10), or room made for a
+    /// newer item ([`Document::add_item`]).
     ItemRemoved(ItemId),
 }
 
@@ -262,8 +266,10 @@ pub enum DocumentError {
         /// What is wrong.
         error: ItemError,
     },
-    /// The item's target holds [`MAX_ITEMS_PER_TARGET`] items already.
-    #[error("{0:?} holds the most items it can")]
+    /// The item's target holds [`MAX_ITEMS_PER_TARGET`] items already, or its document
+    /// [`MAX_ITEMS_PER_DOCUMENT`] or [`MAX_ITEM_BYTES_PER_DOCUMENT`] with it
+    /// ([`Document::add_item`] makes room first).
+    #[error("{0:?} or its document holds the most items it can")]
     TooManyItems(OutputSource),
     /// More cells than a runbook import creates ([`MAX_RUNBOOK_CELLS`]).
     #[error("more than {MAX_RUNBOOK_CELLS} cells")]
@@ -398,6 +404,10 @@ pub struct Document {
     cells: Vec<Cell>,
     runs: BTreeMap<RunId, Run>,
     items: BTreeMap<ItemId, OutputItem>,
+    /// How many items each target holds, so that no add scans every item.
+    items_per_target: BTreeMap<OutputSource, usize>,
+    /// The sum of the items' [`OutputItem::budget_bytes`].
+    item_bytes: u64,
     seq: u64,
 }
 
@@ -419,6 +429,8 @@ impl Document {
             cells: Vec::new(),
             runs: BTreeMap::new(),
             items: BTreeMap::new(),
+            items_per_target: BTreeMap::new(),
+            item_bytes: 0,
             seq: 0,
         }
     }
@@ -516,6 +528,33 @@ impl Document {
         self.items.values().filter(move |item| item.target == target)
     }
 
+    /// How many items `target` holds.
+    #[must_use]
+    pub fn item_count(&self, target: OutputSource) -> usize {
+        self.items_per_target.get(&target).copied().unwrap_or(0)
+    }
+
+    /// What the document's items count against [`MAX_ITEM_BYTES_PER_DOCUMENT`]: the sum of their
+    /// [`OutputItem::budget_bytes`].
+    #[must_use]
+    pub fn item_bytes(&self) -> u64 {
+        self.item_bytes
+    }
+
+    /// The `Output` cell that takes an item `kernel_session` produced outside a run (spec §9.1
+    /// "Target"; client.md "Typed output items and assets"): the document's last cell, when it
+    /// is an `Output` cell of that kernel session (the cell of its latest burst of background
+    /// output, or one made for items before). `None`: the daemon appends one for it
+    /// ([`Document::append_item_cell`]) and attaches the item there.
+    #[must_use]
+    pub fn output_cell_for_item(&self, kernel_session: KernelSessionId) -> Option<CellId> {
+        let last = self.cells.last()?;
+        match &last.kind {
+            CellKind::Output(output) if output.kernel_session == kernel_session => Some(last.id),
+            _ => None,
+        }
+    }
+
     /// The complete metadata at the current sequence number.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
@@ -529,35 +568,127 @@ impl Document {
         }
     }
 
-    /// Checks that an item can be attached here: valid, attached to a run of this document that
-    /// has started (a producer submits during a run, spec §9.1 "Target") or to an `Output` cell,
-    /// and its target not full.
-    fn check_item(&self, item: &OutputItem) -> Result<()> {
+    /// Checks that an item can be attached here, room aside: valid, and attached to a run of this
+    /// document that has started (a producer submits during a run, spec §9.1 "Target") or to an
+    /// `Output` cell, of the kernel session its provenance names (a host names only runs of its
+    /// own kernel session, host.md "Rich output (1.3)").
+    fn check_attachable(&self, item: &OutputItem) -> Result<()> {
         let invalid = |error| DocumentError::InvalidItem { item: item.id, error };
         item.validate().map_err(invalid)?;
+        let session = item.provenance.kernel_session;
         let attached = match item.target {
-            OutputSource::Run(run) => {
-                self.runs.get(&run).is_some_and(|run| run.status != RunStatus::Queued)
-            }
-            OutputSource::Cell(cell) => {
-                matches!(self.cell(cell).map(|c| &c.kind), Some(CellKind::Output(_)))
-            }
+            OutputSource::Run(run) => self.runs.get(&run).is_some_and(|run| {
+                run.status != RunStatus::Queued && run.kernel_session == session
+            }),
+            OutputSource::Cell(cell) => matches!(
+                self.cell(cell).map(|c| &c.kind),
+                Some(CellKind::Output(output)) if output.kernel_session == session
+            ),
         };
         if !attached {
             return Err(invalid(ItemError::BadProvenance));
         }
-        if self.items_of(item.target).count() >= MAX_ITEMS_PER_TARGET {
+        Ok(())
+    }
+
+    /// Checks that an item can be attached here ([`Document::check_attachable`]) and that there
+    /// is room for it: its target and the document within their bounds with it.
+    fn check_item(&self, item: &OutputItem) -> Result<()> {
+        self.check_attachable(item)?;
+        let full = self.item_count(item.target) >= MAX_ITEMS_PER_TARGET
+            || self.items.len() >= MAX_ITEMS_PER_DOCUMENT
+            || self.item_bytes.saturating_add(item.budget_bytes()) > MAX_ITEM_BYTES_PER_DOCUMENT;
+        if full {
             return Err(DocumentError::TooManyItems(item.target));
         }
         Ok(())
     }
 
+    fn insert_item(&mut self, item: OutputItem) -> Result<()> {
+        if self.items.contains_key(&item.id) {
+            return Err(DocumentError::DuplicateItem(item.id));
+        }
+        *self.items_per_target.entry(item.target).or_default() += 1;
+        self.item_bytes = self.item_bytes.saturating_add(item.budget_bytes());
+        self.items.insert(item.id, item);
+        Ok(())
+    }
+
+    fn remove_item(&mut self, id: ItemId) -> Option<OutputItem> {
+        let item = self.items.remove(&id)?;
+        if let Some(count) = self.items_per_target.get_mut(&item.target) {
+            *count -= 1;
+            if *count == 0 {
+                self.items_per_target.remove(&item.target);
+            }
+        }
+        self.item_bytes = self.item_bytes.saturating_sub(item.budget_bytes());
+        Some(item)
+    }
+
     /// Removes the items of a deleted cell and of its runs.
-    fn drop_items_of_cell(&mut self, cell: CellId, runs: &[RunId]) {
-        self.items.retain(|_, item| match item.target {
-            OutputSource::Cell(target) => target != cell,
-            OutputSource::Run(run) => !runs.contains(&run),
-        });
+    fn drop_items_of_cell(&mut self, cell: CellId, runs: &BTreeSet<RunId>) {
+        let doomed: Vec<ItemId> = self
+            .items
+            .values()
+            .filter(|item| match item.target {
+                OutputSource::Cell(target) => target == cell,
+                OutputSource::Run(run) => runs.contains(&run),
+            })
+            .map(|item| item.id)
+            .collect();
+        for id in doomed {
+            self.remove_item(id);
+        }
+    }
+
+    /// Whether `item` is attached to a pinned or bookmarked run, whose items go last.
+    fn on_marked_run(&self, item: &OutputItem) -> bool {
+        match item.target {
+            OutputSource::Run(run) => self.runs.get(&run).is_some_and(|run| run.marks.any()),
+            OutputSource::Cell(_) => false,
+        }
+    }
+
+    /// The items to remove, by target and oldest first, so that `item` fits
+    /// ([`Document::add_item`]): the oldest of its target while that is full; then, while the
+    /// document is full, its oldest items of runs that are neither pinned nor bookmarked and of
+    /// `Output` cells, then those of marked runs (spec §10.3: marked runs are pruned last).
+    /// `None` when even that would not make room.
+    fn room_for(&self, item: &OutputItem) -> Option<Vec<(OutputSource, Vec<ItemId>)>> {
+        let over_target = (self.item_count(item.target) + 1).saturating_sub(MAX_ITEMS_PER_TARGET);
+        let mut doomed: Vec<&OutputItem> = self.items_of(item.target).take(over_target).collect();
+        let mut count = self.items.len() - doomed.len();
+        let freed: u64 = doomed.iter().map(|old| old.budget_bytes()).sum();
+        let mut bytes = self.item_bytes.saturating_sub(freed);
+        let fits = |count: usize, bytes: u64| {
+            count < MAX_ITEMS_PER_DOCUMENT
+                && bytes.saturating_add(item.budget_bytes()) <= MAX_ITEM_BYTES_PER_DOCUMENT
+        };
+        let unmarked = self.items.values().filter(|old| !self.on_marked_run(old));
+        for old in unmarked.chain(self.items.values().filter(|old| self.on_marked_run(old))) {
+            if fits(count, bytes) {
+                break;
+            }
+            // Few: the target's oldest, and as many as one item's bytes need.
+            if doomed.iter().any(|gone| gone.id == old.id) {
+                continue;
+            }
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(old.budget_bytes());
+            doomed.push(old);
+        }
+        if !fits(count, bytes) {
+            return None;
+        }
+        let mut by_target: Vec<(OutputSource, Vec<ItemId>)> = Vec::new();
+        for old in doomed {
+            match by_target.iter_mut().find(|(target, _)| *target == old.target) {
+                Some((_, ids)) => ids.push(old.id),
+                None => by_target.push((old.target, vec![old.id])),
+            }
+        }
+        Some(by_target)
     }
 
     /// Installs a snapshot after checking every rule of the module documentation.
@@ -605,10 +736,11 @@ impl Document {
             return Err(broken);
         }
         for item in snapshot.items {
-            document.check_item(&item)?;
-            if let Some(old) = document.items.insert(item.id, item) {
-                return Err(DocumentError::DuplicateItem(old.id));
+            if document.items.contains_key(&item.id) {
+                return Err(DocumentError::DuplicateItem(item.id));
             }
+            document.check_item(&item)?;
+            document.insert_item(item)?;
         }
         Ok(document)
     }
@@ -689,7 +821,7 @@ impl Document {
             }
             DocumentChange::CellDeleted(id) => {
                 let at = self.index(*id)?;
-                let mut runs = Vec::new();
+                let mut runs = BTreeSet::new();
                 if let CellKind::Command(command) = &self.cells[at].kind {
                     for run in &command.runs {
                         if let Some(active) = self.runs.get(run).filter(|r| !r.is_finished()) {
@@ -699,7 +831,7 @@ impl Document {
                             });
                         }
                     }
-                    runs.clone_from(&command.runs);
+                    runs.extend(command.runs.iter().copied());
                     for run in &command.runs {
                         self.runs.remove(run);
                     }
@@ -733,10 +865,10 @@ impl Document {
                 }
                 self.check_item(item)?;
                 touched.items.push(item.target);
-                self.items.insert(item.id, item.clone());
+                self.insert_item(item.clone())?;
             }
             DocumentChange::ItemRemoved(id) => {
-                let item = self.items.remove(id).ok_or(DocumentError::ItemNotFound(*id))?;
+                let item = self.remove_item(*id).ok_or(DocumentError::ItemNotFound(*id))?;
                 touched.items.push(item.target);
             }
         }
@@ -1158,17 +1290,55 @@ impl Document {
         self.commit(vec![DocumentChange::RunUpdated(marked)]).map(Some)
     }
 
-    /// Attaches a typed output item to a run that has started or to an `Output` cell (spec
-    /// §9.1), in one delta with its target's record: the run as it is, or the cell at its next
-    /// revision.
-    pub fn add_item(&mut self, item: OutputItem) -> Result<Delta> {
+    /// Attaches a typed output item to a started run or an `Output` cell of the kernel session
+    /// that produced it (spec §9.1), in one delta with its target's record: the run as it is, or
+    /// the cell at its next revision. An item is never refused for want of room: when its target
+    /// holds [`MAX_ITEMS_PER_TARGET`] items, or the document [`MAX_ITEMS_PER_DOCUMENT`] or
+    /// [`MAX_ITEM_BYTES_PER_DOCUMENT`] with it, the oldest items are removed first (the target's
+    /// own; then the document's, those of runs neither pinned nor bookmarked and of `Output` cells
+    /// before those of marked runs, spec §10.3), one delta per target with its record, before the
+    /// delta that adds it. Returns the deltas in order; nothing changes when the item cannot be
+    /// attached.
+    pub fn add_item(&mut self, item: OutputItem) -> Result<Vec<Delta>> {
         if self.items.contains_key(&item.id) {
             return Err(DocumentError::DuplicateItem(item.id));
         }
-        self.check_item(&item)?;
+        self.check_attachable(&item)?;
+        let room = self.room_for(&item).ok_or(DocumentError::TooManyItems(item.target))?;
+        let mut deltas = Vec::new();
+        for (target, ids) in room {
+            deltas.push(self.remove_items(target, ids)?);
+        }
         let target = self.output_size(item.target)?;
         let record = self.output_change(item.target, target)?;
-        self.commit(vec![record, DocumentChange::ItemAdded(item)])
+        deltas.push(self.commit(vec![record, DocumentChange::ItemAdded(item)])?);
+        Ok(deltas)
+    }
+
+    /// Removes items of `target`, in one delta with the target's record.
+    fn remove_items(&mut self, target: OutputSource, ids: Vec<ItemId>) -> Result<Delta> {
+        let size = self.output_size(target)?;
+        let mut changes = vec![self.output_change(target, size)?];
+        changes.extend(ids.into_iter().map(DocumentChange::ItemRemoved));
+        self.commit(changes)
+    }
+
+    /// Appends a sealed `Output` cell of `kernel_session` without lines, to take the items it
+    /// produces outside a run when the document's last cell cannot
+    /// ([`Document::output_cell_for_item`]).
+    pub fn append_item_cell(
+        &mut self,
+        id: CellId,
+        kernel_session: KernelSessionId,
+        at: Timestamp,
+    ) -> Result<Delta> {
+        let output = OutputCell {
+            kernel_session,
+            started_at: at,
+            output: OutputSize::default(),
+            sealed: true,
+        };
+        self.append(Cell { id, kind: CellKind::Output(output), revision: 1 })
     }
 
     fn change_output(

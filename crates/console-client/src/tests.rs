@@ -961,6 +961,15 @@ fn a_daemon_of_2_2_gets_no_request_of_2_3() {
     unsupported(client.fetch_item(ItemId::new()).map(drop));
     unsupported(client.fetch_asset(AssetId::new(), 0, 0).map(drop));
     unsupported(client.get_workspace_settings(WorkspaceId::new()).map(drop));
+    let ask = console_domain::clipboard::ClipboardPolicy::Ask;
+    unsupported(client.set_workspace_settings(WorkspaceId::new(), 0, ask).map(drop));
+    let item_search = console_domain::search::SearchRequest {
+        scope: console_domain::search::SearchScope::Item(ItemId::new()),
+        query: console_domain::search::SearchQuery { text: "x".into(), ignore_case: false },
+        after: None,
+        limit: 0,
+    };
+    unsupported(client.search(&item_search).map(drop));
     unsupported(client.subscribe_workbench(None).map(drop));
     unsupported(client.unsubscribe_workbench());
     unsupported(client.detect_profiles().map(drop));

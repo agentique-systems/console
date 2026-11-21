@@ -34,6 +34,12 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
    another channel, or answers with anything else is closed and changes nothing. An accepted
    connection replaces the current one, which the host closes. Of the connections that have
    not answered yet the host keeps only the newest.
+
+   A host that lost its daemon and starts one (spec §6.8, rate-limited) starts the newest daemon
+   build installed for its channel (builds ordered by (installed, name)), never its own build's
+   when a newer one is installed: after a `stop_daemon` `hand_over` (client.md "Daemon control")
+   a host of the old build cannot bring the old daemon back before the client starts the new one
+   (ADR-115 "Hand-over").
 3. The host sends `status` (`host::HostStatus`): its kernel session ID, whether the kernel was
    launched, the next reliable sequence number, the terminal size, **the run handed to the
    kernel and not yet finished** (started or not), and **the last input sequence number
@@ -320,26 +326,53 @@ a per-session token that is never stored and ends with the session. It reads wha
 submit, validates it (`console-crop`), and relays it:
 
 - **`crop_asset_part`** (`host::CropAssetPart`): an asset in parts in order, each 1 byte to
-  768 KiB, `offset` the sum of the earlier parts, `size` at most 100 MB and the same in every
-  part; the part that reaches `size` completes it. The asset ID is the host's (a UUIDv7).
+  768 KiB, `offset` the sum of the earlier parts, `size` at most 100 MB and `media_type` (the
+  producer's, `image/png`) valid, both the same in every part; the part that reaches `size`
+  completes it. The asset ID is the host's (a UUIDv7).
 - **`crop_item`** (`host::CropItem`): an item after the assets it names: its ID (the host's), the
-  run in progress when the producer submitted it (none: the daemon attaches it to an `Output`
-  cell), kind and schema version, the whole fallback text and the payload (together at most 1 MB,
-  so the message fits a frame), the state (an invalid or oversized submission becomes an ERROR
-  item with the producer's fallback text, cut to 1 MB, and the reason; never a refused message),
-  up to 16 asset references, the producer's PID from the endpoint's peer credentials, and when.
-- **Reliable, ordered, credited.** Both carry `seq` in the one reliable sequence, so they are
-  acknowledged once durable, resent after a reconnect, and ordered with the run events: an item
-  submitted during a run comes before that run's `run_finished`. Both count against the daemon's
-  credit and are consumed once the daemon has written them (`Consumption::WhenFlushed`), or at
-  once as a duplicate. A host connected to a daemon below 1.3 holds them like any unacknowledged
-  reliable message (`host::supports_crop`), within its 8 MB budget; when the budget is full it
-  stops reading the endpoint as it stops reading the pseudoterminal.
-- **The daemon validates again** (`CropMessage::try_from`, `CropItem::validate`; spec §12.1:
-  untrusted), stores items and assets (assets content-addressed within their quota, spec §10.1),
-  and turns an item into a descriptor of the document (`CropItem::descriptor`), in a delta with
-  its target's record. An item that names an asset it does not have, or would exceed a quota,
-  becomes an ERROR item.
+  run in progress when the producer submitted it (a run of this host's kernel session; none: the
+  daemon attaches it to an `Output` cell, client.md "Where an item goes"), kind and schema
+  version, the whole fallback text and the payload (together at most 1 MB, so the message fits a
+  frame), the state, up to 16 asset references, the producer's PID from the endpoint's peer
+  credentials, and when.
+- **The host encodes only valid messages.** An invalid or oversized submission becomes an ERROR
+  item, never a refused message (`CropItem::sanitized`, applied by the encoder): it keeps its ID,
+  run, time, and producer; its fallback text loses control characters but tab and line feed and
+  is cut to 1 MB; its kind stays when valid and is otherwise `console.error`; it has no payload
+  and no assets, and its reason says why. An asset part that fails `CropAssetPart::validate` is
+  never encoded (`TryFrom<&CropMessage>` refuses it): its asset stays incomplete, so the item
+  that names it becomes an ERROR item at the daemon.
+- **Reliable, ordered, credited, on 1.3 only.** Both carry `seq` in the one reliable sequence, so
+  they are acknowledged once durable, resent after a reconnect, and ordered with the run events:
+  an item submitted during a run comes before that run's `run_finished`. Both count against the
+  daemon's credit and are consumed once the daemon has written them (`Consumption::WhenFlushed`),
+  or at once as a duplicate. When the host's 8 MB budget is full it stops reading the endpoint as
+  it stops reading the pseudoterminal, so a producer blocks instead of growing memory. **Below
+  1.3 nothing a producer submits enters the reliable sequence** (`host::supports_crop`): a daemon
+  below 1.3 could not decode it, and the run events behind it must never wait for it. While its
+  connection, or with none its last one, is below 1.3, the host's endpoint answers each
+  submission "unavailable" and keeps nothing. A host that holds an unacknowledged CROP message
+  (taken under a daemon of 1.3 that then went away) accepts only a `hello_ack` of 1.3 or later,
+  and treats another like one of a version it does not speak, as a host that has fallen back to
+  Raw level does for 1.1: the old daemon of a rollback never sees a message it cannot read.
+- **The daemon validates again** (`host::CropReceipt::read`: `CropMessage::try_from`,
+  `CropItem::validate`; spec §12.1: untrusted), stores items and assets (assets content-addressed
+  within their quotas, client.md "Asset quotas"), and turns an item into a descriptor of the
+  document (`CropItem::descriptor`, `Document::add_item`), in a delta with its target's record.
+  It **acknowledges every CROP message in the sequence and never makes one a protocol error**:
+  one it still finds invalid (a host of another build or limits, a bug) it drops (`CropReceipt::
+  Drop`, logged without content); so is an item whose run or `Output` cell is gone (resent after
+  a restart, the cell deleted meanwhile), or whose run is not one of this host's kernel session
+  (`Document::add_item` refuses both: the daemon checks that a run a host names belongs to that
+  host's session, so a host of a restarted session cannot attach to the earlier session's runs).
+  So no producer can wedge its session.
+- **Assets belong to their session** (`CropItem::with_assets_checked`, `host::UploadedAsset`). The
+  daemon keeps an asset for the kernel session whose host connection sent its parts. An item may
+  name an asset only when that same session uploaded it completely, with the size and media type
+  the item gives; otherwise the item becomes an ERROR item without assets or payload. An asset
+  still incomplete when an item naming it arrives, or when its kernel session ends, is dropped,
+  and `fetch_asset` never serves an incomplete one. An asset beyond a quota is not stored and its
+  item becomes an ERROR item ("over its quota").
 
 ## Paths and links (1.3)
 
@@ -359,6 +392,19 @@ Not reliable, no credit (one answer per question, each within a frame). The daem
 after 2 s *(tunable)* and drops a later answer by `req`; an answer to a question of an earlier
 connection is dropped by the host. A resolution of a later minor reads as UNAVAILABLE.
 
+- **Absolute paths, passed as data.** A path asked about is absolute
+  (`EnvPath::check_absolute`, checked in `PathQuery`'s conversions both ways): a relative or
+  option-like path (`-u`) never reaches the agent. The agent runs `wslpath` with the path as one
+  argument after `--`, never through a shell.
+- **Bounded.** The daemon keeps at most 16 questions outstanding per host connection
+  (`host::MAX_PATH_QUESTIONS`, *tunable*) and answers a client's question beyond them `BUSY`, so
+  no client can make a distribution start `wslpath` without bound.
+- **Links are local files.** A `link_resolved` of OK names a `host_path` that is a file of this
+  machine (`client::ResolvedLink::validate`): never a network or device path, and
+  `\\wsl.localhost\<distro>\…` only for the session's own distribution. The host encodes a
+  resolution that fails this as NONE (`TryFrom<&LinkAnswer>`), and the daemon refuses one on the
+  wire and checks that `path` is in the session's distribution (`ResolvedLink::check_for`).
+
 ## WSL2 identity (1.3)
 
 Spec §6.10. A WSL2 session's `kernel_hello` names the distribution's user the kernel runs as and
@@ -366,7 +412,9 @@ that user's default shell from `/etc/passwd` (`host::WslIdentity`), as the agent
 absent for a host kernel, and from a host below 1.3, whose hello a daemon of 1.3 reads as
 before. What the distribution reports is untrusted (spec §12.1): the user is 1 to 256 bytes
 without control characters and the shell an absolute POSIX path; the host drops an identity
-that fails this before it encodes the reliable hello, so the daemon never refuses it.
+that fails this before it encodes the reliable hello, and a daemon that still finds one invalid
+(a host of another build, other limits) reads it as absent: it never refuses the reliable hello
+for it.
 
 ## Versions
 
@@ -375,9 +423,11 @@ The negotiated version applies to the whole connection. A host sends `crop_item`
 `translate_path` and `resolve_link` only there. A receiver below 1.3 cannot decode them, so a
 peer of this build offers 1.3 only once it serves them: a daemon that negotiated 1.3 must store
 items, and a host that negotiated 1.3 must answer path questions. Until then this build's daemon
-and hosts speak at most 1.2 (`host::DAEMON_SUPPORTED`, `host::HOST_SUPPORTED`), and a host of a
-later build that speaks 1.3 meets this daemon at 1.2 and holds its items. The field of 1.3 in
-`kernel_hello` (`wsl`) is ignored by an earlier daemon.
+and hosts speak at most 1.2 (`host::DAEMON_SUPPORTED`, `host::HOST_SUPPORTED`). A host of a later
+build that speaks 1.3 meets such a daemon at 1.2: its CROP endpoint then answers producers
+"unavailable" and nothing of CROP enters its reliable sequence ("Rich output (1.3)"), and while
+it holds an unacknowledged CROP message from an earlier 1.3 connection it accepts no daemon below
+1.3. The field of 1.3 in `kernel_hello` (`wsl`) is ignored by an earlier daemon.
 
 ## Interrupt and input
 
@@ -436,6 +486,7 @@ Credit bounds data, never control, and is a **bounded window** per connection.
 - **Counted:** `output`, `screen`, (1.2) `clipboard_write`, and (1.3) `crop_item` and
   `crop_asset_part` against the window the daemon grants the host; `input` against the window the
   host grants the daemon. A message counts its encoded length (frame header excluded).
+  A CROP message the daemon drops (invalid, or its target gone) is consumed at once.
 - **Exempt:** everything else — `launch`, `submit_run`, `resize`, `interrupt`, `terminate`,
   `kill`, `watch_screen`, `complete`, `completions`, `clipboard_decision`, (1.3)
   `translate_path`, `resolve_link`, `path_translated`, `link_resolved`, `credit`, `ack`,

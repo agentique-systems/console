@@ -123,13 +123,38 @@ pub const MAX_ASSET_PART_BYTES: usize = 768 * 1024;
 /// Most assets one item refers to *(tunable)*.
 pub const MAX_ITEM_ASSETS: usize = 16;
 
-/// Most items attached to one run or `Output` cell *(tunable)*: bounds a document's metadata
-/// (spec §7.4 kind 1); a producer's further items become nothing but an error in its log.
+/// Most items attached to one run or `Output` cell *(tunable)*. A new item for a target that
+/// holds this many removes the target's oldest item first, in a delta of its own
+/// ([`crate::document::Document::add_item`]): items are never refused for want of room.
 pub const MAX_ITEMS_PER_TARGET: usize = 256;
 
+/// Most items one document holds *(tunable)*: with [`MAX_ITEM_BYTES_PER_DOCUMENT`] it bounds the
+/// descriptors every subscribed client holds and every snapshot carries (spec §7.4 kind 1: a
+/// snapshot of a few megabytes; §10.3). A new item beyond it removes the document's oldest items
+/// first, those of runs that are neither pinned nor bookmarked (and of `Output` cells) before
+/// those of marked runs, as retention prunes output (spec §10.3).
+pub const MAX_ITEMS_PER_DOCUMENT: usize = 1_024;
+
+/// Most bytes of item descriptors one document holds *(tunable)*, each counted as
+/// [`crate::item::OutputItem::budget_bytes`] (at least its encoded size). Beyond it the same
+/// rule as [`MAX_ITEMS_PER_DOCUMENT`] applies.
+pub const MAX_ITEM_BYTES_PER_DOCUMENT: u64 = 1024 * 1024;
+
 /// Longest start of an item's fallback text kept in its descriptor, in bytes *(tunable)*: the
-/// whole text is fetched with the item (spec §9.1).
-pub const MAX_ITEM_PREVIEW_BYTES: usize = 4 * 1024;
+/// whole text is fetched with the item (spec §9.1), so search and export never need more here.
+pub const MAX_ITEM_PREVIEW_BYTES: usize = 1024;
+
+/// Most bytes of stored CROP assets of one kernel session *(tunable)*: the per-session quota of
+/// spec §9.5 (256 MB), applied to the assets the daemon stores.
+pub const MAX_ASSET_BYTES_PER_SESSION: u64 = 256_000_000;
+
+/// Most bytes of stored CROP assets of one document's items *(tunable)* (spec §9.5, §10.1
+/// "Quota + LRU").
+pub const MAX_ASSET_BYTES_PER_DOCUMENT: u64 = 512_000_000;
+
+/// Most bytes of stored CROP assets in all *(tunable)* (spec §10.1). Assets are not output: they
+/// count against these quotas, not against the output budgets of spec §10.3.
+pub const MAX_ASSET_BYTES_TOTAL: u64 = 1_000_000_000;
 
 /// Longest item kind (`console.table`), in bytes *(tunable)*.
 pub const MAX_ITEM_KIND_BYTES: usize = 64;
@@ -200,6 +225,16 @@ mod tests {
             (50_000_000, 100_000_000, 256_000_000),
             "spec §9.5"
         );
+        assert_eq!(MAX_ASSET_BYTES_PER_SESSION, MAX_SESSION_IMAGE_BYTES, "spec §9.5: per session");
+    }
+
+    #[test]
+    fn asset_quotas_hold_the_largest_asset_and_nest() {
+        // An asset of the largest size fits every quota, and each quota fits the next.
+        assert!(MAX_ASSET_BYTES <= MAX_ASSET_BYTES_PER_SESSION);
+        assert!(MAX_ASSET_BYTES_PER_SESSION <= MAX_ASSET_BYTES_PER_DOCUMENT);
+        assert!(MAX_ASSET_BYTES_PER_DOCUMENT <= MAX_ASSET_BYTES_TOTAL);
+        assert!(MAX_ITEMS_PER_TARGET <= MAX_ITEMS_PER_DOCUMENT);
     }
 
     #[test]

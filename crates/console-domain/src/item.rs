@@ -9,7 +9,8 @@
 //!
 //! The bounds here are the contract's: the CROP message limit of 1 MB for payload and fallback
 //! text together, assets of at most 100 MB, and the descriptor's own bounds, so that a document's
-//! metadata stays bounded ([`crate::limits`]).
+//! metadata stays bounded ([`crate::limits`]): a descriptor's size ([`OutputItem::budget_bytes`])
+//! counts against its document's budget ([`crate::document::Document::add_item`]).
 
 use crate::ids::{AssetId, ItemId, KernelSessionId, RunId};
 use crate::limits::{
@@ -17,6 +18,20 @@ use crate::limits::{
     MAX_ITEM_KIND_BYTES, MAX_ITEM_PREVIEW_BYTES, MAX_MEDIA_TYPE_BYTES, MAX_TEXT_BYTES,
     has_control_chars,
 };
+
+/// The kind an error item takes when the kind its producer gave is not one ([`valid_kind`]):
+/// a client shows it, like every error item, as its fallback text (spec §9.1).
+pub const ERROR_ITEM_KIND: &str = "console.error";
+
+/// The reason an error item gives when nothing better is known.
+pub const INVALID_ITEM_REASON: &str = "the item is not valid";
+
+/// Bytes a descriptor counts besides its texts and assets ([`OutputItem::budget_bytes`]): its IDs,
+/// numbers, and field keys encoded, rounded up.
+const ITEM_FIXED_BYTES: u64 = 160;
+
+/// Bytes an asset reference counts besides its media type ([`OutputItem::budget_bytes`]).
+const ASSET_FIXED_BYTES: u64 = 40;
 use crate::output::{LogicalLine, OutputSource, StyledText};
 use crate::time::Timestamp;
 
@@ -103,6 +118,36 @@ pub fn valid_kind(kind: &str) -> bool {
         && kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
+/// `text` as an item's fallback text may hold it: control characters other than tab and line
+/// feed removed, cut to [`MAX_CROP_MESSAGE_BYTES`] at a character boundary. What an error item
+/// keeps of its producer's text (host.md "Rich output (1.3)").
+#[must_use]
+pub fn sanitize_fallback_text(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len().min(MAX_CROP_MESSAGE_BYTES));
+    for c in text.chars().filter(|c| !c.is_control() || *c == '\t' || *c == '\n') {
+        if kept.len() + c.len_utf8() > MAX_CROP_MESSAGE_BYTES {
+            break;
+        }
+        kept.push(c);
+    }
+    kept
+}
+
+/// `reason` as an error item may give it: control characters removed, cut to
+/// [`MAX_ITEM_ERROR_BYTES`] at a character boundary; [`INVALID_ITEM_REASON`] when nothing is
+/// left.
+#[must_use]
+pub fn sanitize_error_reason(reason: &str) -> String {
+    let mut kept = String::new();
+    for c in reason.chars().filter(|c| !c.is_control()) {
+        if kept.len() + c.len_utf8() > MAX_ITEM_ERROR_BYTES {
+            break;
+        }
+        kept.push(c);
+    }
+    if kept.is_empty() { INVALID_ITEM_REASON.to_owned() } else { kept }
+}
+
 /// Who made an item (spec §9.1 "Every item records its provenance").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Provenance {
@@ -173,6 +218,29 @@ pub fn validate_content(payload: &str, fallback_text: &str) -> Result<(), ItemEr
 }
 
 impl OutputItem {
+    /// What the descriptor counts against its document's budget
+    /// ([`crate::limits::MAX_ITEM_BYTES_PER_DOCUMENT`]): its kind, preview, and error reason,
+    /// each asset's media type, and a fixed amount for everything else; at least its encoded
+    /// size.
+    #[must_use]
+    pub fn budget_bytes(&self) -> u64 {
+        let len = |text: &str| u64::try_from(text.len()).unwrap_or(u64::MAX);
+        let reason = match &self.state {
+            ItemState::Ok => 0,
+            ItemState::Error(reason) => len(reason),
+        };
+        let assets: u64 = self
+            .assets
+            .iter()
+            .map(|asset| ASSET_FIXED_BYTES.saturating_add(len(&asset.media_type)))
+            .fold(0, u64::saturating_add);
+        ITEM_FIXED_BYTES
+            .saturating_add(len(&self.kind))
+            .saturating_add(len(&self.fallback_preview))
+            .saturating_add(reason)
+            .saturating_add(assets)
+    }
+
     /// Checks the descriptor on its own: its kind, its preview, the CROP message limit, an
     /// error reason exactly on an error item, its assets, and a provenance that matches its
     /// target.
@@ -228,29 +296,27 @@ impl OutputItem {
 /// [`MAX_TEXT_BYTES`] at character boundaries, every segment but a line's last with
 /// `continues`. Tabs become spaces, the way output shows them. The daemon and every client cut
 /// the same way, so positions agree.
-#[must_use]
-pub fn fallback_lines(text: &str) -> Vec<LogicalLine> {
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        let line = line.replace('\t', " ");
-        let mut rest = line.as_str();
-        loop {
-            let mut cut = rest.len().min(MAX_TEXT_BYTES);
-            while !rest.is_char_boundary(cut) {
+///
+/// The lines are made one at a time, as they are read: a search of a whole fallback text of
+/// 1 MB holds one segment, never the text as lines ([`crate::search::SearchQuery::item_page`]).
+pub fn fallback_lines(text: &str) -> impl Iterator<Item = LogicalLine> + '_ {
+    text.split('\n').flat_map(|line| {
+        let mut rest = Some(line);
+        std::iter::from_fn(move || {
+            let current = rest?;
+            let mut cut = current.len().min(MAX_TEXT_BYTES);
+            while !current.is_char_boundary(cut) {
                 cut -= 1;
             }
-            let (segment, tail) = rest.split_at(cut);
+            let (segment, tail) = current.split_at(cut);
             let continues = !tail.is_empty();
-            // Without control characters (checked with the content) and within the bound.
-            let text = StyledText::plain(segment).unwrap_or_default();
-            lines.push(LogicalLine::segment(text, 0, continues));
-            rest = tail;
-            if !continues {
-                break;
-            }
-        }
-    }
-    lines
+            rest = continues.then_some(tail);
+            // A tab and a space are one byte each, so the cut is the same. Without control
+            // characters (checked with the content) and within the bound.
+            let text = StyledText::plain(segment.replace('\t', " ")).unwrap_or_default();
+            Some(LogicalLine::segment(text, 0, continues))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -335,15 +401,47 @@ mod tests {
 
     #[test]
     fn fallback_text_is_cut_into_lines_and_segments_like_output() {
-        let lines = fallback_lines("a\tb\n\nc");
+        let lines: Vec<LogicalLine> = fallback_lines("a\tb\n\nc").collect();
         let texts: Vec<&str> = lines.iter().map(|line| line.text.text()).collect();
         assert_eq!(texts, ["a b", "", "c"]);
         assert!(lines.iter().all(|line| !line.continues));
         let long = "é".repeat(MAX_TEXT_BYTES);
-        let lines = fallback_lines(&long);
+        let lines: Vec<LogicalLine> = fallback_lines(&long).collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].continues && !lines[1].continues);
         assert_eq!(lines.iter().map(|line| line.text.text()).collect::<String>(), long);
         assert!(lines.iter().all(|line| line.validate().is_ok()));
+        // A tab at a cut stays where it is: a space of the same length.
+        let tabs = format!("{}\t{}", "x".repeat(MAX_TEXT_BYTES - 1), "y");
+        let lines: Vec<LogicalLine> = fallback_lines(&tabs).collect();
+        assert_eq!(lines[0].text.text(), format!("{} ", "x".repeat(MAX_TEXT_BYTES - 1)));
+        assert_eq!(lines[1].text.text(), "y");
+        assert_eq!(fallback_lines("").count(), 1, "an empty text is one empty line");
+    }
+
+    #[test]
+    fn what_an_error_item_keeps_is_valid() {
+        let text = format!("ok\tline\n\u{1b}[2J{}", "é".repeat(MAX_CROP_MESSAGE_BYTES));
+        let kept = sanitize_fallback_text(&text);
+        assert!(kept.starts_with("ok\tline\n[2J"));
+        assert!(kept.len() <= MAX_CROP_MESSAGE_BYTES);
+        assert_eq!(validate_content("", &kept), Ok(()));
+        assert_eq!(sanitize_error_reason("\u{7}"), INVALID_ITEM_REASON);
+        let reason = sanitize_error_reason(&"ü".repeat(MAX_ITEM_ERROR_BYTES));
+        assert!(reason.len() <= MAX_ITEM_ERROR_BYTES && !has_control_chars(&reason));
+        assert!(valid_kind(ERROR_ITEM_KIND));
+    }
+
+    #[test]
+    fn a_descriptor_counts_its_texts_and_assets() {
+        let plain = item();
+        let base = plain.budget_bytes();
+        assert_eq!(base, ITEM_FIXED_BYTES + 13 + 21, "kind and preview");
+        let asset =
+            AssetRef { id: AssetId::new(), media_type: "image/png".into(), size: MAX_ASSET_BYTES };
+        let with_asset = OutputItem { assets: vec![asset], ..plain.clone() };
+        assert_eq!(with_asset.budget_bytes(), base + ASSET_FIXED_BYTES + 9);
+        let error = OutputItem { state: ItemState::Error("bad".into()), ..plain };
+        assert_eq!(error.budget_bytes(), base + 3);
     }
 }

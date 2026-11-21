@@ -25,7 +25,8 @@ use crate::storage::{Commit, Step, Write};
 type Request = pb::client_message::Body;
 
 /// The host protocol of the hosts in these tests: with the fallback to Raw level.
-const HOST: console_protocol::ProtocolVersion = console_protocol::host::CURRENT;
+// The newest host protocol a daemon of this build negotiates (`host::DAEMON_SUPPORTED`).
+const HOST: console_protocol::ProtocolVersion = console_protocol::host::V1_2;
 
 fn at(ms: u64) -> Now {
     Now { wall: Timestamp(ms), mono: tokio::time::Instant::now() }

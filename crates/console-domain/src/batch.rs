@@ -1,10 +1,13 @@
 //! Run batches: run all, run from here, run selection (spec §3.6, F-026).
 //!
-//! A batch queues one run of each of its cells, in order, in one transaction. Unless the user
-//! chose "continue on failure", it stops at the first run that fails or is interrupted: the runs
-//! of the batch after it that have not started are withdrawn, in the same transaction as that
-//! run's end, so the kernel is never handed one of them ([`RunBatch::finished`]). The daemon keeps
-//! the batch with its runs; a client's stand-in daemon follows the same rule.
+//! A batch queues one run of each of its cells, in order, in one transaction. It stops at the
+//! first run that is interrupted, and, unless the user chose "continue on failure", at the first
+//! that fails: the runs of the batch after it that have not started are withdrawn, in the same
+//! transaction as that run's end, so the kernel is never handed one of them
+//! ([`RunBatch::finished`]). An interrupted run always stops its batch (spec §3.4: `Interrupted`
+//! is the user's interrupt, or the kernel's loss, which ends the queue anyway): continuing on
+//! failure never makes a batch the user interrupted run on. The daemon keeps the batch with its
+//! runs; a client's stand-in daemon follows the same rule.
 
 use std::collections::BTreeSet;
 
@@ -23,12 +26,17 @@ pub enum BatchError {
     Duplicate,
 }
 
-/// Whether a run that ended with `status` stops a batch that does not continue on failure: it
-/// failed or was interrupted (spec §3.6). `Succeeded` and `Unknown` (a kernel that reports no
-/// status) go on.
+/// Whether a run that ended with `status` stops its batch (spec §3.6): an interrupted run always
+/// (the user's interrupt: `interrupt_run`, or a Ctrl-C key that ended the run, host.md "Interrupt
+/// and input"), a failed one unless the batch continues on failure. `Succeeded` and `Unknown` (a
+/// kernel that reports no status) go on.
 #[must_use]
-pub fn stops_batch(status: RunStatus) -> bool {
-    matches!(status, RunStatus::Failed(_) | RunStatus::Interrupted)
+pub fn stops_batch(status: RunStatus, continue_on_failure: bool) -> bool {
+    match status {
+        RunStatus::Interrupted => true,
+        RunStatus::Failed(_) => !continue_on_failure,
+        _ => false,
+    }
 }
 
 /// One batch: its runs in the order they were queued, and its rule.
@@ -77,13 +85,13 @@ impl RunBatch {
     }
 
     /// A run of the batch ended with `status`. Returns the runs to withdraw, in the same
-    /// transaction: when it stops the batch, every run of the batch queued after it (the caller
-    /// withdraws those that have not started; a run that started meanwhile, which sequential
-    /// execution rules out, ends as it ends). Nothing for a run of another batch, for a batch that
-    /// continues on failure, or once the batch has stopped.
+    /// transaction: when it stops the batch ([`stops_batch`]), every run of the batch queued
+    /// after it (the caller withdraws those that have not started; a run that started meanwhile,
+    /// which sequential execution rules out, ends as it ends). Nothing for a run of another
+    /// batch, for a run that does not stop it, or once the batch has stopped.
     pub fn finished(&mut self, run: RunId, status: RunStatus) -> Vec<RunId> {
         let Some(at) = self.runs.iter().position(|r| *r == run) else { return Vec::new() };
-        if self.stopped || self.continue_on_failure || !stops_batch(status) {
+        if self.stopped || !stops_batch(status, self.continue_on_failure) {
             return Vec::new();
         }
         self.stopped = true;
@@ -125,6 +133,9 @@ mod tests {
         let mut onward = RunBatch::new(ids.clone(), true).unwrap();
         assert_eq!(onward.finished(ids[0], RunStatus::Failed(2)), Vec::<RunId>::new());
         assert_eq!(batch.finished(RunId::new(), RunStatus::Failed(1)), Vec::<RunId>::new());
+        // Continuing on failure never runs on past the user's interrupt.
+        assert_eq!(onward.finished(ids[1], RunStatus::Interrupted), vec![ids[2]]);
+        assert!(onward.stopped());
     }
 
     fn status() -> impl Strategy<Value = RunStatus> {
@@ -138,8 +149,8 @@ mod tests {
 
     proptest! {
         /// Runs end in order (one kernel runs one at a time, spec §3.6); a withdrawn run never
-        /// ends. Exactly the runs after the first failure or interrupt are withdrawn, unless the
-        /// batch continues on failure, and none is withdrawn twice.
+        /// ends. Exactly the runs after the first interrupt, or the first failure unless the batch
+        /// continues on failure, are withdrawn, and none is withdrawn twice.
         #[test]
         fn exactly_the_runs_after_the_first_failure_are_withdrawn(
             statuses in proptest::collection::vec(status(), 1..40),
@@ -156,14 +167,18 @@ mod tests {
                 ended += 1;
                 withdrawn.extend(batch.finished(*run, *status));
             }
-            let first_stop = statuses.iter().position(|s| stops_batch(*s));
-            match (continue_on_failure, first_stop) {
-                (false, Some(at)) => {
+            let first_stop = statuses.iter().position(|s| match s {
+                RunStatus::Interrupted => true,
+                RunStatus::Failed(_) => !continue_on_failure,
+                _ => false,
+            });
+            match first_stop {
+                Some(at) => {
                     prop_assert_eq!(&withdrawn, &ids[at + 1..].to_vec());
                     prop_assert_eq!(ended, at + 1);
                     prop_assert!(batch.stopped());
                 }
-                _ => {
+                None => {
                     prop_assert!(withdrawn.is_empty());
                     prop_assert_eq!(ended, ids.len());
                 }

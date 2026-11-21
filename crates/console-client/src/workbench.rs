@@ -408,7 +408,10 @@ impl Client {
     /// [`crate::StreamMessage::Workbench`] events follow on [`Client::events`] (call it first).
     /// With `resume_after` (the last event applied, from this daemon instance) the daemon sends
     /// the later ones if it still keeps them (`resumed`); otherwise the caller lists everything
-    /// again after this reply and applies events in arrival order.
+    /// again after this reply and applies events in arrival order. The caller passes
+    /// `resume_after` only when [`Client::daemon`]'s instance ID is the one its events came from:
+    /// a sequence number of another daemon instance is void (spec §7.2), and the daemon cannot
+    /// tell one that happens to be within its own range.
     pub fn subscribe_workbench(
         &self,
         resume_after: Option<u64>,

@@ -1072,9 +1072,10 @@ fn crop_messages_are_reliable_credited_data_checked_again_by_the_daemon() {
         offset: 0,
         data: vec![1; MAX_ASSET_PART_BYTES],
         size: 1 << 21,
+        media_type: "image/png".into(),
     });
     for message in [item, part] {
-        let body = HostBody::from(&message);
+        let body = HostBody::try_from(&message).unwrap();
         assert!(is_reliable(&body) && host_message_uses_credit(&body));
         assert_eq!(
             host_data_consumption(&body, Some(Delivery::New)),
@@ -1087,7 +1088,10 @@ fn crop_messages_are_reliable_credited_data_checked_again_by_the_daemon() {
         let decoded = pb::HostMessage::decode(wire.encode_to_vec().as_slice()).unwrap();
         let body = decoded.body.unwrap();
         assert!(HostEvent::try_from(body.clone()).is_err(), "not a run event");
-        assert_eq!(CropMessage::try_from(body), Ok(message));
+        assert_eq!(CropMessage::try_from(body.clone()), Ok(message.clone()));
+        let receipt = CropReceipt::read(body);
+        assert_eq!(receipt.consumption(), Consumption::WhenFlushed);
+        assert_eq!(receipt, CropReceipt::Store(message));
     }
     // An error item: the producer's fallback text, no payload, a reason.
     let error = CropItem {
@@ -1098,7 +1102,8 @@ fn crop_messages_are_reliable_credited_data_checked_again_by_the_daemon() {
     assert_eq!(error.validate(), Ok(()));
     let descriptor = error.descriptor(KernelSessionId::new(), OutputSource::Cell(CellId::new()));
     assert_eq!(descriptor.validate(), Ok(()), "attached to an Output cell");
-    // Refused again by the daemon: what the host should not have sent.
+    // What the host must not send: it sends each as an ERROR item instead, and a daemon that
+    // still finds one on the wire acknowledges it and drops it (never a protocol error).
     let refused = [
         CropItem { kind: "Console Table".into(), ..crop_item(None) },
         CropItem { payload: "x".repeat(MAX_CROP_MESSAGE_BYTES), ..crop_item(None) },
@@ -1117,24 +1122,85 @@ fn crop_messages_are_reliable_credited_data_checked_again_by_the_daemon() {
         },
     ];
     for item in refused {
-        let body = HostBody::from(&CropMessage::Item(item.clone()));
-        assert!(CropMessage::try_from(body).is_err(), "{item:?}");
+        let raw = HostBody::CropItem(crop_item_to_wire(&item));
+        assert!(CropMessage::try_from(raw.clone()).is_err(), "{item:?}");
+        let receipt = CropReceipt::read(raw);
+        assert!(matches!(receipt, CropReceipt::Drop(_)), "{item:?}");
+        assert_eq!(receipt.consumption(), Consumption::Now, "its credit returns at once");
+        // The host's encoder makes it a valid ERROR item, with the producer's ID and run.
+        let sent = HostBody::try_from(&CropMessage::Item(item.clone())).unwrap();
+        let Ok(CropMessage::Item(error)) = CropMessage::try_from(sent) else {
+            panic!("a valid item: {item:?}")
+        };
+        assert!(matches!(error.state, ItemState::Error(_)), "{item:?}");
+        assert!(error.payload.is_empty() && error.assets.is_empty());
+        assert_eq!((error.id, error.run, error.at), (item.id, item.run, item.at));
+        assert_eq!(error, item.sanitized());
     }
-    for part in [
-        CropAssetPart { asset: AssetId::new(), offset: 0, data: Vec::new(), size: 4 },
-        CropAssetPart { asset: AssetId::new(), offset: 3, data: vec![0; 2], size: 4 },
-        CropAssetPart {
-            asset: AssetId::new(),
-            offset: 0,
-            data: vec![0; 1],
-            size: MAX_ASSET_BYTES + 1,
-        },
+    let control = CropItem { fallback_text: "a\u{1b}[2Jb\tc".into(), ..crop_item(None) };
+    assert_eq!(control.sanitized().fallback_text, "a[2Jb\tc", "control characters removed");
+    let unkind = CropItem { kind: "Console Table".into(), ..crop_item(None) };
+    assert_eq!(unkind.sanitized().kind, ERROR_ITEM_KIND);
+    let valid = crop_item(None);
+    assert_eq!(valid.sanitized(), valid, "a valid item goes as it is");
+    let part = |offset: u64, data: Vec<u8>, size: u64, media_type: &str| CropAssetPart {
+        asset: AssetId::new(),
+        offset,
+        data,
+        size,
+        media_type: media_type.into(),
+    };
+    for bad in [
+        part(0, Vec::new(), 4, "image/png"),
+        part(3, vec![0; 2], 4, "image/png"),
+        part(0, vec![0; 1], MAX_ASSET_BYTES + 1, "image/png"),
+        part(0, vec![0; 1], 4, "png"),
+        part(0, vec![0; 1], 4, ""),
     ] {
-        let body = HostBody::from(&CropMessage::AssetPart(part.clone()));
-        assert!(CropMessage::try_from(body).is_err(), "{:?}", part.offset);
+        let message = CropMessage::AssetPart(bad.clone());
+        assert!(HostBody::try_from(&message).is_err(), "never sent: {bad:?}");
+        let raw = HostBody::CropAssetPart(crop_asset_part_to_wire(&bad));
+        assert!(CropMessage::try_from(raw.clone()).is_err(), "{bad:?}");
+        assert!(matches!(CropReceipt::read(raw), CropReceipt::Drop(_)));
     }
-    let last = CropAssetPart { asset: AssetId::new(), offset: 2, data: vec![0; 2], size: 4 };
-    assert!(last.completes());
+    assert!(part(2, vec![0; 2], 4, "image/png").completes());
+    // Not a CROP message at all: dropped as well, never decoded as one.
+    let other = HostBody::Status(pb::HostStatus::default());
+    assert!(matches!(CropReceipt::read(other), CropReceipt::Drop(_)));
+}
+
+#[test]
+fn an_item_names_only_complete_assets_of_its_own_session() {
+    // Host.md "Rich output (1.3)": the daemon serves an asset only for the session that sent
+    // it, whole, with the size and media type the item gives.
+    let session = KernelSessionId::new();
+    let item = crop_item(Some(RunId::new()));
+    let asset = item.assets[0].clone();
+    let uploaded = UploadedAsset {
+        kernel_session: session,
+        media_type: asset.media_type.clone(),
+        size: asset.size,
+        complete: true,
+    };
+    let asset_id = asset.id;
+    let held = |up: UploadedAsset| move |id: AssetId| (id == asset_id).then(|| up.clone());
+    assert_eq!(item.clone().with_assets_checked(session, held(uploaded.clone())), item);
+    let refused = [
+        UploadedAsset { complete: false, ..uploaded.clone() },
+        UploadedAsset { kernel_session: KernelSessionId::new(), ..uploaded.clone() },
+        UploadedAsset { size: asset.size + 1, ..uploaded.clone() },
+        UploadedAsset { media_type: "image/jpeg".into(), ..uploaded.clone() },
+    ];
+    for up in refused {
+        let checked = item.clone().with_assets_checked(session, held(up.clone()));
+        assert!(matches!(checked.state, ItemState::Error(_)), "{up:?}");
+        assert!(checked.assets.is_empty() && checked.payload.is_empty(), "{up:?}");
+        assert_eq!(checked.validate(), Ok(()), "a valid error item");
+    }
+    let missing = item.clone().with_assets_checked(session, |_| None);
+    assert!(matches!(missing.state, ItemState::Error(_)));
+    let none = CropItem { assets: Vec::new(), ..item };
+    assert_eq!(none.clone().with_assets_checked(session, |_| None), none, "no asset to check");
 }
 
 #[test]
@@ -1167,6 +1233,18 @@ fn path_and_link_questions_have_exactly_one_answer_each() {
     let later = pb::PathTranslated { req: 3, resolution: 9, path: None };
     assert_eq!(PathAnswer::try_from(later).unwrap().resolution, Resolution::Unavailable);
     assert!(PathQuery::try_from(pb::TranslatePath { req: 0, ..Default::default() }).is_err());
+    // Only absolute paths reach the agent, in either direction.
+    for relative in [EnvPath::Host(PathBuf::from("-u")), EnvPath::Host(PathBuf::from("a\\b"))] {
+        let query = PathQuery { req: 5, path: relative.clone(), to: ExecEnv::Host };
+        assert!(pb::TranslatePath::try_from(&query).is_err(), "{relative:?}");
+        let wire = pb::TranslatePath {
+            req: 5,
+            path: Some((&relative).try_into().unwrap()),
+            to: Some((&ExecEnv::Host).into()),
+        };
+        assert!(PathQuery::try_from(wire).is_err(), "{relative:?}");
+    }
+    assert!(MAX_PATH_QUESTIONS > 0);
 
     let link = LinkQuery { req: 4, uri: "file:///home/dev/notes.md".into() };
     assert_eq!(LinkQuery::try_from(pb::ResolveLink::from(&link)), Ok(link));
@@ -1187,6 +1265,24 @@ fn path_and_link_questions_have_exactly_one_answer_each() {
     let missing =
         pb::LinkResolved { req: 4, resolution: pb::Resolution::Ok as i32, ..Default::default() };
     assert!(LinkAnswer::try_from(missing).is_err(), "found, but no path");
+    // Spec §12.2: a link the agent resolves to a network path, or to another distribution, is
+    // sent as NONE; one on the wire anyway is refused.
+    let wsl = EnvPath::Wsl { distro: "Ubuntu".into(), path: "//evil/share".into() };
+    for host_path in [r"\\evil\share", r"\\wsl.localhost\Debian\x", r"\\?\UNC\evil\share"] {
+        let host_path = EnvPath::Host(PathBuf::from(host_path));
+        let link = crate::client::ResolvedLink { path: wsl.clone(), host_path: host_path.clone() };
+        let answer = LinkAnswer { req: 4, resolution: Resolution::Found(link) };
+        let sent = pb::LinkResolved::try_from(&answer).unwrap();
+        assert_eq!(sent.resolution, pb::Resolution::None as i32, "{host_path:?}");
+        assert_eq!((sent.path, sent.host_path), (None, None));
+        let raw = pb::LinkResolved {
+            req: 4,
+            resolution: pb::Resolution::Ok as i32,
+            path: Some((&wsl).try_into().unwrap()),
+            host_path: Some((&host_path).try_into().unwrap()),
+        };
+        assert!(LinkAnswer::try_from(raw).is_err(), "{host_path:?}");
+    }
     // Neither question nor answer is reliable data.
     for body in
         [HostBody::PathTranslated(Default::default()), HostBody::LinkResolved(Default::default())]
@@ -1220,9 +1316,17 @@ fn a_wsl_kernels_identity_is_checked_dropped_when_invalid_and_ignored_by_1_2() {
     ] {
         assert!(bad.validate().is_err(), "{bad:?}");
         // The host drops it, so the reliable hello is never refused for it.
-        let event = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: Some(bad) };
+        let event =
+            HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: Some(bad.clone()) };
         let HostBody::KernelHello(wire) = HostBody::from(&event) else { panic!("a hello") };
         assert_eq!(wire.wsl, None);
+        // A daemon that gets one anyway (a host of another build) reads it as absent.
+        let raw = pb::KernelHello {
+            wsl: Some(pb::WslIdentity { user: bad.user, shell: bad.shell }),
+            ..wire
+        };
+        let read = HostEvent::try_from(HostBody::KernelHello(raw)).expect("never refused");
+        assert_eq!(read, HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None });
     }
 }
 
@@ -1232,7 +1336,7 @@ fn hosts_of_1_3_and_daemons_of_1_2_meet_at_1_2() {
     let host = hello(ClientKind::Host, "0.3.0", &[V1_3], &[]);
     let accepted = accept_hello(&host, &[V1_2], ACCEPTED_KINDS).unwrap();
     assert_eq!(accepted.negotiated, V1_2);
-    assert!(!supports_crop(accepted.negotiated), "the host keeps its items");
+    assert!(!supports_crop(accepted.negotiated), "the host's endpoint refuses submissions");
     assert!(!supports_paths(accepted.negotiated), "the daemon asks no path");
     let both = accept_hello(&host, &[V1_3], ACCEPTED_KINDS).unwrap();
     assert!(supports_crop(both.negotiated) && supports_paths(both.negotiated));

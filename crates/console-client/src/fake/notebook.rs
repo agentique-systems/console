@@ -23,9 +23,16 @@
 //! `hand_over`. Besides the document operations of 2.0 (insert, edit, move, delete, run, cancel,
 //! clear). It serves no workspace, view, or kernel operation.
 //!
+//! Every stream message goes through `console_protocol::client::stream_message_for` on its way
+//! to a connection, as the daemon's must: nothing of a later minor reaches an earlier client,
+//! and a subscriber of 2.2 or earlier gets deltas and snapshot pages without items. Item
+//! contents go with their items (a clear, a deleted cell, room made for newer items).
+//!
 //! It is a model of the protocol, not of the daemon: it never coalesces or holds back stream
-//! messages, keeps every delta and workbench event for `resume_after`, treats every client as
-//! the size authority, and accepts input for any running run of its documents.
+//! messages, keeps every delta and workbench event for `resume_after` (it cannot tell a
+//! sequence number of another daemon instance: a client drops `resume_after` when the instance
+//! changed), treats every client as the size authority, and accepts input for any running run
+//! of its documents.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -46,7 +53,7 @@ use console_domain::ids::{
     AssetId, CellId, DocumentId, ItemId, KernelSessionId, ProfileId, RunId, SurfaceId, WorkspaceId,
 };
 use console_domain::input::InputEvent;
-use console_domain::item::{OutputItem, fallback_lines};
+use console_domain::item::OutputItem;
 use console_domain::kernel::{KernelLevel, KernelSessionInfo, LaunchSpec, Profile, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::{RunMarks, RunOrigin, RunStatus};
@@ -133,13 +140,12 @@ struct Peer {
     version: Option<ProtocolVersion>,
 }
 
-/// A kernel session's OSC 52 writes: the daemon's state, the clients its open question went
-/// to, the question's write, and the one client that writes (client.md "Clipboard").
+/// A kernel session's OSC 52 writes: the daemon's state (which keeps the question's write), the
+/// clients its open question went to, and the one client that writes (client.md "Clipboard").
 #[derive(Default)]
 struct Clipboard {
     session: ClipboardSession,
     asked: BTreeSet<u64>,
-    question: Option<ClipboardWrite>,
     writer: Option<u64>,
 }
 
@@ -201,7 +207,19 @@ struct State {
 }
 
 impl State {
-    fn send(&self, peer: u64, message: pb::ServerMessage) {
+    /// Sends `message` to `peer`: a stream message as that connection may get it
+    /// ([`client::stream_message_for`]), or not at all.
+    fn send(&self, peer: u64, mut message: pb::ServerMessage) {
+        let version = self.version(peer);
+        if message.request_id == 0
+            && let Some(body) = &message.body
+        {
+            let sent = client::stream_message_for(body, version).map(std::borrow::Cow::into_owned);
+            match sent {
+                None => return,
+                Some(body) => message.body = Some(body),
+            }
+        }
         if let Some(peer) = self.peers.get(&peer) {
             let _ = peer.frames.send(message);
         }
@@ -236,20 +254,35 @@ impl State {
         document: DocumentId,
         operation: impl FnOnce(&mut Document) -> Result<Delta, DocumentError>,
     ) -> Result<Delta, DocumentError> {
-        let hosted = self.documents.get_mut(&document).ok_or(DocumentError::WrongDocument)?;
-        let delta = operation(&mut hosted.document)?;
-        self.publish(document, delta.clone());
-        Ok(delta)
+        let mut deltas =
+            self.change_all(document, |doc| operation(doc).map(|delta| vec![delta]))?;
+        deltas.pop().ok_or(DocumentError::Inconsistent("no delta"))
     }
 
+    /// Applies one document operation that makes several deltas and publishes them in order.
+    fn change_all(
+        &mut self,
+        document: DocumentId,
+        operation: impl FnOnce(&mut Document) -> Result<Vec<Delta>, DocumentError>,
+    ) -> Result<Vec<Delta>, DocumentError> {
+        let hosted = self.documents.get_mut(&document).ok_or(DocumentError::WrongDocument)?;
+        let deltas = operation(&mut hosted.document)?;
+        for delta in &deltas {
+            self.publish(document, delta.clone());
+        }
+        // An item's content goes with it (client.md: `fetch_item` is NOT_FOUND once removed).
+        let documents = &self.documents;
+        self.items.retain(|item, _| documents.values().any(|h| h.document.item(*item).is_some()));
+        Ok(deltas)
+    }
+
+    /// Sends a delta to the document's subscribers ([`State::send`] strips its item changes for
+    /// one of 2.2 or earlier) and keeps it for `resume_after`.
     fn publish(&mut self, document: DocumentId, delta: Delta) {
         let Some(hosted) = self.documents.get(&document) else { return };
         if let Ok(wire) = pb::DocumentDelta::try_from(&delta) {
-            // A subscriber of 2.2 or earlier gets no item changes (client.md "Versions").
-            let older = client::without_items(&wire);
             for peer in &hosted.subscribers {
-                let body = if client::takes_items(self.version(*peer)) { &wire } else { &older };
-                self.send(*peer, frame(0, Answer::Delta(body.clone())));
+                self.send(*peer, frame(0, Answer::Delta(wire.clone())));
             }
         }
         if let Some(hosted) = self.documents.get_mut(&document) {
@@ -283,7 +316,6 @@ impl State {
             if clipboard.writer == Some(peer) {
                 *clipboard = Clipboard::default();
             } else if clipboard.asked.remove(&peer) && clipboard.asked.is_empty() {
-                clipboard.question = None;
                 clipboard.session.abandon();
             }
         }
@@ -298,8 +330,8 @@ impl State {
 
     /// Carries out what the daemon's clipboard state says for `kernel`: questions go to the 2.2
     /// subscribers, a question's settlement only to the clients it asked, writes only to the
-    /// one writer (the client that allowed; under the setting Allow, the first 2.2 subscriber).
-    /// Nothing goes to a host (the stand-in has none).
+    /// one writer (the client that allowed; under the setting Allow, the longest-connected 2.2
+    /// subscriber, as the daemon chooses). Nothing goes to a host (the stand-in has none).
     fn clipboard_actions(&mut self, kernel: KernelSessionId, actions: Vec<ClipboardAction>) {
         let surface = self.primary().surface();
         let request = |write: ClipboardWrite, ask: bool| {
@@ -320,14 +352,11 @@ impl State {
                 }
                 ClipboardAction::Ask(write) => {
                     let asked = self.clipboard_clients();
-                    self.push(asked.clone(), &request(write.clone(), true));
-                    let state = self.clipboards.entry(kernel).or_default();
-                    state.asked = asked;
-                    state.question = Some(write);
+                    self.push(asked.clone(), &request(write, true));
+                    self.clipboards.entry(kernel).or_default().asked = asked;
                 }
                 ClipboardAction::Settle(verdict) => {
                     let state = self.clipboards.entry(kernel).or_default();
-                    state.question = None;
                     let asked = std::mem::take(&mut state.asked);
                     let settled = ClipboardSettled { kernel_session: kernel, verdict };
                     self.push(asked, &Answer::ClipboardSettled((&settled).into()));
@@ -365,14 +394,14 @@ impl State {
             let descriptor = document.item(item).ok_or_else(|| not_found("item"))?;
             let cell = Self::item_cell(document, descriptor).ok_or_else(|| not_found("item"))?;
             let text = self.items.get(&item).map_or("", |content| content.fallback_text.as_str());
-            let found =
-                request.query.find_in_output(cell, descriptor.target, 0, &fallback_lines(text));
-            let mut matches: Vec<_> =
-                found.into_iter().filter(|m| comes_after(&m.at, request.after.as_ref())).collect();
-            let limit = page_limit(request.limit);
-            let next = (matches.len() > limit).then(|| matches[limit - 1].at);
-            matches.truncate(limit);
-            return Ok(SearchPage { matches, next, unsearchable: false });
+            let after = request.after.as_ref();
+            return Ok(request.query.item_page(
+                cell,
+                descriptor.target,
+                text,
+                after,
+                request.limit,
+            ));
         }
         let cells: Vec<&Cell> = match request.scope {
             SearchScope::Cell(cell) => {
@@ -533,16 +562,15 @@ impl State {
             Request::SubscribeDocument(subscribe) => {
                 let document: DocumentId =
                     id("document", &subscribe.document).map_err(malformed)?;
-                let items = client::takes_items(self.version(peer));
                 let hosted =
                     self.documents.get_mut(&document).ok_or_else(|| not_found("document"))?;
                 hosted.subscribers.insert(peer);
                 let seq = hosted.document.seq();
+                // `send` strips items for a subscriber of 2.2 or earlier.
                 match subscribe.resume_after.filter(|after| *after <= seq) {
                     Some(after) => {
                         for delta in hosted.deltas.iter().filter(|d| d.seq > after) {
                             let wire = pb::DocumentDelta::try_from(delta).map_err(malformed)?;
-                            let wire = if items { wire } else { client::without_items(&wire) };
                             streams.push(Answer::Delta(wire));
                         }
                         Answer::DocumentSubscribed(pb::DocumentSubscribed {
@@ -969,14 +997,11 @@ impl State {
                     return Err(refuse(ErrorCode::NotFound, "no such kernel session"));
                 }
                 let state = self.clipboards.entry(kernel).or_default();
-                let (verdict, mut actions) = state.session.answer(decide.allow);
+                let (verdict, actions) = state.session.answer(decide.allow);
                 if verdict == ClipboardVerdict::Allow && !actions.is_empty() {
-                    // One writer per machine: the client that allowed.
+                    // One writer per machine: the client that allowed. The session delivers the
+                    // newest of the question's write and the one held behind it.
                     state.writer = Some(peer);
-                    let held = actions.iter().any(|a| matches!(a, ClipboardAction::Deliver(_)));
-                    if let Some(asked) = state.question.take().filter(|_| !held) {
-                        actions.insert(0, ClipboardAction::Deliver(asked));
-                    }
                 }
                 self.clipboard_actions(kernel, actions);
                 let settled = ClipboardSettled { kernel_session: kernel, verdict };
@@ -984,7 +1009,8 @@ impl State {
             }
             Request::Search(search) => {
                 let request = SearchRequest::try_from(&search).map_err(malformed)?;
-                Answer::SearchResults((&self.search(&request)?).into())
+                let page = self.search(&request)?;
+                Answer::SearchResults(client::search_results(&page, &request.scope))
             }
             Request::DaemonStatus(_) => {
                 let build = Self::build();
@@ -1074,7 +1100,10 @@ fn translate_by_rule(path: &EnvPath, to: &ExecEnv) -> Option<EnvPath> {
 }
 
 /// The stand-in's fixed rules for a `file:` URI of a kernel in `env`: a local host (empty or
-/// `localhost`), the path percent-decoded; a drive path loses the slash before its drive.
+/// `localhost`), the path percent-decoded; a drive path loses the slash before its drive. What it
+/// finds must then be a local file, as the daemon's answer must ([`ResolvedLink::check_for`]):
+/// never a network or device path, however the URI spells it (`file:////server/share`,
+/// `file:///%5C%5Cserver%5Cshare`).
 fn resolve_by_rule(uri: &str, env: &ExecEnv) -> Option<ResolvedLink> {
     let rest = uri.get(5..)?.strip_prefix("//")?;
     let (host, path) = rest.split_at(rest.find('/')?);
@@ -1082,20 +1111,22 @@ fn resolve_by_rule(uri: &str, env: &ExecEnv) -> Option<ResolvedLink> {
         return None;
     }
     let path = percent_decode(path)?;
-    match env {
+    let link = match env {
         ExecEnv::Host => {
             let bytes = path.as_bytes();
             let drive = bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':';
             let host_path =
                 EnvPath::Host(PathBuf::from(if drive { &path[1..] } else { path.as_str() }));
-            Some(ResolvedLink { path: host_path.clone(), host_path })
+            ResolvedLink { path: host_path.clone(), host_path }
         }
         ExecEnv::Wsl { distro } => {
             let path = EnvPath::Wsl { distro: distro.clone(), path };
             let host_path = translate_by_rule(&path, &ExecEnv::Host)?;
-            Some(ResolvedLink { path, host_path })
+            ResolvedLink { path, host_path }
         }
-    }
+    };
+    link.check_for(env).ok()?;
+    Some(link)
 }
 
 /// `%XX` escapes decoded; `None` for a broken escape or text that is not UTF-8.
@@ -1405,10 +1436,16 @@ impl NotebookDaemon {
         Ok(delta)
     }
 
-    /// Attaches a typed output item to a run that has started or to an `Output` cell (client
-    /// protocol 2.3): the descriptor goes to the subscribers as a delta, and `content` is what
-    /// `fetch_item` and an item search answer from.
-    pub fn add_item(&self, item: OutputItem, content: ItemContent) -> Result<Delta, DocumentError> {
+    /// Attaches a typed output item to a started run or an `Output` cell of the kernel session
+    /// its provenance names (client protocol 2.3): the descriptor goes to the subscribers as a
+    /// delta, after those that made room for it by removing the oldest items
+    /// (`Document::add_item`), whose contents go too; `content` is what `fetch_item` and an item
+    /// search answer from. Returns the deltas in order.
+    pub fn add_item(
+        &self,
+        item: OutputItem,
+        content: ItemContent,
+    ) -> Result<Vec<Delta>, DocumentError> {
         let mut state = lock(&self.state);
         let document = match item.target {
             OutputSource::Run(run) => state.document_of_run(run),
@@ -1419,9 +1456,9 @@ impl NotebookDaemon {
         }
         .ok_or(DocumentError::OutputChange(item.target))?;
         let id = item.id;
-        let delta = state.change(document, |doc| doc.add_item(item))?;
+        let deltas = state.change_all(document, |doc| doc.add_item(item))?;
         state.items.insert(id, content);
-        Ok(delta)
+        Ok(deltas)
     }
 
     /// Stores an asset's bytes for `fetch_asset`.
@@ -1478,13 +1515,8 @@ impl NotebookDaemon {
         let removed = Answer::KernelSessionRemoved(pb::KernelSessionRemoved {
             kernel_session: kernel_session.to_wire(),
         });
-        let told: Vec<u64> = state
-            .kernel_subscribers
-            .iter()
-            .copied()
-            .filter(|peer| state.version(*peer) >= client::V2_3)
-            .collect();
-        state.push(told, &removed);
+        // `send` keeps it from subscribers below 2.3.
+        state.push(state.kernel_subscribers.clone(), &removed);
     }
 
     /// The answer to every `complete` from now on.

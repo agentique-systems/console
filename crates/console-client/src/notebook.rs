@@ -19,7 +19,7 @@ use console_domain::run::{Run, RunMarks};
 use console_domain::search::{SearchPage, SearchRequest};
 use console_protocol::client::{
     AssetPart, ClipboardSettled, ItemContent, Reply, ResolvedLink, RunCellsRequest, asset_part_len,
-    complete_request, pb, resolve_link_request, runs_queued, set_run_marks_request,
+    complete_request, pb, resolve_link_request, runs_queued, search_page, set_run_marks_request,
     translate_path_request,
 };
 use console_protocol::common::convert::optional_id_bytes;
@@ -436,7 +436,9 @@ impl Client {
     /// The same file in another execution environment (a dropped file, a workspace root for a
     /// kernel elsewhere; spec §13.4): translated inside the WSL2 distribution by a live kernel
     /// session's agent, never by rewriting the string here. Quote it for the target shell
-    /// yourself. `NOT_FOUND` when no live kernel session of the distribution can translate.
+    /// yourself. `NOT_FOUND` when no live kernel session of the distribution can translate. A
+    /// path that is not absolute is refused without sending
+    /// ([`console_domain::env::EnvPath::check_absolute`]).
     pub fn translate_path(&self, path: &EnvPath, to: &ExecEnv) -> Result<EnvPath, ClientError> {
         let request = translate_path_request(path, to)
             .map_err(|error| refused(format!("invalid path: {error}")))?;
@@ -453,7 +455,9 @@ impl Client {
     /// The file a `file:` URI printed in `kernel_session` names (spec §3.8, §13.4): its path
     /// there and where the host opens it. Opens nothing: the caller opens `host_path` on the
     /// user's action only (spec §12.2 "Links"). Checked first
-    /// ([`console_protocol::client::is_file_uri`]).
+    /// ([`console_protocol::client::is_file_uri`]), and the answer again: a `host_path` that is
+    /// not a local file (a network or device path) is malformed, never returned
+    /// ([`ResolvedLink::validate`]).
     pub fn resolve_link(
         &self,
         kernel_session: KernelSessionId,
@@ -475,13 +479,17 @@ impl Client {
     /// `after`, in the order of [`console_domain::search::SearchPosition`], including output no
     /// client has loaded, checked against the request. Ask again with the page's `next` as
     /// `after` until a page comes without one; a page may hold no match and still have a
-    /// `next`. `UNSUPPORTED` without sending on a 2.0 or 2.1 connection.
+    /// `next`. `UNSUPPORTED` without sending on a 2.0 or 2.1 connection. A page of an item scope
+    /// (2.3) holds only that item's matches, each of which names it on the wire
+    /// ([`console_protocol::client::search_page`]): its positions are in the item's fallback
+    /// text, never output, so a find that merges scopes keeps each page's matches with their
+    /// scope.
     pub fn search(&self, request: &SearchRequest) -> Result<SearchPage, ClientError> {
         request.query.validate().map_err(|error| refused(format!("invalid search: {error}")))?;
         let Answer::SearchResults(reply) = self.request(Request::Search(request.into()))? else {
             return Err(unexpected(Reply::SearchResults));
         };
-        let page = SearchPage::try_from(reply).map_err(ClientError::Malformed)?;
+        let page = search_page(reply, &request.scope).map_err(ClientError::Malformed)?;
         page.validate(request.after.as_ref()).map_err(|error| {
             ClientError::Malformed(ConvertError::Invalid {
                 field: "search_results",
