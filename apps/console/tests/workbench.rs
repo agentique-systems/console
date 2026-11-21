@@ -19,6 +19,10 @@
 //! a view closed through its dialog, and a keymap file's notice and keys). Screenshots of each
 //! step are saved.
 //!
+//! The second test, `the_workflow_on_a_desktop`, is Scenario W: the realistic workflow of spec
+//! §17 M2 (an API server, a test loop, a plain shell, and notes in four notebooks) across a
+//! close and reopen of the window and a kill of the daemon (`tests/workbench.ps1 -Scenario W`).
+//!
 //! # Where it runs
 //!
 //! Only on an EC2 desktop builder, as its standard user `console-runner`, for the reasons and in
@@ -36,12 +40,19 @@
 #[test]
 #[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
 fn the_workbench_on_a_desktop() {
-    real::run();
+    real::run("", "m2-03");
+}
+
+/// Scenario W; ignored unless asked for, see the top of this file.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_workflow_on_a_desktop() {
+    real::run("W", "m2-10");
 }
 
 #[cfg(not(windows))]
 mod real {
-    pub(super) fn run() {
+    pub(super) fn run(_scenario: &str, _results: &str) {
         eprintln!("SKIP: the desktop scenarios run on Windows (UI Automation) only");
     }
 }
@@ -69,7 +80,9 @@ mod real {
         }
     }
 
-    pub(super) fn run() {
+    /// Runs `tests/workbench.ps1` for `scenario` (empty: the workbench scenarios) and keeps its
+    /// results under `target/criterion/<results>`.
+    pub(super) fn run(scenario: &str, results: &str) {
         let user = std::env::var("USERNAME").unwrap_or_default();
         assert!(
             user.eq_ignore_ascii_case(DESKTOP_USER),
@@ -85,11 +98,11 @@ mod real {
                 path.display()
             );
         }
-        let channel = Channel::new(format!("m203-{}", std::process::id())).expect("a channel");
+        let channel = Channel::new(format!("{}-{}", results.replace('-', ""), std::process::id())).expect("a channel");
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let data_dir = scratch.path().join("data");
         let repo = scratch.path().join("repo");
-        let out = results_dir(&console);
+        let out = results_dir(&console, results);
         std::fs::create_dir_all(out.join("logs")).expect("the results directory");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("workbench.ps1");
         let daemon = StopDaemon(channel.clone());
@@ -106,6 +119,7 @@ mod real {
             .arg(&repo)
             .arg("-Out")
             .arg(&out)
+            .args(["-Scenario", scenario])
             .status();
         // The daemon is asked what it holds before it is stopped: the exclusive kernel of
         // Scenario L kept running (spec §3.10).
@@ -117,10 +131,10 @@ mod real {
         assert!(status.success(), "the workbench scenarios failed: {status}");
     }
 
-    /// `target/criterion/m2-03`: where `remote run` collects JSON results from.
-    fn results_dir(console: &Path) -> PathBuf {
+    /// `target/criterion/<name>`: where `remote run` collects JSON results from.
+    fn results_dir(console: &Path, name: &str) -> PathBuf {
         let target = console.parent().and_then(Path::parent).expect("target/<profile>/console.exe");
-        target.join("criterion").join("m2-03")
+        target.join("criterion").join(name)
     }
 
     fn client(channel: &Channel) -> Option<Client> {
