@@ -162,6 +162,9 @@ pub fn supports_paths(negotiated: ProtocolVersion) -> bool {
 /// can make a distribution run `wslpath` without bound (spec §10.3).
 pub const MAX_PATH_QUESTIONS: usize = 16;
 
+// A host connection can always take a question.
+const _: () = assert!(MAX_PATH_QUESTIONS > 0);
+
 /// The `clipboard_decision` that tells a host of 1.2 the daemon's verdict: on every connection
 /// of 1.2, when the verdict changes, and after a write dropped for want of a client to ask
 /// ([`ClipboardVerdict::Undecided`]).

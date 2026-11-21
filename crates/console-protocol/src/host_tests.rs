@@ -1244,7 +1244,6 @@ fn path_and_link_questions_have_exactly_one_answer_each() {
         };
         assert!(PathQuery::try_from(wire).is_err(), "{relative:?}");
     }
-    assert!(MAX_PATH_QUESTIONS > 0);
 
     let link = LinkQuery { req: 4, uri: "file:///home/dev/notes.md".into() };
     assert_eq!(LinkQuery::try_from(pb::ResolveLink::from(&link)), Ok(link));

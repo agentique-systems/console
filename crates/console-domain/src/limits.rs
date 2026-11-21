@@ -156,6 +156,15 @@ pub const MAX_ASSET_BYTES_PER_DOCUMENT: u64 = 512_000_000;
 /// count against these quotas, not against the output budgets of spec §10.3.
 pub const MAX_ASSET_BYTES_TOTAL: u64 = 1_000_000_000;
 
+// An asset of the largest size fits every quota, each quota fits the next, and a full target
+// fits its document.
+const _: () = assert!(
+    MAX_ASSET_BYTES <= MAX_ASSET_BYTES_PER_SESSION
+        && MAX_ASSET_BYTES_PER_SESSION <= MAX_ASSET_BYTES_PER_DOCUMENT
+        && MAX_ASSET_BYTES_PER_DOCUMENT <= MAX_ASSET_BYTES_TOTAL
+        && MAX_ITEMS_PER_TARGET <= MAX_ITEMS_PER_DOCUMENT
+);
+
 /// Longest item kind (`console.table`), in bytes *(tunable)*.
 pub const MAX_ITEM_KIND_BYTES: usize = 64;
 
@@ -226,15 +235,6 @@ mod tests {
             "spec §9.5"
         );
         assert_eq!(MAX_ASSET_BYTES_PER_SESSION, MAX_SESSION_IMAGE_BYTES, "spec §9.5: per session");
-    }
-
-    #[test]
-    fn asset_quotas_hold_the_largest_asset_and_nest() {
-        // An asset of the largest size fits every quota, and each quota fits the next.
-        assert!(MAX_ASSET_BYTES <= MAX_ASSET_BYTES_PER_SESSION);
-        assert!(MAX_ASSET_BYTES_PER_SESSION <= MAX_ASSET_BYTES_PER_DOCUMENT);
-        assert!(MAX_ASSET_BYTES_PER_DOCUMENT <= MAX_ASSET_BYTES_TOTAL);
-        assert!(MAX_ITEMS_PER_TARGET <= MAX_ITEMS_PER_DOCUMENT);
     }
 
     #[test]
