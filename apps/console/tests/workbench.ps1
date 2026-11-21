@@ -669,8 +669,16 @@ Check 'K' 'Ctrl+Shift+P opens the command palette' (OpenPalette)
 $paletteName = if (ById 'console.palette') { (ById 'console.palette').Current.Name } else { '' }
 Check 'K' 'the palette is a dialog named Command palette, its field has the keyboard' (($paletteName -eq 'Command palette') -and (FieldFocused)) "$paletteName"
 Check 'K' 'commands are listed with their keys' ((PaletteItemName 'workbench::SplitRight') -eq 'Split right, Alt+Shift+D') "$(PaletteItemName 'workbench::SplitRight')"
-Check 'K' 'the clipboard question command shows Ctrl+Shift+F6' ((PaletteItemName 'workbench::AnswerClipboardQuestion') -match 'Ctrl\+Shift\+F6') "$(PaletteItemName 'workbench::AnswerClipboardQuestion')"
+$listed = @(Matching (ById 'console.palette.list') '^console\.palette\.item\.').Count
+$paneBottom = (ById 'console.palette').Current.BoundingRectangle.Bottom
+$windowBottom = $script:win.Current.BoundingRectangle.Bottom
+Check 'K' 'the palette shows the rows that fit the window' (($listed -ge 3) -and ($paneBottom -le $windowBottom)) "$listed rows, palette bottom $paneBottom, window bottom $windowBottom"
 Shot 'k-1-palette'
+# A command further down the list: typing brings it up.
+TypeText 'clipboard'
+Start-Sleep -Milliseconds 500
+Check 'K' 'the clipboard question command shows Ctrl+Shift+F6' ((PaletteItemName 'workbench::AnswerClipboardQuestion') -match 'Ctrl\+Shift\+F6') "$(PaletteItemName 'workbench::AnswerClipboardQuestion')"
+Keys '^a'
 TypeText 'split'
 Start-Sleep -Milliseconds 500
 $firstItem = @(Matching (ById 'console.palette.list') '^console\.palette\.item\.') | Select-Object -First 1
@@ -719,7 +727,12 @@ Check 'K' 'Alt+Up moves the focus to the pane above' ([bool](WaitFor { EditorFoc
 Keys '%{LEFT}'
 Check 'K' 'Alt+Left moves it to PowerShell' ([bool](WaitFor { EditorFocusedIn $kPwsh } 10))
 Keys '+{F6}'
-Check 'K' 'Shift+F6 from the first pane reaches the sidebar' ([bool](WaitFor { $t = ById 'console.sidebar.tree'; if ($t -and $t.Current.HasKeyboardFocus) { $true } } 10))
+# The sidebar's tree reports the entry under its cursor as the focused element.
+function FocusedId {
+  try { return [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId } catch { return '' }
+}
+$inSidebar = WaitFor { $id = FocusedId; if ($id -match '^console\.sidebar') { $id } } 10
+Check 'K' 'Shift+F6 from the first pane reaches the sidebar' ($null -ne $inSidebar) "$(FocusedId)"
 Keys '{F6}'
 Check 'K' 'F6 goes back to the first pane' ([bool](WaitFor { EditorFocusedIn $kPwsh } 10))
 
@@ -747,8 +760,11 @@ Check 'K' 'Escape gives the keyboard to the editor' ([bool](WaitFor { EditorFocu
 Keys '^+{UP}'
 Check 'K' 'Ctrl+Shift+Up gives it back to the program' ([bool](WaitFor { if (-not (EditorFocusedIn $kPwsh)) { $true } } 5))
 $overLive = OpenPalette
-Check 'K' 'the palette opens over the running program, with its commands' ($overLive -and $null -ne (PaletteItem 'notebook::SendEscape') -and $null -ne (PaletteItem 'notebook::SendNextKey'))
+TypeText 'send'
+Start-Sleep -Milliseconds 500
+Check 'K' 'the palette opens over the running program, with its commands' ($overLive -and $null -ne (PaletteItem 'notebook::SendEscape') -and $null -ne (PaletteItem 'notebook::SendNextKey')) "$(PaletteItemName 'notebook::SendEscape') | $(PaletteItemName 'notebook::SendNextKey')"
 Shot 'k-4-palette-over-program'
+Keys '^a'
 TypeText 'send the next key'
 Start-Sleep -Milliseconds 300
 Keys '{ENTER}'

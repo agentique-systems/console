@@ -36,8 +36,33 @@ pub const PALETTE_CONTEXT: &str = "Palette";
 /// editor its field is made of.
 pub const FIELD_KEYS: &str = "Palette > InputEditor";
 
-/// How many rows the list shows at once; the cursor scrolls it.
-pub const VISIBLE_ROWS: usize = 10;
+/// The most rows the list shows at once; fewer when the window is low ([`rows_that_fit`]). The
+/// cursor scrolls the list.
+pub const MAX_VISIBLE_ROWS: usize = 10;
+
+/// The fewest rows the list shows, however low the window.
+pub const MIN_VISIBLE_ROWS: usize = 3;
+
+/// The height of a row, in logical pixels: a title and a description.
+pub const ROW_HEIGHT: f32 = 48.;
+
+/// What the palette takes besides its rows, in logical pixels: the room above it, the field,
+/// the list's padding and its count, and the room below it above the status bar.
+const CHROME_HEIGHT: f32 = 160.;
+
+/// How many rows fit in a window `height` logical pixels high, between [`MIN_VISIBLE_ROWS`] and
+/// [`MAX_VISIBLE_ROWS`].
+#[must_use]
+pub fn rows_that_fit(height: f32) -> usize {
+    let rows = ((height - CHROME_HEIGHT) / ROW_HEIGHT).floor();
+    if rows.is_nan() || rows < MIN_VISIBLE_ROWS as f32 {
+        MIN_VISIBLE_ROWS
+    } else if rows > MAX_VISIBLE_ROWS as f32 {
+        MAX_VISIBLE_ROWS
+    } else {
+        rows as usize
+    }
+}
 
 actions!(
     palette,
@@ -144,14 +169,22 @@ pub struct Palette {
     rows: Vec<Row>,
     cursor: usize,
     top: usize,
+    /// How many rows are shown at once.
+    shown_rows: usize,
 }
 
 impl Palette {
     /// A palette of `entries`, in their order, before anything is typed.
     #[must_use]
     pub fn new(entries: Vec<Entry>) -> Self {
-        let mut palette =
-            Self { entries, query: String::new(), rows: Vec::new(), cursor: 0, top: 0 };
+        let mut palette = Self {
+            entries,
+            query: String::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            top: 0,
+            shown_rows: MAX_VISIBLE_ROWS,
+        };
         palette.set_query("");
         palette
     }
@@ -203,10 +236,23 @@ impl Palette {
         (!self.rows.is_empty()).then_some(self.cursor)
     }
 
-    /// The rows shown: [`VISIBLE_ROWS`] from the first one shown, the cursor among them.
+    /// The rows shown: as many as are shown at once from the first one shown, the cursor among
+    /// them.
     #[must_use]
     pub fn visible(&self) -> Range<usize> {
-        self.top..(self.top + VISIBLE_ROWS).min(self.rows.len())
+        self.top..(self.top + self.shown_rows).min(self.rows.len())
+    }
+
+    /// Shows `rows` rows at once (at least one), the cursor among them.
+    pub fn set_shown_rows(&mut self, rows: usize) {
+        self.shown_rows = rows.max(1);
+        self.reveal();
+    }
+
+    /// How far a page moves the cursor: the rows shown at once.
+    #[must_use]
+    pub fn page(&self) -> usize {
+        self.shown_rows
     }
 
     /// Moves the cursor by `rows`: one step wraps around the ends, a page stops at them.
@@ -236,8 +282,8 @@ impl Palette {
     fn reveal(&mut self) {
         if self.cursor < self.top {
             self.top = self.cursor;
-        } else if self.cursor >= self.top + VISIBLE_ROWS {
-            self.top = self.cursor + 1 - VISIBLE_ROWS;
+        } else if self.cursor >= self.top + self.shown_rows {
+            self.top = self.cursor + 1 - self.shown_rows;
         }
     }
 
@@ -501,11 +547,13 @@ pub fn palette_element(
             .aria_selected(chosen)
             .aria_position_in_set(index + 1)
             .aria_size_of_set(count)
+            .h(px(ROW_HEIGHT))
             .flex()
             .flex_col()
+            .justify_center()
+            .overflow_hidden()
             .mx_1()
             .px_2()
-            .py_1()
             .rounded_sm()
             .border_1()
             .border_color(rgb(if chosen { color::CURSOR } else { color::PANEL }))
@@ -669,17 +717,30 @@ mod tests {
         let titles: Vec<&'static str> =
             (0..25).map(|i| &*Box::leak(format!("Command {i:02}").into_boxed_str())).collect();
         let mut palette = Palette::new(titles.into_iter().map(entry).collect());
-        assert_eq!(palette.visible(), 0..VISIBLE_ROWS);
-        palette.move_cursor(VISIBLE_ROWS as isize);
-        assert_eq!(palette.cursor(), Some(VISIBLE_ROWS));
-        assert_eq!(palette.visible(), 1..VISIBLE_ROWS + 1);
+        assert_eq!(palette.visible(), 0..MAX_VISIBLE_ROWS);
+        palette.move_cursor(MAX_VISIBLE_ROWS as isize);
+        assert_eq!(palette.cursor(), Some(MAX_VISIBLE_ROWS));
+        assert_eq!(palette.visible(), 1..MAX_VISIBLE_ROWS + 1);
         palette.move_cursor(100);
         assert_eq!(palette.cursor(), Some(24), "a page stops at the end");
         assert_eq!(palette.visible(), 15..25);
         palette.move_cursor(1);
-        assert_eq!(palette.visible(), 0..VISIBLE_ROWS, "one step wraps to the top");
+        assert_eq!(palette.visible(), 0..MAX_VISIBLE_ROWS, "one step wraps to the top");
         palette.set_cursor(12);
         assert_eq!(palette.visible(), 3..13);
+        // A lower window shows fewer rows; the cursor stays among them.
+        palette.set_shown_rows(4);
+        assert_eq!(palette.visible(), 9..13);
+        assert_eq!(palette.page(), 4);
+    }
+
+    #[test]
+    fn as_many_rows_are_shown_as_fit_the_window() {
+        assert_eq!(rows_that_fit(2_000.), MAX_VISIBLE_ROWS);
+        assert_eq!(rows_that_fit(100.), MIN_VISIBLE_ROWS);
+        let fit = rows_that_fit(560.);
+        assert!(fit < MAX_VISIBLE_ROWS && fit > MIN_VISIBLE_ROWS, "{fit}");
+        assert!(CHROME_HEIGHT + fit as f32 * ROW_HEIGHT <= 560.);
     }
 
     #[test]

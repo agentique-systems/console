@@ -2066,10 +2066,12 @@ impl RootView {
                 root.move_palette_cursor(-1, cx)
             }))
             .on_action(cx.listener(|root, _: &palette::SelectNextPage, _, cx| {
-                root.move_palette_cursor(palette::VISIBLE_ROWS as isize, cx)
+                let page = root.palette.as_ref().map_or(1, |open| open.palette.page());
+                root.move_palette_cursor(isize::try_from(page).unwrap_or(1), cx)
             }))
             .on_action(cx.listener(|root, _: &palette::SelectPreviousPage, _, cx| {
-                root.move_palette_cursor(-(palette::VISIBLE_ROWS as isize), cx)
+                let page = root.palette.as_ref().map_or(1, |open| open.palette.page());
+                root.move_palette_cursor(-isize::try_from(page).unwrap_or(1), cx)
             }))
             .on_action(cx.listener(|root, _: &palette::Confirm, window, cx| {
                 root.run_palette_choice(None, window, cx)
@@ -2599,6 +2601,11 @@ impl Render for RootView {
             )
         });
         shown.palette = self.palette.as_ref().map(|open| open.palette.titles());
+        // The palette shows as many rows as fit the window.
+        let height = f32::from(window.viewport_size().height);
+        if let Some(open) = &mut self.palette {
+            open.palette.set_shown_rows(palette::rows_that_fit(height));
+        }
         let palette = self.palette.as_ref().map(|open| {
             let (choose, dismiss) = (cx.weak_entity(), cx.weak_entity());
             palette_element(
