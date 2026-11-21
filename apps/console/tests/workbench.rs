@@ -98,7 +98,8 @@ mod real {
                 path.display()
             );
         }
-        let channel = Channel::new(format!("{}-{}", results.replace('-', ""), std::process::id())).expect("a channel");
+        let channel = Channel::new(format!("{}-{}", results.replace('-', ""), std::process::id()))
+            .expect("a channel");
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let data_dir = scratch.path().join("data");
         let repo = scratch.path().join("repo");
