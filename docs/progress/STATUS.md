@@ -24,6 +24,11 @@ fix the M1 scenarios pass headless (7/7) and on the desktop (0 failed checks, in
 former screen-reader gap in A); full Windows baselines re-saved from one commit (M-05 end to end
 p95 5.3–6.6 ms).
 
+## M3 planned (2026-11-21)
+
+Plan: `docs/progress/m3-plan.md` (18 WPs in two EC2 lanes, five phases, trial builds 5–8). Starts when M2-15b
+merges. Questions 7–10 below.
+
 ## M2 started (2026-11-20)
 
 Plan: `docs/progress/m2-plan.md`. Phase 1 dispatched while M1-11 finishes M1's exit evidence:
@@ -45,9 +50,9 @@ survival), M2-08 (untrusted output, SSH), M2-09 (M1 carry-overs).
 | M2-04 palette, keymaps, keyboard operation | **merged** (e24f32b): 53 commands in one registry, Ctrl+Shift+P palette over any focus, `keymap.toml` (bad file → one notice); desktop keyboard-only walk 35/35 (94/94 checks); gui gates win 522, linux 517 |
 | M2-14 store follow-ups | **merged** (via lead-int4, linux 2529 / windows 2737): flush thread (writes no longer wait behind commits), idle index steps ≤ ~12 ms (was 143), checkpoint after a flood 13 ms (was up to 545), store alone ~80 MB/s; review CHANGES_REQUIRED (write ordering) → fixed. M-08 end to end ~35–40 MB/s: the session host (≈ 47 MB/s alone) is the limit; builder volumes restored lazily distort runs |
 | M2-10 M2 exit | merged (fdbd87e): `docs/progress/m2-exit.md` verdict **not met** — L, M, O, R, W pass; P0 21/24; Scenario H headless passes except M-08 (38.0 MB/s, host-limited); the window under a 1 GB flood fails (ingestion ~2 MB/s with a window, typing p95 567 ms, find stops before the end, head/removed rows unverifiable) |
-| M2-15 window under a flood | working |
-| M2-16 M-08 host data path + scratch volume | **review APPROVE**, merging (lead-int5): the host's engine was the limit (I/O < 5 %); plain lines go straight to their wire form and each line is encoded once — host stage 47.5 → ~62 MB/s, end to end **51.4 and 52.9 MB/s** on the new scratch volume (`remote run --scratch-volume`); the daemon's credit round trip now bounds it. Three confirming `xtask bench --metric M-08` runs follow the merge |
-| UI improvements | the human tried trial 3 (2026-11-20): "a good start"; UI improvements to plan later. Seen by M2-10: a finished long cell does not scroll to its end |
+| M2-15 window under a flood | review APPROVE WITH FIXES (three find bugs) → **M2-15b** fixing; in lead-int6 with gates linux 2544, windows 2752, win --gui 525. The "19×" slowdown was a debug build; a subscribed, fast or never-reading client costs ingestion −5 % to +4 % (Linux, within noise). Find starts where the user is (backward from the end), Ctrl+Home/End, the finished cell shows its end. Desktop H (8a3c): typing in the flood ratio 1.77 (pass), memory, end, head, "removed", find pass; find bar layout in a narrow pane and the "N hidden" check → M2-15b |
+| M2-16 M-08 host data path + scratch volume | review APPROVE; **merged** (b2f8fbb; linux 2538, windows 2746). Host stage 47.5 → 53–61 MB/s. Three confirming M-08 runs **43.7 / 52.2 / 47.6 MB/s** (median 47.6; each stage moves ~15 % with the builder, the CPU-only emulator too); the margin goes to M3 (M3-07, Spike S) |
+| UI improvements | the human tried trial 3 (2026-11-20): "a good start"; UI improvements → M3-16, built on the human's list (question 7) |
 | M2-13 Git Bash Prompt-level fixes | **merged** (f6cb5cd): resizes kept apart from pastes bash has not taken, readline woken (space, backspace) before the first paste after a resize — `[200~` measured 1/32 before, 0 after; a redrawn prompt is no output cell (6 stray cells in 50 runs before, 0 after); Windows 122/122 targeted |
 
 **Main (2026-11-20 evening):** f6cb5cd. `lead-int3` merged twice after green gates: 727508c
@@ -162,6 +167,16 @@ Facts for every brief:
   first fast-forwards its branch to local `main`.
 
 ## Open questions for the human (default taken meanwhile)
+
+**New 2026-11-21 (M3 plan):**
+
+7. Your UI list from trials 3 and 4 (M3-16 is built around it).
+8. WSL2 hardware, only if needed: WSL tests run on c7i/m7i builders with nested virtualization
+   (no extra cost). If that fails, may the lead use a Windows bare-metal instance (about $8–9 an
+   hour, at most 4 hours a day)? Without it, Scenarios P and Q stay "pending".
+9. A GPU instance for M-02/M-03/M-06 (same as 5): about 3 hours in total, $3–6.
+10. Do you have a Linux desktop to try a Linux build? Otherwise Linux evidence is EC2 runs and
+    screenshots.
 
 **Open since 2026-11-20 (M1):**
 
