@@ -412,6 +412,13 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
     - Ctrl+click opens `\\wsl.localhost\…`.
   - **Profiles:** detection on demand uses `wsl.exe --list --verbose` with a timeout and falls back to Lxss.
   - **[added after M3-13's review, F5]** Fallback mode and its reason, and `Lost(WslStopped)`, reach the surface: host protocol `kernel_lost {reason}` and a fallback field in `kernel_hello` (a small contract addition before host 1.3 ships), the engine's `kernel_lost`, `KernelHello.wsl` filled from `Kernel::wsl_identity`. Until then a lost WSL kernel reads as `Ended(Unknown)`; no WSL profile is offered to users before this lands.
+  - **[added after M3-11's fix check]** CROP inside WSL: the agent's relayed connections go through `serve_submissions` (its 16-connection limit) and the spawn's `crop_token` and in-distribution endpoint are filled. CROP follow-ups, minor, in the same package:
+    - an upload's reservation can be evicted, or capped, once it has been idle well beyond its parts' pace (today a trickled 100 MB upload pins its room);
+    - the store's upload give-ups are reported to the book (no OK item with a missing asset);
+    - `fit_content` evicts only after the item is known to be added;
+    - resumed uploads get their idle time from the host's reconnection, not from load;
+    - numbers in exponent form do not grow in the canonical table (`1e15`);
+    - `read_json` memory is bounded for many small objects.
 
 - **M3-15.** Scenario K passes on the Windows and Linux desktops:
   - one surface shows in two windows, and input from both is serialized exactly once;

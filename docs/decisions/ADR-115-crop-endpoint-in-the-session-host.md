@@ -45,9 +45,12 @@ for native and WSL2 kernels.
    endpoint, and no other process holds the token. A submission without the right token is
    refused and dropped (it is never an item); repeated refusals are rate-limited.
 3. **Bounded producers.** The endpoint is served apart from the pseudoterminal path (its own
-   task or thread), so a producer never delays output. At most 16 producer connections are open
-   at a time *(tunable)*; a further one is closed at once. A connection that sends nothing for
-   10 s *(tunable)* (before its token, between parts, inside a message) is closed. A submission is
+   task or thread), so a producer never delays output. At most 8 connections may be presenting
+   their token at a time, each within 2 s, and at most 16 producer connections are accepted
+   *(all tunable)*; a further one is answered `busy` and closed (`console show` reports "busy").
+   A refused token closes the connection before a rate-limit pause of at most 1 s. An accepted
+   connection that sends nothing for 10 s *(tunable)* (between parts, inside a message) is
+   closed. A submission is
    read within its bounds (1 MB of JSON, parts of an asset of at most 100 MB) and never buffered
    beyond them; when the host's 8 MB budget of unacknowledged messages is full the host stops
    reading the endpoint, as it stops reading the pseudoterminal, so a producer blocks instead of
@@ -98,9 +101,9 @@ for native and WSL2 kernels.
    what follows, with the producer's PID. The session host treats a connection relayed by its
    agent (`console_pty::wsl::CropRelay`) as already authenticated and does not ask for the
    token again. Native producers start with the same `<token>\n` line, so `console show` and
-   every other producer speak the same framing everywhere. The agent's other bounds (16
-   connections, the 10 s token deadline, a delay after a refused token) apply as for the
-   host's endpoint.
+   every other producer speak the same framing everywhere. The agent has bounds of its own
+   (16 connections, a 10 s token deadline, a delay after a refused token); connections it
+   relays also count toward the host's 16 accepted connections (`serve_submissions`).
 
 ## Why here
 
