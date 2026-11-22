@@ -72,8 +72,9 @@ reported.
   expected user, CROP token); `PtyInput`, `ChannelInput`, `CloseChannel`; `Resize`; `Signal`
   (interrupt, terminate, kill); `Credit`; `CropData`/`CropClose`; `Translate` (a path, to
   Linux or to Windows).
-- **Bounds:** a frame ≤ 1 MiB + 4 KiB; data ≤ 64 KiB per frame; texts ≤ 4 KiB, the note ≤ 512
-  bytes, environment values ≤ 128 KiB, ≤ 4,096 variables, ≤ 1,024 arguments, ≤ 32 files of ≤ 256
+- **Bounds:** a frame ≤ 1 MiB + 4 KiB; data ≤ 64 KiB per frame; texts ≤ 4 KiB, the directory
+  note ≤ 256 bytes of printable ASCII (the agent replaces anything else by `?`; the host
+  refuses a hello with anything else before it logs or keeps the note), environment values ≤ 128 KiB, ≤ 4,096 variables, ≤ 1,024 arguments, ≤ 32 files of ≤ 256
   KiB; token 16–128 bytes; ≤ 16 CROP connections; ≤ 16 translations in flight; terminal size
   1–32,767. File paths are relative with plain components; paths to translate are absolute
   (never an option). Encoding refuses what decoding would refuse.
@@ -89,9 +90,11 @@ reported.
   instead of queued, data is bounded by the agent's windows and merged per stream, a resize or
   an interrupt replaces or joins one still waiting, and at most 256 other control frames may
   wait (more means the agent reads nothing: it is ended). Resize, interrupt, terminate, kill,
-  and the terminal's reader return at once whatever the agent does; a terminate or kill that is
-  not written within 3 s ends the agent's process (`wsl.exe`), and the session ends. Ending the
-  agent kills its process first, so nothing waits on its pipes.
+  and the terminal's reader return at once whatever the agent does. A terminate or kill that is
+  not written within 3 s, or a kill after which the kernel's exit does not arrive within 5 s
+  (whatever became of its write), ends the agent's process (`wsl.exe`), and the session ends.
+  Terminates and kills are watched separately, so a kill during a terminate's watch is watched
+  too. Ending the agent kills its process first, so nothing waits on its pipes.
 - **CROP is bounded** (review F2). A producer connection is a violation unless the `Spawn` gave
   a token and the host has a consumer for it (`CropRelay`; dropping it refuses further
   connections). Connection numbers only increase; data or a close after the agent's close, or
@@ -114,25 +117,36 @@ checks `id -u` and exits 96 for 0 or anything not a number.
 
 **Verification and start are one invocation** (review F3, replacing a check followed by a
 separate `--exec <agent path>`). The start prints `uname -m`, `id -u`, and `$HOME`; opens the
-installed file on descriptor 3; prints its size and its bytes, each read through that
-descriptor; then waits for one line. The host hashes the bytes itself and answers `go` only for
+installed file on descriptor 3; **checks the opened file** through `/proc/self/fd/3` (`find -H`
+and `ls -L` follow it): a regular file, owned by `id -u`, no group or other write bit, no ACL
+(GNU `ls` shows one as `+`; and under a POSIX ACL the group bits are its mask, so no group write
+bit means no ACL entry can write). Otherwise it exits 93 before a byte is read, and the session
+falls back with `AgentFileNotPrivate`. Then it prints the file's size and its bytes, each read
+through that descriptor, and waits for one line. The host hashes the bytes itself and answers `go` only for
 a byte-exact copy of the agent it ships; the start then executes **the descriptor it read**
 (`exec /proc/self/fd/3`), and the same pipes carry A-1. Anything else, or the end of input,
 exits 94 and runs nothing. Missing or different: the **install** (binary on standard input,
 temporary file, `chmod 700`, atomic rename), then the start again; still different: fallback.
 After an install, a **cleanup** removes older copies that no process executes.
 
-**The install directory must be private** (review F3). The install checks `$HOME`, `.local`,
-`.local/share`, and `.local/share/console` from the top: each must be a directory, not a
-symbolic link, owned by `id -u`, and writable by neither group nor others; a missing one is
-created `0700`. Otherwise it exits 99 and the session falls back with
-`InstallDirNotPrivate`.
+**The install directory must be private** (review F3; the install writes through paths). The
+install checks `$HOME`, `.local`, `.local/share`, and `.local/share/console` from the top: each
+must be a directory, not a symbolic link, owned by `id -u`, and never writable by others; a
+missing one is created `0700`. `.local/share/console` must be writable by nobody else (no group
+or other write bit, no ACL). The three above it may be group-writable only by the user's own
+private group: the directory's group is the user's primary group, the group's name is the
+user's name, `/etc/group` lists no members for it, no other `/etc/passwd` entry has it as its
+primary group, the directory has no ACL, and `ls` is GNU's (so that an ACL shows). Every check
+passes only on a positive answer from its tool. Otherwise the install exits 99 and the session
+falls back with `InstallDirNotPrivate`.
 
 **What remains between the check and the execution.** Replacing the file (rename, delete and
 recreate, a link) changes nothing, because the descriptor still names the file that was hashed.
 What remains is a write into that same file in place, after it was read and before it runs.
-The file is `0700` in a private directory, so only a process of the same user can do that; such
-a process already controls the kernel (it can edit the shell's rc files, which the kernel
+The check of the opened file makes sure only the user can do that, whatever became of the
+directory since the install (another user who can write there may put in a genuine copy of
+their own, but it is refused before it is read). A process of the same user already controls
+the kernel (it can edit the shell's rc files, which the kernel
 runs), and spec §12.1 places the agent in exactly that zone, "trusted relay in a user-writable
 environment", treating everything it reports as untrusted. The checksum guarantees that a
 corrupt, truncated, stale, or foreign copy at rest is never started, and that a copy changed at
@@ -145,9 +159,12 @@ This deviates from the letter of §6.10 (`--exec <agent path>`): the agent is st
 ### 4. The launch in the session host (`console_host::kernel`)
 
 1. The start runs on a thread of its own (review F4): `kernel::spawn` returns
-   `Spawned::Starting` for a WSL2 launch, the host's loop goes on, and the result arrives as
-   `Event::Started`. Ending the session meanwhile cancels the start and ends the `wsl.exe` it
-   waits for; a cancelled start never falls back.
+   `Spawned::Starting` for a WSL2 launch, the host's loop goes on, and `Starting::finished`
+   gives the result. Until then the loop reads none of the kernel's output, lines, or events,
+   so none comes ahead of it. A terminate, kill, or stop meanwhile cancels the start and ends
+   the `wsl.exe` it waits for; a cancelled start never falls back; a kernel that a cancelled
+   start still delivers is killed at once and its exit reported as any kernel's; a kernel that
+   nobody takes any more (the host dropped the start) is killed by the start's thread.
 2. Read the shipped agent for this machine's architecture (WSL2 runs distributions of the
    machine's architecture); start, install if needed, start again (bounded: check 60 s,
    install 30 s, hello 30 s).
@@ -168,7 +185,8 @@ This deviates from the letter of §6.10 (`--exec <agent path>`): the agent is st
 ### 5. Fallback
 
 If the agent cannot be used (`NotShipped`, `ArchUnsupported`, `RootUser`, `CheckFailed`,
-`InstallFailed`, `InstallDirNotPrivate`, `ChecksumMismatch`, `LaunchFailed`), the host runs
+`InstallFailed`, `InstallDirNotPrivate`, `AgentFileNotPrivate`, `ChecksumMismatch`,
+`LaunchFailed`), the host runs
 `wsl.exe --distribution <name> [--cd <dir>] [--exec <program> <args>]` under ConPTY at **Raw**
 level, with Console's variables passed into the distribution through `WSLENV`, and
 `Kernel::wsl_fallback()` names the reason (logged at warn).
@@ -227,8 +245,9 @@ cross toolchain) and prints each SHA-256.
   supported by `WslTarget` when the profile gets one).
 - Each WSL2 kernel costs one `wsl.exe` run before its agent runs; the first start of a version
   adds an install, a second start, and a cleanup.
-- An install directory or parent that is group-writable (a umask of `002` with user private
-  groups) makes the session fall back with `InstallDirNotPrivate`, by design; half 2 shows how
+- A group-writable parent of the install directory is accepted only for a user private group
+  as defined in §3; anything else makes the session fall back with `InstallDirNotPrivate`, by
+  design; half 2 shows how
   common that is in practice.
 - A killed agent leaves its small session directory behind; a later agent does not clean it up.
 - Prompt-level fallback for bash (rcfile through the automount path) is not implemented.

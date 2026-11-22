@@ -130,6 +130,12 @@ fn values_over_their_bounds_are_never_sent() {
     refused(ToHost::Hello(Hello { files_dir: Some(b"relative/".to_vec()), ..hello() }));
     refused(ToHost::Hello(Hello { env: vec![(b"A=B".to_vec(), b"x".to_vec())], ..hello() }));
     refused(ToHost::Hello(Hello { user: b"a\0b".to_vec(), ..hello() }));
+    // A directory note is printable ASCII of at most `MAX_NOTE` bytes.
+    for note in
+        [&b"\x1b[2Jnot private"[..], "é".as_bytes(), b"a\nb", b"\x7f", &[b'n'; MAX_NOTE + 1]]
+    {
+        refused(ToHost::Hello(Hello { directory_note: Some(note.to_vec()), ..hello() }));
+    }
     let refused = |message: ToAgent| assert!(message.encode().is_err(), "{message:?}");
     refused(ToAgent::Resize { cols: 0, rows: 24 });
     refused(ToAgent::Resize { cols: 80, rows: MAX_CELLS + 1 });
@@ -150,6 +156,25 @@ fn values_over_their_bounds_are_never_sent() {
     refused(ToAgent::Translate { req: 1, to: Direction::ToWindows, path: br"C:\x".to_vec() });
     refused(ToAgent::Translate { req: 1, to: Direction::ToLinux, path: b"x:".to_vec() });
     refused(ToAgent::Credit { stream: Stream::Pty, bytes: PTY_OUTPUT_WINDOW + 1 });
+}
+
+/// Review: the directory note is untrusted text; a decoded hello carries printable ASCII only,
+/// and the agent makes its note so.
+#[test]
+fn a_directory_note_is_printable_ascii_or_the_hello_is_refused() {
+    let frame = ToHost::Hello(Hello { directory_note: Some(b"QQQ-note".to_vec()), ..hello() })
+        .encode()
+        .unwrap();
+    let at = frame.windows(3).position(|window| window == b"QQQ").unwrap();
+    for bad in [0x1b, 0x07, b'\n', 0xc3, 0x7f] {
+        let mut changed = frame.clone();
+        changed[at] = bad;
+        let (tag, payload) = frame_parts(&changed);
+        assert!(matches!(ToHost::decode(tag, &payload), Err(A1Error::Malformed(_))), "{bad:#x}");
+    }
+    let note = note_text(&format!("\u{1b}[31m/home/\u{e9}{}", "x".repeat(400)));
+    assert_eq!(note.len(), MAX_NOTE);
+    assert!(note.starts_with(b"?[31m/home/??x"), "{:?}", String::from_utf8_lossy(&note));
 }
 
 #[test]

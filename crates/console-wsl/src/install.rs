@@ -40,10 +40,16 @@
 //! §6.8: an update never replaces a binary a running process uses). Old copies are removed by
 //! [`cleanup_args`] when no process executes them.
 //!
-//! The install refuses a directory that is not private ([`EXIT_NOT_PRIVATE`]): each of `$HOME`,
-//! `.local`, `.local/share`, and `.local/share/console` must be a directory, not a symbolic
-//! link, owned by the user, and writable by neither its group nor others. A missing one is
-//! created with mode 0700 (and checked the same way); an existing one is never changed.
+//! The install writes through paths, so it refuses a directory that is not private
+//! ([`EXIT_NOT_PRIVATE`]). Each of `$HOME`, `.local`, `.local/share`, and
+//! `.local/share/console` must be a directory, not a symbolic link, owned by the user, and
+//! never writable by others. `.local/share/console` must be writable by nobody else at all (no
+//! group or other write bit, no ACL). The three above it may be group-writable only when that
+//! group is the user's own private group: the directory's group is the user's primary group,
+//! the group's name is the user's name, `/etc/group` lists no members for it, no other
+//! `/etc/passwd` entry has it as its primary group, the directory has no ACL, and `ls` is GNU's
+//! (which shows an ACL as `+`). A missing directory is created with mode 0700 (and checked the
+//! same way); an existing one is never changed.
 //!
 //! # Verification is part of the start
 //!
@@ -51,10 +57,13 @@
 //! in one invocation:
 //!
 //! 1. prints `uname -m`, `id -u`, and `$HOME`;
-//! 2. opens the installed file on descriptor 3 and writes its size and its bytes, each read
-//!    through that descriptor (`/proc/self/fd/3`, opened anew from its start);
-//! 3. waits for one line on standard input;
-//! 4. on [`GO`] executes the file **through the descriptor** (`exec /proc/self/fd/3`); on
+//! 2. opens the installed file on descriptor 3 and checks **the opened file** through
+//!    `/proc/self/fd/3`: a regular file, owned by the user, no group or other write bit, no
+//!    ACL; otherwise it exits with [`EXIT_FILE_NOT_PRIVATE`] and nothing is streamed;
+//! 3. writes its size and its bytes, each read through that descriptor (`/proc/self/fd/3`,
+//!    opened anew from its start);
+//! 4. waits for one line on standard input;
+//! 5. on [`GO`] executes the file **through the descriptor** (`exec /proc/self/fd/3`); on
 //!    anything else, or the end of input, exits with [`EXIT_NO_GO`].
 //!
 //! The session host feeds the output to a [`CheckReader`], which hashes the bytes itself (no
@@ -64,11 +73,12 @@
 //! Because the file runs through the descriptor that was read, replacing the installed file
 //! (rename, delete and recreate, a symbolic link) between the check and the execution changes
 //! nothing: the descriptor still names the file that was hashed. What remains is a write into
-//! that same file in place, after it was read and before it runs; the file is mode 0700 in a
-//! private directory, so only a process of the same user can do that, and such a process
-//! already controls the kernel (it can edit the shell's rc files the kernel runs). Spec §12.1
-//! puts the agent in exactly that zone: "trusted relay in a user-writable environment", whose
-//! reports are untrusted. ADR-116 §3.
+//! that same file in place, after it was read and before it runs. The check of the opened file
+//! (step 2) makes sure only the user can write it, whatever became of the directory since the
+//! install: another user who can write there can put in a genuine copy of their own, but it is
+//! refused before it is read. A process of the same user already controls the kernel (it can
+//! edit the shell's rc files the kernel runs). Spec §12.1 puts the agent in exactly that zone:
+//! "trusted relay in a user-writable environment", whose reports are untrusted. ADR-116 §3.
 
 use std::fmt;
 
@@ -255,6 +265,10 @@ pub const GO: &[u8] = b"go\n";
 /// does the same.
 pub const NO_GO: &[u8] = b"no\n";
 
+/// Exit status of the start when the installed file it opened is not a regular file of the
+/// user that nobody else can write, or has an ACL.
+pub const EXIT_FILE_NOT_PRIVATE: i32 = 93;
+
 /// Exit status of the start when it was not told to go.
 pub const EXIT_NO_GO: i32 = 94;
 
@@ -271,7 +285,7 @@ pub const EXIT_NO_HOME: i32 = 97;
 pub const EXIT_WRITE_FAILED: i32 = 98;
 
 /// Exit status of the install script when the install directory or one above it (from `$HOME`
-/// down) is a symbolic link, not the user's, or writable by its group or others.
+/// down) is not private (module documentation).
 pub const EXIT_NOT_PRIVATE: i32 = 99;
 
 // The scripts. Constants: nothing is ever formatted into them. No `"`, `'`, `\`, or line break
@@ -292,28 +306,48 @@ macro_rules! guarded {
 }
 
 /// Verification and start in one invocation (module documentation): prints the architecture,
-/// the user ID, and `$HOME`, one per line; opens `$1` on descriptor 3; prints its size and its
-/// bytes, each read through the descriptor; waits for a line; on `go` executes the file through
-/// the descriptor.
+/// the user ID, and `$HOME`, one per line; opens `$1` on descriptor 3 and checks the opened
+/// file (`find -H` and `ls -L` follow `/proc/self/fd/3` to it; both checks must pass
+/// positively); prints its size and its bytes, each read through the descriptor; waits for a
+/// line; on `go` executes the file through the descriptor.
 pub const START_SCRIPT: &str = guarded!(
     "uname -m; id -u; printf %s $HOME; echo; f=$HOME/.local/share/console/$1; \
-     [ -f $f ] || exit 95; exec 3<$f || exit 95; wc -c </proc/self/fd/3 || exit 95; \
-     cat /proc/self/fd/3 || exit 95; read -r g || exit 94; \
+     [ -f $f ] || exit 95; exec 3<$f || exit 95; u=$(id -u); \
+     [ x$(find -H /proc/self/fd/3 -prune -type f -user $u ! -perm -020 ! -perm -002) \
+     = x/proc/self/fd/3 ] || exit 93; \
+     case $(ls -lLd /proc/self/fd/3) in -?????????[!+]*) ;; *) exit 93;; esac; \
+     wc -c </proc/self/fd/3 || exit 95; cat /proc/self/fd/3 || exit 95; read -r g || exit 94; \
      case $g in go) exec /proc/self/fd/3;; esac; exit 94"
 );
 
-/// Checks that `$HOME` and every directory down to the install directory is private (a
-/// directory, not a symbolic link, owned by the user, not writable by group or others),
-/// creating a missing one with mode 0700; then reads the agent from standard input into a
-/// temporary file there, makes it executable for the user only, and renames it to `$1`. The
-/// rename is atomic, so `$1` is never a partly written file, and a running agent of the same
-/// name keeps its own file.
+/// Checks that `$HOME` and every directory down to the install directory is private (module
+/// documentation), creating a missing one with mode 0700; then reads the agent from standard
+/// input into a temporary file there, makes it executable for the user only, and renames it to
+/// `$1`. The rename is atomic, so `$1` is never a partly written file, and a running agent of
+/// the same name keeps its own file.
+///
+/// `p=1` means the user's primary group is private (no one else is in it, by both files) and
+/// `ls` shows ACLs; only then may a directory above the install directory be group-writable,
+/// and only by that group, without an ACL. Every check passes only on a positive answer: a
+/// tool that fails or prints something else refuses.
 pub const INSTALL_SCRIPT: &str = guarded!(
-    "umask 077; for d in $HOME $HOME/.local $HOME/.local/share $HOME/.local/share/console; do \
-     [ -e $d ] || [ -L $d ] || mkdir $d || exit 98; [ -L $d ] && exit 99; [ -d $d ] || exit 99; \
-     [ -O $d ] || exit 99; case $(find $d -prune -perm -020) in ?*) exit 99;; esac; \
-     case $(find $d -prune -perm -002) in ?*) exit 99;; esac; done; \
-     d=$HOME/.local/share/console; t=$d/.$1.$$; \
+    "umask 077; u=$(id -u); g=$(id -g); n=$(id -un); p=0; \
+     [ x$(id -gn 2>/dev/null) = x$n ] && case $(ls --version 2>/dev/null) in \
+     *GNU*coreutils*) p=1;; esac; k=0; \
+     [ -r /etc/group ] && while IFS=: read -r a b c m; do [ x$c = x$g ] && \
+     { k=1; [ x$a = x$n ] && [ x$m = x ] || p=0; }; done </etc/group; [ $k = 1 ] || p=0; \
+     [ -r /etc/passwd ] || p=0; [ -r /etc/passwd ] && while IFS=: read -r a b c e r; do \
+     [ x$e = x$g ] && [ x$a != x$n ] && p=0; done </etc/passwd; \
+     for d in $HOME $HOME/.local $HOME/.local/share; do \
+     [ -e $d ] || [ -L $d ] || mkdir $d || exit 98; [ -L $d ] && exit 99; \
+     [ x$(find $d -prune -type d -user $u ! -perm -002) = x$d ] || exit 99; \
+     [ x$(find $d -prune ! -perm -020) = x$d ] || { [ $p = 1 ] && \
+     [ x$(find $d -prune -group $g) = x$d ] && \
+     case $(ls -ld $d) in d?????????[!+]*) true;; *) false;; esac; } || exit 99; done; \
+     d=$HOME/.local/share/console; [ -e $d ] || [ -L $d ] || mkdir $d || exit 98; \
+     [ -L $d ] && exit 99; \
+     [ x$(find $d -prune -type d -user $u ! -perm -020 ! -perm -002) = x$d ] || exit 99; \
+     case $(ls -ld $d) in d?????????[!+]*) ;; *) exit 99;; esac; t=$d/.$1.$$; \
      cat >$t && chmod 700 $t && mv -f $t $d/$1 || { rm -f $t; exit 98; }"
 );
 
@@ -341,9 +375,13 @@ pub enum FallbackReason {
     CheckFailed,
     /// The agent could not be written into the distribution.
     InstallFailed,
-    /// The install directory, or one above it from `$HOME` down, is a symbolic link, another
-    /// user's, or writable by its group or others ([`EXIT_NOT_PRIVATE`]).
+    /// The install directory, or one above it from `$HOME` down, is not private: a symbolic
+    /// link, another user's, writable by others, or writable by a group that is not the user's
+    /// private group ([`EXIT_NOT_PRIVATE`]; module documentation).
     InstallDirNotPrivate,
+    /// The installed copy is not a regular file of the user that nobody else can write, or it
+    /// has an ACL ([`EXIT_FILE_NOT_PRIVATE`]): it is never read, let alone started.
+    AgentFileNotPrivate,
     /// The copy just installed does not match the agent the host ships.
     ChecksumMismatch,
     /// The verified agent did not start or did not complete its hello.
@@ -361,6 +399,7 @@ impl FallbackReason {
             Self::CheckFailed => "the distribution could not check the agent",
             Self::InstallFailed => "the agent could not be installed",
             Self::InstallDirNotPrivate => "the agent's install directory is not private",
+            Self::AgentFileNotPrivate => "the installed agent can be written by another user",
             Self::ChecksumMismatch => "the installed agent does not match its checksum",
             Self::LaunchFailed => "the agent did not start",
         }
@@ -482,6 +521,9 @@ pub enum CheckOutcome {
     Root,
     /// The distribution is of another architecture than the agent.
     ArchMismatch,
+    /// The installed copy is not a regular file of the user that nobody else can write, or has
+    /// an ACL; it was not read.
+    NotPrivate,
     /// The start did not run as it should (`wsl.exe` failed, no `/bin/sh`, a bad home).
     Failed,
 }
@@ -651,6 +693,7 @@ impl CheckReader {
         }
         match (exit_code, self.part) {
             // A copy of another size, or one cut short or replaced while it was read.
+            (Some(EXIT_FILE_NOT_PRIVATE), _) => CheckOutcome::NotPrivate,
             (_, Part::Refused) | (Some(EXIT_NOT_INSTALLED | EXIT_NO_GO), _) => {
                 CheckOutcome::Install { home }
             }
@@ -838,6 +881,12 @@ mod tests {
         );
         assert_eq!(reader(&agent, b"", 1).finish(Some(EXIT_NO_HOME)), CheckOutcome::Failed);
         assert_eq!(reader(&agent, b"", 1).finish(None), CheckOutcome::Failed);
+        // A copy someone else could write: refused after the header, before any byte.
+        let header = output("x86_64", "1000", "/home/u", None);
+        assert_eq!(
+            reader(&agent, &header, 2).finish(Some(EXIT_FILE_NOT_PRIVATE)),
+            CheckOutcome::NotPrivate
+        );
         // What wsl.exe prints when the distribution does not exist.
         let message = b"There is no distribution with the supplied name.\r\n";
         assert_eq!(reader(&agent, message, 5).finish(Some(-1)), CheckOutcome::Failed);

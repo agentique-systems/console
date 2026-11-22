@@ -254,6 +254,7 @@ pub fn start_agent(
                 CheckOutcome::Install { .. } => FallbackReason::ChecksumMismatch,
                 CheckOutcome::Root => FallbackReason::RootUser,
                 CheckOutcome::ArchMismatch => FallbackReason::ArchUnsupported,
+                CheckOutcome::NotPrivate => FallbackReason::AgentFileNotPrivate,
                 CheckOutcome::Failed | CheckOutcome::Verified { .. } => FallbackReason::CheckFailed,
             },
             Err(StartError::Agent(WslError::Cancelled)) => return Err(LaunchError::Cancelled),
