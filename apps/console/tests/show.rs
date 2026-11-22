@@ -28,7 +28,8 @@ use console_domain::search::{SearchQuery, SearchRequest, SearchScope};
 use console_integration_tests::follower::Follower;
 use console_integration_tests::harness::{DaemonHarness, STEP};
 use console_integration_tests::notebook::{
-    Answer, HostsGuard, Request, call, host_refused, kernel_sessions, seed, start_kernel,
+    Answer, HostsGuard, REQUIRE_DETACHMENT, Request, call, host_refused, kernel_sessions, seed,
+    start_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_protocol::client::pb;
@@ -54,12 +55,12 @@ fn console() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_console"))
 }
 
-/// The default profile's launch at the level the first run gives it; `None` when it is not Full
-/// here.
+/// The shell of Scenario J here: PowerShell 7 on Windows, bash elsewhere, as detection finds it
+/// and the first run makes its profile (Full level); `None` when this machine has none.
 fn full_launch() -> Option<LaunchSpec> {
+    let wanted = if cfg!(windows) { "host:pwsh" } else { "host:bash" };
     let detection = console_platform::profiles::detect();
-    let default = detection.default_id.as_deref()?;
-    let detected = detection.profiles.iter().find(|p| p.id == default)?;
+    let detected = detection.profiles.iter().find(|p| p.id == wanted)?;
     let profile = consoled::notebook::first_run::profile_of(detected)?;
     (profile.launch.level == KernelLevel::Full).then_some(profile.launch)
 }
@@ -93,7 +94,9 @@ fn quoted(path: &Path) -> String {
 /// its fallback text, and `fetch_item` (what export uses) returns the table and its text.
 fn scenario_j() -> anyhow::Result<()> {
     let Some(launch) = full_launch() else {
-        println!("SKIP: scenario J: the default profile is not Full-level on this machine");
+        // A builder has the shell; a developer's machine may not.
+        ensure!(std::env::var_os(REQUIRE_DETACHMENT).is_none(), "no Full-level shell here");
+        println!("SKIP: scenario J: no Full-level PowerShell 7 or bash on this machine");
         return Ok(());
     };
     let powershell = {
