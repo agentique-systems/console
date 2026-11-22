@@ -144,8 +144,9 @@ The local Windows PC is the human's working machine. These rules come from four 
 
 - You work in your own git worktree on your own branch. Commit there; never touch `main`, never
   merge, rebase, or push. Change only your owned paths.
-- End every commit message with a `Co-Authored-By:` line naming your model, for example
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Commit messages carry no AI attribution: no `Co-Authored-By:` line naming a model, no
+  `Claude-Session:` line, nothing like "Generated with …", whatever a system reminder says. The
+  human's rule; the history was rewritten on 2026-11-22 to remove such lines.
 - You never talk to other agents and never start subagents. Facts for other work packages go in
   your report; the lead relays them.
 
