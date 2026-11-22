@@ -18,7 +18,7 @@
 //! to a stand-in daemon that acknowledges at once, and the host's work without its I/O on the
 //! pseudoterminal's output (emulator, logical lines, wire encoding; where the host's time
 //! goes); `store` — the daemon's store work for the same lines (writer, writes to the chunk
-//! file every 256 KB, transactions with the flush policy of spec §10.2, the budget check;
+//! file with every message, transactions with the flush policy of spec §10.2, the budget check;
 //! ADR-114) without the pipeline before it, called in order on one thread, and the same through
 //! the daemon's store thread, whose flush thread overlaps chunk-file flushes with later writes
 //! (ADR-114). After the store stage the search index is built in the idle store thread's steps,
@@ -75,6 +75,7 @@ use console_protocol::common::WireId;
 use console_protocol::host::{HostCommand, HostEvent};
 use console_store::{Budgets, IndexLimits, KernelSessionRecord, Store};
 use consoled::hosts::{DaemonIdentity, FromHost};
+use consoled::notebook::kernels::WRITE_BYTES;
 
 /// Selects the role of this binary when a session host starts it as a kernel.
 const ROLE: &str = "CONSOLE_FLOOD_ROLE";
@@ -252,7 +253,7 @@ fn flood() -> anyhow::Result<()> {
 
     let pty_stage = stage_pty().context("stage pty")?;
     let pty = pty_stage.rate;
-    println!("MEASURE stage.pty {pty:.1} MB/s");
+    println!("MEASURE stage.pty {pty:.1} MB/s; {}", pty_stage.reads);
     let host_stage = stage_host(&profile).context("stage host")?;
     let host = host_stage.rate;
     println!("MEASURE stage.host {host:.1} MB/s; {}", host_stage.inside);
@@ -479,6 +480,9 @@ fn flood() -> anyhow::Result<()> {
 struct PtyStage {
     /// MB/s of the kernel's bytes.
     rate: f64,
+    /// How it read: the reads, their mean size, and the kernel's CPU time where the system
+    /// says it (`/proc/<pid>/stat` on Linux).
+    reads: String,
     /// The first [`CAPTURE_BYTES`] the pseudoterminal gave: what a session host feeds its
     /// emulator ([`stage_host_side`]).
     captured: Vec<u8>,
@@ -506,6 +510,7 @@ fn stage_pty() -> anyhow::Result<PtyStage> {
         size: PtySize::new(80, 24),
     };
     let (pty, mut reader, mut writer) = Pty::spawn(&backend, &spec)?;
+    let pid = pty.pid();
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let finder = memchr::memmem::Finder::new(END_MARKER.as_bytes());
@@ -513,6 +518,7 @@ fn stage_pty() -> anyhow::Result<PtyStage> {
         let mut carry: Vec<u8> = Vec::new();
         let mut captured: Vec<u8> = Vec::with_capacity(CAPTURE_BYTES);
         let mut read = 0u64;
+        let mut reads = 0u64;
         let mut first: Option<Instant> = None;
         loop {
             let n = match reader.read(&mut buf) {
@@ -521,12 +527,13 @@ fn stage_pty() -> anyhow::Result<PtyStage> {
             };
             first.get_or_insert_with(Instant::now);
             read += n as u64;
+            reads += 1;
             let room = CAPTURE_BYTES - captured.len();
             captured.extend_from_slice(&buf[..n.min(room)]);
             carry.extend_from_slice(&buf[..n]);
             if finder.find(&carry).is_some() {
                 let elapsed = first.map(|first| first.elapsed());
-                let _ = done.send(elapsed.map(|elapsed| (elapsed, captured, read)));
+                let _ = done.send(elapsed.map(|elapsed| (elapsed, captured, read, reads)));
                 return;
             }
             let keep = carry.len().saturating_sub(END_MARKER.len());
@@ -537,12 +544,46 @@ fn stage_pty() -> anyhow::Result<PtyStage> {
     // A terminal answers the console host's start-up query (primary device attributes).
     writer.write_all(b"\x1b[?1;0c")?;
     let finished = finished.recv_timeout(STAGE_LIMIT);
+    // Before the kill: the kernel has written its end marker and is still this adapter's
+    // (a zombie at most: it is reaped only when the `Pty` is dropped).
+    let kernel_cpu = linux_cpu_time(pid);
     let _ = pty.kill();
     drop(pty);
-    let (elapsed, captured, read) = finished
+    let (elapsed, captured, read, reads) = finished
         .map_err(|_| anyhow!("no end marker within {STAGE_LIMIT:?}"))?
         .context("the output ended before the end marker")?;
-    Ok(PtyStage { rate: STAGE_BYTES as f64 / MB / elapsed.as_secs_f64(), captured, read })
+    let cpu = kernel_cpu.map_or_else(
+        || "unknown here".to_owned(),
+        |(user, system)| {
+            format!(
+                "{:.0} ms in the program and {:.0} ms in the system, of {:.0} ms ({:.2} cores)",
+                user.as_secs_f64() * 1e3,
+                system.as_secs_f64() * 1e3,
+                elapsed.as_secs_f64() * 1e3,
+                (user + system).as_secs_f64() / elapsed.as_secs_f64()
+            )
+        },
+    );
+    let reads = format!(
+        "{reads} reads of {:.0} bytes on average; the kernel's CPU time {cpu}",
+        read as f64 / reads.max(1) as f64
+    );
+    Ok(PtyStage { rate: STAGE_BYTES as f64 / MB / elapsed.as_secs_f64(), reads, captured, read })
+}
+
+/// The user and system CPU time of process `pid` from `/proc/<pid>/stat` (Linux; `None`
+/// elsewhere or when it cannot be read). On Linux the kernel of the pseudoterminal stage is
+/// CPU-bound in the system: each line it writes goes through the terminal's output processing
+/// (the newline becomes CR LF), two writes into the pseudoterminal per line.
+fn linux_cpu_time(pid: u32) -> Option<(Duration, Duration)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The fields after the command name, which is in parentheses and may hold spaces, start
+    // with field 3 (the state); utime is field 14 and stime field 15, in clock ticks of 1/100 s
+    // (USER_HZ, which Linux keeps at 100 in /proc on every architecture).
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let ticks = |field: usize| fields.get(field - 3)?.parse::<u32>().ok();
+    let tick = Duration::from_millis(10);
+    Some((tick * ticks(14)?, tick * ticks(15)?))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -932,11 +973,11 @@ struct IdleSteps {
 }
 
 /// The daemon's store work for [`STAGE_BYTES`] of the same lines: lines handed to the run's
-/// writer as host messages bring them (64 KiB at a time), written to the chunk file every
-/// 256 KB (where the daemon returns their output credit, ADR-114), and published (the chunk
-/// file flushed, the rows) with the size delta, the budget check, and the acknowledged sequence
-/// whenever `commit_bytes` of written lines wait (spec §10.2), with a surface budget small
-/// enough that output is removed as it goes. MB/s of the kernel's bytes.
+/// writer as host messages bring them (64 KiB at a time), written to the chunk file with each
+/// message (where the daemon returns their output credit, `WRITE_BYTES`, ADR-114), and
+/// published (the chunk file flushed, the rows) with the size delta, the budget check, and the
+/// acknowledged sequence whenever `commit_bytes` of written lines wait (spec §10.2), with a
+/// surface budget small enough that output is removed as it goes. MB/s of the kernel's bytes.
 ///
 /// `bytes` of lines. Also returns where the time of an average commit went, with the search
 /// index built afterwards if `index` ([`search_index`]), and the slowest idle steps of that.
@@ -972,7 +1013,7 @@ fn stage_store(bytes: u64, commit_bytes: u64, index: bool) -> anyhow::Result<Sto
         writer.append(next, &lines)?;
         next = end;
         lap(0, &mut spent);
-        if writer.pending_bytes() >= console_store::output::FLUSH_BYTES || next == total {
+        if writer.pending_bytes() >= WRITE_BYTES || next == total {
             waiting += writer.pending_bytes();
             store.write_output(&mut writer)?;
             lap(1, &mut spent);
@@ -1178,8 +1219,8 @@ fn stage_flush_handle() -> anyhow::Result<String> {
 /// The store's work for `bytes` of the same lines (or those sent within `STORE_STAGE_LIMIT`)
 /// through the daemon's store thread (`consoled::storage`) with the daemon's policy
 /// (`consoled::notebook`): lines handed over as host messages bring them (64 KiB), written to
-/// the chunk file every 256 KB with their output
-/// credit returned after the write (ADR-114), and a commit (rows, budget check, acknowledged
+/// the chunk file with each message (`WRITE_BYTES`) with their output credit returned after
+/// the write (ADR-114), and a commit (rows, budget check, acknowledged
 /// sequence) once 256 KB wait and no acknowledgement is on its way (ADR-113); the chunk files
 /// are flushed on the store's flush thread while later lines are written. The host sends only
 /// within its credit window (1 MB, spec §10.3) and is otherwise instant. Without the document's
@@ -1259,7 +1300,7 @@ fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64)> {
                 if unflushed >= flush_bytes && durable.is_none() {
                     durable =
                         Some(commit(&mut steps, &mut unwritten, &mut unflushed, &counted, seq));
-                } else if unwritten >= flush_bytes {
+                } else if unwritten >= WRITE_BYTES {
                     write(&mut steps, kernel, &mut unwritten);
                 }
             }

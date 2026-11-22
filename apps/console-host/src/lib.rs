@@ -74,12 +74,13 @@ use tokio::task::JoinHandle;
 
 pub mod crop;
 pub mod kernel;
+pub mod output;
 mod profile;
 
 use kernel::{
-    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, Spawned,
-    StartResult, Starting,
+    CHANNEL_LINES, ChannelEvent, Event, Kernel, SpawnContext, Spawned, StartResult, Starting,
 };
+use output::{Output, OutputSender};
 use profile::Counter;
 
 /// The emulator library of this build (spec §5.7): libghostty-vt (ADR-103).
@@ -453,7 +454,7 @@ pub fn run(options: &HostOptions, shutdown: mpsc::UnboundedReceiver<()>) -> Resu
 
 /// Where the kernel's threads hand over what they read.
 struct Senders {
-    output: mpsc::Sender<Output>,
+    output: OutputSender,
     events: mpsc::UnboundedSender<Event>,
     lines: mpsc::Sender<ChannelEvent>,
 }
@@ -590,7 +591,7 @@ pub async fn serve(
         }
     };
     let crop_variables = crop_endpoint.as_ref().map(|endpoint| endpoint.variables().clone());
-    let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
+    let (output_tx, output_rx) = output::output_queue();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
     let senders = Senders { output: output_tx, events: event_tx, lines: lines_tx };
@@ -744,15 +745,17 @@ pub async fn serve(
             },
             // A kernel that is starting is not the loop's yet: its output, lines, and events
             // wait until its start has finished, so that none comes ahead of it.
-            chunk = output_rx.recv(), if take_output && starting.is_none() => {
+            // Every byte that waits is taken at once: consecutive reads become one piece.
+            () = output_rx.ready(), if take_output && starting.is_none() => {
                 woke(&mut timer, Counter::WakeChunk, Counter::WaitChunkNs);
-                match chunk {
+                match output_rx.try_take() {
                     Some(Output::TransportStart(bytes)) => engine.transport_start(&bytes),
                     Some(Output::Bytes(bytes)) => pending = Some((bytes, 0)),
-                    Some(Output::End) | None => {
+                    Some(Output::End) => {
                         grace.stop();
                         engine.pty_closed(now());
                     }
+                    None => {}
                 }
             },
             Some(line) = lines_rx.recv(), if starting.is_none() => {

@@ -25,12 +25,14 @@
 //! instead of queueing one commit per 256 KB.
 //!
 //! **Credit and acknowledgement are separate** (ADR-114, `docs/protocols/host.md` "Flow
-//! control"): every [`super::Tunables::flush_bytes`] of host messages, and before every flush,
-//! their lines are written to their chunk files (`Step::Write`) and their output credit
-//! returns once that is done; the acknowledgement follows the commit that makes them durable,
-//! as before. So the credit window (1 MB, spec §10.3) bounds the lines in the daemon's memory,
-//! not the lines waiting for a commit: those are in their chunk files, and the host keeps
-//! them unacknowledged within its 8 MB.
+//! control"): every [`WRITE_BYTES`] of host messages (every full `output` message), and
+//! before every flush, their lines are written to their chunk files (`Step::Write`) and their
+//! output credit returns once that is done; the acknowledgement follows the commit that makes
+//! them durable, as before. So the credit window (1 MB, spec §10.3) bounds the lines in the
+//! daemon's memory, not the lines waiting for a commit: those are in their chunk files, and the
+//! host keeps them unacknowledged within its 8 MB. Credit that comes back per message rather
+//! than per flush size keeps a flooding host from waiting for it (spec §1.5 M-08; ADR-114,
+//! "Addendum").
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -145,6 +147,14 @@ pub enum HostFailure {
     /// listen any more (spec §6.8 "Session host crash: that kernel session is Lost").
     Lost,
 }
+
+/// Once a kernel session's `output` messages whose lines are still in the daemon's memory add
+/// up to this many bytes, the lines are written to their chunk files and their output credit
+/// returns (ADR-114, "Addendum") *(tunable)*: half a full message
+/// ([`console_protocol::common::STREAM_TARGET_LEN`]), so every full message of a flood is
+/// written, and its credit returned, as it arrives, while short interactive output stays in
+/// memory until its flush (spec §10.2: 1 s or 256 KB) and is written once.
+pub const WRITE_BYTES: u64 = console_protocol::common::STREAM_TARGET_LEN as u64 / 2;
 
 /// The output of a kernel session that is not flushed yet (spec §10.2).
 #[derive(Debug, Default)]
@@ -991,7 +1001,7 @@ impl Notebook {
             kernel.output.since.get_or_insert(now.mono);
             if kernel.output.full(flush_bytes) {
                 self.flush(id, &mut plan, now);
-            } else if kernel.output.credit >= flush_bytes {
+            } else if kernel.output.credit >= WRITE_BYTES.min(flush_bytes) {
                 self.write_out(id, &mut plan);
             }
         } else {

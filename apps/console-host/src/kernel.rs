@@ -14,12 +14,13 @@
 //!
 //! Four threads serve one kernel, and none of them polls:
 //!
-//! * the **reader** reads the pseudoterminal into chunks of at most [`READ_CHUNK`] bytes and
-//!   hands them to the host's loop through a channel of [`OUTPUT_CHUNKS`] places. When the
-//!   engine takes no output (credit or budget, spec §6.5) the channel fills, the reader blocks,
-//!   and the program's writes block in the OS (for a WSL2 kernel: in the distribution, once the
-//!   agent's A-1 window is used up). The end of the output travels the same channel, after the
-//!   last byte.
+//! * the **reader** reads the pseudoterminal, at most [`READ_CHUNK`] bytes at a time, and
+//!   appends what it read to the queue the host's loop takes it from ([`crate::output`]): the
+//!   loop takes every byte that waits at once, so consecutive reads reach the engine as one
+//!   piece. When the engine takes no output (credit or budget, spec §6.5) the queue fills, the
+//!   reader blocks, and the program's writes block in the OS (for a WSL2 kernel: in the
+//!   distribution, once the agent's A-1 window is used up). The end of the output travels the
+//!   same queue, after the last byte.
 //! * the **writer** writes input and replies in the order the engine produced them, and hands
 //!   back the credit of each input event once its bytes are written (or dropped because the
 //!   terminal is gone).
@@ -78,14 +79,11 @@ use console_pty::{InheritedPipe, Pty, PtyBackend, PtyError, PtySize, SpawnSpec};
 use console_session::{Integration, KernelChannel, WriteCredit};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::output::OutputSender;
 use crate::profile;
 
-/// Largest chunk the reader hands over.
+/// Largest read of the terminal's output.
 pub const READ_CHUNK: usize = 64 * 1024;
-
-/// Chunks the reader may hand over before the loop takes one: the most output that waits
-/// between the pseudoterminal and the engine is `OUTPUT_CHUNKS * READ_CHUNK`.
-pub const OUTPUT_CHUNKS: usize = 2;
 
 /// Kernel-channel lines a reader may hand over before the loop takes one; then the reader
 /// blocks and the kernel's writes block in the OS.
@@ -109,18 +107,6 @@ const WAITING_INTERRUPTS: usize = 1;
 
 /// Lines the first channel of a Windows kernel carries (K-0 `rebind`): `hello` and `ready`.
 const FIRST_CHANNEL_LINES: usize = 2;
-
-/// What the reader hands over, in order.
-#[derive(Debug)]
-pub enum Output {
-    /// The transport's own start-up sequences, before the program's first byte
-    /// (`console_session::Engine::transport_start`).
-    TransportStart(Vec<u8>),
-    /// The next bytes.
-    Bytes(Vec<u8>),
-    /// The output ended.
-    End,
-}
 
 /// Events of the writer and the waiter.
 #[derive(Debug)]
@@ -357,7 +343,7 @@ pub struct SpawnContext<'a> {
     /// Where the bootstrap plan's files go (a Console-owned, versioned directory), if known.
     pub integration_dir: Option<&'a Path>,
     /// The pseudoterminal's output, to the host's loop.
-    pub output: mpsc::Sender<Output>,
+    pub output: OutputSender,
     /// The writer's and the waiter's events, to the host's loop.
     pub events: mpsc::UnboundedSender<Event>,
     /// Kernel-channel lines, to the host's loop.
@@ -1200,11 +1186,11 @@ fn fallback_kernel(
 
 // --- the threads ---------------------------------------------------------------------------
 
-fn read_loop<R: TermOutput>(mut reader: R, output: &mpsc::Sender<Output>) {
+fn read_loop<R: TermOutput>(mut reader: R, output: &OutputSender) {
     let mut first = true;
     let mut timer = profile::Timer::start();
+    let mut buffer = vec![0u8; READ_CHUNK];
     loop {
-        let mut buffer = vec![0u8; READ_CHUNK];
         let read = match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
@@ -1225,17 +1211,16 @@ fn read_loop<R: TermOutput>(mut reader: R, output: &mpsc::Sender<Output>) {
             first = false;
             // Not output, but the emulator must see it first (spec §5.8 item 3, ADR-111).
             let noise = reader.startup_noise();
-            if !noise.is_empty() && output.blocking_send(Output::TransportStart(noise)).is_err() {
+            if !noise.is_empty() && !output.transport_start(noise) {
                 return;
             }
         }
-        buffer.truncate(read);
-        if output.blocking_send(Output::Bytes(buffer)).is_err() {
+        if !output.push(&buffer[..read]) {
             return;
         }
         timer.lap(profile::Counter::HandNs);
     }
-    let _ = output.blocking_send(Output::End);
+    output.end();
 }
 
 fn write_loop(
