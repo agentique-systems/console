@@ -89,7 +89,7 @@ local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
 ## Trial build (current): 6 (2026-11-23)
 
-`%LOCALAPPDATA%\console-dev	ry61122-224656-f94a\` (main b3314bb, release build on its own
+`%LOCALAPPDATA%\console-dev\try\20261122-224656-f94a\` (main b3314bb, release build on its own
 builder, 6 files verified; start and stop lines in its README.txt). New since trial 5: a cell's
 actions "Run again" and "Edit and run"; the run history of a cell, an earlier run with its full
 output one click away, two runs compared side by side and as a text diff; Markdown note cells
@@ -97,7 +97,7 @@ output one click away, two runs compared side by side and as a text diff; Markdo
 moved by keyboard and palette; the daemon behind it serves pins, bookmarks, run batches, runbook
 import and workspace settings (their window parts come with later trials). `console show` is in
 `console.exe` (outside Console it prints the text form); its tables and images appear in the
-window from trial 7. Trial 5: `try61121-224935-0d66`.
+window from trial 7. Trial 5: `try\20261121-224935-0d66`.
 
 ## M1 planned (2026-11-19)
 
