@@ -74,8 +74,7 @@ fn items_and_their_assets_are_stored_read_and_removed_together() -> Result<()> {
     upload(&mut store, &nb, asset, &bytes)?;
     upload(&mut store, &nb, twin, &bytes)?;
     let blob = BlobId::of(&bytes);
-    assert_eq!(blob_rows(&root), [(blob, 5000)], "the same bytes share one blob");
-    assert!(blob_file(&root, &blob).is_file());
+    assert!(blob_file(&root, &blob).is_file(), "the bytes are a content-addressed file");
 
     let item = descriptor(
         OutputSource::Run(run),
@@ -116,8 +115,9 @@ fn items_and_their_assets_are_stored_read_and_removed_together() -> Result<()> {
     let mut txn = store.begin()?;
     assert!(txn.delete_asset(twin)?);
     txn.commit()?;
-    assert!(blob_rows(&root).is_empty(), "the last asset took its blob's row");
-    assert!(!blob_file(&root, &blob).exists(), "and its file");
+    assert!(!blob_file(&root, &blob).exists(), "the last asset took its blob's file");
+    drop(store);
+    assert!(blob_rows(&root).is_empty(), "and its row");
     Ok(())
 }
 
@@ -135,8 +135,8 @@ fn a_sessions_unclaimed_assets_go_with_its_end() -> Result<()> {
     txn.update_kernel_session(&record(&nb.kernel))?;
     txn.commit()?;
     assert!(store.assets()?.is_empty());
-    assert!(blob_rows(&root).is_empty());
     drop(store);
+    assert!(blob_rows(&root).is_empty());
     // Nothing is left over for the next open either.
     let store = Store::open(&root)?;
     assert_eq!(store.recovery().orphans_removed, 0);

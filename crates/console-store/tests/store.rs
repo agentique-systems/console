@@ -75,12 +75,15 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
     assert_eq!(
         tables,
         [
+            "assets",
+            "blob_garbage",
             "blobs",
             "cells",
             "default_profile",
             "documents",
             "history",
             "history_size",
+            "items",
             "kernel_sessions",
             "operations",
             "output_chunks",
