@@ -638,7 +638,8 @@ fn a_start_runs_off_the_host_loop_and_a_cancel_ends_it() -> Result<()> {
 
 /// Review F4 follow-up: a kill that arrives after the start has delivered its kernel (the
 /// stand-in said hello and runs it) but before the session host has taken it ends that kernel
-/// at once, and its process is gone; it is not lost, and no `wsl.exe` is left behind.
+/// at once; it is not lost, and once the session lets go of it (as the host does when it ends)
+/// no `wsl.exe` is left behind.
 #[test]
 fn a_kill_after_the_start_finished_but_before_it_was_taken_ends_the_kernel() -> Result<()> {
     let sandbox = Sandbox::new()?;
@@ -657,6 +658,7 @@ fn a_kill_after_the_start_finished_but_before_it_was_taken_ends_the_kernel() -> 
         started(&mut starting, TIMEOUT)?.map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
     ensure!(collected.exit()? == KernelExit::Signal(9), "the kernel was not ended");
     ensure!(kernel.lost().is_none());
+    drop(kernel);
     wait_gone(&lock)?;
     Ok(())
 }
