@@ -1,3 +1,110 @@
+--- a/crates/gpui_linux/Cargo.toml
++++ b/vendor/gpui_linux/Cargo.toml
+@@ -1,13 +1,19 @@
++# Vendored from https://github.com/zed-industries/zed at e8bc16acee5ae1937600d571d441c4b5d7b0d288
++# (crates/gpui_linux, Apache-2.0), the revision ADR-016 pins, with Console's patch on top:
++# vendor/patches/gpui_linux.diff is the whole difference to upstream (this manifest included),
++# apart from LICENSE-APACHE, which upstream links to the repository's licence file and which is
++# copied here from that file.
++#
++# The manifest is upstream's with Zed's workspace inheritance resolved against Zed's root
++# manifest at that revision; crates of the Zed repository point at the same git revision, so
++# they unify with the rest of the build.
+ [package]
+ name = "gpui_linux"
+ version = "0.1.0"
+-edition.workspace = true
+-publish.workspace = true
++edition = "2024"
++publish = false
+ license = "Apache-2.0"
+ 
+-[lints]
+-workspace = true
+-
+ [lib]
+ path = "src/gpui_linux.rs"
+ doctest = false
+@@ -53,42 +59,42 @@
+ 
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+-accesskit.workspace = true
+-accesskit_unix = { workspace = true, optional = true }
+-anyhow.workspace = true
+-bytemuck.workspace = true
+-collections.workspace = true
+-futures.workspace = true
+-gpui.workspace = true
+-gpui_util.workspace = true
+-gpui_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
+-http_client.workspace = true
+-libc.workspace = true
+-log.workspace = true
+-parking_lot.workspace = true
+-smallvec.workspace = true
+-smol.workspace = true
+-strum.workspace = true
+-url.workspace = true
+-uuid.workspace = true
++accesskit = { version = "0.24.0", features = ["enumn"] }
++accesskit_unix = { version = "0.22", optional = true }
++anyhow = "1.0.86"
++bytemuck = "1"
++collections = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++futures = "0.3.34"
++gpui = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false }
++gpui_util = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++gpui_wgpu = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", optional = true, features = ["font-kit"] }
++http_client = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++libc = "0.2"
++log = { version = "0.4", default-features = false, features = ["std"] }
++parking_lot = "0.12.1"
++smallvec = { version = "1.6", features = ["union", "const_new"] }
++smol = "2.0"
++strum = { version = "0.28", features = ["derive"] }
++url = "2.2"
++uuid = { version = "1.1", features = ["serde"] }
+ 
+ # Always used
+-oo7 = { workspace = true, features = [
++oo7 = { git = "https://github.com/zed-industries/oo7", rev = "731c1215edb6905876c6137ab300428c7b8d7c13", version = "0.6", default-features = false, features = [
+     "async-std",
+     "native_crypto",
+ ] }
+ calloop = "0.14.3"
+-notify-rust.workspace = true
+-raw-window-handle.workspace = true
++notify-rust = "4"
++raw-window-handle = "0.6"
+ 
+ # Used in both windowing options
+-ashpd = { workspace = true, optional = true }
++ashpd = { version = "0.13", default-features = false, features = ["async-io", "inhibit", "open_uri", "file_chooser", "settings"], optional = true }
+ filedescriptor = { version = "0.8.2", optional = true }
+ open = { version = "5.2.0", optional = true }
+-xkbcommon = { workspace = true, optional = true }
++xkbcommon = { version = "0.8", default-features = false, optional = true }
+ 
+ # Screen capture
+-scap = { workspace = true, optional = true }
++scap = { git = "https://github.com/zed-industries/scap", rev = "b5c86ec58dd4b6b7732bf6ac8be03d6b1f190a82", default-features = false, package = "zed-scap", version = "0.0.8-zed", optional = true }
+ 
+ # Wayland
+ calloop-wayland-source = { version = "0.4.1", optional = true }
+@@ -130,7 +136,11 @@
+ ], package = "zed-xim", version = "0.4.0-zed", optional = true }
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+-gpui = { workspace = true, features = ["test-support"] }
++gpui = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false, features = ["test-support"] }
++
++# Zed's workspace lints that matter for a dependency build.
++[lints.rust]
++unexpected_cfgs = { level = "allow" }
+ 
+ [package.metadata.cargo-shear]
+ ignored = ["scap"]
 --- a/crates/gpui_linux/src/gpui_linux.rs
 +++ b/vendor/gpui_linux/src/gpui_linux.rs
 @@ -2,3 +2,9 @@

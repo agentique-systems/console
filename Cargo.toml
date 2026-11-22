@@ -124,7 +124,8 @@ lto = "thin"
 strip = "debuginfo"
 
 # GPUI stays at the revision ADR-016 pins; Console carries a minimal patch on it (spec §8.1,
-# Spike I, docs/progress/spikes/I.md). vendor/gpui_windows is upstream's crate at that revision
-# plus vendor/patches/gpui_windows.diff, nothing else.
+# Spike I, docs/progress/spikes/I.md). vendor/gpui_windows and vendor/gpui_linux are upstream's
+# crates at that revision plus vendor/patches/gpui_windows.diff and gpui_linux.diff, nothing else.
 [patch."https://github.com/zed-industries/zed"]
+gpui_linux = { path = "vendor/gpui_linux" }
 gpui_windows = { path = "vendor/gpui_windows" }
