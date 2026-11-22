@@ -91,10 +91,14 @@ pub const DEFAULT_FONT_FAMILIES: &[&str] = &["Cascadia Mono", "Consolas"];
 /// from fonts that ship with the OS").
 #[cfg(target_os = "macos")]
 pub const DEFAULT_FONT_FAMILIES: &[&str] = &["SF Mono", "Menlo"];
-/// Monospace families to try for terminal regions, best first (spec §8.2: the fontconfig
-/// `monospace` alias on Linux).
+/// Monospace families to try for terminal regions, best first (spec §8.2). GPUI's Linux text
+/// system finds fonts by their family name and knows no fontconfig aliases: `monospace` names
+/// no font there, and a proportional fallback put in cells reads as spaced-out letters. So the
+/// families the distributions ship are named; DejaVu Sans Mono, last, comes with fontconfig's
+/// default configuration on Debian, Ubuntu and Fedora.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub const DEFAULT_FONT_FAMILIES: &[&str] = &["monospace"];
+pub const DEFAULT_FONT_FAMILIES: &[&str] =
+    &["Noto Sans Mono", "Liberation Mono", "Ubuntu Mono", "DejaVu Sans Mono"];
 
 /// The emoji font that ships with the platform (spec §8.2).
 #[cfg(target_os = "windows")]
@@ -297,7 +301,11 @@ mod tests {
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            assert_eq!(DEFAULT_FONT_FAMILIES, ["monospace"]);
+            assert_eq!(DEFAULT_FONT_FAMILIES.last(), Some(&"DejaVu Sans Mono"));
+            assert!(
+                !DEFAULT_FONT_FAMILIES.contains(&"monospace"),
+                "an alias names no font in GPUI"
+            );
             assert_eq!(DEFAULT_EMOJI_FAMILY, "Noto Color Emoji");
         }
     }
