@@ -1811,7 +1811,8 @@ fn edit_and_run_in_place_then_browse_and_compare_the_runs(cx: &mut TestAppContex
     let new = ["running 1 test", "test tests::parser ... ok"];
     daemon.lock().lines.insert(OutputSource::Run(second), new.iter().map(|l| line(l)).collect());
     daemon.change(|d| d.start_run(second, 2, Timestamp(5_000), None, true, 0).unwrap());
-    let size = OutputSize { lines: 2, bytes: 40, longest_line_cells: 26, first_line: 0 };
+    let size =
+        OutputSize { lines: 2, bytes: 40, longest_line_cells: 26, first_line: 0, removed: None };
     daemon.change(|d| d.grow_output(OutputSource::Run(second), size).unwrap());
     daemon.change(|d| {
         d.finish_run(second, RunStatus::Succeeded, Timestamp(6_000), None, false).unwrap()

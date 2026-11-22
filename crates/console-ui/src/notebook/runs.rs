@@ -348,6 +348,7 @@ mod tests {
             output: OutputSize::default(),
             interactive: false,
             type_ahead_discarded: 0,
+            marks: Default::default(),
         }
     }
 
