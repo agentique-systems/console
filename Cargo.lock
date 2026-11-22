@@ -1061,6 +1061,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-crop"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "console-document-view"
 version = "0.1.0"
 dependencies = [
