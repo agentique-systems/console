@@ -77,6 +77,7 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
         [
             "blobs",
             "cells",
+            "default_profile",
             "documents",
             "history",
             "history_size",
@@ -95,12 +96,15 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
             "output_usage",
             "pane_drafts",
             "profiles",
+            "run_batch_runs",
+            "run_batches",
             "runs",
             "schema_meta",
             "surface_deletions",
             "surfaces",
             "view_panes",
             "views",
+            "workspace_settings",
             "workspaces",
         ]
     );

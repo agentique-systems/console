@@ -574,7 +574,7 @@ async fn a_workspace_setting_settles_an_open_question_and_a_closed_view_changes_
         Request::SetWorkspaceSettings(pb::SetWorkspaceSettings {
             workspace: workspace.id.clone(),
             expected_revision,
-            clipboard: console_protocol::common::convert::clipboard_policy_to_wire(policy) as i32,
+            clipboard: console_protocol::common::convert::clipboard_policy_to_wire(policy),
         })
     };
     let answer = fx.call(&mut b, settings(0, ClipboardPolicy::Allow)).await;

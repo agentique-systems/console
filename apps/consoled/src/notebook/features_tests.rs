@@ -403,7 +403,7 @@ fn workspace_settings_change_at_their_revision_and_the_strictest_applies() {
         Request::SetWorkspaceSettings(pb::SetWorkspaceSettings {
             workspace: workspace.to_wire(),
             expected_revision,
-            clipboard: console_protocol::common::convert::clipboard_policy_to_wire(policy).into(),
+            clipboard: console_protocol::common::convert::clipboard_policy_to_wire(policy),
         })
     };
     let (Answer::WorkspaceSettings(defaults), plan) = serve(&mut notebook, get(first)).unwrap()
