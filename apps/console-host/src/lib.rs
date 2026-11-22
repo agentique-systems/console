@@ -534,6 +534,11 @@ fn act(
             Action::Resize(size) => {
                 if let Some(kernel) = kernel.as_ref() {
                     kernel.resize(size);
+                } else if let Some(start) = starting.as_mut() {
+                    // A WSL2 kernel starting on its own thread takes the size when it is
+                    // handed over. (A native kernel is taken in the same call as its spawn, so
+                    // a resize after it in the queue finds it.)
+                    start.resize(size);
                 }
             }
             Action::Interrupt => {

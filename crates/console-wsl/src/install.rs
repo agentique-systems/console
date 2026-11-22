@@ -329,15 +329,23 @@ pub const START_SCRIPT: &str = guarded!(
 /// `p=1` means the user's primary group is private (no one else is in it, by both files) and
 /// `ls` shows ACLs; only then may a directory above the install directory be group-writable,
 /// and only by that group, without an ACL. Every check passes only on a positive answer: a
-/// tool that fails or prints something else refuses.
+/// tool that fails or prints something else refuses. Both files are read to their last line,
+/// with or without its line break (each read starts from empty fields, so the loop ends), and
+/// a line whose group ID is empty, not decimal, or written with a leading zero (an NIS `+`
+/// line, or a number the system reads differently) takes the relaxation away; empty lines
+/// carry nothing and are skipped.
 pub const INSTALL_SCRIPT: &str = guarded!(
     "umask 077; u=$(id -u); g=$(id -g); n=$(id -un); p=0; \
      [ x$(id -gn 2>/dev/null) = x$n ] && case $(ls --version 2>/dev/null) in \
      *GNU*coreutils*) p=1;; esac; k=0; \
-     [ -r /etc/group ] && while IFS=: read -r a b c m; do [ x$c = x$g ] && \
-     { k=1; [ x$a = x$n ] && [ x$m = x ] || p=0; }; done </etc/group; [ $k = 1 ] || p=0; \
-     [ -r /etc/passwd ] || p=0; [ -r /etc/passwd ] && while IFS=: read -r a b c e r; do \
-     [ x$e = x$g ] && [ x$a != x$n ] && p=0; done </etc/passwd; \
+     [ -r /etc/group ] && while a=; b=; c=; m=; IFS=: read -r a b c m || [ x$a$b$c$m != x ]; \
+     do [ x$a$b$c$m = x ] && continue; case x$c in x|x*[!0-9]*|x0?*) p=0;; esac; \
+     [ x$c = x$g ] && { k=1; [ x$a = x$n ] && [ x$m = x ] || p=0; }; done </etc/group; \
+     [ $k = 1 ] || p=0; [ -r /etc/passwd ] || p=0; \
+     [ -r /etc/passwd ] && while a=; b=; c=; e=; r=; IFS=: read -r a b c e r || \
+     [ x$a$b$c$e$r != x ]; do [ x$a$b$c$e$r = x ] && continue; \
+     case x$e in x|x*[!0-9]*|x0?*) p=0;; esac; [ x$e = x$g ] && [ x$a != x$n ] && p=0; \
+     done </etc/passwd; \
      for d in $HOME $HOME/.local $HOME/.local/share; do \
      [ -e $d ] || [ -L $d ] || mkdir $d || exit 98; [ -L $d ] && exit 99; \
      [ x$(find $d -prune -type d -user $u ! -perm -002) = x$d ] || exit 99; \

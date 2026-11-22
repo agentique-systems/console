@@ -74,8 +74,10 @@ reported.
   Linux or to Windows).
 - **Bounds:** a frame ≤ 1 MiB + 4 KiB; data ≤ 64 KiB per frame; texts ≤ 4 KiB, the directory
   note ≤ 256 bytes of printable ASCII (the agent replaces anything else by `?`; the host
-  refuses a hello with anything else before it logs or keeps the note), environment values ≤ 128 KiB, ≤ 4,096 variables, ≤ 1,024 arguments, ≤ 32 files of ≤ 256
-  KiB; token 16–128 bytes; ≤ 16 CROP connections; ≤ 16 translations in flight; terminal size
+  refuses a hello with anything else before it logs or keeps the note), the build ID ≤ 128
+  bytes of printable ASCII (the host logs one that is not its own), environment values
+  ≤ 128 KiB, ≤ 4,096 variables, ≤ 1,024 arguments, ≤ 32 files of ≤ 256 KiB; token 16–128
+  bytes; ≤ 16 CROP connections; ≤ 16 translations in flight; terminal size
   1–32,767. File paths are relative with plain components; paths to translate are absolute
   (never an option). Encoding refuses what decoding would refuse.
 - **Flow control:** every data stream has its own credit window, fixed by the protocol
@@ -94,7 +96,10 @@ reported.
   not written within 3 s, or a kill after which the kernel's exit does not arrive within 5 s
   (whatever became of its write), ends the agent's process (`wsl.exe`), and the session ends.
   Terminates and kills are watched separately, so a kill during a terminate's watch is watched
-  too. Ending the agent kills its process first, so nothing waits on its pipes.
+  too. Ending the agent records why it ended and closes the writer's queue first (neither
+  waits on the agent), so that what the kill causes (a failed write, the end of the agent's
+  stream) is not taken for another end; then it kills the process, before anything could wait
+  on its pipes.
 - **CROP is bounded** (review F2). A producer connection is a violation unless the `Spawn` gave
   a token and the host has a consumer for it (`CropRelay`; dropping it refuses further
   connections). Connection numbers only increase; data or a close after the agent's close, or
@@ -136,9 +141,11 @@ missing one is created `0700`. `.local/share/console` must be writable by nobody
 or other write bit, no ACL). The three above it may be group-writable only by the user's own
 private group: the directory's group is the user's primary group, the group's name is the
 user's name, `/etc/group` lists no members for it, no other `/etc/passwd` entry has it as its
-primary group, the directory has no ACL, and `ls` is GNU's (so that an ACL shows). Every check
-passes only on a positive answer from its tool. Otherwise the install exits 99 and the session
-falls back with `InstallDirNotPrivate`.
+primary group, the directory has no ACL, and `ls` is GNU's (so that an ACL shows). Both files
+are read to their last line, with or without its line break; a line whose group ID is empty,
+not decimal, or has a leading zero (an NIS `+` line, a number the system reads differently)
+takes the relaxation away. Every check passes only on a positive answer from its tool.
+Otherwise the install exits 99 and the session falls back with `InstallDirNotPrivate`.
 
 **What remains between the check and the execution.** Replacing the file (rename, delete and
 recreate, a link) changes nothing, because the descriptor still names the file that was hashed.
@@ -164,7 +171,9 @@ This deviates from the letter of §6.10 (`--exec <agent path>`): the agent is st
    so none comes ahead of it. A terminate, kill, or stop meanwhile cancels the start and ends
    the `wsl.exe` it waits for; a cancelled start never falls back; a kernel that a cancelled
    start still delivers is killed at once and its exit reported as any kernel's; a kernel that
-   nobody takes any more (the host dropped the start) is killed by the start's thread.
+   nobody takes any more (the host dropped the start) is killed by the start's thread. The
+   terminal may be resized meanwhile (the engine resizes while the kernel is spawning): the
+   kernel, started with its launch's size, takes the last such size when it is handed over.
 2. Read the shipped agent for this machine's architecture (WSL2 runs distributions of the
    machine's architecture); start, install if needed, start again (bounded: check 60 s,
    install 30 s, hello 30 s).
@@ -197,9 +206,14 @@ The agent reports the kernel's exit (`Exited`). If its stream ends without one (
 --shutdown`, a VM crash, the agent killed inside), the kernel is **lost**: `Kernel::lost()`
 returns `WslStopped` (§6.8 "WSL VM shutdown"). A protocol violation or a failed write found by
 the host is not a lost VM: it is logged and reported as an exit of unknown status (review F10).
-An agent ended by the host for a terminate or kill that did not reach it is reported as killed
-(signal 9). Until the host protocol can carry a loss (contract change request), the host
-reports a lost kernel's exit as unknown too, and the daemon records `Ended(Unknown)`.
+An agent ended by the host for a terminate or kill that did not reach it, or for no exit after
+a kill, is reported as killed (signal 9). The first end the host sees decides: when the VM
+stops, the agent's stream usually ends first (lost), but a write to the gone agent may fail
+first, and the kernel is then reported as an exit of unknown status, not as lost; after a
+kill the VM stop is reported as killed. Until the host protocol can carry a loss (contract
+change request), the host reports a lost kernel's exit as unknown too, and the daemon records
+`Ended(Unknown)`; telling a VM stop apart on the surface waits for that, in the later work
+that brings WSL2 into the product (review F5).
 
 ### 7. CROP and paths
 

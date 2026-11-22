@@ -172,6 +172,16 @@ fn a_directory_note_is_printable_ascii_or_the_hello_is_refused() {
         let (tag, payload) = frame_parts(&changed);
         assert!(matches!(ToHost::decode(tag, &payload), Err(A1Error::Malformed(_))), "{bad:#x}");
     }
+    // The build ID, which the host logs when it is not its own, likewise.
+    let frame = ToHost::Hello(Hello { build: "QQQ-build".into(), ..hello() }).encode().unwrap();
+    let at = frame.windows(3).position(|window| window == b"QQQ").unwrap();
+    for bad in [0x1b, b'\n', 0x9b] {
+        let mut changed = frame.clone();
+        changed[at] = bad;
+        let (tag, payload) = frame_parts(&changed);
+        assert!(matches!(ToHost::decode(tag, &payload), Err(A1Error::Malformed(_))), "{bad:#x}");
+    }
+    assert!(ToHost::Hello(Hello { build: "a\u{1b}[2J".into(), ..hello() }).encode().is_err());
     let note = note_text(&format!("\u{1b}[31m/home/\u{e9}{}", "x".repeat(400)));
     assert_eq!(note.len(), MAX_NOTE);
     assert!(note.starts_with(b"?[31m/home/??x"), "{:?}", String::from_utf8_lossy(&note));
