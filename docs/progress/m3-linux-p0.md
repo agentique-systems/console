@@ -46,7 +46,7 @@ gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hyg
 | F-021 | Daemon autostart, detachment, single instance, idle exit | The window starts its daemon (`setsid`: the builder's user has no user manager here) and starts it again after a kill (R, W); platform contract tests on Linux | systemd user unit path: M3-05 (`--user-manager` runs) |
 | F-022 | SSH and nested shells as live cells | Window O (D1: `ssh` to a user sshd on 127.0.0.1 stays live until the connection ends; the remote side read exactly `bye`: no title, clipboard or other answer injected); headless `ssh_stays_live…` (M2) | — |
 | F-023 | Pinned ConPTY, Job Objects, named pipes | Not applicable on Linux: POSIX PTY, process groups, Unix sockets (spec §13.2), covered by `console-pty` and `console-platform` suites in the Linux gates | — |
-| F-047 | Contributor workflow with cargo and xtask | Linux `xtask ci` and `xtask ci --gui` (GATES_NOTE) | Fresh Ubuntu check: M3-05 |
+| F-047 | Contributor workflow with cargo and xtask | Linux `xtask ci` and `xtask ci --gui` (gates above: pass but for two known pwsh start tests and the GUI crates' cross checks) | Fresh Ubuntu check: M3-05 |
 
 ## What the window found on Linux (fixed in `console-ui`, M3-03)
 
