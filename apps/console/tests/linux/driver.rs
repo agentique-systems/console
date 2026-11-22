@@ -242,6 +242,13 @@ impl Driver {
             }
             pause(200);
         }
+        // Why it did not end: is its window still there, is it still on the accessibility bus?
+        let mapped = find_x_window(window.pid).is_some();
+        let on_bus = self.atspi.application_of(window.pid).is_some();
+        self.log(format!(
+            "the process did not end within 20 s of the close request: window still shown: \
+             {mapped}, still on the accessibility bus: {on_bus}"
+        ));
         let _ = window.child.kill();
         let _ = window.child.wait();
         false

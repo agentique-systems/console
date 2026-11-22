@@ -883,7 +883,8 @@ fn keyboard_walk(d: &mut Driver) {
     });
     d.check(walk, "a command runs", out.is_some(), label(&ran));
 
-    let live = "read -r k; echo \"k-got-$k\"";
+    // The line read, with an Escape written as ESC: the Escape sent to the program is in it.
+    let live = r#"read -r k; echo "k-got-${k//$'\e'/ESC}""#;
     wait_until(10, || d.editor_focused(Some(&k_bash)));
     d.type_text(live);
     d.keys("Return");
@@ -937,7 +938,9 @@ fn keyboard_walk(d: &mut Driver) {
     d.keys("Return");
     let finished = wait_for(30, || d.header_of(Some(&k_bash), live).filter(|h| !h.busy()));
     let answer = finished.as_ref().and_then(|h| {
-        wait_for(15, || d.output_of(Some(&k_bash), &h.cell).filter(|o| o.contains("k-got-answer")))
+        wait_for(15, || {
+            d.output_of(Some(&k_bash), &h.cell).filter(|o| o.contains("k-got-ESCanswer"))
+        })
     });
     d.check(
         walk,
