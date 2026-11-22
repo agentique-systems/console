@@ -68,12 +68,18 @@ impl X11 {
     /// through XTEST: exactly those keys. (`xdotool`, given a modifier key, also presses the
     /// first key of that modifier: `Control_R` comes with `Control_L`.)
     pub(crate) fn hold_keycodes(&self, keycodes: &[u8]) -> anyhow::Result<()> {
+        let presses = keycodes.iter().map(|code| (true, *code));
+        let releases = keycodes.iter().rev().map(|code| (false, *code));
+        self.fake_keys(&presses.chain(releases).collect::<Vec<_>>())
+    }
+
+    /// Sends `events` (pressed or released, key code) through XTEST, in this order.
+    pub(crate) fn fake_keys(&self, events: &[(bool, u8)]) -> anyhow::Result<()> {
         use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
         use x11rb::protocol::xtest::ConnectionExt as _;
-        let presses = keycodes.iter().map(|code| (KEY_PRESS_EVENT, *code));
-        let releases = keycodes.iter().rev().map(|code| (KEY_RELEASE_EVENT, *code));
-        for (kind, code) in presses.chain(releases) {
-            self.conn.xtest_fake_input(kind, code, CURRENT_TIME, self.root, 0, 0, 0)?;
+        for (pressed, code) in events {
+            let kind = if *pressed { KEY_PRESS_EVENT } else { KEY_RELEASE_EVENT };
+            self.conn.xtest_fake_input(kind, *code, CURRENT_TIME, self.root, 0, 0, 0)?;
             self.conn.sync()?;
             std::thread::sleep(Duration::from_millis(40));
         }

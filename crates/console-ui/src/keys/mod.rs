@@ -125,6 +125,9 @@ pub struct LiveInput {
     mouse: MouseState,
     /// The input method's composition, drawn at the cursor.
     marked: Option<String>,
+    /// A composition is open, also one with nothing to draw (Linux: the Compose key's sequence
+    /// shows no text until it ends).
+    composing: bool,
     modes: ScreenModes,
     /// The program shows the alternate screen.
     alternate: bool,
@@ -167,6 +170,7 @@ impl LiveInput {
             keys: KeyCapture::default(),
             mouse: MouseState::default(),
             marked: None,
+            composing: false,
             modes: ScreenModes::default(),
             alternate: false,
             grid: GridGeometry::default(),
@@ -373,6 +377,7 @@ impl LiveInput {
         if !focused {
             self.escape = None;
             self.marked = None;
+            self.composing = false;
             self.keys.focus_lost(&mut out);
             self.mouse.focus_lost(self.modes.mouse, &mut out);
         }
@@ -398,10 +403,11 @@ impl LiveInput {
         if self.dead_key(keystroke.key_char.as_deref(), &info) {
             return;
         }
-        if self.marked.is_some() && cfg!(target_os = "linux") {
+        if self.composing && cfg!(target_os = "linux") {
             // Any other key ends the compose: GPUI has committed or cancelled it already; the
             // accent drawn at the cursor goes, and the key reaches the program as always.
             self.marked = None;
+            self.composing = false;
             cx.notify();
         }
         let pass_next = std::mem::take(&mut self.pass_next);
@@ -444,12 +450,13 @@ impl LiveInput {
         self.emit_all(out, cx);
     }
 
-    /// Linux: whether a key-down is a dead key as GPUI's XKB compose delivers it: the accent is
-    /// marked first, then the key comes as a character key without its character, and without
-    /// Control, Alt or Super. The character it composes comes with the next key; the dead key is
-    /// not the program's (rule 2 of `capture`), and it does not use up *Send the next key to the
-    /// program*. Elsewhere a dead key arrives with its character and is told by its text never
-    /// arriving.
+    /// Linux: whether a key-down is a dead key, or a key inside a Compose sequence, as GPUI's
+    /// XKB compose delivers it: the composition is marked first (the accent, or nothing after
+    /// the Compose key), then the key comes as a character key without its character, and
+    /// without Control, Alt or Super. The character it composes comes at the end; the keys
+    /// before it are not the program's (rule 2 of `capture`), and they do not use up *Send the
+    /// next key to the program*. Elsewhere a dead key arrives with its character and is told by
+    /// its text never arriving.
     fn dead_key(&self, key_char: Option<&str>, info: &native::KeyInfo) -> bool {
         let modifiers = info.modifiers;
         let command = modifiers.ctrl()
@@ -457,7 +464,7 @@ impl LiveInput {
             || modifiers.contains(Modifiers::SUPER_LEFT)
             || modifiers.contains(Modifiers::SUPER_RIGHT);
         cfg!(target_os = "linux")
-            && self.marked.is_some()
+            && self.composing
             && key_char.is_none()
             && !command
             && matches!(info.key, Key::Char(_))
@@ -632,6 +639,7 @@ impl EntityInputHandler for LiveInput {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        self.composing = false;
         cx.notify();
     }
 
@@ -643,6 +651,7 @@ impl EntityInputHandler for LiveInput {
         cx: &mut Context<Self>,
     ) {
         self.marked = None;
+        self.composing = false;
         let mut out = Vec::new();
         self.keys.text(text, &mut out);
         self.emit_all(out, cx);
@@ -658,6 +667,7 @@ impl EntityInputHandler for LiveInput {
         cx: &mut Context<Self>,
     ) {
         self.marked = (!new_text.is_empty()).then(|| new_text.to_owned());
+        self.composing = true;
         window.invalidate_character_coordinates();
         cx.notify();
     }

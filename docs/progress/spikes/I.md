@@ -206,10 +206,18 @@ xtask remote run --os linux-arm64 --desktop --direct-nextest --prepare "build -p
 
 | Run | Commit | Cases |
 |---|---|---|
+<<<<<<< HEAD
 | 20261122-143228-46a0 | 3e4c99d | all; 6 failed: dead keys in the live cell (a stray character, gap L3), and the Japanese case: IBus was not reached (the window started before IBus's XIM server was registered, and GPUI looks for it once, at start). The next run waits for the XIM server, starts the window for this case only, and sets Mozc's `active_on_launch` (Mozc otherwise starts in direct input) |
 | 20261122-150506-ed6e | 44b3f87 | all, **35/35 checks pass** (one KNOWN: no live region) |
 | 20261122-183623-b16a | 1b813d8 | review round, `gpui_linux` patch applied: all pass but Right Ctrl, which `xdotool` sent together with Control_L (it presses a modifier's first key for any key of that modifier) |
 | 20261122-190336-fe27 | bc3efa6 | review round, the keys of `modifier-sides` pressed by key code through XTEST: **41/41 checks pass** (one KNOWN: no live region) |
+=======
+| 20261122-143228-46a0 | 3e4c99d | all; 6 failed: dead keys in the live cell (a stray character, gap L3), and the Japanese case: IBus was not reached (the window started before IBus's XIM server was registered, and GPUI looks for it once, at start). The next run waits for the XIM server, starts the window for this case only, and sets Mozc's `active_on_launch` (Mozc otherwise starts in direct input) |
+| 20261122-150506-ed6e | 44b3f87 | all, **35/35 checks pass** (one KNOWN: no live region) |
+| 20261122-183623-b16a | 1b813d8 | review round, `gpui_linux` patch applied: all pass but Right Ctrl, which `xdotool` sent together with Control_L (it presses a modifier's first key for any key of that modifier) |
+| 20261122-190336-fe27 | bc3efa6 | review round, the keys of `modifier-sides` pressed by key code through XTEST: **41/41 checks pass** (one KNOWN: no live region) |
+| 20261122-220201-0aed | ef932c6 | fix check: with `compose` and AltGr released as `Multi_key`: **44/44 checks pass** (one KNOWN) |
+>>>>>>> worktree-agent-a382988bec6794807
 
 Evidence of each run: `target/remote/<run>/` (job log with the `CHECK` lines, the window's and
 IBus's logs in it, `criterion/m3-03-i/results.json`, screenshots `screenshots/i-*.png`).
@@ -223,8 +231,9 @@ IBus's logs in it, `criterion/m3-03-i/results.json`, screenshots `screenshots/i-
 | `altgr-pl` (editor, live) | PASS | AltGr+A → ą, AltGr+L → ł, Shift+AltGr+A → Ą; the program read `ąłĄ`. |
 | `dead-altgr-sv` (editor, live) | PASS (live after a fix) | `¨` then `u` → ü, AltGr+2 → @; the program read `ü@` (first run `[ü@`, gap L3). |
 | `ime-ja` (editor, live) | PASS | IBus 1.5 with Mozc through XIM (GPUI's on-the-spot preedit): typing `nihon` shows the composition `にほｎ` in the editor, not committed (shot `i-ime-ja-composing`); Space converts, Enter commits 日本 once; in a live cell the program read `日本` once. The candidate list is Mozc's own window (IBus's panel is off on the builder); its position was not measured. |
+| `compose` (editor, live) | PASS (fix check) | The Compose key, then `'`, then `e` → é; the program read `é`, nothing before it. GPUI marks an empty composition for the Compose key and each key inside the sequence and dispatches them without a character; the live cell keeps them back as it keeps a dead key. |
 | `modifiers` | PASS | Right Ctrl+C interrupts a program in the live cell as Left Ctrl+C does; Right and Left Shift both type capitals. |
-| `modifier-sides` | PASS | With the `gpui_linux` patch (review round): a program in the live cell asks for win32-input-mode, whose records carry the scan code and the modifier keys by side. Right Ctrl+A arrives as `65;30;1;1;4;1` (right Control), Left Ctrl+A as `65;30;1;1;8;1`; AltGr+Q on the German layout as `@` on the Q key (`81;16;64;1;9;1`), between Left Ctrl and Right Alt records, as Windows sends AltGr. |
+| `modifier-sides` | PASS | With the `gpui_linux` patch (review round): a program in the live cell asks for win32-input-mode, whose records carry the scan code and the modifier keys by side. Right Ctrl+A arrives as `65;30;1;1;4;1` (right Control), Left Ctrl+A as `65;30;1;1;8;1`; AltGr+Q on the German layout as `@` on the Q key (`81;16;64;1;9;1`), between Left Ctrl and Right Alt records, as Windows sends AltGr. AltGr released after Shift where it then reads `Multi_key` (`lv3:ralt_switch_multikey`) leaves nothing held: a plain A after it is `65;30;97;1;0;1`. |
 | `clipboard` | PASS | Ctrl+C in the editor puts the selection on CLIPBOARD (read by another X client through x11rb); Ctrl+V pastes another client's CLIPBOARD; Ctrl+Shift+V in a live cell pastes it into the program. OSC 52 writes reach CLIPBOARD only after the question (workbench C and C2, same run: allowed once, then without asking). |
 | `primary` | PASS (after a fix) | A selection in the editor becomes PRIMARY for other clients; a middle click pastes another client's PRIMARY in the editor and, in a live cell, into the program (gap L4). |
 | `a11y-announce` | KNOWN | No AT-SPI `Announcement` while a live cell printed six lines: the window has no live region (all platforms; see gap L5). |
@@ -238,7 +247,7 @@ Orca speech (manual), a keyboard with physical side keys beyond XTEST's.
 |---|---|---|---|---|
 | L1 | Modifier sides, AltGr as a state, the physical key are not reported on Linux (`modifiers`; `keys/native.rs` sent every modifier as its left side, no AltGr, no physical key) | GPUI's `Modifiers` are booleans from the X11 state / XKB mask; modifier keys never reach a window (`Z/gpui_linux/src/linux/x11/client.rs` `KeyPress`: `if keysym.is_modifier_key() { return }`; `wayland/client.rs` `wl_keyboard::Event::Key` guards); the key code only names the keystroke | **Patch** (`vendor/patches/gpui_linux.diff`, below): `current_key_message()` with the evdev code and the modifier keys held by side; Console reads it in `keys/native.rs` | **Applied** after review (`vendor/gpui_linux`); case `modifier-sides` |
 | L2 | `KP_` keys are named by their digit (`keystroke_from_xkb` strips `kp_`), so the keypad is not told from the main row | `Z/gpui_linux/src/linux/platform.rs` `keystroke_from_xkb` | With L1's evdev code: the location decides (as `hid::keypad_key` on Windows) | Open: the evdev code is there since L1 |
-| L3 | A dead key in a live cell reached the program as a stray character before the composed one (`'êá@€`, `[ü@`) | GPUI's Linux compose marks the accent (`handle_ime_preedit`) and then dispatches the dead key as a key-down without a character (`x11/client.rs` `Status::Composing`), which the capture sent as a key | **Console** (`keys/mod.rs`, Linux only): a character key-down without a character and without Control, Alt or Super while a composition is marked sends nothing (the capture's rule 2) and leaves *Send the next key* waiting; any other key ends the compose and reaches the program | Fixed, tests `a_dead_key_composed_as_marked_text_sends_nothing`, `keys_that_end_a_compose_reach_the_program` |
+| L3 | A dead key in a live cell reached the program as a stray character before the composed one (`'êá@€`, `[ü@`) | GPUI's Linux compose marks the accent (`handle_ime_preedit`) and then dispatches the dead key as a key-down without a character (`x11/client.rs` `Status::Composing`), which the capture sent as a key | **Console** (`keys/mod.rs`, Linux only): a character key-down without a character and without Control, Alt or Super while a composition is open (also an empty one: the Compose key's) sends nothing (the capture's rule 2) and leaves *Send the next key* waiting; any other key ends the compose and reaches the program | Fixed, tests `a_dead_key_composed_as_marked_text_sends_nothing`, `a_compose_sequence_sends_only_its_character`, `keys_that_end_a_compose_reach_the_program` |
 | L4 | No PRIMARY selection (spec §8.4 "on Linux both CLIPBOARD and PRIMARY, middle-click paste") | Console never called GPUI's `write_to_primary`/`read_from_primary` | **Console** (`editor/mod.rs`, `keys/mod.rs`): the editor's selection becomes PRIMARY; a middle click pastes it in the editor and into a live cell | Fixed, test `a_selection_becomes_primary_and_a_middle_click_pastes_it` |
 | L5 | No polite announcement of a live cell's output (spec §8.5) | The window has no live region (no `Live::Polite` node anywhere in `console-ui`; M2-05 noted it) | **Console**, all platforms: a rate-limited polite region per live cell (the spike's `app.rs` has one); AccessKit maps it to AT-SPI `Object:Announcement` (`accesskit_atspi_common` `adapter.rs:72-77`) | Open (not Linux-specific) |
 | L6 | Output and live screens were invisible to AT-SPI (Orca): a `Terminal` node's value is not exposed | AccessKit gives a node AT-SPI's Text interface only with `TextRun` children (`accesskit_consumer` `text.rs:1402`) | **Console** (`terminal/element.rs`): each region carries its text as text runs, one per line | Fixed, test `the_text_runs_are_the_lines_of_the_region_text`; every output check of the Linux driver reads through it |
@@ -257,9 +266,10 @@ gains `current_key_message()` → `KeyMessage { evdev, key_up, held }` while a w
 key-down or key-up the display server delivered: the evdev code of the physical key (XKB key
 code − 8) and the modifier keys held, by side (`HELD_SHIFT_LEFT` … `HELD_ALT_GRAPH`).
 
-* **Held keys by key code.** A modifier key's bit is recorded under its key code at the press
-  and cleared by that key code at the release, whatever its symbol is by then (Shift with
-  AltGr reads `Multi_key`; `shift:both_capslock`). `Mode_switch` counts as AltGr.
+* **Held keys by key code.** A modifier key's bit is recorded under its key code at the press;
+  every key release clears its key code's entry, whatever its symbol is by then (released with
+  Shift down, AltGr can read `Multi_key`, which is no modifier; `shift:both_capslock`).
+  `Mode_switch` counts as AltGr. Unit tests in `key_message.rs`.
 * **Reset when the keyboard moves.** X11 `FocusIn` and Wayland `enter` reset the set; `enter`
   seeds it from the keys the compositor reports down; `FocusOut` and `leave` clear it before the
   window lookup. A modifier pressed before an X11 window had the keyboard is not in the set:

@@ -584,9 +584,12 @@ impl InputEditor {
     ) {
         #[cfg(target_os = "linux")]
         {
-            // Where the click is, in the text shown now: finishing a history search lays the
-            // text out again (the accepted entry is the text the search showed).
-            let offset = self.offset_at(event.position);
+            // Where the click is, in the text shown now: during a history search that is the
+            // entry the search shows, which finishing the search accepts as the text (so the
+            // offset is taken from the layout before, and fitted to the text after).
+            let offset = self
+                .current_layout()
+                .map(|layout| layout.offset_at(event.position - layout.bounds.origin));
             window.focus(&self.focus, cx);
             self.finish_search(true, window, cx);
             let Some(text) = cx.read_from_primary().and_then(|item| item.text()) else {
@@ -597,6 +600,7 @@ impl InputEditor {
                 return;
             }
             if let Some(offset) = offset {
+                let offset = self.model.grapheme_floor(offset);
                 self.model.move_to(offset, false);
             }
             self.model.insert(&text, EditKind::Other);

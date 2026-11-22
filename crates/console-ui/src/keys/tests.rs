@@ -193,6 +193,34 @@ fn a_dead_key_composed_as_marked_text_sends_nothing(cx: &mut TestAppContext) {
     assert_eq!(t.take(), vec![LiveInputEvent::Input(InputEvent::Text("ê".into()))]);
 }
 
+/// Linux: a Compose key sequence (Compose, `'`, `e`): GPUI marks an empty composition for the
+/// Compose key and for each key inside the sequence, and dispatches those keys without a
+/// character; only the composed character reaches the program.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_compose_sequence_sends_only_its_character(cx: &mut TestAppContext) {
+    let mut t = open(cx);
+    t.take();
+    for key in ["multi_key", "'"] {
+        t.input.update_in(t.cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+        t.cx.simulate_event(bare_key_down(key));
+        t.cx.simulate_event(KeyUpEvent { keystroke: bare_key_down(key).keystroke });
+    }
+    t.draw();
+    assert_eq!(t.take(), vec![], "nothing for the keys inside the sequence");
+    t.input.update_in(t.cx, |input, window, cx| {
+        input.replace_text_in_range(None, "é", window, cx);
+    });
+    t.draw();
+    assert_eq!(t.take(), vec![LiveInputEvent::Input(InputEvent::Text("é".into()))]);
+    // The sequence is over: a key without a character is a key again.
+    t.cx.simulate_event(bare_key_down("'"));
+    t.draw();
+    assert_eq!(t.presses(), vec![(Key::Char('\''), String::new())]);
+}
+
 /// Linux: Enter, Tab, Backspace and the arrows during a compose end it (the accent drawn at the
 /// cursor goes) and reach the program, as in a terminal.
 #[cfg(target_os = "linux")]

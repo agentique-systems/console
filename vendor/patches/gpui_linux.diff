@@ -139,7 +139,7 @@
  #[cfg(any(feature = "wayland", feature = "x11"))]
 --- /dev/null
 +++ b/vendor/gpui_linux/src/linux/key_message.rs
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,169 @@
 +use std::cell::{Cell, RefCell};
 +
 +use xkbcommon::xkb::Keysym;
@@ -219,16 +219,23 @@
 +    HELD.with(|held| held.borrow().iter().fold(0, |bits, (_, bit)| bits | bit))
 +}
 +
-+/// A modifier key with XKB key code `keycode` went down (with its symbol `keysym`) or up.
-+pub(crate) fn modifier_key(keycode: u32, keysym: Keysym, key_up: bool) {
++/// A modifier key with XKB key code `keycode` went down, with the symbol `keysym`.
++pub(crate) fn modifier_pressed(keycode: u32, keysym: Keysym) {
 +    HELD.with(|held| {
 +        let mut held = held.borrow_mut();
 +        held.retain(|(code, _)| *code != keycode);
 +        let bit = held_bit(keysym);
-+        if !key_up && bit != 0 {
++        if bit != 0 {
 +            held.push((keycode, bit));
 +        }
 +    });
++}
++
++/// Any key with XKB key code `keycode` went up: what its press set is cleared, whatever its
++/// symbol is now (released with Shift down, AltGr's key can read as `Multi_key`, which is no
++/// modifier).
++pub(crate) fn key_released(keycode: u32) {
++    HELD.with(|held| held.borrow_mut().retain(|(code, _)| *code != keycode));
 +}
 +
 +/// A window got the keyboard: what was held for another window is not held for it. `keys`
@@ -237,7 +244,7 @@
 +pub(crate) fn keyboard_entered(keys: impl IntoIterator<Item = (u32, Keysym)>) {
 +    keyboard_left();
 +    for (keycode, keysym) in keys {
-+        modifier_key(keycode, keysym, false);
++        modifier_pressed(keycode, keysym);
 +    }
 +}
 +
@@ -257,6 +264,50 @@
 +    let result = dispatch();
 +    CURRENT.with(|current| current.set(previous));
 +    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const RALT: u32 = 108;
++    const LEFT_SHIFT: u32 = 50;
++    const RIGHT_CTRL: u32 = 105;
++
++    fn message(keycode: u32) -> KeyMessage {
++        with_key_message(keycode, false, || current_key_message()).unwrap()
++    }
++
++    #[test]
++    fn a_release_clears_its_key_whatever_its_symbol_is_by_then() {
++        keyboard_left();
++        // `lv3:ralt_switch_multikey`: AltGr, then Shift; AltGr's key goes up as `Multi_key`.
++        modifier_pressed(RALT, Keysym::ISO_Level3_Shift);
++        modifier_pressed(LEFT_SHIFT, Keysym::Shift_L);
++        assert_eq!(message(38).held, HELD_ALT_GRAPH | HELD_SHIFT_LEFT);
++        key_released(RALT);
++        assert_eq!(message(38).held, HELD_SHIFT_LEFT);
++        key_released(LEFT_SHIFT);
++        assert_eq!(message(38).held, 0);
++        // A key that is no modifier sets nothing, and its release clears nothing else.
++        modifier_pressed(RIGHT_CTRL, Keysym::Control_R);
++        modifier_pressed(24, Keysym::q);
++        key_released(24);
++        assert_eq!(message(24), KeyMessage { evdev: 16, key_up: false, held: HELD_CONTROL_RIGHT });
++        key_released(RIGHT_CTRL);
++    }
++
++    #[test]
++    fn the_keyboard_moving_resets_what_is_held() {
++        modifier_pressed(RIGHT_CTRL, Keysym::Control_R);
++        keyboard_left();
++        assert_eq!(message(38).held, 0);
++        keyboard_entered([(RALT, Keysym::Mode_switch), (LEFT_SHIFT, Keysym::Shift_L)]);
++        assert_eq!(message(38).held, HELD_ALT_GRAPH | HELD_SHIFT_LEFT);
++        keyboard_entered(std::iter::empty());
++        assert_eq!(message(38).held, 0);
++        assert_eq!(current_key_message(), None, "only while a key is dispatched");
++    }
 +}
 --- a/crates/gpui_linux/src/linux/wayland/client.rs
 +++ b/vendor/gpui_linux/src/linux/wayland/client.rs
@@ -290,7 +341,17 @@
                  let keyboard_focused_window = get_window(&mut state, &surface.id());
                  state.keyboard_focused_window = None;
                  state.enter_token.take();
-@@ -2261,7 +2273,9 @@
+@@ -2178,6 +2190,9 @@
+                 let keymap_state = state.keymap_state.as_ref().unwrap();
+                 let keycode = Keycode::from(key + MIN_KEYCODE);
+                 let keysym = keymap_state.key_get_one_sym(keycode);
++                if key_state == wl_keyboard::KeyState::Released {
++                    crate::linux::key_released(keycode.raw());
++                }
+ 
+                 match key_state {
+                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
+@@ -2261,7 +2276,9 @@
                                          state.keyboard_focused_window.as_ref().unwrap().clone();
  
                                      drop(state);
@@ -301,7 +362,7 @@
  
                                      // If the new scheduled time is in the past the event will repeat as soon as possible
                                      TimeoutAction::ToInstant(event_timestamp + repeat_interval)
-@@ -2270,7 +2284,9 @@
+@@ -2270,7 +2287,9 @@
                              .unwrap();
  
                          drop(state);
@@ -312,7 +373,7 @@
                      }
                      wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                          let input = PlatformInput::KeyUp(KeyUpEvent {
-@@ -2282,9 +2298,16 @@
+@@ -2282,7 +2301,12 @@
                          }
  
                          drop(state);
@@ -321,16 +382,11 @@
 +                            focused_window.handle_input(input)
 +                        });
 +                    }
-+                    _ => {
-+                        if keysym.is_modifier_key() {
-+                            let released = key_state == wl_keyboard::KeyState::Released;
-+                            crate::linux::modifier_key(keycode.raw(), keysym, released);
-+                        }
++                    wl_keyboard::KeyState::Pressed => {
++                        crate::linux::modifier_pressed(keycode.raw(), keysym);
                      }
--                    _ => {}
+                     _ => {}
                  }
-             }
-             _ => {}
 --- a/crates/gpui_linux/src/linux/x11/client.rs
 +++ b/vendor/gpui_linux/src/linux/x11/client.rs
 @@ -1058,6 +1058,7 @@
@@ -353,7 +409,7 @@
                      let keysym = key_event_state.key_get_one_sym(code);
  
                      if keysym.is_modifier_key() {
-+                        crate::linux::modifier_key(u32::from(event.detail), keysym, false);
++                        crate::linux::modifier_pressed(u32::from(event.detail), keysym);
                          return Some(());
                      }
  
@@ -376,14 +432,15 @@
              }
              Event::KeyRelease(event) => {
                  let window = self.get_window(event.event)?;
-@@ -1220,13 +1225,16 @@
+@@ -1218,6 +1223,7 @@
+                     let code = event.detail.into();
+                     let keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
                      let keysym = key_event_state.key_get_one_sym(code);
++                    crate::linux::key_released(u32::from(event.detail));
  
                      if keysym.is_modifier_key() {
-+                        crate::linux::modifier_key(u32::from(event.detail), keysym, true);
                          return Some(());
-                     }
- 
+@@ -1226,7 +1232,9 @@
                      keystroke
                  };
                  drop(state);

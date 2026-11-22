@@ -26,7 +26,13 @@ C, D, E, F, G, O, R, workbench S, C, R, M, C2, L, P, K, W and Spike I: 226 check
 KNOWN, one failed: Right Ctrl, which `xdotool` sent with Control_L),
 **S2** 20261122-190336-fe27 at bc3efa6 (Spike I with `modifier-sides` pressed by key code through
 XTEST: 41/41, one KNOWN),
+<<<<<<< HEAD
 gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at e2c14c3 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), Linux `xtask ci` 20261122-162912-927f at df3ed5c (fmt, hygiene, clippy, checks, deny ok; nextest 2,638/2,640: the two failures are `console-host::full` pwsh shell-start tests, known on fresh builders; headless scenarios A, C, D, E, F, G pass with bash), Linux `xtask ci --gui` 20261122-164731-0153 at 457610b (fmt, hygiene, clippy, nextest 550/550, deny ok; the x86_64 Linux and Apple cross checks of the GUI crates fail on their C dependencies, as before M3-03).
+=======
+**S3** 20261122-220201-0aed at ef932c6 (fix check: Spike I with the Compose key and AltGr released
+as `Multi_key`: 44/44, one KNOWN),
+gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at e2c14c3 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), Linux `xtask ci` 20261122-162912-927f at df3ed5c (fmt, hygiene, clippy, checks, deny ok; nextest 2,638/2,640: the two failures are `console-host::full` pwsh shell-start tests, known on fresh builders; headless scenarios A, C, D, E, F, G pass with bash), Linux `xtask ci --gui` 20261122-164731-0153 at 457610b (fmt, hygiene, clippy, nextest 550/550, deny ok; the x86_64 Linux and Apple cross checks of the GUI crates fail on their C dependencies, as before M3-03).
+>>>>>>> worktree-agent-a382988bec6794807
 
 | ID | Requirement | Linux evidence | Missing for parity |
 |---|---|---|---|
@@ -71,7 +77,8 @@ gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at e2c14c3 (fmt, hyg
 * Review round: a region's accessibility text follows streaming output at most every 250 ms,
   with a trailing refresh (`terminal/element.rs`, `A11Y_REFRESH_INTERVAL`); a drag released
   outside the editor takes PRIMARY; a middle click during a history search pastes where it was
-  clicked.
+  clicked, in the entry shown. Fix check: the keys inside a Compose key sequence reached a
+  program (the composition is empty until it ends); they are kept back now (S3).
 * Modifier sides, AltGr and the physical key: the `gpui_linux` patch (`vendor/gpui_linux`,
   Spike I gap L1), read in `keys/native.rs`.
 
