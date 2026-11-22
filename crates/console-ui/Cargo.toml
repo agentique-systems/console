@@ -53,6 +53,10 @@ prost.workspace = true
 # action names"). Already in the workspace's lock file (xtask reads TOML with it).
 toml.workspace = true
 
+# Markdown cells (`src/markdown.rs`, spec §3.7, §12.2): parsed here only, one renderer for Markdown
+# cells and, later, Markdown output items (MIT; its HTML writer is not built).
+pulldown-cmark.workspace = true
+
 # Linux: the windowing backends. They are also what compiles the AccessKit AT-SPI adapter
 # (`accesskit_unix` is optional in `gpui_linux` and enabled only by `wayland` or `x11`), so a
 # Linux build without them has neither windows nor an accessibility tree (spec §8.5).

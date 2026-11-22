@@ -1,10 +1,19 @@
-//! The notebook pane's commands (spec §3.4, §3.5, §8.3, F-018): actions on the running program
-//! and on the notebook's last command, reachable from the command palette.
+//! The notebook pane's commands (spec §3.4, §3.5, §3.6, §3.7, §8.3, F-018, F-024, F-025,
+//! F-027): actions on the running program, on the notebook's last command, and on the
+//! **current cell**, reachable from the command palette.
 //!
 //! The pane handles each only while it applies, so the palette lists it only then: the
 //! running program's while a live cell takes keys, *Interrupt* while a command runs, the last
 //! command's while there is one (*Run again* once it finished and the kernel takes runs; *Copy
 //! the last output* once it finished with output).
+//!
+//! The current cell is the cell whose header last had the keyboard focus in the pane; the
+//! pane's input editor, find field or live cell taking the focus ends it. *Go to the previous
+//! cell* and *Go to the next cell* move the focus from cell to cell (from the input editor to
+//! the last cell, and from the last cell back to the editor). The cell commands act on the
+//! current cell, never on another: run it again (its draft if it has one), edit it in place,
+//! cancel its queued run, clear the output it shows, show its run history, compare its runs,
+//! move it, delete it. Inserting works without a current cell too: at the end of the notebook.
 //!
 //! *Copy the last output* copies the whole output of the last command's latest run, lines no
 //! client has loaded included (spec §3.4 "Search, copy, and export always see the full
@@ -45,6 +54,44 @@ actions!(
         GoToNotebookStart,
         /// Scrolls to the end of the notebook and follows output (spec §8.2 "Follow mode").
         GoToNotebookEnd,
+        /// Gives the keyboard to the cell above the current one; from the input editor, to the
+        /// last cell (spec §8.5).
+        FocusPreviousCell,
+        /// Gives the keyboard to the cell below the current one; below the last cell, to the
+        /// input editor.
+        FocusNextCell,
+        /// Runs the current command cell again in the kernel's current state: its draft if it
+        /// has one, else its text (spec §3.6 "Run again", "Edit and run").
+        RunCell,
+        /// Edits the current cell in place: a command's text, or its draft once it has runs; a
+        /// Markdown cell's source (spec §3.6, §3.7).
+        EditCell,
+        /// Withdraws the current cell's queued run (spec §3.6).
+        CancelCellRun,
+        /// Deletes the output of the run the current cell shows (spec §3.10 "Clear output").
+        ClearCellOutput,
+        /// Shows or hides the current cell's run history (spec §3.6).
+        ShowRunHistory,
+        /// Compares the run the current cell shows with the run before it, side by side and
+        /// as a diff (spec §3.6 "Compare runs", F-027).
+        CompareRuns,
+        /// Closes the comparison of two runs.
+        CloseComparison,
+        /// Inserts a command cell above the current cell (spec §3.6 "Insert anywhere").
+        InsertCommandAbove,
+        /// Inserts a command cell below the current cell, or at the end of the notebook.
+        InsertCommandBelow,
+        /// Inserts a Markdown cell above the current cell (spec §3.7).
+        InsertMarkdownAbove,
+        /// Inserts a Markdown cell below the current cell, or at the end of the notebook.
+        InsertMarkdownBelow,
+        /// Moves the current cell above the cell before it (spec §3.6: moving never changes or
+        /// re-executes a run).
+        MoveCellUp,
+        /// Moves the current cell below the cell after it.
+        MoveCellDown,
+        /// Deletes the current cell; asks first when it has runs (spec §3.4).
+        DeleteCell,
     ]
 );
 

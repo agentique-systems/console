@@ -43,6 +43,11 @@
 #      output must be complete with no gap, and nvim must still hold its unsaved text. Screenshots
 #      are taken before and after each restart.
 #
+#   B  (-Scenario B, a run of its own) Scenario B of spec §18 and the notes of F-025: a fixture crate's
+#      `cargo test` fails, the cell is edited to `cargo test parser` and run in place, the run history
+#      and the earlier run's output, the two runs compared side by side and as a diff; a Markdown
+#      cell inserted, rendered, edited, moved, and another inserted above it.
+#
 # Output: one line per check (CHECK <tab> scenario <tab> ok|FAIL <tab> what <tab> detail), and
 # in -Out: results.json and shots/<name>.json (the window as PNG, base64). Exit code: 0 = every
 # check passed, 1 = a check failed, 2 = no window.
@@ -54,10 +59,14 @@ param(
   [Parameter(Mandatory = $true)] [string] $DataDir,
   [Parameter(Mandatory = $true)] [string] $Repo,
   [Parameter(Mandatory = $true)] [string] $Out,
-  # '' runs the workbench scenarios above; 'W' runs the realistic workflow, 'H' the huge output (see below).
+  # '' runs the workbench scenarios above; 'W' runs the realistic workflow, 'H' the huge output,
+  # 'B' iterating and notes (see below).
   [string] $Scenario = '',
   # The size of Scenario H's flood, in MB.
-  [int] $FloodMb = 1000
+  [int] $FloodMb = 1000,
+  # Scenario B: the builder's Rust toolchain for the kernel (CARGO_HOME and RUSTUP_HOME).
+  [string] $CargoHome = '',
+  [string] $RustupHome = ''
 )
 $ErrorActionPreference = 'Stop'
 # The clipboard question's grace time in this run, in milliseconds (console --clipboard-grace-ms;
@@ -1020,6 +1029,220 @@ public static class Probe {
   if ($screen) { ClickCenter $screen }
   TypeText 'exit()'
   Keys '{ENTER}'
+  [void](CloseConsole)
+  Finish 0
+}
+
+# ---- B: iterate, and notes (spec §3.6, §3.7, §18 Scenario B, F-024, F-025, F-027) ------------------
+# A fixture crate with a failing test. `cargo test` fails in a cell; the cell is edited in place to
+# `cargo test parser` and run again (F2, Enter): the same cell shows the new run with a higher
+# execution number; "1 earlier run" opens the run history, and one click on the earlier run shows
+# it with its full output; Alt+Shift+C compares the two runs side by side and as a diff. Then the
+# notes: Alt+Shift+B inserts a Markdown cell that is edited at once and rendered (a heading, a
+# link named by its target, HTML shown as text, an image as its alt text), F2 edits it again,
+# Ctrl+Shift+PageUp moves it above the command, Alt+Shift+A inserts another above it. This block
+# ends the script.
+if ($Scenario -eq 'B') {
+  $fixture = Join-Path $Repo 'fixture'
+  New-Item -ItemType Directory -Force -Path (Join-Path $fixture 'src') | Out-Null
+  $manifest = "[package]`nname = `"fixture`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[workspace]`n"
+  [IO.File]::WriteAllText((Join-Path $fixture 'Cargo.toml'), $manifest)
+  $lib = @'
+/// Reads a number.
+pub fn parse(text: &str) -> Option<u32> {
+    text.trim().parse().ok()
+}
+
+/// Adds two numbers.
+pub fn add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parser_reads_a_number() {
+        assert_eq!(super::parse(" 42 "), Some(42));
+    }
+
+    #[test]
+    fn parser_refuses_words() {
+        assert_eq!(super::parse("x"), None);
+    }
+
+    #[test]
+    fn adds() {
+        assert_eq!(super::add(2, 2), 5, "a test that fails on purpose");
+    }
+}
+'@
+  [IO.File]::WriteAllText((Join-Path $fixture 'src\lib.rs'), $lib)
+
+  # The text a UI Automation node gives: its value, else its name.
+  function TextOf($element) {
+    if ($null -eq $element) { return '' }
+    $value = ValueOf $element
+    if ($value) { return $value } else { return $element.Current.Name }
+  }
+  function NumberOf($header) {
+    if ($header -and $header.Label -match '^run (\d+),') { return [int]$Matches[1] } else { return -1 }
+  }
+  function HeaderOf([string] $pane, [string] $cell) {
+    return HeadersIn $pane | Where-Object { $_.Cell -eq $cell } | Select-Object -First 1
+  }
+  # The Markdown cells of a pane: cell ID, name, and where they are.
+  function NotesIn([string] $pane) {
+    $p = PaneById $pane
+    if ($null -eq $p) { return @() }
+    $found = @()
+    foreach ($element in (Matching $p.Element '^console\.cell\.([0-9a-f-]+)\.markdown$')) {
+      [void]($element.Current.AutomationId -match '^console\.cell\.([0-9a-f-]+)\.markdown$')
+      $found += [pscustomobject]@{ Cell = $Matches[1]; Name = $element.Current.Name; Top = $element.Current.BoundingRectangle.Y }
+    }
+    return $found
+  }
+
+  if (-not (StartConsole)) { Log 'no window'; Finish 2 }
+  $pane = WaitFor {
+    $p = @(Panes)
+    if ($p.Count -eq 1 -and $p[0].Header -match 'pwsh|powershell' -and $p[0].Header -notmatch 'starting|failed|ending|ended|lost') { $p[0].Id }
+  } 180
+  Check 'B' 'the default view shows one PowerShell notebook' ($null -ne $pane) "$(@(Panes) | ForEach-Object { $_.Header })"
+  if ($null -eq $pane) { [void](CloseConsole); Finish 1 }
+
+  # The kernel finds the builder's toolchain, and works in the fixture.
+  $toolchain = @()
+  if ($RustupHome) { $toolchain += "`$env:RUSTUP_HOME = '$RustupHome'" }
+  if ($CargoHome) { $toolchain += "`$env:Path = '$CargoHome\bin;' + `$env:Path" }
+  if ($toolchain.Count -gt 0) {
+    $found = RunIn $pane ($toolchain -join '; ')
+    Check 'B' "the notebook's kernel is given the builder's toolchain" ($found -and $found.Label -match 'succeeded') "$(if ($found) { $found.Label })"
+  }
+  $ready = RunIn $pane "Set-Location '$fixture'"
+  Check 'B' 'the notebook works in the fixture crate' ($ready -and $ready.Label -match 'succeeded') "$(if ($ready) { $ready.Label })"
+
+  # 1. `cargo test` fails.
+  $failed = RunIn $pane 'cargo test' 600
+  Check 'B' 'cargo test fails: one test fails on purpose' ($failed -and $failed.Label -match 'failed, exit code 101') "$(if ($failed) { $failed.Label })"
+  if ($null -eq $failed) { Shot 'b-0-failed'; [void](CloseConsole); Finish 1 }
+  $cell = $failed.Cell
+  $first = NumberOf $failed
+
+  # 2. Edited in place to `cargo test parser` and run in the same cell, by keyboard: Ctrl+Up from
+  # the input editor gives the last cell the keyboard (and scrolls to it), F2, the text, Enter.
+  [void](FocusEditor $pane)
+  Keys '^{UP}'
+  $current = WaitFor { $h = ById "console.cell.$cell.header"; if ($h -and $h.Current.HasKeyboardFocus) { $h } } 10
+  Check 'B' 'Ctrl+Up gives the cell the keyboard' ($null -ne $current)
+  Keys '{F2}'
+  $editor = WaitFor { ById "console.cell.$cell.editor" } 10
+  Check 'B' "F2 opens the cell's editor in place" ($null -ne $editor)
+  Keys '{END}'
+  TypeText ' parser'
+  Keys '{ENTER}'
+  $rerun = WaitFor {
+    $h = HeaderOf $pane $cell
+    if ($h -and $h.Label.Contains('command: "cargo test parser"') -and -not ($h.Label -match '(^|, )(running|queued)(,|$)')) { $h }
+  } 600
+  Check 'B' 'the same cell shows the new run, and it succeeded' ($rerun -and $rerun.Label -match '(^|, )succeeded(,|$)') "$(if ($rerun) { $rerun.Label })"
+  $second = NumberOf $rerun
+  Check 'B' 'with a higher execution number' ($second -gt $first -and $first -gt 0) "[$first] then [$second]"
+  Check 'B' 'the earlier run is kept: "1 earlier run"' ($rerun -and $rerun.Label.Contains('1 earlier run')) "$(if ($rerun) { $rerun.Label })"
+  $cargoCells = @(HeadersIn $pane | Where-Object { $_.Label -match 'command: "cargo test' })
+  Check 'B' 'no new cell: the run was in place' ($cargoCells.Count -eq 1) "$($cargoCells.Count) cargo cells"
+
+  # 3. The run history (Ctrl+Up to the cell, Ctrl+Shift+H, or a click on "1 earlier run"); one
+  # click on a run shows it with its output.
+  Check 'B' '"1 earlier run" is a button that opens the run history' ($null -ne (ById "console.cell.$cell.action.history"))
+  [void](FocusEditor $pane)
+  Keys '^{UP}'
+  [void](WaitFor { $h = ById "console.cell.$cell.header"; if ($h -and $h.Current.HasKeyboardFocus) { $h } } 10)
+  Keys '^+h'
+  $rows = WaitFor {
+    $r = @(Matching (PaneById $pane).Element "^console\.cell\.$cell\.run\.[0-9a-f-]+$")
+    if ($r.Count -ge 2) { $r }
+  } 10
+  $rowNames = @($rows | ForEach-Object { $_.Current.Name })
+  Check 'B' 'the run history lists both runs, latest first, with number, status, duration and time' (
+    $rows.Count -eq 2 -and $rowNames[0] -match "^run $second, succeeded, .*started .*latest" -and $rowNames[1] -match "^run $first, failed, exit code 101, .*started "
+  ) ($rowNames -join ' | ')
+  if ($rows.Count -ge 2) { ClickCenter $rows[1] }
+  $earlier = WaitFor { $h = HeaderOf $pane $cell; if ($h -and $h.Label.Contains('showing run 1 of 2')) { $h } } 10
+  Check 'B' 'one click shows the earlier run in the cell, with the text it ran' ($earlier -and $earlier.Label -match "^run $first, failed" -and $earlier.Label.EndsWith('command: "cargo test"')) "$(if ($earlier) { $earlier.Label })"
+  $output = WaitFor { $t = OutputIn $pane $cell; if ($t -and $t -match 'test result: FAILED') { $t } } 30
+  Check 'B' "the earlier run's whole output is there: the failing test and the result" ($output -and $output -match 'tests::adds' -and $output -match 'test result: FAILED') "$(if ($output) { $output.Length } else { 0 }) characters"
+  Shot 'b-1-history'
+
+  # 4. The two runs compared: side by side, then as a diff.
+  Keys '%+c'
+  $summary = WaitFor { $s = ById 'console.pane.compare.summary'; if ($s -and (TextOf $s) -match 'only in') { TextOf $s } } 30
+  Check 'B' 'Alt+Shift+C compares the earlier run with the later one' ($null -ne $summary) "$summary"
+  $old = TextOf (ById 'console.pane.compare.old')
+  $new = TextOf (ById 'console.pane.compare.new')
+  Check 'B' 'side by side: the failing run beside the passing one' ($old -match 'FAILED' -and $new -match 'test result: ok') "left: $($old.Length) characters, right: $($new.Length)"
+  Shot 'b-2-compare'
+  [void](ClickId 'console.pane.compare.unified')
+  $diff = WaitFor { $d = ById 'console.pane.compare.diff'; if ($d) { $t = TextOf $d; if ($t -match '(^|\n)- ' -and $t -match '(^|\n)\+ ') { $t } } } 10
+  Check 'B' 'and as a diff: removed and added lines marked' ($null -ne $diff) "$(if ($diff) { $diff.Length } else { 0 }) characters"
+  Shot 'b-3-diff'
+  Keys '{ESC}'
+  Check 'B' 'Escape closes the comparison' ([bool](WaitFor { $null -eq (ById 'console.pane.compare') } 10))
+
+  # 5. Notes: inserted from the input editor, edited at once, rendered.
+  [void](FocusEditor $pane)
+  Keys '%+b'
+  $noteEditor = WaitFor { Matching (PaneById $pane).Element '^console\.cell\.[0-9a-f-]+\.editor$' | Select-Object -First 1 } 10
+  Check 'B' 'Alt+Shift+B inserts a note and opens its editor' ($null -ne $noteEditor)
+  TypeText '# Deploy notes'
+  Keys '+{ENTER}'
+  TypeText 'Run **after** the [docs](https://example.com) and <b>raw</b> ![a cat](https://example.com/cat.png)'
+  Keys '{ENTER}'
+  $note = WaitFor { NotesIn $pane | Where-Object { $_.Name -eq 'note: Deploy notes' } | Select-Object -First 1 } 10
+  Check 'B' 'the note is rendered: named by its heading' ($null -ne $note) "$(@(NotesIn $pane | ForEach-Object { $_.Name }) -join ' | ')"
+  if ($note) {
+    $heading = ById "console.cell.$($note.Cell).markdown.0"
+    Check 'B' 'its first row is the heading' ($heading -and $heading.Current.Name -eq 'Deploy notes') "$(if ($heading) { $heading.Current.ControlType.ProgrammaticName + ' ' + $heading.Current.Name })"
+    $rowsText = @(Matching (PaneById $pane).Element "^console\.cell\.$($note.Cell)\.markdown\.\d+$" | ForEach-Object { TextOf $_ }) -join "`n"
+    Check 'B' 'raw HTML is text, the image is its alt text, nothing is loaded' ($rowsText.Contains('<b>raw</b>') -and $rowsText.Contains('[image: a cat]') -and -not $rowsText.Contains('cat.png')) $rowsText
+    $link = Matching (PaneById $pane).Element "^console\.cell\.$($note.Cell)\.link\." | Select-Object -First 1
+    Check 'B' 'the link is a link named by its text' ($link -and $link.Current.Name -eq 'docs' -and $link.Current.ControlType.ProgrammaticName -match 'Hyperlink') "$(if ($link) { $link.Current.ControlType.ProgrammaticName + ' ' + $link.Current.Name })"
+  }
+  Shot 'b-4-markdown'
+
+  # F2 edits the note again (it has the keyboard): a line more.
+  Keys '{F2}'
+  [void](WaitFor { Matching (PaneById $pane).Element '^console\.cell\.[0-9a-f-]+\.editor$' | Select-Object -First 1 } 10)
+  Keys '^{END}'
+  Keys '+{ENTER}'
+  TypeText 'Edited in place.'
+  Keys '{ENTER}'
+  $edited = WaitFor {
+    if ($note) {
+      $t = @(Matching (PaneById $pane).Element "^console\.cell\.$($note.Cell)\.markdown\.\d+$" | ForEach-Object { TextOf $_ }) -join "`n"
+      if ($t.Contains('Edited in place.')) { $t }
+    }
+  } 10
+  Check 'B' 'F2 edits the note in place' ($null -ne $edited)
+
+  # Ctrl+Shift+PageUp moves it above the command; Alt+Shift+A inserts a note above it.
+  Keys '^+{PGUP}'
+  $moved = WaitFor {
+    $n = NotesIn $pane | Where-Object { $_.Name -eq 'note: Deploy notes' } | Select-Object -First 1
+    $h = ById "console.cell.$cell.header"
+    if ($n -and $h -and $n.Top -lt $h.Current.BoundingRectangle.Y) { $n }
+  } 10
+  Check 'B' 'Ctrl+Shift+PageUp moves the note above the command' ($null -ne $moved)
+  Keys '%+a'
+  [void](WaitFor { Matching (PaneById $pane).Element '^console\.cell\.[0-9a-f-]+\.editor$' | Select-Object -First 1 } 10)
+  TypeText 'Top note'
+  Keys '{ENTER}'
+  $order = WaitFor {
+    $notes = @(NotesIn $pane | Sort-Object Top)
+    if ($notes.Count -ge 2 -and $notes[0].Name -eq 'note: Top note' -and $notes[1].Name -eq 'note: Deploy notes') { $notes }
+  } 10
+  Check 'B' 'Alt+Shift+A inserts a note above it' ($null -ne $order) "$(@(NotesIn $pane | Sort-Object Top | ForEach-Object { $_.Name }) -join ' | ')"
+  Shot 'b-5-notes-moved'
+
   [void](CloseConsole)
   Finish 0
 }

@@ -23,7 +23,10 @@
 //! §17 M2 (an API server, a test loop, a plain shell, and notes in four notebooks) across a
 //! close and reopen of the window and a kill of the daemon (`tests/workbench.ps1 -Scenario W`).
 //! The third, `the_flood_on_a_desktop`, is the window's part of Scenario H, the huge output
-//! (`-Scenario H`).
+//! (`-Scenario H`). The fourth, `the_iteration_on_a_desktop`, is Scenario B and the notes of F-025
+//! (`-Scenario B`): a fixture crate's `cargo test` fails, the cell is edited to `cargo test parser`
+//! and run in place, the earlier run is shown from the run history, the two runs are compared;
+//! a Markdown cell is inserted, rendered, edited and moved.
 //!
 //! # Where it runs
 //!
@@ -59,6 +62,14 @@ fn the_workflow_on_a_desktop() {
 #[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
 fn the_flood_on_a_desktop() {
     real::run("H", "m2-10h");
+}
+
+/// Scenario B and Markdown cells in the window; ignored unless asked for, see the top of this
+/// file. The kernel runs the builder's own `cargo` (`CARGO_HOME`, `RUSTUP_HOME`).
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_iteration_on_a_desktop() {
+    real::run("B", "m3-09b");
 }
 
 #[cfg(not(windows))]
@@ -137,6 +148,9 @@ mod real {
             .arg(&out)
             .args(["-Scenario", scenario])
             .args(["-FloodMb", &flood_mb()])
+            // Scenario B's kernel uses the toolchain this test was built with.
+            .args(["-CargoHome", &std::env::var("CARGO_HOME").unwrap_or_default()])
+            .args(["-RustupHome", &std::env::var("RUSTUP_HOME").unwrap_or_default()])
             .status();
         // The daemon is asked what it holds before it is stopped: the exclusive kernel of
         // Scenario L kept running (spec §3.10).

@@ -40,11 +40,12 @@ mod text;
 mod theme;
 
 pub use collapse::{collapsed_notice, collapsed_notice_id, collapsed_notice_text};
-pub use header::{UNVERIFIED_BADGE, command_header, command_header_from};
+pub use header::{UNVERIFIED_BADGE, command_header, command_header_focusable, command_header_from};
 pub use model::{
     CellAction, CommandHeaderModel, HEADER_COMMAND_MAX_COLS, HEADER_COMMAND_MAX_LINES,
-    HEADER_CWD_MAX_COLS, HEADER_ENV_MAX_COLS, HeaderContent, HeaderPart, NOT_RUN, RUNBOOK_MARKER,
-    RunningClock, accessible_label, action_id, header_content, header_id, part_id,
+    HEADER_CWD_MAX_COLS, HEADER_ENV_MAX_COLS, HeaderContent, HeaderExtras, HeaderPart, NOT_RUN,
+    RUNBOOK_MARKER, RunningClock, accessible_label, action_id, header_content, header_content_with,
+    header_id, part_id,
 };
 pub use notice::{
     Notice, NoticeContent, NoticeModel, cell_notice, lost_reason, notice_content, notice_id,

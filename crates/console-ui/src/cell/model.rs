@@ -75,15 +75,28 @@ pub enum CellAction {
     RunAgain,
     /// Interrupt the running run (spec §3.10 "Interrupt").
     Interrupt,
+    /// Withdraw the queued run (spec §3.6).
+    Cancel,
+    /// Edit the command in place: its text before the first run, its draft afterwards (spec
+    /// §3.6 "Edit and run").
+    Edit,
+    /// Compare the run the cell shows with the one before it (spec §3.6, F-027).
+    Compare,
+    /// Show or hide the cell's run history (spec §3.6). Drawn as the "earlier runs" fact.
+    ShowHistory,
 }
 
 impl CellAction {
     /// Every action, in the order the header offers them and the keyboard focus visits them.
-    pub const ALL: [CellAction; 4] = [
+    pub const ALL: [CellAction; 8] = [
         CellAction::ToggleCollapse,
         CellAction::CopyCommand,
         CellAction::RunAgain,
         CellAction::Interrupt,
+        CellAction::Cancel,
+        CellAction::Edit,
+        CellAction::Compare,
+        CellAction::ShowHistory,
     ];
 
     /// Stable identifier of the action; the last part of [`action_id`].
@@ -94,6 +107,10 @@ impl CellAction {
             Self::CopyCommand => "copy-command",
             Self::RunAgain => "run-again",
             Self::Interrupt => "interrupt",
+            Self::Cancel => "cancel",
+            Self::Edit => "edit",
+            Self::Compare => "compare",
+            Self::ShowHistory => "history",
         }
     }
 
@@ -107,8 +124,31 @@ impl CellAction {
             Self::CopyCommand => "Copy command",
             Self::RunAgain => "Run again",
             Self::Interrupt => "Interrupt",
+            Self::Cancel => "Cancel",
+            Self::Edit => "Edit",
+            Self::Compare => "Compare",
+            Self::ShowHistory => "Run history",
         }
     }
+}
+
+/// What the notebook knows about a command cell beyond its latest run (spec §3.6): its draft,
+/// which run it shows, and what the pane offers on it. The default offers none of it, as a
+/// header outside a notebook pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeaderExtras {
+    /// The cell's draft: edited text for its next run.
+    pub draft: Option<String>,
+    /// The header offers the notebook's actions on the cell: edit, cancel, compare, the run
+    /// history.
+    pub notebook: bool,
+    /// The run history is open.
+    pub history_open: bool,
+    /// The header shows an earlier run: its place among the cell's runs, from 1, and how many
+    /// there are.
+    pub earlier: Option<(usize, usize)>,
+    /// The cell is the one the pane's cell commands act on: its frame is marked.
+    pub current: bool,
 }
 
 /// The parts of a command header that a test can find by [`part_id`].
@@ -138,6 +178,10 @@ pub enum HeaderPart {
     EarlierRuns,
     /// The line count of collapsed output.
     Lines,
+    /// Which run is shown, when it is not the latest: "run 1 of 2".
+    Showing,
+    /// The cell's draft.
+    Draft,
 }
 
 /// The id of the header of `cell`: its GPUI element id, its external accessibility id (UI
@@ -170,6 +214,8 @@ pub fn part_id(cell: CellId, part: HeaderPart) -> String {
         HeaderPart::Origin => "origin",
         HeaderPart::EarlierRuns => "earlier",
         HeaderPart::Lines => "lines",
+        HeaderPart::Showing => "showing",
+        HeaderPart::Draft => "draft",
     };
     format!("console.cell.{cell}.header.{part}")
 }
@@ -224,6 +270,14 @@ pub struct HeaderContent {
     pub actions: Vec<CellAction>,
     /// The accessible label of the header; see [`accessible_label`].
     pub label: String,
+    /// The cell's draft as shown, one line (spec §3.6); `None` without one.
+    pub draft: Option<String>,
+    /// Which run the header shows when it is not the latest: `run 1 of 2`.
+    pub showing: Option<String>,
+    /// The run history is open.
+    pub history_open: bool,
+    /// The cell is the one the pane's cell commands act on.
+    pub current: bool,
 }
 
 /// Decides what the header of `model` shows (spec §3.4).
@@ -242,6 +296,18 @@ pub struct HeaderContent {
 ///   on a finished run when the kernel can take one; "Interrupt" while running.
 #[must_use]
 pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
+    header_content_with(model, &HeaderExtras::default())
+}
+
+/// [`header_content`] in a notebook pane, with what the pane adds (spec §3.6):
+///
+/// * the draft is a fact of its own, and comes last in the label, quoted;
+/// * a header that shows an earlier run says which (`run 1 of 2`);
+/// * the notebook's actions are offered: "Edit" always, "Cancel" on a queued run, "Compare"
+///   on a finished run that has an earlier one, and the "earlier runs" fact opens the run
+///   history.
+#[must_use]
+pub fn header_content_with(model: &CommandHeaderModel, extras: &HeaderExtras) -> HeaderContent {
     let run = model.run.as_ref();
     let status = run.map(|run| status_presentation(run.status));
     let number = run.and_then(|run| run.execution_number).map(|n| format!("[{n}]"));
@@ -284,6 +350,8 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
     let has_command = !command.is_empty();
     let finished = run.is_some_and(Run::is_finished);
     let running_now = running.is_some();
+    let queued = run.is_some_and(|run| run.status == RunStatus::Queued);
+    let notebook = extras.notebook;
     let actions = CellAction::ALL
         .into_iter()
         .filter(|action| match action {
@@ -291,8 +359,14 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
             CellAction::CopyCommand => has_command,
             CellAction::RunAgain => has_command && finished && model.can_run,
             CellAction::Interrupt => running_now,
+            CellAction::Cancel => notebook && queued,
+            CellAction::Edit => notebook,
+            CellAction::Compare => notebook && finished && model.earlier_runs > 0,
+            CellAction::ShowHistory => notebook && model.earlier_runs > 0,
         })
         .collect();
+    let draft = extras.draft.as_deref().map(|draft| single_line(draft, HEADER_COMMAND_MAX_COLS));
+    let showing = extras.earlier.map(|(place, of)| format!("run {place} of {of}"));
 
     // The label says everything the header shows: the parts of a header are plain text without
     // accessibility nodes of their own, so nothing is announced twice (spec §8.5).
@@ -311,6 +385,7 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
     }
     label.extend(origin.map(|_| "from a runbook".to_owned()));
     label.extend(earlier_runs.clone());
+    label.extend(showing.as_ref().map(|showing| format!("showing {showing}")));
     if let Some(lines) = &lines {
         label.push(format!("output collapsed, {lines}"));
     }
@@ -326,6 +401,7 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
     } else {
         label.push("no command text".to_owned());
     }
+    label.extend(draft.as_ref().map(|draft| format!("draft: \"{draft}\"")));
     // Every part is bounded already; the cut, if there is one, falls into the command text.
     let label = bound_bytes(label.join(", "), MAX_LABEL_BYTES);
 
@@ -344,6 +420,10 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
         lines,
         actions,
         label,
+        draft,
+        showing,
+        history_open: extras.history_open,
+        current: extras.current,
     }
 }
 
@@ -881,5 +961,52 @@ mod tests {
             assert_eq!(CellAction::RunAgain.label(collapsed), "Run again");
             assert_eq!(CellAction::Interrupt.label(collapsed), "Interrupt");
         }
+    }
+
+    /// Spec §3.6: in a notebook the header offers edit, cancel, compare and the run history,
+    /// says which run it shows, and quotes the draft last.
+    #[test]
+    fn a_notebook_header_offers_its_actions_and_shows_the_draft() {
+        let mut model = finished();
+        model.earlier_runs = 1;
+        let extras = HeaderExtras {
+            draft: Some("cargo test parser".to_owned()),
+            notebook: true,
+            history_open: true,
+            earlier: Some((1, 2)),
+            current: true,
+        };
+        let content = header_content_with(&model, &extras);
+        assert_eq!(
+            content.actions,
+            [
+                CellAction::ToggleCollapse,
+                CellAction::CopyCommand,
+                CellAction::RunAgain,
+                CellAction::Edit,
+                CellAction::Compare,
+                CellAction::ShowHistory,
+            ]
+        );
+        assert_eq!(content.draft.as_deref(), Some("cargo test parser"));
+        assert_eq!(content.showing.as_deref(), Some("run 1 of 2"));
+        assert!(content.history_open && content.current);
+        assert_eq!(
+            content.label,
+            "run 7, succeeded, 12 seconds, 1 earlier run, showing run 1 of 2, \
+             command: \"cargo test\", draft: \"cargo test parser\""
+        );
+        // A queued run can be cancelled; nothing to compare yet.
+        let mut queued = queued();
+        queued.earlier_runs = 1;
+        let actions = header_content_with(&queued, &extras).actions;
+        assert!(actions.contains(&CellAction::Cancel) && !actions.contains(&CellAction::Compare));
+        // Outside a notebook, none of it.
+        let plain = header_content(&model);
+        assert!(!plain.actions.iter().any(|action| matches!(
+            action,
+            CellAction::Edit | CellAction::Cancel | CellAction::Compare | CellAction::ShowHistory
+        )));
+        assert_eq!(plain.draft, None);
     }
 }
