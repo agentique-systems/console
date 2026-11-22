@@ -182,7 +182,7 @@ encodes bytes (§5.5).
 ## Linux (M3-03, 2026-11-22)
 
 Spec §19.2: spikes repeat when a platform enters its phase. **Run on EC2 Linux desktop
-builders** (Ubuntu 24.04, arm64 Graviton c6g/c7g, the farm's Xvfb display `:99` 1920×1080,
+builders** (Ubuntu 24.04, arm64 Graviton c6g.4xlarge, the farm's Xvfb display `:99` 1920×1080,
 Mesa lavapipe through Vulkan, a D-Bus session with AT-SPI on; `runner`, a standard user, bash
 as login shell). Nothing ran on the local PC. Unlike the Windows spike, the cases run in the
 **real window** (`console`, its daemon and session hosts), not a spike app: the editor is the

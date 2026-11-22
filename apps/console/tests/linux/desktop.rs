@@ -5,7 +5,7 @@
 //! `grim`, saved under `CONSOLE_SCREENSHOTS` (the run's `screenshots/`).
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 /// The variable a desktop run of the build farm names its desktop in.
@@ -28,6 +28,19 @@ pub(crate) enum Kind {
 pub(crate) struct Desktop {
     pub(crate) kind: Kind,
     shots: PathBuf,
+    /// Sway: a virtual keyboard that lasts the whole run (`wtype` sleeping). The headless sway
+    /// has no input device, and a seat without a keyboard gives no window the keyboard focus;
+    /// each `wtype` call's own keyboard lives only while it types.
+    keyboard: Option<Child>,
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if let Some(mut keyboard) = self.keyboard.take() {
+            let _ = keyboard.kill();
+            let _ = keyboard.wait();
+        }
+    }
 }
 
 impl Desktop {
@@ -56,7 +69,21 @@ impl Desktop {
             std::env::var_os(SCREENSHOTS_VAR)
                 .expect("a desktop run names its screenshot directory"),
         );
-        Some(Desktop { kind, shots })
+        let keyboard = (kind == Kind::Sway)
+            .then(|| {
+                Command::new("wtype")
+                    .args(["-s", "21600000"])
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .map_err(|error| eprintln!("wtype as the seat's keyboard: {error}"))
+                    .ok()
+            })
+            .flatten();
+        if keyboard.is_some() {
+            // Let the seat announce its keyboard before a window starts.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Some(Desktop { kind, shots, keyboard })
     }
 
     /// Where named screenshots go.
@@ -68,7 +95,11 @@ impl Desktop {
     pub(crate) fn type_text(&self, text: &str) {
         match self.kind {
             Kind::X11 => run("xdotool", &["type", "--delay", "15", "--", text]),
-            Kind::Sway => run("wtype", &["-d", "15", "--", text]),
+            Kind::Sway => {
+                let mut args = WTYPE_WAKE.to_vec();
+                args.extend(["-d", "15", "--", text]);
+                run("wtype", &args);
+            }
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -78,8 +109,9 @@ impl Desktop {
         match self.kind {
             Kind::X11 => run("xdotool", &["key", "--delay", "40", chord]),
             Kind::Sway => {
-                let args = wtype_chord(chord);
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let chord = wtype_chord(chord);
+                let mut args = WTYPE_WAKE.to_vec();
+                args.extend(chord.iter().map(String::as_str));
                 run("wtype", &args);
             }
         }
@@ -99,7 +131,7 @@ impl Desktop {
                 run("xdotool", &args);
             }
             Kind::Sway => {
-                let mut args = Vec::new();
+                let mut args = WTYPE_WAKE.to_vec();
                 for key in keysyms {
                     args.extend(["-P", *key]);
                 }
@@ -189,6 +221,11 @@ impl Desktop {
         succeeds("setxkbmap", &args)
     }
 }
+
+/// What every `wtype` call starts with: each call is a virtual keyboard of its own, and the
+/// window loses the first key that keyboard sends while it takes its keymap (seen as "cd"
+/// arriving as "d"): a Shift tap, harmless if lost, between two pauses.
+const WTYPE_WAKE: &[&str] = &["-s", "100", "-k", "Shift_L", "-s", "100"];
 
 /// `wtype`'s arguments for a chord in `xdotool` syntax.
 fn wtype_chord(chord: &str) -> Vec<String> {
