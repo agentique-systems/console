@@ -769,7 +769,7 @@ fn live_6_fallback_measurements() -> Result<()> {
         "MEASURE start.fallback_to_prompt_ms {:.0}",
         (took + prompt.elapsed()).as_secs_f64() * 1000.0
     );
-    measure("fallback", &bash, &distro, 16 * 1024 * 1024)?;
+    measure("fallback", &bash, &distro, 64 * 1024 * 1024)?;
     bash.kernel.kill();
     let exit = bash.exit(TIMEOUT)?;
     println!("fallback kill: {exit:?}");

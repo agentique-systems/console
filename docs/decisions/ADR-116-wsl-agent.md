@@ -223,8 +223,15 @@ within 10 s of connecting, is the token the host gave in `Spawn`, compared in co
 the agent strips that line and relays what follows, with the producer's PID, and the host
 treats the relayed connection as authenticated. A wrong token is closed after 250 ms; at most
 16 connections exist (counting those presenting their token and those the host has not
-released). Until the host's endpoint exists (M3-11) no token is given and the agent serves no
-socket. Translations run `wslpath -u|-w -- <path>` found on the agent's `PATH`, 2 s each, at most
+released). In the session host each relayed connection goes to the session endpoint's
+`crop::serve_submissions` (`kernel::serve_wsl_crop`): the same validation, answers, and limits
+as a native producer's, among them the 16 open connections, shared with the native endpoint. A
+relayed connection's data is passed to it before its A-1 credit goes back
+(`CropRelay::next_event_held`, `consumed`), so a connection whose submissions wait holds at most
+its 64 KiB window and slows only its own producer. The spawn's `crop_token` (the session
+endpoint's token) and `CONSOLE_CROP_ENDPOINT`/`CONSOLE_CROP_TOKEN` inside the distribution (the
+agent's socket) are filled when WSL2 comes into the product (M3-14); until then no token is
+given and the agent serves no socket. Translations run `wslpath -u|-w -- <path>` found on the agent's `PATH`, 2 s each, at most
 16 at a time, output ≤ 4 KiB on one line.
 
 ### 8. Build
