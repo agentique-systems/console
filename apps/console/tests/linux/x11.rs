@@ -1,7 +1,7 @@
 //! What the driver asks the X server itself (x11rb, the pure-Rust connection): a window's
 //! close request as a window manager sends it, the X selections (CLIPBOARD and PRIMARY, spec
-//! §8.4) read and owned as another application would, and copies of a part of the screen for
-//! the typing probe of Scenario H.
+//! §8.4) read and owned as another application would, copies of a part of the screen for
+//! the typing probe of Scenario H, and keys pressed by key code (XTEST).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +52,33 @@ impl X11 {
 
     fn atom(&self, name: &str) -> anyhow::Result<Atom> {
         Ok(self.conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
+    }
+
+    /// The first key code whose unmodified symbol is `keysym` in the server's keymap now.
+    pub(crate) fn keycode(&self, keysym: u32) -> anyhow::Result<Option<u8>> {
+        let setup = self.conn.setup();
+        let (min, max) = (setup.min_keycode, setup.max_keycode);
+        let map = self.conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
+        let per = usize::from(map.keysyms_per_keycode).max(1);
+        let index = map.keysyms.chunks(per).position(|syms| syms.first() == Some(&keysym));
+        Ok(index.and_then(|index| u8::try_from(index).ok()).map(|index| min + index))
+    }
+
+    /// Presses the keys of `keycodes` one after another, then releases them in reverse,
+    /// through XTEST: exactly those keys. (`xdotool`, given a modifier key, also presses the
+    /// first key of that modifier: `Control_R` comes with `Control_L`.)
+    pub(crate) fn hold_keycodes(&self, keycodes: &[u8]) -> anyhow::Result<()> {
+        use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let presses = keycodes.iter().map(|code| (KEY_PRESS_EVENT, *code));
+        let releases = keycodes.iter().rev().map(|code| (KEY_RELEASE_EVENT, *code));
+        for (kind, code) in presses.chain(releases) {
+            self.conn.xtest_fake_input(kind, code, CURRENT_TIME, self.root, 0, 0, 0)?;
+            self.conn.sync()?;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(())
     }
 
     /// Asks `window` to close, as a window manager does when its close button is pressed

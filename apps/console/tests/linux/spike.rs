@@ -290,15 +290,28 @@ fn sides(d: &mut Driver) {
         d.shot("i-modifier-sides-failed");
         return;
     }
-    d.desktop.hold(&["Control_R", "a"]);
-    d.desktop.hold(&["Control_L", "a"]);
+    // The keys by key code (XTEST), looked up in the keymap of the moment: xdotool would press
+    // Control_L along with Control_R.
+    let x = X11::connect();
+    let press = |keysyms: &[u32]| {
+        let Ok(x) = &x else { return false };
+        let codes: Option<Vec<u8>> =
+            keysyms.iter().map(|keysym| x.keycode(*keysym).ok().flatten()).collect();
+        codes.is_some_and(|codes| x.hold_keycodes(&codes).is_ok())
+    };
+    const CONTROL_L: u32 = 0xffe3;
+    const CONTROL_R: u32 = 0xffe4;
+    const LEVEL3_SHIFT: u32 = 0xfe03;
+    let mut pressed_all = press(&[CONTROL_R, u32::from(b'a')]);
+    pressed_all &= press(&[CONTROL_L, u32::from(b'a')]);
     d.desktop.layout("de", None);
     pause(800);
-    d.desktop.hold(&["ISO_Level3_Shift", "q"]);
+    pressed_all &= press(&[LEVEL3_SHIFT, u32::from(b'q')]);
     d.desktop.layout("us", None);
     pause(500);
     d.keys("x");
     let header = wait_for(20, || d.header_of(None, &command).filter(|h| !h.busy()));
+    d.check(case, "the keys are pressed by key code (XTEST)", pressed_all, "");
     let got = header.as_ref().and_then(|h| d.output_settled(None, &h.cell)).unwrap_or_default();
     // vk, scan, char, down, state, repeat.
     let records: Vec<Vec<u32>> = got
