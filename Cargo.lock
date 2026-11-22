@@ -1013,6 +1013,8 @@ dependencies = [
  "console-ui",
  "tempfile",
  "tracing-subscriber",
+ "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]

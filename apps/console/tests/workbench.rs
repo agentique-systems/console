@@ -1,7 +1,9 @@
-//! The workbench on a real Windows desktop (spec §3.1, §3.9, §3.10, §10.4; Scenarios L and M):
-//! the real `console.exe`, the real `consoled.exe` it starts, PowerShell 7 and Git Bash kernels
-//! in real session hosts, driven through the keyboard and the mouse and read through UI
-//! Automation by `tests/workbench.ps1`.
+//! The workbench on a real desktop (spec §3.1, §3.9, §3.10, §10.4; Scenarios L and M): the real
+//! `console`, the real `consoled` it starts, two kinds of kernel in real session hosts, driven
+//! through the keyboard and the mouse. On Windows PowerShell 7 and Git Bash, read through UI
+//! Automation by `tests/workbench.ps1`; on Linux bash and PowerShell 7, read through AT-SPI and
+//! driven through XTEST by `tests/linux/workbench.rs` (the same checks; see `tests/scenarios.rs`
+//! for the Linux command line).
 //!
 //! What it checks: two notebooks side by side (PowerShell and Git Bash, created from the "New
 //! notebook" dialog), a program's clipboard write (spec §12.2: the question's bar that takes
@@ -72,10 +74,50 @@ fn the_iteration_on_a_desktop() {
     real::run("B", "m3-09b");
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // Each test target uses its part of the driver.
+mod linux;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod real {
     pub(super) fn run(_scenario: &str, _results: &str) {
-        eprintln!("SKIP: the desktop scenarios run on Windows (UI Automation) only");
+        eprintln!("SKIP: the desktop scenarios run on Windows and Linux desktops only");
+    }
+}
+
+/// Linux: the same scenarios through AT-SPI and XTEST (`tests/linux/workbench.rs`), with bash and
+/// PowerShell 7 for PowerShell and Git Bash. Scenario B is M3-18's on Linux.
+#[cfg(target_os = "linux")]
+mod real {
+    use super::linux;
+    use super::linux::workbench::W_LOOP;
+
+    pub(super) fn run(scenario: &str, results: &str) {
+        if scenario == "B" {
+            eprintln!("SKIP: Scenario B has no Linux driver");
+            return;
+        }
+        let flood_mb = flood_mb();
+        let scenario = scenario.to_owned();
+        let held = scenario.clone();
+        linux::run(
+            results,
+            move |driver| linux::workbench::run(driver, &scenario, flood_mb),
+            move |channel| match held.as_str() {
+                "W" => Some(linux::daemon::workflow_output(channel, W_LOOP, 200)),
+                "H" => Some(linux::daemon::flood_output(
+                    channel,
+                    &format!("python3 flood.py {flood_mb}"),
+                    flood_mb,
+                )),
+                _ => None,
+            },
+        );
+    }
+
+    /// The size of Scenario H's flood in MB: `CONSOLE_FLOOD_MB`, else 1000 (spec §18 H: 1 GB).
+    fn flood_mb() -> u64 {
+        std::env::var("CONSOLE_FLOOD_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(1000)
     }
 }
 

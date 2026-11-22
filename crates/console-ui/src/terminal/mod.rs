@@ -47,7 +47,10 @@ pub use batch::{
     cluster_cells, clusters,
 };
 pub use convert::{grid_cursor, grid_row, screen_snapshot, used_rows, wrapped_row};
-pub use element::{GridCache, GridOptions, GridPrepaint, GridStats, TerminalGrid, terminal_grid};
+pub use element::{
+    A11yTextRun, GridCache, GridOptions, GridPrepaint, GridStats, TerminalGrid, terminal_grid,
+    text_runs,
+};
 pub use metrics::{
     CellMetrics, DEFAULT_EMOJI_FAMILY, DEFAULT_FONT_FAMILIES, default_terminal_font, grid_size_for,
     pick_family, terminal_font,

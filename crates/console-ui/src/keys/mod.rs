@@ -461,17 +461,34 @@ impl LiveInput {
         let cell = self.local(event.position).and_then(|p| self.grid.cell_at(p));
         let modifiers = native::modifiers(&event.modifiers);
         let mut out = Vec::new();
-        if self.mouse.press(
+        let reported = self.mouse.press(
             self.modes.mouse,
             event.modifiers.shift,
             button,
             cell,
             modifiers,
             &mut out,
-        ) {
+        );
+        if reported {
             cx.stop_propagation();
         }
         self.emit_all(out, cx);
+        if !reported && event.button == gpui::MouseButton::Middle {
+            self.paste_primary(cx);
+        }
+    }
+
+    /// Linux: a middle click the program does not take pastes PRIMARY into it, as a paste
+    /// (spec §8.4: "middle-click paste from PRIMARY on by default on Linux"). Elsewhere nothing.
+    fn paste_primary(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+                self.paste(&text, cx);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cx;
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {

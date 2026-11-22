@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 
 use gpui::accesskit;
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Element, ElementId, Font, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels, Point,
-    Rgba, Role, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
-    UnderlineStyle, Window, fill, outline, point, px, relative, size,
+    A11ySubtreeBuilder, App, BorderStyle, Bounds, ContentMask, Element, ElementId, Font, FontStyle,
+    FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, PaintQuad,
+    Pixels, Point, Rgba, Role, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign,
+    TextRun, UnderlineStyle, Window, fill, outline, point, px, relative, size,
 };
+
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::batch::{GridCluster, PaintRun, Placement, TextPaint, batch_row, clusters};
 use super::metrics::CellMetrics;
@@ -116,9 +118,21 @@ impl GridCache {
                     revision: snapshot.revision,
                     first_row,
                     text: Arc::clone(&text),
+                    runs: None,
                 });
                 text
             }
+        }
+    }
+
+    /// The accessibility text of `snapshot` from `first_row` on as text runs, one per line
+    /// ([`text_runs`]), made once per snapshot revision and first row.
+    fn region_runs(&self, snapshot: &GridSnapshot, first_row: usize) -> Arc<[A11yTextRun]> {
+        let text = self.region_text(snapshot, first_row);
+        let mut cache = self.0.borrow_mut();
+        match cache.region_text.as_mut() {
+            Some(cached) => Arc::clone(cached.runs.get_or_insert_with(|| text_runs(&text).into())),
+            None => text_runs(&text).into(),
         }
     }
 }
@@ -128,6 +142,50 @@ struct CachedRegionText {
     revision: u64,
     first_row: usize,
     text: Arc<str>,
+    /// The text as text runs, made the first time they are asked for.
+    runs: Option<Arc<[A11yTextRun]>>,
+}
+
+/// One line of a region's accessibility text as an AccessKit text run: the line with its line
+/// break (none after the last line), and the byte length of each of its characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A11yTextRun {
+    /// The line's text, ending with `\n` unless it is the last line.
+    pub text: Box<str>,
+    /// The byte length of each character of `text`: one per grapheme, one per `char` of a
+    /// grapheme longer than 255 bytes (AccessKit counts lengths in a byte each); the line
+    /// break counts as one character.
+    pub lengths: Box<[u8]>,
+}
+
+/// A region's accessibility text as text runs, one per line (spec §8.5: output text exposed
+/// to every platform's assistive technology). AT-SPI gives a `Terminal` node its Text
+/// interface only when it has text runs: without them Orca finds the region but cannot read
+/// it. There is always at least one run, empty for an empty text.
+#[must_use]
+pub fn text_runs(text: &str) -> Vec<A11yTextRun> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let last = lines.len() - 1;
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let mut lengths = Vec::new();
+            for grapheme in line.graphemes(true) {
+                match u8::try_from(grapheme.len()) {
+                    Ok(length) => lengths.push(length),
+                    // A char is at most 4 bytes.
+                    Err(_) => lengths.extend(grapheme.chars().map(|c| c.len_utf8() as u8)),
+                }
+            }
+            let mut value = (*line).to_owned();
+            if index < last {
+                value.push('\n');
+                lengths.push(1);
+            }
+            A11yTextRun { text: value.into(), lengths: lengths.into() }
+        })
+        .collect()
 }
 
 /// What the shaped rows of a cache depend on, besides the rows themselves.
@@ -230,7 +288,8 @@ struct PlacedLine {
 ///   toggles [`GridCursor::visible`](super::GridCursor::visible). With an unchanged snapshot
 ///   the element asks for no frames (spec §1.5 M-09).
 /// * Accessibility (spec §8.5): one node with the `Terminal` role, named `opts.label`, whose
-///   value is the text of the region ([`region_text`]). There is no node per cell.
+///   value is the text of the region ([`region_text`]), with that text as one text run per
+///   line ([`text_runs`]) below it, which AT-SPI needs to read it. There is no node per cell.
 ///
 /// The element is a projection of daemon state: it holds no PTY and no process, and dropping
 /// it ends nothing (spec §3.10).
@@ -412,6 +471,23 @@ impl Element for TerminalGrid {
         // GPUI asks for this on every frame while assistive technology is connected. The text
         // is bounded and cached by snapshot revision; what remains per frame is one copy of it.
         node.set_value(&*self.opts.cache.region_text(&self.snapshot, self.opts.first_row));
+    }
+
+    fn a11y_synthetic_children(
+        &mut self,
+        _prepaint: &mut Self::PrepaintState,
+        builder: &mut A11ySubtreeBuilder,
+    ) {
+        // The same text as text runs, one per line, for the platforms that read text through
+        // them (AT-SPI's Text interface; UI Automation's Text pattern). Cached like the value.
+        let runs = self.opts.cache.region_runs(&self.snapshot, self.opts.first_row);
+        for (index, run) in runs.iter().enumerate() {
+            let mut node = accesskit::Node::new(Role::TextRun);
+            node.set_value(run.text.clone());
+            node.set_character_lengths(run.lengths.clone());
+            let id = builder.synthetic_node_id(("line", index));
+            builder.push_child(id, node);
+        }
     }
 }
 

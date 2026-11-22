@@ -361,3 +361,33 @@ fn control_characters_never_become_text(cx: &mut TestAppContext) {
     t.keys("ctrl-v");
     assert_eq!(t.text(), "ax\ny");
 }
+
+/// Spec §8.4 on Linux: a selection becomes PRIMARY (moving the caret keeps it), and a middle
+/// click pastes PRIMARY where it is clicked, cleaned like any paste.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_selection_becomes_primary_and_a_middle_click_pastes_it(cx: &mut TestAppContext) {
+    let mut t = open(cx);
+    t.type_text("echo world");
+    t.keys("shift-ctrl-left");
+    let primary = |t: &mut Fixture<'_>| {
+        t.cx.update(|_, cx| cx.read_from_primary()).and_then(|item| item.text())
+    };
+    assert_eq!(primary(&mut t), Some("world".into()));
+    t.keys("end");
+    assert_eq!(primary(&mut t), Some("world".into()), "moving the caret keeps PRIMARY");
+    t.cx.update(|_, cx| cx.write_to_primary(gpui::ClipboardItem::new_string(" -h\u{1b}".into())));
+    t.editor.update_in(t.cx, |editor, window, cx| {
+        let event = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Middle,
+            position: gpui::Point::default(),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        editor.paste_primary(&event, window, cx);
+    });
+    t.draw();
+    let text = t.text();
+    assert!(text.contains(" -h") && !text.contains('\u{1b}'), "{text:?}");
+}
