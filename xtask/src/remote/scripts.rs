@@ -1848,7 +1848,7 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 fi
 log="$XDG_RUNTIME_DIR/display.log"
 # GPUI renders through Vulkan; with no GPU, through Mesa's software rasterizer lavapipe.
-lavapipe=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2> /dev/null | head -n 1)
+lavapipe=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2> /dev/null | head -n 1)
 if [ -n "$lavapipe" ]; then export VK_ICD_FILENAMES="$lavapipe"; fi
 device=$(vulkaninfo --summary 2> /dev/null | grep -m 1 deviceName | sed 's/.*= *//')
 if [ "$mode" = sway ]; then
@@ -3923,7 +3923,7 @@ mod tests {
         assert!(
             session.contains("export CONSOLE_DESKTOP=\"$mode\" CONSOLE_SCREENSHOTS=\"$shots\"")
         );
-        assert!(session.contains("ls /usr/share/vulkan/icd.d/lvp_icd.*.json"));
+        assert!(session.contains("ls /usr/share/vulkan/icd.d/lvp_icd*.json"));
         assert!(session.contains("export VK_ICD_FILENAMES=\"$lavapipe\""));
         assert!(session.contains("string:org.a11y.Status string:IsEnabled variant:boolean:true"));
         assert!(session.contains("shoot() { import -window root \"png:$1\"; }"));

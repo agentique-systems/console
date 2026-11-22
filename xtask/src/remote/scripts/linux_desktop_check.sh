@@ -32,8 +32,10 @@ check "PowerShell answers" pwsh -NoProfile -NonInteractive -Command '$PSVersionT
 check "Neovim answers" nvim --version
 check "Python 3 answers" python3 --version
 check "sway answers" sway --version
-lavapipe=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2> /dev/null | head -n 1)
-check "lavapipe's Vulkan driver file is installed" sh -c 'ls -1 /usr/share/vulkan/icd.d/; ls /usr/share/vulkan/icd.d/lvp_icd.*.json'
+# lavapipe's driver file: lvp_icd.json since Mesa 25 (Ubuntu 24.04's updates), before that
+# lvp_icd.<architecture>.json.
+lavapipe=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2> /dev/null | head -n 1)
+check "lavapipe's Vulkan driver file is installed" sh -c 'ls -1 /usr/share/vulkan/icd.d/; ls /usr/share/vulkan/icd.d/lvp_icd*.json'
 # An X server in memory, as the X11 desktop runs start it.
 display=:97
 xlog=$(mktemp)
