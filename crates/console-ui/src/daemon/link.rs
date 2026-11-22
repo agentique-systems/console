@@ -45,6 +45,7 @@ use console_protocol::client::{ClipboardSettled, ItemContent};
 use console_protocol::common::ErrorCode;
 
 use crate::rich::image::ImageRefusal;
+use crate::rich::store::Cancel;
 
 /// A boxed future, as an object-safe trait method returns it.
 pub type LinkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -425,7 +426,7 @@ pub enum DaemonEvent {
         /// The item.
         item: ItemId,
         /// The asset's bytes (untrusted), or why not.
-        bytes: Result<Arc<[u8]>, ImageRefusal>,
+        bytes: Result<Arc<Vec<u8>>, ImageRefusal>,
     },
     /// The answer to [`DaemonRequest::FetchText`]: a finished run's whole output as text, or
     /// `None` when it could not be fetched whole within the bound.
@@ -647,6 +648,8 @@ pub enum DaemonRequest {
         asset: AssetId,
         /// The asset's size, as its descriptor says (at most 100 MB).
         size: u64,
+        /// Set once the pane that asked no longer wants it: the fetch stops between parts.
+        cancel: Cancel,
     },
     /// Lines `first_line..end` of a finished run's output as one text, fetched in pages and
     /// joined as a copy joins them, outside the window's line cache, to recognize it (spec
@@ -659,5 +662,7 @@ pub enum DaemonRequest {
         first_line: u64,
         /// The end of its lines.
         end: u64,
+        /// Set once the pane that asked no longer wants it: the fetch stops between pages.
+        cancel: Cancel,
     },
 }

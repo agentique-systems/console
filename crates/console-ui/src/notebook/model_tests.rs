@@ -983,8 +983,8 @@ fn rich_work(model: &mut NotebookModel) {
         if jobs.is_empty() {
             return;
         }
-        for job in jobs {
-            model.rich_mut().job_done(job.run());
+        for work in jobs {
+            model.rich_mut().job_done(work.job.run());
         }
     }
 }

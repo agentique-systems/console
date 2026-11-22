@@ -65,7 +65,7 @@ use console_domain::workspace::ScrollAnchor as PaneAnchor;
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
 use crate::markdown::{self, Rendered};
 use crate::rich::recognize::{MAX_RECOGNIZED_BYTES, may_recognize, worth_fetching};
-use crate::rich::store::{Block, RichLayout, RichStore};
+use crate::rich::store::{Block, RichLayout, RichStore, SharedRich};
 use crate::terminal::used_rows;
 
 /// Layout units per logical pixel. Heights are integers so that a long document adds up
@@ -580,7 +580,7 @@ impl NotebookModel {
             self.markdown_rows.clear();
             self.pane_rows.clear();
             self.header_cells.clear();
-            self.rich = RichStore::new();
+            self.rich = self.rich.fresh();
             self.item_cells.clear();
             self.replaced_cells.clear();
         }
@@ -1070,6 +1070,14 @@ impl NotebookModel {
     /// The pane's typed output items and recognized output, to change (sorts, jobs done).
     pub fn rich_mut(&mut self) -> &mut RichStore {
         &mut self.rich
+    }
+
+    /// Counts the pane's items in `shared`, the bounds every pane of the window's process
+    /// shares (spec §9.5: per kernel session), from now on.
+    pub fn share_rich(&mut self, shared: SharedRich) {
+        let mut rich = RichStore::with_shared(shared);
+        rich.set_layout(self.rich.layout());
+        self.rich = rich;
     }
 
     /// Whether the document this pane shows holds typed output item `item`.

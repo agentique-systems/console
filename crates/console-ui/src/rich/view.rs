@@ -4,13 +4,15 @@
 //! * **Only what is in view is built**: of each block, only its rows inside the window; of a
 //!   table, only its columns that fit the pane, starting at the column the keyboard is on.
 //! * **Text is text** (spec §12.2): every string an item carries is shown as plain text with
-//!   hidden characters made visible; a Markdown link opens only when clicked, by the pane's
-//!   policy ([`RichAction::OpenLink`]).
+//!   hidden characters made visible, a table's cells bounded in what is drawn and named; a
+//!   Markdown link shows its target on hover and opens only when clicked, by the pane's policy
+//!   for output ([`RichAction::OpenLink`]).
 //! * **Accessibility (spec §8.5).** A table is a grid with its row and column counts, a header
 //!   row of column headers (named with their sort), and rows of cells, the rows in view only,
 //!   each with its index. An image is an image named by its fallback text. An error item is a
 //!   group named by its reason and fallback text, a polite live region the first time it is
-//!   shown, so that it is announced once.
+//!   shown, so that it is announced once; at most one is announced a frame, and the pane rate
+//!   limits frames that announce ([`ItemPainter::announce_left`]).
 //! * **Keyboard.** A table takes the focus on a click or by Tab; Left and Right move between
 //!   its columns, Enter or Space sorts by the column (ascending, descending, none), Ctrl+C
 //!   copies it as tab-separated text. Its header cells sort on a click.
@@ -23,13 +25,13 @@ use std::sync::Arc;
 use console_domain::ids::{CellId, ItemId};
 use console_domain::item::{ItemState, OutputItem};
 use gpui::{
-    AnyElement, App, Div, FocusHandle, Font, FontWeight, KeyDownEvent, Pixels, RenderImage, Role,
-    SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, Context, Div, FocusHandle, Font, FontWeight, Global, KeyDownEvent, Pixels,
+    Render, RenderImage, Role, SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
 };
 use unicode_width::UnicodeWidthStr;
 
 use super::recognize::Format;
-use super::store::{Block, Body, ImageState, RecognizedView, RichStore, TableKey};
+use super::store::{Block, Body, ImageState, RecognizedView, RichStore, SharedRich, TableKey};
 use super::table::{Sort, SortDirection, TableView, fit};
 use crate::daemon::display_line;
 use crate::markdown::{self, Rendered, RowKind};
@@ -46,6 +48,7 @@ mod color {
     pub const LINK: u32 = 0x89b4fa;
     pub const HEADING: u32 = 0xf5c2e7;
     pub const BUTTON_TEXT: u32 = 0xcdd6f4;
+    pub const TIP_BG: u32 = 0x11111b;
 }
 
 /// The longest accessible name made of an item's text, in columns *(tunable)*: the whole text
@@ -81,6 +84,27 @@ pub enum RichAction {
 
 /// Carries a [`RichAction`] to the pane.
 pub type RichHandler = Rc<dyn Fn(RichAction, &mut Window, &mut App)>;
+
+/// The bounds every pane of the window's process shares (spec §9.5: per kernel session): the
+/// panes take their handle from this global.
+#[derive(Default)]
+pub struct RichGlobal(pub SharedRich);
+
+impl Global for RichGlobal {}
+
+/// A link's target, shown on hover (spec §12.2 "with the target shown on hover").
+struct LinkTip(SharedString);
+
+impl Render for LinkTip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_1()
+            .bg(rgb(color::TIP_BG))
+            .text_color(rgb(color::BUTTON_TEXT))
+            .text_xs()
+            .child(self.0.clone())
+    }
+}
 
 /// The element ID of an item: `console.item.<id>`.
 #[must_use]
@@ -134,6 +158,8 @@ pub struct ItemPainter<'a> {
     pub current: Option<ItemId>,
     /// Error items announced already (spec §8.5: once).
     pub announced: &'a mut HashSet<ItemId>,
+    /// Error items that may still be announced in this frame (the pane gives 0 or 1).
+    pub announce_left: usize,
     /// The terminal font.
     pub font: &'a Font,
     /// Its size.
@@ -267,7 +293,7 @@ impl ItemPainter<'_> {
             {
                 Some(refusal.to_string())
             }
-            _ => None,
+            _ => self.store.failure(item.id).map(str::to_owned),
         };
         let fallback: String = match view.as_deref() {
             Some(view) => display_line(&view.fallback, LABEL_COLS),
@@ -281,7 +307,10 @@ impl ItemPainter<'_> {
         }
         element = match (&error, view.as_deref().map(|v| &v.body)) {
             (Some(reason), _) => {
-                let first = self.announced.insert(item.id);
+                let first = self.announce_left > 0 && self.announced.insert(item.id);
+                if first {
+                    self.announce_left -= 1;
+                }
                 let element = element
                     .role(Role::Group)
                     .aria_label(format!("Error: {}", display_line(reason, 200)))
@@ -517,6 +546,7 @@ impl ItemPainter<'_> {
         };
         let on_action = Rc::clone(&self.on_action);
         let shown: SharedString = display_line(&target, 200).into();
+        let tip = shown.clone();
         identified(format!("{id}.link.{row}.{index}"))
             .role(Role::Link)
             .aria_label(span.text.clone())
@@ -525,6 +555,7 @@ impl ItemPainter<'_> {
             .underline()
             .text_color(rgb(color::LINK))
             .cursor_pointer()
+            .tooltip(move |_, cx| cx.new(|_| LinkTip(tip.clone())).into())
             .on_click(move |_, window, cx| {
                 on_action(RichAction::OpenLink(target.clone()), window, cx);
             })

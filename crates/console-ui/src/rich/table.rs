@@ -33,6 +33,10 @@ pub const MIN_COLUMN_COLS: usize = 3;
 /// whole on every load.
 pub const WIDTH_SAMPLE_ROWS: usize = 10_000;
 
+/// The most bytes of a cell's text shown and given to assistive technology *(tunable)*: a cell
+/// of megabytes costs no more than this in a frame. Sorting and copying see the whole cell.
+pub const MAX_CELL_TEXT_BYTES: usize = 1024;
+
 /// The way a column is sorted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SortDirection {
@@ -71,6 +75,8 @@ pub struct TableView {
     /// The width each column is drawn at, in terminal columns.
     widths: Vec<usize>,
     rows: Vec<Vec<Cell>>,
+    /// What it takes in memory, about.
+    bytes: usize,
 }
 
 impl TableView {
@@ -96,13 +102,29 @@ impl TableView {
                     .iter()
                     .take(WIDTH_SAMPLE_ROWS)
                     .filter_map(|row| row.get(n))
-                    .map(|cell| UnicodeWidthStr::width(cell.text().as_str()))
+                    .map(|cell| UnicodeWidthStr::width(display(cell).as_str()))
                     .max()
                     .unwrap_or(0);
                 header.max(widest).clamp(MIN_COLUMN_COLS, MAX_COLUMN_COLS)
             })
             .collect();
-        TableView { columns: table.columns, widths, rows: table.rows }
+        let text = |cell: &Cell| match cell {
+            Cell::String(text) => text.len(),
+            _ => 0,
+        };
+        let cells: usize = table.rows.iter().map(|row| row.iter().map(text).sum::<usize>()).sum();
+        let bytes = cells
+            .saturating_add(
+                table.rows.len().saturating_mul(table.columns.len()) * size_of::<Cell>(),
+            )
+            .saturating_add(table.columns.iter().map(|c| c.name.len() + size_of::<Column>()).sum());
+        TableView { columns: table.columns, widths, rows: table.rows, bytes }
+    }
+
+    /// What the table takes in memory, about: its cells and their text.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// The number of columns: at least 1.
@@ -164,13 +186,30 @@ impl TableView {
     /// (spec §9.1). Tabs and line breaks in cells are spaces.
     #[must_use]
     pub fn tsv(&self, order: Option<&[u32]>) -> String {
+        self.tsv_within(order, usize::MAX).text
+    }
+
+    /// The table as [`Self::tsv`] writes it, as many whole rows as fit in `limit` bytes.
+    #[must_use]
+    pub fn tsv_within(&self, order: Option<&[u32]>, limit: usize) -> Copied {
         let names: Vec<String> =
             self.columns.iter().map(|column| Cell::String(column.name.clone()).text()).collect();
         let mut text = names.join("\t");
+        let mut rows = 0;
+        let mut cut = false;
         let mut line = |cells: &Vec<Cell>| {
-            text.push('\n');
+            if cut {
+                return;
+            }
             let cells: Vec<String> = cells.iter().map(Cell::text).collect();
-            text.push_str(&cells.join("\t"));
+            let line = cells.join("\t");
+            if text.len().saturating_add(1).saturating_add(line.len()) > limit {
+                cut = true;
+                return;
+            }
+            text.push('\n');
+            text.push_str(&line);
+            rows += 1;
         };
         match order {
             Some(order) => {
@@ -178,8 +217,19 @@ impl TableView {
             }
             None => self.rows.iter().for_each(&mut line),
         }
-        text
+        Copied { text, rows, cut }
     }
+}
+
+/// A table copied as text ([`TableView::tsv_within`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Copied {
+    /// The header line and the rows, tab-separated.
+    pub text: String,
+    /// The rows in it.
+    pub rows: usize,
+    /// Rows were left out to stay within the limit.
+    pub cut: bool,
 }
 
 /// How two cells of one column compare for a sort (module documentation).
@@ -204,7 +254,17 @@ fn compare(a: &Cell, b: &Cell, direction: SortDirection) -> Ordering {
 
 /// A cell's value as text on one row.
 fn display(cell: &Cell) -> String {
-    one_line(&cell.text())
+    match cell {
+        // At most [`MAX_CELL_TEXT_BYTES`] of it, cut at a character boundary.
+        Cell::String(text) if text.len() > MAX_CELL_TEXT_BYTES => {
+            let mut end = MAX_CELL_TEXT_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", one_line(&text[..end]))
+        }
+        cell => one_line(&cell.text()),
+    }
 }
 
 /// `text` on one row: hidden characters made visible, line breaks and tabs as spaces.
@@ -300,6 +360,21 @@ mod tests {
         assert_eq!(view.cell_text(0, 0), "a⟨U+202E⟩b");
         assert_eq!(view.cell_text(1, 0), "two lines");
         assert_eq!(view.cell_text(9, 0), "", "past the end: nothing");
+    }
+
+    /// A cell of megabytes is shown (and named) by its first [`MAX_CELL_TEXT_BYTES`]; a copy is
+    /// cut at whole rows within its limit and says so.
+    #[test]
+    fn huge_cells_are_shown_bounded_and_copies_are_cut() {
+        let big = "x".repeat(10 * MAX_CELL_TEXT_BYTES);
+        let view = table(&format!("a,b\n{big},1\nshort,2\n"));
+        assert!(view.cell_text(0, 0).len() <= MAX_CELL_TEXT_BYTES + "…".len());
+        assert!(view.bytes() >= big.len());
+        let whole = view.tsv_within(None, usize::MAX);
+        assert_eq!((whole.rows, whole.cut), (2, false));
+        assert_eq!(whole.text, view.tsv(None));
+        let cut = view.tsv_within(Some(&[1, 0]), 100);
+        assert_eq!((cut.text.as_str(), cut.rows, cut.cut), ("a\tb\nshort\t2", 1, true));
     }
 
     #[test]

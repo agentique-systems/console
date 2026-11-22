@@ -38,5 +38,6 @@ pub mod view;
 
 pub use store::{Block, Done, Job, RichLayout, RichStore, TableKey};
 pub use view::{
-    ItemPainter, RichAction, RichHandler, item_id, item_part_id, rendered_view_id, view_switch_id,
+    ItemPainter, RichAction, RichGlobal, RichHandler, item_id, item_part_id, rendered_view_id,
+    view_switch_id,
 };

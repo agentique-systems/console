@@ -68,13 +68,14 @@ use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use console_client::find::{Direction, Find, FindStatus};
 use console_document_view::DiffLimits;
 use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
 use console_domain::document::{CellKind, CommandCell, Document, NewCell, SystemNotice};
+use console_domain::env::ExecEnv;
 use console_domain::history::HistoryQuery;
 use console_domain::ids::{CellId, DocumentId, ItemId, KernelSessionId, PaneId, RunId, SurfaceId};
 use console_domain::kernel::TerminalSize;
@@ -122,7 +123,8 @@ use crate::editor::{
 use crate::keys::{GridGeometry, LiveInput, LiveInputEvent};
 use crate::markdown::{self, LinkAction, Rendered, RowKind};
 use crate::rich::find::{ItemSearch, Stop};
-use crate::rich::{Block, ItemPainter, RichAction, RichHandler, TableKey};
+use crate::rich::store::{MAX_COPY_BYTES, Outcome, Work};
+use crate::rich::{Block, ItemPainter, RichAction, RichGlobal, RichHandler, TableKey};
 use crate::terminal::{
     CellAttrs, CellMetrics, GridCache, GridOptions, GridRow, GridSnapshot, StyleRun, TerminalTheme,
     default_terminal_font, grid_size_for, screen_snapshot, terminal_grid, wrapped_row,
@@ -167,6 +169,10 @@ pub mod pane_id {
     /// The region of the input editor, below the cells.
     pub const EDITOR: &str = "console.pane.editor";
 }
+
+/// The shortest time between two announcements of error items *(tunable)*: a flood of errors
+/// does not flood a screen reader.
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The bit of a search request's own id that names the search of the items' fallback texts
 /// (`crate::rich::find`); the bits below it are the find's generation.
@@ -524,6 +530,8 @@ pub struct NotebookPane {
     table_focus: HashMap<TableKey, FocusHandle>,
     /// Error items announced already (spec §8.5: once).
     announced: HashSet<ItemId>,
+    /// When an error item was last announced.
+    last_announcement: Option<Instant>,
     /// The finished run whose output is being fetched to recognize it (spec §9.3): its first
     /// line (`Some(line)`), or its whole text (`None`).
     recognition: Option<(RunId, OutputSource, Option<u64>)>,
@@ -587,11 +595,24 @@ impl NotebookPane {
                 cx.notify();
             }),
         ];
+        // The images of a closed pane leave the GPU atlas with it.
+        let subscriptions = {
+            let mut subscriptions = subscriptions;
+            subscriptions.push(cx.on_release(|pane: &mut Self, cx| {
+                for (_, image) in pane.images.drain() {
+                    cx.drop_image(image, None);
+                }
+            }));
+            subscriptions
+        };
+        // Image budgets and the bound of read contents are the process's, per kernel session.
+        let mut model = NotebookModel::new();
+        model.share_rich(cx.default_global::<RichGlobal>().0.clone());
         Self {
             tag,
             focus: cx.focus_handle(),
             chrome: PaneChrome::default(),
-            model: NotebookModel::new(),
+            model,
             requests: None,
             editor,
             live,
@@ -628,6 +649,7 @@ impl NotebookPane {
             images: HashMap::new(),
             table_focus: HashMap::new(),
             announced: HashSet::new(),
+            last_announcement: None,
             recognition: None,
             item_find: None,
             item_stop: None,
@@ -1456,22 +1478,15 @@ impl NotebookPane {
                 cx.drop_image(image, Some(window));
             }
         }
-        for job in self.model.rich_mut().take_jobs() {
+        for Work { job, slot } in self.model.rich_mut().take_jobs() {
             let work = cx.background_executor().spawn(async move { job.run() });
             cx.spawn(async move |this, cx| {
                 let done = work.await;
+                // A decode's place is given back whether or not the pane is still there.
+                drop(slot);
                 this.update(cx, |pane, cx| {
-                    if let Some((item, decoded)) = pane.model.rich_mut().job_done(done) {
-                        // The pixels move into the image GPUI draws; nothing is converted here.
-                        let pixels = image::RgbaImage::from_raw(
-                            decoded.display_width,
-                            decoded.display_height,
-                            decoded.bgra,
-                        );
-                        if let Some(pixels) = pixels {
-                            let frames = vec![image::Frame::new(pixels)];
-                            pane.images.insert(item, Arc::new(RenderImage::new(frames)));
-                        }
+                    if let Some(outcome) = pane.model.rich_mut().job_done(done) {
+                        pane.rich_outcome(outcome, cx);
                     }
                     cx.notify();
                 })
@@ -1480,6 +1495,43 @@ impl NotebookPane {
             .detach();
         }
         self.start_recognition();
+    }
+
+    /// What a finished job gives the pane: a decoded image's pixels, or a table's copy.
+    fn rich_outcome(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
+        match outcome {
+            Outcome::Image(item, decoded) => {
+                // The pixels move into the image GPUI draws; nothing is converted here.
+                let pixels = image::RgbaImage::from_raw(
+                    decoded.display_width,
+                    decoded.display_height,
+                    decoded.bgra,
+                );
+                if let Some(pixels) = pixels {
+                    let frames = vec![image::Frame::new(pixels)];
+                    if let Some(old) = self.images.insert(item, Arc::new(RenderImage::new(frames)))
+                    {
+                        cx.drop_image(old, None);
+                    }
+                }
+            }
+            Outcome::Copied(copied) => {
+                let rows = copied.rows;
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.text));
+                let notice = match (copied.cut, rows) {
+                    (true, rows) => format!(
+                        "Copied the first {rows} rows of the table ({} MiB).",
+                        MAX_COPY_BYTES >> 20
+                    ),
+                    (false, 1) => "Table copied (1 row).".to_owned(),
+                    (false, rows) => format!("Table copied ({rows} rows)."),
+                };
+                cx.emit(PaneEvent::Notice(notice));
+            }
+            Outcome::CopyFailed => {
+                cx.emit(PaneEvent::Notice("The table could not be copied.".to_owned()));
+            }
+        }
     }
 
     /// Takes the next step towards recognizing a finished run's output (spec §9.3), one run
@@ -1502,6 +1554,7 @@ impl NotebookPane {
                     source,
                     first_line: size.first_line,
                     end: size.lines,
+                    cancel: self.model.rich().cancel().clone(),
                 };
                 self.ask_recognition(run, source, None, request);
             }
@@ -1560,24 +1613,28 @@ impl NotebookPane {
                 self.focus_table(key, window, cx);
             }
             RichAction::MoveColumn { key, step } => self.model.rich_mut().move_column(key, step),
+            // Copied off the window's thread, at most `MAX_COPY_BYTES` (`rich_outcome`).
             RichAction::Copy(key) => {
-                if let Some(text) = self.model.rich().table_tsv(key) {
-                    let rows = text.lines().count().saturating_sub(1);
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    let notice = if rows == 1 {
-                        "Table copied (1 row).".to_owned()
-                    } else {
-                        format!("Table copied ({rows} rows).")
-                    };
-                    cx.emit(PaneEvent::Notice(notice));
-                }
+                self.model.rich_mut().copy_table(key);
             }
             RichAction::Focus(key) => self.focus_table(key, window, cx),
             RichAction::ToggleView(cell) => self.model.toggle_rendered_view(cell),
-            RichAction::OpenLink(target) => self.open_link(&target, window, cx),
+            RichAction::OpenLink(target) => self.open_output_link(&target, window, cx),
         }
         self.rich_work(window, cx);
         cx.notify();
+    }
+
+    /// Opens a link of a program's output (a Markdown item or recognized Markdown) as the user
+    /// clicked it: as a note's link, except that a `file` link opens only from a kernel on this
+    /// machine and only to a path on it (spec §12.2 "file (local kernels)"); otherwise the
+    /// notice says why it does not.
+    fn open_output_link(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let local = matches!(self.model.exec_env(), ExecEnv::Host);
+        match markdown::output_link_action(target, local) {
+            Ok(_) => self.open_link(target, window, cx),
+            Err(why) => cx.emit(PaneEvent::Notice(why.to_owned())),
+        }
     }
 
     fn focus_table(&mut self, key: TableKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -2066,6 +2123,12 @@ impl Render for NotebookPane {
             Some(Stop::Item(found)) => Some(found.item),
             _ => None,
         };
+        // Error items are announced once each (spec §8.5), at most one a second; those the
+        // document no longer holds are forgotten.
+        let model = &self.model;
+        self.announced.retain(|item| model.has_item(*item));
+        let announce_left =
+            usize::from(self.last_announcement.is_none_or(|at| at.elapsed() >= ANNOUNCE_INTERVAL));
         let outputs: Vec<Vec<OutputRow>> = frame
             .cells
             .iter()
@@ -2117,6 +2180,7 @@ impl Render for NotebookPane {
                 focused: focused_table,
                 current: current_item,
                 announced: &mut self.announced,
+                announce_left,
                 font: &self.font,
                 font_size: self.font_size,
                 row_px: self.row_px,
@@ -2138,6 +2202,7 @@ impl Render for NotebookPane {
                 painter.cells_region(cells)
             }
         };
+        let announced_now = painter.items.announce_left < announce_left;
         let (used_grids, used_screens) = (painter.used_grids, painter.used_screens);
         // The current cell's handle stays in the tree when no element of the frame holds it
         // (the cell is scrolled away, or it is a notice), so that the keys still reach the pane.
@@ -2146,6 +2211,9 @@ impl Render for NotebookPane {
             .filter(|cell| !tracked.contains(cell))
             .and_then(|cell| self.cell_focus.get(&cell))
             .map(|(handle, _)| div().track_focus(handle));
+        if announced_now {
+            self.last_announcement = Some(Instant::now());
+        }
         self.grids.retain(|id, _| used_grids.contains(id));
         self.screens.retain(|key, _| used_screens.contains(key));
         self.shown = shown;

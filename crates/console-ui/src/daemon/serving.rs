@@ -56,6 +56,7 @@ use console_protocol::common::{ErrorCode, WireId, pb as common_pb};
 use crate::notebook::OutputCopy;
 use crate::rich::image::{HEADER_BYTES, ImageRefusal, check_header};
 use crate::rich::recognize::MAX_RECOGNIZED_BYTES;
+use crate::rich::store::Cancel;
 
 use super::link::{
     Connected, DaemonEvent, DaemonIdentity, DaemonRequest, Link, LinkFuture, OutputLines,
@@ -186,9 +187,18 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
                     DaemonRequest::Refresh | DaemonRequest::Workbench { .. } => {
                         workbench_ops.send(request).map_err(drop)
                     }
+                    // Never waits for the rich thread: a fetch it has no room for is answered
+                    // as not available now, and a later frame asks again.
                     DaemonRequest::FetchItem(_)
                     | DaemonRequest::FetchImage { .. }
-                    | DaemonRequest::FetchText { .. } => rich.send(request).map_err(drop),
+                    | DaemonRequest::FetchText { .. } => match rich.try_send(request) {
+                        Ok(()) => Ok(()),
+                        Err(mpsc::TrySendError::Full(request)) => match no_room(request) {
+                            Some(event) if sink.send_blocking(Ok(event)).is_err() => break,
+                            _ => Ok(()),
+                        },
+                        Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
+                    },
                     request => {
                         if let Some(event) = perform(&request_client, request)
                             && sink.send_blocking(Ok(event)).is_err()
@@ -480,21 +490,53 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
             Ok(content) => Some(DaemonEvent::ItemContent(content)),
             Err(error) => failed(RequestKind::Item(item), error),
         },
-        DaemonRequest::FetchImage { item, asset, size } => {
-            Some(DaemonEvent::Image { item, bytes: fetch_image(client, asset, size) })
+        // The pane that asked is gone: nothing is fetched, and nobody listens.
+        DaemonRequest::FetchImage { cancel, .. } | DaemonRequest::FetchText { cancel, .. }
+            if cancel.is_cancelled() =>
+        {
+            None
         }
-        DaemonRequest::FetchText { source, first_line, end } => {
-            Some(DaemonEvent::Text { source, text: fetch_text(client, source, first_line, end) })
+        DaemonRequest::FetchImage { item, asset, size, cancel } => {
+            Some(DaemonEvent::Image { item, bytes: fetch_image(client, asset, size, &cancel) })
+        }
+        DaemonRequest::FetchText { source, first_line, end, cancel } => {
+            let text = fetch_text(client, source, first_line, end, &cancel);
+            Some(DaemonEvent::Text { source, text })
         }
     }
 }
 
+/// What the window hears about a fetch the rich thread had no room for: the same as for one
+/// that failed, so that a later frame asks again.
+fn no_room(request: DaemonRequest) -> Option<DaemonEvent> {
+    match request {
+        DaemonRequest::FetchItem(item) => Some(DaemonEvent::Failed {
+            request: RequestKind::Item(item),
+            error: "too many fetches are waiting".to_owned(),
+        }),
+        DaemonRequest::FetchImage { item, .. } => {
+            Some(DaemonEvent::Image { item, bytes: Err(ImageRefusal::Unavailable) })
+        }
+        DaemonRequest::FetchText { source, .. } => Some(DaemonEvent::Text { source, text: None }),
+        _ => None,
+    }
+}
+
 /// Lines `first..end` of `source` as one text, a page at a time, joined as a copy of the
-/// output joins them; `None` when a page fails or comes back empty, or the text grows past
-/// [`MAX_RECOGNIZED_BYTES`].
-fn fetch_text(client: &Client, source: OutputSource, first: u64, end: u64) -> Option<String> {
+/// output joins them; `None` when a page fails or comes back empty, the text grows past
+/// [`MAX_RECOGNIZED_BYTES`], or the pane that asked is gone.
+fn fetch_text(
+    client: &Client,
+    source: OutputSource,
+    first: u64,
+    end: u64,
+    cancel: &Cancel,
+) -> Option<String> {
     let mut copy = OutputCopy::new(source, first, end);
     while !copy.is_done() {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let page = match client.fetch_output(source, copy.next, copy.page()) {
             Ok(page) => page,
             Err(error) => {
@@ -513,9 +555,15 @@ fn fetch_text(client: &Client, source: OutputSource, first: u64, end: u64) -> Op
 }
 
 /// An image asset, whole: its first part is checked first ([`check_header`]: an image over
-/// the pixel quota is refused before the rest is asked for), then the rest is fetched in parts.
-/// Never more than the size the descriptor gave (at most 100 MB, spec §9.1).
-fn fetch_image(client: &Client, asset: AssetId, size: u64) -> Result<Arc<[u8]>, ImageRefusal> {
+/// the pixel quota is refused before the rest is asked for), then the rest is fetched in parts,
+/// into one buffer that is handed on as it is. Never more than the size the descriptor gave (at
+/// most 100 MB, spec §9.1); stops when the pane that asked is gone.
+fn fetch_image(
+    client: &Client,
+    asset: AssetId,
+    size: u64,
+    cancel: &Cancel,
+) -> Result<Arc<Vec<u8>>, ImageRefusal> {
     if size == 0 || size > MAX_ASSET_BYTES {
         return Err(ImageRefusal::Unavailable);
     }
@@ -531,6 +579,9 @@ fn fetch_image(client: &Client, asset: AssetId, size: u64) -> Result<Arc<[u8]>, 
     let mut bytes = Vec::with_capacity(usize::try_from(size).map_err(|_| ImageRefusal::TooLarge)?);
     bytes.extend_from_slice(&first.data);
     while (bytes.len() as u64) < size {
+        if cancel.is_cancelled() {
+            return Err(ImageRefusal::Unavailable);
+        }
         let part = client.fetch_asset(asset, bytes.len() as u64, 0).map_err(unavailable)?;
         if part.data.is_empty() || part.size != size {
             return Err(ImageRefusal::Unavailable);
@@ -538,7 +589,7 @@ fn fetch_image(client: &Client, asset: AssetId, size: u64) -> Result<Arc<[u8]>, 
         let room = usize::try_from(size).unwrap_or(usize::MAX) - bytes.len();
         bytes.extend_from_slice(&part.data[..part.data.len().min(room)]);
     }
-    Ok(bytes.into())
+    Ok(Arc::new(bytes))
 }
 
 /// Edits a cell at `revision` (`edit_cell`); the cell's revision after the edit.

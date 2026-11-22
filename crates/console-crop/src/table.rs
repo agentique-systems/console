@@ -36,6 +36,12 @@ pub const MAX_ROWS: usize = 1_000_000;
 /// memory, a few dozen bytes a value, and a table of 1 MB holds far fewer.
 pub const MAX_JSON_VALUES: usize = 2_000_000;
 
+/// Most cells (rows × columns, short rows counted at the full width) the readers make
+/// *(tunable)*: a short input can name many columns once and then many rows of none, and every
+/// row is as wide as the widest. Checked before any row is made, so an input over it costs no
+/// more than its own size.
+pub const MAX_CELLS: usize = 1_000_000;
+
 /// Largest integer a number cell is written as without a fraction: every integer up to it is a
 /// double exactly.
 const EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
@@ -121,10 +127,18 @@ impl Cell {
     }
 }
 
-/// A number as text: an integral value without a fraction.
+/// A number as text: an integral value without a fraction (`3`, `1000`), and a magnitude below
+/// 1e-6 or from 1e16 in exponent form when that is shorter (`1e300`, not 301 digits), so that
+/// the text of a number is never many times longer than the number a producer wrote.
 fn number_text(value: f64) -> String {
-    // `Display` writes the shortest text that reads back as the same value, `3` for 3.0.
-    value.to_string()
+    // `Display` writes the shortest text that reads back as the same value, `3` for 3.0, but
+    // writes large and small magnitudes out in full.
+    let plain = value.to_string();
+    if value == 0.0 || (1e-6..1e16).contains(&value.abs()) {
+        return plain;
+    }
+    let exponent = format!("{value:e}");
+    if exponent.len() < plain.len() { exponent } else { plain }
 }
 
 /// Whether `text` may be a string cell or a column name.
@@ -314,6 +328,18 @@ pub enum ReadError {
     /// JSON that is no table: not an array of objects, of arrays, or of values, or an object.
     #[error("the JSON is not tabular")]
     NotTabular,
+    /// More cells than a table has ([`MAX_CELLS`]).
+    #[error("the input has more than {MAX_CELLS} cells")]
+    TooManyCells,
+}
+
+/// Refuses `rows` rows of `columns` columns when they would make more than [`MAX_CELLS`]
+/// cells.
+fn check_cells(rows: usize, columns: usize) -> Result<(), ReadError> {
+    match rows.checked_mul(columns) {
+        Some(cells) if cells <= MAX_CELLS => Ok(()),
+        _ => Err(ReadError::TooManyCells),
+    }
 }
 
 /// The records of delimited text (RFC 4180: fields in double quotes may hold the delimiter,
@@ -324,9 +350,15 @@ fn records(text: &str, delimiter: char) -> Result<Vec<Vec<String>>, ReadError> {
     let mut field = String::new();
     let (mut quoted, mut in_quotes) = (false, false);
     let mut chars = text.chars().peekable();
+    // Every field read counts against the cells; the rows' padding is checked by the caller.
+    let fields = Counter::new(0usize);
     let end_field = |record: &mut Vec<String>, field: &mut String, quoted: &mut bool| {
         if record.len() >= MAX_COLUMNS {
             return Err(ReadError::TooManyColumns);
+        }
+        fields.set(fields.get() + 1);
+        if fields.get() > MAX_CELLS {
+            return Err(ReadError::TooManyCells);
         }
         record.push(std::mem::take(field));
         *quoted = false;
@@ -528,6 +560,7 @@ pub fn read_delimited(text: &str, delimiter: char) -> Result<Table, ReadError> {
     if width > MAX_COLUMNS {
         return Err(ReadError::TooManyColumns);
     }
+    check_cells(rows.len(), width)?;
     names.resize(width, String::new());
     for (n, name) in names.iter_mut().enumerate() {
         if name.is_empty() {
@@ -732,6 +765,7 @@ pub fn read_json(text: &str) -> Result<Table, ReadError> {
                     }
                 }
             }
+            check_cells(items.len(), names.len())?;
             let rows = items
                 .iter()
                 .map(|item| {
@@ -762,6 +796,7 @@ pub fn read_json(text: &str) -> Result<Table, ReadError> {
             if width > MAX_COLUMNS {
                 return Err(ReadError::TooManyColumns);
             }
+            check_cells(items.len(), width)?;
             let names = (1..=width).map(|n| n.to_string()).collect();
             let rows = items
                 .iter()
@@ -775,12 +810,14 @@ pub fn read_json(text: &str) -> Result<Table, ReadError> {
         Json::Array(items)
             if items.iter().all(|i| !matches!(i, Json::Array(_) | Json::Object(_))) =>
         {
+            check_cells(items.len(), 1)?;
             let rows = items.iter().map(|item| vec![item.cell()]).collect();
             Ok(build(vec!["value".into()], rows))
         }
         Json::Object(entries) if entries.is_empty() => Err(ReadError::Empty),
         Json::Object(entries) if entries.len() > MAX_ROWS => Err(ReadError::TooManyRows),
         Json::Object(entries) => {
+            check_cells(entries.len(), 2)?;
             let rows = entries
                 .iter()
                 .map(|(key, value)| vec![Some(Infer::Text(key.clone())), value.cell()])
@@ -877,6 +914,41 @@ mod tests {
         let table = read_json(&rows).unwrap();
         assert_eq!((table.columns.len(), table.rows.len()), (MAX_COLUMNS, 200));
         assert_eq!(table.rows[199][MAX_COLUMNS - 1], Cell::Number(1023.0));
+    }
+
+    /// Rows × columns are capped before any row is made: a short input that names many columns
+    /// once and then has many empty rows is refused by every reader, not padded.
+    #[test]
+    fn short_inputs_of_many_wide_empty_rows_are_refused() {
+        let rows = MAX_CELLS / MAX_COLUMNS + 1;
+        let names: Vec<String> = (0..MAX_COLUMNS).map(|n| format!(r#""c{n}":0"#)).collect();
+        let objects = format!("[{{{}}}{}]", names.join(","), ",{}".repeat(rows));
+        assert!(objects.len() < 20_000);
+        assert_eq!(read_json(&objects), Err(ReadError::TooManyCells));
+        let first = format!("[{}]", vec!["0"; MAX_COLUMNS].join(","));
+        let arrays = format!("[{first}{}]", ",[]".repeat(rows));
+        assert_eq!(read_json(&arrays), Err(ReadError::TooManyCells));
+        let header = vec!["c"; MAX_COLUMNS].join(",");
+        let csv = format!("{header}{}", "\nx".repeat(rows));
+        assert_eq!(read_delimited(&csv, ','), Err(ReadError::TooManyCells));
+        // Fields alone count too.
+        let fields = "a\n".repeat(MAX_CELLS + 1);
+        assert_eq!(read_delimited(&fields, ','), Err(ReadError::TooManyCells));
+        // Up to the cap, they are read.
+        let at_cap =
+            format!("[{{{}}}{}]", names.join(","), ",{}".repeat(MAX_CELLS / MAX_COLUMNS - 1));
+        assert_eq!(read_json(&at_cap).map(|t| t.rows.len()), Ok(MAX_CELLS / MAX_COLUMNS));
+    }
+
+    #[test]
+    fn numbers_are_shown_never_longer_than_their_exponent_form() {
+        assert_eq!(Cell::Number(1e300).text(), "1e300");
+        assert_eq!(Cell::Number(1e-7).text(), "1e-7");
+        assert_eq!(Cell::Number(12.4).text(), "12.4");
+        assert_eq!(Cell::Number(3.0).text(), "3");
+        assert_eq!(Cell::Number(-300.0).text(), "-300");
+        assert_eq!(Cell::Number(1000.0).text(), "1000");
+        assert_eq!(Cell::Number(1.5e-7).text(), "1.5e-7");
     }
 
     #[test]
