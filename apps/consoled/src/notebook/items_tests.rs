@@ -385,7 +385,9 @@ fn unfinished_uploads_count_against_the_quotas_and_are_bounded() {
     assert_eq!(notebook.assets().totals(kernel, document), (1_000, 1_000, 1_000));
 
     // A minute without a part gives them up, on the session's deadline: the room is free again.
-    let due = notebook.deadline(kernel).expect("the uploads' deadline");
+    let idle = notebook.tunables().upload_idle;
+    let due = notebook.assets().idle_deadline(kernel, idle).expect("the uploads' deadline");
+    assert!(notebook.deadline(kernel).is_some_and(|next| next <= due), "the session's deadline");
     let later = Now { wall: Timestamp(100), mono: due + Duration::from_secs(1) };
     let plan = notebook.tick(kernel, later);
     let dropped = plan.steps().iter().filter(|step| matches!(step, Step::AssetDrop(_))).count();

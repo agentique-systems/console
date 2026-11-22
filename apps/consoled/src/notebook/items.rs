@@ -541,7 +541,7 @@ impl Notebook {
         }
         let completes = part.completes();
         let CropAssetPart { asset, offset, data, size, media_type } = part;
-        let start = (offset == 0).then(|| PendingAsset {
+        let start = (offset == 0).then_some(PendingAsset {
             id: asset,
             kernel_session: id,
             document,
