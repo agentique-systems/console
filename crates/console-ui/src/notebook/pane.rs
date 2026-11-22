@@ -1713,10 +1713,6 @@ impl Render for NotebookPane {
             .collect();
         let kept = self.current;
         self.cell_focus.retain(|cell, _| focus.contains_key(cell) || Some(*cell) == kept);
-        let anchor = kept
-            .filter(|cell| !focus.contains_key(cell))
-            .and_then(|cell| self.cell_focus.get(&cell))
-            .map(|(handle, _)| div().track_focus(handle));
         let editing =
             self.editing.as_ref().map(|edit| (edit.cell, edit.field.clone(), edit.markdown));
 
@@ -1746,6 +1742,7 @@ impl Render for NotebookPane {
             editing,
             history: self.history,
             this: self.this.clone(),
+            tracked: HashSet::new(),
         };
         let body = match (full_screen, comparison) {
             (Some(run), _) => painter.full_screen(run),
@@ -1761,6 +1758,13 @@ impl Render for NotebookPane {
             }
         };
         let (used_grids, used_screens) = (painter.used_grids, painter.used_screens);
+        // The current cell's handle stays in the tree when no element of the frame holds it
+        // (the cell is scrolled away, or it is a notice), so that the keys still reach the pane.
+        let tracked = painter.tracked;
+        let anchor = kept
+            .filter(|cell| !tracked.contains(cell))
+            .and_then(|cell| self.cell_focus.get(&cell))
+            .map(|(handle, _)| div().track_focus(handle));
         self.grids.retain(|id, _| used_grids.contains(id));
         self.screens.retain(|key, _| used_screens.contains(key));
         self.shown = shown;
@@ -3006,6 +3010,8 @@ struct Painter<'a> {
     history: Option<CellId>,
     /// The pane, for the handlers of what is drawn.
     this: WeakEntity<NotebookPane>,
+    /// The cells whose focus handle an element of this frame holds.
+    tracked: HashSet<CellId>,
 }
 
 /// A logical line shown in a frame and the find's matches in it (`None`: searched row by row).
@@ -3065,14 +3071,17 @@ impl Painter<'_> {
                 let content = Arc::new(header_content_with(&header, &extras));
                 self.shown.cells.push(content.label.clone());
                 let header = match self.focus.get(&cell.id) {
-                    Some(focus) => command_header_focusable(
-                        cell.id,
-                        content,
-                        self.theme,
-                        focus.clone(),
-                        on_action.clone(),
-                    )
-                    .into_any_element(),
+                    Some(focus) => {
+                        self.tracked.insert(cell.id);
+                        command_header_focusable(
+                            cell.id,
+                            content,
+                            self.theme,
+                            focus.clone(),
+                            on_action.clone(),
+                        )
+                        .into_any_element()
+                    }
                     None => command_header_from(cell.id, content, self.theme, on_action.clone())
                         .into_any_element(),
                 };
@@ -3273,6 +3282,7 @@ impl Painter<'_> {
             .focus(|style| style.border_color(rgb(color::FOCUSED)));
         if let Some(focus) = self.focus.get(&cell) {
             column = column.track_focus(focus);
+            self.tracked.insert(cell);
         }
         let editing = self.editing.clone().filter(|(at, _, markdown)| *at == cell && *markdown);
         let column = match (editing, rendered) {
