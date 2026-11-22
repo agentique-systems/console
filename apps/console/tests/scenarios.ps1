@@ -442,6 +442,9 @@ $pipe.Dispose()
   # 15 KB that would be a million cells): no view is offered, and the window goes on.
   $keys = (0..1023 | ForEach-Object { '"c' + $_ + '":0' }) -join ','
   [IO.File]::WriteAllText((Join-Path $work 'wide.json'), '[{' + $keys + '}' + (',{}' * 1000) + ']')
+  # The switch has the keyboard after its click: back to the input editor.
+  $editor = ById 'console.input-editor'
+  if ($editor) { ClickCenter $editor }
   $wide = RunCommand 'Get-Content wide.json'
   Start-Sleep -Seconds 3
   $offered = if ($wide) { ById "console.cell.$($wide.Cell).view-switch" }
