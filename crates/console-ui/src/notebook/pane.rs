@@ -102,7 +102,8 @@ use super::find::{
     self, CloseFind, FindBar, FindInCell, FindNext, FindPrevious, OpenFind, ToggleFindCase,
 };
 use super::model::{
-    CellView, FrameCell, Geometry, LiveScreen, MatchPlace, NotebookModel, px_of, units,
+    CellView, FrameCell, Geometry, LiveScreen, MatchPlace, NotebookModel, RecognitionStep, px_of,
+    units,
 };
 use super::runs::{
     Comparison, RunText, compare, compare_pair, history_rows, run_title, summary, unified_rows,
@@ -523,8 +524,8 @@ pub struct NotebookPane {
     table_focus: HashMap<TableKey, FocusHandle>,
     /// Error items announced already (spec §8.5: once).
     announced: HashSet<ItemId>,
-    /// The whole output of a finished run, being fetched to recognize it (spec §9.3).
-    recognition: Option<(RunId, OutputCopy)>,
+    /// The finished run whose whole output is being fetched to recognize it (spec §9.3).
+    recognition: Option<(RunId, OutputSource)>,
     /// The search of the items' fallback texts of the open find, by its generation.
     item_find: Option<(u32, ItemSearch)>,
     /// The find's current match when it is in an item's fallback text.
@@ -715,6 +716,8 @@ impl NotebookPane {
     ) {
         self.model.connected(instance);
         self.requests = Some(requests);
+        // A recognition asked on the connection that ended is asked again.
+        self.recognition = None;
         // A new connection hears this window's size again.
         self.reported_size = None;
         let asked = self.model.place(self.model.placement().cloned());
@@ -911,6 +914,7 @@ impl NotebookPane {
                     editor.supply_history(own(id), HistoryPage::default(), window, cx);
                 });
             }
+            DaemonEvent::Text { source, text } => self.recognition_text(source, text),
             DaemonEvent::SearchResults { id, page } if own(id) & ITEM_SEARCH != 0 => {
                 self.item_find_answered(own(id) & !ITEM_SEARCH, Ok(page), cx);
             }
@@ -938,14 +942,12 @@ impl NotebookPane {
             DaemonEvent::Lines(lines) => {
                 self.copy_lines(lines.source, lines.first_line, &lines.lines, cx);
                 self.compare_lines(lines.source, lines.first_line, &lines.lines, cx);
-                self.recognition_lines(lines.source, lines.first_line, &lines.lines);
                 let requests = self.model.apply(DaemonEvent::Lines(lines));
                 self.send(requests);
             }
             DaemonEvent::Failed { request: RequestKind::Fetch { source, first_line }, error } => {
                 self.copy_failed(source, first_line, cx);
                 self.compare_failed(source, first_line, cx);
-                self.recognition_failed(source, first_line);
                 let request = RequestKind::Fetch { source, first_line };
                 let requests = self.model.apply(DaemonEvent::Failed { request, error });
                 self.send(requests);
@@ -1475,67 +1477,45 @@ impl NotebookPane {
         self.start_recognition();
     }
 
-    /// Starts fetching the whole output of the next finished run to recognize, one at a time
-    /// (spec §9.3: at most 10 MB, only finished runs, in view).
+    /// Takes the next step towards recognizing a finished run's output (spec §9.3), one run
+    /// at a time: from the lines the pane holds, or by fetching the whole output outside the
+    /// line cache (`NotebookModel::next_recognition`).
     fn start_recognition(&mut self) {
         if self.recognition.is_some() || self.requests.is_none() {
             return;
         }
-        let Some((run, source, size)) = self.model.next_recognition() else { return };
-        let copy = OutputCopy::new(source, size.first_line, size.lines);
-        self.recognition = Some((run, copy));
-        self.ask_recognition();
-    }
-
-    fn ask_recognition(&mut self) {
-        let Some((run, copy)) = &self.recognition else { return };
-        let run = *run;
-        if copy.is_done() {
-            let Some((_, copy)) = self.recognition.take() else { return };
-            if copy.cut {
-                self.model.rich_mut().recognition_failed(run);
-            } else {
-                self.model.rich_mut().recognize_output(run, copy.text);
+        match self.model.next_recognition() {
+            Some(RecognitionStep::FromCache { run, text }) => {
+                self.model.rich_mut().recognize_output(run, text);
             }
-            return;
-        }
-        let request = DaemonRequest::Fetch {
-            source: copy.source,
-            first_line: copy.next,
-            max_lines: copy.page(),
-        };
-        let sent = self.requests.as_ref().is_some_and(|sender| sender.try_send(request).is_ok());
-        if !sent {
-            self.recognition = None;
-            self.model.rich_mut().recognition_failed(run);
+            Some(RecognitionStep::Fetch { run, source, size }) => {
+                let request = DaemonRequest::FetchText {
+                    source,
+                    first_line: size.first_line,
+                    end: size.lines,
+                };
+                let sent =
+                    self.requests.as_ref().is_some_and(|sender| sender.try_send(request).is_ok());
+                if sent {
+                    self.recognition = Some((run, source));
+                } else {
+                    self.model.rich_mut().recognize_later(run);
+                }
+            }
+            None => {}
         }
     }
 
-    /// Lines `first..` of `source` arrived: the recognition takes them when they continue it.
-    fn recognition_lines(&mut self, source: OutputSource, first: u64, lines: &[LogicalLine]) {
-        let Some((run, copy)) = self.recognition.as_mut() else { return };
-        if copy.source != source || copy.next != first {
+    /// The whole output of the run being recognized arrived, or could not be fetched.
+    fn recognition_text(&mut self, source: OutputSource, text: Option<String>) {
+        let Some((run, asked)) = self.recognition else { return };
+        if asked != source {
             return;
         }
-        if lines.is_empty() {
-            // Lines removed meanwhile: not the whole output.
-            let run = *run;
-            self.recognition = None;
-            self.model.rich_mut().recognition_failed(run);
-            return;
-        }
-        copy.append(first, lines);
-        self.ask_recognition();
-    }
-
-    fn recognition_failed(&mut self, source: OutputSource, first: u64) {
-        if let Some((run, copy)) = &self.recognition
-            && copy.source == source
-            && copy.next == first
-        {
-            let run = *run;
-            self.recognition = None;
-            self.model.rich_mut().recognition_failed(run);
+        self.recognition = None;
+        match text {
+            Some(text) => self.model.rich_mut().recognize_output(run, text),
+            None => self.model.rich_mut().recognition_failed(run),
         }
     }
 

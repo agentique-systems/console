@@ -48,11 +48,14 @@ use console_domain::document::NewCell;
 use console_domain::ids::{AssetId, CellId, DocumentId, RunId};
 use console_domain::input::InputEvent;
 use console_domain::limits::MAX_ASSET_BYTES;
+use console_domain::output::OutputSource;
 use console_protocol::client::{Reply, SnapshotAssembler, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::{ErrorCode, WireId, pb as common_pb};
 
+use crate::notebook::OutputCopy;
 use crate::rich::image::{HEADER_BYTES, ImageRefusal, check_header};
+use crate::rich::recognize::MAX_RECOGNIZED_BYTES;
 
 use super::link::{
     Connected, DaemonEvent, DaemonIdentity, DaemonRequest, Link, LinkFuture, OutputLines,
@@ -183,9 +186,9 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
                     DaemonRequest::Refresh | DaemonRequest::Workbench { .. } => {
                         workbench_ops.send(request).map_err(drop)
                     }
-                    DaemonRequest::FetchItem(_) | DaemonRequest::FetchImage { .. } => {
-                        rich.send(request).map_err(drop)
-                    }
+                    DaemonRequest::FetchItem(_)
+                    | DaemonRequest::FetchImage { .. }
+                    | DaemonRequest::FetchText { .. } => rich.send(request).map_err(drop),
                     request => {
                         if let Some(event) = perform(&request_client, request)
                             && sink.send_blocking(Ok(event)).is_err()
@@ -480,7 +483,33 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
         DaemonRequest::FetchImage { item, asset, size } => {
             Some(DaemonEvent::Image { item, bytes: fetch_image(client, asset, size) })
         }
+        DaemonRequest::FetchText { source, first_line, end } => {
+            Some(DaemonEvent::Text { source, text: fetch_text(client, source, first_line, end) })
+        }
     }
+}
+
+/// Lines `first..end` of `source` as one text, a page at a time, joined as a copy of the
+/// output joins them; `None` when a page fails or comes back empty, or the text grows past
+/// [`MAX_RECOGNIZED_BYTES`].
+fn fetch_text(client: &Client, source: OutputSource, first: u64, end: u64) -> Option<String> {
+    let mut copy = OutputCopy::new(source, first, end);
+    while !copy.is_done() {
+        let page = match client.fetch_output(source, copy.next, copy.page()) {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::debug!(%error, "an output could not be fetched to recognize it");
+                return None;
+            }
+        };
+        if page.lines.is_empty() || !copy.append(page.first_line, &page.lines) {
+            return None;
+        }
+        if copy.text.len() as u64 > MAX_RECOGNIZED_BYTES {
+            return None;
+        }
+    }
+    (!copy.cut).then_some(copy.text)
 }
 
 /// An image asset, whole: its first part is checked first ([`check_header`]: an image over

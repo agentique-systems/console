@@ -427,6 +427,14 @@ pub enum DaemonEvent {
         /// The asset's bytes (untrusted), or why not.
         bytes: Result<Arc<[u8]>, ImageRefusal>,
     },
+    /// The answer to [`DaemonRequest::FetchText`]: a finished run's whole output as text, or
+    /// `None` when it could not be fetched whole within the bound.
+    Text {
+        /// The stream.
+        source: OutputSource,
+        /// Its text (untrusted output).
+        text: Option<String>,
+    },
 }
 
 /// What the window asks of the daemon (spec §7.3). Every request names its target by ID.
@@ -639,5 +647,17 @@ pub enum DaemonRequest {
         asset: AssetId,
         /// The asset's size, as its descriptor says (at most 100 MB).
         size: u64,
+    },
+    /// Lines `first_line..end` of a finished run's output as one text, fetched in pages and
+    /// joined as a copy joins them, outside the window's line cache, to recognize it (spec
+    /// §9.3); at most [`crate::rich::recognize::MAX_RECOGNIZED_BYTES`]. Answered with
+    /// [`DaemonEvent::Text`].
+    FetchText {
+        /// The stream.
+        source: OutputSource,
+        /// Its first line kept.
+        first_line: u64,
+        /// The end of its lines.
+        end: u64,
     },
 }

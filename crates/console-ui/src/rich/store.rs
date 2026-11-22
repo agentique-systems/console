@@ -616,15 +616,15 @@ impl RichStore {
     /// A request [`Self::frame`] made could not be sent: a later frame asks again.
     pub fn not_sent(&mut self, request: &DaemonRequest) {
         match request {
-            DaemonRequest::FetchItem(item) => {
-                if matches!(self.content.get(item), Some(Content::Asked)) {
-                    self.content.remove(item);
-                }
+            DaemonRequest::FetchItem(item)
+                if matches!(self.content.get(item), Some(Content::Asked)) =>
+            {
+                self.content.remove(item);
             }
-            DaemonRequest::FetchImage { item, .. } => {
-                if self.images.get(item) == Some(&ImageState::Fetching) {
-                    self.images.remove(item);
-                }
+            DaemonRequest::FetchImage { item, .. }
+                if self.images.get(item) == Some(&ImageState::Fetching) =>
+            {
+                self.images.remove(item);
             }
             _ => {}
         }
@@ -872,15 +872,33 @@ impl RichStore {
         self.recognitions.entry(run).or_insert(Recognition::Wanted);
     }
 
-    /// A run whose output is to be fetched and recognized now, if any; it is then busy.
-    pub fn next_recognition(&mut self, may: impl Fn(RunId) -> bool) -> Option<RunId> {
-        let run = self
+    /// The runs whose output is to be recognized, oldest first.
+    #[must_use]
+    pub fn wanted_runs(&self) -> Vec<RunId> {
+        let mut runs: Vec<RunId> = self
             .recognitions
             .iter()
-            .filter(|(run, state)| **state == Recognition::Wanted && may(**run))
+            .filter(|(_, state)| **state == Recognition::Wanted)
             .map(|(run, _)| *run)
-            .min()?;
+            .collect();
+        runs.sort_unstable();
+        runs
+    }
+
+    /// The output of `run` is being fetched or read now: no other is, until it is recognized.
+    pub fn begin_recognition(&mut self, run: RunId) {
         self.recognitions.insert(run, Recognition::Busy);
+    }
+
+    /// The output of `run` is to be recognized later after all (its fetch could not be sent).
+    pub fn recognize_later(&mut self, run: RunId) {
+        self.recognitions.insert(run, Recognition::Wanted);
+    }
+
+    /// The oldest run wanted for which `may` holds, now busy ([`Self::begin_recognition`]).
+    pub fn next_recognition(&mut self, may: impl Fn(RunId) -> bool) -> Option<RunId> {
+        let run = self.wanted_runs().into_iter().find(|run| may(*run))?;
+        self.begin_recognition(run);
         Some(run)
     }
 

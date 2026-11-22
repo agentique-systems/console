@@ -39,7 +39,7 @@ pub use find::{
 };
 pub use model::{
     CellView, FrameCell, Geometry, LiveScreen, MAX_FETCH_RETRIES, MatchPlace, NotebookModel,
-    PaneFrame, REVEAL_CONTEXT_ROWS, UNITS_PER_PX, px_of, units,
+    PaneFrame, REVEAL_CONTEXT_ROWS, RecognitionStep, UNITS_PER_PX, px_of, units,
 };
 pub use pane::{
     DRAFT_SAVE_DELAY, FETCH_RETRY_DELAY, NotebookPane, PaneAction, PaneChrome, PaneEvent, PaneText,

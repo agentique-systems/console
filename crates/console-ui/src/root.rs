@@ -593,6 +593,10 @@ impl RootView {
                 let event = DaemonEvent::Image { item, bytes };
                 self.hand_to_panes(|pane| pane.model().has_item(item), &event, window, cx);
             }
+            DaemonEvent::Text { source, text } => {
+                let event = DaemonEvent::Text { source, text };
+                self.hand_to_panes(|pane| pane.model().has_source(source), &event, window, cx);
+            }
             event @ (DaemonEvent::Completions { id, .. }
             | DaemonEvent::History { id, .. }
             | DaemonEvent::SearchResults { id, .. }

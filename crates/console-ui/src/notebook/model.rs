@@ -64,7 +64,7 @@ use console_domain::workspace::ScrollAnchor as PaneAnchor;
 
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
 use crate::markdown::{self, Rendered};
-use crate::rich::recognize::may_recognize;
+use crate::rich::recognize::{MAX_RECOGNIZED_BYTES, may_recognize, worth_fetching};
 use crate::rich::store::{Block, RichLayout, RichStore};
 use crate::terminal::used_rows;
 
@@ -103,6 +103,27 @@ pub struct MatchPlace {
     pub bytes: Range<usize>,
     /// The text of its segment from a little before it (untrusted output).
     pub excerpt: String,
+}
+
+/// The next step towards recognizing a finished run's output ([`NotebookModel::next_recognition`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecognitionStep {
+    /// The pane holds the whole output: here is its text.
+    FromCache {
+        /// The run.
+        run: RunId,
+        /// Its output.
+        text: String,
+    },
+    /// Fetch the whole output, outside the line cache (`DaemonRequest::FetchText`).
+    Fetch {
+        /// The run.
+        run: RunId,
+        /// Its stream.
+        source: OutputSource,
+        /// Its size.
+        size: OutputSize,
+    },
 }
 
 /// A stream whose last fetch failed or came back empty (spec §7.4 kind 2).
@@ -496,7 +517,8 @@ impl NotebookModel {
             | DaemonEvent::Answered { .. }
             | DaemonEvent::PaneDraft { .. }
             | DaemonEvent::Clipboard(_)
-            | DaemonEvent::ClipboardSettled(_) => {}
+            | DaemonEvent::ClipboardSettled(_)
+            | DaemonEvent::Text { .. } => {}
             DaemonEvent::Failed { request, error } => {
                 // The daemon's messages carry no terminal output and no command text
                 // (`docs/protocols/client.md` "Errors"); still, debug level only.
@@ -1128,20 +1150,67 @@ impl NotebookModel {
         self.recognizable_run(cell).is_some_and(|run| self.rich.shows_alternative(run))
     }
 
-    /// The next run whose whole output to fetch and recognize, with its stream and size: one
-    /// that is still finished and within the bound (spec §9.3). The caller fetches the lines
-    /// and hands the text to the store ([`RichStore::recognize_output`]).
-    pub fn next_recognition(&mut self) -> Option<(RunId, OutputSource, OutputSize)> {
+    /// The next step towards recognizing a finished run's whole output (spec §9.3), one run at
+    /// a time: its text from the lines the pane holds, when it holds them all; else, when its
+    /// first line could begin one of the formats ([`worth_fetching`]), its stream to fetch
+    /// whole. A run whose lines the pane is fetching waits for them; one whose first line
+    /// begins none of the formats is plain output. The caller hands the text to the store
+    /// ([`RichStore::recognize_output`]).
+    pub fn next_recognition(&mut self) -> Option<RecognitionStep> {
         if self.rich.recognizing() {
             return None;
         }
-        let document = self.view.document()?;
-        let eligible = |run: RunId| {
-            document.run(run).is_some_and(|found| may_recognize(found.is_finished(), &found.output))
-        };
-        let run = self.rich.next_recognition(eligible)?;
-        let found = document.run(run)?;
-        Some((run, OutputSource::Run(run), found.output))
+        for run in self.rich.wanted_runs() {
+            let Some(found) = self.view.document().and_then(|d| d.run(run)) else { continue };
+            let (finished, size) = (found.is_finished(), found.output);
+            let source = OutputSource::Run(run);
+            if !may_recognize(finished, &size) {
+                self.rich.recognition_failed(run);
+                continue;
+            }
+            if self.view.in_flight(source) || self.failed.contains_key(&source) {
+                continue;
+            }
+            if let Some(text) = self.cached_text(source, size) {
+                self.rich.begin_recognition(run);
+                return Some(RecognitionStep::FromCache { run, text });
+            }
+            let promising = match self.view.cache().peek(source, size.first_line) {
+                // Its first line is not here yet.
+                None => continue,
+                Some(first) => worth_fetching(first.text.text()),
+            };
+            if promising {
+                self.rich.begin_recognition(run);
+                return Some(RecognitionStep::Fetch { run, source, size });
+            }
+            self.rich.recognition_failed(run);
+        }
+        None
+    }
+
+    /// The whole text of lines `size.first_line..size.lines` of `source`, when the pane holds
+    /// every one of them: segments that continue are joined, markers left out (as a copy of
+    /// the output is). `None` past [`MAX_RECOGNIZED_BYTES`].
+    fn cached_text(&self, source: OutputSource, size: OutputSize) -> Option<String> {
+        let cache = self.view.cache();
+        let mut text = String::new();
+        let mut continues = false;
+        for index in size.first_line..size.lines {
+            let line = cache.peek(source, index)?;
+            if line.is_marker() {
+                continue;
+            }
+            if !text.is_empty() && !continues {
+                text.push('\n');
+            }
+            text.push_str(line.text.text());
+            continues = line.continues;
+            if text.len() as u64 > MAX_RECOGNIZED_BYTES {
+                return None;
+            }
+        }
+        Some(text)
     }
 
     /// Forgets what the store holds of items the document no longer has.

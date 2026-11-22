@@ -1047,12 +1047,16 @@ fn a_finished_csv_output_offers_its_table_view() {
     assert_eq!(model.next_recognition(), None, "a run in progress is not looked at");
     model.apply(DaemonEvent::Delta(daemon.finish(run, RunStatus::Succeeded)));
     model.frame(0);
-    let (asked, source, size) = model.next_recognition().expect("the finished run");
-    assert_eq!((asked, source, size.lines), (run, OutputSource::Run(run), 3));
+    assert_eq!(model.next_recognition(), None, "it waits for the lines the pane is fetching");
+    model.apply(csv_lines(run, &["name,duration_ms", "parse,12.4", "render,8.1"]));
+    let text = "name,duration_ms\nparse,12.4\nrender,8.1".to_owned();
+    assert_eq!(
+        model.next_recognition(),
+        Some(RecognitionStep::FromCache { run, text }),
+        "the whole output is in the pane: no fetch"
+    );
     assert_eq!(model.next_recognition(), None, "one at a time");
-    model.rich_mut().recognize_output(run, "name,duration_ms\nparse,12.4\nrender,8.1".into());
     rich_work(&mut model);
-    model.apply(lines(OutputSource::Run(run), 0, 3));
     let frame = model.frame(0);
     let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
     assert_eq!(shown.height, CHROME + ROW + 3 * ROW + ROW, "the output, then the switch");
@@ -1067,4 +1071,54 @@ fn a_finished_csv_output_offers_its_table_view() {
 
     assert!(model.reveal(cell, OutputSource::Run(run), 1));
     assert!(!model.shows_rendered_view(cell), "find shows the output again");
+}
+
+/// `lines` as the first lines of `run`'s output, as a fetch returns them.
+fn csv_lines(run: RunId, texts: &[&str]) -> DaemonEvent {
+    DaemonEvent::Lines(OutputLines {
+        source: OutputSource::Run(run),
+        first_line: 0,
+        lines: texts.iter().map(|text| line(text)).collect(),
+        size: OutputSize::default(),
+    })
+}
+
+/// Spec §9.3, §10.3: output the pane has not loaded whole is fetched whole, outside the line
+/// cache, only when its first line could begin one of the formats; plain output is not.
+#[test]
+fn unloaded_output_is_fetched_only_when_its_first_line_is_promising() {
+    for (first, fetched) in [("a,b", true), ("0 hay", false)] {
+        let mut daemon = Daemon::new();
+        let (_, run, _) = daemon.submit("cat big.log");
+        let mut model = connected(&daemon);
+        model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+        model.apply(DaemonEvent::Delta(daemon.grow(run, 3_000)));
+        model.apply(DaemonEvent::Delta(daemon.finish(run, RunStatus::Succeeded)));
+        // Collapsed (spec §3.4): the pane fetches its head and its tail only.
+        for _ in 0..4 {
+            let requests = model.frame(0).requests;
+            for (source, first_line, max_lines) in fetches(&requests) {
+                let texts: Vec<String> = (first_line..first_line + u64::from(max_lines))
+                    .map(|n| if n == 0 { first.to_owned() } else { "1,2".to_owned() })
+                    .collect();
+                model.apply(DaemonEvent::Lines(OutputLines {
+                    source,
+                    first_line,
+                    lines: texts.iter().map(|text| line(text)).collect(),
+                    size: OutputSize::default(),
+                }));
+            }
+        }
+        let step = model.next_recognition();
+        if fetched {
+            let Some(RecognitionStep::Fetch { run: asked, source, size }) = step else {
+                panic!("a fetch: {step:?}")
+            };
+            assert_eq!((asked, source, size.lines), (run, OutputSource::Run(run), 3_000));
+        } else {
+            assert_eq!(step, None, "plain output");
+            assert_eq!(model.rich().recognized(run), None);
+            assert_eq!(model.next_recognition(), None, "and never looked at again");
+        }
+    }
 }

@@ -811,6 +811,23 @@ fn item_rows_add_to_the_height_below_the_extra_rows() {
 }
 
 #[test]
+fn lines_asked_by_a_frame_are_in_flight_until_they_arrive_or_fail() {
+    let mut world = World::standard();
+    let (_, run) = world.command();
+    world.grow(run, 3, 10);
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), true);
+    assert!(!world.view.in_flight(source(run)));
+    let frame = world.view.frame(viewport, 0).unwrap();
+    assert_eq!(frame.fetch.len(), 1);
+    assert!(world.view.in_flight(source(run)));
+    world.view.fetch_failed(source(run), 0);
+    assert!(!world.view.in_flight(source(run)));
+    world.view.frame(viewport, 0).unwrap();
+    world.view.receive_lines(source(run), 0, numbered(0..3));
+    assert!(!world.view.in_flight(source(run)));
+}
+
+#[test]
 fn settings_of_deleted_cells_are_dropped() {
     let mut world = World::standard();
     let (cell, run) = world.command();

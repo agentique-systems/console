@@ -3,7 +3,10 @@
 //! "view as table" or "view as Markdown". GPUI-free.
 //!
 //! * **Only whole, finished output** ([`may_recognize`]): a run still running, output of which
-//!   retention removed lines, and output over the bound are never looked at.
+//!   retention removed lines, and output over the bound are never looked at. Output the window
+//!   holds whole (its lines are in the pane's cache) is recognized from there; output it has not
+//!   loaded is fetched whole, outside the line cache, only when its first line could begin one
+//!   of the formats ([`worth_fetching`]).
 //! * **Local and presentation-only.** The window reads the output it fetched; the daemon's
 //!   output is not changed, and the plain output stays the default view. [`recognize`] runs off
 //!   the window's thread.
@@ -99,6 +102,17 @@ impl Recognized {
 #[must_use]
 pub fn may_recognize(finished: bool, size: &OutputSize) -> bool {
     finished && size.first_line == 0 && size.lines > 0 && size.bytes <= MAX_RECOGNIZED_BYTES
+}
+
+/// Whether output whose first line is `first` may be one of the formats: output the window has
+/// not loaded whole is fetched to be recognized only then, so that plain output of megabytes is
+/// not read for nothing (spec §10.3). Output the window holds whole is always looked at.
+#[must_use]
+pub fn worth_fetching(first: &str) -> bool {
+    let first = first.trim_start();
+    first.starts_with(['{', '[', '#', '|', '`', '>', '-', '*'])
+        || first.contains([',', '\t'])
+        || first.contains("](")
 }
 
 /// What `text`, a run's whole output, is (module documentation); `None` for plain text and for
@@ -267,6 +281,16 @@ mod tests {
         assert!(!may_recognize(true, &size(3, MAX_RECOGNIZED_BYTES + 1, 0)), "over 10 MB");
         assert!(!may_recognize(true, &size(3, 100, 1)), "lines removed");
         assert!(!may_recognize(true, &size(0, 0, 0)), "no output");
+    }
+
+    #[test]
+    fn only_a_promising_first_line_makes_output_worth_fetching() {
+        for first in ["[", "  {", "name,ms", "a\tb", "# Title", "| a | b |", "```", "see [x](y)"] {
+            assert!(worth_fetching(first), "{first:?}");
+        }
+        for first in ["0 hay", "Directory: C:\\src", "", "hello world"] {
+            assert!(!worth_fetching(first), "{first:?}");
+        }
     }
 
     #[test]

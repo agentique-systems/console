@@ -724,6 +724,13 @@ impl DocumentView {
         true
     }
 
+    /// Whether lines of `source` are being fetched for the view (asked by a frame, not yet
+    /// received or failed).
+    #[must_use]
+    pub fn in_flight(&self, source: OutputSource) -> bool {
+        self.inflight.get(&source).is_some_and(|ranges| !ranges.is_empty())
+    }
+
     /// A `fetch_output` request failed or was dropped: ask again in a later frame.
     pub fn fetch_failed(&mut self, source: OutputSource, first_line: u64) {
         let chunk = first_line..first_line.saturating_add(u64::from(self.config.max_fetch_lines));
