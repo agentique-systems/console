@@ -47,7 +47,7 @@
 //! [`PastePart`]: console_domain::input::PastePart
 
 mod capture;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod hid;
 mod mouse;
 mod native;

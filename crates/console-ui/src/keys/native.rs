@@ -9,8 +9,14 @@
 //! character with Shift comes from the layout (`ToUnicodeEx` with Shift alone, which leaves
 //! dead-key state alone): C-2.2. No message hook is installed.
 //!
-//! **Elsewhere** (M3, M4): GPUI's modifier booleans (the left bit for each), the key from
-//! GPUI's name, no physical key, no virtual key, no shifted character.
+//! **Linux:** the key event GPUI is dispatching comes from the patched `gpui_linux`
+//! (`current_key_message()`: the evdev code of the physical key, and the modifier keys held by
+//! side, AltGr among them); GPUI's modifier booleans say which modifiers are down, the keys
+//! held say which side ([`sided`]). The key from GPUI's name; no virtual key, no shifted
+//! character.
+//!
+//! **Elsewhere** (M4): GPUI's modifier booleans (the left bit for each), the key from GPUI's
+//! name, no physical key, no virtual key, no shifted character.
 
 use console_domain::input::{Key, Modifiers, NamedKey};
 use gpui::{Bounds, Pixels, Window};
@@ -104,6 +110,47 @@ fn single_char(gpui_key: &str) -> Option<Key> {
         _ => c,
     };
     (!c.is_control()).then_some(Key::Char(c))
+}
+
+/// The modifier keys a platform saw held, `[left, right]` for each (Linux).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
+struct Held {
+    shift: [bool; 2],
+    control: [bool; 2],
+    alt: [bool; 2],
+    super_key: [bool; 2],
+    alt_graph: bool,
+}
+
+/// GPUI's modifiers with their sides. GPUI's booleans say whether a modifier is down (they come
+/// from the display server's state, so they are right even about a key pressed before the
+/// window had the keyboard); `held` says which side. A modifier down without a key seen held is
+/// the left one; a key seen held whose modifier GPUI does not report is left out. AltGr is not
+/// one of GPUI's modifiers: it is down when its key is held.
+#[cfg_attr(windows, allow(dead_code))]
+fn sided(gpui_modifiers: &gpui::Modifiers, held: Held) -> Modifiers {
+    let mut modifiers = Modifiers::empty();
+    for (down, [left, right], left_bit, right_bit) in [
+        (gpui_modifiers.shift, held.shift, Modifiers::SHIFT_LEFT, Modifiers::SHIFT_RIGHT),
+        (gpui_modifiers.control, held.control, Modifiers::CTRL_LEFT, Modifiers::CTRL_RIGHT),
+        (gpui_modifiers.alt, held.alt, Modifiers::ALT_LEFT, Modifiers::ALT_RIGHT),
+        (gpui_modifiers.platform, held.super_key, Modifiers::SUPER_LEFT, Modifiers::SUPER_RIGHT),
+    ] {
+        if !down {
+            continue;
+        }
+        if left || !right {
+            modifiers = modifiers | left_bit;
+        }
+        if right {
+            modifiers = modifiers | right_bit;
+        }
+    }
+    if held.alt_graph {
+        modifiers = modifiers | Modifiers::ALT_GRAPH;
+    }
+    modifiers
 }
 
 /// A press id from the key alone, for platforms without a physical key.
@@ -321,12 +368,67 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use console_domain::input::Modifiers;
+    use gpui::{Bounds, Pixels};
+    use gpui_linux::{
+        HELD_ALT_GRAPH, HELD_ALT_LEFT, HELD_ALT_RIGHT, HELD_CONTROL_LEFT, HELD_CONTROL_RIGHT,
+        HELD_SHIFT_LEFT, HELD_SHIFT_RIGHT, HELD_SUPER_LEFT, HELD_SUPER_RIGHT, current_key_message,
+    };
+
+    use super::super::hid;
+    use super::{Held, KeyInfo, hashed, named, sided, single_char};
+
+    pub(super) fn key_info(
+        gpui_key: &str,
+        gpui_modifiers: &gpui::Modifiers,
+        up: bool,
+    ) -> Option<KeyInfo> {
+        let key = named(gpui_key).or_else(|| single_char(gpui_key))?;
+        // The key event being dispatched (patched `gpui_linux`); none for a keystroke GPUI
+        // replays on its own.
+        let message = current_key_message().filter(|message| message.key_up == up);
+        let (physical, id) = match message {
+            Some(message) => (hid::evdev_usage(message.evdev), u64::from(message.evdev)),
+            None => (None, hashed(key)),
+        };
+        let held = message.map_or_else(Held::default, |message| held(message.held));
+        Some(KeyInfo {
+            key,
+            modifiers: sided(gpui_modifiers, held),
+            physical,
+            id,
+            shifted: None,
+            windows_vk: None,
+        })
+    }
+
+    /// The modifier keys of the patch's bits.
+    fn held(bits: u16) -> Held {
+        let has = |bit: u16| bits & bit != 0;
+        Held {
+            shift: [has(HELD_SHIFT_LEFT), has(HELD_SHIFT_RIGHT)],
+            control: [has(HELD_CONTROL_LEFT), has(HELD_CONTROL_RIGHT)],
+            alt: [has(HELD_ALT_LEFT), has(HELD_ALT_RIGHT)],
+            super_key: [has(HELD_SUPER_LEFT), has(HELD_SUPER_RIGHT)],
+            alt_graph: has(HELD_ALT_GRAPH),
+        }
+    }
+
+    pub(super) fn modifiers(gpui_modifiers: &gpui::Modifiers) -> Modifiers {
+        sided(gpui_modifiers, Held::default())
+    }
+
+    pub(super) fn place_system_caret(_caret: Bounds<Pixels>, _scale: f32) {}
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use console_domain::input::Modifiers;
     use gpui::{Bounds, Pixels};
 
-    use super::{KeyInfo, hashed, named, single_char};
+    use super::{Held, KeyInfo, hashed, named, sided, single_char};
 
     pub(super) fn key_info(
         gpui_key: &str,
@@ -345,18 +447,7 @@ mod imp {
     }
 
     pub(super) fn modifiers(gpui_modifiers: &gpui::Modifiers) -> Modifiers {
-        let mut modifiers = Modifiers::empty();
-        for (set, bit) in [
-            (gpui_modifiers.shift, Modifiers::SHIFT_LEFT),
-            (gpui_modifiers.control, Modifiers::CTRL_LEFT),
-            (gpui_modifiers.alt, Modifiers::ALT_LEFT),
-            (gpui_modifiers.platform, Modifiers::SUPER_LEFT),
-        ] {
-            if set {
-                modifiers = modifiers | bit;
-            }
-        }
-        modifiers
+        sided(gpui_modifiers, Held::default())
     }
 
     pub(super) fn place_system_caret(_caret: Bounds<Pixels>, _scale: f32) {}
@@ -381,6 +472,38 @@ mod tests {
         assert_eq!(single_char("ö"), Some(Key::Char('ö')));
         assert_eq!(single_char("ab"), None);
         assert_eq!(single_char("\u{1b}"), None);
+    }
+
+    #[test]
+    fn modifier_sides_come_from_the_keys_held_and_gpui_says_which_are_down() {
+        let gpui = |shift: bool, control: bool, alt: bool| gpui::Modifiers {
+            shift,
+            control,
+            alt,
+            ..gpui::Modifiers::default()
+        };
+        // Nothing seen held: the left side.
+        assert_eq!(sided(&gpui(false, true, false), Held::default()), Modifiers::CTRL_LEFT);
+        // Right Control held.
+        let right_control = Held { control: [false, true], ..Held::default() };
+        assert_eq!(sided(&gpui(false, true, false), right_control), Modifiers::CTRL_RIGHT);
+        // Both Shifts.
+        let both = Held { shift: [true, true], ..Held::default() };
+        assert_eq!(
+            sided(&gpui(true, false, false), both),
+            Modifiers::SHIFT_LEFT | Modifiers::SHIFT_RIGHT
+        );
+        // A key seen held whose modifier is not down (missed release) is left out.
+        assert_eq!(sided(&gpui(false, false, false), right_control), Modifiers::empty());
+        // AltGr with Shift (Shift+AltGr+a on Polish: Ą).
+        let altgr = Held { shift: [true, false], alt_graph: true, ..Held::default() };
+        assert_eq!(
+            sided(&gpui(true, false, false), altgr),
+            Modifiers::SHIFT_LEFT | Modifiers::ALT_GRAPH
+        );
+        // Right Alt as Alt (a layout without AltGr).
+        let right_alt = Held { alt: [false, true], ..Held::default() };
+        assert_eq!(sided(&gpui(false, false, true), right_alt), Modifiers::ALT_RIGHT);
     }
 
     #[test]

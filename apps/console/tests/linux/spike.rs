@@ -8,7 +8,11 @@
 //!   Polish and Swedish X layouts, in the editor and in a live cell (`read` in bash, then the
 //!   line it got).
 //! * **modifiers**: a right-side modifier works as its left twin in a live cell (Right Ctrl+C
-//!   interrupts); which side it was is not reported (GPUI's modifiers on Linux are booleans).
+//!   interrupts).
+//! * **modifier-sides**: which side, AltGr, and the physical key reach a program (the patched
+//!   `gpui_linux`): a program in the live cell asks for win32-input-mode, whose key records
+//!   carry the scan code and the modifier keys by side; Right and Left Ctrl+A, and AltGr+Q on
+//!   the German layout (`@`, on the Q key).
 //! * **clipboard**, **primary**: CLIPBOARD copy and paste with another application; PRIMARY
 //!   takes the editor's selection, and a middle click pastes PRIMARY in the editor and in a live
 //!   cell (spec §8.4).
@@ -32,6 +36,7 @@ pub(crate) fn run(d: &mut Driver) -> usize {
     layouts(d);
     d.desktop.layout("us", None);
     modifiers(d);
+    sides(d);
     clipboard(d);
     primary(d);
     announcements(d);
@@ -237,6 +242,99 @@ fn modifiers(d: &mut Driver) {
     let typed = editor(d);
     d.check(case, "Right and Left Shift both type capitals", typed == "AB", &typed);
     clear_editor(d);
+}
+
+/// A program that asks for win32-input-mode, as ConPTY's console host does, so that every key
+/// reaches it as a `KEY_EVENT_RECORD` (`ESC [ vk ; scan ; char ; down ; state ; repeat _`); it
+/// prints the records it read once an x arrives, as a record or as text.
+const W32_KEYS: &str = r#"import os, select, sys, termios, time, tty
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+os.write(1, b"\x1b[?9001h")
+time.sleep(0.3)
+os.write(1, b"w32-ready\r\n")
+data = b""
+end = time.time() + 60
+while time.time() < end and b";120;1;" not in data and b"x" not in data:
+    if select.select([fd], [], [], 0.5)[0]:
+        data += os.read(fd, 4096)
+os.write(1, b"\x1b[?9001l")
+termios.tcsetattr(fd, termios.TCSADRAIN, old)
+for record in data.split(b"\x1b["):
+    if record.endswith(b"_"):
+        print("w32:" + record[:-1].decode())
+"#;
+
+/// `dwControlKeyState` bits.
+const RIGHT_ALT_PRESSED: u32 = 0x1;
+const RIGHT_CTRL_PRESSED: u32 = 0x4;
+const LEFT_CTRL_PRESSED: u32 = 0x8;
+
+fn sides(d: &mut Driver) {
+    let case = "modifier-sides";
+    let script = d.setup.data_dir.join("w32keys.py");
+    if let Err(error) = std::fs::write(&script, W32_KEYS) {
+        d.check(case, "the probe program is written", false, error.to_string());
+        return;
+    }
+    focus_editor(d);
+    clear_editor(d);
+    let command = format!("python3 '{}'", script.display());
+    d.type_text(&command);
+    d.keys("Return");
+    let ready = wait_until(20, || d.live_text(None).is_some_and(|t| t.contains("w32-ready")))
+        && wait_until(10, || !d.editor_focused(None));
+    d.check(case, "a program in the live cell asks for win32-input-mode", ready, d.focused_id());
+    if !ready {
+        d.shot("i-modifier-sides-failed");
+        return;
+    }
+    d.desktop.hold(&["Control_R", "a"]);
+    d.desktop.hold(&["Control_L", "a"]);
+    d.desktop.layout("de", None);
+    pause(800);
+    d.desktop.hold(&["ISO_Level3_Shift", "q"]);
+    d.desktop.layout("us", None);
+    pause(500);
+    d.keys("x");
+    let header = wait_for(20, || d.header_of(None, &command).filter(|h| !h.busy()));
+    let got = header.as_ref().and_then(|h| d.output_of(None, &h.cell)).unwrap_or_default();
+    // vk, scan, char, down, state, repeat.
+    let records: Vec<Vec<u32>> = got
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("w32:"))
+        .map(|record| record.split(';').filter_map(|field| field.parse().ok()).collect())
+        .filter(|fields: &Vec<u32>| fields.len() == 6)
+        .collect();
+    let control = RIGHT_CTRL_PRESSED | LEFT_CTRL_PRESSED;
+    let pressed = |scan: u32, state: u32, mask: u32| {
+        records.iter().any(|r| r[1] == scan && r[3] == 1 && r[4] & mask == state)
+    };
+    let detail = format!("{} records: {got}", records.len());
+    d.check(
+        case,
+        "Right Ctrl+A reaches the program as right Control (A's scan code 30)",
+        pressed(30, RIGHT_CTRL_PRESSED, control),
+        &detail,
+    );
+    d.check(
+        case,
+        "Left Ctrl+A reaches the program as left Control",
+        pressed(30, LEFT_CTRL_PRESSED, control),
+        &detail,
+    );
+    let altgr = LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED;
+    let at = records
+        .iter()
+        .any(|r| r[1] == 16 && r[2] == u32::from(b'@') && r[3] == 1 && r[4] & altgr == altgr);
+    d.check(
+        case,
+        "AltGr+Q on the German layout reaches the program as @ with AltGr on the Q key (scan \
+         code 16)",
+        at,
+        &detail,
+    );
 }
 
 fn selection(name: &str) -> String {
