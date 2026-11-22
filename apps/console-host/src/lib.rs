@@ -50,6 +50,10 @@
 //! task for the daemon connection, and one task for a new connection until it has answered
 //! `hello`. Nothing polls: with an idle kernel and no daemon traffic every thread sleeps (spec
 //! §1.5 M-09). Timers run on a monotonic clock; the wall clock only stamps events (spec §5.3).
+//!
+//! **CROP.** The kernel session's CROP endpoint ([`crop`], spec §9.1, ADR-115) runs on a thread
+//! of its own, apart from the pseudoterminal path; the loop hands what it accepted to the engine
+//! while the engine takes it, and closes the endpoint when the session ends.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
