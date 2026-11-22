@@ -115,6 +115,17 @@ pub enum RecognitionStep {
         /// Its output.
         text: String,
     },
+    /// Fetch the output's first line (into the line cache): whether the rest is worth fetching
+    /// depends on it. The run is asked for again once the line is here
+    /// ([`RichStore::recognize_later`]).
+    FirstLine {
+        /// The run.
+        run: RunId,
+        /// Its stream.
+        source: OutputSource,
+        /// Its first line kept.
+        line: u64,
+    },
     /// Fetch the whole output, outside the line cache (`DaemonRequest::FetchText`).
     Fetch {
         /// The run.
@@ -1176,9 +1187,13 @@ impl NotebookModel {
                 return Some(RecognitionStep::FromCache { run, text });
             }
             let promising = match self.view.cache().peek(source, size.first_line) {
-                // Its first line is not here yet.
-                None => continue,
                 Some(first) => worth_fetching(first.text.text()),
+                // Its first line is not here (its cell shows its end): that line first.
+                None => {
+                    self.rich.begin_recognition(run);
+                    let line = size.first_line;
+                    return Some(RecognitionStep::FirstLine { run, source, line });
+                }
             };
             if promising {
                 self.rich.begin_recognition(run);

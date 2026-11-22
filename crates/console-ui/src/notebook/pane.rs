@@ -524,8 +524,9 @@ pub struct NotebookPane {
     table_focus: HashMap<TableKey, FocusHandle>,
     /// Error items announced already (spec §8.5: once).
     announced: HashSet<ItemId>,
-    /// The finished run whose whole output is being fetched to recognize it (spec §9.3).
-    recognition: Option<(RunId, OutputSource)>,
+    /// The finished run whose output is being fetched to recognize it (spec §9.3): its first
+    /// line (`Some(line)`), or its whole text (`None`).
+    recognition: Option<(RunId, OutputSource, Option<u64>)>,
     /// The search of the items' fallback texts of the open find, by its generation.
     item_find: Option<(u32, ItemSearch)>,
     /// The find's current match when it is in an item's fallback text.
@@ -942,12 +943,16 @@ impl NotebookPane {
             DaemonEvent::Lines(lines) => {
                 self.copy_lines(lines.source, lines.first_line, &lines.lines, cx);
                 self.compare_lines(lines.source, lines.first_line, &lines.lines, cx);
+                let (source, first, arrived) =
+                    (lines.source, lines.first_line, !lines.lines.is_empty());
                 let requests = self.model.apply(DaemonEvent::Lines(lines));
                 self.send(requests);
+                self.recognition_line(source, first, arrived);
             }
             DaemonEvent::Failed { request: RequestKind::Fetch { source, first_line }, error } => {
                 self.copy_failed(source, first_line, cx);
                 self.compare_failed(source, first_line, cx);
+                self.recognition_line(source, first_line, false);
                 let request = RequestKind::Fetch { source, first_line };
                 let requests = self.model.apply(DaemonEvent::Failed { request, error });
                 self.send(requests);
@@ -1488,27 +1493,55 @@ impl NotebookPane {
             Some(RecognitionStep::FromCache { run, text }) => {
                 self.model.rich_mut().recognize_output(run, text);
             }
+            Some(RecognitionStep::FirstLine { run, source, line }) => {
+                let request = DaemonRequest::Fetch { source, first_line: line, max_lines: 1 };
+                self.ask_recognition(run, source, Some(line), request);
+            }
             Some(RecognitionStep::Fetch { run, source, size }) => {
                 let request = DaemonRequest::FetchText {
                     source,
                     first_line: size.first_line,
                     end: size.lines,
                 };
-                let sent =
-                    self.requests.as_ref().is_some_and(|sender| sender.try_send(request).is_ok());
-                if sent {
-                    self.recognition = Some((run, source));
-                } else {
-                    self.model.rich_mut().recognize_later(run);
-                }
+                self.ask_recognition(run, source, None, request);
             }
             None => {}
         }
     }
 
+    fn ask_recognition(
+        &mut self,
+        run: RunId,
+        source: OutputSource,
+        line: Option<u64>,
+        request: DaemonRequest,
+    ) {
+        let sent = self.requests.as_ref().is_some_and(|sender| sender.try_send(request).is_ok());
+        if sent {
+            self.recognition = Some((run, source, line));
+        } else {
+            self.model.rich_mut().recognize_later(run);
+        }
+    }
+
+    /// Lines of `source` from `first` arrived or failed: the first line a recognition asked
+    /// for is here (the run is looked at again), or will not come (it is not recognized).
+    fn recognition_line(&mut self, source: OutputSource, first: u64, arrived: bool) {
+        let Some((run, asked, Some(line))) = self.recognition else { return };
+        if asked != source || line != first {
+            return;
+        }
+        self.recognition = None;
+        if arrived {
+            self.model.rich_mut().recognize_later(run);
+        } else {
+            self.model.rich_mut().recognition_failed(run);
+        }
+    }
+
     /// The whole output of the run being recognized arrived, or could not be fetched.
     fn recognition_text(&mut self, source: OutputSource, text: Option<String>) {
-        let Some((run, asked)) = self.recognition else { return };
+        let Some((run, asked, None)) = self.recognition else { return };
         if asked != source {
             return;
         }

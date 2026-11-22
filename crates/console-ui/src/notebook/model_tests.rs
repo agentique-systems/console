@@ -1052,10 +1052,11 @@ fn a_finished_csv_output_offers_its_table_view() {
     let text = "name,duration_ms\nparse,12.4\nrender,8.1".to_owned();
     assert_eq!(
         model.next_recognition(),
-        Some(RecognitionStep::FromCache { run, text }),
+        Some(RecognitionStep::FromCache { run, text: text.clone() }),
         "the whole output is in the pane: no fetch"
     );
     assert_eq!(model.next_recognition(), None, "one at a time");
+    model.rich_mut().recognize_output(run, text);
     rich_work(&mut model);
     let frame = model.frame(0);
     let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
@@ -1109,6 +1110,15 @@ fn unloaded_output_is_fetched_only_when_its_first_line_is_promising() {
                 }));
             }
         }
+        // The pane shows the end of the output: its first line is asked for first.
+        let step = model.next_recognition();
+        assert_eq!(
+            step,
+            Some(RecognitionStep::FirstLine { run, source: OutputSource::Run(run), line: 0 })
+        );
+        assert_eq!(model.next_recognition(), None, "one at a time");
+        model.apply(csv_lines(run, &[first]));
+        model.rich_mut().recognize_later(run);
         let step = model.next_recognition();
         if fetched {
             let Some(RecognitionStep::Fetch { run: asked, source, size }) = step else {
