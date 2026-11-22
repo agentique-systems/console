@@ -559,6 +559,7 @@ fn assert_one_commit_before_every_effect(plan: &Plan) {
             Step::Append { .. } => "append",
             Step::Write { .. } => "write",
             Step::Read(_) => "read",
+            Step::AssetPart { .. } | Step::AssetDrop(_) => "asset",
         })
         .collect();
     assert!(matches!(kinds[..], ["commit"] | ["commit", "effects"]), "{kinds:?}");

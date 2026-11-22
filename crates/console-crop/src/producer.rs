@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 
 use crate::wire::{
     Answer, AssetDeclaration, FrameKind, HEADER_LEN, Header, MAX_ANSWER_BYTES, MAX_DATA_BYTES,
-    Request, frame,
+    Request, frame, token_line,
 };
 
 /// Why a submission did not go through.
@@ -15,8 +15,9 @@ pub enum ProducerError {
     /// The connection failed.
     #[error("the CROP endpoint could not be reached: {0}")]
     Io(#[from] io::Error),
-    /// The endpoint refused the token.
-    #[error("the CROP endpoint refused the token")]
+    /// The endpoint closed the connection before it accepted it: a wrong token, or no room for
+    /// another connection.
+    #[error("the CROP endpoint did not accept the connection")]
     Refused,
     /// The session takes no CROP now.
     #[error("the session takes no rich output now")]
@@ -38,20 +39,28 @@ pub struct Taken {
     pub error: Option<String>,
 }
 
-/// A connection that has said hello.
+/// A connection whose token the endpoint accepted.
 #[derive(Debug)]
 pub struct Producer<S: Read + Write> {
     stream: S,
 }
 
 impl<S: Read + Write> Producer<S> {
-    /// Says hello over `stream` with `token` (the value of [`crate::TOKEN_VARIABLE`]).
+    /// Presents `token` (the value of [`crate::TOKEN_VARIABLE`]) over `stream`
+    /// ([`crate::wire::token_line`]) and waits until the endpoint accepts it. A connection that
+    /// ends first was refused.
     pub fn start(stream: S, token: &str) -> Result<Producer<S>, ProducerError> {
         let mut producer = Producer { stream };
-        producer.send(FrameKind::Json, &Request::Hello { token: token.to_owned() }.to_json())?;
-        match producer.answer()? {
-            Answer::Ready => Ok(producer),
-            other => Err(refusal(other)),
+        let presented =
+            producer.stream.write_all(&token_line(token)).and_then(|()| producer.stream.flush());
+        if presented.is_err() {
+            return Err(ProducerError::Refused);
+        }
+        match producer.answer() {
+            Ok(Answer::Ready) => Ok(producer),
+            Ok(other) => Err(refusal(other)),
+            Err(ProducerError::Io(_)) => Err(ProducerError::Refused),
+            Err(error) => Err(error),
         }
     }
 
@@ -111,7 +120,6 @@ impl<S: Read + Write> Producer<S> {
 
 fn refusal(answer: Answer) -> ProducerError {
     match answer {
-        Answer::Refused => ProducerError::Refused,
         Answer::Unavailable => ProducerError::Unavailable,
         Answer::Failed { reason } => ProducerError::Failed(reason),
         _ => ProducerError::Protocol,
@@ -156,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn a_producer_says_hello_uploads_in_parts_and_submits() {
+    fn a_producer_presents_its_token_uploads_in_parts_and_submits() {
         let declaration =
             AssetDeclaration { name: "a".into(), media_type: "image/png".into(), size: 1_000_000 };
         let stream = canned(&[
@@ -164,13 +172,14 @@ mod tests {
             Answer::Asset { name: "a".into() },
             Answer::Item { id: "i".into(), error: None },
         ]);
-        let mut producer = Producer::start(stream, "t").unwrap();
+        let mut producer = Producer::start(stream, "tok").unwrap();
         producer.asset(&declaration, &mut &vec![7u8; 1_000_000][..]).unwrap();
         let taken = producer.item(b"{}").unwrap();
         assert_eq!(taken, Taken { id: "i".into(), error: None });
         let written = producer.into_inner().written;
-        // Hello, declaration, two data frames (768 KiB and the rest), item.
-        let mut at = 0;
+        // The token line, then the declaration, two data frames (768 KiB and the rest), item.
+        assert!(written.starts_with(b"tok\n"));
+        let mut at = 4;
         let mut kinds = Vec::new();
         while at < written.len() {
             let mut header = [0u8; HEADER_LEN];
@@ -185,15 +194,13 @@ mod tests {
             .map(|(_, len)| *len)
             .collect();
         assert_eq!(data, [768 * 1024, 1_000_000 - 768 * 1024]);
-        assert_eq!(kinds.len(), 5);
+        assert_eq!(kinds.len(), 4);
     }
 
     #[test]
     fn refusals_are_errors() {
-        assert!(matches!(
-            Producer::start(canned(&[Answer::Refused]), "t"),
-            Err(ProducerError::Refused)
-        ));
+        // The endpoint closes a connection whose token it refuses, without an answer.
+        assert!(matches!(Producer::start(canned(&[]), "t"), Err(ProducerError::Refused)));
         let mut producer =
             Producer::start(canned(&[Answer::Ready, Answer::Unavailable]), "t").unwrap();
         assert!(matches!(producer.item(b"{}"), Err(ProducerError::Unavailable)));

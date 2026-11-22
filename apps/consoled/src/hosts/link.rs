@@ -641,4 +641,60 @@ mod tests {
         };
         assert!(matches!(link.receive(message, 2), Err(LinkError::Unexpected(_))));
     }
+
+    /// A CROP item as a host of another build might send it: `kind` and `text` as given.
+    fn crop_item(kind: &str, text: &str) -> pb::CropItem {
+        use console_protocol::common::WireId as _;
+        pb::CropItem {
+            id: console_domain::ids::ItemId::new().to_wire(),
+            kind: kind.into(),
+            schema_version: 1,
+            fallback_text: text.into(),
+            payload: "{}".into(),
+            state: common_pb::ItemState::Ok as i32,
+            at_ms: 1,
+            ..pb::CropItem::default()
+        }
+    }
+
+    /// Host.md "Rich output (1.3)": the daemon reads a CROP message again; one it finds invalid
+    /// is a drop to acknowledge, in its place in the sequence and never a protocol error, and a
+    /// valid one is a message to store. Both take credit. A host below 1.3 may send none.
+    #[test]
+    fn an_invalid_crop_message_is_acknowledged_and_dropped_never_an_error() {
+        let (mut link, _) = resumed(host::V1_3);
+        let invalid = pb::HostMessage {
+            seq: 1,
+            body: Some(HostBody::CropItem(crop_item("Not A Kind", "a\u{7}b"))),
+        };
+        let len = invalid.encoded_len() as u64;
+        match link.receive(invalid, len) {
+            Ok(Some(FromHost::Crop { seq: 1, receipt: CropReceipt::Drop(_), credit })) => {
+                assert_eq!(credit, len);
+            }
+            other => panic!("a drop, not {other:?}"),
+        }
+        let valid = pb::HostMessage {
+            seq: 2,
+            body: Some(HostBody::CropItem(crop_item("console.text", "fine"))),
+        };
+        let len = valid.encoded_len() as u64;
+        assert!(matches!(
+            link.receive(valid, len),
+            Ok(Some(FromHost::Crop { seq: 2, receipt: CropReceipt::Store(_), .. }))
+        ));
+        link.ack(2).unwrap();
+        assert!(
+            sent(&mut link)
+                .iter()
+                .any(|body| matches!(body, DaemonBody::Ack(ack) if ack.through_seq == 2))
+        );
+
+        let (mut old, _) = resumed(host::V1_2);
+        let early = pb::HostMessage {
+            seq: 1,
+            body: Some(HostBody::CropItem(crop_item("console.text", "fine"))),
+        };
+        assert!(matches!(old.receive(early, 10), Err(LinkError::Unexpected(_))));
+    }
 }

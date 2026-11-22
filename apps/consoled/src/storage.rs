@@ -754,7 +754,10 @@ impl<'d> StoreThread<'d> {
         let written = if upload.written() == offset && upload.size() == size {
             self.store.append_asset(upload, data)
         } else {
-            Err(StoreError::invalid("asset", "a part that does not continue its upload"))
+            Err(StoreError::Invalid {
+                what: "asset",
+                reason: "a part that does not continue its upload".to_owned(),
+            })
         };
         if let Err(error) = written {
             tracing::warn!(%error, "an asset was given up");
@@ -1053,9 +1056,10 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::HistoryStarted(run, cwd, at) => txn.history_started(run, cwd.as_ref(), at),
         Write::HistoryFinished(run, status, at) => txn.history_finished(run, status, at),
         Write::OutputBurst(cell, burst) => txn.set_output_burst(cell, burst),
-        Write::InsertAsset(_) => {
-            Err(StoreError::invalid("asset", "recorded by the store thread with its upload"))
-        }
+        Write::InsertAsset(_) => Err(StoreError::Invalid {
+            what: "asset",
+            reason: "recorded by the store thread with its upload".to_owned(),
+        }),
         Write::DeleteAsset(asset) => txn.delete_asset(asset).map(drop),
         Write::ItemContent { item, payload, fallback_text } => {
             txn.set_item_content(item, &payload, &fallback_text)

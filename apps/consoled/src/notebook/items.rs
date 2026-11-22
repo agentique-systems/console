@@ -51,6 +51,27 @@ use crate::storage::{Step, Write};
 /// 16, and a session's producers may upload for several items at once.
 pub const MAX_PENDING_ASSETS: usize = 256;
 
+/// The quotas of stored assets, in bytes (client.md "Asset quotas"; spec §9.5, §10.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetQuotas {
+    /// Per kernel session: 256 MB.
+    pub per_session: u64,
+    /// Per document: 512 MB.
+    pub per_document: u64,
+    /// In all: 1 GB.
+    pub total: u64,
+}
+
+impl Default for AssetQuotas {
+    fn default() -> Self {
+        Self {
+            per_session: MAX_ASSET_BYTES_PER_SESSION,
+            per_document: MAX_ASSET_BYTES_PER_DOCUMENT,
+            total: MAX_ASSET_BYTES_TOTAL,
+        }
+    }
+}
+
 /// One asset the daemon holds or receives.
 #[derive(Debug, Clone)]
 struct Asset {
@@ -262,17 +283,19 @@ impl Notebook {
         else {
             return;
         };
+        let limits = self.tunables.asset_quotas;
         let quotas: [(Box<dyn Fn(&Asset) -> bool>, u64); 3] = [
-            (
-                Box::new(move |held: &Asset| held.kernel_session == session),
-                MAX_ASSET_BYTES_PER_SESSION,
-            ),
-            (Box::new(move |held: &Asset| held.document == document), MAX_ASSET_BYTES_PER_DOCUMENT),
-            (Box::new(|_: &Asset| true), MAX_ASSET_BYTES_TOTAL),
+            (Box::new(move |held: &Asset| held.kernel_session == session), limits.per_session),
+            (Box::new(move |held: &Asset| held.document == document), limits.per_document),
+            (Box::new(|_: &Asset| true), limits.total),
         ];
         let mut evicted = Vec::new();
-        let mut fits = true;
+        // An asset larger than a quota never fits: refused without removing anything.
+        let mut fits = quotas.iter().all(|(_, quota)| size <= *quota);
         for (scope, quota) in &quotas {
+            if !fits {
+                break;
+            }
             while self.assets.stored_bytes(scope).saturating_add(size) > *quota {
                 // The least recently used of the scope, those of marked runs' items last.
                 let victim = self
@@ -422,3 +445,7 @@ impl Notebook {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "items_tests.rs"]
+mod tests;

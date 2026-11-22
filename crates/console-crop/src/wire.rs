@@ -1,15 +1,22 @@
 //! The CROP endpoint's framing and messages (spec §9.1; ADR-115).
 //!
-//! A connection to a kernel session's endpoint carries frames both ways: a kind byte, the
-//! payload's length as four little-endian bytes, the payload. Two kinds exist:
+//! A connection to a kernel session's endpoint begins with the **token line**: the session's
+//! token as the environment holds it, then a line feed, at most [`MAX_TOKEN_LINE_BYTES`]
+//! ([`token_line`]). The endpoint compares the token in constant time; a wrong one (or none
+//! within the idle timeout) closes the connection without an answer, after a pause that bounds
+//! how fast tokens can be tried. Inside a WSL2 distribution the agent's socket takes the same
+//! line and relays what follows it to the session host (ADR-115 item 5), so a producer speaks
+//! the same way to both.
+//!
+//! After the token line the connection carries frames both ways: a kind byte, the payload's
+//! length as four little-endian bytes, the payload. Two kinds exist:
 //!
 //! * [`FrameKind::Json`]: one JSON message of at most [`MAX_JSON_BYTES`] (spec §9.1 "Messages are
 //!   JSON, at most 1 MB"); every answer of the endpoint is one, of at most [`MAX_ANSWER_BYTES`].
 //! * [`FrameKind::Data`]: 1 byte to [`MAX_DATA_BYTES`] of an asset being uploaded.
 //!
-//! The producer speaks first. Its first message proves it holds the session's token
-//! ([`Request::Hello`]); the endpoint answers [`Answer::Ready`], or [`Answer::Refused`] and
-//! closes. Then, any number of times and in any order:
+//! Once the token is accepted the endpoint answers [`Answer::Ready`]. Then, any number of times
+//! and in any order:
 //!
 //! * an asset ([`Request::Asset`]): its name (the producer's, for its items on this connection),
 //!   media type, and size, followed by data frames that add up to the size exactly; answered
@@ -46,8 +53,18 @@ pub const MAX_ANSWER_BYTES: usize = 4 * 1024;
 /// Longest name a producer gives an asset, in bytes.
 pub const MAX_ASSET_NAME_BYTES: usize = 64;
 
-/// Longest token field a hello may carry, in bytes; a token is [`crate::TOKEN_HEX_LEN`].
-pub const MAX_TOKEN_FIELD_BYTES: usize = 128;
+/// Longest token line, its line feed included: a token is [`crate::TOKEN_HEX_LEN`] bytes, and
+/// the WSL agent takes tokens of up to 128.
+pub const MAX_TOKEN_LINE_BYTES: usize = 129;
+
+/// The token line a connection begins with: `token` and a line feed.
+#[must_use]
+pub fn token_line(token: &str) -> Vec<u8> {
+    let mut line = Vec::with_capacity(token.len() + 1);
+    line.extend_from_slice(token.as_bytes());
+    line.push(b'\n');
+    line
+}
 
 /// What a frame holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,11 +185,6 @@ impl AssetDeclaration {
 /// A producer's message (module documentation).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    /// The first message: the session's token as the environment holds it.
-    Hello {
-        /// The token.
-        token: String,
-    },
     /// An asset follows in data frames.
     Asset(AssetDeclaration),
     /// An item.
@@ -238,14 +250,6 @@ impl Request {
         if object.get("crop").and_then(Value::as_u64) != Some(CROP_VERSION) {
             return Err(Invalid::of("the message is not of CROP version 1", Some(&object)));
         }
-        if let Some(token) = object.get("token") {
-            return match token.as_str() {
-                Some(token) if token.len() <= MAX_TOKEN_FIELD_BYTES => {
-                    Ok(Request::Hello { token: token.to_owned() })
-                }
-                _ => Err(Invalid::of("the token is not valid", None)),
-            };
-        }
         if let Some(asset) = object.get("asset") {
             return declaration(asset)
                 .map(Request::Asset)
@@ -262,9 +266,6 @@ impl Request {
         let mut object = Map::new();
         object.insert("crop".into(), Value::from(CROP_VERSION));
         match self {
-            Request::Hello { token } => {
-                object.insert("token".into(), Value::from(token.as_str()));
-            }
             Request::Asset(asset) => {
                 let mut declared = Map::new();
                 declared.insert("name".into(), Value::from(asset.name.as_str()));
@@ -308,8 +309,6 @@ pub enum Answer {
         /// Why it became an error item, if it did.
         error: Option<String>,
     },
-    /// The token was wrong; the connection ends.
-    Refused,
     /// The session takes no CROP now; nothing was kept.
     Unavailable,
     /// A rule of this protocol was broken; the connection ends.
@@ -326,7 +325,6 @@ impl Answer {
         let mut object = Map::new();
         let status = match self {
             Answer::Ready | Answer::Asset { .. } | Answer::Item { .. } => "ok",
-            Answer::Refused => "refused",
             Answer::Unavailable => "unavailable",
             Answer::Failed { .. } => "failed",
         };
@@ -344,7 +342,7 @@ impl Answer {
             Answer::Failed { reason } => {
                 object.insert("reason".into(), Value::from(reason.as_str()));
             }
-            Answer::Ready | Answer::Refused | Answer::Unavailable => {}
+            Answer::Ready | Answer::Unavailable => {}
         }
         serde_json::to_vec(&Value::Object(object)).unwrap_or_default()
     }
@@ -366,7 +364,6 @@ impl Answer {
                     Answer::Ready
                 }
             }
-            Some("refused") => Answer::Refused,
             Some("unavailable") => Answer::Unavailable,
             Some("failed") => Answer::Failed { reason: text("reason").unwrap_or_default() },
             _ => return Err(WireError::BadAnswer),
@@ -391,8 +388,7 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
-        let hello = Request::Hello { token: "ab".repeat(32) };
-        assert_eq!(Request::parse(&hello.to_json()), Ok(hello));
+        assert_eq!(token_line("ab"), b"ab\n");
         let asset = Request::Asset(AssetDeclaration {
             name: "chart.png".into(),
             media_type: "image/png".into(),
@@ -438,7 +434,6 @@ mod tests {
             Answer::Asset { name: "a".into() },
             Answer::Item { id: "x".into(), error: None },
             Answer::Item { id: "x".into(), error: Some("bad".into()) },
-            Answer::Refused,
             Answer::Unavailable,
             Answer::Failed { reason: "why".into() },
         ] {

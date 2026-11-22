@@ -337,7 +337,7 @@ pub fn run(args: &ShowArgs) -> ExitCode {
             }
         },
         Err(ProducerError::Refused) => {
-            eprintln!("console show: the session refused the CROP token");
+            eprintln!("console show: the session's CROP endpoint did not accept its token");
             print(&shown);
             ExitCode::FAILURE
         }

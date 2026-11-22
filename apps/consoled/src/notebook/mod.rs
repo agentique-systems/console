@@ -75,6 +75,8 @@ pub struct Tunables {
     pub default_size: TerminalSize,
     /// How long a closed view is archived, reopenable, before it is deleted (spec §3.10: 7 days).
     pub view_archive: Duration,
+    /// The quotas of stored CROP assets (client.md "Asset quotas", `items`).
+    pub asset_quotas: items::AssetQuotas,
 }
 
 impl Default for Tunables {
@@ -85,6 +87,7 @@ impl Default for Tunables {
             flush_bytes: console_store::output::FLUSH_BYTES,
             default_size: TerminalSize::clamped(80, 24),
             view_archive: Duration::from_secs(7 * 24 * 60 * 60),
+            asset_quotas: items::AssetQuotas::default(),
         }
     }
 }

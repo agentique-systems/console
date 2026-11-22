@@ -18,9 +18,12 @@
 //! **Untrusted producers** (spec §12.1). Per connection ([`serve_connection`], independent of
 //! the transport so that a WSL agent's relayed connections take the same path):
 //!
-//! * the first message must carry the session's token, compared in constant time; a wrong one
-//!   is refused and the connection closed, and refusals are rate-limited ([`REFUSALS_PER_SECOND`]
-//!   after a burst of [`REFUSAL_BURST`]) so that no producer can try tokens quickly;
+//! * the connection must begin with the session's token line (`console_crop::wire`), compared
+//!   in constant time; a wrong one, or none within [`IDLE_TIMEOUT`], closes the connection
+//!   without an answer, and refusals are rate-limited ([`REFUSALS_PER_SECOND`] after a burst of
+//!   [`REFUSAL_BURST`]) so that no producer can try tokens quickly. What follows the line is read
+//!   by [`serve_submissions`], which a WSL agent's relayed connection (whose token line the agent
+//!   checked and removed) reaches directly;
 //! * at most [`MAX_CONNECTIONS`] are open at a time; a further one is closed at once;
 //! * a connection that sends nothing for [`IDLE_TIMEOUT`] (before its token, between parts,
 //!   inside a message) is closed;
@@ -39,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use console_crop::message::{self, AssetInfo, ItemMessage, normalize_text};
 use console_crop::wire::{
     Answer, AssetDeclaration, FrameKind, HEADER_LEN, Header, Invalid, MAX_DATA_BYTES,
-    MAX_JSON_BYTES, Request, frame,
+    MAX_JSON_BYTES, MAX_TOKEN_LINE_BYTES, Request, frame,
 };
 use console_domain::ids::{AssetId, ItemId};
 use console_domain::item::{
@@ -330,7 +333,37 @@ impl End {
 /// Serves one producer connection over any byte stream (module documentation): the endpoint's
 /// own, or one a WSL agent relays from inside a distribution (`peer_pid` then is what the agent
 /// reports). Returns when the connection ends.
-pub async fn serve_connection<S>(stream: S, peer_pid: Option<u32>, context: Context)
+pub async fn serve_connection<S>(mut stream: S, peer_pid: Option<u32>, context: Context)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match read_token_line(&mut stream).await {
+        Some(token) if context.token.matches(&token) => {
+            serve_submissions(stream, peer_pid, context).await;
+        }
+        _ => {
+            // Closed without an answer, as the WSL agent closes one (`console_crop::wire`).
+            let pause = context
+                .refusals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(Instant::now());
+            if pause.is_zero() {
+                tracing::info!(
+                    ?peer_pid,
+                    "a CROP producer without the session's token was refused"
+                );
+            }
+            tokio::time::sleep(pause).await;
+        }
+    }
+}
+
+/// Serves the submissions of a connection whose token was accepted: the endpoint's own after
+/// [`serve_connection`] read its token line, or one a WSL agent relays after it checked the
+/// token line itself (ADR-115 item 5; `peer_pid` is then what the agent reports). Answers
+/// `Ready`, then reads the connection's frames until it ends.
+pub async fn serve_submissions<S>(stream: S, peer_pid: Option<u32>, context: Context)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -338,6 +371,26 @@ where
     if let Err(end) = connection.run().await {
         tracing::debug!(reason = end.reason(), ?peer_pid, "a CROP connection ended");
     }
+}
+
+/// The token line a connection begins with (`console_crop::wire::token_line`), read a byte at a
+/// time so that nothing after it is taken, within [`IDLE_TIMEOUT`] in all; `None` when it does
+/// not come whole in time, is longer than a token line, or is not text.
+async fn read_token_line<S: AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
+    let read = async {
+        let mut line = Vec::with_capacity(MAX_TOKEN_LINE_BYTES);
+        loop {
+            let byte = stream.read_u8().await.ok()?;
+            if byte == b'\n' {
+                return String::from_utf8(line).ok();
+            }
+            if line.len() + 1 >= MAX_TOKEN_LINE_BYTES {
+                return None;
+            }
+            line.push(byte);
+        }
+    };
+    tokio::time::timeout(IDLE_TIMEOUT, read).await.ok().flatten()
 }
 
 /// An asset this connection uploaded.
@@ -369,17 +422,6 @@ enum Read {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     async fn run(&mut self) -> Result<(), End> {
-        let token = match self.frame().await? {
-            Read::Closed => return Ok(()),
-            Read::Json(bytes) => match Request::parse(&bytes) {
-                Ok(Request::Hello { token }) => Some(token),
-                _ => None,
-            },
-            Read::Oversized(_) | Read::Data(_) => None,
-        };
-        if !token.is_some_and(|token| self.context.token.matches(&token)) {
-            return self.refuse().await;
-        }
         self.answer(&Answer::Ready).await?;
         loop {
             match self.frame().await? {
@@ -390,7 +432,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     return Err(End::Broken("a message over the limit"));
                 }
                 Read::Json(bytes) => match Request::parse(&bytes) {
-                    Ok(Request::Hello { .. }) => return Err(self.fail("a second hello").await),
                     Ok(Request::Asset(declaration)) => self.upload(declaration).await?,
                     Ok(Request::Item(item)) => self.item(item).await?,
                     Err(invalid) => self.invalid(invalid).await?,
@@ -453,25 +494,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             Ok(Err(_)) => Err(End::Gone("the connection failed")),
             Err(_) => Err(End::Gone("the producer reads no answers")),
         }
-    }
-
-    /// Refuses the connection, after the rate limit's pause.
-    async fn refuse(&mut self) -> Result<(), End> {
-        let pause = self
-            .context
-            .refusals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take(Instant::now());
-        if pause.is_zero() {
-            tracing::info!(
-                peer_pid = ?self.peer_pid,
-                "a CROP producer without the session's token was refused"
-            );
-        }
-        tokio::time::sleep(pause).await;
-        let _ = self.answer(&Answer::Refused).await;
-        Err(End::Broken("refused"))
     }
 
     /// Tells the producer which rule it broke; the connection then ends.
