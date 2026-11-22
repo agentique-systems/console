@@ -19,7 +19,7 @@ workbench S, C, R, M, C2, L, P, K 93/95; Spike I first pass),
 H in a debug build 16/17: typing during the flood failed, see F-020),
 **H1** 20261122-152811-5a24 at 3967838 (H in the `bench` profile, 16/17, the same check failed),
 **S1** 20261122-154753-f93c at d1d6579 (Scenario A on a headless sway, Wayland: 6/6 checks),
-gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), Linux `xtask ci` 20261122-162912-927f at 2191e29 (fmt, hygiene, clippy, checks, deny ok; nextest 2,638/2,640: the two failures are `console-host::full` pwsh shell-start tests, known on fresh builders; headless scenarios A, C, D, E, F, G pass with bash), LINUX_GUI_GATE.
+gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), Linux `xtask ci` 20261122-162912-927f at 2191e29 (fmt, hygiene, clippy, checks, deny ok; nextest 2,638/2,640: the two failures are `console-host::full` pwsh shell-start tests, known on fresh builders; headless scenarios A, C, D, E, F, G pass with bash), Linux `xtask ci --gui` 20261122-164731-0153 at 4c34733 (fmt, hygiene, clippy, nextest 550/550, deny ok; the x86_64 Linux and Apple cross checks of the GUI crates fail on their C dependencies, as before M3-03).
 
 | ID | Requirement | Linux evidence | Missing for parity |
 |---|---|---|---|
