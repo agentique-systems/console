@@ -19,6 +19,13 @@ workbench S, C, R, M, C2, L, P, K 93/95; Spike I first pass),
 H in a debug build 16/17: typing during the flood failed, see F-020),
 **H1** 20261122-152811-5a24 at 3967838 and **H2** 20261122-173328-f238 at 32b3aa3 (H in the `bench` profile, 16/17 each, the same check failed; H2 measures where the time goes),
 **S1** 20261122-154753-f93c at d1d6579 (Scenario A on a headless sway, Wayland: 6/6 checks),
+**H3** 20261122-181148-ae32 at dfea652 (review round, `bench`: H with two floods, assistive
+technology off and then on; 22/24, the two typing checks failed),
+**D3** 20261122-183623-b16a at 10e2578 (review round, `gpui_linux` patch applied: notebook A,
+C, D, E, F, G, O, R, workbench S, C, R, M, C2, L, P, K, W and Spike I: 226 checks pass, one
+KNOWN, one failed: Right Ctrl, which `xdotool` sent with Control_L),
+**S2** 20261122-190336-fe27 at f50701e (Spike I with `modifier-sides` pressed by key code through
+XTEST: 41/41, one KNOWN),
 gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), Linux `xtask ci` 20261122-162912-927f at 2191e29 (fmt, hygiene, clippy, checks, deny ok; nextest 2,638/2,640: the two failures are `console-host::full` pwsh shell-start tests, known on fresh builders; headless scenarios A, C, D, E, F, G pass with bash), Linux `xtask ci --gui` 20261122-164731-0153 at 4c34733 (fmt, hygiene, clippy, nextest 550/550, deny ok; the x86_64 Linux and Apple cross checks of the GUI crates fail on their C dependencies, as before M3-03).
 
 | ID | Requirement | Linux evidence | Missing for parity |
@@ -28,7 +35,7 @@ gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hyg
 | F-003 | Full-level bash (and pwsh) | Headless kernel contract suites (`console-host::full`, `full_kernels`) on Linux arm64; window: bash and PowerShell 7 notebooks (S, K) | — |
 | F-004 | Full-level zsh, fish | zsh: contract suite (M0-04, M2 run 20261121-122958-14e9) | fish at Full level: M3-05 |
 | F-005 | Command cells: command, status, exit status, duration, cwd | Window A (`git status`: exact command, exit 0, duration, directory), headless A | — |
-| F-006 | Live cells, interrupt, focus switching | Window E, F (D1: Ctrl+C ends `ping`, Interrupted, `$x` kept; Escape to the editor, click back), K walk (Ctrl+Shift+Up, Send the next key) | Modifier sides and AltGr are not reported on Linux (GPUI gap, `vendor/patches/gpui_linux.diff` proposed, not applied) |
+| F-006 | Live cells, interrupt, focus switching | Window E, F (D1: Ctrl+C ends `ping`, Interrupted, `$x` kept; Escape to the editor, click back), K walk (Ctrl+Shift+Up, Send the next key); Spike I `modifier-sides` (S2: Right and Left Ctrl and AltGr reach a program by side, with the physical key; `vendor/gpui_linux`) | Keypad keys are not told from the main row (GPUI's key name; the evdev code can do it) |
 | F-007 | Alternate screen | Window D (nvim fills the pane, its screen readable through AT-SPI, one cell, no frames), W (nvim in a 2 × 2 layout across both restarts) | — |
 | F-008 | Finished output as logical lines, reflowed per client | Window A, every output check reads the reflowed rows through AT-SPI | — |
 | F-009 | Background output cells | Window G (D1: the cell finishes in 0.3 s, "done" in its own background-output cell); headless G with Full-level bash | — |
@@ -42,7 +49,7 @@ gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hyg
 | F-017 | Kernel restart | Window M (D1: "Kernel restarted", run 1, last directory, earlier cells kept) | — |
 | F-018 | Command palette, full keyboard operation | Window K walk (D2 all pass: palette, commands with keys, workspace and view from the palette, bash and PowerShell notebooks, split, focus moves, resize, a command, a live program entered and left, Send the next key (bash read the Escape), close view, keymap file's notice and keys) | The focused live cell has no accessible node (below) |
 | F-019 | Search, including output not loaded | Window H (D2 and H1: Ctrl+F finds the line near the end of 5.2 million kept lines, "1 of 1" 0.5–0.9 s after typing, and the cell shows it) | — |
-| F-020 | Output budgets, pruning, memory | Window H (H1, `bench` profile: 1,000 MB, 12,500,001 lines, the cell succeeds in 92.5 s; daemon 8 → 103 MiB, window 168 → 186 MiB; "earlier output removed" above the head, "5,264,876 lines hidden", Ctrl+Home/End; the daemon's copy: all lines counted, first kept line 7,235,025, the needle and the end there) | **Typing in another notebook during the flood (M-03 × 2) fails in the Linux window**: debug build p95 1,272 ms against 25 ms idle (D2); `bench` build: no typed glyph showed within 2 s while the flood ran (H1); in H2 the window used 267 s of CPU during the 52 s flood (about five cores: lavapipe renders on the CPU), the daemon 25 s, and typed keys reached neither the screen nor the AT-SPI text within 10 s. Headless typing (M2) is unaffected; the window's cost under a flood on Linux is M3-17's (Spike S, M-06) |
+| F-020 | Output budgets, pruning, memory | Window H (H1, `bench` profile: 1,000 MB, 12,500,001 lines, the cell succeeds in 92.5 s; daemon 8 → 103 MiB, window 168 → 186 MiB; "earlier output removed" above the head, "5,264,876 lines hidden", Ctrl+Home/End; the daemon's copy: all lines counted, first kept line 7,235,025, the needle and the end there) | **Typing in another notebook during the flood (M-03 × 2) fails in the Linux window**: debug build p95 1,272 ms against 25 ms idle (D2); `bench` build: no typed glyph showed within 2 s while the flood ran (H1); in H2 the window used 267 s of CPU during the 52 s flood (about five cores: lavapipe renders on the CPU), the daemon 25 s, and typed keys reached neither the screen nor the AT-SPI text within 10 s. H3 (accessibility text refreshed at most every 250 ms): with assistive technology off (the window off the AT-SPI bus) the flood ran 49.3 s, the window used 246 s of CPU, and none of three typed glyphs showed within 3 s; with it on, 48.9 s, 245 s, none of three. Accessibility is not the cost. Headless typing (M2) is unaffected; the window's cost under a flood on Linux is M3-17's (Spike S, M-06) |
 | F-021 | Daemon autostart, detachment, single instance, idle exit | The window starts its daemon (`setsid`: the builder's user has no user manager here) and starts it again after a kill (R, W); platform contract tests on Linux | systemd user unit path: M3-05 (`--user-manager` runs) |
 | F-022 | SSH and nested shells as live cells | Window O (D1: `ssh` to a user sshd on 127.0.0.1 stays live until the connection ends; the remote side read exactly `bye`: no title, clipboard or other answer injected); headless `ssh_stays_live…` (M2) | — |
 | F-023 | Pinned ConPTY, Job Objects, named pipes | Not applicable on Linux: POSIX PTY, process groups, Unix sockets (spec §13.2), covered by `console-pty` and `console-platform` suites in the Linux gates | — |
@@ -60,16 +67,21 @@ gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hyg
   click pastes PRIMARY in the editor and in a live cell.
 * A dead key in a live cell reached the program as a stray character before the composed one
   (GPUI's Linux compose marks the accent, then dispatches the key without a character); it now
-  sends nothing (`keys/mod.rs`).
+  sends nothing (`keys/mod.rs`, Linux only, the dead key alone).
+* Review round: a region's accessibility text follows streaming output at most every 250 ms,
+  with a trailing refresh (`terminal/element.rs`, `A11Y_REFRESH_INTERVAL`); a drag released
+  outside the editor takes PRIMARY; a middle click during a history search pastes where it was
+  clicked.
+* Modifier sides, AltGr and the physical key: the `gpui_linux` patch (`vendor/gpui_linux`,
+  Spike I gap L1), read in `keys/native.rs`.
 
 ## Open for parity
 
-* Modifier sides, AltGr as a state, physical key on Linux: GPUI gap; the proposed
-  `gpui_linux` patch needs review (Spike I, Linux part).
+* Keypad keys by location on Linux (Spike I gap L2): the evdev code is there now.
 * A live cell's new output is not announced (no live region in the window, all platforms;
   spec §8.5).
 * The focused live cell is an element without a role: AT-SPI (and UI Automation) announce the
   whole window when it takes the focus (GUI log: "focused element … has no accessibility node").
 * The window under a flood on Linux (F-020 above): typing in another notebook is not served
-  while the flood runs.
+  while the flood runs, with or without assistive technology (H3).
 * Scenario B on Linux (M3-18), the x86_64 pass (M3-18), fish Full and systemd units (M3-05).
