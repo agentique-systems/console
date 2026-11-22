@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use console_ui::terminal::{
-    CellAttrs, CellColor, CellMetrics, CursorShape, GridCache, GridCursor, GridOptions, GridRow,
-    GridSnapshot, GridStats, REGION_TEXT_MAX_BYTES, REGION_TEXT_MAX_ROWS, REGION_TEXT_TRUNCATED,
-    StyleRun, TerminalTheme, default_terminal_font, grid_size_for, region_text, terminal_grid,
+    A11Y_REFRESH_INTERVAL, CellAttrs, CellColor, CellMetrics, CursorShape, GridCache, GridCursor,
+    GridOptions, GridRow, GridSnapshot, GridStats, REGION_TEXT_MAX_BYTES, REGION_TEXT_MAX_ROWS,
+    REGION_TEXT_TRUNCATED, StyleRun, TerminalTheme, default_terminal_font, grid_size_for,
+    region_text, terminal_grid, text_runs,
 };
 use gpui::accesskit::Node;
 use gpui::{
@@ -531,12 +532,15 @@ fn the_accessibility_text_is_built_once_per_revision() {
     }
     assert_eq!(cache.stats().region_text_builds, 1);
 
-    // Another first row is another text.
+    // Another first row is another text, once the refresh interval has passed (within it, a
+    // region that keeps changing keeps its last text: the unit tests of `element.rs`).
+    std::thread::sleep(A11Y_REFRESH_INTERVAL);
     let from_row_1 = "row 0001 of plain text\nrow 0002 of plain text";
     assert_eq!(value_of(&snapshot, 1).as_deref(), Some(from_row_1));
     assert_eq!(cache.stats().region_text_builds, 2);
 
     // A new revision is read again.
+    std::thread::sleep(A11Y_REFRESH_INTERVAL);
     let mut next = snapshot.clone();
     next.rows[2].text.push_str(" changed");
     next.revision += 1;
@@ -562,4 +566,31 @@ fn the_accessibility_text_is_bounded() {
     assert!(body.lines().count() <= REGION_TEXT_MAX_ROWS);
     assert!(body.lines().all(|line| line.len() == 201), "rows are taken whole");
     assert!(body.starts_with("row 0000 of plain text"));
+}
+
+/// AT-SPI reads a region's text only through text runs (spec §8.5, Orca): one per line, each
+/// with its line break but the last, and a length per character that adds up to its text.
+#[test]
+fn the_text_runs_are_the_lines_of_the_region_text() {
+    let runs = text_runs("ab\ncé👍🏽\n\nz");
+    let texts: Vec<&str> = runs.iter().map(|run| &*run.text).collect();
+    assert_eq!(texts, ["ab\n", "cé👍🏽\n", "\n", "z"]);
+    for run in &runs {
+        let sum: usize = run.lengths.iter().map(|length| usize::from(*length)).sum();
+        assert_eq!(sum, run.text.len(), "{:?}", run.text);
+    }
+    // One length per grapheme: the emoji with its skin tone is one character.
+    assert_eq!(&*runs[1].lengths, &[1, 2, 8, 1]);
+    // An empty text is one empty run, so the node still reads as text.
+    let empty = text_runs("");
+    assert_eq!(empty.len(), 1);
+    assert!(empty[0].text.is_empty() && empty[0].lengths.is_empty());
+    // A line break after a carriage return is one character with it.
+    let crlf = text_runs("a\r\nb");
+    assert_eq!(&*crlf[0].text, "a\r\n");
+    assert_eq!(&*crlf[0].lengths, &[1, 2]);
+    // A grapheme longer than 255 bytes is counted by its chars.
+    let long = format!("e{}", "\u{301}".repeat(200));
+    let runs = text_runs(&long);
+    assert_eq!(runs[0].lengths.len(), 201);
 }

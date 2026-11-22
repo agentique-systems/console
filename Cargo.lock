@@ -1018,6 +1018,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing-subscriber",
+ "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -1290,6 +1292,7 @@ dependencies = [
  "console-protocol",
  "console-text",
  "gpui",
+ "gpui_linux",
  "gpui_platform",
  "gpui_windows",
  "jiff",
@@ -2553,7 +2556,6 @@ dependencies = [
 [[package]]
 name = "gpui_linux"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=e8bc16acee5ae1937600d571d441c4b5d7b0d288#e8bc16acee5ae1937600d571d441c4b5d7b0d288"
 dependencies = [
  "accesskit",
  "accesskit_unix",

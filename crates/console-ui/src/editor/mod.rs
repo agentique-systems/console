@@ -554,8 +554,56 @@ impl InputEditor {
     /// The caret or the selection moved by a movement key: the completion list closes.
     fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.completion.close();
+        self.own_primary(cx);
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
+    }
+
+    /// Linux: a selection becomes PRIMARY, as in every X11 and Wayland application (spec §8.4:
+    /// "on Linux both CLIPBOARD and PRIMARY"); moving the caret keeps the last one. Elsewhere
+    /// nothing.
+    fn own_primary(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        {
+            let selected = self.model.selected_text();
+            if !selected.is_empty() {
+                cx.write_to_primary(ClipboardItem::new_string(selected.to_owned()));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cx;
+    }
+
+    /// Linux: a middle click pastes PRIMARY where it is clicked (spec §8.4: "middle-click paste
+    /// from PRIMARY on by default on Linux"). Elsewhere nothing.
+    fn paste_primary(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            // Where the click is, in the text shown now: finishing a history search lays the
+            // text out again (the accepted entry is the text the search showed).
+            let offset = self.offset_at(event.position);
+            window.focus(&self.focus, cx);
+            self.finish_search(true, window, cx);
+            let Some(text) = cx.read_from_primary().and_then(|item| item.text()) else {
+                return;
+            };
+            let text = clean_paste(&text);
+            if text.is_empty() {
+                return;
+            }
+            if let Some(offset) = offset {
+                self.model.move_to(offset, false);
+            }
+            self.model.insert(&text, EditKind::Other);
+            self.changed(window, cx);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (event, window, cx);
     }
 
     /// A layout that shows the current text, if the last frame made one.
@@ -1166,8 +1214,11 @@ impl InputEditor {
         }
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.mouse_selecting = false;
+    fn mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.mouse_selecting) {
+            // The end of a selection made with the mouse.
+            self.own_primary(cx);
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1324,6 +1375,9 @@ impl Render for InputEditor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            // A drag that ends outside the editor ends its selection too.
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::paste_primary))
             .a11y_synthetic_children(move |builder| text_field_a11y(builder, &text, anchor, head))
             .w_full()
             .px(px(8.))

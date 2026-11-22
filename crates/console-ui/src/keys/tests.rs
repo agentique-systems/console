@@ -156,6 +156,70 @@ fn an_input_method_commit_is_one_text_and_the_composition_is_never_sent(cx: &mut
     assert_eq!(t.input.read_with(t.cx, |input, _| input.composition().map(str::to_owned)), None);
 }
 
+/// A key-down without a character, as GPUI delivers keys on Linux.
+#[cfg(target_os = "linux")]
+fn bare_key_down(key: &str) -> gpui::KeyDownEvent {
+    gpui::KeyDownEvent {
+        keystroke: Keystroke { key: key.into(), key_char: None, ..Keystroke::default() },
+        is_held: false,
+        prefer_character_input: false,
+    }
+}
+
+/// Linux: a dead key as GPUI's compose delivers it: the accent is marked first, then the key
+/// comes without a character. Nothing is sent for it, and *Send the next key to the program* is
+/// still waiting for its key; the composed character comes as text.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_dead_key_composed_as_marked_text_sends_nothing(cx: &mut TestAppContext) {
+    let mut t = open(cx);
+    t.take();
+    t.input.update(t.cx, |input, cx| input.send_next_key(cx));
+    t.input.update_in(t.cx, |input, window, cx| {
+        input.replace_and_mark_text_in_range(None, "^", None, window, cx);
+    });
+    t.cx.simulate_event(bare_key_down("`"));
+    t.cx.simulate_event(KeyUpEvent { keystroke: bare_key_down("`").keystroke });
+    t.draw();
+    assert_eq!(t.take(), vec![], "neither press nor release of the dead key");
+    assert!(
+        t.input.read_with(t.cx, |input, _| input.pass_next),
+        "the next key is still waited for"
+    );
+    t.input.update_in(t.cx, |input, window, cx| {
+        input.replace_text_in_range(None, "ê", window, cx);
+    });
+    t.draw();
+    assert_eq!(t.take(), vec![LiveInputEvent::Input(InputEvent::Text("ê".into()))]);
+}
+
+/// Linux: Enter, Tab, Backspace and the arrows during a compose end it (the accent drawn at the
+/// cursor goes) and reach the program, as in a terminal.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn keys_that_end_a_compose_reach_the_program(cx: &mut TestAppContext) {
+    let mut t = open(cx);
+    t.take();
+    for (name, key) in [
+        ("enter", NamedKey::Enter),
+        ("tab", NamedKey::Tab),
+        ("backspace", NamedKey::Backspace),
+        ("left", NamedKey::Left),
+        ("up", NamedKey::Up),
+    ] {
+        t.input.update_in(t.cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "^", None, window, cx);
+        });
+        t.cx.simulate_event(bare_key_down(name));
+        t.draw();
+        assert_eq!(t.presses(), vec![(Key::Named(key), String::new())], "{name}");
+        assert_eq!(
+            t.input.read_with(t.cx, |input, _| input.composition().map(str::to_owned)),
+            None
+        );
+    }
+}
+
 #[gpui::test]
 fn escape_returns_to_the_editor_and_a_double_escape_reaches_the_program(cx: &mut TestAppContext) {
     let mut t = open(cx);

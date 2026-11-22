@@ -1,0 +1,396 @@
+--- a/crates/gpui_linux/Cargo.toml
++++ b/vendor/gpui_linux/Cargo.toml
+@@ -1,13 +1,19 @@
++# Vendored from https://github.com/zed-industries/zed at e8bc16acee5ae1937600d571d441c4b5d7b0d288
++# (crates/gpui_linux, Apache-2.0), the revision ADR-016 pins, with Console's patch on top:
++# vendor/patches/gpui_linux.diff is the whole difference to upstream (this manifest included),
++# apart from LICENSE-APACHE, which upstream links to the repository's licence file and which is
++# copied here from that file.
++#
++# The manifest is upstream's with Zed's workspace inheritance resolved against Zed's root
++# manifest at that revision; crates of the Zed repository point at the same git revision, so
++# they unify with the rest of the build.
+ [package]
+ name = "gpui_linux"
+ version = "0.1.0"
+-edition.workspace = true
+-publish.workspace = true
++edition = "2024"
++publish = false
+ license = "Apache-2.0"
+ 
+-[lints]
+-workspace = true
+-
+ [lib]
+ path = "src/gpui_linux.rs"
+ doctest = false
+@@ -53,42 +59,42 @@
+ 
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+-accesskit.workspace = true
+-accesskit_unix = { workspace = true, optional = true }
+-anyhow.workspace = true
+-bytemuck.workspace = true
+-collections.workspace = true
+-futures.workspace = true
+-gpui.workspace = true
+-gpui_util.workspace = true
+-gpui_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
+-http_client.workspace = true
+-libc.workspace = true
+-log.workspace = true
+-parking_lot.workspace = true
+-smallvec.workspace = true
+-smol.workspace = true
+-strum.workspace = true
+-url.workspace = true
+-uuid.workspace = true
++accesskit = { version = "0.24.0", features = ["enumn"] }
++accesskit_unix = { version = "0.22", optional = true }
++anyhow = "1.0.86"
++bytemuck = "1"
++collections = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++futures = "0.3.34"
++gpui = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false }
++gpui_util = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++gpui_wgpu = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", optional = true, features = ["font-kit"] }
++http_client = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++libc = "0.2"
++log = { version = "0.4", default-features = false, features = ["std"] }
++parking_lot = "0.12.1"
++smallvec = { version = "1.6", features = ["union", "const_new"] }
++smol = "2.0"
++strum = { version = "0.28", features = ["derive"] }
++url = "2.2"
++uuid = { version = "1.1", features = ["serde"] }
+ 
+ # Always used
+-oo7 = { workspace = true, features = [
++oo7 = { git = "https://github.com/zed-industries/oo7", rev = "731c1215edb6905876c6137ab300428c7b8d7c13", version = "0.6", default-features = false, features = [
+     "async-std",
+     "native_crypto",
+ ] }
+ calloop = "0.14.3"
+-notify-rust.workspace = true
+-raw-window-handle.workspace = true
++notify-rust = "4"
++raw-window-handle = "0.6"
+ 
+ # Used in both windowing options
+-ashpd = { workspace = true, optional = true }
++ashpd = { version = "0.13", default-features = false, features = ["async-io", "inhibit", "open_uri", "file_chooser", "settings"], optional = true }
+ filedescriptor = { version = "0.8.2", optional = true }
+ open = { version = "5.2.0", optional = true }
+-xkbcommon = { workspace = true, optional = true }
++xkbcommon = { version = "0.8", default-features = false, optional = true }
+ 
+ # Screen capture
+-scap = { workspace = true, optional = true }
++scap = { git = "https://github.com/zed-industries/scap", rev = "b5c86ec58dd4b6b7732bf6ac8be03d6b1f190a82", default-features = false, package = "zed-scap", version = "0.0.8-zed", optional = true }
+ 
+ # Wayland
+ calloop-wayland-source = { version = "0.4.1", optional = true }
+@@ -130,7 +136,11 @@
+ ], package = "zed-xim", version = "0.4.0-zed", optional = true }
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+-gpui = { workspace = true, features = ["test-support"] }
++gpui = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false, features = ["test-support"] }
++
++# Zed's workspace lints that matter for a dependency build.
++[lints.rust]
++unexpected_cfgs = { level = "allow" }
+ 
+ [package.metadata.cargo-shear]
+ ignored = ["scap"]
+--- a/crates/gpui_linux/src/gpui_linux.rs
++++ b/vendor/gpui_linux/src/gpui_linux.rs
+@@ -2,3 +2,9 @@
+ mod linux;
+ 
+ pub use linux::{current_platform, linux_platform};
++#[cfg(any(feature = "wayland", feature = "x11"))]
++pub use linux::{
++    HELD_ALT_GRAPH, HELD_ALT_LEFT, HELD_ALT_RIGHT, HELD_CONTROL_LEFT, HELD_CONTROL_RIGHT,
++    HELD_SHIFT_LEFT, HELD_SHIFT_RIGHT, HELD_SUPER_LEFT, HELD_SUPER_RIGHT, KeyMessage,
++    current_key_message,
++};
+--- a/crates/gpui_linux/src/linux.rs
++++ b/vendor/gpui_linux/src/linux.rs
+@@ -1,6 +1,8 @@
+ mod dispatcher;
+ mod display_connection;
+ mod headless;
++#[cfg(any(feature = "wayland", feature = "x11"))]
++mod key_message;
+ mod keyboard;
+ mod platform;
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+@@ -19,6 +21,8 @@
+ pub use dispatcher::*;
+ pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
+ pub(crate) use headless::*;
++#[cfg(any(feature = "wayland", feature = "x11"))]
++pub use key_message::*;
+ pub(crate) use keyboard::*;
+ pub(crate) use platform::*;
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+--- /dev/null
++++ b/vendor/gpui_linux/src/linux/key_message.rs
+@@ -0,0 +1,118 @@
++use std::cell::{Cell, RefCell};
++
++use xkbcommon::xkb::Keysym;
++
++/// The key event a window of this thread is dispatching, as the display server delivered it:
++/// what [`gpui::Keystroke`] leaves out. Read it from a key-down or key-up handler with
++/// [`current_key_message`].
++///
++/// `held` is what this thread saw of the modifier keys' own events since the window got the
++/// keyboard; reconcile it with the event's [`gpui::Modifiers`], which come from the display
++/// server's state and are always right about *whether* a modifier is down (a key pressed
++/// before the window got the keyboard is not in `held` on X11).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct KeyMessage {
++    /// The XKB key code minus 8: the evdev code of the physical key on every Wayland
++    /// compositor and on X servers with evdev key codes (the XKB `evdev` rules, the default of
++    /// X.Org with libinput or evdev and of Xvfb).
++    pub evdev: u32,
++    /// Whether the event is the key's release.
++    pub key_up: bool,
++    /// The modifier keys held, by side ([`HELD_SHIFT_LEFT`] …).
++    pub held: u16,
++}
++
++/// Left Shift is held.
++pub const HELD_SHIFT_LEFT: u16 = 1 << 0;
++/// Right Shift is held.
++pub const HELD_SHIFT_RIGHT: u16 = 1 << 1;
++/// Left Control is held.
++pub const HELD_CONTROL_LEFT: u16 = 1 << 2;
++/// Right Control is held.
++pub const HELD_CONTROL_RIGHT: u16 = 1 << 3;
++/// Left Alt (or Meta) is held.
++pub const HELD_ALT_LEFT: u16 = 1 << 4;
++/// Right Alt (or Meta) is held.
++pub const HELD_ALT_RIGHT: u16 = 1 << 5;
++/// Left Super is held.
++pub const HELD_SUPER_LEFT: u16 = 1 << 6;
++/// Right Super is held.
++pub const HELD_SUPER_RIGHT: u16 = 1 << 7;
++/// AltGr (`ISO_Level3_Shift`, or `Mode_switch`) is held.
++pub const HELD_ALT_GRAPH: u16 = 1 << 8;
++
++thread_local! {
++    static CURRENT: Cell<Option<KeyMessage>> = const { Cell::new(None) };
++    /// The modifier keys down, by key code, with the bit each set when it went down: a release
++    /// clears what its press set, whatever the key's symbol is by then (with Shift and AltGr
++    /// down, `ISO_Level3_Shift` can read as `Multi_key`).
++    static HELD: RefCell<Vec<(u32, u16)>> = const { RefCell::new(Vec::new()) };
++}
++
++/// The key event being dispatched on this thread: `Some` only while a window handles a
++/// key-down or key-up delivered by the display server. A keystroke GPUI replays later (the
++/// pending part of a multi-key binding that timed out) is dispatched without one; one it
++/// replays while dispatching a later key (the pending part that key did not complete) sees
++/// the later key's message. Trust it for a binding's last key only.
++pub fn current_key_message() -> Option<KeyMessage> {
++    CURRENT.with(Cell::get)
++}
++
++fn held_bit(keysym: Keysym) -> u16 {
++    match keysym {
++        Keysym::Shift_L => HELD_SHIFT_LEFT,
++        Keysym::Shift_R => HELD_SHIFT_RIGHT,
++        Keysym::Control_L => HELD_CONTROL_LEFT,
++        Keysym::Control_R => HELD_CONTROL_RIGHT,
++        Keysym::Alt_L | Keysym::Meta_L => HELD_ALT_LEFT,
++        Keysym::Alt_R | Keysym::Meta_R => HELD_ALT_RIGHT,
++        Keysym::Super_L => HELD_SUPER_LEFT,
++        Keysym::Super_R => HELD_SUPER_RIGHT,
++        Keysym::ISO_Level3_Shift | Keysym::Mode_switch => HELD_ALT_GRAPH,
++        _ => 0,
++    }
++}
++
++fn held() -> u16 {
++    HELD.with(|held| held.borrow().iter().fold(0, |bits, (_, bit)| bits | bit))
++}
++
++/// A modifier key with XKB key code `keycode` went down (with its symbol `keysym`) or up.
++pub(crate) fn modifier_key(keycode: u32, keysym: Keysym, key_up: bool) {
++    HELD.with(|held| {
++        let mut held = held.borrow_mut();
++        held.retain(|(code, _)| *code != keycode);
++        let bit = held_bit(keysym);
++        if !key_up && bit != 0 {
++            held.push((keycode, bit));
++        }
++    });
++}
++
++/// A window got the keyboard: what was held for another window is not held for it. `keys`
++/// are the keys down as the display server reports them (Wayland's `enter`), with their
++/// symbols; X11 reports none.
++pub(crate) fn keyboard_entered(keys: impl IntoIterator<Item = (u32, Keysym)>) {
++    keyboard_left();
++    for (keycode, keysym) in keys {
++        modifier_key(keycode, keysym, false);
++    }
++}
++
++/// The window lost the keyboard: no modifier key is held for it any more.
++pub(crate) fn keyboard_left() {
++    HELD.with(|held| held.borrow_mut().clear());
++}
++
++/// Runs `dispatch` with the key event of XKB key code `keycode` as the current one.
++pub(crate) fn with_key_message<R>(keycode: u32, key_up: bool, dispatch: impl FnOnce() -> R) -> R {
++    let message = KeyMessage {
++        evdev: keycode.saturating_sub(8),
++        key_up,
++        held: held(),
++    };
++    let previous = CURRENT.with(|current| current.replace(Some(message)));
++    let result = dispatch();
++    CURRENT.with(|current| current.set(previous));
++    result
++}
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/vendor/gpui_linux/src/linux/wayland/client.rs
+@@ -2094,9 +2094,20 @@
+ 
+                 this.handle_keyboard_layout_change();
+             }
+-            wl_keyboard::Event::Enter { surface, .. } => {
++            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
+                 state.enter_token = Some(());
++                // The keys already down, as evdev codes (native-endian u32s).
++                let held = keys
++                    .chunks_exact(4)
++                    .map(|key| u32::from_ne_bytes([key[0], key[1], key[2], key[3]]) + MIN_KEYCODE)
++                    .filter_map(|code| {
++                        let keymap_state = state.keymap_state.as_ref()?;
++                        let keysym = keymap_state.key_get_one_sym(Keycode::from(code));
++                        keysym.is_modifier_key().then_some((code, keysym))
++                    })
++                    .collect::<Vec<_>>();
++                crate::linux::keyboard_entered(held);
+ 
+                 if let Some(window) = state.keyboard_focused_window.clone() {
+                     drop(state);
+@@ -2104,6 +2115,7 @@
+                 }
+             }
+             wl_keyboard::Event::Leave { surface, .. } => {
++                crate::linux::keyboard_left();
+                 let keyboard_focused_window = get_window(&mut state, &surface.id());
+                 state.keyboard_focused_window = None;
+                 state.enter_token.take();
+@@ -2261,7 +2273,9 @@
+                                         state.keyboard_focused_window.as_ref().unwrap().clone();
+ 
+                                     drop(state);
+-                                    focused_window.handle_input(input.clone());
++                                    crate::linux::with_key_message(keycode.raw(), false, || {
++                                        focused_window.handle_input(input.clone())
++                                    });
+ 
+                                     // If the new scheduled time is in the past the event will repeat as soon as possible
+                                     TimeoutAction::ToInstant(event_timestamp + repeat_interval)
+@@ -2270,7 +2284,9 @@
+                             .unwrap();
+ 
+                         drop(state);
+-                        focused_window.handle_input(input);
++                        crate::linux::with_key_message(keycode.raw(), false, || {
++                            focused_window.handle_input(input)
++                        });
+                     }
+                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
+                         let input = PlatformInput::KeyUp(KeyUpEvent {
+@@ -2282,9 +2298,16 @@
+                         }
+ 
+                         drop(state);
+-                        focused_window.handle_input(input);
++                        crate::linux::with_key_message(keycode.raw(), true, || {
++                            focused_window.handle_input(input)
++                        });
++                    }
++                    _ => {
++                        if keysym.is_modifier_key() {
++                            let released = key_state == wl_keyboard::KeyState::Released;
++                            crate::linux::modifier_key(keycode.raw(), keysym, released);
++                        }
+                     }
+-                    _ => {}
+                 }
+             }
+             _ => {}
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/vendor/gpui_linux/src/linux/x11/client.rs
+@@ -1058,6 +1058,7 @@
+                     .log_err();
+             }
+             Event::FocusIn(event) => {
++                crate::linux::keyboard_entered(std::iter::empty());
+                 let window = self.get_window(event.event)?;
+                 window.set_active(true);
+                 let mut state = self.0.borrow_mut();
+@@ -1069,6 +1070,7 @@
+                 self.enable_ime();
+             }
+             Event::FocusOut(event) => {
++                crate::linux::keyboard_left();
+                 let window = self.get_window(event.event)?;
+                 window.set_active(false);
+                 let mut state = self.0.borrow_mut();
+@@ -1157,6 +1159,7 @@
+                     let keysym = key_event_state.key_get_one_sym(code);
+ 
+                     if keysym.is_modifier_key() {
++                        crate::linux::modifier_key(u32::from(event.detail), keysym, false);
+                         return Some(());
+                     }
+ 
+@@ -1200,11 +1203,13 @@
+                     keystroke
+                 };
+                 drop(state);
+-                window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+-                    keystroke,
+-                    is_held: false,
+-                    prefer_character_input: false,
+-                }));
++                crate::linux::with_key_message(event.detail.into(), false, || {
++                    window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
++                        keystroke,
++                        is_held: false,
++                        prefer_character_input: false,
++                    }))
++                });
+             }
+             Event::KeyRelease(event) => {
+                 let window = self.get_window(event.event)?;
+@@ -1220,13 +1225,16 @@
+                     let keysym = key_event_state.key_get_one_sym(code);
+ 
+                     if keysym.is_modifier_key() {
++                        crate::linux::modifier_key(u32::from(event.detail), keysym, true);
+                         return Some(());
+                     }
+ 
+                     keystroke
+                 };
+                 drop(state);
+-                window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
++                crate::linux::with_key_message(event.detail.into(), true, || {
++                    window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }))
++                });
+             }
+             Event::XinputButtonPress(event) => {
+                 let window = self.get_window(event.event)?;

@@ -47,7 +47,7 @@
 //! [`PastePart`]: console_domain::input::PastePart
 
 mod capture;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod hid;
 mod mouse;
 mod native;
@@ -395,6 +395,15 @@ impl LiveInput {
         {
             return;
         }
+        if self.dead_key(keystroke.key_char.as_deref(), &info) {
+            return;
+        }
+        if self.marked.is_some() && cfg!(target_os = "linux") {
+            // Any other key ends the compose: GPUI has committed or cancelled it already; the
+            // accent drawn at the cursor goes, and the key reaches the program as always.
+            self.marked = None;
+            cx.notify();
+        }
         let pass_next = std::mem::take(&mut self.pass_next);
         if pass_next {
             // The passthrough key context of the next key is over.
@@ -435,6 +444,25 @@ impl LiveInput {
         self.emit_all(out, cx);
     }
 
+    /// Linux: whether a key-down is a dead key as GPUI's XKB compose delivers it: the accent is
+    /// marked first, then the key comes as a character key without its character, and without
+    /// Control, Alt or Super. The character it composes comes with the next key; the dead key is
+    /// not the program's (rule 2 of `capture`), and it does not use up *Send the next key to the
+    /// program*. Elsewhere a dead key arrives with its character and is told by its text never
+    /// arriving.
+    fn dead_key(&self, key_char: Option<&str>, info: &native::KeyInfo) -> bool {
+        let modifiers = info.modifiers;
+        let command = modifiers.ctrl()
+            || modifiers.alt()
+            || modifiers.contains(Modifiers::SUPER_LEFT)
+            || modifiers.contains(Modifiers::SUPER_RIGHT);
+        cfg!(target_os = "linux")
+            && self.marked.is_some()
+            && key_char.is_none()
+            && !command
+            && matches!(info.key, Key::Char(_))
+    }
+
     fn key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let Some(info) = native::key_info(&keystroke.key, &keystroke.modifiers, true) else {
@@ -461,17 +489,34 @@ impl LiveInput {
         let cell = self.local(event.position).and_then(|p| self.grid.cell_at(p));
         let modifiers = native::modifiers(&event.modifiers);
         let mut out = Vec::new();
-        if self.mouse.press(
+        let reported = self.mouse.press(
             self.modes.mouse,
             event.modifiers.shift,
             button,
             cell,
             modifiers,
             &mut out,
-        ) {
+        );
+        if reported {
             cx.stop_propagation();
         }
         self.emit_all(out, cx);
+        if !reported && event.button == gpui::MouseButton::Middle {
+            self.paste_primary(cx);
+        }
+    }
+
+    /// Linux: a middle click the program does not take pastes PRIMARY into it, as a paste
+    /// (spec §8.4: "middle-click paste from PRIMARY on by default on Linux"). Elsewhere nothing.
+    fn paste_primary(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+                self.paste(&text, cx);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cx;
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {

@@ -1,6 +1,6 @@
 //! Physical keys (spec §5.5 "physical key where the platform provides it"): set-1 scan codes as
-//! Windows reports them, to USB HID usages (page 0x07), and keypad keys by location. Pure
-//! tables, used by the Windows key path (Spike I).
+//! Windows reports them and Linux evdev key codes, to USB HID usages (page 0x07), and keypad
+//! keys by location. Pure tables, used by the Windows and Linux key paths (Spike I).
 
 use console_domain::input::NamedKey;
 
@@ -120,9 +120,54 @@ pub(crate) fn usage(scan: u16, extended: bool, vk: u16) -> Option<u16> {
     Some(usage)
 }
 
+/// USB HID usage (Keyboard/Keypad page) of a Linux evdev key code (`KEY_*` of
+/// `linux/input-event-codes.h`): the codes 1 to 88 are the set-1 scan codes of the same keys
+/// (Num Lock aside); the others are listed.
+#[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn evdev_usage(code: u32) -> Option<u16> {
+    let code = u16::try_from(code).ok()?;
+    let usage = match code {
+        69 => 0x53, // KEY_NUMLOCK
+        1..=88 => return usage(code, false, 0),
+        89 => 0x87,                       // KEY_RO
+        92 => 0x8A,                       // KEY_HENKAN
+        93 => 0x88,                       // KEY_KATAKANAHIRAGANA
+        94 => 0x8B,                       // KEY_MUHENKAN
+        96 => 0x58,                       // KEY_KPENTER
+        97 => 0xE4,                       // KEY_RIGHTCTRL
+        98 => 0x54,                       // KEY_KPSLASH
+        99 => 0x46,                       // KEY_SYSRQ (Print Screen)
+        100 => 0xE6,                      // KEY_RIGHTALT
+        102 => 0x4A,                      // KEY_HOME
+        103 => 0x52,                      // KEY_UP
+        104 => 0x4B,                      // KEY_PAGEUP
+        105 => 0x50,                      // KEY_LEFT
+        106 => 0x4F,                      // KEY_RIGHT
+        107 => 0x4D,                      // KEY_END
+        108 => 0x51,                      // KEY_DOWN
+        109 => 0x4E,                      // KEY_PAGEDOWN
+        110 => 0x49,                      // KEY_INSERT
+        111 => 0x4C,                      // KEY_DELETE
+        117 => 0x67,                      // KEY_KPEQUAL
+        119 => 0x48,                      // KEY_PAUSE
+        121 => 0x85,                      // KEY_KPCOMMA
+        122 => 0x90,                      // KEY_HANGEUL
+        123 => 0x91,                      // KEY_HANJA
+        124 => 0x89,                      // KEY_YEN
+        125 => 0xE3,                      // KEY_LEFTMETA
+        126 => 0xE7,                      // KEY_RIGHTMETA
+        127 => 0x65,                      // KEY_COMPOSE
+        183..=194 => 0x68 + (code - 183), // KEY_F13 to KEY_F24
+        _ => return None,
+    };
+    Some(usage)
+}
+
 /// The keypad key at a scan code, as the virtual key says it is now (the virtual key already
 /// reflects Num Lock: keypad 1 is `VK_NUMPAD1` with Num Lock on and `VK_END` with it off).
 #[must_use]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn keypad_key(scan: u16, extended: bool, vk: u16) -> Option<NamedKey> {
     let on_keypad = matches!(
         (scan, extended),
@@ -180,6 +225,27 @@ mod tests {
         assert_eq!(usage(0x64, false, 0x7C), Some(0x68)); // F13
         assert_eq!(usage(0x3B, false, 0x70), Some(0x3A)); // F1
         assert_eq!(usage(0x7F, true, 0), None);
+    }
+
+    #[test]
+    fn evdev_codes_map_to_hid_usages() {
+        assert_eq!(evdev_usage(30), Some(0x04)); // KEY_A
+        assert_eq!(evdev_usage(16), Some(0x14)); // KEY_Q
+        assert_eq!(evdev_usage(28), Some(0x28)); // KEY_ENTER
+        assert_eq!(evdev_usage(96), Some(0x58)); // KEY_KPENTER
+        assert_eq!(evdev_usage(29), Some(0xE0)); // KEY_LEFTCTRL
+        assert_eq!(evdev_usage(97), Some(0xE4)); // KEY_RIGHTCTRL
+        assert_eq!(evdev_usage(100), Some(0xE6)); // KEY_RIGHTALT (AltGr)
+        assert_eq!(evdev_usage(69), Some(0x53)); // KEY_NUMLOCK
+        assert_eq!(evdev_usage(119), Some(0x48)); // KEY_PAUSE
+        assert_eq!(evdev_usage(79), Some(0x59)); // KEY_KP1
+        assert_eq!(evdev_usage(86), Some(0x64)); // KEY_102ND
+        assert_eq!(evdev_usage(88), Some(0x45)); // KEY_F12
+        assert_eq!(evdev_usage(183), Some(0x68)); // KEY_F13
+        assert_eq!(evdev_usage(194), Some(0x73)); // KEY_F24
+        assert_eq!(evdev_usage(0), None);
+        assert_eq!(evdev_usage(84), None);
+        assert_eq!(evdev_usage(1 << 20), None);
     }
 
     #[test]

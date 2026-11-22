@@ -1,34 +1,47 @@
-//! The acceptance scenarios of the notebook window on a real Windows desktop (spec §18 A, C, D,
-//! E, F): the real `console.exe`, the real `consoled.exe` it starts, a PowerShell 7 kernel in a
-//! real session host, Python and Neovim, driven through the keyboard and the mouse and read
-//! through UI Automation by `tests/scenarios.ps1`.
+//! The acceptance scenarios of the notebook window on a real desktop (spec §18 A, C, D, E, F;
+//! on Linux also G, O and R): the real `console`, the real `consoled` it starts, the default
+//! profile's kernel in a real session host, Python and Neovim, driven through the keyboard and
+//! the mouse.
+//!
+//! * **Windows:** a PowerShell 7 kernel, read through UI Automation by `tests/scenarios.ps1`.
+//! * **Linux:** the login shell (bash on the farm's builders), read through AT-SPI and driven
+//!   through XTEST by the driver in `tests/linux` (X11, or Scenario A alone on sway). The second
+//!   test, `the_text_input_on_a_desktop`, is Spike I's Linux cases (`tests/linux/spike.rs`).
 //!
 //! # Where it runs
 //!
-//! Only on an EC2 desktop builder, as its standard user `console-runner`: it opens windows,
-//! takes the focus, types, clicks, and captures the window (`docs/progress/wp/COMMON.md`, "The
-//! machine is in use by a person"). It is ignored unless asked for, and it refuses any other
-//! user:
+//! Only on an EC2 desktop builder, as its standard user (`console-runner` on Windows, `runner`
+//! on Linux): it opens windows, takes the focus, types, clicks, and captures the window
+//! (`docs/progress/wp/COMMON.md`, "The machine is in use by a person"). It is ignored unless
+//! asked for, and it refuses any other user:
 //!
 //! ```text
 //! xtask remote run --os windows --desktop --direct-nextest --prepare "xtask conpty" --wp M1-08 -- \
 //!     nextest run \
 //!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled \
 //!     -p console-host --run-ignored only --no-capture the_notebook_window
+//! xtask remote run --os linux-arm64 --desktop [--sway] --direct-nextest \
+//!     --prepare "build -p consoled -p console-host" -- \
+//!     nextest run --config-file apps/console/tests/scenarios.nextest.toml -p console \
+//!     --run-ignored only --no-capture the_notebook_window
 //! ```
 //!
-//! (`-p consoled -p console-host` builds the daemon and the session host next to `console.exe`,
+//! (`-p consoled -p console-host` builds the daemon and the session host next to `console`,
 //! where the window starts them from; the config file lets the run take minutes; `xtask conpty`
-//! installs the pinned ConPTY that a release package carries, spec §5.3.) Scenario G needs a
-//! bash kernel (M1-10) and is not run.
+//! installs the pinned ConPTY that a release package carries, spec §5.3.) On Windows, Scenario G
+//! needs a bash kernel and runs in `crates/console-ui/examples/m1_scenarios`.
 //!
-//! The run uses a channel and a data directory of its own: a fresh install for Scenario A. The
-//! script starts `console.exe` through the desktop's shell, as a person does: a test process is
-//! inside a job object that forbids breakaway (the scheduled task's of a desktop run, and
-//! cargo's), so a daemon or session host started from inside it would be refused
+//! The run uses a channel and a data directory of its own: a fresh install for Scenario A. On
+//! Windows the script starts `console.exe` through the desktop's shell, as a person does: a test
+//! process is inside a job object that forbids breakaway (the scheduled task's of a desktop run,
+//! and cargo's), so a daemon or session host started from inside it would be refused
 //! (`SpawnError::BreakawayRefused`, spec §6.3, §6.8). The window then starts the daemon as it
 //! would for a person. At the end that daemon is stopped through the channel (`stop_daemon`), on
 //! every way out of the test; the desktop builder logs its user off after the run.
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // Each test target uses its part of the driver.
+mod linux;
 
 /// Ignored unless asked for; see the top of this file.
 #[test]
@@ -37,10 +50,46 @@ fn the_notebook_window_on_a_desktop() {
     real::run();
 }
 
-#[cfg(not(windows))]
+/// Spike I on Linux (spec §19.2, `docs/progress/spikes/I.md`): dead keys and AltGr (de, pl, sv),
+/// IBus composition, modifier sides, CLIPBOARD and PRIMARY, the editor through AT-SPI. Ignored
+/// unless asked for, see the top of this file. On Windows Spike I is
+/// `crates/console-ui/examples/text_input.rs`.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_text_input_on_a_desktop() {
+    real::text_input();
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod real {
     pub(super) fn run() {
-        eprintln!("SKIP: the desktop scenarios run on Windows (UI Automation) only");
+        eprintln!("SKIP: the desktop scenarios run on Windows and Linux desktops only");
+    }
+
+    pub(super) fn text_input() {
+        eprintln!("SKIP: Spike I's window cases run on Linux desktops only");
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod real {
+    use super::linux;
+    use super::linux::notebook::{R_KERNELS, R_TICKS, r_loop};
+
+    pub(super) fn run() {
+        linux::run("m1-08", linux::notebook::run, |channel| {
+            // Scenario R runs only on X11; its loops are what the daemon must hold whole.
+            if std::env::var("CONSOLE_DESKTOP").as_deref() != Ok("x11") {
+                return None;
+            }
+            let loops: Vec<(String, String)> =
+                (1..=R_KERNELS).map(|n| (r_loop(n), format!("r{n}"))).collect();
+            Some(linux::daemon::loops_output(channel, &loops, R_TICKS))
+        });
+    }
+
+    pub(super) fn text_input() {
+        linux::run("m3-03-i", linux::spike::run, |_| None);
     }
 }
 
@@ -65,6 +114,10 @@ mod real {
         fn drop(&mut self) {
             stop_daemon(&self.0);
         }
+    }
+
+    pub(super) fn text_input() {
+        eprintln!("SKIP: Spike I on Windows is crates/console-ui/examples/text_input.rs");
     }
 
     pub(super) fn run() {

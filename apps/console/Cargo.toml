@@ -44,5 +44,13 @@ tempfile.workspace = true
 name = "show"
 harness = false
 
+# The Linux desktop driver (`tests/linux`): the window's accessibility tree read over AT-SPI
+# (D-Bus, zbus's blocking API), and the X server asked directly (a window's close request, the
+# CLIPBOARD and PRIMARY selections, screen copies). Neither adds a package to the build: GPUI's
+# Linux backend depends on both already (`accesskit_unix`, `gpui_linux`).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+x11rb = { version = "0.13", default-features = false, features = ["xtest"] }
+
 [lints]
 workspace = true
