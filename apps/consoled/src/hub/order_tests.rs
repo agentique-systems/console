@@ -81,16 +81,28 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Carries out what the store thread hands back until it is quiet, and keeps the request
-    /// channels of the host tasks the hub starts meanwhile.
+    /// Carries out what the store thread hands back, until a read queued behind its work finds
+    /// nothing new: the condition is "the store is idle", not a quiet period, so a slow builder
+    /// only makes it wait longer (bounded by a generous deadline). It keeps the request channels
+    /// of the host tasks the hub starts meanwhile.
     async fn settle(&mut self) {
-        while let Ok(Some(done)) =
-            tokio::time::timeout(Duration::from_millis(300), self.reports.recv()).await
-        {
-            match done {
-                Done::Effects(effects) => self.hub.execute(effects),
-                Done::Pruned(_) => {}
-                Done::Failed(why) => panic!("the store failed: {why}"),
+        loop {
+            let barrier = self.store.read(|_| ());
+            tokio::time::timeout(Duration::from_secs(30), barrier)
+                .await
+                .expect("the store answers within the deadline")
+                .expect("the store thread runs");
+            let mut any = false;
+            while let Ok(done) = self.reports.try_recv() {
+                any = true;
+                match done {
+                    Done::Effects(effects) => self.hub.execute(effects),
+                    Done::Pruned(_) => {}
+                    Done::Failed(why) => panic!("the store failed: {why}"),
+                }
+            }
+            if !any {
+                break;
             }
         }
         while let Ok(order) = self.orders.try_recv() {
