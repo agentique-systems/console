@@ -221,7 +221,10 @@ pub(crate) fn reopen_upload(
 }
 
 /// What a failed file operation on `path` becomes.
-fn io_error(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> StoreError + '_ {
+fn io_error<'a>(
+    what: &'static str,
+    path: &'a Path,
+) -> impl FnOnce(std::io::Error) -> StoreError + 'a {
     move |err| StoreError::io(what, path, err)
 }
 
