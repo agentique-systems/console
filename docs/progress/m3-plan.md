@@ -366,6 +366,7 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
     - Run all lists the three commands, then stops at the first failure.
   - Exporting and importing again keeps the cells.
   - The CLI works: `console runbook open|export` and `console daemon status`, from inside a kernel and from a plain terminal.
+  - **[added after M3-11's review, F10]** The CLI (`console show`, `runbook`, `daemon`) is a binary without GPUI on every platform, so that `console show` runs inside a WSL2 distribution without GPUI's shared libraries (§9.2); the Windows split of decision 10 follows the same line.
   - **[added after M3-08's review, F3]** `console-client` starts the newest installed daemon build of its channel, ordered by (installed, name), never simply its own build's. Test: after `hand_over`, an older client reconnecting first still starts the newest build.
 
 - **M3-11.**
