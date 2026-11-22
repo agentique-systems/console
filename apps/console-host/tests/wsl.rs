@@ -147,9 +147,12 @@ fn launch(program: &str, level: KernelLevel) -> LaunchSpec {
     }
 }
 
+/// What the terminal wrote, and whether its output ended; shared with the collecting thread.
+type Seen = Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>;
+
 /// What the kernel's threads hand over, collected for the test.
 struct Collected {
-    output: Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>,
+    output: Seen,
     events: std::sync::mpsc::Receiver<Event>,
     lines: std::sync::mpsc::Receiver<ChannelEvent>,
 }

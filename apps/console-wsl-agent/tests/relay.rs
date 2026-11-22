@@ -76,9 +76,12 @@ fn plain(hello: &Hello, program: &str, args: &[&str]) -> Spawn {
     }
 }
 
+/// What the terminal wrote, and whether its output ended; shared with the collecting thread.
+type Seen = Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>;
+
 /// Everything the terminal wrote, collected by a thread.
 struct Screen {
-    shared: Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>,
+    shared: Seen,
 }
 
 impl Screen {
@@ -381,10 +384,10 @@ fn bash_and_zsh_run_at_full_level_through_the_posix_scripts() -> Result<()> {
         std::thread::spawn(move || {
             let mut reader = LineReader::new(BufReader::new(from_shell));
             while let Ok(Some(Ok(line))) = reader.next_line() {
-                if let Ok(message) = ShellMessage::decode_bytes(&line) {
-                    if lines_tx.send(message).is_err() {
-                        return;
-                    }
+                if let Ok(message) = ShellMessage::decode_bytes(&line)
+                    && lines_tx.send(message).is_err()
+                {
+                    return;
                 }
             }
         });
