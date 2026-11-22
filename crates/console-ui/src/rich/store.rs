@@ -55,6 +55,11 @@ pub const DEFAULT_IMAGE_ROWS: u64 = 8;
 /// again when it is asked for.
 pub const RECOGNIZED_VIEWS_KEPT: usize = 4;
 
+/// The most bytes of item contents (payloads and fallback texts) a pane keeps read
+/// *(tunable)*: beyond it, the items out of view that were shown longest ago are let go and
+/// fetched again when they come back into view (spec §10.3: memory is bounded).
+pub const MAX_HELD_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+
 /// The kinds of CROP v1 this window renders (spec §9.1).
 const TABLE: &str = "console.table";
 const IMAGE: &str = "console.image";
@@ -126,6 +131,8 @@ pub struct ItemView {
     pub fallback_rows: Arc<Rendered>,
     /// The width its rows were made for.
     pub cols: u32,
+    /// What its content takes: its payload and its whole fallback text, in bytes.
+    pub bytes: usize,
     /// The Markdown or text source of the body, kept to lay it out again at another width.
     source: Option<Arc<str>>,
 }
@@ -340,12 +347,14 @@ impl Job {
 fn read(item: &OutputItem, content: &ItemContent, cols: u32) -> ItemView {
     let fallback: Arc<str> = content.fallback_text.as_str().into();
     let fallback_rows = Arc::new(text_rows(&fallback, cols));
+    let bytes = content.payload.len().saturating_add(content.fallback_text.len());
     let shows_fallback = |error: String| ItemView {
         body: Body::Text(Arc::clone(&fallback_rows)),
         error: Some(error),
         fallback: Arc::clone(&fallback),
         fallback_rows: Arc::clone(&fallback_rows),
         cols,
+        bytes,
         source: None,
     };
     if let ItemState::Error(reason) = &item.state {
@@ -370,6 +379,7 @@ fn read(item: &OutputItem, content: &ItemContent, cols: u32) -> ItemView {
         fallback: Arc::clone(&fallback),
         fallback_rows: Arc::clone(&fallback_rows),
         cols,
+        bytes,
         source,
     };
     match item.kind.as_str() {
@@ -469,6 +479,8 @@ pub struct RichStore {
     in_view: HashSet<ItemId>,
     /// Items being laid out again at a new width.
     relayout: HashSet<ItemId>,
+    /// The frame each item was last in view.
+    last_shown: HashMap<ItemId, u64>,
     /// Recognized Markdown being rendered again at a new width.
     rerender: HashSet<RunId>,
     frame: u64,
@@ -580,6 +592,7 @@ impl RichStore {
         let mut requests = Vec::new();
         for item in in_view {
             self.budget.shown(item.id, self.frame);
+            self.last_shown.insert(item.id, self.frame);
             match self.content.get(&item.id) {
                 None => {
                     self.content.insert(item.id, Content::Asked);
@@ -610,7 +623,50 @@ impl RichStore {
                 Some(_) => {}
             }
         }
+        self.let_go_of_contents(MAX_HELD_CONTENT_BYTES);
         requests
+    }
+
+    /// What the contents read take together, in bytes.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.content
+            .values()
+            .map(|content| match content {
+                Content::Ready(view) => view.bytes,
+                _ => 0,
+            })
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Lets go of the contents of items out of view, those shown longest ago first, until what
+    /// is kept takes at most `limit` bytes. Their images go too; their sorts stay.
+    fn let_go_of_contents(&mut self, limit: usize) {
+        let mut held = self.held_bytes();
+        if held <= limit {
+            return;
+        }
+        let mut idle: Vec<(u64, ItemId, usize)> = self
+            .content
+            .iter()
+            .filter(|(item, _)| !self.in_view.contains(item))
+            .filter_map(|(item, content)| match content {
+                Content::Ready(view) => {
+                    Some((self.last_shown.get(item).copied().unwrap_or(0), *item, view.bytes))
+                }
+                _ => None,
+            })
+            .collect();
+        idle.sort_unstable();
+        for (_, item, bytes) in idle {
+            if held <= limit {
+                break;
+            }
+            held = held.saturating_sub(bytes);
+            self.content.remove(&item);
+            self.relayout.remove(&item);
+            self.forget_image(item);
+        }
     }
 
     /// A request [`Self::frame`] made could not be sent: a later frame asks again.
@@ -697,6 +753,7 @@ impl RichStore {
     /// Forgets the items the document no longer holds (removed, their cells deleted).
     pub fn retain_items(&mut self, keep: impl Fn(ItemId) -> bool) {
         self.content.retain(|item, _| keep(*item));
+        self.last_shown.retain(|item, _| keep(*item));
         let gone: Vec<ItemId> = self.images.keys().copied().filter(|item| !keep(*item)).collect();
         for item in gone {
             self.forget_image(item);
@@ -1158,6 +1215,28 @@ mod tests {
             store.view(error.id).unwrap().error.as_deref(),
             Some("the payload is over 1 MB")
         );
+    }
+
+    /// Spec §10.3: the contents a pane keeps read are bounded; those out of view, shown longest
+    /// ago, go first, and are fetched again when they come back into view.
+    #[test]
+    fn contents_out_of_view_are_let_go_beyond_the_bound() {
+        let session = KernelSessionId::new();
+        let mut store = RichStore::new();
+        let items: Vec<OutputItem> = (0..3).map(|_| item(TEXT, "0123456789", session)).collect();
+        for (n, found) in items.iter().enumerate() {
+            store.frame(&[found]);
+            store.content_arrived(found, content(found, "{}", "0123456789"));
+            work(&mut store);
+            assert_eq!(store.held_bytes(), 12 * (n + 1));
+        }
+        // In view: the last one. Held to 24 bytes, the oldest out of view goes.
+        store.let_go_of_contents(24);
+        assert!(store.view(items[0].id).is_none(), "shown longest ago");
+        assert!(store.view(items[1].id).is_some() && store.view(items[2].id).is_some());
+        store.let_go_of_contents(0);
+        assert!(store.view(items[2].id).is_some(), "an item in view stays");
+        assert_eq!(store.frame(&[&items[0]]), vec![DaemonRequest::FetchItem(items[0].id)]);
     }
 
     #[test]
