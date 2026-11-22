@@ -539,10 +539,21 @@ fn hostile_crop_frames_are_bounded_or_end_the_session() -> Result<()> {
         let session = agent.spawn(spawn, TIMEOUT)?;
         ensure!(session.pty.wait(TIMEOUT) == Some(AgentEnd::Broken), "{mode}");
     }
-    // A window of producer bytes in one-byte frames: merged into few events, all delivered.
-    let agent = Agent::start(&direct_agent("crop-trickle"), TIMEOUT, &Cancel::new())?;
+    // A window of producer bytes in one-byte frames, taken only after the agent sent them all:
+    // merged into few events while they wait, and all delivered.
+    let sandbox = Sandbox::new()?;
+    let mut command = direct_agent("crop-trickle");
+    command.env.push(("WSL_STANDIN_LOG".into(), sandbox.log_path().into_os_string()));
+    let agent = Agent::start(&command, TIMEOUT, &Cancel::new())?;
     let spawn = spawn_with_token(&agent);
     let session = agent.spawn(spawn, TIMEOUT)?;
+    let deadline = Instant::now() + TIMEOUT;
+    while !sandbox.log().contains("trickled") {
+        ensure!(Instant::now() < deadline, "the stand-in did not send its frames");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The last frames written may still be in the pipe.
+    std::thread::sleep(Duration::from_millis(500));
     let relay = session.crop.as_ref().context("a relay: the spawn gave a token")?;
     ensure!(relay.next_event(TIMEOUT) == Some(CropEvent::Open { conn: 1, pid: Some(7) }));
     let (mut events, mut bytes) = (0, 0);
@@ -557,7 +568,7 @@ fn hostile_crop_frames_are_bounded_or_end_the_session() -> Result<()> {
         }
     }
     ensure!(bytes == CROP_WINDOW as usize, "{bytes} bytes");
-    ensure!(events < 1_000, "{events} data events for one-byte frames: not merged");
+    ensure!(events <= 8, "{events} data events for one-byte frames: not merged");
     relay.close(1)?;
     ensure!(session.pty.try_wait().is_none(), "a well-behaved trickle is no violation");
     Ok(())
@@ -650,6 +661,10 @@ fn on_linux_bash_and_zsh_run_at_full_level_through_the_real_agent() -> Result<()
         let sandbox = Sandbox::new()?;
         let home = sandbox.dir.path().join("home");
         std::fs::create_dir_all(&home)?;
+        // A home as `useradd` makes it, whatever this machine's umask (the install refuses a
+        // group-writable one); `chmod`, as this package names no OS in `cfg`.
+        let chmod = std::process::Command::new("chmod").arg("750").arg(&home).status()?;
+        ensure!(chmod.success(), "chmod 750 {}", home.display());
         let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         env.push(("WSL_STANDIN_MODE".into(), "exec".into()));
         env.push(("WSL_STANDIN_HOME".into(), home.clone().into_os_string()));

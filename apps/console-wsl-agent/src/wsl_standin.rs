@@ -212,7 +212,9 @@ fn after_spawn(mode: Option<&str>, out: &mut impl Write) -> io::Result<()> {
             for _ in 0..CROP_WINDOW {
                 send(out, &crop(1, b"x"))?;
             }
-            send(out, &ToHost::CropClose { conn: 1 })
+            send(out, &ToHost::CropClose { conn: 1 })?;
+            log("trickled");
+            Ok(())
         }
         _ => Ok(()),
     }

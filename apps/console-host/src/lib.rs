@@ -467,7 +467,7 @@ fn act(
                 };
                 match kernel::spawn(&launch, size, context) {
                     Ok(Spawned::Ready(started, integration)) => {
-                        *kernel = Some(started);
+                        *kernel = Some(*started);
                         engine.spawned(now(), integration);
                     }
                     Ok(Spawned::Starting(start)) => *starting = Some(start),

@@ -136,6 +136,14 @@ impl Sandbox {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let home = dir.path().join(home_name);
         std::fs::create_dir_all(&home).expect("the sandbox home");
+        // A home as `useradd` makes it, whatever this machine's umask: the install refuses a
+        // group-writable one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750))
+                .expect("the sandbox home's mode");
+        }
         Some(Self { sh, dir, home, fake_bin: None })
     }
 

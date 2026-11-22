@@ -1220,26 +1220,29 @@ fn verify_and_greet(
     hello_timeout: Duration,
     cancel: &Cancel,
 ) -> Result<Hello, StartError> {
-    let mut state = inner.lock();
-    let decided = loop {
-        match std::mem::take(&mut state.gate) {
-            Gate::Decided(reader) => break Some(reader),
-            Gate::Ended(reader) => {
-                drop(state);
-                let outcome = reader.finish(inner.exit_code(EXIT_WAIT));
-                return Err(StartError::NotVerified(outcome));
+    // The block ends the lock before the answer is queued (which takes it again).
+    let decided = {
+        let mut state = inner.lock();
+        loop {
+            match std::mem::take(&mut state.gate) {
+                Gate::Decided(reader) => break Some(reader),
+                Gate::Ended(reader) => {
+                    drop(state);
+                    let outcome = reader.finish(inner.exit_code(EXIT_WAIT));
+                    return Err(StartError::NotVerified(outcome));
+                }
+                other => state.gate = other,
             }
-            other => state.gate = other,
-        }
-        if cancel.is_cancelled() {
-            return Err(StartError::Agent(WslError::Cancelled));
-        }
-        if let Some(end) = &state.gone {
-            return Err(StartError::Agent(WslError::Gone(format!("{end:?}"))));
-        }
-        match inner.wait_until(state, deadline) {
-            Some(next) => state = next,
-            None => break None,
+            if cancel.is_cancelled() {
+                return Err(StartError::Agent(WslError::Cancelled));
+            }
+            if let Some(end) = &state.gone {
+                return Err(StartError::Agent(WslError::Gone(format!("{end:?}"))));
+            }
+            match inner.wait_until(state, deadline) {
+                Some(next) => state = next,
+                None => break None,
+            }
         }
     };
     let Some(reader) = decided else { return Err(StartError::Agent(WslError::Timeout)) };

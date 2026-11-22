@@ -136,7 +136,7 @@ pub enum Event {
 #[derive(Debug)]
 pub enum Spawned {
     /// The kernel runs.
-    Ready(Kernel, Option<Integration>),
+    Ready(Box<Kernel>, Option<Integration>),
     /// The kernel starts on a thread of its own; [`Event::Started`] follows.
     Starting(Starting),
 }
@@ -583,7 +583,7 @@ pub fn spawn(
         return Ok(Spawned::Starting(start_wsl(launch, size, context, setup)));
     }
     spawn_native(launch, size, context)
-        .map(|(kernel, integration)| Spawned::Ready(kernel, integration))
+        .map(|(kernel, integration)| Spawned::Ready(Box::new(kernel), integration))
 }
 
 /// [`spawn`] of a launch on this host.
