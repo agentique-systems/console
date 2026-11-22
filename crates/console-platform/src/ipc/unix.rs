@@ -517,6 +517,20 @@ pub(super) fn connect_blocking<'a>(name: impl Into<Label<'a>>) -> Result<Blockin
     connect_blocking_at(&path, me)
 }
 
+/// Connects to a Unix socket by its absolute path (a CROP endpoint, `super::CropEndpoint`, or the
+/// socket a WSL agent serves inside a distribution), checking that its server runs as this user.
+/// The directory is not checked: the server's UID is what keeps the token from another user.
+pub(super) fn connect_blocking_named(name: &str) -> Result<BlockingStream, IpcError> {
+    let path = Path::new(name);
+    if !path.is_absolute() || name.len() >= SUN_PATH_LEN {
+        return Err(IpcError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not the absolute path of a socket",
+        )));
+    }
+    connect_blocking_at(path, Identity::current()?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::Permissions;

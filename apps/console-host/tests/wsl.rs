@@ -277,6 +277,7 @@ fn collector() -> (SpawnContext<'static>, Collected) {
         output: output_tx,
         events: event_tx,
         lines: lines_tx,
+        crop: None,
     };
     let output = Arc::new((Mutex::new((Vec::new(), false)), Condvar::new()));
     let collected = Arc::clone(&output);

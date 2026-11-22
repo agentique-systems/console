@@ -110,6 +110,9 @@ async fn release_within(
                     conn.ack(seq).await?;
                 }
             }
+            // Credit returns at once; the host keeps CROP messages until a daemon acknowledges
+            // them (host.md "Rich output (1.3)").
+            Ok(Ok(Some(FromHost::Crop { credit, .. }))) => conn.consumed(credit).await?,
             Ok(Ok(Some(_))) => {}
             // The host exited; a frame cut off by its exit is no error here.
             Ok(Ok(None) | Err(ConnectionError::Ipc(IpcError::Closed))) => {

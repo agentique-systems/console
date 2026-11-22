@@ -629,12 +629,13 @@ fn host_commands_round_trip() {
 
 #[test]
 fn hosts_and_daemons_of_this_build_agree() {
-    // Contract C-2.3 defines 1.3; this build's daemon and hosts speak 1.2 until they serve
-    // 1.3's messages (host.md "Versions").
+    // Contract C-2.3 defines 1.3; this build's daemon and hosts speak it (host.md "Versions").
     assert_eq!(CURRENT, V1_3);
-    assert_eq!(negotiate(HOST_SUPPORTED, DAEMON_SUPPORTED), Ok(V1_2));
-    // A host of 1.3 meets this build's daemon at 1.2 and keeps its CROP messages for later.
-    assert_eq!(negotiate(&[V1_3], DAEMON_SUPPORTED), Ok(V1_2));
+    assert_eq!(negotiate(HOST_SUPPORTED, DAEMON_SUPPORTED), Ok(V1_3));
+    // A host of this build meets a daemon of 1.2 (a rollback) at 1.2, where nothing of CROP
+    // enters its reliable sequence.
+    assert_eq!(negotiate(HOST_SUPPORTED, &[V1_2]), Ok(V1_2));
+    assert_eq!(negotiate(&[V1_2], DAEMON_SUPPORTED), Ok(V1_2));
     assert!(!supports_crop(V1_2) && !supports_paths(V1_2));
     assert!(supports_crop(V1_3) && supports_paths(V1_3));
     let offer = hello(ClientKind::Host, "0.1.0", HOST_SUPPORTED, &[]);

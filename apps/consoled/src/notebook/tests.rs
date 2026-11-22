@@ -151,6 +151,8 @@ fn step_kinds(plan: &Plan) -> Vec<&'static str> {
             Step::Commit(_) => "commit",
             Step::Effects(_) => "effects",
             Step::Read(_) => "read",
+            Step::AssetPart { .. } => "asset part",
+            Step::AssetDrop(_) => "asset drop",
         })
         .collect()
 }

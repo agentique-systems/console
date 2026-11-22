@@ -319,7 +319,7 @@ base64 and made valid UTF-8, at most 768 KiB, without NUL, empty to clear).
 ## Rich output (1.3)
 
 Spec §9.1, §9.5, §12.1; ADR-115; the client side is in `client.md` "Typed output items and
-assets". The session host serves its kernel session's private CROP endpoint (ADR-115: a named
+assets", the producer side in `crop.md`. The session host serves its kernel session's private CROP endpoint (ADR-115: a named
 pipe with a user-only DACL and first-instance creation on Windows, a Unix socket in the `0700`
 runtime directory on POSIX, a socket inside the distribution relayed by the agent for WSL2), with
 a per-session token that is never stored and ends with the session. It reads what producers
@@ -356,8 +356,11 @@ submit, validates it (`console-crop`), and relays it:
   and treats another like one of a version it does not speak, as a host that has fallen back to
   Raw level does for 1.1: the old daemon of a rollback never sees a message it cannot read.
 - **The daemon validates again** (`host::CropReceipt::read`: `CropMessage::try_from`,
-  `CropItem::validate`; spec §12.1: untrusted), stores items and assets (assets content-addressed
-  within their quotas, client.md "Asset quotas"), and turns an item into a descriptor of the
+  `CropItem::validate`; spec §12.1: untrusted). It checks an OK item of a kind it knows against
+  that kind again (`console_crop::message::check`, with the assets the item names) and stores
+  the canonical payload; an item that fails becomes an ERROR item that keeps its fallback text.
+  It stores items and assets (assets content-addressed, within their quotas with item contents,
+  client.md "Asset quotas"), and turns an item into a descriptor of the
   document (`CropItem::descriptor`, `Document::add_item`), in a delta with its target's record.
   It **acknowledges every CROP message in the sequence and never makes one a protocol error**:
   one it still finds invalid (a host of another build or limits, a bug) it drops (`CropReceipt::
@@ -371,8 +374,15 @@ submit, validates it (`console-crop`), and relays it:
   name an asset only when that same session uploaded it completely, with the size and media type
   the item gives; otherwise the item becomes an ERROR item without assets or payload. An asset
   still incomplete when an item naming it arrives, or when its kernel session ends, is dropped,
-  and `fetch_asset` never serves an incomplete one. An asset beyond a quota is not stored and its
-  item becomes an ERROR item ("over its quota").
+  and `fetch_asset` never serves an incomplete one. An upload counts its whole size against the
+  quotas from its first part on; one beyond a quota, or beyond the 16 a session may have
+  unfinished, is refused, one that receives no part for 60 s is given up, and the item that names
+  it becomes an ERROR item.
+- **Uploads survive a daemon restart.** Before the daemon acknowledges asset parts it flushes
+  them to the upload's file and records how far the upload is in the same commit as the
+  acknowledged sequence number (`console_store::PendingAsset`). The next daemon goes on from
+  there: it cuts the file back to what was recorded and hashes it again, skips a resent part that
+  ends where the upload already is, and takes the parts after it.
 
 ## Paths and links (1.3)
 
@@ -421,13 +431,14 @@ for it.
 The negotiated version applies to the whole connection. A host sends `crop_item`,
 `crop_asset_part`, `path_translated`, and `link_resolved` only on a 1.3 connection, and the daemon
 `translate_path` and `resolve_link` only there. A receiver below 1.3 cannot decode them, so a
-peer of this build offers 1.3 only once it serves them: a daemon that negotiated 1.3 must store
-items, and a host that negotiated 1.3 must answer path questions. Until then this build's daemon
-and hosts speak at most 1.2 (`host::DAEMON_SUPPORTED`, `host::HOST_SUPPORTED`). A host of a later
-build that speaks 1.3 meets such a daemon at 1.2: its CROP endpoint then answers producers
-"unavailable" and nothing of CROP enters its reliable sequence ("Rich output (1.3)"), and while
-it holds an unacknowledged CROP message from an earlier 1.3 connection it accepts no daemon below
-1.3. The field of 1.3 in `kernel_hello` (`wsl`) is ignored by an earlier daemon.
+peer offers 1.3 only once it serves them: a daemon that negotiated 1.3 must store items, and a
+host that negotiated 1.3 must answer path questions. This build's daemon and hosts do, and speak
+1.3 (`host::DAEMON_SUPPORTED`, `host::HOST_SUPPORTED`); with a peer of an earlier build they
+negotiate the highest version both speak. A host of this build that meets a daemon below 1.3
+answers producers "unavailable" from its CROP endpoint and lets nothing of CROP into its reliable
+sequence ("Rich output (1.3)"), and while it holds an unacknowledged CROP message from an earlier
+1.3 connection it accepts no daemon below 1.3. The field of 1.3 in `kernel_hello` (`wsl`) is
+ignored by an earlier daemon.
 
 ## Interrupt and input
 

@@ -28,6 +28,7 @@
 
 mod batches;
 pub mod first_run;
+pub mod items;
 pub mod kernels;
 pub mod requests;
 mod retention;
@@ -74,6 +75,11 @@ pub struct Tunables {
     pub default_size: TerminalSize,
     /// How long a closed view is archived, reopenable, before it is deleted (spec §3.10: 7 days).
     pub view_archive: Duration,
+    /// The quotas of stored CROP assets (client.md "Asset quotas", `items`).
+    pub asset_quotas: items::AssetQuotas,
+    /// How long an upload of a CROP asset may receive no part before it is given up (`items`:
+    /// 60 s).
+    pub upload_idle: Duration,
 }
 
 impl Default for Tunables {
@@ -84,6 +90,8 @@ impl Default for Tunables {
             flush_bytes: console_store::output::FLUSH_BYTES,
             default_size: TerminalSize::clamped(80, 24),
             view_archive: Duration::from_secs(7 * 24 * 60 * 60),
+            asset_quotas: items::AssetQuotas::default(),
+            upload_idle: items::UPLOAD_IDLE,
         }
     }
 }
@@ -408,6 +416,8 @@ pub struct Notebook {
     pub(crate) detected: BTreeMap<ProfileId, String>,
     /// The run batches with a run queued or running, by their first run (`requests`).
     pub(crate) batches: BTreeMap<RunId, Batch>,
+    /// The assets of typed output items (`items`, spec §9.5, §10.1).
+    pub(crate) assets: items::AssetBook,
     /// Changes not yet taken by the hub.
     changes: Changes,
 }
@@ -433,6 +443,7 @@ impl Notebook {
             default_profile: None,
             detected: BTreeMap::new(),
             batches: BTreeMap::new(),
+            assets: items::AssetBook::default(),
             changes: Changes::default(),
         }
     }
@@ -506,6 +517,12 @@ impl Notebook {
         }
         notebook.default_profile = store.default_profile()?;
         notebook.detected = store.profile_detections()?.into_iter().collect();
+        notebook.assets = items::AssetBook::load(
+            store.assets()?,
+            store.resumed_uploads(),
+            store.item_sizes()?,
+            tokio::time::Instant::now(),
+        );
         // A batch keeps its rule across a restart (client 2.3 "Run batches"); one with no run
         // left to stop is done.
         for stored in store.run_batches()? {

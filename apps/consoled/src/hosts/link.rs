@@ -21,6 +21,10 @@
 //!   the caller ([`FromHost::Clipboard`]), which decides; a malformed one is dropped and, when
 //!   the host asked with it, answered undecided, so the host may ask again. Neither reaches a
 //!   host below 1.2, and such a host may send no write.
+//! * **CROP** (host protocol 1.3): `crop_item` and `crop_asset_part` are reliable messages of
+//!   the one sequence, read again with `CropReceipt::read` ([`FromHost::Crop`]); one found
+//!   invalid comes out as a drop to acknowledge, never as a protocol error, so no producer wedges
+//!   its session (host.md "Rich output (1.3)"). A host below 1.3 may send none.
 //!
 //! It is sans I/O: the session host's engine tests drive it with in-memory queues, and
 //! [`super::HostConnection`] drives it over the host's endpoint.
@@ -37,8 +41,9 @@ use console_protocol::common::handshake::{
     AcceptedHello, DaemonInstanceId, HandshakeError, accept_hello, hello_ack, refusal,
 };
 use console_protocol::host::{
-    self, CompletionQuery, CompletionReply, CreditError, DAEMON_UNFLUSHED_BUDGET, Delivery,
-    HostCommand, HostEvent, HostStatus, InputSequence, ReliableReceiver, SequenceGap, Window, pb,
+    self, CompletionQuery, CompletionReply, CreditError, CropReceipt, DAEMON_UNFLUSHED_BUDGET,
+    Delivery, HostCommand, HostEvent, HostStatus, InputSequence, ReliableReceiver, SequenceGap,
+    Window, pb,
 };
 use console_protocol::{Channel, ProtocolVersion};
 use prost::Message;
@@ -139,6 +144,17 @@ pub enum FromHost {
     /// (`console_domain::clipboard::ClipboardSession`) and answers with
     /// [`Link::clipboard_verdict`] where its verdict changes. Its credit is returned already.
     Clipboard(ClipboardWrite),
+    /// A new reliable CROP message (host 1.3), read again: one to store, or one to drop. Either
+    /// is acknowledged once what came before it is durable; `credit` is the output credit it
+    /// took (`CropReceipt::consumption`: once written for one to store).
+    Crop {
+        /// Its sequence number.
+        seq: u64,
+        /// What to do with it.
+        receipt: CropReceipt,
+        /// The credit it took.
+        credit: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +343,11 @@ impl Link {
                     }
                 }
             }
+            (Phase::Ready, HostBody::CropItem(_) | HostBody::CropAssetPart(_))
+                if !self.takes_crop() =>
+            {
+                Err(LinkError::Unexpected("a CROP message below host protocol 1.3"))
+            }
             (Phase::Ready, body) if host::is_reliable(&body) => {
                 if matches!(body, HostBody::KernelExited(_) | HostBody::SpawnFailed(_)) {
                     self.ended = Some(seq);
@@ -342,6 +363,13 @@ impl Link {
                             self.credit_to_return += window.consumed(len);
                         }
                         Ok(None)
+                    }
+                    Delivery::New
+                        if matches!(body, HostBody::CropItem(_) | HostBody::CropAssetPart(_)) =>
+                    {
+                        let receipt = CropReceipt::read(body);
+                        let credit = if uses_credit { len } else { 0 };
+                        Ok(Some(FromHost::Crop { seq, receipt, credit }))
                     }
                     Delivery::New => {
                         let event = HostEvent::try_from(body)?;
@@ -373,6 +401,12 @@ impl Link {
         self.out.push_back(daemon_message(DaemonBody::Credit(pb::Credit { bytes: grant })));
         self.phase = Phase::Ready;
         Ok(())
+    }
+
+    /// Whether the connection carries CROP items and assets (host 1.3, `host::supports_crop`).
+    #[must_use]
+    pub fn takes_crop(&self) -> bool {
+        self.negotiated().is_some_and(host::supports_crop)
     }
 
     /// Whether the host speaks host protocol 1.2 and reports OSC 52 writes
@@ -606,5 +640,61 @@ mod tests {
             body: Some(HostBody::ClipboardWrite(common_pb::ClipboardWrite::default())),
         };
         assert!(matches!(link.receive(message, 2), Err(LinkError::Unexpected(_))));
+    }
+
+    /// A CROP item as a host of another build might send it: `kind` and `text` as given.
+    fn crop_item(kind: &str, text: &str) -> pb::CropItem {
+        use console_protocol::common::WireId as _;
+        pb::CropItem {
+            id: console_domain::ids::ItemId::new().to_wire(),
+            kind: kind.into(),
+            schema_version: 1,
+            fallback_text: text.into(),
+            payload: "{}".into(),
+            state: common_pb::ItemState::Ok as i32,
+            at_ms: 1,
+            ..pb::CropItem::default()
+        }
+    }
+
+    /// Host.md "Rich output (1.3)": the daemon reads a CROP message again; one it finds invalid
+    /// is a drop to acknowledge, in its place in the sequence and never a protocol error, and a
+    /// valid one is a message to store. Both take credit. A host below 1.3 may send none.
+    #[test]
+    fn an_invalid_crop_message_is_acknowledged_and_dropped_never_an_error() {
+        let (mut link, _) = resumed(host::V1_3);
+        let invalid = pb::HostMessage {
+            seq: 1,
+            body: Some(HostBody::CropItem(crop_item("Not A Kind", "a\u{7}b"))),
+        };
+        let len = invalid.encoded_len() as u64;
+        match link.receive(invalid, len) {
+            Ok(Some(FromHost::Crop { seq: 1, receipt: CropReceipt::Drop(_), credit })) => {
+                assert_eq!(credit, len);
+            }
+            other => panic!("a drop, not {other:?}"),
+        }
+        let valid = pb::HostMessage {
+            seq: 2,
+            body: Some(HostBody::CropItem(crop_item("console.text", "fine"))),
+        };
+        let len = valid.encoded_len() as u64;
+        assert!(matches!(
+            link.receive(valid, len),
+            Ok(Some(FromHost::Crop { seq: 2, receipt: CropReceipt::Store(_), .. }))
+        ));
+        link.ack(2).unwrap();
+        assert!(
+            sent(&mut link)
+                .iter()
+                .any(|body| matches!(body, DaemonBody::Ack(ack) if ack.through_seq == 2))
+        );
+
+        let (mut old, _) = resumed(host::V1_2);
+        let early = pb::HostMessage {
+            seq: 1,
+            body: Some(HostBody::CropItem(crop_item("console.text", "fine"))),
+        };
+        assert!(matches!(old.receive(early, 10), Err(LinkError::Unexpected(_))));
     }
 }

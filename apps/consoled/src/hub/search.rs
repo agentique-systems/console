@@ -29,11 +29,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use console_domain::document::{CellKind, Document};
-use console_domain::ids::CellId;
+use console_domain::ids::{CellId, ItemId};
 use console_domain::limits::MAX_SEARCH_MATCHES;
 use console_domain::output::OutputSource;
 use console_domain::search::{SearchRequest, SearchScope};
-use console_protocol::client::pb;
+use console_protocol::client::{self, pb};
 use console_protocol::common::{ErrorCode, RemoteError};
 use console_store::SearchWork;
 
@@ -92,6 +92,9 @@ impl Hub {
         let Some(core) = self.core.as_ref() else {
             return refuse(ErrorCode::Unsupported, "this daemon does not serve the request yet");
         };
+        if let SearchScope::Item(item) = request.scope {
+            return self.search_item(conn, request_id, item, request);
+        }
         let sources = match sources(&core.notebook, request.scope) {
             Ok(sources) => sources,
             Err(error) => return Outcome::Now(Answer::Error(error.into()), Next::Continue),
@@ -131,6 +134,76 @@ impl Hub {
     }
 }
 
+impl Hub {
+    /// `search` of an item scope (client.md "Search", 2.3): the item's whole fallback text, read
+    /// from the store, one page of matches in it (`SearchQuery::item_page`), each naming the item
+    /// (`client::search_results`). `NOT_FOUND` for an item no document holds, or one of a
+    /// surface being deleted (spec §10.5).
+    fn search_item(
+        &mut self,
+        conn: ConnId,
+        request_id: u64,
+        item: ItemId,
+        request: SearchRequest,
+    ) -> Outcome {
+        let Some(core) = self.core.as_ref() else {
+            return refuse(ErrorCode::NotFound, "no such item");
+        };
+        let found = core.notebook.documents.values().find_map(|document| {
+            if core.notebook.deleting.contains(&document.surface()) {
+                return None;
+            }
+            let held = document.item(item)?;
+            let cell = match held.target {
+                OutputSource::Run(run) => document.run(run)?.cell,
+                OutputSource::Cell(cell) => cell,
+            };
+            Some((cell, held.target))
+        });
+        let Some((cell, target)) = found else {
+            return refuse(ErrorCode::NotFound, "no such item");
+        };
+        let (Some(outlet), Some(reply)) =
+            (self.clients.get(&conn).cloned(), self.reply_slot(conn, SEARCH_REPLY_BYTES))
+        else {
+            return Outcome::Read(Plan::default());
+        };
+        let (number, latest) = self.searches.start(conn, request.scope);
+        let mut plan = Plan::default();
+        plan.step(Step::Read(Box::new(move |store| {
+            if outlet.is_closed() {
+                return;
+            }
+            if latest.load(Ordering::SeqCst) != number {
+                let error = RemoteError::new(ErrorCode::Busy, "a newer search replaced this page");
+                let _ = reply.reply(message(request_id, Answer::Error(error.into())));
+                return;
+            }
+            let answer = match store.item_content(item) {
+                Ok(Some((_, fallback_text))) => {
+                    let page = request.query.item_page(
+                        cell,
+                        target,
+                        &fallback_text,
+                        request.after.as_ref(),
+                        request.limit,
+                    );
+                    Answer::SearchResults(client::search_results(&page, &request.scope))
+                }
+                Ok(None) => {
+                    Answer::Error(RemoteError::new(ErrorCode::NotFound, "no such item").into())
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "a search of an item failed");
+                    Answer::Error(RemoteError::new(ErrorCode::Internal, error.to_string()).into())
+                }
+            };
+            let _ = reply.reply(message(request_id, answer));
+        })));
+        Outcome::Read(plan)
+    }
+}
+
 /// The output streams a search of `scope` reads, each with the cell its matches are in
 /// (client.md "Search": scope).
 fn sources(
@@ -158,11 +231,8 @@ fn sources(
                 .ok_or_else(|| not_found("cell"))?;
             (document, Some(cell))
         }
-        // Client protocol 2.3: the fallback text of a typed output item, which this daemon
-        // does not store yet.
-        SearchScope::Item(_) => {
-            return Err(RemoteError::new(ErrorCode::Unsupported, "items are not searched yet"));
-        }
+        // Answered by `Hub::search_item`.
+        SearchScope::Item(_) => return Err(not_found("item")),
     };
     let mut sources = Vec::new();
     for cell in document.cells().iter().filter(|cell| only.is_none_or(|id| cell.id == id)) {

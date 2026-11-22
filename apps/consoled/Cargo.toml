@@ -15,6 +15,8 @@ bytes.workspace = true
 clap.workspace = true
 # Kernel sessions, runs, input events, and screens of the host protocol (`hosts`, spec §6.3).
 console-domain.workspace = true
+# Typed output items checked again for their kind before they are stored (spec §9.1, ADR-115).
+console-crop.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
 # The daemon is the only writer of the store (spec §2.2, §10); it runs on a thread of its own.
@@ -25,6 +27,7 @@ console-sync.workspace = true
 console-wsl.workspace = true
 # Encoded sizes of queued frames, for the byte bound of a client's queue.
 prost.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util"] }
 tracing.workspace = true

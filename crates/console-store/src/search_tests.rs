@@ -802,7 +802,12 @@ fn output_stored_before_the_index_is_indexed_after_the_migration_pruned_streams_
     {
         let conn = Connection::open(db_path(&h.root)).unwrap();
         conn.execute_batch(
-            "DROP TABLE run_batch_runs;
+            "DROP TRIGGER kernel_sessions_end_assets;
+             DROP TABLE blob_garbage;
+             DROP TABLE asset_uploads;
+             DROP TABLE assets;
+             DROP TABLE items;
+             DROP TABLE run_batch_runs;
              DROP TABLE run_batches;
              DROP TABLE workspace_settings;
              DROP TABLE default_profile;

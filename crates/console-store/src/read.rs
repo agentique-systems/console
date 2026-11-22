@@ -379,14 +379,13 @@ pub(crate) fn document(conn: &Connection, document: DocumentId) -> Result<Docume
         runs.push(convert("run", wire)?);
     }
 
-    // Typed output items are not stored: a stored document has none.
     let snapshot = Snapshot {
         document,
         surface: id("document", &surface)?,
         seq,
         cells,
         runs,
-        items: Vec::new(),
+        items: crate::items::document_items(conn, document)?,
     };
     Document::from_snapshot(snapshot).map_err(|err| StoreError::corrupt("document", err))
 }

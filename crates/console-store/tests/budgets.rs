@@ -505,6 +505,11 @@ fn a_store_from_before_the_budgets_counts_its_output_when_it_migrates() -> Resul
         let conn: Connection = connection(&root);
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DROP TRIGGER kernel_sessions_end_assets;
+             DROP TABLE blob_garbage;
+             DROP TABLE asset_uploads;
+             DROP TABLE assets;
+             DROP TABLE items;
              DROP TABLE run_batch_runs;
              DROP TABLE run_batches;
              DROP TABLE workspace_settings;

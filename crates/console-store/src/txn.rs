@@ -36,7 +36,8 @@ use std::path::PathBuf;
 use console_domain::document::{Delta, Document, DocumentChange};
 use console_domain::env::EnvPath;
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
+    AssetId, CellId, DocumentId, ItemId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId,
+    ViewId, WorkspaceId,
 };
 use console_domain::kernel::Profile;
 use console_domain::output::{OutputRemoval, OutputSize, OutputSource};
@@ -45,18 +46,19 @@ use console_domain::time::Timestamp;
 use console_domain::workspace::{
     Pane, Surface, View, Workspace, WorkspaceSettings, validate_draft,
 };
-use console_platform::fs::remove_file_retrying;
+use console_platform::fs::{create_private_dir_all, publish_atomic, remove_file_retrying};
 use console_protocol::common::pb;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 
-use crate::StoreError;
 use crate::codec::{
     cell_body, cell_kind, clipboard_code, encode, removal_code, run_body, run_status,
 };
 use crate::history::{self, NewHistoryEntry};
+use crate::items::{self, AssetUpload, PendingAsset, StoredAsset};
 use crate::output::{self, Budgets, OutputWriter, Pruned, Staged};
 use crate::read::KernelSessionRecord;
 use crate::store::{Failpoint, Failpoints, Paths};
+use crate::{BlobId, StoreError};
 
 /// Where a moved cell waits while the others close and open the gap (see [`Txn::shift`]).
 const PARKED: i64 = i64::MIN;
@@ -165,10 +167,12 @@ impl<'s> Txn<'s> {
     /// (module documentation); the transaction is then rolled back. On error nothing was
     /// committed (the writers are unchanged), except when the error comes from a test
     /// failpoint placed after the commit.
-    pub fn commit(self) -> Result<Committed, StoreError> {
+    pub fn commit(mut self) -> Result<Committed, StoreError> {
         if self.failed {
             return Err(StoreError::TxnFailed);
         }
+        // Blobs whose last asset went in this transaction (schema v8): rows now, files after.
+        items::collect_blob_garbage(&self.tx, self.paths, &mut self.removals)?;
         let Txn { tx, failpoints, staged, removals, .. } = self;
         failpoints.check(Failpoint::BeforeCommit)?;
         tx.commit()?;
@@ -989,11 +993,9 @@ impl<'s> Txn<'s> {
                     .execute([run.to_bytes()])?;
                 self.removals.extend(files);
             }
-            // The store has no table for typed output items: a change of one is refused, and
-            // the transaction with it.
-            DocumentChange::ItemAdded(_) | DocumentChange::ItemRemoved(_) => {
-                return Err(StoreError::invalid("item", "typed output items are not stored"));
-            }
+            // Typed output items (schema v8): the descriptor, and the assets it names go with it.
+            DocumentChange::ItemAdded(item) => items::insert_item(&self.tx, document, item)?,
+            DocumentChange::ItemRemoved(item) => items::remove_item(&self.tx, document, *item)?,
         }
         Ok(())
     }
@@ -1417,6 +1419,95 @@ fn check_view(view: &View) -> Result<(), StoreError> {
         layout.validate().map_err(|err| StoreError::invalid("view", err))?;
     }
     Ok(())
+}
+
+/// Typed output items and their assets (schema v8, [`crate::items`]).
+impl Txn<'_> {
+    /// Records a complete asset (spec §10.1 "content-addressed files"): its bytes become the
+    /// blob of their SHA-256, published from the upload's file unless that content is stored
+    /// already, then the asset's row; file first, row second (spec §10.2). Refused for an upload
+    /// that is not complete.
+    pub fn insert_asset(
+        &mut self,
+        upload: AssetUpload,
+        asset: &StoredAsset,
+    ) -> Result<(), StoreError> {
+        let AssetUpload { pending, written, path: temp, file, hasher } = upload;
+        let size = pending.size;
+        // The file is closed before it is renamed.
+        drop(file);
+        if written != size || asset.size != size {
+            let _ = remove_file_retrying(&temp);
+            return Err(StoreError::invalid("asset", "the upload is not complete"));
+        }
+        let blob = BlobId::from_bytes(sha2::Digest::finalize(hasher).into());
+        let path = items::blob_path(self.paths, &blob);
+        let stored = match items::blob_size(&self.tx, &blob)? {
+            Some(recorded) => std::fs::metadata(&path).is_ok_and(|meta| meta.len() == recorded),
+            None => false,
+        };
+        if stored {
+            let _ = remove_file_retrying(&temp);
+        } else {
+            if let Some(shard) = path.parent() {
+                create_private_dir_all(shard)?;
+            }
+            if let Err(err) = publish_atomic(&temp, &path) {
+                let _ = remove_file_retrying(&temp);
+                return Err(err.into());
+            }
+        }
+        self.atomically(|txn| {
+            items::record_asset(&txn.tx, asset, &blob)?;
+            items::forget_upload(&txn.tx, asset.id)
+        })
+    }
+
+    /// Records how far an upload is: its `received` bytes, which [`Store::sync_asset`] made
+    /// durable before (module `items`).
+    ///
+    /// [`Store::sync_asset`]: crate::Store::sync_asset
+    pub fn record_upload(&mut self, pending: &PendingAsset) -> Result<(), StoreError> {
+        self.atomically(|txn| items::record_upload(&txn.tx, pending))
+    }
+
+    /// Removes the record of an upload given up (its file goes with
+    /// [`AssetUpload::discard`]).
+    pub fn forget_upload(&mut self, asset: AssetId) -> Result<(), StoreError> {
+        self.atomically(|txn| items::forget_upload(&txn.tx, asset))
+    }
+
+    /// Removes an asset that no item names, or whose bytes go for a quota (its item keeps its
+    /// descriptor). Returns whether it was recorded. Its blob goes with its last asset.
+    pub fn delete_asset(&mut self, asset: AssetId) -> Result<bool, StoreError> {
+        self.atomically(|txn| {
+            Ok(txn
+                .tx
+                .prepare_cached("DELETE FROM assets WHERE id = ?1")?
+                .execute([asset.to_bytes()])?
+                > 0)
+        })
+    }
+
+    /// Stores an item's content: the payload the daemon validated and its whole fallback text.
+    /// After the delta that adds the item.
+    pub fn set_item_content(
+        &mut self,
+        item: ItemId,
+        payload: &str,
+        fallback_text: &str,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| {
+            let updated = txn
+                .tx
+                .prepare_cached("UPDATE items SET payload = ?2, fallback = ?3 WHERE id = ?1")?
+                .execute(params![item.to_bytes(), payload, fallback_text])?;
+            if updated == 0 {
+                return Err(StoreError::not_found("item", item));
+            }
+            Ok(())
+        })
+    }
 }
 
 fn workspace_body(workspace: &Workspace) -> Result<Vec<u8>, StoreError> {

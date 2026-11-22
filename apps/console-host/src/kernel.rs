@@ -350,6 +350,9 @@ pub struct SpawnContext<'a> {
     pub events: mpsc::UnboundedSender<Event>,
     /// Kernel-channel lines, to the host's loop.
     pub lines: mpsc::Sender<ChannelEvent>,
+    /// The session's CROP endpoint and token for the kernel's environment (spec §9.1), if it
+    /// has one.
+    pub crop: Option<&'a crate::crop::CropVariables>,
 }
 
 /// How WSL2 kernels are started: `wsl.exe`, the agent this host ships, the bounds of each step.
@@ -429,22 +432,29 @@ fn login_environment() -> EnvBlock {
 }
 
 /// `login` with Console's variables and the launch spec's overrides
-/// (`procenv::session_environment`).
+/// (`procenv::session_environment`, which also removes inherited `CONSOLE_CROP_*` variables),
+/// then the session's own CROP endpoint and token when it has them, over anything else (spec
+/// §9.1, ADR-115).
 fn with_console_variables(
     login: EnvBlock,
     launch: &LaunchSpec,
     kernel_session: KernelSessionId,
+    crop: Option<&crate::crop::CropVariables>,
 ) -> Result<Vec<(OsString, OsString)>, FailureReason> {
     let kernel_session_id = kernel_session.to_string();
     let identity = SessionIdentity {
         kernel_session_id: &kernel_session_id,
         console_version: env!("CARGO_PKG_VERSION"),
     };
-    let block =
+    let mut block =
         procenv::session_environment(login, &identity, &launch.env_overrides).map_err(|error| {
             tracing::warn!(%error, "the launch spec's environment cannot be honoured");
             FailureReason::Other
         })?;
+    if let Some(crop) = crop {
+        block.set(console_crop::ENDPOINT_VARIABLE, &crop.endpoint);
+        block.set(console_crop::TOKEN_VARIABLE, crop.token());
+    }
     Ok(block.to_vec())
 }
 
@@ -459,8 +469,9 @@ fn with_console_variables(
 fn environment(
     launch: &LaunchSpec,
     kernel_session: KernelSessionId,
+    crop: Option<&crate::crop::CropVariables>,
 ) -> Result<Vec<(OsString, OsString)>, FailureReason> {
-    with_console_variables(login_environment(), launch, kernel_session)
+    with_console_variables(login_environment(), launch, kernel_session, crop)
 }
 
 /// The program as an absolute path. Resolving a program name is profile detection's job (spec
@@ -636,7 +647,7 @@ fn spawn_native(
         Some(EnvPath::Wsl { .. }) => return Err(FailureReason::EnvironmentUnavailable),
     };
     let program = program(launch)?;
-    let env = environment(launch, context.kernel_session)?;
+    let env = environment(launch, context.kernel_session, context.crop)?;
     let prepared = if launch.level == KernelLevel::Raw {
         None
     } else {
@@ -816,7 +827,14 @@ pub fn start_wsl(
     let launch = launch.clone();
     let SpawnContext { kernel_session, output, events, lines, .. } = context;
     let started = std::thread::Builder::new().name("wsl-start".into()).spawn(move || {
-        let context = SpawnContext { kernel_session, integration_dir: None, output, events, lines };
+        let context = SpawnContext {
+            kernel_session,
+            integration_dir: None,
+            output,
+            events,
+            lines,
+            crop: None,
+        };
         let result = spawn_wsl_cancellable(&launch, size, context, &setup, &cancel);
         // Nobody takes the kernel any more (the session host dropped the start): it is killed,
         // never left running.
@@ -902,7 +920,9 @@ fn wsl_environment(
             _ => raw.push((name.clone(), value.clone())),
         }
     }
-    let env = with_console_variables(block, launch, kernel_session)?;
+    // No CROP variables yet: the agent's relayed endpoint inside the distribution comes with
+    // WSL in the product (the spawn's `crop_token` stays `None` until then).
+    let env = with_console_variables(block, launch, kernel_session, None)?;
     let mut env: Vec<(Vec<u8>, Vec<u8>)> = env
         .into_iter()
         .filter_map(|(name, value)| {
@@ -1141,7 +1161,9 @@ fn fallback_kernel(
     for (name, value) in &setup.launcher.env {
         block.set(name.clone(), value.clone());
     }
-    let mut env = with_console_variables(block, launch, context.kernel_session)?;
+    // No CROP in the fallback: a Windows endpoint cannot be reached from inside the
+    // distribution.
+    let mut env = with_console_variables(block, launch, context.kernel_session, None)?;
     let mut forwarded = vec![
         "TERM",
         "COLORTERM",

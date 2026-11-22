@@ -25,6 +25,7 @@ default-members = [
   "crates/console-document-view",
   "crates/console-sync",
   "apps/console-wsl-agent",
+  "crates/console-crop",
 ]
 
 [workspace.package]
@@ -53,6 +54,7 @@ console-session = { path = "crates/console-session" }
 console-text = { path = "crates/console-text" }
 console-document-view = { path = "crates/console-document-view" }
 console-sync = { path = "crates/console-sync" }
+console-crop = { path = "crates/console-crop" }
 
 # --- external (versions only; members pick features with `dep = { workspace = true, features = [..] }`)
 anyhow = "1.0"

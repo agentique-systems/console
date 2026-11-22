@@ -415,15 +415,22 @@ events). Deleting a cell removes its items; a clear removes the output's items w
   prunes output. Each removal is a delta of its own (`item_removed` with its target's record)
   before the delta that adds the item (`Document::add_item`); `fetch_item` of a removed item is
   `NOT_FOUND`.
-- *Asset quotas* (spec §9.5, §10.1 "Quota + LRU"; *tunable*). The daemon stores at most 256 MB
+- *Asset quotas* (spec §9.5, §10.1 "Quota + LRU"; *tunable*). The daemon keeps at most 256 MB
   of assets per kernel session (spec §9.5's per-session number), 512 MB per document, and 1 GB in
-  all. Assets are not output and do not count against the output budgets of spec §10.3. When a
-  quota is full the least recently used assets go first, those of pinned or bookmarked runs'
-  items last; their descriptors stay. An asset that would exceed a quota even then is not stored,
-  and its item becomes an ERROR item ("over its quota").
-- `fetch_item(item)` answers `item_content`: the payload (JSON text the daemon validated for the
-  kind; empty for an error item) and the whole fallback text, together at most 1 MB, so one
-  frame. Immutable: cache it by item ID. `NOT_FOUND` once removed.
+  all. An upload counts its whole declared size from its first part on, and each item's content
+  (its payload and its whole fallback text) counts against its document's quota and the total.
+  Assets and item contents are not output and do not count against the output budgets of spec
+  §10.3. When a quota is full the least recently used assets go first, those of pinned or
+  bookmarked runs' items last; their descriptors stay. An asset that would exceed a quota even
+  then is not stored, and its item becomes an ERROR item ("over its quota"); an item whose
+  content would exceed one keeps only the start of its fallback text, as an ERROR item. A kernel
+  session has at most 16 uploads unfinished at a time, and an upload that receives nothing for
+  60 s is given up; an item naming such an asset becomes an ERROR item too. An upload goes on
+  across a daemon restart from the parts the daemon had acknowledged.
+- `fetch_item(item)` answers `item_content`: the payload (for a kind the daemon knows, the
+  canonical JSON it validated for that kind; empty for an error item) and the whole fallback
+  text, together at most 1 MB, so one frame. Immutable: cache it by item ID. `NOT_FOUND` once
+  removed.
 - `fetch_asset(asset, offset, len)` answers `asset_part`: bytes from `offset`, at most `len` (0:
   the daemon's choice) and 768 KiB, at least one while any remain, with the asset's size.
   Immutable. `NOT_FOUND` for an evicted asset, and for one that never arrived whole (the daemon
@@ -607,9 +614,8 @@ its sequence number. Such a client sees an `Output` cell the daemon made only fo
 empty `Output` cell. One function applies all of this to every stream message on its way to a
 connection (`client::stream_message_for`: nothing of a later minor, items stripped below 2.3),
 and the daemon sends every stream message through it. A daemon of this build negotiates 2.3 and
-serves its requests, except those it does not serve yet, which it answers `UNSUPPORTED`:
-`fetch_item`, `fetch_asset`, and a `search` of an item scope (until it serves typed output items);
-for a WSL2 distribution, `translate_path` is `NOT_FOUND` and `resolve_link` `UNSUPPORTED` (until
+serves its requests, typed output items included (`fetch_item`, `fetch_asset`, and a `search` of
+an item scope), except those it does not serve yet: for a WSL2 distribution, `translate_path` is `NOT_FOUND` and `resolve_link` `UNSUPPORTED` (until
 it asks the distribution's agent); and `detect_profiles` does not detect WSL2 distributions yet.
 The stand-in daemon `console_client::fake::NotebookDaemon` serves all of them.
 ## Errors

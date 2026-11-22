@@ -1006,12 +1006,17 @@ dependencies = [
  "anyhow",
  "clap",
  "console-client",
+ "console-crop",
  "console-domain",
+ "console-integration-tests",
  "console-platform",
  "console-protocol",
  "console-pty",
  "console-ui",
+ "consoled",
+ "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tracing-subscriber",
 ]
 
@@ -1061,6 +1066,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-crop"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "console-document-view"
 version = "0.1.0"
 dependencies = [
@@ -1088,6 +1104,7 @@ dependencies = [
  "anyhow",
  "clap",
  "console-benchmarks",
+ "console-crop",
  "console-domain",
  "console-integration-tests",
  "console-kernel",
@@ -1097,7 +1114,10 @@ dependencies = [
  "console-session",
  "console-terminal",
  "consoled",
+ "getrandom 0.4.3",
+ "serde_json",
  "sha2 0.11.1",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1331,6 +1351,7 @@ dependencies = [
  "bytes",
  "clap",
  "console-client",
+ "console-crop",
  "console-domain",
  "console-platform",
  "console-protocol",
@@ -1339,6 +1360,7 @@ dependencies = [
  "console-wsl",
  "proptest",
  "prost",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
