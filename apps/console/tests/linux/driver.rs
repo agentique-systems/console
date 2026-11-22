@@ -657,7 +657,7 @@ fn find_x_window(pid: u32) -> Option<u32> {
         &["search", "--onlyvisible", "--pid", &pid.to_string(), "--name", "^Console$"],
     )
     .or_else(|| output("xdotool", &["search", "--onlyvisible", "--name", "^Console$"]))?;
-    text.lines().filter_map(|line| line.trim().parse().ok()).last()
+    text.lines().filter_map(|line| line.trim().parse().ok()).next_back()
 }
 
 fn collect_logs(dir: &Path, out: &mut Vec<PathBuf>) {
