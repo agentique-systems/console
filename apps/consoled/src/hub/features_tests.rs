@@ -73,9 +73,11 @@ async fn the_workbench_stream_orders_events_before_replies_and_resumes() {
     let id = fx.send(view, None).await;
     let got = frames(&mut fx.link);
     assert_eq!(events_and_reply(&got, id), (vec![3, 4], Some(2)), "the view, then its workspace");
-    assert!(
-        matches!(&got[0].1, Answer::WorkbenchEvent(e) if matches!(e.event, Some(pb::workbench_event::Event::View(_))))
-    );
+    let first = match &got[0].1 {
+        Answer::WorkbenchEvent(event) => event.event.clone(),
+        other => panic!("an event: {other:?}"),
+    };
+    assert!(matches!(first, Some(pb::workbench_event::Event::View(_))), "{first:?}");
 
     // Resumed within what is kept: the later events again.
     let id = fx.send(subscribe(Some(2)), None).await;
