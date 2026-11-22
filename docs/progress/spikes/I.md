@@ -204,15 +204,46 @@ xtask remote run --os linux-arm64 --desktop --direct-nextest --prepare "build -p
 
 ### Runs
 
-LINUX_RUNS
+| Run | Commit | Cases |
+|---|---|---|
+| 20261122-143228-46a0 | 054c9a2 | all; 6 failed: dead keys in the live cell (a stray character), IBus not reached (the window started before IBus's XIM server was registered), and Mozc's own start in direct input |
+| 20261122-150506-ed6e | 33467f2 | all, **35/35 checks pass** (one KNOWN: no live region) |
+
+Evidence of each run: `target/remote/<run>/` (job log with the `CHECK` lines, the window's and
+IBus's logs in it, `criterion/m3-03-i/results.json`, screenshots `screenshots/i-*.png`).
 
 ### Results
 
-LINUX_RESULTS
+| Case | Result | What happened |
+|---|---|---|
+| `a11y-editor` | PASS | The input editor is AT-SPI role 79 (entry) named "Input editor", Focused and Editable, with the Text interface: text "hello world", caret 11 after End, selection 6..11 after Ctrl+Shift+Left. |
+| `dead-altgr-de` (editor, live) | PASS (live after a fix) | `^` then `e` → ê, `´` then `a` → á, AltGr+Q → @, AltGr+E → € (AltGr held as `ISO_Level3_Shift` with the key, as a person presses it). The program read `êá@€`. First run: it read `'êá@€`: see gap L3. |
+| `altgr-pl` (editor, live) | PASS | AltGr+A → ą, AltGr+L → ł, Shift+AltGr+A → Ą; the program read `ąłĄ`. |
+| `dead-altgr-sv` (editor, live) | PASS (live after a fix) | `¨` then `u` → ü, AltGr+2 → @; the program read `ü@` (first run `[ü@`, gap L3). |
+| `ime-ja` (editor, live) | PASS | IBus 1.5 with Mozc through XIM (GPUI's on-the-spot preedit): typing `nihon` shows the composition `にほｎ` in the editor, not committed (shot `i-ime-ja-composing`); Space converts, Enter commits 日本 once; in a live cell the program read `日本` once. The candidate list is Mozc's own window (IBus's panel is off on the builder); its position was not measured. |
+| `modifiers` | PASS for meaning; sides not reported (gap L1) | Right Ctrl+C interrupts a program in the live cell as Left Ctrl+C does; Right and Left Shift both type capitals. Which side was held is not observable from a program, and Console has no way to know it on Linux. |
+| `clipboard` | PASS | Ctrl+C in the editor puts the selection on CLIPBOARD (read by another X client through x11rb); Ctrl+V pastes another client's CLIPBOARD; Ctrl+Shift+V in a live cell pastes it into the program. OSC 52 writes reach CLIPBOARD only after the question (workbench C and C2, same run: allowed once, then without asking). |
+| `primary` | PASS (after a fix) | A selection in the editor becomes PRIMARY for other clients; a middle click pastes another client's PRIMARY in the editor and, in a live cell, into the program (gap L4). |
+| `a11y-announce` | KNOWN | No AT-SPI `Announcement` while a live cell printed six lines: the window has no live region (all platforms; see gap L5). |
+
+Not run: Wayland input methods (text-input-v3 on sway), IBus's panel and candidate positions,
+Orca speech (manual), a keyboard with physical side keys beyond XTEST's.
 
 ### Gaps
 
-LINUX_GAPS
+| # | Gap (evidence) | Cause (pinned source) | Fix | State |
+|---|---|---|---|---|
+| L1 | Modifier sides, AltGr as a state, the physical key are not reported on Linux (`modifiers`; `keys/native.rs` sends every modifier as its left side, no AltGr, no physical key) | GPUI's `Modifiers` are booleans from the X11 state / XKB mask; modifier keys never reach a window (`Z/gpui_linux/src/linux/x11/client.rs` `KeyPress`: `if keysym.is_modifier_key() { return }`; `wayland/client.rs` `wl_keyboard::Event::Key` guards); the key code only names the keystroke | **Patch** (`vendor/patches/gpui_linux.diff`, below): `current_key_message()` with the evdev code and the modifier keys held by side; then Console reads it in `keys/native.rs` | **Proposed, not applied** (needs review, brief) |
+| L2 | `KP_` keys are named by their digit (`keystroke_from_xkb` strips `kp_`), so the keypad is not told from the main row | `Z/gpui_linux/src/linux/platform.rs` `keystroke_from_xkb` | With L1's evdev code: the location decides (as `hid::keypad_key` on Windows) | With L1 |
+| L3 | A dead key in a live cell reached the program as a stray character before the composed one (`'êá@€`, `[ü@`) | GPUI's Linux compose marks the accent (`handle_ime_preedit`) and then dispatches the dead key as a key-down without a character (`x11/client.rs` `Status::Composing`), which the capture sent as a key | **Console** (`keys/mod.rs`): a key-down without a character while a composition is marked sends nothing (the capture's rule 2) | Fixed, test `a_dead_key_composed_as_marked_text_sends_nothing` |
+| L4 | No PRIMARY selection (spec §8.4 "on Linux both CLIPBOARD and PRIMARY, middle-click paste") | Console never called GPUI's `write_to_primary`/`read_from_primary` | **Console** (`editor/mod.rs`, `keys/mod.rs`): the editor's selection becomes PRIMARY; a middle click pastes it in the editor and into a live cell | Fixed, test `a_selection_becomes_primary_and_a_middle_click_pastes_it` |
+| L5 | No polite announcement of a live cell's output (spec §8.5) | The window has no live region (no `Live::Polite` node anywhere in `console-ui`; M2-05 noted it) | **Console**, all platforms: a rate-limited polite region per live cell (the spike's `app.rs` has one); AccessKit maps it to AT-SPI `Object:Announcement` (`accesskit_atspi_common` `adapter.rs:72-77`) | Open (not Linux-specific) |
+| L6 | Output and live screens were invisible to AT-SPI (Orca): a `Terminal` node's value is not exposed | AccessKit gives a node AT-SPI's Text interface only with `TextRun` children (`accesskit_consumer` `text.rs:1402`) | **Console** (`terminal/element.rs`): each region carries its text as text runs, one per line | Fixed, test `the_text_runs_are_the_lines_of_the_region_text`; every output check of the Linux driver reads through it |
+| L7 | The focused live cell has no accessible node: Orca hears the whole window when a program takes the keyboard (GUI log: "focused element … has no accessibility node") | `keys/mod.rs` `LiveInput::element` gives its `div` an id and no role | **Console**, all platforms: a role and a name for the capture | Open |
+
+Not gaps: dead keys and AltGr in the editor and in live cells on de, pl and sv (xkb compose in
+GPUI); IBus composition through XIM, inline at the caret, committed once; CLIPBOARD both ways;
+the editor as an editable text with caret and selection; OSC 52 through the question only.
 
 ### The `gpui_linux` patch (proposed, not applied)
 
@@ -234,4 +265,13 @@ workspace inheritance resolved, a root `[patch]` entry, and the Windows patch's 
 
 ### Proposed decision (Linux)
 
-LINUX_DECISION
+**Keep GPUI on Linux too.** XKB compose, XIM and AccessKit's AT-SPI adapter carry every text
+input and accessibility case of the spike; what failed was Console's (fixed: L3, L4, L6, and the
+terminal font below) or is Console's to add on every platform (L5, L7). One `gpui_linux` patch is
+needed for modifier sides, AltGr and the physical key (L1, L2): the shape of ADR-110, carried the
+same way once reviewed. Until it is, Linux key events carry left sides only and no physical key,
+which no program in the scenarios needs but kitty-protocol programs that ask for them would see.
+
+Found in the same runs, outside Spike I's list: GPUI's Linux text system resolves fonts by family
+name only, so the fontconfig alias `monospace` named no font and terminal text was set in a
+proportional fallback; `terminal/metrics.rs` now names the distributions' monospaced families.

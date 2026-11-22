@@ -5,14 +5,67 @@ with the same gates. This draft lists each P0 row of spec §16 with its Linux ev
 what is still missing; M3-18 turns it into the exit's table.
 
 * **Window**: the Linux desktop driver (`apps/console/tests/linux`, AT-SPI and XTEST) on the
-  farm's Xvfb desktop (Ubuntu 24.04 arm64, lavapipe, `runner` with bash as login shell), the
-  same scenario list and checks as the Windows drivers. Named checks and screenshots are in each
-  run's results (`criterion/<scenario>/results.json`, `screenshots/*.png`).
+  farm's Xvfb desktop (Ubuntu 24.04 arm64, lavapipe, `runner` with bash as login shell), with
+  the scenario list and checks of the Windows drivers (bash and PowerShell 7 for PowerShell and
+  Git Bash). Named checks are in each run's `criterion/<scenario>/results.json`, screenshots in
+  its `screenshots/`.
 * **Headless**: `integration-tests/tests/scenarios_m1.rs` (A, C, D, E, F, G with bash on
-  Linux) and the other integration and contract suites on a Linux arm64 builder.
+  Linux since M3-03) and the integration and contract suites on a Linux arm64 builder.
 
-Runs (`xtask remote run` IDs): RUNS_LIST
+Runs: **D1** 20261122-143228-46a0 at 054c9a2 (window: notebook A, C, D, E, F, G, O, R 49/49
+checks, the daemon's copy of R's five loops whole; W 43/43, the daemon's copy of the loop whole;
+workbench S, C, R, M, C2, L, P, K 93/95; Spike I first pass),
+RUN_D2_LINE
+RUN_SWAY_LINE
+RUN_GATES_LINE
 
 | ID | Requirement | Linux evidence | Missing for parity |
 |---|---|---|---|
-ROWS
+| F-001 | Notebook surface with a kernel from a profile | Window A (D1: the default view's bash notebook at Full level, editor focused; shot `a-1-open`); headless `scenario_a_first_notebook_runs_git_status` | Scenario A on sway: SWAY_RESULT |
+| F-002 | Input editor, multi-line, history | Window A, K walk (D1); Spike I: the editor is an AT-SPI editable text with caret and selection; dead keys, AltGr (de, pl, sv) in the editor; CLIPBOARD and PRIMARY (D1, D2) | History and completion keys not driven in the Linux window (headless `serving::history_*` covers the daemon side) |
+| F-003 | Full-level bash (and pwsh) | Headless kernel contract suites (`console-host::full`, `full_kernels`) on Linux arm64; window: bash and PowerShell 7 notebooks (S, K) | — |
+| F-004 | Full-level zsh, fish | zsh: contract suite (M0-04, M2 run 20261121-122958-14e9) | fish at Full level: M3-05 |
+| F-005 | Command cells: command, status, exit status, duration, cwd | Window A (`git status`: exact command, exit 0, duration, directory), headless A | — |
+| F-006 | Live cells, interrupt, focus switching | Window E, F (D1: Ctrl+C ends `ping`, Interrupted, `$x` kept; Escape to the editor, click back), K walk (Ctrl+Shift+Up, Send the next key) | Modifier sides and AltGr are not reported on Linux (GPUI gap, `vendor/patches/gpui_linux.diff` proposed, not applied) |
+| F-007 | Alternate screen | Window D (nvim fills the pane, its screen readable through AT-SPI, one cell, no frames), W (nvim in a 2 × 2 layout across both restarts) | — |
+| F-008 | Finished output as logical lines, reflowed per client | Window A, every output check reads the reflowed rows through AT-SPI | — |
+| F-009 | Background output cells | Window G (D1: the cell finishes in 0.3 s, "done" in its own background-output cell); headless G with Full-level bash | — |
+| F-010 | Kernel completion in the input editor | Headless kernel contract suites (completion) on Linux | Not driven in the Linux window |
+| F-011 | Daemon-owned surfaces, documents, runs | Window C (same cells after reopen), W (daemon's copy read back), headless C | — |
+| F-012 | GUI exit keeps kernels; reopen reconnects | Window C (restore 351 ms, the ping still live, the draft back), P, W (GUI closed 8 s, every process the same) | — |
+| F-013 | Daemon crash keeps kernels running | Window R (D1: five kernels, daemon killed, a new one started by the window, every host and kernel the same process, each loop's 60 lines whole in the daemon's copy), W (daemon killed under four notebooks); headless `upgrade::scenario_r_…` (M2) | The update half of R (`upgrade.rs`) is headless only |
+| F-014 | Workspaces, views, sidebar, splits, resize, focus navigation | Window S, R(resize), K (D1/D2), Scenario R's five-pane layout | — |
+| F-015 | Layout persistence | Window P (same view, panes, widths, focused pane after a GUI restart), W | — |
+| F-016 | Lifecycle actions | Window L (D1: dialog lists bash exclusive, PowerShell unaffected; Keep running → 1 detached), K (close view: 3 detached) | Kernel manager is P1 |
+| F-017 | Kernel restart | Window M (D1: "Kernel restarted", run 1, last directory, earlier cells kept) | — |
+| F-018 | Command palette, full keyboard operation | Window K walk (D1/D2: palette, commands with keys, workspace and view from the palette, notebooks, split, focus, resize, live program entered and left, keymap file's notice and keys) | K_WALK_NOTE |
+| F-019 | Search, including output not loaded | Window H (D2: Ctrl+F finds the line near the end of the flood) | H_SEARCH_NOTE |
+| F-020 | Output budgets, pruning, memory | Window H (D2) | H_MEMORY_NOTE |
+| F-021 | Daemon autostart, detachment, single instance, idle exit | The window starts its daemon (`setsid`: the builder's user has no user manager here) and starts it again after a kill (R, W); platform contract tests on Linux | systemd user unit path: M3-05 (`--user-manager` runs) |
+| F-022 | SSH and nested shells as live cells | Window O (D1: `ssh` to a user sshd on 127.0.0.1 stays live until the connection ends; the remote side read exactly `bye`: no title, clipboard or other answer injected); headless `ssh_stays_live…` (M2) | — |
+| F-023 | Pinned ConPTY, Job Objects, named pipes | Not applicable on Linux: POSIX PTY, process groups, Unix sockets (spec §13.2), covered by `console-pty` and `console-platform` suites in the Linux gates | — |
+| F-047 | Contributor workflow with cargo and xtask | Linux `xtask ci` and `xtask ci --gui` (GATES_NOTE) | Fresh Ubuntu check: M3-05 |
+
+## What the window found on Linux (fixed in `console-ui`, M3-03)
+
+* Output and live screens were not readable by Orca: AccessKit gives a `Terminal` node AT-SPI's
+  Text interface only with text runs, and the region was one value. Each region now carries its
+  text as one text run per line (`terminal/element.rs`, `text_runs`).
+* The terminal font was a proportional fallback set in cells (spaced-out letters): GPUI's
+  Linux text system knows no fontconfig alias, and `monospace` named no font. The Linux
+  families are now named (`terminal/metrics.rs`).
+* PRIMARY did not exist (spec §8.4): a selection in the editor now becomes PRIMARY, and a middle
+  click pastes PRIMARY in the editor and in a live cell.
+* A dead key in a live cell reached the program as a stray character before the composed one
+  (GPUI's Linux compose marks the accent, then dispatches the key without a character); it now
+  sends nothing (`keys/mod.rs`).
+
+## Open for parity
+
+* Modifier sides, AltGr as a state, physical key on Linux: GPUI gap; the proposed
+  `gpui_linux` patch needs review (Spike I, Linux part).
+* A live cell's new output is not announced (no live region in the window, all platforms;
+  spec §8.5).
+* The focused live cell is an element without a role: AT-SPI (and UI Automation) announce the
+  whole window when it takes the focus (GUI log: "focused element … has no accessibility node").
+* Scenario B on Linux (M3-18), the x86_64 pass (M3-18), fish Full and systemd units (M3-05).
