@@ -24,40 +24,50 @@ use super::x11::{SelectionOwner, X11};
 
 /// Runs the cases; returns the failed checks.
 pub(crate) fn run(d: &mut Driver) -> usize {
-    // IBus with Mozc for the Japanese case: started before the window, which connects to its
-    // XIM server at start (XMODIFIERS).
-    let ibus = Ibus::start(d);
-    if ibus.is_some() {
-        d.env.push(("XMODIFIERS".into(), "@im=ibus".into()));
+    // Without an input method first: the keyboard as X delivers it.
+    if !open(d) {
+        return d.finish();
     }
+    editor_a11y(d);
+    layouts(d);
+    d.desktop.layout("us", None);
+    modifiers(d);
+    clipboard(d);
+    primary(d);
+    announcements(d);
+    // Then IBus with Mozc, started before the window, which connects to its XIM server when it
+    // starts (XMODIFIERS).
+    let closed = d.close();
+    d.check("ime-ja", "the window closes for the input method's run", closed, "");
+    let ibus = Ibus::start(d);
+    match &ibus {
+        Some(ibus) => {
+            d.env.push(("XMODIFIERS".into(), "@im=ibus".into()));
+            if open(d) {
+                japanese(d, ibus);
+            }
+        }
+        None => {
+            d.check("ime-ja", "IBus with Mozc starts with its XIM server", false, "see the log");
+        }
+    }
+    let failed = d.finish();
+    drop(ibus);
+    failed
+}
+
+/// Starts the window and waits for its bash notebook.
+fn open(d: &mut Driver) -> bool {
     if !d.start() {
         d.check("I", "the window opens", false, "");
-        return d.finish();
+        return false;
     }
     let header = wait_for(180, || {
         let name = d.name_of("console.pane.header");
         (name.contains("bash") && !starting(&name)).then_some(name)
     });
     d.check("I", "a bash notebook opens", header.is_some(), d.name_of("console.pane.header"));
-    if header.is_none() {
-        return d.finish();
-    }
-    editor_a11y(d);
-    layouts(d);
-    modifiers(d);
-    clipboard(d);
-    primary(d);
-    match &ibus {
-        Some(ibus) => japanese(d, ibus),
-        None => {
-            d.check("ime-ja", "IBus with Mozc starts", false, "see the log");
-        }
-    }
-    announcements(d);
-    d.desktop.layout("us", None);
-    let failed = d.finish();
-    drop(ibus);
-    failed
+    header.is_some()
 }
 
 /// Empties the focused editor.

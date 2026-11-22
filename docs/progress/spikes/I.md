@@ -176,3 +176,62 @@ to decide; a TSF patch (3–5 weeks) is not justified by any measured case.
 commit as one text; no release without a press), `keys.rs` minus the hook (use
 `current_key_message()`), and the system caret; drop `crates/console-ui/src/input/` where it
 encodes bytes (§5.5).
+
+---
+
+## Linux (M3-03, 2026-11-22)
+
+Spec §19.2: spikes repeat when a platform enters its phase. **Run on EC2 Linux desktop
+builders** (Ubuntu 24.04, arm64 Graviton c6g/c7g, the farm's Xvfb display `:99` 1920×1080,
+Mesa lavapipe through Vulkan, a D-Bus session with AT-SPI on; `runner`, a standard user, bash
+as login shell). Nothing ran on the local PC. Unlike the Windows spike, the cases run in the
+**real window** (`console`, its daemon and session hosts), not a spike app: the editor is the
+input editor, the "live cell" a real one running `read -r line; echo …` in bash, so what the
+program read is the cell's output.
+
+Driver: `apps/console/tests/linux/spike.rs` (test `the_text_input_on_a_desktop` in
+`apps/console/tests/scenarios.rs`), on the Linux desktop driver (`tests/linux`): AT-SPI read
+over zbus (`Cache.GetItems`, `AccessibleId`, the Text, Component and Action interfaces),
+XTEST through `xdotool` (`key`, `keydown`/`keyup` for chords held as a person holds them),
+layouts with `setxkbmap`, the X selections read and owned with x11rb as another application
+would, IBus 1.5 with Mozc started by the test (`ibus-daemon --xim`, the window started with
+`XMODIFIERS=@im=ibus`).
+
+```
+xtask remote run --os linux-arm64 --desktop --direct-nextest --prepare "build -p consoled -p console-host" -- \
+    nextest run --config-file apps/console/tests/scenarios.nextest.toml -p console --run-ignored only --no-capture the_text_input
+```
+
+### Runs
+
+LINUX_RUNS
+
+### Results
+
+LINUX_RESULTS
+
+### Gaps
+
+LINUX_GAPS
+
+### The `gpui_linux` patch (proposed, not applied)
+
+`vendor/patches/gpui_linux.diff` (124 lines added, 85 of them a new file): the shape of the
+Windows patch's `current_key_message()`. `gpui_linux` gains `current_key_message()` →
+`KeyMessage { evdev, key_up, held }` while a window handles a key-down or key-up: the evdev
+code of the physical key (XKB key code − 8) and the modifier keys held, by side
+(`HELD_SHIFT_LEFT` … `HELD_ALT_GRAPH`). The held set is kept from the modifier keys' own
+events, which GPUI drops before dispatch today (`x11/client.rs` `if keysym.is_modifier_key()
+{ return }`, `wayland/client.rs` the `Key` handler's guards), and cleared when the window
+loses the keyboard (X11 `FocusOut`, Wayland `Leave`). X11 (also behind XIM, whose forwarded
+events come back through the same `KeyPress`) and Wayland (with key repeat). Console's side,
+once the patch is accepted: `keys/native.rs` on Linux takes sides and AltGr from `held`, the
+physical key from `evdev` through an evdev → HID table, keypad keys from the location.
+
+**Not built and not applied**: the brief allows a GPUI patch only after review. Applying it is
+the same mechanism as `gpui_windows` (ADR-110): `vendor/gpui_linux/` with the manifest's
+workspace inheritance resolved, a root `[patch]` entry, and the Windows patch's upgrade rule.
+
+### Proposed decision (Linux)
+
+LINUX_DECISION
