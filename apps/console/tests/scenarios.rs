@@ -28,7 +28,8 @@
 //! as tab-separated text, its fallback text found by find; an image is decoded and shown; a
 //! broken image, an image over 50 megapixels, and an invalid payload are error items showing
 //! their fallback text while the window and the daemon go on; a CSV output offers its table
-//! view. Its screenshots are `j-1-table`, `j-2-sorted`, `j-3-error`, `j-4-rendered`:
+//! view, and JSON over the cell cap offers none. Its screenshots are `j-1-table`, `j-2-sorted`,
+//! `j-3-error`, `j-4-rendered`:
 //!
 //! ```text
 //! xtask remote run --os windows --gpui --desktop --direct-nextest --prepare "xtask conpty" \

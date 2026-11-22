@@ -21,8 +21,8 @@
 # keyboard, copied as tab-separated text, its fallback text found by find; an image is decoded
 # and shown; a broken image, an image over 50 megapixels, and an invalid payload sent straight
 # to the session's CROP endpoint are error items showing their fallback text, and the window
-# and the daemon go on; a CSV output offers its table view. Screenshots j-1-table, j-2-sorted,
-# j-3-error, j-4-rendered.
+# and the daemon go on; a CSV output offers its table view, JSON over the cell cap none.
+# Screenshots j-1-table, j-2-sorted, j-3-error, j-4-rendered.
 #
 # Output: one line per check (CHECK <tab> scenario <tab> ok|FAIL <tab> what <tab> detail), and
 # in -Out: results.json and shots/<name>.json (the window as PNG, base64). Exit code: 0 = every
@@ -437,6 +437,17 @@ $pipe.Dispose()
     Check 'J' 'the table view replaces the output when switched on' (($null -ne $rendered) -and ($plain -match 'parse,12.4')) "$(NameOf $rendered)"
     Shot 'j-4-rendered'
   }
+
+  # JSON over the cells a table may have (one object of 1,024 keys, then 1,000 empty ones:
+  # 15 KB that would be a million cells): no view is offered, and the window goes on.
+  $keys = (0..1023 | ForEach-Object { '"c' + $_ + '":0' }) -join ','
+  [IO.File]::WriteAllText((Join-Path $work 'wide.json'), '[{' + $keys + '}' + (',{}' * 1000) + ']')
+  $wide = RunCommand 'Get-Content wide.json'
+  Start-Sleep -Seconds 3
+  $offered = if ($wide) { ById "console.cell.$($wide.Cell).view-switch" }
+  $after = RunCommand 'echo still-alive'
+  $alive = if ($after) { WaitFor { $o = OutputOf $after.Cell; if ($o -match 'still-alive') { $o } } 15 }
+  Check 'J' 'JSON over the cell cap offers no view, and the window goes on' (($null -ne $wide) -and ($null -eq $offered) -and ($null -ne $alive) -and -not $script:proc.HasExited) "$($wide.Label); offered: $(NameOf $offered)"
 }
 
 $script:restoreMs = $null
