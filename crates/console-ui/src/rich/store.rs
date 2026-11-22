@@ -810,7 +810,7 @@ impl RichStore {
                 Body::Table(table) => Some(Arc::clone(table)),
                 _ => None,
             },
-            TableKey::Run(run) => match self.recognized_view(run)? {
+            TableKey::Run(run) => match &**self.recognized_view(run)? {
                 RecognizedView::Table(table) => Some(Arc::clone(table)),
                 RecognizedView::Markdown { .. } => None,
             },
@@ -1308,6 +1308,47 @@ mod tests {
         work(&mut store);
         assert_eq!(store.recognized(plain), None);
         assert!(store.blocks(Some(plain), &[]).is_empty());
+    }
+
+    proptest::proptest! {
+        /// Random contents of every kind (random Markdown, text, JSON, tables, images, unknown
+        /// kinds) at random widths: reading and laying them out never panics, an item always
+        /// takes at least its title and one row, and what cannot be shown keeps its fallback.
+        #[test]
+        fn random_contents_never_panic(
+            kind in proptest::prop_oneof![
+                proptest::strategy::Just(TABLE),
+                proptest::strategy::Just(IMAGE),
+                proptest::strategy::Just(MARKDOWN),
+                proptest::strategy::Just(TEXT),
+                proptest::strategy::Just("console.chart"),
+            ],
+            raw in "\\PC{0,120}",
+            markdown in "[#*_`\\[\\]()<>!|a-z0-9 \n-]{0,300}",
+            cols in 1u32..200,
+        ) {
+            let session = KernelSessionId::new();
+            let mut store = RichStore::new();
+            store.set_layout(RichLayout { cols, ..RichLayout::default() });
+            let found = item(kind, &raw.replace(|c: char| c.is_control() && c != '\n', ""), session);
+            for payload in [
+                raw.clone(),
+                serde_json::json!({ "markdown": markdown }).to_string(),
+                serde_json::json!({ "text": markdown }).to_string(),
+                serde_json::json!({ "asset": 0, "width": cols, "height": 0 }).to_string(),
+            ] {
+                let mut store = RichStore::new();
+                store.set_layout(RichLayout { cols, ..RichLayout::default() });
+                store.content_arrived(&found, content(&found, &payload, &found.fallback_preview));
+                work(&mut store);
+                let view = store.view(found.id).expect("read");
+                proptest::prop_assert!(store.item_rows(&found) >= 2);
+                proptest::prop_assert_eq!(&*view.fallback, found.fallback_preview.as_str());
+            }
+            store.content_arrived(&found, content(&found, &raw, &found.fallback_preview));
+            work(&mut store);
+            proptest::prop_assert!(store.view(found.id).is_some());
+        }
     }
 
     /// Only [`RECOGNIZED_VIEWS_KEPT`] views are kept; one switched on after it was let go is

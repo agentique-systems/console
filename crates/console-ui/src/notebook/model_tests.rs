@@ -17,6 +17,8 @@ use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
 use console_domain::time::Timestamp;
 use console_domain::workspace::Surface;
 
+use console_protocol::client::ItemContent;
+
 use super::*;
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
 
@@ -944,4 +946,125 @@ fn markdown_is_rendered_and_its_rows_are_counted() {
     model.frame(0);
     assert_eq!(model.markdown(note).map(|r| r.rows.len()), Some(5));
     assert_eq!(height(&model), Some(CHROME + 5 * ROW));
+}
+
+// ---- typed output items and recognized output (spec §9.1–§9.5) ---------------------------------
+
+const TABLE_PAYLOAD: &str = r#"{"columns":[{"name":"name","type":"string"},{"name":"duration_ms","type":"number"}],"rows":[["parse",12.4],["render",8.1]]}"#;
+const TABLE_TEXT: &str = "name\tduration_ms\nparse\t12.4\nrender\t8.1";
+
+/// A table item of `run`, attached on the daemon's side.
+fn attach_table(daemon: &mut Daemon, run: RunId) -> (OutputItem, Vec<Delta>) {
+    let item = OutputItem {
+        id: ItemId::new(),
+        target: OutputSource::Run(run),
+        kind: "console.table".into(),
+        schema_version: 1,
+        fallback_preview: TABLE_TEXT.into(),
+        fallback_bytes: TABLE_TEXT.len() as u64,
+        state: console_domain::item::ItemState::Ok,
+        payload_bytes: TABLE_PAYLOAD.len() as u64,
+        assets: Vec::new(),
+        provenance: console_domain::item::Provenance {
+            kernel_session: daemon.kernel,
+            run: Some(run),
+            producer_pid: None,
+        },
+        created_at: Timestamp(1_500),
+    };
+    let deltas = daemon.document.add_item(item.clone()).expect("attach");
+    (item, deltas)
+}
+
+/// Runs the rich output's background work as the pane does.
+fn rich_work(model: &mut NotebookModel) {
+    loop {
+        let jobs = model.rich_mut().take_jobs();
+        if jobs.is_empty() {
+            return;
+        }
+        for job in jobs {
+            model.rich_mut().job_done(job.run());
+        }
+    }
+}
+
+/// Spec §9.1: a run's typed output items are laid out below its output, in its height (so
+/// scrolling and find place everything after them), and their contents are fetched once they
+/// are in view; a table item then takes its title, its column names, and its rows.
+#[test]
+fn items_take_rows_below_the_output_and_are_fetched_in_view() {
+    let mut daemon = Daemon::new();
+    let (cell, run, _) = daemon.submit("console show results.csv");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    let (item, deltas) = attach_table(&mut daemon, run);
+    for delta in deltas {
+        model.apply(DaemonEvent::Delta(delta));
+    }
+    model.apply(DaemonEvent::Delta(daemon.finish(run, RunStatus::Succeeded)));
+    assert!(model.has_item(item.id));
+
+    let frame = model.frame(0);
+    assert!(frame.requests.contains(&DaemonRequest::FetchItem(item.id)));
+    let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
+    // Before its content: its title and the preview's three lines.
+    assert_eq!(shown.height, CHROME + ROW + 4 * ROW);
+    assert_eq!(shown.items_top, Some(CHROME + ROW));
+    assert_eq!(shown.item_rows, 0..4);
+    assert_eq!(model.blocks(cell), vec![(Block::Item { item: item.id }, 4)]);
+    assert!(!model.frame(0).requests.contains(&DaemonRequest::FetchItem(item.id)), "once");
+
+    let content = ItemContent {
+        item: item.id,
+        payload: TABLE_PAYLOAD.into(),
+        fallback_text: TABLE_TEXT.into(),
+    };
+    model.apply(DaemonEvent::ItemContent(content));
+    rich_work(&mut model);
+    let frame = model.frame(0);
+    let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
+    assert_eq!(shown.height, CHROME + ROW + (1 + 1 + 2) * ROW);
+
+    // Collapsed, the cell hides its items with its output.
+    model.toggle_collapsed(cell);
+    let frame = model.frame(0);
+    let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
+    assert_eq!((shown.height, shown.items_top), (CHROME + ROW, None));
+}
+
+/// Spec §9.3: a finished run's whole output that is CSV offers a table view; switched on, the
+/// view replaces the output's rows; find going to a line of the output shows it again. A run
+/// still running offers nothing.
+#[test]
+fn a_finished_csv_output_offers_its_table_view() {
+    let mut daemon = Daemon::new();
+    let (cell, run, _) = daemon.submit("Get-Content results.csv");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 3)));
+    model.frame(0);
+    assert_eq!(model.next_recognition(), None, "a run in progress is not looked at");
+    model.apply(DaemonEvent::Delta(daemon.finish(run, RunStatus::Succeeded)));
+    model.frame(0);
+    let (asked, source, size) = model.next_recognition().expect("the finished run");
+    assert_eq!((asked, source, size.lines), (run, OutputSource::Run(run), 3));
+    assert_eq!(model.next_recognition(), None, "one at a time");
+    model.rich_mut().recognize_output(run, "name,duration_ms\nparse,12.4\nrender,8.1".into());
+    rich_work(&mut model);
+    model.apply(lines(OutputSource::Run(run), 0, 3));
+    let frame = model.frame(0);
+    let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
+    assert_eq!(shown.height, CHROME + ROW + 3 * ROW + ROW, "the output, then the switch");
+    assert!(!model.shows_rendered_view(cell), "the plain output is the default");
+
+    model.toggle_rendered_view(cell);
+    assert!(model.shows_rendered_view(cell));
+    let frame = model.frame(0);
+    let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
+    assert_eq!(shown.height, CHROME + ROW + ROW + (1 + 2) * ROW, "switch and table, no output");
+    assert_eq!(shown.output_rows, 0..0);
+
+    assert!(model.reveal(cell, OutputSource::Run(run), 1));
+    assert!(!model.shows_rendered_view(cell), "find shows the output again");
 }

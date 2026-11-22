@@ -1642,7 +1642,9 @@ impl NotebookModel {
             .iter()
             .map(|cell| {
                 let chrome = self.chrome_of(cell.id);
-                let shown = !self.is_hidden(cell.id) && self.output_of(cell.id).is_some();
+                let shown = !self.is_hidden(cell.id)
+                    && !self.view.is_output_replaced(cell.id)
+                    && self.output_of(cell.id).is_some();
                 let output_rows = if shown {
                     cell.span.start.saturating_sub(chrome) / row
                         ..cell.span.end.saturating_sub(chrome).div_ceil(row)
