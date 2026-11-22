@@ -31,6 +31,11 @@ Plan: `docs/progress/m3-plan.md` (18 WPs in two EC2 lanes, five phases, trial bu
 | M3 WP | State |
 |---|---|
 | M3-01 contract C-2.3 (client 2.3, host 1.3), ADR-115 | done (gates linux 2584, windows 2792); review APPROVE WITH FIXES (F1 `resolve_link` must refuse network paths; F2 CROP below host 1.3; F3 item budgets; F4 clipboard Allow-by-setting; F5–F11, nits) → **M3-01b** fixing all of them |
+| M3-01b review fixes | **merged** with M3-01 (e7f930a); `url` 2.5.9 for RUSTSEC-2026-0592 (6e02330) |
+| M3-02 farm for M3 | in progress (branch `worktree-agent-acd8524c8f5dbec34`, 3abdad2): Linux desktop builders work (X11, AT-SPI, lavapipe); WSL2 import works under nested virtualization on c7i spot; GPU launch fixed. Waiting: an `xtask` rebuild and a linux-arm64 rebake (pwsh warm-up), both local work held while the human games; then WSL batch/desktop, GPU and sway runs, review, merge |
+| M3-08 daemon serves C-2.3 (schema v7) | done (linux 2626/2629, windows 2833/2837; failures are the known cold-start shell tests); independent review running; combined gate on `lead-int9` running |
+| M3-09 iterate and notes in the window | **merged** (76516fc; Windows GUI gate 548/548 at 6e02330) |
+| M3-13 WSL agent (Spike E part 2) | half 1 started (agent, protocol A-1, host backend, fallback; tested natively on Linux and against a Windows stand-in); half 2 waits for the WSL builders |
 
 ## M2 complete (2026-11-21): met with one named shortfall
 
