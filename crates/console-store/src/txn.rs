@@ -33,22 +33,26 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use console_domain::document::{Delta, DocumentChange};
+use console_domain::document::{Delta, Document, DocumentChange};
 use console_domain::env::EnvPath;
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
 use console_domain::kernel::Profile;
-use console_domain::output::{OutputSize, OutputSource};
+use console_domain::output::{OutputRemoval, OutputSize, OutputSource};
 use console_domain::run::{Run, RunStatus};
 use console_domain::time::Timestamp;
-use console_domain::workspace::{Pane, Surface, View, Workspace, validate_draft};
+use console_domain::workspace::{
+    Pane, Surface, View, Workspace, WorkspaceSettings, validate_draft,
+};
 use console_platform::fs::remove_file_retrying;
 use console_protocol::common::pb;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 
 use crate::StoreError;
-use crate::codec::{cell_body, cell_kind, encode, run_body, run_status};
+use crate::codec::{
+    cell_body, cell_kind, clipboard_code, encode, removal_code, run_body, run_status,
+};
 use crate::history::{self, NewHistoryEntry};
 use crate::output::{self, Budgets, OutputWriter, Pruned, Staged};
 use crate::read::KernelSessionRecord;
@@ -253,6 +257,66 @@ impl<'s> Txn<'s> {
             .prepare_cached("DELETE FROM profiles WHERE id = ?1")?
             .execute([id.to_bytes()])?;
         Ok(deleted > 0)
+    }
+
+    /// Makes `profile` the default (spec §10.6 "any profile can be made the default"), or
+    /// leaves none. The profile must be stored; a default profile cannot be deleted
+    /// ([`StoreError::Constraint`]).
+    pub fn set_default_profile(&mut self, profile: Option<ProfileId>) -> Result<(), StoreError> {
+        self.atomically(|txn| match profile {
+            Some(profile) => {
+                txn.tx
+                    .prepare_cached(
+                        "INSERT INTO default_profile (one, profile) VALUES (1, ?1) \
+                         ON CONFLICT (one) DO UPDATE SET profile = excluded.profile",
+                    )?
+                    .execute([profile.to_bytes()])?;
+                Ok(())
+            }
+            None => {
+                txn.tx.prepare_cached("DELETE FROM default_profile")?.execute([])?;
+                Ok(())
+            }
+        })
+    }
+
+    /// Stores a workspace's changed settings (spec §10.6, client 2.3 "Workspace settings"): at
+    /// revision 1 the first change from the defaults, later each at the stored revision plus 1
+    /// ([`StoreError::Stale`] otherwise). The workspace must be stored; its settings go with it.
+    pub fn put_workspace_settings(
+        &mut self,
+        settings: &WorkspaceSettings,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.put_workspace_settings_op(settings))
+    }
+
+    fn put_workspace_settings_op(
+        &mut self,
+        settings: &WorkspaceSettings,
+    ) -> Result<(), StoreError> {
+        let key = settings.workspace.to_bytes();
+        let stored: u64 = self
+            .tx
+            .prepare_cached("SELECT revision FROM workspace_settings WHERE workspace = ?1")?
+            .query_row([key], |row| row.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let expected = settings.revision.saturating_sub(1);
+        if settings.revision == 0 || stored != expected {
+            return Err(StoreError::Stale { expected, actual: stored });
+        }
+        self.tx
+            .prepare_cached(
+                "INSERT INTO workspace_settings (workspace, revision, clipboard) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT (workspace) DO UPDATE SET \
+                 revision = excluded.revision, clipboard = excluded.clipboard",
+            )?
+            .execute(params![
+                key,
+                sql_int("workspace settings", settings.revision)?,
+                clipboard_code(settings.clipboard)
+            ])?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------------
@@ -539,6 +603,45 @@ impl<'s> Txn<'s> {
             .prepare_cached("INSERT INTO documents (id, surface, seq) VALUES (?1, ?2, 0)")?
             .execute(params![surface.document.to_bytes(), surface.id.to_bytes()])?;
         Ok(())
+    }
+
+    /// Stores a new surface with its document as it is at sequence 0, with its cells (spec
+    /// §3.7: an imported runbook, `Document::import`): command and Markdown cells, without runs
+    /// or output. All of it or nothing.
+    pub fn insert_surface_with(
+        &mut self,
+        surface: &Surface,
+        document: &Document,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| {
+            if document.id() != surface.document || document.surface() != surface.id {
+                return Err(StoreError::invalid("document", "not the surface's document"));
+            }
+            if document.seq() != 0 || document.runs().next().is_some() {
+                return Err(StoreError::invalid("document", "a new document has no runs"));
+            }
+            txn.insert_surface_op(surface)?;
+            for (position, cell) in document.cells().iter().enumerate() {
+                cell.validate().map_err(|err| StoreError::invalid("cell", err))?;
+                if cell.output().is_some() {
+                    return Err(StoreError::invalid("cell", "a new document holds no output"));
+                }
+                txn.tx
+                    .prepare_cached(
+                        "INSERT INTO cells (id, document, position, kind, revision, body) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?
+                    .execute(params![
+                        cell.id.to_bytes(),
+                        surface.document.to_bytes(),
+                        position as i64,
+                        cell_kind(cell),
+                        sql_int("cell", cell.revision)?,
+                        cell_body(cell)
+                    ])?;
+            }
+            Ok(())
+        })
     }
 
     /// Stores a changed surface at `expected_revision`: a rename, or a newly bound kernel
@@ -929,7 +1032,65 @@ impl<'s> Txn<'s> {
         if run.is_finished() {
             output::seal(&self.tx, OutputSource::Run(run.id))?;
         }
+        self.put_marks(run)
+    }
+
+    /// Stores a run's marks when they changed (spec §3.4 "pin run, bookmark"), the one change a
+    /// finished run allows besides losing output, and marks its output as kept by retention
+    /// while either is set (spec §10.3: marked runs are pruned last).
+    fn put_marks(&mut self, run: &Run) -> Result<(), StoreError> {
+        let updated = self
+            .tx
+            .prepare_cached(
+                "UPDATE runs SET pinned = ?2, bookmarked = ?3 \
+                 WHERE id = ?1 AND (pinned <> ?2 OR bookmarked <> ?3)",
+            )?
+            .execute(params![run.id.to_bytes(), run.marks.pinned, run.marks.bookmarked])?;
+        if updated > 0 {
+            output::set_kept(&self.tx, OutputSource::Run(run.id), run.marks.any())?;
+        }
         Ok(())
+    }
+
+    /// Stores a run batch (spec §3.6 run all, run from here, run selection; client 2.3 "Run
+    /// batches"): its runs in the order they were queued, named by the first, and its rule. The
+    /// runs must be stored (in this transaction: after the deltas that queue them), each in at
+    /// most one batch. The batch is kept until [`Txn::delete_batch`], or until its last run is
+    /// deleted with its cell.
+    pub fn insert_batch(
+        &mut self,
+        runs: &[RunId],
+        continue_on_failure: bool,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| {
+            let Some(first) = runs.first() else {
+                return Err(StoreError::invalid("run batch", "a batch holds at least one run"));
+            };
+            txn.tx
+                .prepare_cached(
+                    "INSERT INTO run_batches (id, continue_on_failure) VALUES (?1, ?2)",
+                )?
+                .execute(params![first.to_bytes(), continue_on_failure])?;
+            for (position, run) in runs.iter().enumerate() {
+                txn.tx
+                    .prepare_cached(
+                        "INSERT INTO run_batch_runs (run, batch, position) VALUES (?1, ?2, ?3)",
+                    )?
+                    .execute(params![run.to_bytes(), first.to_bytes(), position as i64])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Deletes the batch named by its first run `first`: none of its runs is queued or running
+    /// any more. Deleting one that is gone changes nothing.
+    pub fn delete_batch(&mut self, first: RunId) -> Result<(), StoreError> {
+        self.atomically(|txn| {
+            txn.tx
+                .prepare_cached("DELETE FROM run_batches WHERE id = ?1")?
+                .execute([first.to_bytes()])?;
+            Ok(())
+        })
     }
 
     fn cell_position(&self, document: DocumentId, cell: CellId) -> Result<i64, StoreError> {
@@ -1092,6 +1253,42 @@ impl<'s> Txn<'s> {
         Ok(size)
     }
 
+    /// The user's clear of a stream's output below `first_line` (spec §3.10 "Clear output"):
+    /// [`Txn::remove_output`], recording the clear as the reason (client 2.3
+    /// `OutputSize.removed`). Returns the new size.
+    pub fn clear_output(
+        &mut self,
+        source: OutputSource,
+        first_line: u64,
+    ) -> Result<OutputSize, StoreError> {
+        self.atomically(|txn| {
+            let size = txn.remove_output_op(source, first_line)?;
+            txn.record_removal(source, OutputRemoval::Cleared)?;
+            Ok(OutputSize {
+                removed: (size.first_line > 0).then_some(OutputRemoval::Cleared),
+                ..size
+            })
+        })
+    }
+
+    /// Records why the lines of `source` below its first line were removed, when any were.
+    fn record_removal(
+        &self,
+        source: OutputSource,
+        reason: OutputRemoval,
+    ) -> Result<(), StoreError> {
+        let (column, key) = match source {
+            OutputSource::Run(run) => ("run", run.to_bytes()),
+            OutputSource::Cell(cell) => ("cell", cell.to_bytes()),
+        };
+        self.tx
+            .prepare_cached(&format!(
+                "UPDATE output_streams SET removed = ?2 WHERE {column} = ?1 AND first_line > 0"
+            ))?
+            .execute(params![key, removal_code(Some(reason))])?;
+        Ok(())
+    }
+
     /// Brings output within the store's [`Budgets`] (spec §10.3; see
     /// [`Store::set_budgets`](crate::Store::set_budgets)): while a surface holds more than its
     /// budget, or the store more than the total (chunk files, and the search index up to its
@@ -1112,6 +1309,9 @@ impl<'s> Txn<'s> {
         self.atomically(|txn| {
             let (pruned, files) = output::enforce(&txn.tx, &txn.paths.output, budgets)?;
             txn.removals.extend(files);
+            for removed in &pruned {
+                txn.record_removal(removed.source, OutputRemoval::Retention)?;
+            }
             Ok(pruned)
         })
     }

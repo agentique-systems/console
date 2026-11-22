@@ -4,7 +4,9 @@
 //! A child process opens the store and writes in a loop: blobs in one test, output lines with
 //! their acknowledged sequence and retention in the other (lines written to their chunk files
 //! before the commit, appended in place to open chunks, ADR-114). The parent kills it at a
-//! random moment, twenty times over, on the same store. After every kill the store must open,
+//! random moment, twenty times over, on the same store: during startup, after the writer is
+//! ready, or after its first committed write, so that every run kills writers that stored
+//! something however slow the machine's disk is. After every kill the store must open,
 //! no row may lack its file or record more of it than whole frames, and everything committed
 //! must read back exactly.
 //!
@@ -32,6 +34,8 @@ use console_store::{BlobId, Store, StoreError};
 const ROOT_ENV: &str = "CONSOLE_STORE_KILL_ROOT";
 const SEED_ENV: &str = "CONSOLE_STORE_KILL_SEED";
 const READY_ENV: &str = "CONSOLE_STORE_KILL_READY";
+/// The file a writer creates once its first write is committed.
+const WROTE_ENV: &str = "CONSOLE_STORE_KILL_WROTE";
 const PROBE_ENV: &str = "CONSOLE_STORE_PROBE_ROOT";
 const ROUNDS: u64 = 20;
 /// The open-chunk size of the output writer child: a new chunk every few publishes.
@@ -89,25 +93,65 @@ fn spawn_helper(helper: &str, envs: &[(&str, &Path)], seed: u64) -> Result<KillO
     Ok(KillOnDrop(command.spawn().with_context(|| format!("starting {helper}"))?))
 }
 
-/// Waits for the child's ready file, then a random delay, then kills it. `during_startup`
-/// kills without waiting for ready: during process start, `Store::open`, and recovery.
+/// When a round kills its writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillAt {
+    /// Without waiting for anything: during process start, `Store::open`, and recovery.
+    Startup,
+    /// A random delay after the writer is ready.
+    AfterReady,
+    /// A random delay after the writer's first committed write. On a builder whose volume is
+    /// still being restored, a writer can spend the whole delay after ready before its first
+    /// commit; these rounds make sure that every run kills writers that stored something.
+    AfterFirstWrite,
+}
+
+impl KillAt {
+    /// Every fourth round at startup; of the others, every second after the first write.
+    fn of_round(round: u64) -> KillAt {
+        match round % 4 {
+            3 => KillAt::Startup,
+            0 | 2 => KillAt::AfterFirstWrite,
+            _ => KillAt::AfterReady,
+        }
+    }
+}
+
+/// Waits until `file` exists while the child runs, at most 30 s.
+fn wait_for(child: &mut KillOnDrop, file: &Path, round: u64) -> Result<()> {
+    let started = Instant::now();
+    while !file.exists() {
+        ensure!(child.0.try_wait()?.is_none(), "round {round}: the writer exited");
+        ensure!(
+            started.elapsed() < Duration::from_secs(30),
+            "round {round}: {} never came",
+            file.display()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Waits for what `at` names (the child's ready file, or its first-write file), then a random
+/// delay, then kills it.
 fn kill_at_random(
     child: &mut KillOnDrop,
-    ready: &Path,
+    files: (&Path, &Path),
     rng: &mut XorShift,
-    during_startup: bool,
+    at: KillAt,
     round: u64,
 ) -> Result<()> {
-    let delay = if during_startup {
-        Duration::from_micros(rng.below(80_000))
-    } else {
-        let started = Instant::now();
-        while !ready.exists() {
-            ensure!(child.0.try_wait()?.is_none(), "round {round}: the writer exited");
-            ensure!(started.elapsed() < Duration::from_secs(30), "round {round}: no start");
-            thread::sleep(Duration::from_millis(1));
+    let (ready, wrote) = files;
+    let delay = match at {
+        KillAt::Startup => Duration::from_micros(rng.below(80_000)),
+        KillAt::AfterReady => {
+            wait_for(child, ready, round)?;
+            Duration::from_micros(rng.below(150_000))
         }
-        Duration::from_micros(rng.below(150_000))
+        KillAt::AfterFirstWrite => {
+            wait_for(child, wrote, round)?;
+            Duration::from_micros(rng.below(150_000))
+        }
     };
     thread::sleep(delay);
     // A writer that stopped by itself hit an error; its panic message is on stderr.
@@ -128,6 +172,7 @@ fn helper_kill_writer() {
     let Some(root) = std::env::var_os(ROOT_ENV) else { return };
     let seed: u64 = std::env::var(SEED_ENV).unwrap().parse().unwrap();
     let ready = PathBuf::from(std::env::var_os(READY_ENV).unwrap());
+    let mut wrote = Some(PathBuf::from(std::env::var_os(WROTE_ENV).unwrap()));
     let mut rng = XorShift(seed | 1);
 
     let mut store = Store::open(Path::new(&root)).unwrap();
@@ -144,6 +189,9 @@ fn helper_kill_writer() {
             // Mostly small blobs, with a 256 KiB one now and then.
             let len = if rng.below(8) == 0 { 256 * 1024 } else { 1 + rng.below(64 * 1024) };
             written.push(store.put_blob(&rng.bytes(len as usize)).unwrap());
+            if let Some(wrote) = wrote.take() {
+                std::fs::write(wrote, b"wrote").unwrap();
+            }
         }
     }
 }
@@ -159,12 +207,13 @@ fn killing_a_writer_never_leaves_a_row_without_its_file() -> Result<()> {
     let (mut orphans, mut temps, mut leftover, mut most_rows) = (0, 0, 0, 0);
     for round in 0..ROUNDS {
         let ready = dir.path().join(format!("ready-{round}"));
+        let wrote = dir.path().join(format!("wrote-{round}"));
         let mut child = spawn_helper(
             "helper_kill_writer",
-            &[(ROOT_ENV, &root), (READY_ENV, &ready)],
+            &[(ROOT_ENV, &root), (READY_ENV, &ready), (WROTE_ENV, &wrote)],
             seed.wrapping_add(round),
         )?;
-        kill_at_random(&mut child, &ready, &mut rng, round % 4 == 3, round)?;
+        kill_at_random(&mut child, (&ready, &wrote), &mut rng, KillAt::of_round(round), round)?;
         drop(child);
 
         // The state exactly as the kill left it, read without the store's help. Skipped in
@@ -234,6 +283,7 @@ fn helper_kill_output_writer() {
     let Some(root) = std::env::var_os(ROOT_ENV) else { return };
     let seed: u64 = std::env::var(SEED_ENV).unwrap().parse().unwrap();
     let ready = PathBuf::from(std::env::var_os(READY_ENV).unwrap());
+    let mut wrote = Some(PathBuf::from(std::env::var_os(WROTE_ENV).unwrap()));
     let mut rng = XorShift(seed | 1);
 
     let mut store = Store::open(Path::new(&root)).unwrap();
@@ -269,6 +319,9 @@ fn helper_kill_output_writer() {
             let size = txn.publish(writer).unwrap();
             txn.set_acked_seq(kernel, size.lines).unwrap();
             txn.commit().unwrap();
+            if let Some(wrote) = wrote.take() {
+                std::fs::write(wrote, b"wrote").unwrap();
+            }
         }
         if rng.below(25) == 0 {
             // Retention: drop the older half (spec §10.3: oldest lines go first).
@@ -299,12 +352,13 @@ fn killing_an_output_writer_keeps_lines_index_and_acknowledgements_consistent() 
     let mut first_lines: BTreeMap<u64, u64> = BTreeMap::new();
     for round in 0..ROUNDS {
         let ready = dir.path().join(format!("ready-out-{round}"));
+        let wrote = dir.path().join(format!("wrote-out-{round}"));
         let mut child = spawn_helper(
             "helper_kill_output_writer",
-            &[(ROOT_ENV, &root), (READY_ENV, &ready)],
+            &[(ROOT_ENV, &root), (READY_ENV, &ready), (WROTE_ENV, &wrote)],
             seed.wrapping_add(round),
         )?;
-        kill_at_random(&mut child, &ready, &mut rng, round % 4 == 3, round)?;
+        kill_at_random(&mut child, (&ready, &wrote), &mut rng, KillAt::of_round(round), round)?;
         drop(child);
 
         if round % 2 == 1 {

@@ -51,6 +51,7 @@ use console_protocol::common::{ErrorCode, WireId};
 fn main() {
     let scenarios: &[Scenario] = &[
         ("scenario_r_kernels_survive_a_daemon_crash_and_an_upgrade", scenario_r),
+        ("scenario_r_a_hand_over_upgrades_without_a_kill", hand_over),
         ("a_newer_daemon_adopts_the_hosts_of_the_previous_host_protocol", previous_protocol),
         ("a_newer_daemon_leaves_the_running_host_of_a_session_its_store_ended", ended_host),
         ("a_registration_that_cannot_be_read_never_makes_its_session_lost", unknown_registrations),
@@ -152,6 +153,20 @@ impl ChildDaemon {
             }
             ensure!(Instant::now() < deadline, "the daemon did not serve within {STEP:?}");
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until the daemon exits by itself, at most `limit`, and returns how it exited.
+    fn exited(&mut self, limit: Duration) -> anyhow::Result<std::process::ExitStatus> {
+        let child = self.0.as_mut().context("the daemon is gone already")?;
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                self.0 = None;
+                return Ok(status);
+            }
+            ensure!(Instant::now() < deadline, "the daemon did not exit within {limit:?}");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -479,6 +494,121 @@ fn scenario_r() -> anyhow::Result<()> {
             "scenario R: tick lines before the crash {before:?}, after it {after_crash:?}, \
              after the upgrade {after_upgrade:?}"
         );
+        Ok(())
+    })
+}
+
+/// How many times the daemon whose `LISTENING` line is `listening` (and any after it)
+/// connected to the host of `kernel`, at any host protocol.
+fn connections(harness: &DaemonHarness, listening: usize, kernel: KernelSessionId) -> usize {
+    let kernel = kernel.to_string();
+    harness
+        .log()
+        .lines()
+        .skip(listening + 1)
+        .filter(|line| line.contains(consoled::hosts::supervisor::CONNECTED))
+        .filter(|line| field(line, "kernel_session") == Some(kernel.as_str()))
+        .count()
+}
+
+/// The process ID each kernel's session host registered.
+fn host_pids(harness: &DaemonHarness, kernels: &[KernelSessionId]) -> anyhow::Result<Vec<u32>> {
+    let registry = registry_dir(harness);
+    kernels
+        .iter()
+        .map(|kernel| Ok(Registration::read(&registration_path(&registry, *kernel))?.pid))
+        .collect()
+}
+
+/// Spec Scenario R, §6.8 *Keep it running* (client 2.3 `stop_daemon` with `hand_over`): an
+/// upgrade without a kill.
+///
+/// The daemon of build "h-old" (a child of the test) names its build and starts two kernels,
+/// each a run that prints a line every 20 ms. A client asks it to hand over: the reply names no
+/// kernel, and the daemon exits by itself, successfully, ending none. Its session hosts keep
+/// their kernels and wait, registered under the same process IDs. The next client, of the newer
+/// build "h-new", starts that build's daemon, which adopts every host: the same kernel sessions,
+/// the same host processes, the same runs, every line printed while no daemon ran served once
+/// and in order. The kernels end only when the user ends them; nothing was lost.
+fn hand_over() -> anyhow::Result<()> {
+    const SCENARIO: &str = "scenario_r_a_hand_over_upgrades_without_a_kill";
+    const KERNELS: usize = 2;
+    let install_root = tempfile::tempdir()?;
+    let root = install_root.path().join("builds");
+    let host = program("console-host")?;
+    let launch = tick_kernel()?;
+    with_harness("h", |harness| {
+        let channel = harness.channel().clone();
+        let old = install(&root, &channel, "h-old", 1, &host)?;
+        let new = install(&root, &channel, "h-new", 2, &host)?;
+        let seeded: Vec<Seeded> =
+            (0..KERNELS).map(|_| seed(harness, launch.clone())).collect::<Result<_, _>>()?;
+
+        let (mut daemon, client) = ChildDaemon::start(harness, &old)?;
+        let status = client.daemon_status()?;
+        ensure!(status.build == old.name(), "the daemon names its build: {status:?}");
+        ensure!(
+            client.daemon().build.as_ref().is_some_and(|build| build.name == old.name()),
+            "the handshake names the build"
+        );
+        let mut kernels = Vec::new();
+        let mut runs = Vec::new();
+        for surface in &seeded {
+            kernels.push(start_kernel(&client, surface.surface)?.id);
+        }
+        for kernel in &kernels {
+            let running = wait_kernel(&client, *kernel, "running", |s| {
+                matches!(s, KernelState::Busy(_)) || s.is_final()
+            })?;
+            if host_refused(harness, &running, SCENARIO)? {
+                drop(client);
+                daemon.kill()?;
+                return Ok(());
+            }
+            let KernelState::Busy(run) = running.state else {
+                bail!("kernel {kernel} is {:?}", running.state);
+            };
+            runs.push(run);
+        }
+        let before = wait_ticks(&client, &runs, &[10; KERNELS], "before the hand-over")?;
+        let pids = host_pids(harness, &kernels)?;
+
+        // The hand-over: no kernel ends, and the daemon exits by itself.
+        let stopping = client.hand_over_daemon().context("hand over")?;
+        ensure!(stopping.ending_kernels.is_empty(), "{stopping:?}");
+        drop(client);
+        let exit = daemon.exited(STEP)?;
+        ensure!(exit.success(), "the daemon exited with {exit}");
+        std::thread::sleep(OUTAGE);
+        ensure!(host_pids(harness, &kernels)? == pids, "the same hosts wait, registered");
+
+        // The next client, of the newer build, starts the newer daemon; it adopts every host.
+        let client = autostarting(harness, &new)?;
+        let (listening, build) = serving(harness, &client)?;
+        ensure!(build == new.name(), "the newer build serves, not {build}");
+        still_running(&client, &kernels, &runs)?;
+        for kernel in &kernels {
+            eventually("the newer daemon adopts the host", || {
+                connections(harness, listening, *kernel) >= 1
+            })?;
+        }
+        ensure!(host_pids(harness, &kernels)? == pids, "the same host processes");
+        let minimum: Vec<u64> = before.iter().map(|count| count + OUTAGE_LINES).collect();
+        let after = wait_ticks(&client, &runs, &minimum, "after the hand-over")?;
+
+        for kernel in &kernels {
+            let ended = end_kernel(&client, *kernel)?;
+            ensure!(matches!(ended.state, KernelState::Ended(_)), "{:?}", ended.state);
+        }
+        drop(client);
+        harness.stop()?;
+        for (surface, run) in seeded.iter().zip(&runs) {
+            let document = stored_document(harness, surface.document)?;
+            let record = document.run(*run).context("the run is stored")?;
+            ensure!(record.ended_at.is_some(), "{record:?}");
+            none_lost(&document)?;
+        }
+        println!("hand-over: tick lines before {before:?}, after {after:?}; hosts {pids:?}");
         Ok(())
     })
 }

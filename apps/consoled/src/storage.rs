@@ -218,8 +218,18 @@ pub enum Write {
     PaneState(ViewId, Pane),
     /// [`Txn::set_pane_draft`].
     PaneDraft(PaneId, String),
-    /// [`Txn::remove_output`].
-    RemoveOutput(OutputSource, u64),
+    /// [`Txn::clear_output`]: the user's clear (spec §3.10), with its reason.
+    ClearOutput(OutputSource, u64),
+    /// [`Txn::insert_surface_with`]: a surface with its document at sequence 0 (spec §3.7).
+    InsertSurfaceWith(Surface, Box<console_domain::document::Document>),
+    /// [`Txn::insert_batch`]: a run batch, after the deltas that queue its runs (spec §3.6).
+    InsertBatch(Vec<RunId>, bool),
+    /// [`Txn::delete_batch`]: the batch named by its first run is done.
+    DeleteBatch(RunId),
+    /// [`Txn::put_workspace_settings`] (spec §10.6).
+    WorkspaceSettings(console_domain::workspace::WorkspaceSettings),
+    /// [`Txn::set_default_profile`] (spec §10.6).
+    DefaultProfile(Option<console_domain::ids::ProfileId>),
     /// [`Txn::add_history`].
     AddHistory(NewHistoryEntry),
     /// [`Txn::history_started`].
@@ -924,7 +934,14 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::Delta(delta) => txn.apply_delta(&delta),
         Write::PaneState(view, pane) => txn.set_pane_state(view, &pane),
         Write::PaneDraft(pane, draft) => txn.set_pane_draft(pane, &draft),
-        Write::RemoveOutput(source, first_line) => txn.remove_output(source, first_line).map(drop),
+        Write::ClearOutput(source, first_line) => txn.clear_output(source, first_line).map(drop),
+        Write::InsertSurfaceWith(surface, document) => txn.insert_surface_with(&surface, &document),
+        Write::InsertBatch(runs, continue_on_failure) => {
+            txn.insert_batch(&runs, continue_on_failure)
+        }
+        Write::DeleteBatch(first) => txn.delete_batch(first),
+        Write::WorkspaceSettings(settings) => txn.put_workspace_settings(&settings),
+        Write::DefaultProfile(profile) => txn.set_default_profile(profile),
         Write::AddHistory(entry) => txn.add_history(&entry),
         Write::HistoryStarted(run, cwd, at) => txn.history_started(run, cwd.as_ref(), at),
         Write::HistoryFinished(run, status, at) => txn.history_finished(run, status, at),

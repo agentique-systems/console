@@ -41,7 +41,7 @@ use std::time::Duration;
 use console_domain::ids::{KernelSessionId, PaneId, ViewId};
 use console_protocol::client::{self, OperationKey, pb};
 use console_protocol::common::convert::id;
-use console_protocol::common::handshake::DaemonInstanceId;
+use console_protocol::common::handshake::{DaemonBuild, DaemonInstanceId};
 use console_protocol::common::{ErrorCode, RemoteError, WireId, pb as common_pb};
 use console_protocol::{Channel, ProtocolVersion};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -79,6 +79,20 @@ pub enum StopReason {
     /// The store failed: the daemon reports it and exits (`docs/protocols/host.md` "Store
     /// failure").
     StoreFailed,
+    /// A client sent `stop_daemon` with `hand_over` (client 2.3, spec §6.8 *Keep it running*):
+    /// the daemon exits without ending any kernel session; its session hosts wait for the next
+    /// daemon.
+    HandOver,
+}
+
+/// What the executor task carries out for a detection of profiles (client 2.3
+/// `detect_profiles`): the detection off the runtime thread, then [`Hub::profiles_detected`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detecting {
+    /// The client that asked.
+    pub conn: ConnId,
+    /// Its request.
+    pub request_id: u64,
 }
 
 /// How long `stop_daemon { force }` waits for the kernels it ends before the daemon stops
@@ -103,6 +117,9 @@ pub enum Order {
     StopAt(Instant),
     /// Call [`Hub::serving_tick`] at this instant (the earliest one asked for counts).
     Wake(Instant),
+    /// Detect the machine's profiles off the runtime thread (they read files and the registry),
+    /// then call [`Hub::profiles_detected`] with a place in the store's queue.
+    DetectProfiles(Detecting),
 }
 
 /// Host (re)connections a subscriber of [`Core::connected`] may fall behind by before it misses
@@ -135,9 +152,18 @@ pub struct Core {
     /// output another session floods the store with does not hold typing back (spec §6.5
     /// "other sessions are unaffected", §1.5 M-08).
     host_order: HashMap<KernelSessionId, usize>,
-    /// OSC 52 writes: the daemon's setting, each kernel session's verdict and question, and
-    /// each client's clipboard messages (module `clipboard`).
+    /// OSC 52 writes: each kernel session's verdict, question, and setting applied, and each
+    /// client's clipboard messages (module `clipboard`).
     clipboards: clipboard::Clipboards,
+    /// The workbench stream (client 2.3, module `workbench`).
+    workbench: workbench::WorkbenchStream,
+    /// A detection of profiles runs (client 2.3 `detect_profiles`): another one is `BUSY`.
+    detecting: bool,
+    /// The clients subscribed to kernel session status, and per client of 2.3 the kernel
+    /// sessions it is to be told are removed (`kernel_session_removed`), after everything the
+    /// sync service has for it.
+    kernel_subscribers: BTreeSet<ConnId>,
+    removed_kernels: HashMap<ConnId, std::collections::VecDeque<KernelSessionId>>,
 }
 
 impl Core {
@@ -162,12 +188,16 @@ impl Core {
             connected: broadcast::channel(CONNECTED_CAPACITY).0,
             host_order: HashMap::new(),
             clipboards: clipboard::Clipboards::default(),
+            workbench: workbench::WorkbenchStream::default(),
+            detecting: false,
+            kernel_subscribers: BTreeSet::new(),
+            removed_kernels: HashMap::new(),
         }
     }
 
-    /// The core with `policy` as the clipboard setting of every workspace (spec §12.2): the
-    /// daemon's `--clipboard`, Ask or Deny; [`ClipboardPolicy::Ask`] unless set. Only tests set
-    /// Allow.
+    /// The core with `policy` as the clipboard setting of every workspace whose settings are
+    /// the defaults (spec §12.2; client 2.3 "Workspace settings"): the daemon's `--clipboard`,
+    /// Ask or Deny; [`ClipboardPolicy::Ask`] unless set. Only tests set Allow.
     ///
     /// [`ClipboardPolicy::Ask`]: console_domain::clipboard::ClipboardPolicy::Ask
     #[must_use]
@@ -175,7 +205,7 @@ impl Core {
         mut self,
         policy: console_domain::clipboard::ClipboardPolicy,
     ) -> Self {
-        self.clipboards = clipboard::Clipboards::new(policy);
+        self.notebook.clipboard_default = policy;
         self
     }
 
@@ -202,6 +232,26 @@ impl Core {
     #[must_use]
     pub fn serving(&self) -> &Serving {
         &self.serving
+    }
+
+    /// A client left: its workbench and kernel session subscriptions end.
+    fn workbench_left(&mut self, conn: ConnId) {
+        self.workbench.unsubscribe(conn);
+        self.kernel_subscribers.remove(&conn);
+        self.removed_kernels.remove(&conn);
+    }
+
+    /// The next `kernel_session_removed` for `conn` (client 2.3), once the sync service has
+    /// nothing more for it, so that it follows the session's last change.
+    fn next_removed(&mut self, conn: ConnId) -> Option<pb::server_message::Body> {
+        let queue = self.removed_kernels.get_mut(&conn)?;
+        let kernel = queue.pop_front()?;
+        if queue.is_empty() {
+            self.removed_kernels.remove(&conn);
+        }
+        Some(pb::server_message::Body::KernelSessionRemoved(pb::KernelSessionRemoved {
+            kernel_session: kernel.to_wire(),
+        }))
     }
 }
 
@@ -369,6 +419,8 @@ pub struct Hub {
     core: Option<Core>,
     /// The searches with pages on the store thread (`search`).
     searches: search::Searches,
+    /// The build the daemon runs from (client 2.3); `None` outside a build directory.
+    build: Option<DaemonBuild>,
 }
 
 /// The two conditions the serving loop waits for.
@@ -447,6 +499,7 @@ impl Hub {
             stop,
             core,
             searches: search::Searches::default(),
+            build: None,
         };
         hub.update_idle();
         // Views closed long enough ago are deleted at the first tick (spec §3.10).
@@ -761,10 +814,20 @@ impl Hub {
     fn answer(&mut self, conn: ConnId, request_id: u64, request: &Request) -> Outcome {
         match request {
             Request::DaemonStatus(_) => return Outcome::Now(self.status(), Next::Continue),
-            // A hand-over (client 2.3) is not a stop: refused until this daemon serves it.
-            Request::StopDaemon(stop) if stop.hand_over => {
-                let error = unsupported("this daemon does not hand over yet");
-                return Outcome::Now(Answer::Error(error.into()), Next::Continue);
+            Request::StopDaemon(stop) if stop.hand_over => return self.hand_over(stop),
+            Request::DetectProfiles(_) => return self.detect_profiles(conn, request_id),
+            Request::SubscribeWorkbench(subscribe) => {
+                return match self.subscribe_workbench(conn, subscribe) {
+                    Some(answer) => Outcome::Now(answer, Next::Continue),
+                    None => Outcome::Now(
+                        Answer::Error(unsupported("this daemon serves no workbench").into()),
+                        Next::Continue,
+                    ),
+                };
+            }
+            Request::UnsubscribeWorkbench(_) => {
+                self.unsubscribe_workbench(conn);
+                return Outcome::Now(Answer::Done(pb::Done {}), Next::Continue);
             }
             Request::StopDaemon(stop) => {
                 let (answer, next, plan) = self.stop_daemon(stop);
@@ -865,6 +928,8 @@ impl Hub {
     /// it needs no store. The ordered host requests of a queued plan are counted until they
     /// are carried out (`Core::host_order`).
     pub(crate) fn submit(&mut self, mut plan: Plan, permit: Option<Permit>) {
+        // The workbench events of its commits follow them (module `workbench`).
+        self.announce_workbench(&mut plan);
         if plan.needs_store() {
             match permit {
                 Some(permit) => {
@@ -927,6 +992,7 @@ impl Hub {
                         }
                     }
                 }
+                Effect::Workbench(changes) => self.workbench_committed(changes),
             }
         }
         self.after_kernel_change();
@@ -987,10 +1053,89 @@ impl Hub {
             uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             clients: count(self.client_count()),
             kernel_sessions: count(kernels),
-            // The daemon does not report its build yet (client 2.3): empty means none.
-            build: String::new(),
-            build_installed_ms: 0,
+            // Client 2.3: empty and 0 without a build directory.
+            build: self.build.as_ref().map(|build| build.name.clone()).unwrap_or_default(),
+            build_installed_ms: self.build.as_ref().map_or(0, |build| build.installed.0),
         })
+    }
+
+    /// `stop_daemon` with `hand_over` (client 2.3; spec §6.8 *Keep it running*): the daemon
+    /// exits without ending any kernel session, never `BUSY`. Everything it acknowledged is
+    /// durable already (an acknowledgement follows its commit), and the store thread finishes
+    /// the jobs queued before it exits; the reply names no kernel, the connections are flushed
+    /// and closed, and the session hosts keep their kernels and wait for the next daemon, which
+    /// reconnects to them (host.md "Connection"). `UNSUPPORTED` with `force`.
+    fn hand_over(&mut self, stop: &pb::StopDaemon) -> Outcome {
+        if stop.force {
+            let error = unsupported("hand_over and force exclude each other");
+            return Outcome::Now(Answer::Error(error.into()), Next::Continue);
+        }
+        let live = self.core.as_ref().map_or(0, |core| core.notebook.live_kernels());
+        tracing::info!(live_kernel_sessions = live, "hand-over requested by a client: exiting");
+        self.request_stop(StopReason::HandOver);
+        let stopping = Answer::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() });
+        Outcome::Now(stopping, Next::Close)
+    }
+
+    /// `detect_profiles` (client 2.3; spec §10.6 "on demand", F-040): the executor detects off
+    /// the runtime thread and hands the result to [`Hub::profiles_detected`], which answers once
+    /// the profiles are stored. `BUSY` while another detection runs.
+    fn detect_profiles(&mut self, conn: ConnId, request_id: u64) -> Outcome {
+        let Some(core) = self.core.as_mut() else {
+            let error = unsupported("this daemon does not serve the request yet");
+            return Outcome::Now(Answer::Error(error.into()), Next::Continue);
+        };
+        if core.detecting {
+            let error = RemoteError::new(ErrorCode::Busy, "another detection of profiles runs");
+            return Outcome::Now(Answer::Error(error.into()), Next::Continue);
+        }
+        let detecting = Detecting { conn, request_id };
+        if core.orders.send(Order::DetectProfiles(detecting)).is_err() {
+            let error = RemoteError::new(ErrorCode::Internal, "the daemon is stopping");
+            return Outcome::Now(Answer::Error(error.into()), Next::Continue);
+        }
+        core.detecting = true;
+        Outcome::Read(Plan::default())
+    }
+
+    /// A detection of profiles asked for by `detecting` ended (`None`: it failed): the profiles
+    /// it found are stored ([`Notebook::profiles_detected`]) and the client is answered once
+    /// they are durable, with a place in the store's queue (`permit`; `None` when the store is
+    /// gone).
+    pub fn profiles_detected(
+        &mut self,
+        detecting: Detecting,
+        detection: Option<&console_platform::profiles::Detection>,
+        permit: Option<Permit>,
+    ) {
+        let Some(core) = self.core.as_mut() else { return };
+        core.detecting = false;
+        let (answer, mut plan) = match detection {
+            Some(detection) => {
+                let (detected, plan) = core.notebook.profiles_detected(detection);
+                (Answer::ProfilesDetected((&detected).into()), plan)
+            }
+            None => {
+                let error = RemoteError::new(ErrorCode::Internal, "the detection failed");
+                (Answer::Error(error.into()), Plan::default())
+            }
+        };
+        if let Some(outlet) = self.clients.get(&detecting.conn).cloned() {
+            plan.effect(Effect::Reply { outlet, frame: message(detecting.request_id, answer) });
+        }
+        self.submit(plan, permit);
+        self.after_kernel_change();
+    }
+
+    /// The build this daemon runs from, for `HelloAck` and `daemon_status` (client 2.3).
+    #[must_use]
+    pub fn build(&self) -> Option<&DaemonBuild> {
+        self.build.as_ref()
+    }
+
+    /// Names the build this daemon runs from (`None`: no build directory).
+    pub fn set_build(&mut self, build: Option<DaemonBuild>) {
+        self.build = build;
     }
 
     /// `stop_daemon` (spec §6.1 `console daemon stop`, §3.10): refused with `BUSY` while kernel

@@ -943,6 +943,10 @@ fn the_first_run_creates_a_workspace_and_starts_the_default_profile() {
     let surface_at = writes.iter().position(|w| matches!(w, Write::InsertSurface(_))).unwrap();
     let view_at = writes.iter().position(|w| matches!(w, Write::InsertView(_))).unwrap();
     assert!(profile_at < surface_at && surface_at < view_at);
+    // The default profile is kept (spec §10.6), after the profile it names.
+    assert_eq!(notebook.default_profile(), Some(surface.profile));
+    let default_at = writes.iter().position(|w| matches!(w, Write::DefaultProfile(Some(_))));
+    assert!(default_at.is_some_and(|at| at > profile_at), "{default_at:?}");
     // A second call does nothing.
     assert!(notebook.first_run(&detection, at(2)).is_empty());
 }
@@ -1745,3 +1749,7 @@ fn a_waiting_session_refuses_interrupts_and_ends_from_what_it_is_when_found_lost
         .expect("the record is written");
     assert_eq!(written.info.state, KernelState::Lost(LostReason::SystemRestart));
 }
+
+/// Client protocol 2.3 in the notebook.
+#[path = "features_tests.rs"]
+mod features;

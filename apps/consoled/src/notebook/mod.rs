@@ -25,6 +25,7 @@
 //! layouts, surfaces, and the lifecycle rules in [`workbench`], and the first-run workspace in
 //! [`first_run`]. What the serving layer builds on is in `crate::seam`.
 
+mod batches;
 pub mod first_run;
 pub mod kernels;
 pub mod requests;
@@ -36,12 +37,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use console_domain::batch::RunBatch;
+use console_domain::clipboard::ClipboardPolicy;
 use console_domain::document::{Delta, Document, DocumentError};
-use console_domain::ids::{DocumentId, KernelSessionId, ProfileId, SurfaceId, ViewId, WorkspaceId};
+use console_domain::ids::{
+    DocumentId, KernelSessionId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
+};
 use console_domain::input::InputEvent;
 use console_domain::kernel::{KernelSessionInfo, Profile, TerminalSize};
 use console_domain::time::Timestamp;
-use console_domain::workspace::{Surface, View, Workspace, placements};
+use console_domain::workspace::{Surface, View, Workspace, WorkspaceSettings, placements};
 use console_protocol::client::pb;
 use console_protocol::common::{ErrorCode, RemoteError};
 use console_protocol::host::HostCommand;
@@ -182,6 +187,10 @@ pub enum Effect {
     /// for the hosts of these kernel sessions, one entry per request, were carried out
     /// (`crate::hub::Hub::submit`): input to them need not wait for the store's queue any more.
     HostOrderDone(Vec<KernelSessionId>),
+    /// The commit before this holds these changes of workspaces, views, surfaces, profiles,
+    /// settings, or the default profile, and is durable: they become workbench events (client
+    /// 2.3, `crate::hub` module `workbench`).
+    Workbench(Vec<console_protocol::client::WorkbenchChange>),
 }
 
 /// What an operation of the [`Notebook`] needs done: store steps in order, effects after them
@@ -256,6 +265,23 @@ impl Plan {
         } else {
             self.steps.push(Step::Effects(vec![effect]));
         }
+    }
+
+    /// Puts the effect `effect_of` gives a commit right after that commit, before anything
+    /// planned after it.
+    pub fn after_commits(&mut self, mut effect_of: impl FnMut(&Commit) -> Option<Effect>) {
+        let mut steps = Vec::with_capacity(self.steps.len());
+        for step in std::mem::take(&mut self.steps) {
+            let effect = match &step {
+                Step::Commit(commit) => effect_of(commit),
+                _ => None,
+            };
+            steps.push(step);
+            if let Some(effect) = effect {
+                steps.push(Step::Effects(vec![effect]));
+            }
+        }
+        self.steps = steps;
     }
 
     /// Appends another plan.
@@ -333,14 +359,29 @@ pub struct Changes {
     pub kernels: Vec<KernelSessionInfo>,
     /// Documents deleted with their surfaces, after their last delta (spec §3.10).
     pub deleted_documents: Vec<DocumentId>,
+    /// Kernel sessions whose records the daemon no longer holds: those of a deleted surface,
+    /// after their end (client 2.3 `kernel_session_removed`).
+    pub removed_kernels: Vec<KernelSessionId>,
 }
 
 impl Changes {
     /// Whether nothing changed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.deltas.is_empty() && self.kernels.is_empty() && self.deleted_documents.is_empty()
+        self.deltas.is_empty()
+            && self.kernels.is_empty()
+            && self.deleted_documents.is_empty()
+            && self.removed_kernels.is_empty()
     }
+}
+
+/// A run batch the daemon keeps while a run of it is queued or running (spec §3.6; client 2.3
+/// "Run batches"): its rule (`console_domain::batch`), the document of its runs, and the run that
+/// names it in the store (its first).
+#[derive(Debug, Clone)]
+pub(crate) struct Batch {
+    pub(crate) document: DocumentId,
+    pub(crate) rule: RunBatch,
 }
 /// The daemon's registries and documents (see the module documentation).
 #[derive(Debug)]
@@ -354,6 +395,15 @@ pub struct Notebook {
     pub(crate) kernels: BTreeMap<KernelSessionId, KernelEntry>,
     /// Surfaces whose deletion waits for their kernels' end (`workbench`, spec §3.10).
     pub(crate) deleting: BTreeSet<SurfaceId>,
+    /// The settings of the workspaces whose settings differ from the defaults (spec §10.6).
+    pub(crate) settings: BTreeMap<WorkspaceId, WorkspaceSettings>,
+    /// The clipboard setting of a workspace whose settings are the defaults: the daemon's
+    /// `--clipboard` (Ask unless set; spec §12.2).
+    pub(crate) clipboard_default: ClipboardPolicy,
+    /// The profile that opens by default (spec §10.6).
+    pub(crate) default_profile: Option<ProfileId>,
+    /// The run batches with a run queued or running, by their first run (`requests`).
+    pub(crate) batches: BTreeMap<RunId, Batch>,
     /// Changes not yet taken by the hub.
     changes: Changes,
 }
@@ -374,8 +424,46 @@ impl Notebook {
             documents: BTreeMap::new(),
             kernels: BTreeMap::new(),
             deleting: BTreeSet::new(),
+            settings: BTreeMap::new(),
+            clipboard_default: ClipboardPolicy::default(),
+            default_profile: None,
+            batches: BTreeMap::new(),
             changes: Changes::default(),
         }
+    }
+
+    /// The settings of `workspace`: as stored, or the defaults at revision 0 (with the daemon's
+    /// clipboard setting).
+    #[must_use]
+    pub fn settings_of(&self, workspace: WorkspaceId) -> WorkspaceSettings {
+        self.settings.get(&workspace).copied().unwrap_or(WorkspaceSettings {
+            clipboard: self.clipboard_default,
+            ..WorkspaceSettings::defaults(workspace)
+        })
+    }
+
+    /// The clipboard setting for `surface` (spec §12.2): the strictest of the settings of the
+    /// workspaces whose open views show it; the daemon's own when none shows it.
+    #[must_use]
+    pub fn clipboard_policy(&self, surface: SurfaceId) -> ClipboardPolicy {
+        let placed = placements(self.views.values());
+        let Some(places) = placed.get(&surface) else { return self.clipboard_default };
+        let workspaces: BTreeSet<WorkspaceId> = places
+            .iter()
+            .filter_map(|(view, _)| self.views.get(view))
+            .filter(|view| view.archived_at.is_none())
+            .map(|view| view.workspace)
+            .collect();
+        if workspaces.is_empty() {
+            return self.clipboard_default;
+        }
+        ClipboardPolicy::strictest(workspaces.into_iter().map(|w| self.settings_of(w).clipboard))
+    }
+
+    /// The default profile (spec §10.6), if one is set.
+    #[must_use]
+    pub fn default_profile(&self) -> Option<ProfileId> {
+        self.default_profile
     }
 
     /// Everything the store holds (spec §10.4 "the new daemon reads the store"). Kernel sessions
@@ -403,6 +491,28 @@ impl Notebook {
         }
         // Deletions that wait for their kernels' end go on (`workbench`, spec §3.10).
         notebook.deleting = store.deleting_surfaces()?.into_iter().collect();
+        for settings in store.workspace_settings()? {
+            notebook.settings.insert(settings.workspace, settings);
+        }
+        notebook.default_profile = store.default_profile()?;
+        // A batch keeps its rule across a restart (client 2.3 "Run batches"); one with no run
+        // left to stop is done.
+        for stored in store.run_batches()? {
+            let document = stored.runs.first().and_then(|run| {
+                notebook
+                    .documents
+                    .iter()
+                    .find(|(_, doc)| doc.run(*run).is_some())
+                    .map(|(id, _)| *id)
+            });
+            let Some(document) = document else { continue };
+            match RunBatch::new(stored.runs, stored.continue_on_failure) {
+                Ok(rule) => {
+                    notebook.batches.insert(stored.first, Batch { document, rule });
+                }
+                Err(error) => tracing::warn!(%error, "a stored run batch is not kept"),
+            }
+        }
         let mut live = Vec::new();
         for record in store.kernel_sessions()? {
             if record.info.state.is_live() {

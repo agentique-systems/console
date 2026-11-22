@@ -466,11 +466,22 @@ impl Notebook {
         self.store_views(views, plan);
         plan.write(Write::DeleteSurface(id, surface.revision));
         self.documents.remove(&surface.document);
-        self.kernels.retain(|_, entry| match entry {
-            KernelEntry::Live(kernel) => kernel.session().surface() != id,
-            KernelEntry::Stored(record) => record.info.surface != id,
-        });
+        self.batches.retain(|_, batch| batch.document != surface.document);
+        let removed: Vec<KernelSessionId> = self
+            .kernels
+            .iter()
+            .filter(|(_, entry)| match entry {
+                KernelEntry::Live(kernel) => kernel.session().surface() == id,
+                KernelEntry::Stored(record) => record.info.surface == id,
+            })
+            .map(|(kernel, _)| *kernel)
+            .collect();
+        for kernel in &removed {
+            self.kernels.remove(kernel);
+        }
         self.changes.deleted_documents.push(surface.document);
+        // Its kernel sessions leave the kernel session subscription (client 2.3).
+        self.changes.removed_kernels.extend(removed);
     }
     // --- archived views (spec §3.10: 7 days *(tunable)*) ----------------------------------------
 

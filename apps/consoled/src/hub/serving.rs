@@ -37,6 +37,7 @@
 //!
 //! Closing a connection ends its subscriptions and nothing else (spec §7.5).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -160,13 +161,20 @@ impl Hub {
                 let core = self.core.as_mut()?;
                 let infos: Vec<KernelSessionInfo> = core.notebook.kernel_infos().collect();
                 match core.serving.sync.subscribe_kernel_sessions(conn, &infos) {
-                    Ok(()) => done(),
+                    Ok(()) => {
+                        // Removals before this subscription are in what it lists, or not.
+                        core.removed_kernels.remove(&conn);
+                        core.kernel_subscribers.insert(conn);
+                        done()
+                    }
                     Err(error) => refuse(internal(error)),
                 }
             }
             Request::UnsubscribeKernelSessions(_) => {
                 if let Some(core) = self.core.as_mut() {
                     core.serving.sync.unsubscribe_kernel_sessions(conn);
+                    core.kernel_subscribers.remove(&conn);
+                    core.removed_kernels.remove(&conn);
                 }
                 done()
             }
@@ -190,16 +198,29 @@ impl Hub {
     /// when it queues one, whatever replies arrive meanwhile (`crate::outlet`).
     pub fn pump(&mut self, conn: ConnId) {
         let Some(outlet) = self.clients.get(&conn).cloned() else { return };
+        let version = self.versions.get(&conn).copied().unwrap_or(client::V2_0);
         while outlet.stream_room(PUMP_BYTES, PUMP_FRAMES) {
             let (body, request) = match self.next_clipboard(conn, outlet.stream_frames()) {
                 Some(next) => next,
-                None => {
-                    let Some(core) = self.core.as_mut() else { break };
-                    let Some(body) = core.serving.sync.next(conn) else { break };
-                    (body, None)
-                }
+                None => match self.next_workbench(conn) {
+                    Some(body) => (body, None),
+                    None => {
+                        let Some(core) = self.core.as_mut() else { break };
+                        match core.serving.sync.next(conn).or_else(|| core.next_removed(conn)) {
+                            Some(body) => (body, None),
+                            None => break,
+                        }
+                    }
+                },
             };
-            if !outlet.stream(message(0, body)) {
+            // Nothing of a later minor reaches a connection, and no item below 2.3 (client.md
+            // "Versions"): every stream message goes through `stream_message_for`.
+            let rewritten = match client::stream_message_for(&body, version) {
+                None => continue,
+                Some(Cow::Borrowed(_)) => None,
+                Some(Cow::Owned(owned)) => Some(owned),
+            };
+            if !outlet.stream(message(0, rewritten.unwrap_or(body))) {
                 break;
             }
             self.clipboard_queued(conn, request);
@@ -252,6 +273,18 @@ impl Hub {
             // Its subscribers are told: `unsubscribed` (`DELETED`).
             woken.extend(serving.sync.document_deleted(*document));
         }
+        // A deleted surface's kernel sessions leave the subscription of clients of 2.3.
+        if !changes.removed_kernels.is_empty() {
+            let versions = &self.versions;
+            let takes = |conn: &ConnId| versions.get(conn).is_some_and(|v| *v >= client::V2_3);
+            for conn in core.kernel_subscribers.iter().filter(|conn| takes(conn)) {
+                core.removed_kernels
+                    .entry(*conn)
+                    .or_default()
+                    .extend(changes.removed_kernels.iter().copied());
+                woken.insert(*conn);
+            }
+        }
         self.pump_all(woken);
     }
 
@@ -303,6 +336,7 @@ impl Hub {
     /// then the paste refuses other input as it did.
     pub(super) fn serving_client_left(&mut self, conn: ConnId) {
         let Some(core) = self.core.as_mut() else { return };
+        core.workbench_left(conn);
         if core.serving.client_left(conn) {
             self.wake_at(Instant::now());
         }

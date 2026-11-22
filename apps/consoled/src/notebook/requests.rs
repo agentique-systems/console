@@ -4,22 +4,28 @@
 //!
 //! Every handler checks before it changes anything, so a refused request changes nothing.
 
+use console_domain::batch::RunBatch;
 use console_domain::document::{CellKind, Document, NewCell};
-use console_domain::env::EnvPath;
+use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
-use console_domain::kernel::TerminalSize;
+use console_domain::kernel::{KernelLevel, KernelState, TerminalSize};
 use console_domain::output::OutputSource;
-use console_domain::run::{RunOrigin, RunStatus};
+use console_domain::run::{RunMarks, RunOrigin, RunStatus};
 use console_domain::workspace::{ScrollAnchor, Surface, validate_draft};
-use console_protocol::client::{pb, take_page};
-use console_protocol::common::convert::{ConvertError, WireId, id, optional_id, optional_path};
+use console_protocol::client::{
+    ResolvedLink, RunCellsRequest, RunbookImport, pb, resolve_link_query, take_page,
+    translate_path_query,
+};
+use console_protocol::common::convert::{
+    ConvertError, WireId, clipboard_policy_from_wire, id, optional_id, optional_path,
+};
 use console_protocol::common::{ErrorCode, RemoteError, STREAM_TARGET_LEN, pb as common_pb};
 use console_store::NewHistoryEntry;
 use prost::Message;
 
-use super::{Notebook, Now, Plan, document_error};
+use super::{Kernel, Notebook, Now, Plan, document_error};
 use crate::storage::Write;
 
 type Request = pb::client_message::Body;
@@ -106,21 +112,18 @@ impl Notebook {
             Request::StartKernel(start) => self.start_kernel_request(start, now),
             Request::RestartKernel(restart) => self.restart_kernel_request(restart, now),
             Request::EndKernel(end) => self.end_kernel_request(end, now),
-            // Client protocol 2.3 (contract C-2.3): not served by this daemon yet. A client of
-            // 2.3 gets UNSUPPORTED, as on a connection of 2.2, and nothing changes.
-            Request::SetRunMarks(_)
-            | Request::RunCells(_)
-            | Request::ImportRunbook(_)
-            | Request::FetchItem(_)
-            | Request::FetchAsset(_)
-            | Request::GetWorkspaceSettings(_)
-            | Request::SetWorkspaceSettings(_)
-            | Request::SubscribeWorkbench(_)
-            | Request::UnsubscribeWorkbench(_)
-            | Request::DetectProfiles(_)
-            | Request::SetDefaultProfile(_)
-            | Request::TranslatePath(_)
-            | Request::ResolveLink(_) => {
+            // Client protocol 2.3 (contract C-2.3).
+            Request::SetRunMarks(marks) => self.set_run_marks(marks),
+            Request::RunCells(batch) => self.run_cells(batch, now),
+            Request::ImportRunbook(import) => self.import_runbook(import),
+            Request::GetWorkspaceSettings(get) => self.get_workspace_settings(get),
+            Request::SetWorkspaceSettings(set) => self.set_workspace_settings(set),
+            Request::SetDefaultProfile(set) => self.set_default_profile(set),
+            Request::TranslatePath(translate) => self.translate_path(translate),
+            Request::ResolveLink(resolve) => self.resolve_link(resolve),
+            // Typed output items arrive through CROP (host protocol 1.3), which this daemon does
+            // not serve yet: a client of 2.3 gets UNSUPPORTED, and nothing changes.
+            Request::FetchItem(_) | Request::FetchAsset(_) => {
                 Err(RemoteError::new(ErrorCode::Unsupported, "this daemon does not serve it yet"))
             }
             _ => return None,
@@ -172,8 +175,8 @@ impl Notebook {
         let (profiles, more) = page(items, &list.after, list.limit, |p| {
             common_pb::Profile::try_from(p).map_err(internal)
         })?;
-        // No default profile is kept yet (client 2.3): empty means none.
-        let default_profile = Vec::new();
+        // Client 2.3: empty means none.
+        let default_profile = self.default_profile.map(|p| p.to_wire()).unwrap_or_default();
         Ok((Answer::Profiles(pb::Profiles { profiles, more, default_profile }), Plan::default()))
     }
 
@@ -350,21 +353,43 @@ impl Notebook {
             console_domain::document::DocumentError,
         >,
     ) -> Served {
+        let mut plan = Plan::default();
+        self.queue_one(&mut plan, document, kernel, run, now, change)?;
+        self.dispatch(kernel, &mut plan);
+        Ok((self.run_answer(document, run), plan))
+    }
+
+    /// Queues `run` on `kernel` after `change` put it into the document, in `plan`, and records
+    /// it in the history (spec §3.3). On error nothing changed.
+    fn queue_one(
+        &mut self,
+        plan: &mut Plan,
+        document: DocumentId,
+        kernel: KernelSessionId,
+        run: RunId,
+        now: Now,
+        change: impl FnOnce(
+            &mut console_domain::document::Document,
+        ) -> Result<
+            console_domain::document::Delta,
+            console_domain::document::DocumentError,
+        >,
+    ) -> Result<(), RemoteError> {
         let session = self.kernel_mut_for_queue(kernel)?;
         session.submit(run).map_err(|e| busy(&e.to_string()))?;
-        let mut plan = Plan::default();
-        if let Err(error) = self.change_document(&mut plan, document, change) {
+        if let Err(error) = self.change_document(plan, document, change) {
             if let Ok(session) = self.kernel_mut_for_queue(kernel) {
                 let _ = session.cancel(run);
             }
             return Err(document_error(&error));
         }
-        // Nothing below fails: the change is made and must be planned.
+        // The change is made: what follows is planned whatever happens.
         let doc = self.documents.get(&document);
         let text = doc.and_then(|doc| doc.run(run)).map(|r| r.submitted_text.clone());
         let surface = doc.map(Document::surface);
         let (Some(text), Some(surface)) = (text, surface) else {
-            return Ok((Answer::Error(internal("the run is gone").into()), plan));
+            tracing::error!(%run, "a queued run is gone from its document");
+            return Ok(());
         };
         let cwd: Option<EnvPath> = self.kernel(kernel).and_then(|k| k.session().cwd().cloned());
         plan.write(Write::AddHistory(NewHistoryEntry {
@@ -375,8 +400,7 @@ impl Notebook {
             cwd,
             submitted_at: now.wall,
         }));
-        self.dispatch(kernel, &mut plan);
-        Ok((self.run_answer(document, run), plan))
+        Ok(())
     }
 
     fn kernel_mut_for_queue(
@@ -461,6 +485,8 @@ impl Notebook {
             tracing::warn!(%run, %error, "a queued run was not withdrawn");
         }
         plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
+        // A cancelled run does not stop its batch; the batch may be done.
+        self.settle_batches(&mut plan);
         Ok((Answer::Done(pb::Done {}), plan))
     }
 
@@ -531,22 +557,27 @@ impl Notebook {
         }
         let mut plan = Plan::default();
         for (document, source) in targets {
-            let lines = self.documents.get(&document).and_then(|doc| match source {
+            let Some(doc) = self.documents.get(&document) else { continue };
+            let size = match source {
                 OutputSource::Run(run) => doc.run(run).map(|run| run.output),
                 OutputSource::Cell(cell) => {
                     doc.cell(cell).and_then(|c| c.output()).map(|o| o.output)
                 }
-            });
-            let Some(size) = lines else { continue };
-            if size.first_line >= size.lines {
+            };
+            let Some(size) = size else { continue };
+            let lines = size.first_line < size.lines;
+            if !lines && doc.item_count(source) == 0 {
                 continue;
             }
             // Every target was checked above (finished, or sealed); the changes already made
             // must be planned whatever happens to the next one, so a refusal skips its target.
-            let removed = self
-                .change_document(&mut plan, document, |doc| doc.remove_output(source, size.lines));
-            match removed {
-                Ok(()) => plan.write(Write::RemoveOutput(source, size.lines)),
+            // The clear takes the stream's items with its lines (client 2.3), and the reason
+            // is recorded (`OutputSize.removed`).
+            let cleared = self
+                .change_document(&mut plan, document, |doc| doc.clear_output(source, size.lines));
+            match cleared {
+                Ok(()) if lines => plan.write(Write::ClearOutput(source, size.lines)),
+                Ok(()) => {}
                 Err(error) => tracing::warn!(?source, %error, "output that cannot be cleared"),
             }
         }
@@ -602,5 +633,194 @@ impl Notebook {
         let kernel: KernelSessionId = parse("kernel_session", &end.kernel_session)?;
         let plan = self.end_kernel(kernel, now)?;
         Ok((Answer::Done(pb::Done {}), plan))
+    }
+
+    // --- client protocol 2.3 ----------------------------------------------------------------
+
+    /// `set_run_marks` (spec §3.4 "pin run, bookmark", §10.3): replaces a run's marks on a run of
+    /// any status; a repeat of the marks it has changes nothing. The store keeps the marked run's
+    /// output for retention to remove last.
+    fn set_run_marks(&mut self, request: &pb::SetRunMarks) -> Served {
+        let document = self.document_id(&request.document)?;
+        let run: RunId = parse("run", &request.run)?;
+        let marks = RunMarks { pinned: request.pinned, bookmarked: request.bookmarked };
+        let doc = self.documents.get_mut(&document).ok_or_else(|| not_found("document"))?;
+        let mut plan = Plan::default();
+        if let Some(delta) = doc.set_run_marks(run, marks).map_err(|e| document_error(&e))? {
+            self.changes.deltas.push(std::sync::Arc::new(delta.clone()));
+            plan.write(Write::Delta(delta));
+        }
+        Ok((self.run_answer(document, run), plan))
+    }
+
+    /// `run_cells` (spec §3.6 run all, run from here, run selection; client.md "Run batches"):
+    /// one run of each cell, in order, queued in one transaction or not at all, and the batch
+    /// kept for its rule (`super::batches`). Checked whole on a copy of the document first, so a
+    /// refused batch changes nothing.
+    fn run_cells(&mut self, request: &pb::RunCells, now: Now) -> Served {
+        let batch = RunCellsRequest::try_from(request).map_err(malformed)?;
+        let document = self.document_id(&request.document)?;
+        let kernel = self.live_kernel_of(document)?;
+        let session = self.kernel(kernel).map(Kernel::session);
+        let takes_runs = session.is_some_and(|session| {
+            session.level() != KernelLevel::Raw
+                && matches!(
+                    session.state(),
+                    KernelState::Starting | KernelState::Idle | KernelState::Busy(_)
+                )
+        });
+        if !takes_runs {
+            return Err(busy("the surface's kernel takes no run batch (Raw level, or ending)"));
+        }
+        let runs: Vec<RunId> = batch.cells.iter().map(|_| RunId::new()).collect();
+        let rule = RunBatch::new(runs.clone(), batch.continue_on_failure)
+            .map_err(|e| RemoteError::new(ErrorCode::Unsupported, e.to_string()))?;
+        let mut trial = self.documents.get(&document).ok_or_else(|| not_found("document"))?.clone();
+        for ((cell, revision), run) in batch.cells.iter().zip(&runs) {
+            trial
+                .run_cell(*cell, *revision, *run, kernel, RunOrigin::User)
+                .map_err(|e| document_error(&e))?;
+        }
+        // Checked: every change below applies, one delta per cell with nothing between them.
+        let mut plan = Plan::default();
+        for ((cell, revision), run) in batch.cells.iter().zip(&runs) {
+            let (cell, revision, run) = (*cell, *revision, *run);
+            let queued = self.queue_one(&mut plan, document, kernel, run, now, |doc| {
+                doc.run_cell(cell, revision, run, kernel, RunOrigin::User)
+            });
+            if let Err(error) = queued {
+                // Not after the check above; what was queued stays planned.
+                tracing::error!(%run, ?error, "a run of a checked batch was refused");
+                return Ok((
+                    Answer::Error(internal("a run of the batch was refused").into()),
+                    plan,
+                ));
+            }
+        }
+        plan.write(Write::InsertBatch(runs.clone(), batch.continue_on_failure));
+        if let Some(first) = runs.first() {
+            self.batches.insert(*first, super::Batch { document, rule });
+        }
+        self.dispatch(kernel, &mut plan);
+        let runs = runs.iter().map(|run| run.to_wire()).collect();
+        Ok((Answer::RunsQueued(pb::RunsQueued { runs }), plan))
+    }
+
+    /// `import_runbook` (spec §3.7, §12.2 "Runbooks"): a notebook surface from the profile and
+    /// its document with the cells in order, command cells imported, in one transaction; nothing
+    /// runs and no kernel starts (spec §3.6 "No hidden replay"). The surface is placed nowhere:
+    /// the client shows it with a layout transaction.
+    fn import_runbook(&mut self, request: &pb::ImportRunbook) -> Served {
+        let import = RunbookImport::try_from(request).map_err(malformed)?;
+        if !self.profiles.contains_key(&import.profile) {
+            return Err(not_found("profile"));
+        }
+        let surface =
+            Surface::new(SurfaceId::new(), import.title, DocumentId::new(), import.profile)
+                .map_err(|e| RemoteError::new(ErrorCode::Unsupported, e.to_string()))?;
+        let cells = import.cells.into_iter().map(|cell| (CellId::new(), cell)).collect();
+        let document = Document::import(surface.document, surface.id, cells)
+            .map_err(|e| document_error(&e))?;
+        let mut plan = Plan::default();
+        plan.write(Write::InsertSurfaceWith(surface.clone(), Box::new(document.clone())));
+        self.documents.insert(document.id(), document);
+        let answer = Answer::Surface(common_pb::Surface::from(&surface));
+        self.surfaces.insert(surface.id, surface);
+        Ok((answer, plan))
+    }
+
+    fn known_workspace(&self, bytes: &[u8]) -> Result<WorkspaceId, RemoteError> {
+        let workspace: WorkspaceId = parse("workspace", bytes)?;
+        if self.workspaces.contains_key(&workspace) {
+            Ok(workspace)
+        } else {
+            Err(not_found("workspace"))
+        }
+    }
+
+    /// `get_workspace_settings` (spec §10.6, §12.2).
+    fn get_workspace_settings(&self, get: &pb::GetWorkspaceSettings) -> Served {
+        let workspace = self.known_workspace(&get.workspace)?;
+        let settings = common_pb::WorkspaceSettings::from(&self.settings_of(workspace));
+        Ok((Answer::WorkspaceSettings(settings), Plan::default()))
+    }
+
+    /// `set_workspace_settings` (spec §10.6, §12.2): the settings at their next revision. The
+    /// hub applies the new clipboard setting to the kernel sessions of the surfaces the
+    /// workspace shows ("Settle on a setting change", `crate::hub::clipboard`) under the same
+    /// lock, before any later request.
+    fn set_workspace_settings(&mut self, set: &pb::SetWorkspaceSettings) -> Served {
+        let workspace = self.known_workspace(&set.workspace)?;
+        let clipboard = clipboard_policy_from_wire(set.clipboard).map_err(malformed)?;
+        let mut settings = self.settings_of(workspace);
+        settings.set(set.expected_revision, clipboard).map_err(|e| match e {
+            console_domain::workspace::EditError::StaleRevision { .. } => {
+                RemoteError::new(ErrorCode::StaleRevision, e.to_string())
+            }
+            other => RemoteError::new(ErrorCode::Unsupported, other.to_string()),
+        })?;
+        let mut plan = Plan::default();
+        plan.write(Write::WorkspaceSettings(settings));
+        self.settings.insert(workspace, settings);
+        Ok((Answer::WorkspaceSettings(common_pb::WorkspaceSettings::from(&settings)), plan))
+    }
+
+    /// `set_default_profile` (spec §10.6 "any profile can be made the default").
+    fn set_default_profile(&mut self, set: &pb::SetDefaultProfile) -> Served {
+        let profile: ProfileId = parse("profile", &set.profile)?;
+        if !self.profiles.contains_key(&profile) {
+            return Err(not_found("profile"));
+        }
+        let mut plan = Plan::default();
+        if self.default_profile != Some(profile) {
+            self.default_profile = Some(profile);
+            plan.write(Write::DefaultProfile(Some(profile)));
+        }
+        Ok((Answer::Done(pb::Done {}), plan))
+    }
+
+    /// `translate_path` (spec §13.4): host to host is the path itself. To or from a WSL2
+    /// distribution the daemon would ask a live kernel session of it (host protocol 1.3), which
+    /// it does not serve yet: no kernel session can translate (`NOT_FOUND`).
+    fn translate_path(&self, translate: &pb::TranslatePath) -> Served {
+        let (path, to) = translate_path_query(translate).map_err(malformed)?;
+        match (&path, &to) {
+            (EnvPath::Host(_), ExecEnv::Host) => {
+                let path = common_pb::EnvPath::try_from(&path).map_err(malformed)?;
+                Ok((
+                    Answer::TranslatedPath(pb::TranslatedPath { path: Some(path) }),
+                    Plan::default(),
+                ))
+            }
+            _ => Err(not_found("live kernel session of the distribution that can translate")),
+        }
+    }
+
+    /// `resolve_link` (spec §12.2 "Links", §13.4): the file a `file:` URI printed in a kernel
+    /// session of this machine names, resolved by its text (`console_wsl::uri`): its host empty
+    /// or `localhost`, percent-decoded, a drive path on Windows. The answer is checked to be a
+    /// local file of this machine before it is sent (`ResolvedLink::check_for`): never a network
+    /// or device path. A WSL2 session's link is resolved inside the distribution (host protocol
+    /// 1.3), which this daemon does not serve yet (`UNSUPPORTED`).
+    fn resolve_link(&self, resolve: &pb::ResolveLink) -> Served {
+        let (kernel, uri) = resolve_link_query(resolve).map_err(malformed)?;
+        let env = match self.kernels.get(&kernel) {
+            Some(super::KernelEntry::Live(live)) => live.session().info().launch.env,
+            Some(super::KernelEntry::Stored(record)) => record.info.launch.env.clone(),
+            None => return Err(not_found("kernel session")),
+        };
+        if env != ExecEnv::Host {
+            return Err(RemoteError::new(
+                ErrorCode::Unsupported,
+                "this daemon does not resolve the links of WSL2 sessions yet",
+            ));
+        }
+        let unsupported = |why: String| RemoteError::new(ErrorCode::Unsupported, why);
+        let path = console_wsl::uri::resolve_file_uri(&uri, &env, None)
+            .map_err(|e| unsupported(e.to_string()))?;
+        let link = ResolvedLink { path: path.clone(), host_path: path };
+        link.check_for(&env).map_err(|e| unsupported(e.to_string()))?;
+        let wire = pb::ResolvedLink::try_from(&link).map_err(|e| unsupported(e.to_string()))?;
+        Ok((Answer::ResolvedLink(wire), Plan::default()))
     }
 }

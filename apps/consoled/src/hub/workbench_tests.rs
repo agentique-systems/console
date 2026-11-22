@@ -175,7 +175,7 @@ fn host_task(
     loop {
         match orders.try_recv().expect("a host task was ordered") {
             Order::Host { kernel, requests, .. } => return (kernel, requests),
-            Order::Wake(_) | Order::StopAt(_) => {}
+            Order::Wake(_) | Order::StopAt(_) | Order::DetectProfiles(_) => {}
         }
     }
 }
@@ -529,3 +529,7 @@ async fn closing_a_view_while_a_restart_waits_ends_the_kernel_and_calls_the_rest
     assert_eq!(stored, [running.kernel]);
     fx.close();
 }
+
+/// Client protocol 2.3 through the hub.
+#[path = "features_tests.rs"]
+mod features;

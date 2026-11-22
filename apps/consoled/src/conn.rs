@@ -52,7 +52,7 @@ use console_protocol::FrameCodec;
 use console_protocol::FrameError;
 use console_protocol::client::{self, pb};
 use console_protocol::common::handshake::{
-    AcceptedHello, ClientKind, accept_hello, hello_ack, refusal,
+    AcceptedHello, ClientKind, DaemonBuild, accept_hello, hello_ack, refusal, set_build,
 };
 use console_protocol::common::{ErrorCode, RemoteError, codec};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -275,6 +275,7 @@ async fn handshake<R, W>(
     inbound: &mut Inbound<R>,
     outbound: &mut Outbound<W>,
     identity: &Identity,
+    build: Option<&DaemonBuild>,
     limits: &Limits,
     conn: ConnId,
 ) -> Option<AcceptedHello>
@@ -318,13 +319,15 @@ where
     };
     match accept_hello(&hello, client::DAEMON_SUPPORTED, client::ACCEPTED_KINDS) {
         Ok(accepted) => {
-            let ack = hello_ack(
+            let mut ack = hello_ack(
                 &accepted,
                 &identity.version,
                 CAPABILITIES,
                 &identity.channel,
                 identity.instance,
             );
+            // The build the daemon runs from (client 2.3; an earlier minor ignores it).
+            set_build(&mut ack, build);
             let body = pb::server_message::Body::HelloAck(ack);
             let frame = pb::ServerMessage { request_id, body: Some(body) };
             outbound.write_within(&frame, limits.flush_timeout).await.then_some(accepted)
@@ -399,16 +402,16 @@ pub async fn serve_connection<S>(
 {
     let conn = slot.id();
     let hub = Arc::clone(&slot.hub);
-    let (limits, identity) = {
+    let (limits, identity, build) = {
         let hub = lock(&hub);
-        (hub.limits().clone(), hub.identity().clone())
+        (hub.limits().clone(), hub.identity().clone(), hub.build().cloned())
     };
     let (read_half, write_half) = tokio::io::split(stream);
     let mut inbound = Inbound::new(read_half, codec());
     let mut outbound = Outbound::new(write_half, codec());
 
     let accepted = tokio::select! {
-        accepted = handshake(&mut inbound, &mut outbound, &identity, &limits, conn) => accepted,
+        accepted = handshake(&mut inbound, &mut outbound, &identity, build.as_ref(), &limits, conn) => accepted,
         () = stopping(&mut stop) => None,
     };
     let Some(accepted) = accepted else { return };
