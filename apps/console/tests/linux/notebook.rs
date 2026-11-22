@@ -416,30 +416,24 @@ fn scenario_c(d: &mut Driver) {
 }
 
 fn scenario_r(d: &mut Driver) {
-    // Five notebooks: the first, two to its right (Ctrl+Shift+N, the login shell's profile
-    // first), and one below each of the right two (Alt+Shift+S).
+    // Five notebooks in a window large enough for them: the first, two columns to its right
+    // (Alt+Shift+D: split right), and one below each of the first two (Alt+Shift+S: split down).
+    d.resize(1800, 1000);
     let Some(first) = d.panes().into_iter().next() else {
         d.check("R", "the first notebook is there", false, d.pane_headers());
         return;
     };
     let mut panes = vec![first.id.clone()];
-    for _ in 0..2 {
-        d.keys("ctrl+shift+n");
-        wait_until(10, || d.by_id("console.dialog").is_some());
-        d.keys("Return");
+    for (from, chord) in
+        [(0, "alt+shift+d"), (1, "alt+shift+d"), (0, "alt+shift+s"), (1, "alt+shift+s")]
+    {
+        let Some(pane) = panes.get(from).cloned() else { break };
+        d.focus_editor(&pane);
+        d.keys(chord);
         let known: Vec<&str> = panes.iter().map(String::as_str).collect();
         match d.wait_new_pane(&known, "bash", 120) {
-            Some(pane) => panes.push(pane.id),
+            Some(new) => panes.push(new.id),
             None => break,
-        }
-    }
-    for at in [1, 2] {
-        let Some(pane) = panes.get(at).cloned() else { break };
-        d.focus_editor(&pane);
-        d.keys("alt+shift+s");
-        let known: Vec<&str> = panes.iter().map(String::as_str).collect();
-        if let Some(new) = d.wait_new_pane(&known, "bash", 120) {
-            panes.push(new.id);
         }
     }
     d.check("R", "five notebooks with bash kernels", panes.len() == R_KERNELS, d.pane_headers());

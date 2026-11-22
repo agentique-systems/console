@@ -268,6 +268,20 @@ impl Driver {
         }
     }
 
+    /// Moves the window to the top left corner of the screen and gives it this size (X11: there
+    /// is no window manager, so the window is configured directly, as a person resizing it
+    /// would), then waits for the window to lay itself out.
+    pub(crate) fn resize(&self, width: u32, height: u32) {
+        let Some(xid) = self.xid() else { return };
+        let xid = xid.to_string();
+        super::desktop::run("xdotool", &["windowmove", &xid, "0", "0"]);
+        super::desktop::run(
+            "xdotool",
+            &["windowsize", &xid, &width.to_string(), &height.to_string()],
+        );
+        pause(1500);
+    }
+
     /// The window's position on the screen.
     fn origin(&self) -> (i32, i32) {
         let Some(xid) = self.xid() else { return (0, 0) };
