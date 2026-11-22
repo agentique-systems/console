@@ -15,7 +15,7 @@
 //! | running-command markers | `/var/console/active/<run>` | `C:\console\active\<run>` |
 //! | last activity | `/var/console/last-activity` | `C:\console\last-activity` |
 //! | guard, task scripts | `/usr/local/sbin/console-guard` | `C:\console\guard.ps1`, `C:\console\tasks\` |
-//! | hydration at boot (script, log) | (none) | `C:\console\hydrate.ps1`, `C:\console\hydrate.log` |
+//! | hydration at boot (script, log) | `/usr/local/sbin/console-hydrate`, `/var/console/hydrate.log` | `C:\console\hydrate.ps1`, `C:\console\hydrate.log` |
 //! | a run's directory (new for each run) | [`LINUX_RUNS`]`/<run>` | [`WINDOWS_RUNS`]`\<run>` |
 //! | the run files SYSTEM reads | (root's own `/var/console/out-<run>`) | [`WINDOWS_RUN_FILES`]`\<run>` |
 //! | the run's directory on its scratch volume ([`SCRATCH_DIR_VAR`]) | [`LINUX_SCRATCH_MOUNT`]`/<run>` | [`WINDOWS_SCRATCH_DRIVE`]`:\<run>` |
@@ -1228,6 +1228,16 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>, wsl: bool) -> St
                 ("GPUI_PACKAGES", GPUI_LINUX_PACKAGES.join(" ")),
                 ("DESKTOP_PACKAGES", LINUX_DESKTOP_PACKAGES.join(" ")),
                 ("DESKTOP_CHECK", LINUX_DESKTOP_CHECK.to_string()),
+                (
+                    "HYDRATE",
+                    fill(
+                        SH_HYDRATE,
+                        &[
+                            ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
+                            ("TREES", LINUX_HYDRATE_TREES.join(" ")),
+                        ],
+                    ),
+                ),
                 ("SCENARIO_PACKAGES", LINUX_SCENARIO_PACKAGES.join(" ")),
                 ("PWSH_VERSION", pwsh.version.to_string()),
                 ("PWSH_URL", pwsh.url.to_string()),
@@ -2675,7 +2685,39 @@ rmdir "$bake"
 echo "== runner's home and crontab: reset after the build"
 stop_runner || { echo "processes of runner are left after the build"; exit 1; }
 sudo -u runner -H bash -c 'find "$HOME" -mindepth 1 -delete && cp -a /etc/skel/. "$HOME/"'
+echo "== PowerShell started once as runner and as root (its per-user first-start files)"
+sudo -u runner -H /usr/local/bin/pwsh -NoProfile -NonInteractive -Command exit
+/usr/local/bin/pwsh -NoProfile -NonInteractive -Command exit
+stop_runner || { echo "processes of runner are left after its PowerShell start"; exit 1; }
 sudo -u runner -H ls -A /home/runner
+echo "== hydration at boot: PowerShell's files, read once in the background (console-hydrate.service, root)"
+# A builder's volume is restored from the image lazily: the first read of each block waits for
+# the network, which makes the first start of PowerShell on a new builder take seconds. The
+# service reads the trees once at every boot, at the lowest priority; no run waits for it. It
+# only reads root's trees that runner cannot write (checked below with /opt/microsoft), follows
+# no link, and writes only its log.
+cat > /usr/local/sbin/console-hydrate <<'CONSOLE_HYDRATE_EOF'
+@HYDRATE@
+CONSOLE_HYDRATE_EOF
+chmod 0755 /usr/local/sbin/console-hydrate
+cat > /etc/systemd/system/console-hydrate.service <<'CONSOLE_UNIT_EOF'
+[Unit]
+Description=Console builder: read the files runs start first once at boot (hydration)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/console-hydrate
+Nice=19
+IOSchedulingClass=idle
+[Install]
+WantedBy=multi-user.target
+CONSOLE_UNIT_EOF
+systemctl daemon-reload
+systemctl enable console-hydrate.service
+# Once now, as a check (the files are local on this instance, so it is quick).
+systemctl start console-hydrate.service
+cat /var/console/hydrate.log
+grep -q '^done ' /var/console/hydrate.log || { echo "bake failed: the hydration did not finish"; exit 1; }
+rm -f /var/console/hydrate.log
 echo "== root's PATH (jobs, guard), the guard's markers, the toolchain, the developer cache: owned by root, not writable by runner"
 # Positive controls: a directory runner owns, and runner's own cargo cache, must be found unsafe
 # by the same tests.
@@ -2726,6 +2768,35 @@ touch /var/console/last-activity
 sync
 echo "== image ready"
 "##;
+
+/// The hydration script of a Linux image (`/usr/local/sbin/console-hydrate`, run at every boot
+/// by `console-hydrate.service`, at the lowest CPU and I/O priority): reads the trees of
+/// [`LINUX_HYDRATE_TREES`] once, regular files only, following no link, and logs per tree how
+/// much and when to `/var/console/hydrate.log` (the Linux counterpart of [`HYDRATE`]).
+const SH_HYDRATE: &str = r##"#!/bin/bash
+# Console builder: hydration at boot (console-hydrate.service, root, lowest priority; no run
+# waits for it). Reads the files runs start first once, so that their first start on a new
+# builder does not wait for the lazy restore of the volume. It only reads, follows no link, and
+# writes only its log.
+export PATH=@ROOT_PATH@
+log=/var/console/hydrate.log
+mkdir -p /var/console
+uptime_s() { cut -d ' ' -f 1 /proc/uptime; }
+: > "$log"
+echo "start: $(uptime_s) s after boot" >> "$log"
+for tree in @TREES@; do
+  [ -d "$tree" ] || { echo "$tree: does not exist" >> "$log"; continue; }
+  started=$(uptime_s)
+  bytes=$(find -P "$tree" -xdev -type f -print0 | xargs -0 -r cat 2> /dev/null | wc -c)
+  echo "$tree: $((bytes / 1048576)) MiB from $started s, done $(uptime_s) s after boot" >> "$log"
+done
+echo "done $(uptime_s) s after boot" >> "$log"
+"##;
+
+/// What a Linux builder reads once at every boot ([`SH_HYDRATE`]): PowerShell 7, the largest
+/// program the tests start (its first start on a new builder took longer than the kernel
+/// tests' start-up windows).
+pub const LINUX_HYDRATE_TREES: &[&str] = &["/opt/microsoft/powershell/7"];
 
 /// The hydration script of the Windows image (`C:\console\hydrate.ps1`, task
 /// `console-hydrate`; see "Hydration at boot"). The bake writes `$trees` above it.
@@ -4104,6 +4175,24 @@ mod tests {
         ] {
             assert!(LINUX_DESKTOP_CHECK.contains(check), "{check}");
         }
+        // PowerShell's first start on a new builder: started once in the image as runner (after
+        // its home is reset) and as root, and its files read once at every boot in the
+        // background, as the Windows image reads its trees.
+        let reset = linux.find("find \"$HOME\" -mindepth 1 -delete").unwrap();
+        let warm = linux
+            .find("sudo -u runner -H /usr/local/bin/pwsh -NoProfile -NonInteractive -Command exit")
+            .unwrap();
+        assert!(reset < warm);
+        assert!(linux.contains("\n/usr/local/bin/pwsh -NoProfile -NonInteractive -Command exit\n"));
+        assert!(linux.contains("systemctl enable console-hydrate.service\n"));
+        assert!(linux.contains("Nice=19\nIOSchedulingClass=idle\n"));
+        assert!(linux.contains("for tree in /opt/microsoft/powershell/7; do"));
+        assert!(linux.contains("find -P \"$tree\" -xdev -type f -print0 | xargs -0 -r cat"));
+        assert!(linux.contains("grep -q '^done ' /var/console/hydrate.log || {"));
+        // Only trees the bake checks runner cannot write.
+        for tree in LINUX_HYDRATE_TREES {
+            assert!(tree.starts_with("/opt/microsoft/"), "{tree}");
+        }
         // Root never deletes what runner could write: runner empties its directory itself.
         assert!(
             LINUX_DESKTOP_CHECK.contains("sudo -u runner find \"$runtime\" -mindepth 1 -delete")
@@ -4317,6 +4406,13 @@ mod tests {
                 ("sway-manager-job.sh", unwrapped(&sway).to_string()),
                 ("desktop-session.sh", session),
                 ("desktop-check.sh", LINUX_DESKTOP_CHECK.to_string()),
+                (
+                    "hydrate.sh",
+                    fill(
+                        SH_HYDRATE,
+                        &[("ROOT_PATH", LINUX_ROOT_PATH.into()), ("TREES", "/x".into())],
+                    ),
+                ),
                 ("bake.sh", unwrapped(&linux_bake).to_string()),
             ];
             for (name, text) in scripts {

@@ -278,6 +278,13 @@ stores there.
   bake log; not the cargo caches, which the user writes). No run waits for it; its log is
   `C:\console\hydrate.log` (per tree: files, MiB, seconds, and when it finished after boot),
   which runs may read.
+- **Hydration at boot (Linux).** The same lazy restore made the first start of PowerShell 7 on a
+  new Linux builder slower than the kernel tests' start-up windows. The Linux image has a root
+  service, `console-hydrate.service` (lowest CPU and I/O priority, at every boot), that reads
+  PowerShell's tree (`/opt/microsoft/powershell/7`, which the bake checks `runner` cannot write)
+  once in the background, regular files only, following no link; its log is
+  `/var/console/hydrate.log`. No run waits for it. The bake also starts PowerShell once as
+  `runner` and as root, so that its per-user first-start files are in the image.
 - **JUnit.** If the checkout's `.config/nextest.toml` has no `junit` setting, the job adds
   `[profile.default.junit]` and `[profile.ci.junit]` with `path = "junit.xml"` to the throwaway
   clone (not to the repository).
