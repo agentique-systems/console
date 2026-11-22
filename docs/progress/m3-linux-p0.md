@@ -15,7 +15,8 @@ what is still missing; M3-18 turns it into the exit's table.
 Runs: **D1** 20261122-143228-46a0 at 054c9a2 (window: notebook A, C, D, E, F, G, O, R 49/49
 checks, the daemon's copy of R's five loops whole; W 43/43, the daemon's copy of the loop whole;
 workbench S, C, R, M, C2, L, P, K 93/95; Spike I first pass),
-RUN_D2_LINE
+**D2** 20261122-150506-ed6e at 33467f2 (window: workbench 95/95; Spike I 37/37, one KNOWN;
+H in a debug build 16/17: typing during the flood failed, see F-020),
 RUN_SWAY_LINE
 RUN_GATES_LINE
 
