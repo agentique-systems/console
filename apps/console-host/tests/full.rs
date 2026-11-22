@@ -808,8 +808,8 @@ fn a_kernel_that_starts_late_continues_at_prompt_level(kind: Kind) {
     // The prompt window that follows the hello timeout is as long as the timeout, which covers
     // the profile's exit once it is released.
     let session = Session::new(&shell, "", Duration::from_secs(10));
-    // The profile (which marks that it has started) goes on only once the host has given up waiting for the
-    // kernel.
+    // The profile (which marks that it has started) goes on only once the host has given up
+    // waiting for the kernel.
     let go = session.dir.path().join("ck-go");
     let started = session.dir.path().join("ck-started");
     let profile = format!(
