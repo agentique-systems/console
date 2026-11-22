@@ -21,7 +21,7 @@
 //!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled \
 //!     -p console-host --run-ignored only --no-capture the_notebook_window
 //! xtask remote run --os linux-arm64 --desktop [--sway] --direct-nextest \
-//!     --prepare "build -p consoled -p console-host" --wp M3-03 -- \
+//!     --prepare "build -p consoled -p console-host" -- \
 //!     nextest run --config-file apps/console/tests/scenarios.nextest.toml -p console \
 //!     --run-ignored only --no-capture the_notebook_window
 //! ```

@@ -81,6 +81,16 @@ pub(crate) fn kill(pid: u32) -> bool {
     super::desktop::succeeds("kill", &["-KILL", &pid.to_string()])
 }
 
+/// The CPU time process `pid` used so far, user and system, in clock ticks (100 a second).
+pub(crate) fn cpu_ticks(pid: u32) -> u64 {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return 0 };
+    let Some(close) = text.rfind(')') else { return 0 };
+    // After the name: utime is field 14, stime field 15.
+    let fields: Vec<&str> = text[close + 2..].split_whitespace().collect();
+    let field = |at: usize| fields.get(at).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+    field(11) + field(12)
+}
+
 /// The resident memory of process `pid`, in bytes (`VmRSS`).
 pub(crate) fn resident(pid: u32) -> u64 {
     let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return 0 };

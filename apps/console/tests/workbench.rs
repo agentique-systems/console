@@ -86,7 +86,7 @@ mod real {
 }
 
 /// Linux: the same scenarios through AT-SPI and XTEST (`tests/linux/workbench.rs`), with bash and
-/// PowerShell 7 for PowerShell and Git Bash. Scenario B is M3-18's on Linux.
+/// PowerShell 7 for PowerShell and Git Bash. Scenario B has no Linux driver yet.
 #[cfg(target_os = "linux")]
 mod real {
     use super::linux;

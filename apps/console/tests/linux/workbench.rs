@@ -1,6 +1,6 @@
 //! The workbench on Linux (the checks of `tests/workbench.ps1`, with bash and PowerShell 7 for
 //! PowerShell and Git Bash; spec §3.1, §3.9, §3.10, §8.3, §10.4, §12.2; Scenarios L, M, the
-//! M2-04 keyboard-only walk, W and H's window part).
+//! keyboard-only walk, W and H's window part).
 //!
 //! * **S** side by side: Ctrl+Shift+N, "PowerShell": a second notebook to the right of bash; a
 //!   command runs in each; Alt+Left / Alt+Right move the focus between them.
@@ -1551,16 +1551,21 @@ fn probe_setup(d: &Driver, x: &X11, pane: &str) -> Option<Probe> {
     })
 }
 
-/// `count` probe samples: the key, the time to its glyph, Backspace, a pause.
-fn probe_samples(x: &X11, probe: &Probe, count: usize) -> (Vec<f64>, usize) {
+/// Up to `count` probe samples: the key, the time to its glyph (at most `wait`), Backspace, a
+/// pause; it stops after three glyphs in a row did not show.
+fn probe_samples(x: &X11, probe: &Probe, count: usize, wait: Duration) -> (Vec<f64>, usize) {
     let mut ms = Vec::new();
     let mut lost = 0;
+    let mut lost_in_a_row = 0;
     for _ in 0..count {
+        if lost_in_a_row == 3 {
+            break;
+        }
         let Ok(empty) = x.grab(probe.x, probe.y, probe.width, probe.height) else { continue };
         let started = Instant::now();
         key("m");
         let mut seen = None;
-        while started.elapsed() < Duration::from_secs(2) {
+        while started.elapsed() < wait {
             if let Ok(now) = x.grab(probe.x, probe.y, probe.width, probe.height)
                 && differing(&now, &empty) >= probe.need
             {
@@ -1569,8 +1574,14 @@ fn probe_samples(x: &X11, probe: &Probe, count: usize) -> (Vec<f64>, usize) {
             }
         }
         match seen {
-            Some(t) => ms.push(t),
-            None => lost += 1,
+            Some(t) => {
+                ms.push(t);
+                lost_in_a_row = 0;
+            }
+            None => {
+                lost += 1;
+                lost_in_a_row += 1;
+            }
         }
         pause(120);
         key("BackSpace");
@@ -1588,13 +1599,13 @@ fn probe_samples(x: &X11, probe: &Probe, count: usize) -> (Vec<f64>, usize) {
     (ms, lost)
 }
 
-/// One key typed into the live cell and the time until its text shows it through AT-SPI (a
-/// coarse figure, compared with itself only).
-fn echo_sample(d: &Driver, pane: &str) -> f64 {
+/// One key typed into the live cell and the time until its text shows it through AT-SPI, at most
+/// `wait` (a coarse figure, compared with itself only).
+fn echo_sample(d: &Driver, pane: &str, wait: Duration) -> f64 {
     let started = Instant::now();
     key("a");
-    let mut took = 3000.0;
-    while started.elapsed() < Duration::from_secs(3) {
+    let mut took = wait.as_secs_f64() * 1000.0;
+    while started.elapsed() < wait {
         if d.live_text(Some(pane)).is_some_and(|t| t.contains(">>> a")) {
             took = started.elapsed().as_secs_f64() * 1000.0;
             break;
@@ -1602,7 +1613,7 @@ fn echo_sample(d: &Driver, pane: &str) -> f64 {
     }
     key("BackSpace");
     let erase = Instant::now();
-    while erase.elapsed() < Duration::from_secs(2) {
+    while erase.elapsed() < wait {
         if d.live_text(Some(pane)).is_some_and(|t| !t.contains(">>> a")) {
             break;
         }
@@ -1652,8 +1663,9 @@ fn flood(d: &mut Driver, flood_mb: u64) {
     };
     let probe = probe_setup(d, &x, &type_pane);
     d.check("H", "the screen probe finds the typed glyph on the live screen", probe.is_some(), "");
-    let idle_probe = probe.as_ref().map(|p| probe_samples(&x, p, 40));
-    let idle: Vec<f64> = (0..20).map(|_| echo_sample(d, &type_pane)).collect();
+    let idle_probe = probe.as_ref().map(|p| probe_samples(&x, p, 40, Duration::from_secs(2)));
+    let idle: Vec<f64> =
+        (0..20).map(|_| echo_sample(d, &type_pane, Duration::from_secs(3))).collect();
     d.check(
         "H",
         "idle: typed characters in the Python prompt appear",
@@ -1687,7 +1699,10 @@ fn flood(d: &mut Driver, flood_mb: u64) {
     if let Some(screen) = d.live_screens(Some(&type_pane)).into_iter().next() {
         d.click(&screen);
     }
-    let busy_probe = probe.as_ref().map(|p| probe_samples(&x, p, 40));
+    let cpu = |pid: Option<u32>| pid.map_or(0, procs::cpu_ticks);
+    let (cpu_gui, cpu_daemon) = (cpu(gui_pid), cpu(daemon_pid));
+    // At most three seconds a glyph: a window that does not answer then is not waited for.
+    let busy_probe = probe.as_ref().map(|p| probe_samples(&x, p, 40, Duration::from_secs(3)));
     let probe_seconds = started.elapsed().as_secs_f64();
     let mut during = Vec::new();
     let mut shot = false;
@@ -1699,7 +1714,7 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         peak_daemon = peak_daemon.max(rss(daemon_pid));
         peak_gui = peak_gui.max(rss(gui_pid));
         if during.len() < 20 {
-            during.push(echo_sample(d, &type_pane));
+            during.push(echo_sample(d, &type_pane, Duration::from_secs(10)));
             if !shot && during.len() >= 5 {
                 d.shot("h-1-flood-running");
                 shot = true;
@@ -1720,6 +1735,13 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         ),
     );
     d.checks.figure("flood_seconds", format!("{seconds:.1}"));
+    // Where the time went while the flood ran: CPU seconds of the window and of the daemon.
+    let ticks = |now: u64, then: u64| now.saturating_sub(then) as f64 / 100.0;
+    d.log(format!(
+        "CPU during the flood: window {:.1} s, daemon {:.1} s, in {seconds:.1} s",
+        ticks(cpu(gui_pid), cpu_gui),
+        ticks(cpu(daemon_pid), cpu_daemon)
+    ));
     peak_daemon = peak_daemon.max(rss(daemon_pid));
     peak_gui = peak_gui.max(rss(gui_pid));
     d.log(format!(
@@ -1740,9 +1762,11 @@ fn flood(d: &mut Driver, flood_mb: u64) {
                 "typing in the other notebook during the flood was sampled with the screen probe",
                 false,
                 format!(
-                    "idle {:?}, during {:?} samples",
+                    "idle {:?} samples, during {:?} samples and {:?} keys whose glyph did not                      show within 3 s; AT-SPI polling during the flood: {}",
                     idle_probe.as_ref().map(|p| p.0.len()),
-                    busy_probe.as_ref().map(|p| p.0.len())
+                    busy_probe.as_ref().map(|p| p.0.len()),
+                    busy_probe.as_ref().map(|p| p.1),
+                    summary(&during)
                 ),
             );
         }
