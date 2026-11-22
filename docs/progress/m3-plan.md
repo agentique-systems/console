@@ -428,6 +428,7 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
   - the typing indicator appears, and the window set is restored.
 
 - **M3-16.** Every item on the human's list is done or explicitly deferred with a reason. The known items are done.
+  - **[added after M3-03]** A focused live cell has its own accessibility node, so a screen reader does not announce the whole window when a program takes the keyboard; a polite live region for a live cell's new output (§11).
 
 - **M3-17.**
   - `S.md` records, on both platforms:
@@ -439,6 +440,7 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
     - fetch latency for distant history.
   - `the_flood_on_a_desktop` passes in the `bench` profile.
   - Baselines for both OSes are saved from one commit.
+  - **[added after M3-03]** On the Linux desktop (software Vulkan), typing in another notebook during a flood shows no glyph within 3 s with accessibility off or on; the window uses about 246 s of CPU in a 49 s flood (`docs/progress/m3-linux-p0.md`, Scenario H). Measure the window's frame work under a flood (repaints per output batch, shaping, a frame cap while output streams) and fix the window side; repeat H on a GPU desktop builder to separate rendering cost from the window's own.
 
 - **M3-18.** The table under "Exit evidence" is complete.
 
