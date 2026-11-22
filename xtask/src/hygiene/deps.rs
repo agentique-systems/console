@@ -185,6 +185,26 @@ pub(crate) const RULES: &[DepRule] = &[
         dev_deps: DevDeps::Count,
         why: "only console-ui parses Markdown (spec §3.7, §12.2; M3 plan addition 8)",
     },
+    DepRule {
+        // The CROP library is pure (spec §14.2; M3 plan decision 8): the session host, the
+        // daemon, `console show`, and the GUI's rich views (`console-ui` → `console-crop`) use
+        // one set of readers and limits, and the GUI takes nothing of the daemon's side with it.
+        subjects: Subjects::Named(&["console-crop"]),
+        reach: Reach::Transitive,
+        forbidden: &[
+            GPUI,
+            Forbid::Crate("tokio"),
+            Forbid::Crate("mio"),
+            Forbid::Crate("smol"),
+            Forbid::Crate("async-std"),
+            Forbid::Crate("async-io"),
+            Forbid::Crate("socket2"),
+            Forbid::Crate("rusqlite"),
+            Forbid::WorkspaceExcept(&["console-domain"]),
+        ],
+        dev_deps: DevDeps::Count,
+        why: "console-crop is pure: no GPUI, no I/O, nothing of the workspace but the domain (spec §14.2; M3 plan decision 8)",
+    },
 ];
 
 /// One package of the resolved graph.
@@ -732,6 +752,32 @@ mod tests {
         let found = run(&Graph::from_edges(&["console-ui", "consoled"], &edges));
         assert_eq!(found.len(), 1, "{found:#?}");
         assert!(found[0].contains("consoled must not depend on pulldown-cmark"), "{found:#?}");
+    }
+
+    /// M3 plan decision 8: the GUI may use the CROP library, which stays pure.
+    #[test]
+    fn the_crop_library_is_pure_and_the_gui_may_use_it() {
+        let members = &["console-ui", "console-crop", "console-domain", "console-protocol"];
+        let healthy: Vec<(&str, &[&str])> = vec![
+            ("console-ui", &["console-crop", "gpui"]),
+            ("console-crop", &["console-domain", "serde_json"]),
+            ("console-domain", &["uuid"]),
+        ];
+        assert_eq!(run(&Graph::from_edges(members, &healthy)), Vec::<String>::new());
+        let edges: Vec<(&str, &[&str])> = vec![
+            ("console-ui", &["console-crop"]),
+            ("console-crop", &["console-domain", "console-protocol", "tokio"]),
+            ("console-protocol", &["console-domain"]),
+        ];
+        let found = run(&Graph::from_edges(members, &edges));
+        assert!(
+            found.iter().any(|v| v.contains("console-crop must not depend on tokio")),
+            "{found:#?}"
+        );
+        assert!(
+            found.iter().any(|v| v.contains("console-crop must not depend on console-protocol")),
+            "{found:#?}"
+        );
     }
 
     #[test]

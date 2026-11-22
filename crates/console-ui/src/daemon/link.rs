@@ -25,13 +25,15 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use console_domain::clipboard::ClipboardRequest;
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, NewCell, Snapshot};
 use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
+    AssetId, CellId, DocumentId, ItemId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId,
+    ViewId, WorkspaceId,
 };
 use console_domain::input::InputEvent;
 use console_domain::kernel::{KernelSessionInfo, Profile, TerminalSize};
@@ -39,8 +41,10 @@ use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::screen::ScreenUpdate;
 use console_domain::search::{SearchPage, SearchRequest};
 use console_domain::workspace::{LayoutNode, ScrollAnchor, Surface, View, Workspace};
-use console_protocol::client::ClipboardSettled;
+use console_protocol::client::{ClipboardSettled, ItemContent};
 use console_protocol::common::ErrorCode;
+
+use crate::rich::image::ImageRefusal;
 
 /// A boxed future, as an object-safe trait method returns it.
 pub type LinkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -326,6 +330,8 @@ pub enum RequestKind {
     Workbench,
     /// Reading this pane's draft.
     PaneDraft(PaneId),
+    /// Fetching this typed output item's content (`fetch_item`).
+    Item(ItemId),
 }
 
 /// What the daemon said, as domain values (spec §7.3, §7.4).
@@ -410,6 +416,17 @@ pub enum DaemonEvent {
     Clipboard(ClipboardRequest),
     /// The question about a kernel session's clipboard writes was answered (by any client).
     ClipboardSettled(ClipboardSettled),
+    /// The answer to [`DaemonRequest::FetchItem`]: a typed output item's payload and whole
+    /// fallback text (spec §9.1; untrusted).
+    ItemContent(ItemContent),
+    /// The answer to [`DaemonRequest::FetchImage`]: an image item's asset, whole, or why it is
+    /// not shown (refused from its header, or not available).
+    Image {
+        /// The item.
+        item: ItemId,
+        /// The asset's bytes (untrusted), or why not.
+        bytes: Result<Arc<[u8]>, ImageRefusal>,
+    },
 }
 
 /// What the window asks of the daemon (spec §7.3). Every request names its target by ID.
@@ -608,5 +625,19 @@ pub enum DaemonRequest {
         id: u64,
         /// The scope, the text, and where the page continues.
         request: SearchRequest,
+    },
+    /// A typed output item's content (`fetch_item`, client 2.3, spec §9.1): answered with
+    /// [`DaemonEvent::ItemContent`].
+    FetchItem(ItemId),
+    /// An image item's asset, whole (`fetch_asset` in parts, spec §9.5): its first part is
+    /// checked before the rest is fetched ([`crate::rich::image::check_header`]). Answered
+    /// with [`DaemonEvent::Image`].
+    FetchImage {
+        /// The item.
+        item: ItemId,
+        /// Its asset.
+        asset: AssetId,
+        /// The asset's size, as its descriptor says (at most 100 MB).
+        size: u64,
     },
 }

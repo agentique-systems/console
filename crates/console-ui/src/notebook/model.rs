@@ -29,7 +29,11 @@
 //! item 7; output the user collapsed) takes none ([`DocumentView::set_output_hidden`]). Rows
 //! the pane draws in a cell's chrome are counted there too ([`DocumentView::set_header_rows`]):
 //! Markdown rendered taller than its source, and what the pane asks for itself
-//! ([`NotebookModel::set_pane_rows`]: an editor, the run history).
+//! ([`NotebookModel::set_pane_rows`]: an editor, the run history). Below the output and the
+//! live screen are the typed output items of what the cell shows, and the switch and view of
+//! its recognized output (spec §9.1, §9.3; [`crate::rich`]): their rows are counted too
+//! ([`DocumentView::set_item_rows`]), and a rendered view replaces the output's rows
+//! ([`DocumentView::set_output_replaced`]).
 //!
 //! # Earlier runs (spec §3.6)
 //!
@@ -49,7 +53,8 @@ use console_domain::document::{
     Cell, CellKind, CommandCell, Document, DocumentChange, OutputCell, SystemNotice,
 };
 use console_domain::env::ExecEnv;
-use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
+use console_domain::ids::{CellId, DocumentId, ItemId, KernelSessionId, RunId, SurfaceId};
+use console_domain::item::OutputItem;
 use console_domain::kernel::{KernelLevel, KernelSessionInfo};
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::run::{Run, RunStatus};
@@ -59,6 +64,8 @@ use console_domain::workspace::ScrollAnchor as PaneAnchor;
 
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
 use crate::markdown::{self, Rendered};
+use crate::rich::recognize::may_recognize;
+use crate::rich::store::{Block, RichLayout, RichStore};
 use crate::terminal::used_rows;
 
 /// Layout units per logical pixel. Heights are integers so that a long document adds up
@@ -217,6 +224,11 @@ pub struct FrameCell {
     pub output_rows: Range<u64>,
     /// Where its live screen starts, from its top edge, while its run runs.
     pub live_top: Option<u64>,
+    /// Where its typed output items and recognized view start, from its top edge, when it has
+    /// any ([`NotebookModel::blocks`]).
+    pub items_top: Option<u64>,
+    /// The rows of those inside the window, counted from their first row.
+    pub item_rows: Range<u64>,
 }
 
 /// What the pane draws in one frame, and what to ask the daemon for.
@@ -274,6 +286,14 @@ pub struct NotebookModel {
     pane_rows: HashMap<CellId, u64>,
     /// Cells the document view was given rows of the chrome for.
     header_cells: BTreeSet<CellId>,
+    /// Typed output items and recognized output (spec §9.1–§9.5).
+    rich: RichStore,
+    /// Cells the document view was given item rows for.
+    item_cells: BTreeSet<CellId>,
+    /// Cells whose output the document view was told is replaced by a rendered view.
+    replaced_cells: BTreeSet<CellId>,
+    /// Width of one terminal column, in layout units.
+    cell_width: u64,
 }
 
 impl Default for NotebookModel {
@@ -308,6 +328,10 @@ impl NotebookModel {
             markdown_dirty: false,
             pane_rows: HashMap::new(),
             header_cells: BTreeSet::new(),
+            rich: RichStore::new(),
+            item_cells: BTreeSet::new(),
+            replaced_cells: BTreeSet::new(),
+            cell_width: 8 * UNITS_PER_PX,
         }
     }
 
@@ -320,7 +344,10 @@ impl NotebookModel {
         if self.view.bind_instance(instance) {
             self.screens.clear();
             self.failed.clear();
+            self.item_cells.clear();
+            self.replaced_cells.clear();
         }
+        self.rich.connected();
         self.asked = Some(Asked::default());
     }
 
@@ -381,6 +408,7 @@ impl NotebookModel {
                         Ok(document) => {
                             self.view.install_snapshot(document);
                             self.markdown_dirty = true;
+                            self.forget_removed_items();
                         }
                         Err(error) => {
                             tracing::warn!(%error, "the document snapshot is inconsistent");
@@ -412,6 +440,14 @@ impl NotebookModel {
                                         | DocumentChange::CellDeleted(_)
                                 )
                             });
+                            if delta.changes.iter().any(|change| {
+                                matches!(
+                                    change,
+                                    DocumentChange::ItemRemoved(_) | DocumentChange::CellDeleted(_)
+                                )
+                            }) {
+                                self.forget_removed_items();
+                            }
                         }
                         Err(error) => {
                             tracing::debug!(%error, "a document delta does not apply; subscribing again");
@@ -438,6 +474,18 @@ impl NotebookModel {
                     self.store_lines(lines);
                 }
             }
+            DaemonEvent::ItemContent(content) => {
+                if let Some(item) = self.view.document().and_then(|d| d.item(content.item)) {
+                    let item = item.clone();
+                    self.rich.content_arrived(&item, content);
+                }
+            }
+            DaemonEvent::Image { item, bytes } => {
+                if let Some(item) = self.view.document().and_then(|d| d.item(item)) {
+                    let item = item.clone();
+                    self.rich.image_arrived(&item, bytes);
+                }
+            }
             // The input editor's and the find bar's answers: the pane passes them on. The
             // workbench's and the clipboard's are the window's.
             DaemonEvent::Completions { .. }
@@ -455,8 +503,12 @@ impl NotebookModel {
                 tracing::debug!(?request, %error, "a request failed");
                 // A failed subscription is not asked for again on this connection; a stream
                 // whose fetch failed is not asked again until it changes.
-                if let RequestKind::Fetch { source, first_line } = request {
-                    self.fetch_failed(source, first_line);
+                match request {
+                    RequestKind::Fetch { source, first_line } => {
+                        self.fetch_failed(source, first_line);
+                    }
+                    RequestKind::Item(item) => self.rich.content_failed(item),
+                    _ => {}
                 }
             }
         }
@@ -495,6 +547,9 @@ impl NotebookModel {
             self.markdown_rows.clear();
             self.pane_rows.clear();
             self.header_cells.clear();
+            self.rich = RichStore::new();
+            self.item_cells.clear();
+            self.replaced_cells.clear();
         }
         self.placement = placement;
     }
@@ -789,6 +844,11 @@ impl NotebookModel {
     /// is long, and is hidden otherwise.
     pub fn toggle_collapsed(&mut self, cell: CellId) {
         self.revealed = None;
+        // A rendered view in place of the output is hidden with the rest.
+        if self.shows_rendered_view(cell) && !self.is_hidden(cell) {
+            self.view.set_output_hidden(cell, true);
+            return;
+        }
         if self.is_hidden(cell) {
             self.view.set_output_hidden(cell, false);
         } else if self.view.is_collapsed(cell) {
@@ -966,6 +1026,221 @@ impl NotebookModel {
         self.header_cells = wanted.into_keys().collect();
     }
 
+    // ---- typed output items and recognized output (spec §9.1–§9.5) ------------------------
+
+    /// The pane's typed output items and recognized output.
+    #[must_use]
+    pub fn rich(&self) -> &RichStore {
+        &self.rich
+    }
+
+    /// The pane's typed output items and recognized output, to change (sorts, jobs done).
+    pub fn rich_mut(&mut self) -> &mut RichStore {
+        &mut self.rich
+    }
+
+    /// Whether the document this pane shows holds typed output item `item`.
+    #[must_use]
+    pub fn has_item(&self, item: ItemId) -> bool {
+        self.view.document().is_some_and(|document| document.item(item).is_some())
+    }
+
+    /// The width of one terminal column, in layout units: images and tables are laid out with
+    /// it.
+    pub fn set_cell_width(&mut self, units: u64) {
+        self.cell_width = units.max(1);
+    }
+
+    /// The output stream `cell` shows (its shown run's, or its own), whose items it shows.
+    fn shown_source(&self, cell: CellId) -> Option<OutputSource> {
+        let document = self.view.document()?;
+        let found = document.cell(cell)?;
+        match &found.kind {
+            CellKind::Command(command) => {
+                let run = self.view.shown_run(cell).or_else(|| command.runs.last().copied())?;
+                Some(OutputSource::Run(run))
+            }
+            CellKind::Output(_) | CellKind::System(SystemNotice::StartupOutput(_)) => {
+                Some(OutputSource::Cell(cell))
+            }
+            _ => None,
+        }
+    }
+
+    /// The typed output items `cell` shows: those of the run it shows, or its own, in the
+    /// order they were made; none while its output is hidden.
+    #[must_use]
+    pub fn items_of(&self, cell: CellId) -> Vec<&OutputItem> {
+        let Some(document) = self.view.document() else { return Vec::new() };
+        if self.is_hidden(cell) {
+            return Vec::new();
+        }
+        match self.shown_source(cell) {
+            Some(source) => document.items_of(source).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The run whose recognized output `cell` offers, if any: its shown run.
+    fn recognizable_run(&self, cell: CellId) -> Option<RunId> {
+        match self.shown_source(cell)? {
+            OutputSource::Run(run) => Some(run),
+            OutputSource::Cell(_) => None,
+        }
+    }
+
+    /// What `cell` shows below its output and live screen, in order, with the rows of each:
+    /// the switch and view of its recognized output, then its items ([`crate::rich::store`]).
+    #[must_use]
+    pub fn blocks(&self, cell: CellId) -> Vec<(Block, u64)> {
+        if self.is_hidden(cell) {
+            return Vec::new();
+        }
+        let items = self.items_of(cell);
+        let run = self.recognizable_run(cell);
+        self.rich
+            .blocks(run, &items)
+            .into_iter()
+            .map(|block| {
+                let item = match block {
+                    Block::Item { item } => items.iter().find(|i| i.id == item).copied(),
+                    _ => None,
+                };
+                let rows = self.rich.block_rows(&block, item);
+                (block, rows)
+            })
+            .collect()
+    }
+
+    /// Switches `cell` between its output and the rendered view of its recognized output
+    /// (spec §9.3: the plain output stays the default).
+    pub fn toggle_rendered_view(&mut self, cell: CellId) {
+        if let Some(run) = self.recognizable_run(cell) {
+            self.revealed = None;
+            self.rich.toggle_alternative(run);
+            self.give_item_rows();
+        }
+    }
+
+    /// Whether `cell` shows a rendered view in place of its output.
+    #[must_use]
+    pub fn shows_rendered_view(&self, cell: CellId) -> bool {
+        self.recognizable_run(cell).is_some_and(|run| self.rich.shows_alternative(run))
+    }
+
+    /// The next run whose whole output to fetch and recognize, with its stream and size: one
+    /// that is still finished and within the bound (spec §9.3). The caller fetches the lines
+    /// and hands the text to the store ([`RichStore::recognize_output`]).
+    pub fn next_recognition(&mut self) -> Option<(RunId, OutputSource, OutputSize)> {
+        if self.rich.recognizing() {
+            return None;
+        }
+        let document = self.view.document()?;
+        let eligible = |run: RunId| {
+            document.run(run).is_some_and(|found| may_recognize(found.is_finished(), &found.output))
+        };
+        let run = self.rich.next_recognition(eligible)?;
+        let found = document.run(run)?;
+        Some((run, OutputSource::Run(run), found.output))
+    }
+
+    /// Forgets what the store holds of items the document no longer has.
+    fn forget_removed_items(&mut self) {
+        if let Some(document) = self.view.document() {
+            self.rich.retain_items(|item| document.item(item).is_some());
+        }
+    }
+
+    /// Tells the document view the rows each cell takes below its output for its items and
+    /// recognized view, and whose output a rendered view replaces. O(items + recognized runs).
+    fn give_item_rows(&mut self) {
+        self.rich.set_layout(RichLayout {
+            cols: self.geometry.cols.max(1),
+            cell_px: px_of(i64::try_from(self.cell_width).unwrap_or(i64::MAX)),
+            row_px: px_of(i64::try_from(self.geometry.row_height).unwrap_or(i64::MAX)),
+        });
+        let mut cells: BTreeSet<CellId> = BTreeSet::new();
+        if let Some(document) = self.view.document() {
+            for item in document.items() {
+                let cell = match item.target {
+                    OutputSource::Run(run) => document.run(run).map(|run| run.cell),
+                    OutputSource::Cell(cell) => Some(cell),
+                };
+                if let Some(cell) = cell.filter(|c| self.shown_source(*c) == Some(item.target)) {
+                    cells.insert(cell);
+                }
+            }
+            for run in self.rich.recognized_runs() {
+                if let Some(cell) = document.run(run).map(|run| run.cell)
+                    && self.recognizable_run(cell) == Some(run)
+                {
+                    cells.insert(cell);
+                }
+            }
+        }
+        let mut rows: BTreeMap<CellId, u64> = BTreeMap::new();
+        let mut replaced: BTreeSet<CellId> = BTreeSet::new();
+        for cell in cells {
+            let total: u64 = self.blocks(cell).iter().map(|(_, rows)| *rows).sum();
+            if total > 0 {
+                rows.insert(cell, total);
+            }
+            if self.shows_rendered_view(cell) && !self.is_hidden(cell) {
+                replaced.insert(cell);
+            }
+        }
+        for cell in std::mem::take(&mut self.item_cells) {
+            if !rows.contains_key(&cell) {
+                self.view.set_item_rows(cell, 0);
+            }
+        }
+        for (cell, count) in &rows {
+            self.view.set_item_rows(*cell, *count);
+        }
+        self.item_cells = rows.into_keys().collect();
+        for cell in std::mem::take(&mut self.replaced_cells) {
+            if !replaced.contains(&cell) {
+                self.view.set_output_replaced(cell, false);
+            }
+        }
+        for cell in &replaced {
+            self.view.set_output_replaced(*cell, true);
+        }
+        self.replaced_cells = replaced;
+    }
+
+    /// The items in view in this frame, and the runs whose output to recognize: contents and
+    /// images are asked for (when connected), recognized Markdown is rendered again at a new
+    /// width. Returns the requests to send.
+    fn rich_frame(&mut self, visible: &[CellId]) -> Vec<DaemonRequest> {
+        let mut in_view: Vec<OutputItem> = Vec::new();
+        let mut recognize: Vec<RunId> = Vec::new();
+        let mut rendered: Vec<RunId> = Vec::new();
+        if let Some(document) = self.view.document() {
+            for cell in visible {
+                in_view.extend(self.items_of(*cell).into_iter().cloned());
+                if let Some(run) = self.recognizable_run(*cell)
+                    && let Some(found) = document.run(run)
+                    && may_recognize(found.is_finished(), &found.output)
+                {
+                    recognize.push(run);
+                    if self.rich.shows_alternative(run) {
+                        rendered.push(run);
+                    }
+                }
+            }
+        }
+        for run in recognize {
+            self.rich.want_recognition(run);
+        }
+        for run in rendered {
+            self.rich.refresh_recognized(run);
+        }
+        let items: Vec<&OutputItem> = in_view.iter().collect();
+        let requests = self.rich.frame(&items);
+        if self.asked.is_some() { requests } else { Vec::new() }
+    }
+
     // ---- layout and scrolling (spec §8.2) ------------------------------------------------
     /// The pane's geometry: its width in columns and its font.
     #[must_use]
@@ -1106,6 +1381,13 @@ impl NotebookModel {
         if self.view.index().offset_of(cell).is_none() {
             return false;
         }
+        // A line of output a rendered view replaces: the output is shown again.
+        if let OutputSource::Run(run) = source
+            && self.rich.shows_alternative(run)
+        {
+            self.rich.show_output(run);
+            self.give_item_rows();
+        }
         if self.output_of(cell).is_some_and(|(shown, _)| shown == source) {
             if self.is_hidden(cell) {
                 self.view.set_output_hidden(cell, false);
@@ -1126,6 +1408,42 @@ impl NotebookModel {
                 self.scroll_to_output_row(cell, 0);
             }
         }
+        true
+    }
+
+    /// Scrolls so that typed output item `item` of `cell` starts [`REVEAL_CONTEXT_ROWS`] rows
+    /// below the top of the pane: a match in its fallback text that find goes to (spec §9.1).
+    /// Hidden output is shown first. Returns whether the document holds the cell and the cell
+    /// shows the item.
+    pub fn reveal_item(&mut self, cell: CellId, item: ItemId) -> bool {
+        self.revealed = None;
+        if self.is_hidden(cell) {
+            self.view.set_output_hidden(cell, false);
+        }
+        self.give_item_rows();
+        let row = self.geometry.row_height;
+        let mut above = 0u64;
+        let mut found = false;
+        for (block, rows) in self.blocks(cell) {
+            if block == (Block::Item { item }) {
+                found = true;
+                break;
+            }
+            above += rows;
+        }
+        let index = self.view.index();
+        let (Some(top), Some(height)) = (index.offset_of(cell), index.height_of(cell)) else {
+            return false;
+        };
+        if !found {
+            return false;
+        }
+        let items_top = height.0.saturating_sub(self.view.item_rows(cell).saturating_mul(row));
+        let target = top
+            .saturating_add(items_top)
+            .saturating_add(above.saturating_mul(row))
+            .saturating_sub(REVEAL_CONTEXT_ROWS.saturating_mul(row));
+        self.view.scroll_to_offset(self.viewport, target);
         true
     }
 
@@ -1273,6 +1591,7 @@ impl NotebookModel {
     pub fn frame(&mut self, overdraw: u64) -> PaneFrame {
         self.give_live_rows();
         self.give_header_rows();
+        self.give_item_rows();
         self.keep_revealed();
         let Some(mut frame) = self.view.frame(self.viewport, overdraw) else {
             return PaneFrame::default();
@@ -1314,6 +1633,8 @@ impl NotebookModel {
         }
 
         let visible = frame.visible;
+        let shown: Vec<CellId> = visible.cells.iter().map(|cell| cell.id).collect();
+        requests.extend(self.rich_frame(&shown));
         let top_offset = i64::try_from(visible.top_offset).unwrap_or(i64::MAX);
         let row = self.geometry.row_height.max(1);
         let cells = visible
@@ -1328,11 +1649,18 @@ impl NotebookModel {
                 } else {
                     0..0
                 };
-                // The live screen is the rows below the output.
-                let live = self.view.extra_rows(cell.id);
-                let live_top = (live > 0).then(|| {
-                    cell.height.saturating_sub(live.saturating_mul(self.geometry.row_height))
-                });
+                // The live screen is the rows below the output, the items the rows below it.
+                let items = self.view.item_rows(cell.id).saturating_mul(row);
+                let live = self.view.extra_rows(cell.id).saturating_mul(row);
+                let items_start = cell.height.saturating_sub(items);
+                let live_top = (live > 0).then(|| items_start.saturating_sub(live));
+                let items_top = (items > 0).then_some(items_start);
+                let item_rows = if items > 0 {
+                    cell.span.start.saturating_sub(items_start) / row
+                        ..cell.span.end.saturating_sub(items_start).div_ceil(row)
+                } else {
+                    0..0
+                };
                 FrameCell {
                     id: cell.id,
                     top: i64::try_from(cell.top).unwrap_or(i64::MAX).saturating_sub(top_offset),
@@ -1340,6 +1668,8 @@ impl NotebookModel {
                     chrome,
                     output_rows,
                     live_top,
+                    items_top,
+                    item_rows,
                 }
             })
             .collect();

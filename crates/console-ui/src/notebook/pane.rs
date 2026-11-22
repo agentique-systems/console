@@ -27,6 +27,12 @@
 //!   clipped, in a wider one it is letterboxed, and its box shows how large the terminal is.
 //! * **The terminal size this pane wants** follows from the pane's size and the terminal font
 //!   ([`NotebookPane::terminal_size`]).
+//! * **Rich output** (spec §9.1–§9.5; [`crate::rich`]): below a cell's output and live screen
+//!   are the typed output items of the run it shows (tables, images, Markdown, text, error
+//!   items) and, for a finished run whose whole output is JSON, CSV/TSV, or Markdown, a switch to
+//!   its rendered view. Their contents are fetched once in view and read, decoded, sorted, and
+//!   recognized off the window's thread ([`crate::rich::Job`]); only their rows in view are
+//!   built. Find also searches the items' fallback texts ([`crate::rich::find`]).
 //!
 //! # The input editor and the keyboard focus (spec §3.3, §3.5, §8.3)
 //!
@@ -70,7 +76,7 @@ use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
 use console_domain::document::{CellKind, CommandCell, Document, NewCell, SystemNotice};
 use console_domain::history::HistoryQuery;
-use console_domain::ids::{CellId, DocumentId, KernelSessionId, PaneId, RunId, SurfaceId};
+use console_domain::ids::{CellId, DocumentId, ItemId, KernelSessionId, PaneId, RunId, SurfaceId};
 use console_domain::kernel::TerminalSize;
 use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::run::{Run, RunStatus};
@@ -79,9 +85,9 @@ use console_domain::search::{SearchMatch, SearchPage, SearchQuery, SearchScope};
 use console_domain::time::Timestamp;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, Font, FontWeight, IntoElement, KeyDownEvent, Pixels, PromptLevel, Render, Role,
-    ScrollEvent, SharedString, Size, Stateful, Subscription, Task, WeakEntity, Window, canvas, div,
-    point, prelude::*, px, rgb, size,
+    Focusable, Font, FontWeight, IntoElement, KeyDownEvent, Pixels, PromptLevel, Render,
+    RenderImage, Role, ScrollEvent, SharedString, Size, Stateful, Subscription, Task, WeakEntity,
+    Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 
 use super::commands::{
@@ -114,6 +120,8 @@ use crate::editor::{
 };
 use crate::keys::{GridGeometry, LiveInput, LiveInputEvent};
 use crate::markdown::{self, LinkAction, Rendered, RowKind};
+use crate::rich::find::{ItemSearch, Stop};
+use crate::rich::{Block, ItemPainter, RichAction, RichHandler, TableKey};
 use crate::terminal::{
     CellAttrs, CellMetrics, GridCache, GridOptions, GridRow, GridSnapshot, StyleRun, TerminalTheme,
     default_terminal_font, grid_size_for, screen_snapshot, terminal_grid, wrapped_row,
@@ -158,6 +166,10 @@ pub mod pane_id {
     /// The region of the input editor, below the cells.
     pub const EDITOR: &str = "console.pane.editor";
 }
+
+/// The bit of a search request's own id that names the search of the items' fallback texts
+/// (`crate::rich::find`); the bits below it are the find's generation.
+const ITEM_SEARCH: u64 = 1 << 31;
 
 /// How long after the last change the pane's state (the input editor's text as its draft, the
 /// scroll position) is saved *(tunable)*.
@@ -505,6 +517,18 @@ pub struct NotebookPane {
     compare_task: Option<Task<()>>,
     /// A cell this pane asked to insert: it is edited once it is in the document.
     inserting: Option<Inserting>,
+    /// Decoded images of typed output items, as GPUI draws them (spec §9.5).
+    images: HashMap<ItemId, Arc<RenderImage>>,
+    /// The focus handle of each table shown: Left, Right, Enter, and Ctrl+C there.
+    table_focus: HashMap<TableKey, FocusHandle>,
+    /// Error items announced already (spec §8.5: once).
+    announced: HashSet<ItemId>,
+    /// The whole output of a finished run, being fetched to recognize it (spec §9.3).
+    recognition: Option<(RunId, OutputCopy)>,
+    /// The search of the items' fallback texts of the open find, by its generation.
+    item_find: Option<(u32, ItemSearch)>,
+    /// The find's current match when it is in an item's fallback text.
+    item_stop: Option<Stop>,
     /// This pane, for the handlers of its elements.
     this: WeakEntity<Self>,
     _subscriptions: Vec<Subscription>,
@@ -599,6 +623,12 @@ impl NotebookPane {
             compare_focus: cx.focus_handle(),
             compare_task: None,
             inserting: None,
+            images: HashMap::new(),
+            table_focus: HashMap::new(),
+            announced: HashSet::new(),
+            recognition: None,
+            item_find: None,
+            item_stop: None,
             this: cx.weak_entity(),
             _subscriptions: subscriptions,
         }
@@ -742,6 +772,7 @@ impl NotebookPane {
         self.apply(event, window, cx);
         self.after_change(window, cx);
         self.schedule_fetch_retry(cx);
+        self.rich_work(window, cx);
         cx.notify();
     }
 
@@ -796,7 +827,29 @@ impl NotebookPane {
         let bar = self.find.as_ref()?;
         let place = self.current_place();
         let excerpt = place.as_ref().map(|place| place.excerpt.as_str());
-        Some(find::status_text(bar.find.as_ref(), bar.field.read(cx).text(), excerpt))
+        let status = find::status_text(bar.find.as_ref(), bar.field.read(cx).text(), excerpt);
+        Some(self.with_item_matches(status))
+    }
+
+    /// What the find bar says, with the matches in items' fallback texts (spec §9.1).
+    fn with_item_matches(&self, status: String) -> String {
+        let Some((_, search)) = &self.item_find else { return status };
+        let count = search.matches().len();
+        match self.item_stop {
+            Some(Stop::Item(found)) => {
+                let number =
+                    search.matches().iter().position(|m| *m == found).map_or(0, |at| at + 1);
+                format!("{number} of {count} in typed results")
+            }
+            _ if count > 0 => format!("{status} · {count} in typed results"),
+            _ => status,
+        }
+    }
+
+    /// The decoded images the pane holds, by item (spec §9.5).
+    #[must_use]
+    pub fn images(&self) -> &HashMap<ItemId, Arc<RenderImage>> {
+        &self.images
     }
 
     /// The find bar's field, while the bar is open.
@@ -858,6 +911,17 @@ impl NotebookPane {
                     editor.supply_history(own(id), HistoryPage::default(), window, cx);
                 });
             }
+            DaemonEvent::SearchResults { id, page } if own(id) & ITEM_SEARCH != 0 => {
+                self.item_find_answered(own(id) & !ITEM_SEARCH, Ok(page), cx);
+            }
+            DaemonEvent::SearchBusy { id } if own(id) & ITEM_SEARCH != 0 => {
+                self.item_find_answered(own(id) & !ITEM_SEARCH, Err(None), cx);
+            }
+            DaemonEvent::Failed { request: RequestKind::Search(id), error }
+                if own(id) & ITEM_SEARCH != 0 =>
+            {
+                self.item_find_answered(own(id) & !ITEM_SEARCH, Err(Some(error)), cx);
+            }
             DaemonEvent::SearchResults { id, page } => self.find_answered(own(id), Ok(page), cx),
             DaemonEvent::SearchBusy { id } => self.find_busy(own(id), cx),
             DaemonEvent::Failed { request: RequestKind::Search(id), error } => {
@@ -874,12 +938,14 @@ impl NotebookPane {
             DaemonEvent::Lines(lines) => {
                 self.copy_lines(lines.source, lines.first_line, &lines.lines, cx);
                 self.compare_lines(lines.source, lines.first_line, &lines.lines, cx);
+                self.recognition_lines(lines.source, lines.first_line, &lines.lines);
                 let requests = self.model.apply(DaemonEvent::Lines(lines));
                 self.send(requests);
             }
             DaemonEvent::Failed { request: RequestKind::Fetch { source, first_line }, error } => {
                 self.copy_failed(source, first_line, cx);
                 self.compare_failed(source, first_line, cx);
+                self.recognition_failed(source, first_line);
                 let request = RequestKind::Fetch { source, first_line };
                 let requests = self.model.apply(DaemonEvent::Failed { request, error });
                 self.send(requests);
@@ -1142,8 +1208,15 @@ impl NotebookPane {
         for request in requests {
             if let Err(error) = sender.try_send(request) {
                 tracing::debug!(%error, "a request could not be queued for the daemon");
-                if let DaemonRequest::Fetch { source, first_line, .. } = error.into_inner() {
-                    self.model.fetch_failed(source, first_line);
+                match error.into_inner() {
+                    DaemonRequest::Fetch { source, first_line, .. } => {
+                        self.model.fetch_failed(source, first_line);
+                    }
+                    // Asked for again by a later frame.
+                    request @ (DaemonRequest::FetchItem(_) | DaemonRequest::FetchImage { .. }) => {
+                        self.model.rich_mut().not_sent(&request);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1365,6 +1438,140 @@ impl NotebookPane {
         cx.emit(PaneEvent::Notice(text));
     }
 
+    // ---- rich output (spec §9.1–§9.5; `crate::rich`) ---------------------------------------
+
+    /// Runs the rich output's work off the window's thread, drops the pixels of images the
+    /// store let go, and fetches the next output to recognize. Called after every change and
+    /// frame; does nothing when there is nothing to do.
+    fn rich_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for item in self.model.rich_mut().take_dropped_images() {
+            if let Some(image) = self.images.remove(&item) {
+                cx.drop_image(image, Some(window));
+            }
+        }
+        for job in self.model.rich_mut().take_jobs() {
+            let work = cx.background_executor().spawn(async move { job.run() });
+            cx.spawn(async move |this, cx| {
+                let done = work.await;
+                this.update(cx, |pane, cx| {
+                    if let Some((item, decoded)) = pane.model.rich_mut().job_done(done) {
+                        // The pixels move into the image GPUI draws; nothing is converted here.
+                        let pixels = image::RgbaImage::from_raw(
+                            decoded.display_width,
+                            decoded.display_height,
+                            decoded.bgra,
+                        );
+                        if let Some(pixels) = pixels {
+                            let frames = vec![image::Frame::new(pixels)];
+                            pane.images.insert(item, Arc::new(RenderImage::new(frames)));
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        self.start_recognition();
+    }
+
+    /// Starts fetching the whole output of the next finished run to recognize, one at a time
+    /// (spec §9.3: at most 10 MB, only finished runs, in view).
+    fn start_recognition(&mut self) {
+        if self.recognition.is_some() || self.requests.is_none() {
+            return;
+        }
+        let Some((run, source, size)) = self.model.next_recognition() else { return };
+        let copy = OutputCopy::new(source, size.first_line, size.lines);
+        self.recognition = Some((run, copy));
+        self.ask_recognition();
+    }
+
+    fn ask_recognition(&mut self) {
+        let Some((run, copy)) = &self.recognition else { return };
+        let run = *run;
+        if copy.is_done() {
+            let Some((_, copy)) = self.recognition.take() else { return };
+            if copy.cut {
+                self.model.rich_mut().recognition_failed(run);
+            } else {
+                self.model.rich_mut().recognize_output(run, copy.text);
+            }
+            return;
+        }
+        let request = DaemonRequest::Fetch {
+            source: copy.source,
+            first_line: copy.next,
+            max_lines: copy.page(),
+        };
+        let sent = self.requests.as_ref().is_some_and(|sender| sender.try_send(request).is_ok());
+        if !sent {
+            self.recognition = None;
+            self.model.rich_mut().recognition_failed(run);
+        }
+    }
+
+    /// Lines `first..` of `source` arrived: the recognition takes them when they continue it.
+    fn recognition_lines(&mut self, source: OutputSource, first: u64, lines: &[LogicalLine]) {
+        let Some((run, copy)) = self.recognition.as_mut() else { return };
+        if copy.source != source || copy.next != first {
+            return;
+        }
+        if lines.is_empty() {
+            // Lines removed meanwhile: not the whole output.
+            let run = *run;
+            self.recognition = None;
+            self.model.rich_mut().recognition_failed(run);
+            return;
+        }
+        copy.append(first, lines);
+        self.ask_recognition();
+    }
+
+    fn recognition_failed(&mut self, source: OutputSource, first: u64) {
+        if let Some((run, copy)) = &self.recognition
+            && copy.source == source
+            && copy.next == first
+        {
+            let run = *run;
+            self.recognition = None;
+            self.model.rich_mut().recognition_failed(run);
+        }
+    }
+
+    /// What a click or a key on an item asks for.
+    fn on_rich_action(&mut self, action: RichAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            RichAction::Sort { key, column } => {
+                self.model.rich_mut().sort_table(key, column);
+                self.focus_table(key, window, cx);
+            }
+            RichAction::MoveColumn { key, step } => self.model.rich_mut().move_column(key, step),
+            RichAction::Copy(key) => {
+                if let Some(text) = self.model.rich().table_tsv(key) {
+                    let rows = text.lines().count().saturating_sub(1);
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    let notice = if rows == 1 {
+                        "Table copied (1 row).".to_owned()
+                    } else {
+                        format!("Table copied ({rows} rows).")
+                    };
+                    cx.emit(PaneEvent::Notice(notice));
+                }
+            }
+            RichAction::Focus(key) => self.focus_table(key, window, cx),
+            RichAction::ToggleView(cell) => self.model.toggle_rendered_view(cell),
+            RichAction::OpenLink(target) => self.open_link(&target, window, cx),
+        }
+        self.rich_work(window, cx);
+        cx.notify();
+    }
+
+    fn focus_table(&mut self, key: TableKey, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.table_focus.entry(key).or_insert_with(|| cx.focus_handle()).clone();
+        window.focus(&handle, cx);
+    }
+
     // ---- find (spec §3.8, F-019; `super::find`) -------------------------------------------
 
     /// The pane's surface as a find's scope.
@@ -1415,6 +1622,8 @@ impl NotebookPane {
 
     /// Closes the find bar; the keyboard goes back to the input editor.
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.item_find = None;
+        self.item_stop = None;
         if self.find.take().is_some() {
             self.model.forget_reveal();
             self.focus_editor(window, cx);
@@ -1431,13 +1640,91 @@ impl NotebookPane {
         // Where the user is: the end of a pane that follows output, else the top of the pane.
         let origin = self.model.find_origin(scope);
         let Some(bar) = self.find.as_mut() else { return };
-        bar.generation = bar.generation.wrapping_add(1);
+        // The top bit of a generation names the search of items' fallback texts.
+        bar.generation = bar.generation.wrapping_add(1) & !(ITEM_SEARCH as u32);
         let text = bar.field.read(cx).text().to_owned();
-        bar.find = find::query_of(&text, bar.ignore_case).map(|query| match origin {
+        let query = find::query_of(&text, bar.ignore_case);
+        bar.find = query.clone().map(|query| match origin {
             Some((origin, direction)) => Find::starting_at(scope, query, origin, direction),
             None => Find::new(scope, query),
         });
+        let generation = bar.generation;
+        // The items in the scope, in document order (spec §9.1: their fallback texts are
+        // searched too).
+        let items = self.items_in_scope(scope);
+        self.item_find = query.map(|query| (generation, ItemSearch::new(query, items)));
+        self.item_stop = None;
         self.ask_find();
+        self.ask_item_find();
+        cx.notify();
+    }
+
+    /// The typed output items of a find's scope, in document order: every item of the
+    /// surface, or those of the cell's runs and its own.
+    fn items_in_scope(&self, scope: SearchScope) -> Vec<ItemId> {
+        let Some(document) = self.model.document() else { return Vec::new() };
+        let in_cell = |cell: CellId| -> Vec<ItemId> {
+            let mut sources = vec![OutputSource::Cell(cell)];
+            if let Some(CellKind::Command(command)) = document.cell(cell).map(|c| &c.kind) {
+                sources.extend(command.runs.iter().map(|run| OutputSource::Run(*run)));
+            }
+            sources.iter().flat_map(|source| document.items_of(*source).map(|i| i.id)).collect()
+        };
+        match scope {
+            SearchScope::Cell(cell) => in_cell(cell),
+            SearchScope::Surface(_) => {
+                document.cells().iter().flat_map(|c| in_cell(c.id)).collect()
+            }
+            SearchScope::Item(item) => vec![item],
+        }
+    }
+
+    /// Asks for the next page of the search of the items' fallback texts, one at a time.
+    fn ask_item_find(&mut self) {
+        let Some(sender) = self.requests.clone() else { return };
+        let tag = self.tag;
+        let Some((generation, search)) = self.item_find.as_mut() else { return };
+        let id = editor_request_id(tag, u64::from(*generation) | ITEM_SEARCH);
+        let Some((item, request)) = search.next_request() else { return };
+        if sender.try_send(DaemonRequest::Search { id, request }).is_err() {
+            search.failed(item);
+        }
+    }
+
+    /// A page of the search of the items' fallback texts of `generation`: `Err(None)` when
+    /// the daemon answered `BUSY` (asked again), `Err(Some(_))` when it failed (the next item
+    /// is searched). The first match goes to its item when the output has none.
+    fn item_find_answered(
+        &mut self,
+        generation: u64,
+        answer: Result<SearchPage, Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((at, search)) = self.item_find.as_mut() else { return };
+        if u64::from(*at) != generation {
+            return;
+        }
+        let Some(item) = search.asking() else { return };
+        match answer {
+            Ok(page) => search.answer(item, page),
+            Err(None) => search.busy(item),
+            Err(Some(error)) => {
+                tracing::debug!(%error, "a search of an item failed");
+                search.failed(item);
+            }
+        }
+        let first = search.matches().first().copied();
+        let output = self.find.as_ref().and_then(|bar| bar.find.as_ref());
+        let output_empty =
+            output.is_none_or(|find| find.count() == 0 && *find.status() != FindStatus::Searching);
+        if self.item_stop.is_none()
+            && output_empty
+            && let Some(found) = first
+        {
+            self.item_stop = Some(Stop::Item(found));
+            self.model.reveal_item(found.found.cell, found.item);
+        }
+        self.ask_item_find();
         cx.notify();
     }
 
@@ -1544,17 +1831,53 @@ impl NotebookPane {
     /// pages that way first from now on (F3 and Shift+F3 go on in their directions); going on
     /// from a find that paused on pages without a match also goes on searching.
     fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let items: Vec<Stop> = self
+            .item_find
+            .as_ref()
+            .map(|(_, search)| search.matches().iter().copied().map(Stop::Item).collect())
+            .unwrap_or_default();
+        let item_stop = self.item_stop;
+        let model = &self.model;
         let Some(find) = self.find.as_mut().and_then(|bar| bar.find.as_mut()) else { return };
         find.set_direction(if forward { Direction::Forward } else { Direction::Backward });
         let paused = *find.status() == FindStatus::Paused;
-        let found = if forward { find.next_match() } else { find.previous_match() };
+        let found = if items.is_empty() {
+            (if forward { find.next_match() } else { find.previous_match() }).map(Stop::Output)
+        } else {
+            // Output and items' fallback texts together, in the document's order.
+            let mut stops: Vec<Stop> = find.matches().copied().map(Stop::Output).collect();
+            stops.extend(items);
+            let from = item_stop.or_else(|| find.current().map(|(_, m)| Stop::Output(*m)));
+            let place = |cell: CellId| model.place_of(cell);
+            let next = crate::rich::find::step(&stops, from.as_ref(), forward, &place);
+            if let Some(Stop::Output(target)) = next {
+                // The output find goes there too: its current match is the one marked.
+                for _ in 0..find.count() {
+                    let at = if forward { find.next_match() } else { find.previous_match() };
+                    if at.is_none_or(|at| at == target) {
+                        break;
+                    }
+                }
+            }
+            next
+        };
         if paused {
             self.keep_searching(cx);
         } else {
             self.ask_find();
         }
-        if let Some(found) = found {
-            self.reveal_match(found, cx);
+        match found {
+            Some(Stop::Output(found)) => {
+                self.item_stop = None;
+                self.reveal_match(found, cx);
+            }
+            Some(stop @ Stop::Item(found)) => {
+                self.item_stop = Some(stop);
+                if self.model.reveal_item(found.found.cell, found.item) {
+                    self.draft.scroll_dirty = true;
+                }
+            }
+            None => {}
         }
         cx.notify();
     }
@@ -1647,6 +1970,7 @@ impl NotebookPane {
         let (cols, rows) = grid_size_for(inner, metrics);
         self.terminal_size = Some(TerminalSize::clamped(u32::from(cols), u32::from(rows)));
         let cell_width = f32::from(metrics.cell_width);
+        self.model.set_cell_width(units(cell_width));
         self.model.set_geometry(Geometry {
             cols: u32::from(cols),
             row_height: units(self.row_px),
@@ -1699,6 +2023,36 @@ impl Render for NotebookPane {
         };
         self.send(frame.requests);
         self.schedule_fetch_retry(cx);
+        self.rich_work(window, cx);
+        // The tables shown keep focus handles (keyboard sorting and copy); the focused one
+        // keeps its own while it is scrolled away.
+        let mut tables: Vec<TableKey> = Vec::new();
+        for cell in frame.cells.iter().filter(|cell| cell.items_top.is_some()) {
+            for (block, _) in self.model.blocks(cell.id) {
+                let key = match block {
+                    Block::Item { item } => TableKey::Item(item),
+                    Block::Recognized { run } => TableKey::Run(run),
+                    Block::Switch { .. } => continue,
+                };
+                if self.model.rich().table(key).is_some() {
+                    tables.push(key);
+                }
+            }
+        }
+        for key in &tables {
+            self.table_focus.entry(*key).or_insert_with(|| cx.focus_handle());
+        }
+        let focused_table =
+            self.table_focus.iter().find(|(_, handle)| handle.is_focused(window)).map(|(k, _)| *k);
+        self.table_focus.retain(|key, _| tables.contains(key) || Some(*key) == focused_table);
+        let rich_view = cx.weak_entity();
+        let on_rich: RichHandler = Rc::new(move |action, window, cx| {
+            rich_view.update(cx, |pane, cx| pane.on_rich_action(action, window, cx)).ok();
+        });
+        let current_item = match self.item_stop {
+            Some(Stop::Item(found)) => Some(found.item),
+            _ => None,
+        };
         let outputs: Vec<Vec<OutputRow>> = frame
             .cells
             .iter()
@@ -1743,6 +2097,20 @@ impl Render for NotebookPane {
             history: self.history,
             this: self.this.clone(),
             tracked: HashSet::new(),
+            items: ItemPainter {
+                store: self.model.rich(),
+                images: &self.images,
+                focus: &self.table_focus,
+                focused: focused_table,
+                current: current_item,
+                announced: &mut self.announced,
+                font: &self.font,
+                font_size: self.font_size,
+                row_px: self.row_px,
+                cell_px: f32::from(metrics.cell_width),
+                cols: self.model.geometry().cols,
+                on_action: on_rich,
+            },
         };
         let body = match (full_screen, comparison) {
             (Some(run), _) => painter.full_screen(run),
@@ -1850,6 +2218,7 @@ impl Render for NotebookPane {
         let find_bar = self.find.as_ref().map(|bar| {
             let excerpt = current.as_ref().map(|place| place.excerpt.as_str());
             let status = find::status_text(bar.find.as_ref(), bar.field.read(cx).text(), excerpt);
+            let status = self.with_item_matches(status);
             let on_case = cx.listener(|pane, _: &ClickEvent, _, cx| pane.toggle_find_case(cx));
             let on_more = cx.listener(|pane, _: &ClickEvent, _, cx| pane.keep_searching(cx));
             find::bar_element(bar, status, on_case, on_more)
@@ -3023,6 +3392,8 @@ struct Painter<'a> {
     this: WeakEntity<NotebookPane>,
     /// The cells whose focus handle an element of this frame holds.
     tracked: HashSet<CellId>,
+    /// Typed output items and recognized views (`crate::rich`).
+    items: ItemPainter<'a>,
 }
 
 /// A logical line shown in a frame and the find's matches in it (`None`: searched row by row).
@@ -3163,6 +3534,23 @@ impl Painter<'_> {
                     .left_0()
                     .right_0()
                     .child(self.live(run.id, live, false)),
+            );
+        }
+        // Below the output and the live screen: the typed output items of what the cell shows,
+        // and the switch and view of its recognized output (spec §9.1, §9.3).
+        if let Some(items_top) = frame.items_top {
+            let blocks = model.blocks(frame.id);
+            let items = model.items_of(frame.id);
+            let rows: u64 = blocks.iter().map(|(_, rows)| *rows).sum();
+            let parts = self.items.blocks(frame.id, &blocks, &items, &frame.item_rows);
+            column = column.child(
+                div()
+                    .absolute()
+                    .top(px(px_of(i64::try_from(items_top).unwrap_or(i64::MAX))))
+                    .left_0()
+                    .right_0()
+                    .h(px(rows as f32 * self.row_px))
+                    .children(parts),
             );
         }
         column.into_any_element()
