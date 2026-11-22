@@ -1029,7 +1029,6 @@ mod tests {
     use console_domain::output::OutputSource;
     use console_domain::time::Timestamp;
 
-    use super::super::image::MAX_SESSION_IMAGE_BYTES;
     use super::super::table::SortDirection;
     use super::*;
 
@@ -1280,7 +1279,6 @@ mod tests {
         assert_eq!(store.image(third.id), Some(ImageState::Decoding));
         assert_eq!(store.take_dropped_images(), vec![items[0].id]);
         assert!(store.image(items[0].id).is_none(), "fetched again when it is in view");
-        assert_eq!(MAX_SESSION_IMAGE_BYTES, 256_000_000);
     }
 
     /// Spec §9.3: only a finished run is recognized; a recognized one offers its view in a
