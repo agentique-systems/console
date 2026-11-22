@@ -75,6 +75,7 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
     assert_eq!(
         tables,
         [
+            "asset_uploads",
             "assets",
             "blob_garbage",
             "blobs",

@@ -94,25 +94,42 @@ fn outcome(result: Result<Taken, ProducerError>) -> String {
         Ok(Taken { error: None, .. }) => "ok".into(),
         Ok(Taken { error: Some(reason), .. }) => format!("error {reason}"),
         Err(ProducerError::Refused) => "refused".into(),
+        Err(ProducerError::Busy) => "busy".into(),
         Err(ProducerError::Unavailable) => "unavailable".into(),
         Err(error) => format!("failed {error}"),
     }
 }
 
-/// What a fresh connection to `endpoint` that presents `token` gets: `ready`, or `closed` when
-/// the endpoint closes it without an answer (a wrong token, no room), or `unreachable`.
+/// What a fresh connection to `endpoint` that presents `token` gets: `ready`, `busy` when the
+/// endpoint has no room for it, `closed` when it closes it without an answer (a wrong token), or
+/// `unreachable`.
 fn hello(endpoint: &str, token: &str) -> &'static str {
     let Ok(stream) = connect_crop(endpoint) else { return "unreachable" };
     match Producer::start(stream, token) {
         Ok(_) => "ready",
         Err(ProducerError::Unavailable) => "unavailable",
+        Err(ProducerError::Busy) => "busy",
         Err(_) => "closed",
     }
 }
 
-/// The `limits` command: sixteen connections stay open, a seventeenth is closed, a freed place
-/// takes a new one, and a connection that sends nothing for longer than the idle timeout is
-/// closed.
+/// `hello` until it is `ready`, for up to five seconds.
+fn ready_again(endpoint: &str, token: &str) -> &'static str {
+    let mut last = "closed";
+    for _ in 0..50 {
+        last = hello(endpoint, token);
+        if last == "ready" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    last
+}
+
+/// The `limits` command: sixteen connections that presented the token stay open, a seventeenth
+/// is answered busy, a freed place takes a new one; connections that send nothing fill only the
+/// places of those still to present a token, for two seconds; a connection that sends nothing
+/// for longer than the idle timeout after its token is closed.
 fn limits(tag: &str, endpoint: &str, token: &str, report: &dyn Fn(String)) {
     let mut open = Vec::new();
     for _ in 0..16 {
@@ -124,21 +141,18 @@ fn limits(tag: &str, endpoint: &str, token: &str, report: &dyn Fn(String)) {
     report(format!("{tag} sixteen open"));
     report(format!("{tag} seventeenth {}", hello(endpoint, token)));
     drop(open.pop());
-    let mut freed = "closed";
-    for _ in 0..100 {
-        if connect(endpoint, token).is_ok() {
-            freed = "ready";
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    report(format!("{tag} freed {freed}"));
+    report(format!("{tag} freed {}", ready_again(endpoint, token)));
     drop(open);
-    let idle = match connect_crop(endpoint) {
-        Ok(stream) => {
+    let silent: Vec<_> = (0..8).filter_map(|_| connect_crop(endpoint).ok()).collect();
+    std::thread::sleep(Duration::from_millis(200));
+    report(format!("{tag} ninth {}", hello(endpoint, token)));
+    report(format!("{tag} later {}", ready_again(endpoint, token)));
+    drop(silent);
+    let idle = match connect(endpoint, token) {
+        Ok(mut producer) => {
             std::thread::sleep(Duration::from_secs(12));
-            match Producer::start(stream, token) {
-                Ok(_) => "ready",
+            match producer.item(&item("console.text", "late", json!({}), &[])) {
+                Ok(_) => "taken",
                 Err(_) => "closed",
             }
         }
@@ -473,8 +487,10 @@ fn tokens_of_another_session_and_of_an_ended_one_are_refused() {
     assert_eq!(host_a.wait(STEP), Some(0));
 }
 
-/// ADR-115 "Bounded producers": at most sixteen connections at a time (a seventeenth is closed
-/// at once, a freed place takes a new one), and one that sends nothing for ten seconds is closed.
+/// ADR-115 "Bounded producers": at most sixteen connections that presented the token at a time
+/// (a seventeenth is answered busy, a freed place takes a new one); connections that send no
+/// token take only the eight places of those still to present one (a ninth is answered busy),
+/// for two seconds; and one that sends nothing for ten seconds after its token is closed.
 fn a_seventeenth_and_an_idle_connection_are_closed() {
     let dir = private_dir();
     let channel = unique_channel("crop-limits");
@@ -488,8 +504,10 @@ fn a_seventeenth_and_an_idle_connection_are_closed() {
         daemon.conn.input(run, InputEvent::Paste(paste)).await.unwrap();
         daemon.until(STEP * 2, |daemon| reported(daemon, "l1 idle").is_some()).await.unwrap();
         assert_eq!(reported(&daemon, "l1 sixteen").as_deref(), Some("open"));
-        assert_eq!(reported(&daemon, "l1 seventeenth").as_deref(), Some("closed"));
+        assert_eq!(reported(&daemon, "l1 seventeenth").as_deref(), Some("busy"));
         assert_eq!(reported(&daemon, "l1 freed").as_deref(), Some("ready"));
+        assert_eq!(reported(&daemon, "l1 ninth").as_deref(), Some("busy"));
+        assert_eq!(reported(&daemon, "l1 later").as_deref(), Some("ready"));
         assert_eq!(reported(&daemon, "l1 idle").as_deref(), Some("closed"));
         quit(&mut daemon).await;
     });

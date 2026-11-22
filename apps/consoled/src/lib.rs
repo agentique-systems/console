@@ -184,6 +184,9 @@ pub mod log_message {
     pub const IDLE_EXIT: &str = "no client and no kernel session: exiting idle";
     /// Logged at `info` when the daemon has stopped serving and is about to exit with 0.
     pub const STOPPED: &str = "daemon stopped";
+    /// Logged at `info` at start when the store holds unfinished uploads of CROP assets of live
+    /// kernel sessions (`resumed=`), which go on from where they were durable.
+    pub const UPLOADS_RESUMED: &str = "unfinished asset uploads go on where they were durable";
     /// Logged at `warn` by a daemon that exits with [`ENDPOINT_IN_USE`].
     ///
     /// [`ENDPOINT_IN_USE`]: super::exit_code::ENDPOINT_IN_USE
@@ -458,6 +461,10 @@ fn serve_channel(
     let store = Store::open(&store_root(&dirs.data)).context("cannot open the store")?;
     let (notebook, live) =
         Notebook::load(&store, Tunables::default()).context("cannot load the store")?;
+    let resumed = store.resumed_uploads().len();
+    if resumed > 0 {
+        tracing::info!(resumed, "{}", log_message::UPLOADS_RESUMED);
+    }
     let operations = store
         .operations(hub::durable::load_since(notebook::Now::current().wall))
         .context("cannot load the operations of the daemon before")?;

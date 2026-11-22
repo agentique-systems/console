@@ -15,9 +15,12 @@
 //! all its values share (numbers written as JSON writes them, `true` and `false`), else string.
 //! Everything they read is bounded by the input, which `console show` bounds in turn.
 
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use std::cell::Cell as Counter;
+use std::collections::HashMap;
+
+use serde::Serialize;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Most columns a table has *(tunable)*.
@@ -28,6 +31,14 @@ pub const MAX_COLUMN_NAME_BYTES: usize = 1024;
 
 /// Most rows a table has *(tunable)*; a payload of 1 MB holds far fewer.
 pub const MAX_ROWS: usize = 1_000_000;
+
+/// Most JSON values [`read_json`] and [`pretty_json`] read *(tunable)*: what is read is held in
+/// memory, a few dozen bytes a value, and a table of 1 MB holds far fewer.
+pub const MAX_JSON_VALUES: usize = 2_000_000;
+
+/// Largest integer a number cell is written as without a fraction: every integer up to it is a
+/// double exactly.
+const EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
 
 /// A column's type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -80,9 +91,20 @@ impl Serialize for Cell {
         match self {
             Cell::Null => serializer.serialize_unit(),
             Cell::Boolean(value) => serializer.serialize_bool(*value),
-            Cell::Number(value) => serializer.serialize_f64(*value),
+            Cell::Number(value) => serialize_number(*value, serializer),
             Cell::String(value) => serializer.serialize_str(value),
         }
+    }
+}
+
+/// A number as JSON: a whole one without a fraction (`12`, not `12.0`), so that the canonical
+/// payload is never larger than the numbers a producer wrote.
+#[allow(clippy::cast_possible_truncation, reason = "whole and within the exact range")]
+fn serialize_number<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if value.fract() == 0.0 && value.abs() < EXACT_INTEGER {
+        serializer.serialize_i64(value as i64)
+    } else {
+        serializer.serialize_f64(value)
     }
 }
 
@@ -286,6 +308,9 @@ pub enum ReadError {
     /// JSON that does not parse.
     #[error("the input is not valid JSON")]
     NotJson,
+    /// JSON of more values than are read.
+    #[error("the input has more than {MAX_JSON_VALUES} JSON values")]
+    TooManyValues,
     /// JSON that is no table: not an array of objects, of arrays, or of values, or an object.
     #[error("the JSON is not tabular")]
     NotTabular,
@@ -525,15 +550,46 @@ enum Json {
     Object(Vec<(String, Json)>),
 }
 
-impl<'de> Deserialize<'de> for Json {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Json, D::Error> {
-        deserializer.deserialize_any(JsonVisitor)
+/// `text` as JSON, at most [`MAX_JSON_VALUES`] values of it.
+fn parse_json(text: &str) -> Result<Json, ReadError> {
+    let left = Counter::new(MAX_JSON_VALUES);
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = JsonSeed { left: &left }.deserialize(&mut deserializer);
+    match value.and_then(|value| deserializer.end().map(|()| value)) {
+        Ok(value) => Ok(value),
+        Err(_) if left.get() == 0 => Err(ReadError::TooManyValues),
+        Err(_) => Err(ReadError::NotJson),
     }
 }
 
-struct JsonVisitor;
+/// Reads one JSON value, counting it against the values left.
+#[derive(Clone, Copy)]
+struct JsonSeed<'a> {
+    left: &'a Counter<usize>,
+}
 
-impl<'de> Visitor<'de> for JsonVisitor {
+impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
+    type Value = Json;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl JsonSeed<'_> {
+    /// Counts one value; an error once none is left.
+    fn take<E: de::Error>(self) -> Result<(), E> {
+        match self.left.get().checked_sub(1) {
+            Some(left) => {
+                self.left.set(left);
+                Ok(())
+            }
+            None => Err(E::custom("too many values")),
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for JsonSeed<'_> {
     type Value = Json;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -541,52 +597,67 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<Json, E> {
+        self.take()?;
         Ok(Json::Null)
     }
 
     fn visit_none<E: de::Error>(self) -> Result<Json, E> {
+        self.take()?;
         Ok(Json::Null)
     }
 
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<Json, E> {
+        self.take()?;
         Ok(Json::Bool(value))
     }
 
     fn visit_i64<E: de::Error>(self, value: i64) -> Result<Json, E> {
+        self.take()?;
         Ok(Json::Integer(value))
     }
 
     fn visit_u64<E: de::Error>(self, value: u64) -> Result<Json, E> {
+        self.take()?;
         Ok(Json::Unsigned(value))
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<Json, E> {
+        self.take()?;
         Ok(Json::Float(value))
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Json, E> {
+        self.take()?;
         Ok(Json::String(value.to_owned()))
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Json, E> {
+        self.take()?;
         Ok(Json::String(value))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        self.take()?;
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element()? {
+        while let Some(item) = seq.next_element_seed(self)? {
             items.push(item);
         }
         Ok(Json::Array(items))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        self.take()?;
         let mut entries: Vec<(String, Json)> = Vec::new();
-        while let Some((key, value)) = map.next_entry::<String, Json>()? {
+        let mut places: HashMap<String, usize> = HashMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(self)?;
             // A repeated key keeps its first place and its last value, as JSON readers do.
-            match entries.iter_mut().find(|(seen, _)| *seen == key) {
+            match places.get(&key).and_then(|place| entries.get_mut(*place)) {
                 Some(entry) => entry.1 = value,
-                None => entries.push((key, value)),
+                None => {
+                    places.insert(key.clone(), entries.len());
+                    entries.push((key, value));
+                }
             }
         }
         Ok(Json::Object(entries))
@@ -641,19 +712,21 @@ impl Json {
 /// the order the keys first appear), of arrays (columns `1`, `2`, ...), or of values (one column
 /// `value`); or an object (columns `key` and `value`). Nested values are shown as their JSON.
 pub fn read_json(text: &str) -> Result<Table, ReadError> {
-    let value: Json = serde_json::from_str(text).map_err(|_| ReadError::NotJson)?;
+    let value = parse_json(text)?;
     match value {
         Json::Array(items) if items.is_empty() => Err(ReadError::Empty),
         Json::Array(items) if items.len() > MAX_ROWS => Err(ReadError::TooManyRows),
         Json::Array(items) if items.iter().all(|i| matches!(i, Json::Object(_))) => {
             let mut names: Vec<String> = Vec::new();
+            let mut columns: HashMap<&str, usize> = HashMap::new();
             for item in &items {
                 if let Json::Object(entries) = item {
                     for (key, _) in entries {
-                        if !names.contains(key) {
+                        if !columns.contains_key(key.as_str()) {
                             if names.len() >= MAX_COLUMNS {
                                 return Err(ReadError::TooManyColumns);
                             }
+                            columns.insert(key.as_str(), names.len());
                             names.push(key.clone());
                         }
                     }
@@ -662,13 +735,17 @@ pub fn read_json(text: &str) -> Result<Table, ReadError> {
             let rows = items
                 .iter()
                 .map(|item| {
-                    let Json::Object(entries) = item else { return Vec::new() };
-                    names
-                        .iter()
-                        .map(|name| {
-                            entries.iter().find(|(key, _)| key == name).and_then(|(_, v)| v.cell())
-                        })
-                        .collect()
+                    let mut cells: Vec<Option<Infer>> = vec![None; names.len()];
+                    if let Json::Object(entries) = item {
+                        for (key, value) in entries {
+                            if let Some(cell) =
+                                columns.get(key.as_str()).and_then(|at| cells.get_mut(*at))
+                            {
+                                *cell = value.cell();
+                            }
+                        }
+                    }
+                    cells
                 })
                 .collect();
             Ok(build(names, rows))
@@ -716,7 +793,7 @@ pub fn read_json(text: &str) -> Result<Table, ReadError> {
 
 /// `text` (JSON) pretty-printed with its keys in their order, for JSON that is no table.
 pub fn pretty_json(text: &str) -> Result<String, ReadError> {
-    let value: Json = serde_json::from_str(text).map_err(|_| ReadError::NotJson)?;
+    let value = parse_json(text)?;
     serde_json::to_string_pretty(&value).map_err(|_| ReadError::NotJson)
 }
 
@@ -763,6 +840,43 @@ mod tests {
         }
         let nulls = json!({"columns": columns, "rows": [[null], [3]]});
         assert!(Table::from_payload(&nulls).is_ok());
+    }
+
+    #[test]
+    fn whole_numbers_are_written_without_a_fraction() {
+        let payload = json!({"columns": [{"name": "n", "type": "number"}], "rows": [[1], [12.0], [-3], [0.5]]});
+        let table = Table::from_payload(&payload).unwrap();
+        assert_eq!(
+            table.payload_json(),
+            r#"{"columns":[{"name":"n","type":"number"}],"rows":[[1],[12],[-3],[0.5]]}"#
+        );
+        // A table of whole numbers is no larger in its canonical form than as submitted.
+        let text = format!(
+            r#"{{"columns":[{{"name":"n","type":"number"}}],"rows":[{}]}}"#,
+            vec!["[7]"; 1000].join(",")
+        );
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(Table::from_payload(&value).unwrap().payload_json(), text);
+    }
+
+    #[test]
+    fn json_of_too_many_values_is_refused_and_objects_are_read_in_linear_time() {
+        let many = format!("[{}]", vec!["[]"; MAX_JSON_VALUES].join(","));
+        assert_eq!(read_json(&many), Err(ReadError::TooManyValues));
+        assert_eq!(pretty_json(&many), Err(ReadError::TooManyValues));
+        // An object of many keys; a repeated key keeps its first place and its last value.
+        let keys: Vec<String> = (0..50_000).map(|n| format!(r#""k{n}":{n}"#)).collect();
+        let object = format!(r#"{{{},"k0":"last"}}"#, keys.join(","));
+        let table = read_json(&object).unwrap();
+        assert_eq!(table.rows.len(), 50_000);
+        assert_eq!(table.rows[0], [Cell::String("k0".into()), Cell::String("last".into())]);
+        // Many rows of many columns.
+        let names: Vec<String> = (0..MAX_COLUMNS).map(|n| format!(r#""c{n}":{n}"#)).collect();
+        let row = format!("{{{}}}", names.join(","));
+        let rows = format!("[{}]", vec![row.as_str(); 200].join(","));
+        let table = read_json(&rows).unwrap();
+        assert_eq!((table.columns.len(), table.rows.len()), (MAX_COLUMNS, 200));
+        assert_eq!(table.rows[199][MAX_COLUMNS - 1], Cell::Number(1023.0));
     }
 
     #[test]

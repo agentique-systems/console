@@ -77,6 +77,9 @@ pub struct Tunables {
     pub view_archive: Duration,
     /// The quotas of stored CROP assets (client.md "Asset quotas", `items`).
     pub asset_quotas: items::AssetQuotas,
+    /// How long an upload of a CROP asset may receive no part before it is given up (`items`:
+    /// 60 s).
+    pub upload_idle: Duration,
 }
 
 impl Default for Tunables {
@@ -88,6 +91,7 @@ impl Default for Tunables {
             default_size: TerminalSize::clamped(80, 24),
             view_archive: Duration::from_secs(7 * 24 * 60 * 60),
             asset_quotas: items::AssetQuotas::default(),
+            upload_idle: items::UPLOAD_IDLE,
         }
     }
 }
@@ -513,7 +517,12 @@ impl Notebook {
         }
         notebook.default_profile = store.default_profile()?;
         notebook.detected = store.profile_detections()?.into_iter().collect();
-        notebook.assets = items::AssetBook::load(store.assets()?);
+        notebook.assets = items::AssetBook::load(
+            store.assets()?,
+            store.resumed_uploads(),
+            store.item_sizes()?,
+            tokio::time::Instant::now(),
+        );
         // A batch keeps its rule across a restart (client 2.3 "Run batches"); one with no run
         // left to stop is done.
         for stored in store.run_batches()? {

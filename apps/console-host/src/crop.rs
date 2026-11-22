@@ -19,14 +19,19 @@
 //! the transport so that a WSL agent's relayed connections take the same path):
 //!
 //! * the connection must begin with the session's token line (`console_crop::wire`), compared
-//!   in constant time; a wrong one, or none within [`IDLE_TIMEOUT`], closes the connection
-//!   without an answer, and refusals are rate-limited ([`REFUSALS_PER_SECOND`] after a burst of
-//!   [`REFUSAL_BURST`]) so that no producer can try tokens quickly. What follows the line is read
-//!   by [`serve_submissions`], which a WSL agent's relayed connection (whose token line the agent
-//!   checked and removed) reaches directly;
-//! * at most [`MAX_CONNECTIONS`] are open at a time; a further one is closed at once;
-//! * a connection that sends nothing for [`IDLE_TIMEOUT`] (before its token, between parts,
-//!   inside a message) is closed;
+//!   in constant time; a wrong one, or none within [`TOKEN_TIMEOUT`], closes the connection
+//!   without an answer. Refusals are rate-limited ([`REFUSALS_PER_SECOND`] after a burst of
+//!   [`REFUSAL_BURST`], a pause of at most [`MAX_REFUSAL_PAUSE`]): the refused connection is
+//!   closed first, and its place among the connections still to present a token stays taken for
+//!   the pause, so that no program can try tokens quickly. What follows the line is read by
+//!   [`serve_submissions`], which a WSL agent's relayed connection (whose token line the agent
+//!   checked and removed, ADR-115 item 5) reaches directly;
+//! * at most [`MAX_UNAUTHENTICATED`] connections may be presenting their token at a time, and at
+//!   most [`MAX_CONNECTIONS`] whose token was accepted (native or relayed) may be open; a further
+//!   one is answered busy (`console_crop::wire::Answer::Busy`) and closed, so that silent
+//!   connections never take the places of producers that hold the token;
+//! * a connection that sends nothing for [`IDLE_TIMEOUT`] (between parts, inside a message) is
+//!   closed;
 //! * reads are bounded: a JSON message of at most 1 MB, data frames of at most 768 KiB, an asset
 //!   of at most 100 MB in parts that add up to its declared size, at most
 //!   [`MAX_ASSETS_PER_CONNECTION`] assets; a message over 1 MB is read only as far as 1 MB, made
@@ -55,14 +60,31 @@ use console_protocol::host::{CropAssetPart, CropItem, CropMessage};
 use console_session::CropTaken;
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-/// Most producer connections open at a time *(tunable)*; a further one is closed at once.
+/// Most producer connections whose token was accepted, open at a time *(tunable)*: the
+/// endpoint's own and those a WSL agent relays together. A further one is answered busy.
 pub const MAX_CONNECTIONS: usize = 16;
+
+/// Most connections still to present their token line, at a time *(tunable)*. A further one is
+/// answered busy.
+pub const MAX_UNAUTHENTICATED: usize = 8;
+
+/// How long a connection has to present its token line *(tunable)*.
+pub const TOKEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a connection may send nothing before it is closed *(tunable)*.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest pause after a refused token *(tunable)*.
+pub const MAX_REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+
+/// Connections being answered busy at a time; beyond them one is closed without an answer.
+const MAX_TURNED_AWAY: usize = 8;
+
+/// How long answering busy may take.
+const TURN_AWAY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Most assets one connection uploads *(tunable)*: the host keeps their names for the items
 /// that name them, nothing of their bytes.
@@ -143,7 +165,8 @@ pub enum StartError {
     Thread(#[source] std::io::Error),
 }
 
-/// Rate-limits refusals: a bucket of [`REFUSAL_BURST`] that fills at [`REFUSALS_PER_SECOND`].
+/// Rate-limits refusals: a bucket of [`REFUSAL_BURST`] that fills at [`REFUSALS_PER_SECOND`], and
+/// owes at most [`MAX_REFUSAL_PAUSE`].
 #[derive(Debug)]
 struct Refusals {
     tokens: f64,
@@ -161,11 +184,11 @@ impl Refusals {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + elapsed * rate).min(f64::from(REFUSAL_BURST));
         self.last = now;
-        self.tokens -= 1.0;
+        self.tokens = (self.tokens - 1.0).max(-MAX_REFUSAL_PAUSE.as_secs_f64() * rate);
         if self.tokens >= 0.0 {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64(-self.tokens / rate)
+            Duration::from_secs_f64(-self.tokens / rate).min(MAX_REFUSAL_PAUSE)
         }
     }
 }
@@ -176,6 +199,10 @@ pub struct Context {
     token: Arc<Token>,
     submissions: mpsc::Sender<Submission>,
     refusals: Arc<Mutex<Refusals>>,
+    /// Places of connections whose token was accepted ([`MAX_CONNECTIONS`]).
+    connections: Arc<Semaphore>,
+    /// Places of connections still to present their token ([`MAX_UNAUTHENTICATED`]).
+    unauthenticated: Arc<Semaphore>,
 }
 
 /// The running endpoint. Dropping it closes the endpoint and every connection (the session
@@ -222,6 +249,8 @@ impl Endpoint {
             token: Arc::new(token),
             submissions,
             refusals: Arc::new(Mutex::new(Refusals::new())),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            unauthenticated: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED)),
         };
         let kept = context.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), StartError>>();
@@ -268,36 +297,44 @@ impl Endpoint {
         &self.variables
     }
 
-    /// What [`serve_connection`] needs for a connection that reaches the session another way
-    /// (a WSL agent's relay, ADR-115 item 5): the same token, limits, and loop.
+    /// What [`serve_connection`] and [`serve_submissions`] need for a connection that reaches
+    /// the session another way (a WSL agent's relay, ADR-115 item 5): the same token, limits,
+    /// and loop.
     #[must_use]
     pub fn context(&self) -> Context {
         self.context.clone()
     }
 }
 
-/// Accepts producers until `stop`, at most [`MAX_CONNECTIONS`] at a time.
+/// Accepts producers until `stop` (module documentation: the limits).
 async fn serve(mut listener: Listener, context: Context, mut stop: oneshot::Receiver<()>) {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let turned_away = Arc::new(Semaphore::new(MAX_TURNED_AWAY));
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut stop => break,
             accepted = listener.accept() => match accepted {
-                Ok(connection) => match Arc::clone(&slots).try_acquire_owned() {
-                    Ok(slot) => {
-                        let peer_pid = connection.peer_pid();
-                        let context = context.clone();
-                        connections.spawn(async move {
-                            serve_connection(connection, peer_pid, context).await;
-                            drop(slot);
-                        });
+                Ok(connection) => {
+                    let peer_pid = connection.peer_pid();
+                    match Arc::clone(&context.unauthenticated).try_acquire_owned() {
+                        Ok(slot) => {
+                            let context = context.clone();
+                            connections.spawn(serve_native(connection, peer_pid, context, slot));
+                        }
+                        Err(_) => match Arc::clone(&turned_away).try_acquire_owned() {
+                            Ok(slot) => {
+                                connections.spawn(async move {
+                                    turn_away(connection).await;
+                                    drop(slot);
+                                });
+                            }
+                            Err(_) => {
+                                tracing::debug!("a CROP connection beyond every limit was closed");
+                                drop(connection);
+                            }
+                        },
                     }
-                    Err(_) => {
-                        tracing::debug!("a CROP connection beyond the limit was closed");
-                        drop(connection);
-                    }
-                },
+                }
                 Err(error) => {
                     tracing::warn!(%error, "accepting a CROP connection failed");
                     tokio::time::sleep(ACCEPT_PAUSE).await;
@@ -330,51 +367,82 @@ impl End {
     }
 }
 
-/// Serves one producer connection over any byte stream (module documentation): the endpoint's
-/// own, or one a WSL agent relays from inside a distribution (`peer_pid` then is what the agent
-/// reports). Returns when the connection ends.
-pub async fn serve_connection<S>(mut stream: S, peer_pid: Option<u32>, context: Context)
+/// Serves one producer connection that begins with its token line, over any byte stream
+/// (module documentation), within the limit of connections still to present their token: a
+/// further one is answered busy. `peer_pid` is the producer's process ID as the transport tells
+/// it. Returns when the connection ends.
+pub async fn serve_connection<S>(stream: S, peer_pid: Option<u32>, context: Context)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    match read_token_line(&mut stream).await {
-        Some(token) if context.token.matches(&token) => {
-            serve_submissions(stream, peer_pid, context).await;
-        }
-        _ => {
-            // Closed without an answer, as the WSL agent closes one (`console_crop::wire`).
-            let pause = context
-                .refusals
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(Instant::now());
-            if pause.is_zero() {
-                tracing::info!(
-                    ?peer_pid,
-                    "a CROP producer without the session's token was refused"
-                );
-            }
-            tokio::time::sleep(pause).await;
-        }
+    match Arc::clone(&context.unauthenticated).try_acquire_owned() {
+        Ok(slot) => serve_native(stream, peer_pid, context, slot).await,
+        Err(_) => turn_away(stream).await,
     }
+}
+
+/// A connection holding `slot` among those still to present their token: its token line, then
+/// its submissions; or, for a wrong token or none in time, closed without an answer (as the WSL
+/// agent closes one, `console_crop::wire`) and then the rate limit's pause, during which `slot`
+/// stays taken.
+async fn serve_native<S>(
+    mut stream: S,
+    peer_pid: Option<u32>,
+    context: Context,
+    slot: OwnedSemaphorePermit,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let token = read_token_line(&mut stream).await;
+    if token.as_deref().is_some_and(|token| context.token.matches(token)) {
+        drop(slot);
+        serve_submissions(stream, peer_pid, context).await;
+        return;
+    }
+    drop(stream);
+    let pause =
+        context.refusals.lock().unwrap_or_else(PoisonError::into_inner).take(Instant::now());
+    if pause.is_zero() {
+        tracing::info!(?peer_pid, "a CROP producer without the session's token was refused");
+    }
+    tokio::time::sleep(pause).await;
+    drop(slot);
 }
 
 /// Serves the submissions of a connection whose token was accepted: the endpoint's own after
 /// [`serve_connection`] read its token line, or one a WSL agent relays after it checked the
-/// token line itself (ADR-115 item 5; `peer_pid` is then what the agent reports). Answers
-/// `Ready`, then reads the connection's frames until it ends.
+/// token line itself (ADR-115 item 5; `peer_pid` is then what the agent reports). Within
+/// [`MAX_CONNECTIONS`] (a further one is answered busy), answers `Ready`, then reads the
+/// connection's frames until it ends.
 pub async fn serve_submissions<S>(stream: S, peer_pid: Option<u32>, context: Context)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let Ok(_place) = Arc::clone(&context.connections).try_acquire_owned() else {
+        tracing::debug!(?peer_pid, "a CROP connection beyond the limit was answered busy");
+        turn_away(stream).await;
+        return;
+    };
     let mut connection = Connection { stream, peer_pid, context, assets: Vec::new() };
     if let Err(end) = connection.run().await {
         tracing::debug!(reason = end.reason(), ?peer_pid, "a CROP connection ended");
     }
 }
 
+/// Answers busy and closes the connection, within [`TURN_AWAY_TIMEOUT`].
+async fn turn_away<S: AsyncWrite + Unpin>(mut stream: S) {
+    let answer = frame(FrameKind::Json, &Answer::Busy.to_json());
+    let answered = async {
+        stream.write_all(&answer).await?;
+        stream.flush().await?;
+        stream.shutdown().await?;
+        Ok::<(), std::io::Error>(())
+    };
+    let _ = tokio::time::timeout(TURN_AWAY_TIMEOUT, answered).await;
+}
+
 /// The token line a connection begins with (`console_crop::wire::token_line`), read a byte at a
-/// time so that nothing after it is taken, within [`IDLE_TIMEOUT`] in all; `None` when it does
+/// time so that nothing after it is taken, within [`TOKEN_TIMEOUT`] in all; `None` when it does
 /// not come whole in time, is longer than a token line, or is not text.
 async fn read_token_line<S: AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
     let read = async {
@@ -390,7 +458,7 @@ async fn read_token_line<S: AsyncRead + Unpin>(stream: &mut S) -> Option<String>
             line.push(byte);
         }
     };
-    tokio::time::timeout(IDLE_TIMEOUT, read).await.ok().flatten()
+    tokio::time::timeout(TOKEN_TIMEOUT, read).await.ok().flatten()
 }
 
 /// An asset this connection uploaded.
@@ -690,6 +758,10 @@ mod tests {
         }
         let wait = refusals.take(start);
         assert!(wait >= Duration::from_millis(900) && wait <= Duration::from_secs(1), "{wait:?}");
+        // However many come at once, none waits longer than the longest pause.
+        for _ in 0..100 {
+            assert!(refusals.take(start) <= MAX_REFUSAL_PAUSE);
+        }
         // A second later one more is free again.
         let later = refusals.take(start + Duration::from_secs(3));
         assert_eq!(later, Duration::ZERO);

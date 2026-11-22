@@ -905,7 +905,8 @@ impl Notebook {
         }
     }
 
-    /// When the host task has to call [`Notebook::tick`] next: a flush or an escalation step.
+    /// When the host task has to call [`Notebook::tick`] next: a flush, an escalation step, or
+    /// giving up an upload of a CROP asset that receives nothing more (module `items`).
     #[must_use]
     pub fn deadline(&self, id: KernelSessionId) -> Option<Instant> {
         let kernel = self.kernel(id)?;
@@ -916,16 +917,19 @@ impl Notebook {
             kernel.output.since.map(|since| since + self.tunables.flush_interval)
         };
         let end = kernel.ending.map(|(_, at)| at);
-        match (flush, end) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let uploads = self.assets.idle_deadline(id, self.tunables.upload_idle);
+        [flush, end, uploads].into_iter().flatten().min()
     }
 
     /// Lets time pass for `id`: flushes output that waited [`super::Tunables::flush_interval`],
-    /// and takes the next step of an end request (spec §6.7).
+    /// takes the next step of an end request (spec §6.7), and gives up the uploads that received
+    /// nothing for [`super::Tunables::upload_idle`].
     pub fn tick(&mut self, id: KernelSessionId, now: Now) -> Plan {
         let mut plan = Plan::default();
+        let idle = self.tunables.upload_idle;
+        if self.assets.idle_deadline(id, idle).is_some_and(|at| now.mono >= at) {
+            self.expire_uploads(Some(id), &mut plan, now);
+        }
         let interval = self.tunables.flush_interval;
         let step = self.tunables.end_step;
         let flush_bytes = self.tunables.flush_bytes;
@@ -1617,6 +1621,8 @@ impl Notebook {
                 doc.append_notice(CellId::new(), notice)
             });
         }
+        // Its uploads that the store went on with go with it.
+        self.session_assets_end(id, &mut plan);
         let mut info = record.info.clone();
         info.state = KernelState::Lost(reason);
         let ended = KernelSessionRecord {

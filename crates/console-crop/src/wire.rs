@@ -27,8 +27,10 @@
 //!
 //! [`Answer::Unavailable`] means the session takes no CROP now (its daemon is of an earlier
 //! version, or the session ended): the submission was dropped and the producer shows its
-//! fallback text itself. [`Answer::Failed`] ends the connection for a broken rule of this
-//! protocol.
+//! fallback text itself. [`Answer::Busy`] means the endpoint has no room for another connection
+//! now (it may come instead of [`Answer::Ready`], even before the token line was read): the
+//! connection ends, and the producer may try again later. [`Answer::Failed`] ends the connection
+//! for a broken rule of this protocol.
 
 use console_domain::item::{sanitize_fallback_text, valid_kind, valid_media_type};
 use console_domain::limits::{MAX_ASSET_BYTES, MAX_ASSET_PART_BYTES, MAX_CROP_MESSAGE_BYTES};
@@ -311,6 +313,8 @@ pub enum Answer {
     },
     /// The session takes no CROP now; nothing was kept.
     Unavailable,
+    /// No room for another connection now; the connection ends.
+    Busy,
     /// A rule of this protocol was broken; the connection ends.
     Failed {
         /// Which rule, without the message's content.
@@ -326,6 +330,7 @@ impl Answer {
         let status = match self {
             Answer::Ready | Answer::Asset { .. } | Answer::Item { .. } => "ok",
             Answer::Unavailable => "unavailable",
+            Answer::Busy => "busy",
             Answer::Failed { .. } => "failed",
         };
         object.insert("status".into(), Value::from(status));
@@ -342,7 +347,7 @@ impl Answer {
             Answer::Failed { reason } => {
                 object.insert("reason".into(), Value::from(reason.as_str()));
             }
-            Answer::Ready | Answer::Unavailable => {}
+            Answer::Ready | Answer::Unavailable | Answer::Busy => {}
         }
         serde_json::to_vec(&Value::Object(object)).unwrap_or_default()
     }
@@ -365,6 +370,7 @@ impl Answer {
                 }
             }
             Some("unavailable") => Answer::Unavailable,
+            Some("busy") => Answer::Busy,
             Some("failed") => Answer::Failed { reason: text("reason").unwrap_or_default() },
             _ => return Err(WireError::BadAnswer),
         })
@@ -435,6 +441,7 @@ mod tests {
             Answer::Item { id: "x".into(), error: None },
             Answer::Item { id: "x".into(), error: Some("bad".into()) },
             Answer::Unavailable,
+            Answer::Busy,
             Answer::Failed { reason: "why".into() },
         ] {
             assert_eq!(Answer::parse(&answer.to_json()), Ok(answer));

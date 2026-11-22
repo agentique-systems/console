@@ -15,10 +15,12 @@ pub enum ProducerError {
     /// The connection failed.
     #[error("the CROP endpoint could not be reached: {0}")]
     Io(#[from] io::Error),
-    /// The endpoint closed the connection before it accepted it: a wrong token, or no room for
-    /// another connection.
+    /// The endpoint closed the connection without an answer: it did not accept the token.
     #[error("the CROP endpoint did not accept the connection")]
     Refused,
+    /// The endpoint has no room for another connection now.
+    #[error("the CROP endpoint is busy")]
+    Busy,
     /// The session takes no CROP now.
     #[error("the session takes no rich output now")]
     Unavailable,
@@ -48,14 +50,13 @@ pub struct Producer<S: Read + Write> {
 impl<S: Read + Write> Producer<S> {
     /// Presents `token` (the value of [`crate::TOKEN_VARIABLE`]) over `stream`
     /// ([`crate::wire::token_line`]) and waits until the endpoint accepts it. A connection that
-    /// ends first was refused.
+    /// ends first was refused; one the endpoint has no room for is answered busy, possibly before
+    /// the token line is written whole, so that answer is read even when writing failed.
     pub fn start(stream: S, token: &str) -> Result<Producer<S>, ProducerError> {
         let mut producer = Producer { stream };
-        let presented =
+        // A failed write is not the answer yet: an endpoint without room answers busy and closes.
+        let _ =
             producer.stream.write_all(&token_line(token)).and_then(|()| producer.stream.flush());
-        if presented.is_err() {
-            return Err(ProducerError::Refused);
-        }
         match producer.answer() {
             Ok(Answer::Ready) => Ok(producer),
             Ok(other) => Err(refusal(other)),
@@ -121,6 +122,7 @@ impl<S: Read + Write> Producer<S> {
 fn refusal(answer: Answer) -> ProducerError {
     match answer {
         Answer::Unavailable => ProducerError::Unavailable,
+        Answer::Busy => ProducerError::Busy,
         Answer::Failed { reason } => ProducerError::Failed(reason),
         _ => ProducerError::Protocol,
     }
@@ -201,6 +203,7 @@ mod tests {
     fn refusals_are_errors() {
         // The endpoint closes a connection whose token it refuses, without an answer.
         assert!(matches!(Producer::start(canned(&[]), "t"), Err(ProducerError::Refused)));
+        assert!(matches!(Producer::start(canned(&[Answer::Busy]), "t"), Err(ProducerError::Busy)));
         let mut producer =
             Producer::start(canned(&[Answer::Ready, Answer::Unavailable]), "t").unwrap();
         assert!(matches!(producer.item(b"{}"), Err(ProducerError::Unavailable)));

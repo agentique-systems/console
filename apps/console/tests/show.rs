@@ -5,6 +5,9 @@
 //! * Scenario J: `console show results.csv` attaches a table to the run that ran it; its
 //!   fallback text is found by a search of the item and is what export fetches (`fetch_item`).
 //! * Outside Console (no CROP variables) `console show` prints the fallback text.
+//! * An image uploaded in parts across a daemon's hand-over (ADR-115 "survives daemon restarts
+//!   or upgrades"): the parts the first daemon stored are not sent again, the next daemon goes
+//!   on from them, and the item is an OK image whose asset holds every byte.
 //!
 //! Build the daemon and the session host next to `console` in the same command, and run with
 //! `--direct-nextest` on Windows so that hosts start detached:
@@ -14,19 +17,25 @@
 //!     -p console-host -E 'binary(show)'
 //! ```
 
+use std::io::{Read, Write as _};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use console_domain::ids::{KernelSessionId, RunId};
+use console_crop::message::ItemMessage;
+use console_crop::wire::{
+    Answer as CropAnswer, AssetDeclaration, FrameKind, HEADER_LEN, Header, MAX_DATA_BYTES,
+    Request as CropRequest, frame, token_line,
+};
+use console_domain::ids::{ItemId, KernelSessionId, RunId};
 use console_domain::item::ItemState;
 use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState, LaunchSpec};
 use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
 use console_domain::search::{SearchQuery, SearchRequest, SearchScope};
 use console_integration_tests::follower::Follower;
-use console_integration_tests::harness::{DaemonHarness, STEP};
+use console_integration_tests::harness::{DaemonHarness, STEP, eventually};
 use console_integration_tests::notebook::{
     Answer, HostsGuard, REQUIRE_DETACHMENT, Request, call, host_refused, kernel_sessions, seed,
     start_kernel,
@@ -40,6 +49,7 @@ fn main() {
     let scenarios: &[Scenario] = &[
         ("scenario_j_console_show_attaches_a_table_to_its_run", scenario_j),
         ("outside_console_show_prints_the_fallback_text", outside_console),
+        ("an_image_upload_goes_on_across_a_hand_over", hand_over),
     ];
     runner::main(scenarios)
 }
@@ -192,5 +202,170 @@ fn outside_console() -> anyhow::Result<()> {
     ensure!(output.status.success(), "{:?}", output.status);
     let printed = String::from_utf8(output.stdout)?;
     ensure!(printed.replace("\r\n", "\n") == format!("{TABLE_TEXT}\n"), "{printed:?}");
+    Ok(())
+}
+
+/// The bytes of a PNG of `size` bytes: its signature and header, then filler.
+fn image_bytes(size: usize) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend_from_slice(&[0, 0, 4, 0, 0, 0, 3, 0, 8, 6, 0, 0, 0]);
+    let filler = size - png.len();
+    png.extend((0..filler).map(|n| u8::try_from(n % 251).unwrap_or(0)));
+    png
+}
+
+/// The endpoint's next answer on `stream`.
+fn crop_answer(stream: &mut impl Read) -> anyhow::Result<CropAnswer> {
+    let mut header = [0u8; HEADER_LEN];
+    stream.read_exact(&mut header).context("an answer's header")?;
+    let header = Header::parse(header).map_err(|error| anyhow!("{error:?}"))?;
+    let mut payload = vec![0u8; header.payload_len()];
+    stream.read_exact(&mut payload).context("an answer")?;
+    CropAnswer::parse(&payload).map_err(|error| anyhow!("{error:?}"))
+}
+
+/// ADR-115 "survives daemon restarts or upgrades", host.md "Rich output (1.3)": a producer of the
+/// session (the test, with the session's endpoint and token, which a command of the session
+/// wrote to a file) uploads the first two parts of a four-part image; the daemon stores them and
+/// acknowledges them, then hands over (spec §6.8). The next daemon of the same channel goes on
+/// with the upload where it was durable (it says so in its log), takes the last two parts, and
+/// the item that names the image is an OK image item whose asset holds every byte.
+fn hand_over() -> anyhow::Result<()> {
+    let Some(launch) = full_launch() else {
+        ensure!(std::env::var_os(REQUIRE_DETACHMENT).is_none(), "no Full-level shell here");
+        println!("SKIP: hand-over: no Full-level PowerShell 7 or bash on this machine");
+        return Ok(());
+    };
+    let powershell = {
+        let program = launch.program.to_ascii_lowercase();
+        program.contains("pwsh") || program.contains("powershell")
+    };
+    let files = tempfile::tempdir()?;
+    let written = files.path().join("crop.txt");
+    let mut harness = DaemonHarness::without_daemon("cropho")?;
+    let seeded = seed(&harness, launch)?;
+    let hosts = HostsGuard::new(&harness);
+    let result = (|| -> anyhow::Result<()> {
+        let client = harness.restart()?;
+        let info = start_kernel(&client, seeded.surface)?;
+        let ready =
+            wait_state(&client, info.id, HELLO, |s| s == KernelState::Idle || s.is_final())?;
+        if host_refused(&harness, &ready, "hand_over")? {
+            drop(client);
+            return harness.stop();
+        }
+        ensure!(ready.state == KernelState::Idle, "the kernel is {:?}", ready.state);
+        let mut follower = Follower::new(harness.client(ClientKind::Gui)?);
+        follower.subscribe(seeded.document)?;
+        let (endpoint_variable, token_variable) =
+            (console_crop::ENDPOINT_VARIABLE, console_crop::TOKEN_VARIABLE);
+        let text = if powershell {
+            format!(
+                "Set-Content -LiteralPath {} -Value @($env:{endpoint_variable}, $env:{token_variable})",
+                quoted(&written)
+            )
+        } else {
+            format!(
+                "printf '%s\\n%s\\n' \"${endpoint_variable}\" \"${token_variable}\" > {}",
+                quoted(&written)
+            )
+        };
+        let request =
+            Request::SubmitCommand(pb::SubmitCommand { document: seeded.document.to_wire(), text });
+        let Answer::Run(run) = call(&client, request)? else { bail!("expected a run") };
+        let run = RunId::from_bytes(&run.id)?;
+        let finished = follower.finished(run, Duration::from_secs(60))?;
+        ensure!(finished.status == RunStatus::Succeeded, "the command: {:?}", finished.status);
+        let variables = std::fs::read_to_string(&written)?;
+        std::fs::remove_file(&written)?;
+        let mut lines = variables.lines().map(str::trim);
+        let (Some(endpoint), Some(token)) = (lines.next(), lines.next()) else {
+            bail!("no endpoint and token were written");
+        };
+
+        // The first two of four parts go to this daemon, which stores them.
+        let image = image_bytes(3 * MAX_DATA_BYTES + 1000);
+        let parts: Vec<&[u8]> = image.chunks(MAX_DATA_BYTES).collect();
+        ensure!(parts.len() == 4, "{} parts", parts.len());
+        let mut producer = console_platform::ipc::blocking::connect_crop(endpoint)
+            .map_err(|error| anyhow!("connect to the endpoint: {error}"))?;
+        producer.write_all(&token_line(token))?;
+        ensure!(crop_answer(&mut producer)? == CropAnswer::Ready, "the token was not accepted");
+        let declaration = AssetDeclaration {
+            name: "big".into(),
+            media_type: "image/png".into(),
+            size: image.len() as u64,
+        };
+        producer.write_all(&frame(FrameKind::Json, &CropRequest::Asset(declaration).to_json()))?;
+        for part in &parts[..2] {
+            producer.write_all(&frame(FrameKind::Data, part))?;
+        }
+        producer.flush()?;
+        // More than the daemon's flush interval: the parts are durable and acknowledged.
+        std::thread::sleep(Duration::from_secs(3));
+
+        // The hand-over: the daemon exits by itself, its session host waits for the next one.
+        let stopping = client.hand_over_daemon().context("hand over")?;
+        ensure!(stopping.ending_kernels.is_empty(), "{stopping:?}");
+        drop((client, follower));
+        let code = harness.wait_exit(STEP)?;
+        ensure!(code == 0, "the daemon exited with {code}");
+        let client = harness.restart()?;
+        eventually("the next daemon goes on with the upload", || {
+            harness.log().contains(consoled::log_message::UPLOADS_RESUMED)
+        })?;
+
+        // The last two parts, and the item, go to the next daemon.
+        for part in &parts[2..] {
+            producer.write_all(&frame(FrameKind::Data, part))?;
+        }
+        producer.flush()?;
+        let taken = crop_answer(&mut producer)?;
+        ensure!(taken == CropAnswer::Asset { name: "big".into() }, "{taken:?}");
+        let message = ItemMessage {
+            kind: "console.image".into(),
+            schema_version: 1,
+            fallback_text: "a large image".into(),
+            payload: serde_json::json!({"asset": 0}),
+            assets: vec!["big".into()],
+        };
+        producer.write_all(&frame(FrameKind::Json, &message.to_json()))?;
+        producer.flush()?;
+        let CropAnswer::Item { id, error } = crop_answer(&mut producer)? else {
+            bail!("the item was not taken");
+        };
+        ensure!(error.is_none(), "the endpoint made it an error item: {error:?}");
+        let id: ItemId = id.parse().map_err(|error| anyhow!("an item ID: {error:?}"))?;
+        drop(producer);
+
+        let mut follower = Follower::new(harness.client(ClientKind::Gui)?);
+        follower.subscribe(seeded.document)?;
+        follower
+            .until("the item", STEP, |f| f.document().is_ok_and(|doc| doc.item(id).is_some()))?;
+        let item = follower.document()?.item(id).cloned().context("the item")?;
+        ensure!(item.kind == "console.image" && item.state == ItemState::Ok, "{item:?}");
+        let [asset] = item.assets.as_slice() else { bail!("one asset: {item:?}") };
+        ensure!(asset.size == image.len() as u64, "{asset:?}");
+        let mut fetched = Vec::new();
+        while (fetched.len() as u64) < asset.size {
+            let part = client.fetch_asset(asset.id, fetched.len() as u64, 0)?;
+            ensure!(!part.data.is_empty(), "nothing at {}", fetched.len());
+            fetched.extend_from_slice(&part.data);
+        }
+        ensure!(fetched == image, "the asset holds the image's bytes");
+
+        let end = Request::EndKernel(pb::EndKernel { kernel_session: info.id.to_wire() });
+        call(&client, end)?;
+        wait_state(&client, info.id, STEP, KernelState::is_final)?;
+        drop((client, follower));
+        harness.stop()
+    })();
+    let log = harness.log_tail();
+    if harness.daemon_running() {
+        let _ = harness.kill_daemon();
+    }
+    let left = hosts.end_all();
+    result.map_err(|error| anyhow!("{error:#}\n{log}"))?;
+    ensure!(left == 0, "{left} session host(s) were left running\n{log}");
     Ok(())
 }

@@ -74,7 +74,7 @@ use console_domain::workspace::{Pane, Surface, View, Workspace};
 use console_store::output::{DurablePublication, Publication};
 use console_store::{
     AssetUpload, IndexError, IndexLimits, KernelSessionRecord, NewHistoryEntry, OutputWriter,
-    Pruned, Store, StoreError, StoredAsset, Txn,
+    PendingAsset, Pruned, Store, StoreError, StoredAsset, Txn,
 };
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
@@ -139,21 +139,25 @@ pub enum Step {
     /// A read, in order with the writes before it. It reports its own result.
     Read(Box<dyn FnOnce(&Store) + Send>),
     /// A part of a CROP asset (host 1.3), written to the asset's upload
-    /// (`console_store::Store::append_asset`); the part at offset 0 starts the upload. A part
-    /// that does not continue its upload, or that fails to be written, gives the upload up: the
-    /// asset is then never recorded, and an item that names it is served without it.
+    /// (`console_store::Store::append_asset`); the first part starts the upload, unless one goes
+    /// on from a restart. A part that does not continue its upload, or that fails to be written,
+    /// gives the upload up: the asset is then never recorded, and an item that names it is
+    /// served without it. What was written is flushed and recorded in the next commit that
+    /// acknowledges the kernel session's messages (`Txn::record_upload`), so that the upload goes
+    /// on from there after a restart.
     AssetPart {
         /// The asset.
         asset: AssetId,
         /// Where the part starts.
         offset: u64,
-        /// The asset's whole size.
-        size: u64,
         /// The bytes.
         data: Vec<u8>,
+        /// For the first part: the asset, whose upload it starts.
+        start: Option<PendingAsset>,
     },
-    /// Gives up the upload of an asset (incomplete when an item named it, its session ended, or
-    /// over its quota).
+    /// Gives up the upload of an asset (unfinished when an item named it, its session ended, it
+    /// stopped arriving, or a part did not continue it): its file now, its record with the next
+    /// commit.
     AssetDrop(AssetId),
 }
 
@@ -538,6 +542,8 @@ struct StoreThread<'d> {
     slow: SlowCommits,
     /// The CROP assets being received ([`Step::AssetPart`]).
     uploads: HashMap<AssetId, AssetUpload>,
+    /// Uploads given up whose records the next commit removes.
+    forgotten: Vec<AssetId>,
 }
 
 fn run(
@@ -563,10 +569,16 @@ fn run(
 
 impl<'d> StoreThread<'d> {
     fn new(
-        store: Store,
+        mut store: Store,
         done: &'d mpsc::UnboundedSender<Done>,
         flushes: std::sync::mpsc::Sender<FlushJob>,
     ) -> Self {
+        // The uploads the store went on with after a restart take their next parts here.
+        let uploads = store
+            .take_resumed_uploads()
+            .into_iter()
+            .map(|upload| (upload.asset(), upload))
+            .collect();
         StoreThread {
             store,
             writers: Writers::new(),
@@ -576,7 +588,8 @@ impl<'d> StoreThread<'d> {
             parked: VecDeque::new(),
             upkeep: Upkeep::at_start(),
             slow: SlowCommits::default(),
-            uploads: HashMap::new(),
+            uploads,
+            forgotten: Vec::new(),
         }
     }
 
@@ -722,26 +735,28 @@ impl<'d> StoreThread<'d> {
                 let _ = self.done.send(Done::Effects(effects));
             }
             Step::Read(read) => read(&self.store),
-            Step::AssetPart { asset, offset, size, data } => {
-                self.asset_part(asset, offset, size, &data);
+            Step::AssetPart { asset, offset, data, start } => {
+                self.asset_part(asset, offset, &data, start);
             }
-            Step::AssetDrop(asset) => {
-                if let Some(upload) = self.uploads.remove(&asset) {
-                    upload.discard();
-                }
-            }
+            Step::AssetDrop(asset) => self.give_up(asset),
         }
         Ok(())
     }
 
-    /// Writes a part of an asset to its upload, which the part at offset 0 starts. A part that
-    /// does not continue its upload, or that fails, gives the upload up (module documentation of
-    /// [`Step::AssetPart`]).
-    fn asset_part(&mut self, asset: AssetId, offset: u64, size: u64, data: &[u8]) {
-        let upload = match self.uploads.entry(asset) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) if offset == 0 => {
-                match self.store.begin_asset(asset, size) {
+    /// Writes a part of an asset to its upload, which the first part starts (`start`) unless the
+    /// store went on with it after a restart. A part that does not continue its upload, or that
+    /// fails, gives the upload up (module documentation of [`Step::AssetPart`]).
+    fn asset_part(
+        &mut self,
+        asset: AssetId,
+        offset: u64,
+        data: &[u8],
+        start: Option<PendingAsset>,
+    ) {
+        let upload = match (self.uploads.entry(asset), start) {
+            (std::collections::hash_map::Entry::Occupied(entry), _) => entry.into_mut(),
+            (std::collections::hash_map::Entry::Vacant(entry), Some(pending)) => {
+                match self.store.begin_asset(pending) {
                     Ok(upload) => entry.insert(upload),
                     Err(error) => {
                         tracing::warn!(%error, "an asset could not be started");
@@ -749,9 +764,9 @@ impl<'d> StoreThread<'d> {
                     }
                 }
             }
-            std::collections::hash_map::Entry::Vacant(_) => return,
+            (std::collections::hash_map::Entry::Vacant(_), None) => return,
         };
-        let written = if upload.written() == offset && upload.size() == size {
+        let written = if upload.written() == offset {
             self.store.append_asset(upload, data)
         } else {
             Err(StoreError::Invalid {
@@ -761,10 +776,41 @@ impl<'d> StoreThread<'d> {
         };
         if let Err(error) = written {
             tracing::warn!(%error, "an asset was given up");
-            if let Some(upload) = self.uploads.remove(&asset) {
-                upload.discard();
+            self.give_up(asset);
+        }
+    }
+
+    /// Gives up the upload of `asset`: its file now, its record with the next commit.
+    fn give_up(&mut self, asset: AssetId) {
+        if let Some(upload) = self.uploads.remove(&asset) {
+            upload.discard();
+        }
+        self.forgotten.push(asset);
+    }
+
+    /// Flushes what was written to the uploads of `kernel` (module documentation of
+    /// [`Step::AssetPart`]), giving up one that cannot be flushed; returns what the commit that
+    /// acknowledges the session's messages records of them.
+    fn sync_uploads(&mut self, kernel: KernelSessionId) -> Vec<PendingAsset> {
+        let mut synced = Vec::new();
+        let mut failed = Vec::new();
+        for upload in self.uploads.values_mut() {
+            if upload.pending().kernel_session != kernel {
+                continue;
+            }
+            match self.store.sync_asset(upload) {
+                Ok(true) => synced.push(upload.pending().clone()),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "an asset could not be flushed; it is given up");
+                    failed.push(upload.asset());
+                }
             }
         }
+        for asset in failed {
+            self.give_up(asset);
+        }
+        synced
     }
 
     /// Starts a commit: prepares the publications of the kernel session it publishes, and
@@ -881,6 +927,9 @@ impl<'d> StoreThread<'d> {
     ) -> Result<(), StoreError> {
         let Commit { publish, expect, writes, acked, close } = commit;
         let mut durable: HashMap<OutputSource, DurablePublication> = durable.into_iter().collect();
+        // The asset parts this commit acknowledges are flushed first and recorded with it.
+        let synced = acked.map(|(kernel, _)| self.sync_uploads(kernel)).unwrap_or_default();
+        let forgotten = std::mem::take(&mut self.forgotten);
         let mut txn = self.store.begin()?;
         for (source, (_, writer)) in &mut self.writers {
             let Some(publication) = durable.remove(source) else { continue };
@@ -904,6 +953,18 @@ impl<'d> StoreThread<'d> {
                 what: "output publication",
                 reason: "a publication of a writer the thread no longer has".to_owned(),
             });
+        }
+        // An upload's record is a convenience for a restart: one that cannot be written (its
+        // document went) is logged, never the store's failure.
+        for asset in forgotten {
+            if let Err(error) = txn.forget_upload(asset) {
+                tracing::warn!(%error, "the record of an asset given up could not be removed");
+            }
+        }
+        for pending in &synced {
+            if let Err(error) = txn.record_upload(pending) {
+                tracing::warn!(%error, "how far an asset is could not be recorded");
+            }
         }
         for write in writes {
             if let Write::InsertAsset(asset) = write {

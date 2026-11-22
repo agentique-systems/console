@@ -127,7 +127,7 @@ mod txn;
 pub use blob::{BlobId, ParseBlobIdError};
 pub use error::{Corruption, StoreError};
 pub use history::{HistoryEntry, HistoryQuery, NewHistoryEntry, TextMatch};
-pub use items::{AssetBytes, AssetUpload, StoredAsset};
+pub use items::{AssetBytes, AssetUpload, PendingAsset, StoredAsset};
 pub use migrate::{MIGRATIONS, Migration, MigrationReport, migrate, restore_backup};
 pub use operations::OperationRecord;
 pub use output::{Budgets, CHUNK_CACHE_BYTES, LineRange, OutputWriter, Pruned, StreamSize};

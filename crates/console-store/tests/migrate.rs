@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use common::{assert_files_match_rows, db_path, files_under};
 use console_platform::fs::is_private;
-use console_store::rusqlite::Connection;
+use console_store::rusqlite::{Connection, params};
 use console_store::{
     BlobId, MIGRATIONS, Migration, RecoveryReport, Store, StoreError, migrate, restore_backup,
 };
@@ -194,6 +194,63 @@ fn every_prior_version_migrates_forward_with_its_data_and_a_backup() -> Result<(
             assert_eq!(applied(&old).len() as u32, start);
         }
     }
+    Ok(())
+}
+
+/// Schema v8 (`schema_v8.sql`, spec §10.2): a database of schema v7, made by the migrations up
+/// to v7, with a surface, its document, and a live kernel session, migrates to v8 with a backup.
+/// Its rows survive, the new tables start empty and take rows that refer to the old ones, and the
+/// new trigger acts on an old row: the session's end takes its unclaimed asset and its upload.
+#[test]
+fn a_v7_database_migrates_to_v8_and_its_rows_work_with_the_new_tables() -> Result<()> {
+    let up_to_v7 = MIGRATIONS.iter().position(|m| m.version == 8).expect("v8 is released");
+    let fx = fixture();
+    let mut conn = Connection::open(&fx.db)?;
+    migrate(&mut conn, &fx.backups, &MIGRATIONS[..up_to_v7])?;
+    assert_eq!(user_version(&conn), 7);
+    let (profile, surface, document, kernel) = ([1u8; 16], [2u8; 16], [3u8; 16], [4u8; 16]);
+    conn.execute("INSERT INTO profiles (id, body) VALUES (?1, x'00')", [profile])?;
+    conn.execute(
+        "INSERT INTO surfaces (id, document, profile, kernel, revision, body) \
+         VALUES (?1, ?2, ?3, NULL, 1, x'00')",
+        [surface, document, profile],
+    )?;
+    conn.execute(
+        "INSERT INTO documents (id, surface, seq) VALUES (?1, ?2, 0)",
+        [document, surface],
+    )?;
+    conn.execute(
+        "INSERT INTO kernel_sessions (id, surface, live, runs_started, started_at_ms, body) \
+         VALUES (?1, ?2, 1, 0, 5, x'00')",
+        [kernel, surface],
+    )?;
+
+    let report = migrate(&mut conn, &fx.backups, MIGRATIONS)?;
+    assert_eq!((report.from, report.to), (7, 8));
+    assert!(report.backup.is_some(), "the v7 database is backed up first");
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+    };
+    for table in ["items", "assets", "asset_uploads", "blob_garbage"] {
+        assert!(table_exists(&conn, table), "{table}");
+        assert_eq!(count(table), 0, "{table} starts empty");
+    }
+    assert_eq!((count("documents"), count("kernel_sessions")), (1, 1), "the v7 rows survive");
+
+    conn.execute("INSERT INTO blobs (id, size, created_at_ms) VALUES (?1, 3, 1)", [BLOB_A])?;
+    conn.execute(
+        "INSERT INTO assets (id, kernel_session, document, item, blob, media_type, size, \
+         created_at_ms) VALUES (?1, ?2, ?3, NULL, ?4, 'image/png', 3, 1)",
+        params![[5u8; 16], kernel, document, BLOB_A],
+    )?;
+    conn.execute(
+        "INSERT INTO asset_uploads (id, kernel_session, document, media_type, size, received) \
+         VALUES (?1, ?2, ?3, 'image/png', 10, 4)",
+        params![[6u8; 16], kernel, document],
+    )?;
+    conn.execute("UPDATE kernel_sessions SET live = 0, ended_at_ms = 9 WHERE id = ?1", [kernel])?;
+    assert_eq!((count("assets"), count("asset_uploads")), (0, 0), "gone with the session's end");
+    assert_eq!(count("blob_garbage"), 1, "its blob is collected at the store's next commit");
     Ok(())
 }
 

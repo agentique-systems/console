@@ -25,7 +25,7 @@ use console_platform::fs::{
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::history::{self, HistoryEntry, HistoryQuery};
-use crate::items::{self, AssetBytes, AssetUpload, StoredAsset};
+use crate::items::{self, AssetBytes, AssetUpload, PendingAsset, StoredAsset};
 use crate::migrate::{MIGRATIONS, MigrationReport, migrate, unix_millis};
 use crate::output::{
     self, Budgets, CHUNK_CACHE_BYTES, ChunkCache, LineRange, OutputWriter, StreamSize,
@@ -44,6 +44,8 @@ const DB_FILE: &str = "console.db";
 const BLOBS_DIR: &str = "blobs";
 /// Directory under `blobs/` and `output/` for files that are still being written.
 const TEMP_DIR: &str = "tmp";
+/// Directory under `blobs/` of the files of assets being received, made with the first one.
+const UPLOADS_DIR: &str = "uploads";
 /// Directory of output chunk files, sharded by the last byte of the run or cell ID.
 const OUTPUT_DIR: &str = "output";
 /// Directory of pre-migration database copies.
@@ -66,6 +68,7 @@ pub(crate) struct Paths {
     pub(crate) db_dir: PathBuf,
     pub(crate) blobs: PathBuf,
     pub(crate) blob_temp: PathBuf,
+    pub(crate) uploads: PathBuf,
     pub(crate) output: PathBuf,
     pub(crate) output_temp: PathBuf,
     pub(crate) backups: PathBuf,
@@ -192,6 +195,8 @@ pub struct Store {
     /// The last merge step merged something: there may be more (at open: a merge an earlier
     /// process left unfinished).
     merging: bool,
+    /// The uploads [`Store::open`] went on with, until the daemon takes them.
+    resumed: Vec<AssetUpload>,
 }
 
 impl Store {
@@ -220,6 +225,7 @@ impl Store {
             db_dir: root.join(DB_DIR),
             blobs: root.join(BLOBS_DIR),
             blob_temp: root.join(BLOBS_DIR).join(TEMP_DIR),
+            uploads: root.join(BLOBS_DIR).join(UPLOADS_DIR),
             output: root.join(OUTPUT_DIR),
             output_temp: root.join(OUTPUT_DIR).join(TEMP_DIR),
             backups: root.join(BACKUPS_DIR),
@@ -267,8 +273,10 @@ impl Store {
             cache: RefCell::new(ChunkCache::new(CHUNK_CACHE_BYTES)),
             unmerged_segments: 0,
             merging: true,
+            resumed: Vec::new(),
         };
         store.recovery = store.recover()?;
+        store.resumed = store.resume_uploads()?;
         let recovery = &store.recovery;
         if recovery.missing == 0 && recovery.chunks_missing == 0 {
             tracing::debug!(
@@ -849,6 +857,53 @@ impl Store {
         Ok(report)
     }
 
+    /// Goes on with the uploads `asset_uploads` records for live kernel sessions (module
+    /// [`crate::items`]): each file cut back to its recorded bytes and hashed again. A row of a
+    /// session no longer live, or whose file is missing or shorter, goes with its file; a file
+    /// without its row goes.
+    fn resume_uploads(&mut self) -> Result<Vec<AssetUpload>, StoreError> {
+        let recorded = items::uploads(&self.conn)?;
+        let mut resumed = Vec::new();
+        let mut gone = Vec::new();
+        for (pending, live) in recorded {
+            let path = self.paths.uploads.join(items::upload_name(pending.id));
+            if !live {
+                gone.push(pending.id);
+                continue;
+            }
+            let id = pending.id;
+            match items::reopen_upload(path, pending) {
+                Ok(upload) => resumed.push(upload),
+                Err(error) => {
+                    tracing::warn!(%error, "an unfinished asset could not be resumed; it is given up");
+                    gone.push(id);
+                }
+            }
+        }
+        if !gone.is_empty() {
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for asset in &gone {
+                items::forget_upload(&tx, *asset)?;
+            }
+            tx.commit()?;
+        }
+        if self.paths.uploads.is_dir() {
+            let kept: HashSet<String> =
+                resumed.iter().map(|upload| items::upload_name(upload.asset())).collect();
+            for file in read_dir(&self.paths.uploads)? {
+                let name = file.file_name().and_then(OsStr::to_str).unwrap_or_default();
+                if !kept.contains(name) {
+                    remove_garbage(
+                        &file,
+                        &mut self.recovery.temps_removed,
+                        &mut self.recovery.leftover,
+                    );
+                }
+            }
+        }
+        Ok(resumed)
+    }
+
     /// Removes chunk files without a row and counts chunk rows without a file.
     ///
     /// One pass over the shard directories looks up each file's row (an indexed query, so
@@ -994,17 +1049,19 @@ impl Store {
 
 /// Typed output items and their assets (schema v8, [`crate::items`]).
 impl Store {
-    /// Starts receiving the asset `asset` of `size` bytes: a temporary file that
+    /// Starts receiving the asset `pending` names (nothing received yet): its upload file, which
     /// [`Store::append_asset`] fills and [`Txn::insert_asset`](crate::Txn::insert_asset)
-    /// publishes, or [`AssetUpload::discard`] removes.
-    pub fn begin_asset(&mut self, asset: AssetId, size: u64) -> Result<AssetUpload, StoreError> {
-        let temp = self.next_temp_path();
-        let file = create_private_file(&temp)?;
+    /// publishes, or [`AssetUpload::discard`] removes. A file left of an earlier upload of the
+    /// same ID is replaced.
+    pub fn begin_asset(&mut self, pending: PendingAsset) -> Result<AssetUpload, StoreError> {
+        ensure_private_dir(&self.paths.uploads)?;
+        let path = self.paths.uploads.join(items::upload_name(pending.id));
+        remove_file_retrying(&path)?;
+        let file = create_private_file(&path)?;
         Ok(AssetUpload {
-            asset,
-            size,
+            pending: PendingAsset { received: 0, ..pending },
             written: 0,
-            temp,
+            path,
             file: Some(file),
             hasher: <Sha256 as sha2::Digest>::new(),
         })
@@ -1013,16 +1070,47 @@ impl Store {
     /// Writes the next part of an upload. Refused when it would go past the asset's size.
     pub fn append_asset(&self, upload: &mut AssetUpload, data: &[u8]) -> Result<(), StoreError> {
         let end = upload.written.saturating_add(data.len() as u64);
-        if end > upload.size {
+        if end > upload.pending.size {
             return Err(StoreError::invalid("asset", "a part past the asset's size"));
         }
         let Some(file) = upload.file.as_mut() else {
             return Err(StoreError::invalid("asset", "the upload is closed"));
         };
-        file.write_all(data).map_err(|err| StoreError::io("write", &upload.temp, err))?;
+        file.write_all(data).map_err(|err| StoreError::io("write", &upload.path, err))?;
         sha2::Digest::update(&mut upload.hasher, data);
         upload.written = end;
         Ok(())
+    }
+
+    /// Flushes what was written to an upload, so that [`Txn::record_upload`](crate::Txn::record_upload)
+    /// may record it. Returns whether there was anything to flush.
+    pub fn sync_asset(&self, upload: &mut AssetUpload) -> Result<bool, StoreError> {
+        if upload.is_synced() {
+            return Ok(false);
+        }
+        let Some(file) = upload.file.as_ref() else {
+            return Err(StoreError::invalid("asset", "the upload is closed"));
+        };
+        file.sync_data().map_err(|err| StoreError::io("flush", &upload.path, err))?;
+        upload.pending.received = upload.written;
+        Ok(true)
+    }
+
+    /// What [`Store::open`] went on with of the uploads it found ([`crate::items`]), until
+    /// [`Store::take_resumed_uploads`] hands them over.
+    pub fn resumed_uploads(&self) -> Vec<PendingAsset> {
+        self.resumed.iter().map(|upload| upload.pending.clone()).collect()
+    }
+
+    /// The uploads [`Store::open`] went on with, for the one who receives their next parts.
+    pub fn take_resumed_uploads(&mut self) -> Vec<AssetUpload> {
+        std::mem::take(&mut self.resumed)
+    }
+
+    /// The bytes of every item's content (payload and whole fallback text), with its document:
+    /// what counts against the asset quotas of documents (client.md "Asset quotas").
+    pub fn item_sizes(&self) -> Result<Vec<(ItemId, DocumentId, u64)>, StoreError> {
+        items::item_sizes(&self.conn)
     }
 
     /// An item's payload and whole fallback text; `None` for an item the store does not hold.

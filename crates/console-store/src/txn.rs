@@ -54,7 +54,7 @@ use crate::codec::{
     cell_body, cell_kind, clipboard_code, encode, removal_code, run_body, run_status,
 };
 use crate::history::{self, NewHistoryEntry};
-use crate::items::{self, AssetUpload, StoredAsset};
+use crate::items::{self, AssetUpload, PendingAsset, StoredAsset};
 use crate::output::{self, Budgets, OutputWriter, Pruned, Staged};
 use crate::read::KernelSessionRecord;
 use crate::store::{Failpoint, Failpoints, Paths};
@@ -1432,7 +1432,8 @@ impl Txn<'_> {
         upload: AssetUpload,
         asset: &StoredAsset,
     ) -> Result<(), StoreError> {
-        let AssetUpload { size, written, temp, file, hasher, .. } = upload;
+        let AssetUpload { pending, written, path: temp, file, hasher } = upload;
+        let size = pending.size;
         // The file is closed before it is renamed.
         drop(file);
         if written != size || asset.size != size {
@@ -1456,7 +1457,24 @@ impl Txn<'_> {
                 return Err(err.into());
             }
         }
-        self.atomically(|txn| items::record_asset(&txn.tx, asset, &blob))
+        self.atomically(|txn| {
+            items::record_asset(&txn.tx, asset, &blob)?;
+            items::forget_upload(&txn.tx, asset.id)
+        })
+    }
+
+    /// Records how far an upload is: its `received` bytes, which [`Store::sync_asset`] made
+    /// durable before (module `items`).
+    ///
+    /// [`Store::sync_asset`]: crate::Store::sync_asset
+    pub fn record_upload(&mut self, pending: &PendingAsset) -> Result<(), StoreError> {
+        self.atomically(|txn| items::record_upload(&txn.tx, pending))
+    }
+
+    /// Removes the record of an upload given up (its file goes with
+    /// [`AssetUpload::discard`]).
+    pub fn forget_upload(&mut self, asset: AssetId) -> Result<(), StoreError> {
+        self.atomically(|txn| items::forget_upload(&txn.tx, asset))
     }
 
     /// Removes an asset that no item names, or whose bytes go for a quota (its item keeps its

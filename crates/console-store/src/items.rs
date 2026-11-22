@@ -6,19 +6,25 @@
 //!   item goes with its run, cell, or document by itself. Its content (the payload the daemon
 //!   validated and the whole fallback text) is written in the same transaction
 //!   ([`crate::Txn::set_item_content`]) and read with [`crate::Store::item_content`].
-//! * An asset arrives in parts: [`crate::Store::begin_asset`] opens a temporary file,
-//!   [`crate::Store::append_asset`] writes each part while its SHA-256 is computed, and
-//!   [`crate::Txn::insert_asset`] publishes the whole as a content-addressed blob file (unless
-//!   that content is stored already) and records the asset in the same transaction: file first,
-//!   row second (spec §10.2). An `ItemAdded` names its assets, which then go with the item. Bytes
-//!   are read in parts ([`crate::Store::read_asset`]).
+//! * An asset arrives in parts: [`crate::Store::begin_asset`] opens its upload file
+//!   (`blobs/uploads/<id as hex>`), [`crate::Store::append_asset`] writes each part while its
+//!   SHA-256 is computed, and [`crate::Txn::insert_asset`] publishes the whole as a
+//!   content-addressed blob file (unless that content is stored already) and records the asset in
+//!   the same transaction: file first, row second (spec §10.2). An `ItemAdded` names its assets,
+//!   which then go with the item. Bytes are read in parts ([`crate::Store::read_asset`]).
+//! * An upload survives a restart as far as it is durable: [`crate::Store::sync_asset`] flushes
+//!   its file and [`crate::Txn::record_upload`] records how far it is ([`PendingAsset`],
+//!   `asset_uploads`) in the commit before the session host is told that those parts are stored.
+//!   [`crate::Store::open`] goes on with every recorded upload of a live kernel session: its file
+//!   cut back to the recorded bytes and hashed again ([`crate::Store::resumed_uploads`]); a file
+//!   without its row, or shorter than recorded, goes.
 //! * A blob goes when its last asset does: the transaction that removes the asset (by itself,
 //!   or with its item, run, cell, or document) removes the blob's row at its commit and the file
 //!   after it, so a crash leaves at worst a file without a row, which the next open removes.
 
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use console_domain::ids::{AssetId, DocumentId, ItemId, KernelSessionId};
 use console_domain::item::OutputItem;
@@ -53,13 +59,31 @@ pub struct StoredAsset {
     pub created_at: Timestamp,
 }
 
-/// An asset being received ([`crate::Store::begin_asset`]): a temporary file and the running
+/// An asset being received, as the store records it (`asset_uploads`): whose it is, and how
+/// many of its bytes are durable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAsset {
+    /// Its ID (the session host's).
+    pub id: AssetId,
+    /// The kernel session that uploads it.
+    pub kernel_session: KernelSessionId,
+    /// The document of that kernel session's surface.
+    pub document: DocumentId,
+    /// Its media type.
+    pub media_type: String,
+    /// Its whole size in bytes.
+    pub size: u64,
+    /// The bytes received and durable: where the upload goes on after a restart.
+    pub received: u64,
+}
+
+/// An asset being received ([`crate::Store::begin_asset`]): its upload file and the running
 /// digest of what was written to it.
 pub struct AssetUpload {
-    pub(crate) asset: AssetId,
-    pub(crate) size: u64,
+    /// What the store records of it; `received` is what was flushed ([`crate::Store::sync_asset`]).
+    pub(crate) pending: PendingAsset,
     pub(crate) written: u64,
-    pub(crate) temp: PathBuf,
+    pub(crate) path: PathBuf,
     pub(crate) file: Option<File>,
     pub(crate) hasher: Sha256,
 }
@@ -67,8 +91,7 @@ pub struct AssetUpload {
 impl std::fmt::Debug for AssetUpload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AssetUpload")
-            .field("asset", &self.asset)
-            .field("size", &self.size)
+            .field("pending", &self.pending)
             .field("written", &self.written)
             .finish_non_exhaustive()
     }
@@ -78,7 +101,13 @@ impl AssetUpload {
     /// The asset.
     #[must_use]
     pub fn asset(&self) -> AssetId {
-        self.asset
+        self.pending.id
+    }
+
+    /// What the store records of it: `received` is the bytes flushed so far.
+    #[must_use]
+    pub fn pending(&self) -> &PendingAsset {
+        &self.pending
     }
 
     /// Bytes written so far.
@@ -90,23 +119,151 @@ impl AssetUpload {
     /// The asset's whole size.
     #[must_use]
     pub fn size(&self) -> u64 {
-        self.size
+        self.pending.size
     }
 
     /// Every byte has been written.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.written == self.size
+        self.written == self.pending.size
     }
 
-    /// Gives the upload up: its temporary file is removed (or, if that fails, by the next open).
+    /// Every byte written is flushed.
+    #[must_use]
+    pub fn is_synced(&self) -> bool {
+        self.written == self.pending.received
+    }
+
+    /// Gives the upload up: its file is removed (or, if that fails, by the next open, which keeps
+    /// no file without its row). Its row goes with [`crate::Txn::forget_upload`].
     pub fn discard(self) {
-        let AssetUpload { temp, file, .. } = self;
+        let AssetUpload { path, file, .. } = self;
         drop(file);
-        if let Err(error) = console_platform::fs::remove_file_retrying(&temp) {
+        if let Err(error) = console_platform::fs::remove_file_retrying(&path) {
             tracing::warn!(%error, "an unfinished asset could not be removed; the next open does");
         }
     }
+}
+
+/// The file name of `asset`'s upload: its ID as 32 hex digits.
+pub(crate) fn upload_name(asset: AssetId) -> String {
+    asset.to_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Every recorded upload, with whether its kernel session is live.
+pub(crate) fn uploads(conn: &Connection) -> Result<Vec<(PendingAsset, bool)>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT u.id, u.kernel_session, u.document, u.media_type, u.size, u.received, \
+         EXISTS (SELECT 1 FROM kernel_sessions k WHERE k.id = u.kernel_session AND k.live = 1) \
+         FROM asset_uploads u ORDER BY u.id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, [u8; 16]>(0)?,
+            row.get::<_, [u8; 16]>(1)?,
+            row.get::<_, [u8; 16]>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, bool>(6)?,
+        ))
+    })?;
+    let mut uploads = Vec::new();
+    for row in rows {
+        let (asset, kernel_session, document, media_type, size, received, live) = row?;
+        uploads.push((
+            PendingAsset {
+                id: id("asset upload", &asset)?,
+                kernel_session: id("asset upload", &kernel_session)?,
+                document: id("asset upload", &document)?,
+                media_type,
+                // The schema's CHECKs keep both in range.
+                size: u64::try_from(size).unwrap_or(0),
+                received: u64::try_from(received).unwrap_or(0),
+            },
+            live,
+        ));
+    }
+    Ok(uploads)
+}
+
+/// Opens the upload file `path` of `pending` again: cut back to its recorded bytes, which are
+/// hashed again, ready for the next part. Refused when the file is missing or shorter.
+pub(crate) fn reopen_upload(
+    path: PathBuf,
+    pending: PendingAsset,
+) -> Result<AssetUpload, StoreError> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(io_error("open", &path))?;
+    let len = file.metadata().map_err(io_error("read the size of", &path))?.len();
+    if len < pending.received || pending.received > pending.size {
+        return Err(StoreError::invalid("asset upload", "its file is shorter than recorded"));
+    }
+    file.set_len(pending.received).map_err(io_error("cut", &path))?;
+    let mut hasher = <Sha256 as sha2::Digest>::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut left = pending.received;
+    file.seek(SeekFrom::Start(0)).map_err(io_error("seek", &path))?;
+    while left > 0 {
+        let want = usize::try_from(left).unwrap_or(usize::MAX).min(buffer.len());
+        let read = file.read(&mut buffer[..want]).map_err(io_error("read", &path))?;
+        if read == 0 {
+            return Err(StoreError::invalid("asset upload", "its file is shorter than recorded"));
+        }
+        sha2::Digest::update(&mut hasher, &buffer[..read]);
+        left -= read as u64;
+    }
+    file.seek(SeekFrom::Start(pending.received)).map_err(io_error("seek", &path))?;
+    Ok(AssetUpload { written: pending.received, path, file: Some(file), hasher, pending })
+}
+
+/// What a failed file operation on `path` becomes.
+fn io_error(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> StoreError + '_ {
+    move |err| StoreError::io(what, path, err)
+}
+
+/// Records how far `pending` is (inserted, or its `received` updated).
+pub(crate) fn record_upload(tx: &Connection, pending: &PendingAsset) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "INSERT INTO asset_uploads (id, kernel_session, document, media_type, size, received) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (id) DO UPDATE SET received = excluded.received",
+    )?
+    .execute(params![
+        pending.id.to_bytes(),
+        pending.kernel_session.to_bytes(),
+        pending.document.to_bytes(),
+        pending.media_type,
+        sql_size("asset upload", pending.size)?,
+        sql_size("asset upload", pending.received)?
+    ])?;
+    Ok(())
+}
+
+/// Removes the record of an upload.
+pub(crate) fn forget_upload(tx: &Connection, asset: AssetId) -> Result<(), StoreError> {
+    tx.prepare_cached("DELETE FROM asset_uploads WHERE id = ?1")?.execute([asset.to_bytes()])?;
+    Ok(())
+}
+
+/// The bytes of every item's content (payload and whole fallback text), with its document.
+pub(crate) fn item_sizes(conn: &Connection) -> Result<Vec<(ItemId, DocumentId, u64)>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, document, length(CAST(payload AS BLOB)) + length(CAST(fallback AS BLOB)) \
+         FROM items",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, [u8; 16]>(0)?, row.get::<_, [u8; 16]>(1)?, row.get::<_, i64>(2)?))
+    })?;
+    let mut sizes = Vec::new();
+    for row in rows {
+        let (item, document, bytes) = row?;
+        sizes.push((id("item", &item)?, id("item", &document)?, u64::try_from(bytes).unwrap_or(0)));
+    }
+    Ok(sizes)
 }
 
 /// Bytes of an asset ([`crate::Store::read_asset`]).

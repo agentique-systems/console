@@ -7,14 +7,19 @@
 //! something.
 //!
 //! * The format is the `--as` option's, else the file name's extension, else what the bytes
-//!   look like (an image's signature, JSON); everything else is text. JSON that is no table is
-//!   shown as text, pretty-printed.
+//!   look like (an image's signature; JSON, told by its first [`SNIFF_BYTES`] without building
+//!   anything of it); everything else is text. JSON that is no table is shown as text,
+//!   pretty-printed. JSON is read once, when its item is made, and at most
+//!   `console_crop::table::MAX_JSON_VALUES` values of it.
+//! * The file's name, where it is shown (an image's fallback text, a message), loses its control
+//!   characters, so that it cannot drive the terminal.
 //! * A table, Markdown, or text that does not fit one CROP message (1 MB) is cut: a table to
 //!   its leading rows with a last line that says how many were left out, a text at a line.
 //! * An image is uploaded as an asset of at most 100 MB, in parts; its fallback text names the
 //!   file, its format, and its size.
-//! * Exit status 0 when the item was taken or the text printed, 1 when the item became an error
-//!   item or the endpoint refused the token, 2 for a file that cannot be read.
+//! * Exit status 0 when the item was taken or the text printed (also when the endpoint was busy
+//!   or the session takes no rich output now), 1 when the item became an error item or the
+//!   endpoint refused the token, 2 for a file that cannot be read.
 
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -35,6 +40,9 @@ pub const MAX_TEXT_INPUT: u64 = 16 * 1024 * 1024;
 
 /// Room in a message for everything but the payload and the fallback text.
 const ENVELOPE: usize = 4 * 1024;
+
+/// Most bytes looked at to tell JSON from text *(tunable)*.
+pub const SNIFF_BYTES: usize = 64 * 1024;
 
 /// The arguments of `console show`.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
@@ -82,17 +90,26 @@ impl Format {
     /// The format the bytes look like.
     fn of_bytes(bytes: &[u8]) -> Format {
         if image::sniff(bytes).is_some() {
-            return Format::Image;
-        }
-        let text = String::from_utf8_lossy(bytes);
-        let trimmed = text.trim_start();
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && serde_json::from_str::<Value>(&text).is_ok()
-        {
+            Format::Image
+        } else if looks_like_json(bytes) {
             Format::Json
         } else {
             Format::Text
         }
+    }
+}
+
+/// Whether `bytes` are an object or an array of JSON as far as their first [`SNIFF_BYTES`] go:
+/// whole within them, or valid up to where they are cut.
+fn looks_like_json(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(SNIFF_BYTES)];
+    let first = prefix.iter().find(|byte| !byte.is_ascii_whitespace());
+    if !matches!(first, Some(b'{' | b'[')) {
+        return false;
+    }
+    match serde_json::from_slice::<Value>(prefix) {
+        Ok(_) => true,
+        Err(error) => error.is_eof() && prefix.len() < bytes.len(),
     }
 }
 
@@ -130,13 +147,15 @@ fn read_input(path: &Path, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
     Ok((bytes, more))
 }
 
-/// A name for the file in its fallback text.
+/// A name for the file in its fallback text and in messages, without control characters.
 fn display_name(path: &Path) -> String {
     if path.as_os_str() == "-" {
         return "standard input".into();
     }
-    path.file_name()
-        .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+    let name = path
+        .file_name()
+        .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+    name.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// `text` cut at a line feed (or a character) so that it takes at most `limit` bytes as a JSON
@@ -461,6 +480,24 @@ mod tests {
         let shown = prepare(&path, None).unwrap();
         assert!(shown.item.to_json().len() <= MAX_JSON_BYTES);
         assert!(shown.item.fallback_text.ends_with("the rest is not shown"));
+    }
+
+    #[test]
+    fn json_is_told_by_its_first_bytes_and_names_lose_control_characters() {
+        let big = format!("[{}]", vec!["[1]"; 100_000].join(","));
+        assert!(big.len() > SNIFF_BYTES);
+        assert_eq!(Format::of_bytes(big.as_bytes()), Format::Json);
+        assert_eq!(Format::of_bytes(b"  [1]\n"), Format::Json);
+        assert_eq!(Format::of_bytes(b"[1, 2"), Format::Text, "cut short");
+        assert_eq!(Format::of_bytes(b"{\"a\": 1} and more"), Format::Text);
+        assert_eq!(Format::of_bytes(b"plain"), Format::Text);
+        assert_eq!(display_name(Path::new("a\u{1b}[2Jb\u{7}.png")), "a[2Jb.png");
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+        let name = display_name(Path::new("x\u{1b}]0;title\u{7}.png"));
+        let shown = image_of_bytes(&name, png, false).unwrap();
+        let text = &shown.item.fallback_text;
+        assert!(!text.chars().any(char::is_control), "{text:?}");
     }
 
     #[test]
