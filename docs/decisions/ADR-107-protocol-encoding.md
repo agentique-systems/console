@@ -3,7 +3,7 @@
 Status: Recorded 2026-11-18 (D-07, spec §19.1). Codec validation done on Windows; the numbers are
 indicative (see Validation).
 Spec: §6.3, §7.1–§7.5, §9.1, §13.5
-Evidence: `docs/progress/wp/M0-02.report.md` (and its first version, commit `251b81f`, 2026-11-15);
+Evidence: `docs/progress/wp/M0-02.report.md` (and its first version, commit `2c616ff`, 2026-11-15);
 `crates/console-protocol/benches/codec.rs`; `docs/protocols/client.md`, `docs/protocols/host.md`;
 `docs/progress/spikes/H.md` (the hop in a real host)
 Replaces: ADR-010 (client–daemon IPC), deleted with this record. Facts of ADR-010 that still

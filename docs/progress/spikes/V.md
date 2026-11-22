@@ -204,13 +204,13 @@ interleaved A/B in one session (round-2 code, round-3 code, round-2, round-3; on
 
 | Code | Plain | SGR-heavy | TUI | `alacritty_terminal` plain in the same run |
 |---|---|---|---|---|
-| Round 2 (0028fba) | 118.9, 130.0 | 53.8, 58.5 | 219.7, 233.6 | 42.3, 44.2 |
-| Round 3 (9659cac) | 128.7, 127.6 | 57.9, 59.0 | 235.7, 227.9 | 45.6, 46.2 |
+| Round 2 (b715e2e) | 118.9, 130.0 | 53.8, 58.5 | 219.7, 233.6 | 42.3, 44.2 |
+| Round 3 (47064b3) | 128.7, 127.6 | 57.9, 59.0 | 235.7, 227.9 | 45.6, 46.2 |
 
 The three styled-path steps change the numbers by a few percent at most, inside the spread of
 the runs. Most of the standalone round-2 → round-3 gain was the quieter machine. In the dev
 profile the cross-row cache costs slightly more than it saves for SGR-heavy text (15.7/15.8 →
-15.0/14.9). The later failure-path change (d7c55e6) touches only the error path.
+15.0/14.9). The later failure-path change (1c88a04) touches only the error path.
 
 Where the time goes, from a timed run of the bulk path before the fast paths (plain text,
 637 ms in all): the library's render-state updates 17 ms, `vt_write` 56 ms, Console's row
@@ -329,16 +329,16 @@ cargo xtask vt --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-
 ```
 
 **Runs** (first line of each log: `run <id>: <os> at <sha>`). One earlier run sent main's `HEAD`
-(22ac9fe) because of the shared `xtask.exe` checkout bug; it stopped at "unrecognized subcommand
+(8cb2672) because of the shared `xtask.exe` checkout bug; it stopped at "unrecognized subcommand
 'vt'" and is not used.
 
 | Run | OS, instance | Commit | Result |
 |---|---|---|---|
-| 20261116-180452-0b40 | Linux arm64, c7g.4xlarge | 72b5ded (round 4) | library 232 s (arm64), 233 s (x86_64, cross); clippy ok; one `console-terminal` property case failed (below); x86_64 check ok; bench; profile |
-| 20261116-180504-9971 | Windows, c7i.2xlarge | 72b5ded | library 191 s; `console-terminal` + `xtask`: 446 of 447 (xtask's `hygiene::tests::this_repository_passes_hygiene` timed out at 120 s on the builder); bench |
-| 20261116-183209-4bee | Linux arm64, c7g.4xlarge | a0a8998 (fixes below) | library 295 s / 298 s; clippy ok; `console-terminal` (all 219), `console-blocks`, `xtask`: no failure; x86_64 check ok; bench; profile |
-| 20261116-183209-1464 | Windows, c6i.2xlarge | a0a8998 | library 407 s (63 s extraction); `console-terminal`: 219 of 219; bench |
-| 20261116-184948-41db | Linux arm64, c7g.4xlarge | a0a8998 | the two regression tests below, 12 terminals each |
+| 20261116-180452-0b40 | Linux arm64, c7g.4xlarge | de06cd5 (round 4) | library 232 s (arm64), 233 s (x86_64, cross); clippy ok; one `console-terminal` property case failed (below); x86_64 check ok; bench; profile |
+| 20261116-180504-9971 | Windows, c7i.2xlarge | de06cd5 | library 191 s; `console-terminal` + `xtask`: 446 of 447 (xtask's `hygiene::tests::this_repository_passes_hygiene` timed out at 120 s on the builder); bench |
+| 20261116-183209-4bee | Linux arm64, c7g.4xlarge | 5e3ad79 (fixes below) | library 295 s / 298 s; clippy ok; `console-terminal` (all 219), `console-blocks`, `xtask`: no failure; x86_64 check ok; bench; profile |
+| 20261116-183209-1464 | Windows, c6i.2xlarge | 5e3ad79 | library 407 s (63 s extraction); `console-terminal`: 219 of 219; bench |
+| 20261116-184948-41db | Linux arm64, c7g.4xlarge | 5e3ad79 | the two regression tests below, 12 terminals each |
 
 Dependents on Linux arm64 (run 4bee): `console-blocks` and `xtask` pass. `console-mux` fails
 two live-shell tests in both Linux runs (`a_forced_end_takes_the_shell_and_what_it_started`:
@@ -348,7 +348,7 @@ the current user; refusing to use it" (its own temp-directory check on the build
 changes neither crate; `console-terminal` changes for them are additions (`VtScreen::
 EIGHT_BIT_CONTROLS`, `MAX_PENDING_BYTES`, `Row::output_bytes`) and the byte bound.
 
-**Found and fixed in this round** (a0a8998):
+**Found and fixed in this round** (5e3ad79):
 
 - Text written in the same piece as DECCOLM was printed at 132 columns before the backend put
   the size back, so the result depended on how the stream was split (the property test found
@@ -369,12 +369,12 @@ EIGHT_BIT_CONTROLS`, `MAX_PENDING_BYTES`, `Row::output_bytes`) and the byte boun
 
 | Machine, commit | libghostty-vt plain / SGR / TUI / alt. screen | `alacritty_terminal` plain / SGR / TUI / alt. screen |
 |---|---|---|
-| Linux arm64 c7g.4xlarge, 72b5ded | 100.2, 100.7 / 38.2, 38.3 / 138.3, 138.8 / 663.0, 663.1 | 45.8, 45.2 / 40.3, 40.3 / 76.1, 75.1 / 97.3, 95.8 |
-| Linux arm64 c7g.4xlarge, a0a8998 | 88.0, 86.8 / 39.2, 40.8 / 161.4, 161.8 / 670.4, 658.2 | 41.6, 42.3 / 42.7, 42.7 / 79.3, 79.1 / 97.1, 97.2 |
-| Windows c7i.2xlarge, 72b5ded | 93.5, 100.5 / 45.3, 45.8 / 173.5, 164.9 / 882.4, 885.8 | 48.0, 48.7 / 46.5, 45.2 / 90.1, 86.0 / 113.7, 111.6 |
-| Windows c6i.2xlarge, a0a8998 | 88.0, 88.7 / 43.5, 43.5 / 160.4, 159.9 / 710.8, 721.5 | 40.5, 40.6 / 44.0, 44.0 / 79.9, 78.8 / 91.9, 90.1 |
+| Linux arm64 c7g.4xlarge, de06cd5 | 100.2, 100.7 / 38.2, 38.3 / 138.3, 138.8 / 663.0, 663.1 | 45.8, 45.2 / 40.3, 40.3 / 76.1, 75.1 / 97.3, 95.8 |
+| Linux arm64 c7g.4xlarge, 5e3ad79 | 88.0, 86.8 / 39.2, 40.8 / 161.4, 161.8 / 670.4, 658.2 | 41.6, 42.3 / 42.7, 42.7 / 79.3, 79.1 / 97.1, 97.2 |
+| Windows c7i.2xlarge, de06cd5 | 93.5, 100.5 / 45.3, 45.8 / 173.5, 164.9 / 882.4, 885.8 | 48.0, 48.7 / 46.5, 45.2 / 90.1, 86.0 / 113.7, 111.6 |
+| Windows c6i.2xlarge, 5e3ad79 | 88.0, 88.7 / 43.5, 43.5 / 160.4, 159.9 / 710.8, 721.5 | 40.5, 40.6 / 44.0, 44.0 / 79.9, 78.8 / 91.9, 90.1 |
 
-Dev profile (one run, 16 MiB plain): Linux a0a8998 libghostty-vt 14.8 / 4.6 / 16.3 / 103.1,
+Dev profile (one run, 16 MiB plain): Linux 5e3ad79 libghostty-vt 14.8 / 4.6 / 16.3 / 103.1,
 `alacritty_terminal` 3.3 / 3.4 / 6.2 / 7.0. Screen updates, final code, Linux arm64: libghostty-vt
 80×24 full 23.4 µs, one row 6.3 µs, 200×50 69.9 / 16.0 µs; `alacritty_terminal` 27.5 / 22.6 µs,
 115.6 / 105.4 µs. Memory per instance on Linux (VmRSS, 200 instances): libghostty-vt +13–14 KiB
@@ -391,7 +391,7 @@ the EC2 machines are slower per core, and round 4 added the parser follow (below
 root): instructions, not time, for vt_bench's timed part only (2 MiB of SGR-heavy lines,
 libghostty-vt, optimized package), grouped by component from the exclusive costs:
 
-| Component | 72b5ded | a0a8998 |
+| Component | de06cd5 | 5e3ad79 |
 |---|---|---|
 | Library: parsing and terminal (`vt_write`, SGR, print, style set) | 178 M | 165 M (35.5 %) |
 | Console: parser follow, round 4 (adapter erase scan; backend scrollback check, with the feed loop it is inlined into) | 203 M | 135 M (29 %) |

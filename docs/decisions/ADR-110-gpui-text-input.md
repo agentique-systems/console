@@ -1,6 +1,6 @@
 # ADR-110: Keep GPUI; close its text-input gaps with one small patch carried in `vendor/`
 
-Status: Recorded 2026-11-18 (D-10, spec §19.1), from Spike I (M0-22, merged 62bd19b); lead
+Status: Recorded 2026-11-18 (D-10, spec §19.1), from Spike I (M0-22, merged d613915); lead
 decision; the human amended §8.4 accordingly the same day (spec v2.1 change 11).
 Spec: §5.5, §8.1, §8.3–§8.5, §15.1, §19.2 Spike I
 Evidence: `docs/progress/spikes/I.md` (EC2 Windows Server 2025 desktop runs 20261118-174839-69c4,

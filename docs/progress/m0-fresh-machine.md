@@ -14,7 +14,7 @@ nothing else differs from the README.
 
 ## Run 4 (the clean run): every README step unmodified, all green
 
-Run at commit `cd302d7` (README as fixed in `70e88ea`). Wall time 42 minutes from the launch request (SSM online after 70 s, desktop after 86 s).
+Run at commit `fc5b918` (README as fixed in `7128275`). Wall time 42 minutes from the launch request (SSM online after 70 s, desktop after 86 s).
 
 | Step (README) | Time | Disk used | Downloaded |
 |---|---|---|---|
@@ -66,7 +66,7 @@ Run 1 (same machine type, steps resumed twice after faults of the check tool its
 5. The Clone section now says what was tested (Windows Server 2025, not yet Windows 10/11).
 
 Not README faults, found by the check: `hygiene::this_repository_passes_hygiene` failed on main
-because of `vendor/gpui_windows` (fixed on main by the lead in `e315e04` while this ran).
+because of `vendor/gpui_windows` (fixed on main by the lead in `be0a9c0` while this ran).
 
 ## Runs
 

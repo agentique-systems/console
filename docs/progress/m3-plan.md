@@ -58,7 +58,7 @@ The starting point is `lead-int6`: main plus M2-15 and M2-16, about to merge.
 - **Linux key events are thin.** They carry only GPUI's modifier booleans: no modifier side, physical key or shifted character (`console-ui/src/keys/native.rs`).
 - **fish does not run integrated.** `first_run::level_of` maps fish to Prompt level, but `console-kernel/src/bootstrap.rs` has no Prompt plan for fish on POSIX (`UnsupportedShell`). The Full kernel `scripts/kernel.fish` exists but was not adopted, because programs that fish starts inherit the kernel channel (K.md).
 - **The systemd path is untested.** `console-platform/src/spawn/unix.rs` already starts the daemon with `systemd-run --user --scope` and falls back to `setsid`. The builder's `runner` user has no systemd user manager, so that path has never run.
-- **Linux M-08 is unknown after M2-16.** The last measurement was 41–43 MB/s on c7g.4xlarge with stores in `/dev/shm` (run 20261121-183153-f081 at `42d8bad`). That commit does not contain M2-16's host changes; I checked: `cd1c433` is not an ancestor of it.
+- **Linux M-08 is unknown after M2-16.** The last measurement was 41–43 MB/s on c7g.4xlarge with stores in `/dev/shm` (run 20261121-183153-f081 at `4995e4a`). That commit does not contain M2-16's host changes; I checked: `fbf2a6c` is not an ancestor of it.
 - **Linux image gaps.** The image has zsh, fish, musl-tools, the musl targets and GPUI's build libraries. It has no nvim, python3, pwsh, display server, Mesa or AT-SPI. There is no linux-x64 image, although `remote run --os linux-x64` exists.
 
 ### WSL today
@@ -175,7 +175,7 @@ C-2.3 adds:
   - this matters most on arm64.
 - **Then Spike S:** 10,000 cells and 1,000,000 lines in one surface, and 20 surfaces × 100 MB, measuring M-06, M-08 and M-10 on both platforms.
 - **[added]** Day 0: the lead runs one Linux M-08 now (`xtask bench --os linux-arm64 --metric M-08`, about $0.3) to size the Linux gap.
-- **Day-0 result (lead, run 20261121-202401-c99a at b2f8fbb, c7g.4xlarge, scratch volume):** Linux end
+- **Day-0 result (lead, run 20261121-202401-c99a at ee62e7c, c7g.4xlarge, scratch volume):** Linux end
   to end **32.3 MB/s**. The pseudoterminal stage is the slowest (53.5 MB/s, against 169 on Windows),
   and the session host sends 221,698 messages of 1.3 KiB on average (Windows: ~8,800 of 31 KiB): it
   frames each small pty read alone. The engine alone runs at 87–101 MB/s and the store thread at

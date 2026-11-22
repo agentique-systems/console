@@ -546,8 +546,8 @@ directory.
 
 ## Linux round results
 
-**Linux arm64** (EC2 run `20261116-191403-22c4` at `8f533eb`, `nextest run -p console-kernel -p
-console-pty`, builder opt-in; repeated at `44acdb1`, run `20261116-193314-a98d`, same result): **269 of 269 pass**: 33 contract tests for each of bash, zsh,
+**Linux arm64** (EC2 run `20261116-191403-22c4` at `b7e2cf8`, `nextest run -p console-kernel -p
+console-pty`, builder opt-in; repeated at `626aaf1`, run `20261116-193314-a98d`, same result): **269 of 269 pass**: 33 contract tests for each of bash, zsh,
 fish and pwsh (each with real sessions; a test that does not apply to a shell prints `SKIP`),
 the fish injection probe, the unit tests, and the whole console-pty suite (with the corrected
 `c10_spawn_errors_are_typed`: a non-executable script is `AccessDenied`, as the error contract
@@ -575,7 +575,7 @@ reader run a line, only the key binding fed by the terminal's status answer ran 
 `execute` after `commandline -r`, and history recall (`history-search-backward`, `up-line`,
 with or without `history merge`), executed an empty line.
 
-**Dependents on Linux** (run `20261116-181604-cbc0` at `1746c07`): console-pty passed; consoled
+**Dependents on Linux** (run `20261116-181604-cbc0` at `bc0f3d2`): console-pty passed; consoled
 failed almost everywhere at start (console-platform refuses `/tmp/.tmp…` as "not a private
 directory of the current user", M0-11 is fixing it), console-mux `session_live` failed two tests
 (`a_forced_end_takes_the_shell_and_what_it_started`: "the output was read to its end";
@@ -584,8 +584,8 @@ failed `fish_interactive` and `zsh_interactive` (the old integration). None of t
 console-kernel; this WP changed no code they run (console-pty: an `unsafe fn` signature and
 documentation).
 
-**Windows Server 2025, in-box ConPTY** (EC2, standard user, runs at `2f3feb5`, `8f533eb`,
-`043a7dd`, `c8b147c`): the builder has no pinned ConPTY, so the suite ran through the in-box one
+**Windows Server 2025, in-box ConPTY** (EC2, standard user, runs at `7a1f194`, `b7e2cf8`,
+`90b72b5`, `77a6a98`): the builder has no pinned ConPTY, so the suite ran through the in-box one
 (`CK_CONPTY=inbox`), which ADR-015 calls degraded. With the full parallel run 945/969 and 938/970
 passed; with three threads, the two PowerShell instances failed 21 of 66 (Windows PowerShell 5.1:
 7, PowerShell 7: 14), every failure the same: the markers and the exit status arrive, the run's
@@ -662,16 +662,16 @@ output.** Further, on the builder:
 
 * **This PC (Windows 10, pinned ConPTY, Defender on), only the PowerShell contract tests**
   (`pwsh scripts/cargo-slot.ps1 nextest run -p console-kernel --test contract --test-threads 3
-  -E 'test(/^pwsh::/) | test(/^powershell::/)'` at `242cff2`, 20:55:39 to 20:56:10): **66 of 66
+  -E 'test(/^pwsh::/) | test(/^powershell::/)'` at `bfb1f03`, 20:55:39 to 20:56:10): **66 of 66
   pass** (PowerShell 7.5 and Windows PowerShell 5.1, 33 each). `Get-WinEvent -LogName
   Microsoft-Windows-PowerShell/Operational` afterwards: **no 4104 event of any level** since
   the start (before: 108 Warning events with the kernel text and 64 with the test's hashing
   command in the six hours up to 20:54). `Get-MpThreatDetection`: nothing (ten hours). Nothing
   of the run left running.
-* **Linux arm64** (EC2 run `20261116-200142-be97` at `7fbf5ab`, `nextest run -p console-kernel
+* **Linux arm64** (EC2 run `20261116-200142-be97` at `aac81c4`, `nextest run -p console-kernel
   -p console-pty`): **270 of 270 pass**, with the new tests (errexit, a hook replaying a saved
   `PROMPT_COMMAND`, empty text after a failure, `!!` with oh-my-zsh and with starship). The
-  run before it (at `242cff2`) found the second errexit cause (round 5, item 2). M-05 p50 /
+  run before it (at `bfb1f03`) found the second errexit cause (round 5, item 2). M-05 p50 /
   p95: bash 1.66 / 2.39 ms, zsh 0.29 / 0.35 ms, fish 3.2 / 3.3 ms, pwsh 0.74 / 3.8 ms.
 
 ## Round 6
@@ -694,7 +694,7 @@ output.** Further, on the builder:
    anywhere in the text, as PowerShell does) and asserts that each platform's text sets `$in`
    and `$out` exactly once (a mistyped section marker would leave a section in both texts).
 
-**Evidence:** Linux arm64, EC2 run `20261116-202400-1928` at `47bdab0`, `nextest run -p
+**Evidence:** Linux arm64, EC2 run `20261116-202400-1928` at `20e6b65`, `nextest run -p
 console-kernel -p console-pty`: **270 of 270 pass**. Unterminated here-document: bash runs it
 (exit 0, "here-document … delimited by end-of-file", the body, nothing of the kernel's); zsh
 exit 1 ("zsh: incomplete input"); pwsh exit 1 ("The string is missing the terminator: '@").

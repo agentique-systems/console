@@ -39,8 +39,8 @@ user runs, desktop sessions, fresh machines, guardrails, three security reviews)
 
 ## Gates on main at M0 exit
 
-- Linux arm64 (EC2): `cargo xtask ci` passed at 27b1c3d (2,176+ tests).
-- Windows (EC2 builder image): `cargo xtask ci` passed at 6bee5e0 (run 20261118-220658-c7c4),
+- Linux arm64 (EC2): `cargo xtask ci` passed at ad240b0 (2,176+ tests).
+- Windows (EC2 builder image): `cargo xtask ci` passed at 6a881c3 (run 20261118-220658-c7c4),
   after passing twice in M0-25 (2,355 tests).
 - Windows (fresh base image): `cargo xtask ci` passed (M0-24).
 

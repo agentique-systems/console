@@ -129,7 +129,7 @@ runs (`387ff16e`, `db40cea5`, `e6b1ffb7`) and in the full run. 132 of 132 sessio
 run (and 50 of 50 in each filtered run) ended with their processes proven gone; Defender
 listed no new detection (2, both of 2026-11-14).
 
-The documents of the four former failures are in this file's history (commit `76e0c91`) and,
+The documents of the four former failures are in this file's history (commit `b04c79f`) and,
 verbatim, in `integration-tests/src/spike/recorded.rs`.
 
 Measured on the way (pwsh 7.5.13 and Windows PowerShell 5.1, outside a terminal): after a call

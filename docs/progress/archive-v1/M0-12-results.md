@@ -45,7 +45,7 @@ metric.
 ## Results
 
 Machine: Microsoft Windows 10 Home (10.0.19045.6466), AMD Ryzen 5 5600X 6-Core Processor, 12 logical cores, 15.9 GiB RAM; rustc 1.97.1 (8bab26f4f 2026-07-14); profile release (opt-level 3, codegen-units 32); Defender real-time True; display 165 Hz; priority Normal.
-Measured commit: 3dcf8af59e, clean working tree. Total CPU load sampled before each of the two suites: run 1: 14 and 23 %, run 2: 21 and 62 %, run 3: 32 and 59 %.
+Measured commit: eb4c91e425, clean working tree. Total CPU load sampled before each of the two suites: run 1: 14 and 23 %, run 2: 21 and 62 %, run 3: 32 and 59 %.
 
 ### Endpoint round trips (single samples; 100,000 per repeat, connect 1,000 per repeat)
 
