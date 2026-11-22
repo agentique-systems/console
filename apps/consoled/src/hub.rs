@@ -1129,12 +1129,12 @@ impl Hub {
 
     /// The build this daemon runs from, for `HelloAck` and `daemon_status` (client 2.3).
     #[must_use]
-    pub fn build(&self) -> Option<&DaemonBuild> {
+    pub fn daemon_build(&self) -> Option<&DaemonBuild> {
         self.build.as_ref()
     }
 
     /// Names the build this daemon runs from (`None`: no build directory).
-    pub fn set_build(&mut self, build: Option<DaemonBuild>) {
+    pub fn set_daemon_build(&mut self, build: Option<DaemonBuild>) {
         self.build = build;
     }
 

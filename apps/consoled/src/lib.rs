@@ -498,7 +498,7 @@ fn serve_channel(
         let (mut hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
         hub.load_operations(operations);
         // Named in `HelloAck` and `daemon_status` (client 2.3, spec §6.8).
-        hub.set_build(build.as_ref().and_then(|held| {
+        hub.set_daemon_build(build.as_ref().and_then(|held| {
             let build = held.build();
             console_protocol::common::handshake::daemon_build(build.name(), build.installed())
         }));

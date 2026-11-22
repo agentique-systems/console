@@ -432,7 +432,7 @@ async fn profiles_are_detected_on_demand_and_the_build_is_reported() {
     let stored = fx.store.read(|store| store.profiles().unwrap().len()).await.unwrap();
     assert_eq!(stored, 2, "stored before the answer");
 
-    fx.hub.set_build(console_protocol::common::handshake::daemon_build("b-7", 1234));
+    fx.hub.set_daemon_build(console_protocol::common::handshake::daemon_build("b-7", 1234));
     let Answer::DaemonStatus(status) = fx.call(Request::DaemonStatus(pb::DaemonStatus {})).await
     else {
         panic!("a status")

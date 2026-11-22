@@ -404,7 +404,7 @@ pub async fn serve_connection<S>(
     let hub = Arc::clone(&slot.hub);
     let (limits, identity, build) = {
         let hub = lock(&hub);
-        (hub.limits().clone(), hub.identity().clone(), hub.build().cloned())
+        (hub.limits().clone(), hub.identity().clone(), hub.daemon_build().cloned())
     };
     let (read_half, write_half) = tokio::io::split(stream);
     let mut inbound = Inbound::new(read_half, codec());

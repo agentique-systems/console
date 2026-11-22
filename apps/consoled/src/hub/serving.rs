@@ -192,7 +192,9 @@ impl Hub {
 
     /// Queues the next stream messages of `conn` while its queue holds less than
     /// [`PUMP_BYTES`] and [`PUMP_FRAMES`] of them (`crate::serving`): clipboard messages whose
-    /// turn has come first (module `clipboard`), then the sync service's. Called after an
+    /// turn has come first (module `clipboard`), then workbench events (module `workbench`),
+    /// then the sync service's, then `kernel_session_removed` once the sync service has nothing
+    /// more; each through `client::stream_message_for` for the client's version. Called after an
     /// answer, after published changes, and when the client's writer made room (`crate::conn`).
     /// Only this, under the hub's lock, queues stream frames, so the room it saw is still there
     /// when it queues one, whatever replies arrive meanwhile (`crate::outlet`).
