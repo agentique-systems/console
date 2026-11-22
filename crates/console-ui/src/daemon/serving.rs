@@ -194,8 +194,8 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
                     | DaemonRequest::FetchText { .. } => match rich.try_send(request) {
                         Ok(()) => Ok(()),
                         Err(mpsc::TrySendError::Full(request)) => match no_room(request) {
-                            Some(event) if sink.send_blocking(Ok(event)).is_err() => break,
-                            _ => Ok(()),
+                            Some(event) => sink.send_blocking(Ok(event)).map_err(drop),
+                            None => Ok(()),
                         },
                         Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
                     },
