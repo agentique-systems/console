@@ -22,6 +22,21 @@
 //! installs the pinned ConPTY that a release package carries, spec §5.3.) Scenario G needs a
 //! bash kernel (M1-10) and is not run.
 //!
+//! The second test, `the_rich_output_on_a_desktop`, is Scenario J in the window
+//! (`tests/scenarios.ps1 -Scenario J`, spec §9.1–§9.5): `console show results.csv` in PowerShell
+//! is a table attached to that run, sorted by a click on a header and by the keyboard and copied
+//! as tab-separated text, its fallback text found by find; an image is decoded and shown; a
+//! broken image, an image over 50 megapixels, and an invalid payload are error items showing
+//! their fallback text while the window and the daemon go on; a CSV output offers its table
+//! view. Its screenshots are `j-1-table`, `j-2-sorted`, `j-3-error`, `j-4-rendered`:
+//!
+//! ```text
+//! xtask remote run --os windows --gpui --desktop --direct-nextest --prepare "xtask conpty" \
+//!     --wp M3-12 -- nextest run \
+//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled \
+//!     -p console-host --run-ignored only --no-capture the_rich_output_on_a_desktop
+//! ```
+//!
 //! The run uses a channel and a data directory of its own: a fresh install for Scenario A. The
 //! script starts `console.exe` through the desktop's shell, as a person does: a test process is
 //! inside a job object that forbids breakaway (the scheduled task's of a desktop run, and
@@ -34,12 +49,19 @@
 #[test]
 #[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
 fn the_notebook_window_on_a_desktop() {
-    real::run();
+    real::run("", "m1-08");
+}
+
+/// Scenario J in the window; ignored unless asked for, see the top of this file.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_rich_output_on_a_desktop() {
+    real::run("J", "m3-12");
 }
 
 #[cfg(not(windows))]
 mod real {
-    pub(super) fn run() {
+    pub(super) fn run(_scenario: &str, _results: &str) {
         eprintln!("SKIP: the desktop scenarios run on Windows (UI Automation) only");
     }
 }
@@ -67,7 +89,7 @@ mod real {
         }
     }
 
-    pub(super) fn run() {
+    pub(super) fn run(scenario: &str, results: &str) {
         let user = std::env::var("USERNAME").unwrap_or_default();
         assert!(
             user.eq_ignore_ascii_case(DESKTOP_USER),
@@ -87,7 +109,7 @@ mod real {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let data_dir = scratch.path().join("data");
         let repo = scratch.path().join("repo");
-        let out = results_dir(&console);
+        let out = results_dir(&console, results);
         std::fs::create_dir_all(out.join("logs")).expect("the results directory");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("scenarios.ps1");
         let daemon = StopDaemon(channel.clone());
@@ -104,6 +126,7 @@ mod real {
             .arg(&repo)
             .arg("-Out")
             .arg(&out)
+            .args(if scenario.is_empty() { Vec::new() } else { vec!["-Scenario", scenario] })
             .status();
         // Whatever happened, the daemon this run started is stopped.
         drop(daemon);
@@ -113,10 +136,10 @@ mod real {
         assert!(status.success(), "the scenarios failed: {status}");
     }
 
-    /// `target/criterion/m1-08`: where `remote run` collects JSON results from.
-    fn results_dir(console: &Path) -> PathBuf {
+    /// `target/criterion/<results>`: where `remote run` collects JSON results from.
+    fn results_dir(console: &Path, results: &str) -> PathBuf {
         let target = console.parent().and_then(Path::parent).expect("target/<profile>/console.exe");
-        target.join("criterion").join("m1-08")
+        target.join("criterion").join(results)
     }
 
     fn stop_daemon(channel: &Channel) {
