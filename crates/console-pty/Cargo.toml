@@ -40,6 +40,8 @@ path = "tests/fidelity/main.rs"
 
 [dependencies]
 console-domain.workspace = true
+# Protocol A-1 and the verified agent install of the WSL2 backend (`src/wsl*.rs`, ADR-116).
+console-wsl.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -51,6 +53,8 @@ windows = { workspace = true, features = [
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",
   "Win32_System_Pipes",
+  # `GetSystemDirectoryW`: where `wsl.exe` is (`src/wsl_launch.rs`).
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
 

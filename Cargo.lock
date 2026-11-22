@@ -1180,6 +1180,7 @@ version = "0.1.0"
 dependencies = [
  "console-domain",
  "console-terminal",
+ "console-wsl",
  "libc",
  "proptest",
  "rustix",
@@ -1296,6 +1297,20 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "console-wsl-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "console-domain",
+ "console-kernel",
+ "console-pty",
+ "console-wsl",
+ "rustix",
+ "subtle",
+ "tempfile",
 ]
 
 [[package]]

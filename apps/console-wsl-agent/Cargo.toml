@@ -1,0 +1,41 @@
+[package]
+name = "console-wsl-agent"
+description = "The WSL2 agent: a small static Linux binary that relays a real pseudoterminal and the kernel channel to its Windows session host over the standard streams of wsl.exe (spec §6.1, §6.10, D-12)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Pure Rust, no C code anywhere in the graph, so that `cargo xtask wsl-agent` links it statically
+# for both musl targets with `rust-lld` alone (spec §13.5, §14.2: "small, dependency-light").
+[[bin]]
+name = "console-wsl-agent"
+path = "src/main.rs"
+
+# Test fixture: a stand-in for `wsl.exe` (and a scripted agent) for the session host's WSL2
+# tests on machines without WSL2 (`apps/console-host/tests/wsl.rs`). Never shipped: packaging
+# copies binaries by name.
+[[bin]]
+name = "wsl-standin"
+path = "src/wsl_standin.rs"
+test = false
+doc = false
+
+[dependencies]
+console-domain.workspace = true
+console-wsl.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+console-pty.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+subtle.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+console-kernel.workspace = true
+console-pty.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

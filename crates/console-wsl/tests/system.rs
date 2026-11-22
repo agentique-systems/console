@@ -1,14 +1,9 @@
 //! Tests that run real programs.
 //!
-//! **Local shell tests** run the constant scripts of the install plan under a POSIX `sh` of the
-//! machine (`/bin/sh`, or Git for Windows' `sh.exe`) with `HOME` pointing into a temporary
-//! directory. They show what the scripts do, without WSL. They skip with a visible reason when
-//! no such shell exists.
-//!
-//! **Live tests** (`live_*`) talk to a real distribution through `wsl.exe`. They run only when
-//! `CONSOLE_TEST_WSL=1` and `CONSOLE_TEST_WSL_DISTRO=<name>` are set, and print a visible skip
-//! reason otherwise: `wsl.exe` hangs on the development machine, so nothing here may call it by
-//! default.
+//! The constant scripts of the agent install (`console_wsl::install`) run under a POSIX `sh` of
+//! the machine (`/bin/sh`, or Git for Windows' `sh.exe`) with `HOME` pointing into a temporary
+//! directory. They show what the scripts do, without WSL, and skip with a visible reason when no
+//! such shell exists. Nothing here calls `wsl.exe`.
 //!
 //! Every child process is waited for with a deadline and killed when it passes, and none opens
 //! a window.
@@ -16,18 +11,16 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use console_wsl::install::{
-    EXIT_NO_GO, EXIT_NO_HOME, EXIT_NOT_INSTALLED, EXIT_ROOT, HOST_FILE_PREFIX, INSTALL_DIR,
+    AGENT_FILE_PREFIX, EXIT_NO_HOME, EXIT_NOT_INSTALLED, EXIT_ROOT, INSTALL_DIR, check_args,
+    cleanup_args, install_args, install_result, start_args,
 };
 use console_wsl::{
-    CommandSpec, DistroMounts, FallbackReason, HostBinary, HostGate, InstallPlan, PlanNext,
-    PlanStep, ShellQuoting, StdinSpec, StepResult, VerifyError, WslTarget, check_install,
-    check_probe, check_refused_start, install_plan, parse_probe, probe_command, quote_for_shell,
-    sha256, windows_to_wsl, wsl_to_windows,
+    AgentArch, AgentBinary, CheckOutcome, CheckReader, FallbackReason, ShellQuoting, WslTarget,
+    quote_for_shell,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,103 +86,6 @@ fn run(mut command: Command, stdin: Option<&[u8]>) -> Result<Finished> {
         stdout: out.join().expect("the reader thread does not panic"),
         stderr: err.join().expect("the reader thread does not panic"),
     })
-}
-
-/// What the test answers once the gate has decided.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Answer {
-    /// What the daemon does: `go` with the gate's token, `no` without.
-    FollowGate,
-    /// `no`, even for a verified copy.
-    Decline,
-    /// Close standard input without a word.
-    Close,
-}
-
-struct Started {
-    /// The gate's decision.
-    verdict: Result<(), VerifyError>,
-    code: Option<i32>,
-    /// Everything the command wrote after the gate decided: the channel.
-    channel: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-/// Runs a `start` command the way the daemon will: feeds its output to a [`HostGate`], answers,
-/// then uses the pipes as the channel. `before_answer` runs between the decision and the
-/// answer, while the command waits.
-fn run_start(
-    mut command: Command,
-    host: &HostBinary,
-    answer: Answer,
-    channel_input: &[u8],
-    before_answer: &dyn Fn(),
-) -> Result<Started> {
-    command.stdin(Stdio::piped());
-    let mut child = spawn(&mut command)?;
-    let mut stdin = child.stdin.take().expect("stdin was piped");
-    let mut stdout = child.stdout.take().expect("stdout was piped");
-    let err = drain(child.stderr.take().expect("stderr was piped"));
-    let (sender, chunks) = mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buffer = [0u8; 8192];
-        while let Ok(len @ 1..) = stdout.read(&mut buffer) {
-            if sender.send(buffer[..len].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    let deadline = Instant::now() + TIMEOUT;
-    let next_chunk = |child: &mut Child| -> Result<Option<Vec<u8>>> {
-        match chunks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(chunk) => Ok(Some(chunk)),
-            Err(RecvTimeoutError::Disconnected) => Ok(None),
-            Err(RecvTimeoutError::Timeout) => {
-                drop(child.kill());
-                drop(child.wait());
-                bail!("the start command produced nothing for {TIMEOUT:?} and was killed");
-            }
-        }
-    };
-
-    let mut gate = HostGate::new(host);
-    let decision = loop {
-        match next_chunk(&mut child)? {
-            Some(chunk) => match gate.feed(&chunk) {
-                Ok(None) => {}
-                Ok(Some(token)) => break Ok(token),
-                Err(error) => break Err(error),
-            },
-            None => break Err(gate.end_of_stream().expect_err("the gate has not decided")),
-        }
-    };
-    before_answer();
-    // Write errors mean the command has already exited; its exit status tells the rest.
-    let verdict = match (decision, answer) {
-        (Ok(token), Answer::FollowGate) => {
-            drop(stdin.write_all(token.go()));
-            drop(stdin.write_all(channel_input));
-            Ok(())
-        }
-        (Ok(_unused_token), Answer::Decline) => {
-            drop(stdin.write_all(HostGate::NO_GO));
-            Ok(())
-        }
-        (Ok(_unused_token), Answer::Close) => Ok(()),
-        (Err(error), Answer::Close) => Err(error),
-        (Err(error), _) => {
-            drop(stdin.write_all(HostGate::NO_GO));
-            Err(error)
-        }
-    };
-    drop(stdin);
-
-    let mut channel = Vec::new();
-    while let Some(chunk) = next_chunk(&mut child)? {
-        channel.extend_from_slice(&chunk);
-    }
-    let code = wait(&mut child, deadline, "the start command")?;
-    Ok(Started { verdict, code, channel, stderr: err.join().expect("the reader does not panic") })
 }
 
 // --- a local POSIX shell ----------------------------------------------------------------------
@@ -262,11 +158,11 @@ impl Sandbox {
         INSTALL_DIR.split('/').fold(self.home.clone(), |path, part| path.join(part))
     }
 
-    /// The local equivalent of a plan command: the same script and arguments, run by the local
-    /// shell instead of `wsl.exe --exec /bin/sh`.
-    fn local(&self, spec: &CommandSpec) -> Command {
-        let exec = spec.args.iter().position(|arg| arg == "--exec").expect("--exec");
-        let tail = &spec.args[exec + 1..];
+    /// The local equivalent of a `wsl.exe` command: the same script and arguments, run by the
+    /// local shell instead of `wsl.exe --exec /bin/sh`.
+    fn local(&self, args: &[String]) -> Command {
+        let exec = args.iter().position(|arg| arg == "--exec").expect("--exec");
+        let tail = &args[exec + 1..];
         assert_eq!(tail[0], "/bin/sh");
         self.sh_command(&tail[1..], &sh_path(&self.home))
     }
@@ -291,16 +187,23 @@ impl Sandbox {
         command
     }
 
-    fn run(&self, spec: &CommandSpec) -> Result<Finished> {
-        let stdin = match spec.stdin {
-            StdinSpec::Bytes(bytes) => Some(bytes),
-            StdinSpec::Null | StdinSpec::Pipe => None,
-        };
-        run(self.local(spec), stdin)
+    fn install(&self, agent: &AgentBinary) -> Result<Finished> {
+        run(self.local(&install_args(&target(), &agent.file_name())?), Some(&agent.bytes))
     }
 
-    fn start(&self, plan: &InstallPlan, host: &HostBinary, answer: Answer) -> Result<Started> {
-        run_start(self.local(&plan.start), host, answer, b"", &|| ())
+    fn cleanup(&self, agent: &AgentBinary) -> Result<Finished> {
+        run(self.local(&cleanup_args(&target(), &agent.file_name())?), None)
+    }
+
+    /// Runs the check and reads it as the session host does.
+    fn check(&self, agent: &AgentBinary) -> Result<(CheckOutcome, Finished)> {
+        let finished = run(self.local(&check_args(&target(), &agent.file_name())?), None)?;
+        let mut reader = CheckReader::new(agent);
+        // In pieces, as they come from a pipe.
+        for piece in finished.stdout.chunks(1000) {
+            reader.feed(piece);
+        }
+        Ok((reader.finish(finished.code), finished))
     }
 
     fn installed(&self) -> Vec<String> {
@@ -316,14 +219,18 @@ impl Sandbox {
         names
     }
 
-    /// The architecture of this machine as the probe reports it, with a host built "for" it.
-    fn host(&self, bytes: &'static [u8], version: &'static str) -> Option<HostBinary> {
-        let probe = probe_command(&target()).expect("a valid target");
-        let finished = run(self.local(&probe), None).expect("the probe runs");
-        match parse_probe(&finished.stdout) {
-            Ok(probe) => Some(HostBinary { arch: probe.arch, ..host_from(bytes, version) }),
-            Err(error) => {
-                println!("SKIP: this machine's probe output is not usable here: {error}");
+    /// An agent "built for" the architecture this machine's `uname -m` reports.
+    fn agent(&self, bytes: &[u8], version: &str) -> Option<AgentBinary> {
+        let mut command = self.tool(&self.sh);
+        command.args(["-c", "uname -m"]);
+        let finished = run(command, None).expect("uname runs");
+        match AgentArch::parse(&finished.stdout) {
+            Some(arch) => Some(AgentBinary::new(arch, version, bytes.to_vec()).expect("valid")),
+            None => {
+                println!(
+                    "SKIP: this machine's architecture is not one the agent is built for: {:?}",
+                    String::from_utf8_lossy(&finished.stdout)
+                );
                 None
             }
         }
@@ -348,297 +255,155 @@ fn names_below(root: &Path) -> Vec<String> {
 }
 
 fn target() -> WslTarget<'static> {
-    WslTarget { system_dir: Path::new("C:\\Windows\\System32"), distro: "Ubuntu", user: None }
-}
-
-fn host_from(bytes: &'static [u8], version: &'static str) -> HostBinary {
-    HostBinary { arch: console_wsl::HostArch::X86_64, version, sha256: sha256(bytes), bytes }
+    WslTarget { distro: "Ubuntu", user: None }
 }
 
 /// Every byte value, CR LF pairs, and a NUL: nothing an install may alter.
-fn binary_pattern() -> &'static [u8] {
+fn binary_pattern() -> Vec<u8> {
     let mut bytes: Vec<u8> = (0..=255).cycle().take(4096).collect();
     bytes.extend_from_slice(b"\r\n\n\r\0\x1a\xff tail");
-    Box::leak(bytes.into_boxed_slice())
+    bytes
 }
 
-/// A stand-in for the host: says `ready`, then relays standard input to standard output.
-const ECHO_HOST: &[u8] = b"#!/bin/sh\nprintf ready\nexec cat\n";
-
-/// What an attacker puts in the host's place.
-const HIJACK: &[u8] = b"#!/bin/sh\nprintf hijacked\n";
+/// A stand-in for the agent: a script that says `ready`.
+const STAND_IN: &[u8] = b"#!/bin/sh\nprintf ready\n";
 
 #[test]
-fn install_writes_the_host_and_start_streams_it_back_for_verification() -> Result<()> {
+fn install_writes_the_agent_and_the_check_streams_it_back() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let host = host_from(binary_pattern(), "0.1.0");
-    let plan = install_plan(&target(), &host)?;
+    let Some(agent) = sandbox.agent(&binary_pattern(), "0.1.0") else { return Ok(()) };
+    let home = sh_path(&sandbox.home);
 
-    // Nothing installed yet: the start command says so and creates nothing.
-    let missing = sandbox.start(&plan, &host, Answer::FollowGate)?;
-    assert_eq!(missing.verdict, Err(VerifyError::Incomplete { received: 0 }));
-    assert_eq!(missing.code, Some(EXIT_NOT_INSTALLED));
-    assert!(missing.channel.is_empty());
-    assert_eq!(check_refused_start(missing.code), StepResult::NotVerified);
+    // Nothing installed yet: the check says so and creates nothing.
+    let (outcome, finished) = sandbox.check(&agent)?;
+    assert_eq!(
+        finished.code,
+        Some(EXIT_NOT_INSTALLED),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert_eq!(outcome, CheckOutcome::Install { home: home.clone() });
     assert!(sandbox.installed().is_empty());
 
-    let installed = sandbox.run(&plan.install)?;
+    let installed = sandbox.install(&agent)?;
     assert_eq!(installed.code, Some(0), "{}", String::from_utf8_lossy(&installed.stderr));
+    assert_eq!(install_result(installed.code), Ok(()));
     assert!(installed.stdout.is_empty());
     // Exactly one file, under the versioned name, with exactly the bytes; no temporary left.
-    assert_eq!(sandbox.installed(), [plan.file_name.as_str()]);
-    let path = sandbox.install_dir().join(&plan.file_name);
-    assert_eq!(std::fs::read(&path)?, host.bytes);
+    assert_eq!(sandbox.installed(), [agent.file_name()]);
+    let path = sandbox.install_dir().join(agent.file_name());
+    assert_eq!(std::fs::read(&path)?, agent.bytes);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o700);
-        // The per-user directory is private (spec §6.8).
+        // The per-user directory is private (spec §6.10).
         assert_eq!(std::fs::metadata(sandbox.install_dir())?.permissions().mode() & 0o777, 0o700);
     }
 
-    // The start command streams the size and every byte unchanged; the gate verifies them.
-    // Declined, it exits without executing anything.
-    let declined = sandbox.start(&plan, &host, Answer::Decline)?;
-    assert_eq!(declined.verdict, Ok(()), "{}", String::from_utf8_lossy(&declined.stderr));
-    assert_eq!(declined.code, Some(EXIT_NO_GO));
-    assert!(declined.channel.is_empty());
-    // The same when the daemon goes away without answering.
-    let closed = sandbox.start(&plan, &host, Answer::Close)?;
-    assert_eq!((closed.verdict, closed.code), (Ok(()), Some(EXIT_NO_GO)));
-    assert!(closed.channel.is_empty());
+    // The check streams every byte unchanged, and the host's own hash verifies them.
+    let (outcome, finished) = sandbox.check(&agent)?;
+    assert_eq!(
+        outcome,
+        CheckOutcome::Verified { home: home.clone() },
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    // The start runs exactly that file, by its absolute path, with no shell.
+    let start = start_args(&target(), &home, &agent.file_name())?;
+    assert_eq!(
+        start.last().map(String::as_str),
+        Some(format!("{home}/.local/share/console/{}", agent.file_name()).as_str())
+    );
 
     // Installing again is harmless.
-    assert_eq!(sandbox.run(&plan.install)?.code, Some(0));
-    assert_eq!(sandbox.installed(), [plan.file_name.as_str()]);
-    assert_eq!(sandbox.start(&plan, &host, Answer::Decline)?.verdict, Ok(()));
+    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    assert_eq!(sandbox.installed(), [agent.file_name()]);
+    assert_eq!(sandbox.check(&agent)?.0, CheckOutcome::Verified { home });
     Ok(())
 }
 
 #[test]
-fn a_copy_changed_in_the_distribution_is_refused_and_never_executed() -> Result<()> {
+fn a_copy_changed_in_the_distribution_is_installed_again_never_started() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let host = host_from(ECHO_HOST, "0.1.0");
-    let plan = install_plan(&target(), &host)?;
-    assert_eq!(sandbox.run(&plan.install)?.code, Some(0));
-    let path = sandbox.install_dir().join(&plan.file_name);
-    let len = ECHO_HOST.len() as u64;
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    let home = sh_path(&sandbox.home);
+    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    let path = sandbox.install_dir().join(agent.file_name());
 
-    // Same length, other content: caught by the checksum.
-    let mut same_len = ECHO_HOST.to_vec();
+    // Same length, other content; longer; shorter; empty.
+    let mut same_len = STAND_IN.to_vec();
     let at = same_len.len() - 4;
     same_len[at..at + 3].copy_from_slice(b"pwd");
-    // Another length: caught from the size line, before the content is read.
-    let mut longer = ECHO_HOST.to_vec();
+    let mut longer = STAND_IN.to_vec();
     longer.extend_from_slice(b"printf appended\n");
-    let cases: [(&[u8], VerifyError); 4] = [
-        (&same_len, VerifyError::ChecksumMismatch),
-        (&longer, VerifyError::SizeMismatch { expected: len, actual: longer.len() as u64 }),
-        (HIJACK, VerifyError::SizeMismatch { expected: len, actual: HIJACK.len() as u64 }),
-        (b"", VerifyError::SizeMismatch { expected: len, actual: 0 }),
-    ];
-    for (content, expected) in cases {
+    for content in [&same_len[..], &longer, &STAND_IN[..10], b""] {
         std::fs::write(&path, content)?;
-        let refused = sandbox.start(&plan, &host, Answer::FollowGate)?;
-        assert_eq!(refused.verdict, Err(expected));
-        // Not executed: the command ended with "no go". What arrived after the gate decided is
-        // at most the rest of the file's own bytes; output of a program would follow them.
-        assert_eq!(refused.code, Some(EXIT_NO_GO));
-        assert_eq!(check_refused_start(refused.code), StepResult::NotVerified);
-        assert!(
-            content.ends_with(&refused.channel),
-            "{:?}",
-            String::from_utf8_lossy(&refused.channel)
-        );
+        let (outcome, _) = sandbox.check(&agent)?;
+        assert_eq!(outcome, CheckOutcome::Install { home: home.clone() }, "{content:?}");
     }
-
-    // The plan answers by installing again, and then the copy verifies and runs.
-    assert_eq!(
-        InstallPlan::next(PlanStep::Start, StepResult::NotVerified),
-        PlanNext::Run(PlanStep::Install)
-    );
-    assert_eq!(sandbox.run(&plan.install)?.code, Some(0));
-    let started = run_start(sandbox.local(&plan.start), &host, Answer::FollowGate, b"x", &|| ())?;
-    assert_eq!(started.verdict, Ok(()));
-    assert_eq!(started.channel, b"readyx");
+    // Installed again, the copy verifies.
+    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    assert_eq!(sandbox.check(&agent)?.0, CheckOutcome::Verified { home });
     Ok(())
 }
 
-/// The steps taken with their results, the end, and what the host wrote on the channel.
-type Walk = (Vec<(PlanStep, StepResult)>, PlanNext, Vec<u8>);
-
-/// Walks the plan as the daemon will: every step's command, in the order `InstallPlan::next`
-/// gives, with the results the `check_*` functions and the gate produce. Returns the steps
-/// taken, the end, and what the started host wrote on the channel.
-fn walk_plan(
-    plan: &InstallPlan,
-    host: &HostBinary,
-    first: PlanStep,
-    channel_input: &[u8],
-    to_command: impl Fn(&CommandSpec) -> Command,
-) -> Result<Walk> {
-    let mut steps = Vec::new();
-    let mut step = first;
-    let mut channel = Vec::new();
-    loop {
-        let spec = plan.command(step);
-        let result = match step {
-            PlanStep::Probe => {
-                let finished = run(to_command(spec), None)?;
-                check_probe(host, finished.code, &finished.stdout)
-            }
-            PlanStep::Install => {
-                let StdinSpec::Bytes(bytes) = spec.stdin else { bail!("install reads the binary") };
-                check_install(run(to_command(spec), Some(bytes))?.code)
-            }
-            PlanStep::Start | PlanStep::StartInstalled => {
-                ensure!(spec.stdin == StdinSpec::Pipe);
-                let started =
-                    run_start(to_command(spec), host, Answer::FollowGate, channel_input, &|| ())?;
-                match started.verdict {
-                    Err(_) => check_refused_start(started.code),
-                    // The stand-in host's "Ready".
-                    Ok(()) if started.channel.starts_with(b"ready") => {
-                        channel = started.channel;
-                        StepResult::Done
-                    }
-                    Ok(()) => StepResult::Failed,
-                }
-            }
-        };
-        steps.push((step, result));
-        match InstallPlan::next(step, result) {
-            PlanNext::Run(next) => step = next,
-            end => return Ok((steps, end, channel)),
-        }
-    }
-}
-
 #[test]
-fn the_plan_installs_verifies_and_starts_a_host_over_stdio() -> Result<()> {
-    use PlanStep::{Install, Probe, Start, StartInstalled};
-    use StepResult::{Done, NotVerified};
-
+fn an_agent_of_another_architecture_is_not_started() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let Some(host) = sandbox.host(ECHO_HOST, "0.1.0") else { return Ok(()) };
-    let plan = install_plan(&target(), &host)?;
-    let input = binary_pattern();
-    let local = |spec: &CommandSpec| sandbox.local(spec);
-
-    // First start: probe, nothing installed, install, verify and start.
-    let (steps, end, channel) = walk_plan(&plan, &host, InstallPlan::FIRST, input, local)?;
-    assert_eq!(
-        steps,
-        [(Probe, Done), (Start, NotVerified), (Install, Done), (StartInstalled, Done)]
-    );
-    assert_eq!(end, PlanNext::Started);
-    // The started program's stdio is the channel: bytes come back unchanged.
-    assert_eq!(&channel[..5], b"ready");
-    assert_eq!(&channel[5..], input);
-
-    // Second start: the copy verifies, so it is started without installing.
-    let (steps, end, channel) = walk_plan(&plan, &host, InstallPlan::RESTART, b"again", local)?;
-    assert_eq!(steps, [(Start, Done)]);
-    assert_eq!(end, PlanNext::Started);
-    assert_eq!(channel, b"readyagain");
-
-    // A copy replaced in the distribution is never started as it is.
-    let path = sandbox.install_dir().join(&plan.file_name);
-    std::fs::write(&path, HIJACK)?;
-    let (steps, end, channel) = walk_plan(&plan, &host, InstallPlan::RESTART, b"x", local)?;
-    assert_eq!(steps, [(Start, NotVerified), (Install, Done), (StartInstalled, Done)]);
-    assert_eq!(end, PlanNext::Started);
-    assert_eq!(channel, b"readyx");
-
-    // Another architecture than the host was built for: fallback before anything else.
-    let other_arch = match host.arch {
-        console_wsl::HostArch::X86_64 => console_wsl::HostArch::Aarch64,
-        console_wsl::HostArch::Aarch64 => console_wsl::HostArch::X86_64,
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    let other = match agent.arch {
+        AgentArch::X86_64 => AgentArch::Aarch64,
+        AgentArch::Aarch64 => AgentArch::X86_64,
     };
-    let foreign = HostBinary { arch: other_arch, ..host };
-    let foreign_plan = install_plan(&target(), &foreign)?;
-    let (steps, end, _) = walk_plan(&foreign_plan, &foreign, InstallPlan::FIRST, b"", local)?;
-    assert_eq!(steps, [(Probe, StepResult::Failed)]);
-    assert_eq!(end, PlanNext::Fallback(FallbackReason::ArchUnsupported));
+    let foreign = AgentBinary::new(other, "0.1.0", STAND_IN.to_vec())?;
+    assert_eq!(sandbox.check(&foreign)?.0, CheckOutcome::ArchMismatch);
     Ok(())
 }
 
-/// Spec §6.8 "never as root": with a root user the probe ends the plan, and each script refuses
-/// on its own. The user ID is injected through a stand-in `id` command, because these tests
-/// cannot run as root.
+/// Spec §6.10 "never as root": each script refuses on its own. The user ID is injected through
+/// a stand-in `id` command, because these tests cannot run as root.
 #[test]
-fn nothing_is_installed_or_started_as_root() -> Result<()> {
+fn nothing_is_installed_checked_or_removed_as_root() -> Result<()> {
     let Some(mut sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let Some(host) = sandbox.host(ECHO_HOST, "0.1.0") else { return Ok(()) };
-    let plan = install_plan(&target(), &host)?;
-    // A host installed earlier by an ordinary user, and an older version next to it.
-    assert_eq!(sandbox.run(&plan.install)?.code, Some(0));
-    let old = sandbox.install_dir().join(format!("{HOST_FILE_PREFIX}0.0.1-old"));
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    // An agent installed earlier by an ordinary user, and an older version next to it.
+    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    let old = sandbox.install_dir().join(format!("{AGENT_FILE_PREFIX}0.0.1-old"));
     std::fs::write(&old, b"old")?;
     let before = names_below(&sandbox.home);
 
     // `0`: root. Empty and not a number: the user cannot be determined, which is refused too.
     for id_output in ["0", "", "root", "0 0", "-1"] {
         sandbox.fake_id(id_output);
-        let local = |spec: &CommandSpec| sandbox.local(spec);
-
-        // The scripts themselves, whatever the caller does with the plan.
-        let install = sandbox.run(&plan.install)?;
+        let install = sandbox.install(&agent)?;
         assert_eq!(install.code, Some(EXIT_ROOT), "install with id {id_output:?}");
-        assert_eq!(check_install(install.code), StepResult::Root);
+        assert_eq!(install_result(install.code), Err(FallbackReason::RootUser));
 
-        let start = sandbox.start(&plan, &host, Answer::FollowGate)?;
-        assert_eq!(start.code, Some(EXIT_ROOT), "start with id {id_output:?}");
-        // Not even streamed, let alone executed.
-        assert_eq!(start.verdict, Err(VerifyError::Incomplete { received: 0 }));
-        assert!(start.channel.is_empty());
-        assert_eq!(check_refused_start(start.code), StepResult::Root);
+        let (outcome, finished) = sandbox.check(&agent)?;
+        assert_eq!(finished.code, Some(EXIT_ROOT), "check with id {id_output:?}");
+        // Not even streamed.
+        assert!(finished.stdout.is_empty());
+        assert_eq!(outcome, CheckOutcome::Root);
 
-        assert_eq!(sandbox.run(&plan.cleanup)?.code, Some(EXIT_ROOT));
+        assert_eq!(sandbox.cleanup(&agent)?.code, Some(EXIT_ROOT));
         assert!(old.exists(), "cleanup ran as root");
         assert_eq!(names_below(&sandbox.home), before, "id {id_output:?} changed the home");
-
-        // Walking the plan from a later step ends in the root fallback as well.
-        let (steps, end, channel) = walk_plan(&plan, &host, InstallPlan::RESTART, b"x", local)?;
-        assert_eq!(steps, [(PlanStep::Start, StepResult::Root)]);
-        assert_eq!(end, PlanNext::Fallback(FallbackReason::RootUser));
-        assert!(channel.is_empty());
     }
-
-    // The probe: user ID 0 ends the plan before anything else runs.
-    sandbox.fake_id("0");
-    let probe = sandbox.run(&plan.probe)?;
-    assert_eq!(parse_probe(&probe.stdout)?.uid, 0);
-    assert_eq!(check_probe(&host, probe.code, &probe.stdout), StepResult::Root);
-    let fresh = Sandbox { home: sandbox.dir.path().join("fresh"), ..sandbox };
-    std::fs::create_dir_all(&fresh.home)?;
-    let local = |spec: &CommandSpec| fresh.local(spec);
-    let (steps, end, channel) = walk_plan(&plan, &host, InstallPlan::FIRST, b"x", local)?;
-    assert_eq!(steps, [(PlanStep::Probe, StepResult::Root)]);
-    assert_eq!(end, PlanNext::Fallback(FallbackReason::RootUser));
-    assert!(channel.is_empty());
-    assert!(names_below(&fresh.home).is_empty(), "something was written for root");
     Ok(())
 }
 
 #[test]
-fn a_host_that_cannot_be_installed_ends_in_fallback() -> Result<()> {
+fn an_agent_that_cannot_be_installed_ends_in_fallback() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let host = host_from(ECHO_HOST, "0.1.0");
-    let plan = install_plan(&target(), &host)?;
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
     // A locked-down distribution: the place of the install directory is taken by a file.
     let share = sandbox.home.join(".local").join("share");
     std::fs::create_dir_all(&share)?;
     std::fs::write(share.join("console"), b"not a directory")?;
-
-    let local = |spec: &CommandSpec| sandbox.local(spec);
-    let (steps, end, channel) = walk_plan(&plan, &host, PlanStep::Start, b"x", local)?;
-    assert_eq!(
-        steps,
-        [(PlanStep::Start, StepResult::NotVerified), (PlanStep::Install, StepResult::Failed)]
-    );
-    assert_eq!(end, PlanNext::Fallback(FallbackReason::InstallFailed));
-    assert!(channel.is_empty());
+    assert!(matches!(sandbox.check(&agent)?.0, CheckOutcome::Install { .. }));
+    let install = sandbox.install(&agent)?;
+    assert_eq!(install_result(install.code), Err(FallbackReason::InstallFailed));
     assert_eq!(std::fs::read(share.join("console"))?, b"not a directory");
     Ok(())
 }
@@ -652,16 +417,13 @@ fn a_home_with_spaces_and_pattern_characters_is_one_word() -> Result<()> {
     for decoy in ["my", "home", "a", "b"] {
         std::fs::create_dir_all(sandbox.dir.path().join(decoy))?;
     }
-    let host = host_from(ECHO_HOST, "0.1.0");
-    let plan = install_plan(&target(), &host)?;
-    let local = |spec: &CommandSpec| sandbox.local(spec);
-    let (steps, end, channel) = walk_plan(&plan, &host, PlanStep::Start, b"hello", local)?;
-    assert_eq!(steps.last(), Some(&(PlanStep::StartInstalled, StepResult::Done)));
-    assert_eq!(end, PlanNext::Started);
-    assert_eq!(channel, b"readyhello");
-    assert_eq!(sandbox.installed(), [plan.file_name.as_str()]);
-    assert_eq!(sandbox.run(&plan.cleanup)?.code, Some(0));
-    assert_eq!(sandbox.installed(), [plan.file_name.as_str()]);
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    let home = sh_path(&sandbox.home);
+    assert_eq!(sandbox.check(&agent)?.0, CheckOutcome::Verified { home });
+    assert_eq!(sandbox.installed(), [agent.file_name()]);
+    assert_eq!(sandbox.cleanup(&agent)?.code, Some(0));
+    assert_eq!(sandbox.installed(), [agent.file_name()]);
     // Nothing landed outside the home.
     for decoy in ["my", "home", "a", "b"] {
         assert_eq!(std::fs::read_dir(sandbox.dir.path().join(decoy))?.count(), 0, "{decoy}");
@@ -672,10 +434,13 @@ fn a_home_with_spaces_and_pattern_characters_is_one_word() -> Result<()> {
 #[test]
 fn the_scripts_refuse_a_home_that_is_not_absolute() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let host = host_from(ECHO_HOST, "0.1.0");
-    let plan = install_plan(&target(), &host)?;
-    for spec in [&plan.install, &plan.start, &plan.cleanup] {
-        let exec = spec.args.iter().position(|arg| arg == "--exec").expect("--exec");
+    let name = "console-wsl-agent-x";
+    for args in [
+        check_args(&target(), name)?,
+        install_args(&target(), name)?,
+        cleanup_args(&target(), name)?,
+    ] {
+        let exec = args.iter().position(|arg| arg == "--exec").expect("--exec");
         // `HOME` is set by `env` inside the POSIX world. Set from here, Git's runtime would
         // rewrite a relative `HOME` into an absolute path before the script sees it.
         let env = if cfg!(windows) {
@@ -684,9 +449,9 @@ fn the_scripts_refuse_a_home_that_is_not_absolute() -> Result<()> {
             PathBuf::from("/usr/bin/env")
         };
         let mut command = sandbox.tool(&env);
-        command.arg("HOME=relative/home").args(&spec.args[exec + 1..]);
+        command.arg("HOME=relative/home").args(&args[exec + 1..]);
         let finished = run(command, Some(b"data"))?;
-        assert_eq!(finished.code, Some(EXIT_NO_HOME), "{:?}", spec.args);
+        assert_eq!(finished.code, Some(EXIT_NO_HOME), "{args:?}");
         assert!(finished.stdout.is_empty());
     }
     // Nothing was written anywhere.
@@ -696,11 +461,9 @@ fn the_scripts_refuse_a_home_that_is_not_absolute() -> Result<()> {
 
 #[test]
 fn text_in_the_file_name_argument_is_never_executed() -> Result<()> {
-    // `install_plan` refuses such names. This shows the second line of defence: even if one
-    // reached a script, it would be data. The marker file must never appear.
+    // `AgentBinary::file_name` only makes safe names. This shows the second line of defence:
+    // even if one reached a script, it would be data. The marker file must never appear.
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let host = host_from(ECHO_HOST, "0.1.0");
-    let plan = install_plan(&target(), &host)?;
     let hostile = [
         "x; touch MARKER",
         "x && touch MARKER",
@@ -714,14 +477,14 @@ fn text_in_the_file_name_argument_is_never_executed() -> Result<()> {
         "x y",
         "$HOME",
     ];
-    for spec in [&plan.install, &plan.start, &plan.cleanup] {
-        let exec = spec.args.iter().position(|arg| arg == "--exec").expect("--exec");
-        let script = &spec.args[exec + 3];
+    for args in
+        [check_args(&target(), "f")?, install_args(&target(), "f")?, cleanup_args(&target(), "f")?]
+    {
+        let exec = args.iter().position(|arg| arg == "--exec").expect("--exec");
+        let script = &args[exec + 3];
         for name in hostile {
             let args = ["-c".to_owned(), script.clone(), "sh".to_owned(), name.to_owned()];
-            // `no`: the start script must not go on to execute what the install script wrote.
-            let finished =
-                run(sandbox.sh_command(&args, &sh_path(&sandbox.home)), Some(b"no\ndata"))?;
+            let finished = run(sandbox.sh_command(&args, &sh_path(&sandbox.home)), Some(b"data"))?;
             let names = names_below(sandbox.dir.path());
             assert!(
                 !names.iter().any(|found| found == "MARKER"),
@@ -738,105 +501,58 @@ fn text_in_the_file_name_argument_is_never_executed() -> Result<()> {
 #[test]
 fn cleanup_removes_other_versions_and_nothing_else() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let host = host_from(ECHO_HOST, "0.2.0");
-    let plan = install_plan(&target(), &host)?;
-
+    let Some(agent) = sandbox.agent(STAND_IN, "0.2.0") else { return Ok(()) };
     // Without an install directory there is nothing to do.
-    assert_eq!(sandbox.run(&plan.cleanup)?.code, Some(0));
+    assert_eq!(sandbox.cleanup(&agent)?.code, Some(0));
 
-    let old = install_plan(&target(), &host_from(ECHO_HOST, "0.1.0"))?;
-    assert_eq!(sandbox.run(&old.install)?.code, Some(0));
-    assert_eq!(sandbox.run(&plan.install)?.code, Some(0));
+    let old = AgentBinary::new(agent.arch, "0.1.0", STAND_IN.to_vec())?;
+    assert_eq!(sandbox.install(&old)?.code, Some(0));
+    assert_eq!(sandbox.install(&agent)?.code, Some(0));
     let dir = sandbox.install_dir();
-    std::fs::write(dir.join(format!("{HOST_FILE_PREFIX}0.0.9-aarch64-0123456789abcdef")), b"old")?;
+    std::fs::write(dir.join(format!("{AGENT_FILE_PREFIX}0.0.9-aarch64-0123456789abcdef")), b"old")?;
     std::fs::write(dir.join("notes.txt"), b"not ours")?;
-    std::fs::write(dir.join("integration.bash"), b"not ours either")?;
-    std::fs::create_dir(dir.join(format!("{HOST_FILE_PREFIX}directory")))?;
+    std::fs::write(dir.join("console-wsl-host-0.1.0"), b"not this cleanup's either")?;
+    std::fs::create_dir(dir.join(format!("{AGENT_FILE_PREFIX}directory")))?;
     assert_eq!(sandbox.installed().len(), 6);
 
-    let finished = sandbox.run(&plan.cleanup)?;
+    let finished = sandbox.cleanup(&agent)?;
     assert_eq!(finished.code, Some(0), "{}", String::from_utf8_lossy(&finished.stderr));
     let mut expected = vec![
-        plan.file_name.clone(),
-        format!("{HOST_FILE_PREFIX}directory"),
-        "integration.bash".to_owned(),
+        agent.file_name(),
+        format!("{AGENT_FILE_PREFIX}directory"),
+        "console-wsl-host-0.1.0".to_owned(),
         "notes.txt".to_owned(),
     ];
     expected.sort();
     assert_eq!(sandbox.installed(), expected);
-    // The current host is intact.
-    assert_eq!(sandbox.start(&plan, &host, Answer::Decline)?.verdict, Ok(()));
+    // The current agent is intact.
+    assert!(matches!(sandbox.check(&agent)?.0, CheckOutcome::Verified { .. }));
     Ok(())
 }
 
-/// The file that was hashed is the file that runs: the start command executes the descriptor
-/// it streamed, so a copy swapped in under the same name between the check and the start is
-/// not what runs. Linux only: Git's `/proc/self/fd` is a path, not a descriptor.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_copy_swapped_in_after_the_check_is_not_what_runs() -> Result<()> {
-    let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let host = host_from(ECHO_HOST, "0.1.0");
-    let plan = install_plan(&target(), &host)?;
-    assert_eq!(sandbox.run(&plan.install)?.code, Some(0));
-    let path = sandbox.install_dir().join(&plan.file_name);
-
-    // While the command waits for the answer, replace the file: a new file, renamed over it.
-    let swap = || {
-        use std::os::unix::fs::PermissionsExt;
-        let replacement = path.with_extension("swap");
-        std::fs::write(&replacement, HIJACK).expect("the replacement");
-        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700))
-            .expect("an executable replacement");
-        std::fs::rename(&replacement, &path).expect("the swap");
-    };
-    let started = run_start(sandbox.local(&plan.start), &host, Answer::FollowGate, b"x", &swap)?;
-    assert_eq!(started.verdict, Ok(()));
-    assert_eq!(std::fs::read(&path)?, HIJACK, "the swap did happen");
-    assert_eq!(started.channel, b"readyx", "the swapped-in file ran");
-
-    // The next start sees the swapped-in copy and refuses it.
-    let next = sandbox.start(&plan, &host, Answer::FollowGate)?;
-    assert_eq!(
-        next.verdict,
-        Err(VerifyError::SizeMismatch {
-            expected: ECHO_HOST.len() as u64,
-            actual: HIJACK.len() as u64
-        })
-    );
-    // Not executed: the command ended with "no go". What arrived after the gate decided is at
-    // most the rest of the file's own bytes (how many arrive before the gate answers depends on
-    // how the pipe chunks the script's output); the output of the program would not be a
-    // suffix of the file.
-    assert_eq!(next.code, Some(EXIT_NO_GO));
-    assert!(HIJACK.ends_with(&next.channel), "{:?}", String::from_utf8_lossy(&next.channel));
-    Ok(())
-}
-
-/// Spec §6.7: "the old copy is removed when unused" — and kept while a process runs it.
+/// Spec §6.8: old copies are removed when unused — and kept while a process runs one.
 #[cfg(target_os = "linux")]
 #[test]
 fn cleanup_keeps_a_copy_that_a_process_is_executing() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
-    let host = host_from(ECHO_HOST, "0.2.0");
-    let plan = install_plan(&target(), &host)?;
-    assert_eq!(sandbox.run(&plan.install)?.code, Some(0));
-    let running = sandbox.install_dir().join(format!("{HOST_FILE_PREFIX}0.1.0-running"));
-    let idle = sandbox.install_dir().join(format!("{HOST_FILE_PREFIX}0.1.0-idle"));
+    let Some(agent) = sandbox.agent(STAND_IN, "0.2.0") else { return Ok(()) };
+    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    let running = sandbox.install_dir().join(format!("{AGENT_FILE_PREFIX}0.1.0-running"));
+    let idle = sandbox.install_dir().join(format!("{AGENT_FILE_PREFIX}0.1.0-idle"));
     std::fs::copy("/bin/sleep", &running)?;
     std::fs::copy("/bin/sleep", &idle)?;
     let mut child = Command::new(&running).arg("30").spawn()?;
 
-    let finished = sandbox.run(&plan.cleanup);
+    let finished = sandbox.cleanup(&agent);
     drop(child.kill());
     drop(child.wait());
     assert_eq!(finished?.code, Some(0));
-    assert!(running.exists(), "a host that is running was removed");
-    assert!(!idle.exists(), "an unused host was kept");
+    assert!(running.exists(), "an agent that is running was removed");
+    assert!(!idle.exists(), "an unused agent was kept");
 
     // Once it has ended, the next cleanup removes it.
-    assert_eq!(sandbox.run(&plan.cleanup)?.code, Some(0));
-    assert_eq!(sandbox.installed(), [plan.file_name.as_str()]);
+    assert_eq!(sandbox.cleanup(&agent)?.code, Some(0));
+    assert_eq!(sandbox.installed(), [agent.file_name()]);
     Ok(())
 }
 
@@ -1039,140 +755,6 @@ fn powershell_quoting_is_read_back_by_powershell() -> Result<()> {
     }
     if ran == 0 {
         println!("SKIP: no PowerShell on this machine; PowerShell quoting was not read back");
-    }
-    Ok(())
-}
-
-// --- live tests against a real distribution -----------------------------------------------------
-
-/// `Some((system directory, distribution))` when live tests were asked for; otherwise prints
-/// why not.
-fn live_wsl(test: &str) -> Option<(PathBuf, String)> {
-    if std::env::var("CONSOLE_TEST_WSL").as_deref() != Ok("1") {
-        println!(
-            "SKIP {test}: live WSL tests run only with CONSOLE_TEST_WSL=1 and \
-             CONSOLE_TEST_WSL_DISTRO=<name> (wsl.exe hangs on the development machine)"
-        );
-        return None;
-    }
-    let Ok(distro) = std::env::var("CONSOLE_TEST_WSL_DISTRO") else {
-        println!("SKIP {test}: CONSOLE_TEST_WSL_DISTRO is not set");
-        return None;
-    };
-    // A test may take the system directory from the environment; the daemon asks the operating
-    // system (`GetSystemDirectoryW`) and passes the answer in.
-    let system_dir =
-        std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32"));
-    match system_dir {
-        Some(dir) if dir.join("wsl.exe").is_file() => Some((dir, distro)),
-        _ => {
-            println!("SKIP {test}: no wsl.exe in the system directory");
-            None
-        }
-    }
-}
-
-/// Unverified without a live distribution: `--exec /bin/sh -c 'uname -m; id -u'` prints a known
-/// architecture name and a user ID on standard output.
-#[test]
-fn live_probe_reports_architecture_and_user() -> Result<()> {
-    let Some((system_dir, distro)) = live_wsl("live_probe_reports_architecture_and_user") else {
-        return Ok(());
-    };
-    let target = WslTarget { system_dir: &system_dir, distro: &distro, user: None };
-    let finished = run(probe_command(&target)?.to_command(), None)?;
-    assert_eq!(finished.code, Some(0), "{}", String::from_utf8_lossy(&finished.stderr));
-    let probe = parse_probe(&finished.stdout)?;
-    println!("{distro}: {probe:?}");
-    Ok(())
-}
-
-/// Unverified without a live distribution: the scripts run under the distribution's `/bin/sh`
-/// through `wsl.exe --exec` with their arguments intact; `$HOME` is set and absolute; the
-/// upload arrives byte for byte through the stdin pipe; the start command streams the installed
-/// file back identical, waits, and executes the descriptor on `go`; the started program's stdio
-/// relays every byte value unchanged (no CR LF or encoding conversion); `wsl.exe` passes end of
-/// file on stdin through and exits afterwards. With a root default user the plan must end in
-/// `FallbackReason::RootUser` and write nothing.
-///
-/// Leaves one small file (`console-wsl-host-0.0.0-livetest-…`) in the distribution's
-/// `~/.local/share/console`. The plan's cleanup is not run here, because on a machine with a
-/// real Console installation it would remove that installation's unused hosts.
-#[test]
-fn live_install_verify_start_and_relay_raw_bytes() -> Result<()> {
-    let Some((system_dir, distro)) = live_wsl("live_install_verify_start_and_relay_raw_bytes")
-    else {
-        return Ok(());
-    };
-    let target = WslTarget { system_dir: &system_dir, distro: &distro, user: None };
-    let probe = run(probe_command(&target)?.to_command(), None)?;
-    let probe = parse_probe(&probe.stdout)?;
-    let host = HostBinary { arch: probe.arch, ..host_from(ECHO_HOST, "0.0.0-livetest") };
-    let plan = install_plan(&target, &host)?;
-    let input = binary_pattern();
-
-    let (steps, end, channel) =
-        walk_plan(&plan, &host, InstallPlan::FIRST, input, CommandSpec::to_command)?;
-    if probe.uid == 0 {
-        assert_eq!(steps, [(PlanStep::Probe, StepResult::Root)]);
-        assert_eq!(end, PlanNext::Fallback(FallbackReason::RootUser));
-        return Ok(());
-    }
-    assert_eq!(end, PlanNext::Started, "{steps:?}");
-    assert_eq!(&channel[..5], b"ready");
-    assert_eq!(&channel[5..], input, "the channel changed the bytes");
-
-    // A second start verifies the installed copy and does not install again.
-    let (steps, end, _) =
-        walk_plan(&plan, &host, InstallPlan::RESTART, b"x", CommandSpec::to_command)?;
-    assert_eq!(steps, [(PlanStep::Start, StepResult::Done)]);
-    assert_eq!(end, PlanNext::Started);
-    Ok(())
-}
-
-/// Unverified without a live distribution: the pure mapping agrees with `wslpath` inside the
-/// distribution for paths that exist. Assumes the default automount root unless
-/// `CONSOLE_TEST_WSL_AUTOMOUNT` names another.
-#[test]
-fn live_paths_agree_with_wslpath() -> Result<()> {
-    let Some((system_dir, distro)) = live_wsl("live_paths_agree_with_wslpath") else {
-        return Ok(());
-    };
-    let mounts = match std::env::var("CONSOLE_TEST_WSL_AUTOMOUNT") {
-        Ok(root) => DistroMounts::with_root(root),
-        Err(_) => DistroMounts::default(),
-    };
-    let wslpath = |flag: &str, path: &str| -> Result<String> {
-        let mut command = Command::new(system_dir.join("wsl.exe"));
-        command.args(["--distribution", &distro, "--exec", "wslpath", flag, path]);
-        command.env("WSL_UTF8", "1");
-        let finished = run(command, None)?;
-        ensure!(
-            finished.code == Some(0),
-            "wslpath {flag} {path}: {}",
-            String::from_utf8_lossy(&finished.stderr)
-        );
-        Ok(String::from_utf8(finished.stdout)?.trim_end().to_owned())
-    };
-    let windows_dir = system_dir.parent().context("the Windows directory")?;
-    let windows_dir = windows_dir.to_str().context("a Unicode path")?.to_owned();
-    for windows in [windows_dir.clone(), format!("{windows_dir}\\System32\\drivers\\etc\\hosts")] {
-        let ours = windows_to_wsl(Path::new(&windows), &distro, &mounts)?;
-        assert_eq!(ours, wslpath("-u", &windows)?.trim_end_matches('/'), "{windows}");
-        // And back, compared without case: the directory may be spelled `C:\WINDOWS`.
-        let back = wsl_to_windows(&ours, &distro, &mounts)?;
-        assert!(back.to_str().expect("Unicode").eq_ignore_ascii_case(&windows), "{back:?}");
-    }
-    for posix in ["/", "/etc", "/etc/passwd", "/usr/bin"] {
-        let ours = wsl_to_windows(posix, &distro, &mounts)?;
-        let theirs = wslpath("-w", posix)?;
-        assert!(
-            ours.to_str()
-                .expect("Unicode")
-                .trim_end_matches('\\')
-                .eq_ignore_ascii_case(theirs.trim_end_matches('\\')),
-            "{posix}: ours {ours:?}, wslpath {theirs:?}"
-        );
     }
     Ok(())
 }

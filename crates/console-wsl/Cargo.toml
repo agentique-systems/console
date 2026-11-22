@@ -1,6 +1,6 @@
 [package]
 name = "console-wsl"
-description = "Daemon side of WSL2 sessions: distribution discovery, path translation, session-host channel and install plan (spec §6.8, §11.3)."
+description = "WSL2 kernel sessions: protocol A-1 between session host and agent, the verified agent install, path translation (spec §6.10, §13.4)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
