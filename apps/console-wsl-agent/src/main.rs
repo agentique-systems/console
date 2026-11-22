@@ -41,6 +41,7 @@ fn main() {
 /// builds on every platform (spec §13.1 rule 3).
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("console-wsl-agent runs inside a WSL2 distribution (a Linux build)");
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "console-wsl-agent runs inside a WSL2 distribution");
     std::process::exit(2);
 }

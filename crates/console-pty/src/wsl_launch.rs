@@ -2,17 +2,17 @@
 //!
 //! [`start_agent`] runs, through `wsl.exe` ([`WslLauncher`]):
 //!
-//! 1. the **check** (`--exec /bin/sh -c <constant script>`), whose output the host hashes
-//!    itself ([`CheckReader`]);
-//! 2. if the copy is missing or not byte for byte the agent: the **install** (the binary on
-//!    standard input), then the check again;
-//! 3. the **start**: `wsl.exe --distribution <name> --exec <agent path>` with A-1 on its
-//!    standard streams ([`Agent::start`]);
-//! 4. after an install, the **cleanup** of older copies, on a thread of its own.
+//! 1. the **start** (`--exec /bin/sh -c <constant script>`), which streams the installed copy;
+//!    the host hashes it itself and answers `go` only for a byte-exact copy, which then runs
+//!    through the descriptor it was read from and speaks A-1 ([`Agent::start_verified`]);
+//! 2. if the copy is missing or not the agent: the **install** (the binary on standard input;
+//!    refused for a directory that is not private), then the start again;
+//! 3. after an install, the **cleanup** of older copies, on a thread of its own.
 //!
-//! Every step is bounded in time and in the output it reads. Anything that keeps a verified
-//! agent from running is a [`FallbackReason`]: the session then runs `wsl.exe` itself under
-//! ConPTY (spec §6.10 "Fallback"; `console_wsl::install::fallback_args`).
+//! Every step is bounded in time and in the output it reads, and [`Cancel`] ends the step in
+//! progress. Anything that keeps a verified agent from running is a [`FallbackReason`]: the
+//! session then runs `wsl.exe` itself under ConPTY (spec §6.10 "Fallback";
+//! `console_wsl::install::fallback_args`).
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -20,22 +20,22 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use console_wsl::install::{
-    MAX_HOME, agent_path, check_args, cleanup_args, install_args, install_result, start_args,
-};
-use console_wsl::{AgentBinary, CheckOutcome, CheckReader, FallbackReason, WslTarget};
+use console_wsl::install::{cleanup_args, install_args, install_result, start_args};
+use console_wsl::protocol::Refusal;
+use console_wsl::{AgentBinary, CheckOutcome, FallbackReason, WslTarget};
 
-use super::{Agent, AgentCommand, WslError, no_window};
+use super::{Agent, AgentCommand, Cancel, StartError, WslError, no_window};
 use crate::PtyError;
 
 /// How long each step may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
-    /// The check: the first command may start the distribution's VM, which takes seconds.
+    /// The start's verification: the first command may start the distribution's VM, which
+    /// takes seconds.
     pub check: Duration,
     /// The install.
     pub install: Duration,
-    /// The agent's hello.
+    /// The agent's hello after `go`.
     pub hello: Duration,
 }
 
@@ -47,6 +47,15 @@ impl Default for Timeouts {
             hello: Duration::from_secs(30),
         }
     }
+}
+
+/// Why [`start_agent`] gave no agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchError {
+    /// The agent cannot be used: the session falls back.
+    Fallback(FallbackReason),
+    /// The start was cancelled: nothing is started at all.
+    Cancelled,
 }
 
 /// The program that runs commands in a distribution, and its environment.
@@ -122,21 +131,15 @@ fn system_wsl_exe() -> Result<PathBuf, PtyError> {
     Err(PtyError::BackendUnavailable("WSL2 kernels run on a Windows host".into()))
 }
 
-/// A finished command: its exit status (`None`: killed at its deadline) and what it wrote.
-struct Ran {
-    code: Option<i32>,
-}
-
-/// Runs `command`, writes `stdin` to it, feeds its output to `output` until that returns
-/// `false` or `limit` bytes were read (then the pipe is closed, and a command that goes on
-/// writing ends), and kills it at `timeout`.
+/// Runs `command`, writes `stdin` to it, reads and drops its output (keeping the beginning of
+/// its standard error for the log), and kills it at `timeout` or when `cancel` is cancelled:
+/// its exit code, `None` when killed.
 fn run(
     mut command: Command,
     stdin: Option<Vec<u8>>,
-    limit: u64,
     timeout: Duration,
-    mut output: impl FnMut(&[u8]) -> bool + Send,
-) -> std::io::Result<Ran> {
+    cancel: &Cancel,
+) -> std::io::Result<Option<i32>> {
     let deadline = Instant::now() + timeout;
     let mut child = command.spawn()?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
@@ -145,72 +148,41 @@ fn run(
             .name("wsl-stdin".into())
             .spawn(move || drop(pipe.write_all(&bytes)))?;
     }
-    if let Some(stderr) = child.stderr.take() {
-        std::thread::Builder::new().name("wsl-stderr".into()).spawn(move || {
+    for (pipe, log) in [
+        (child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>), false),
+        (child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>), true),
+    ] {
+        let Some(mut pipe) = pipe else { continue };
+        std::thread::Builder::new().name("wsl-output".into()).spawn(move || {
             let mut kept = Vec::new();
-            let _ = stderr.take(4096).read_to_end(&mut kept);
+            let mut buffer = [0u8; 4096];
+            while let Ok(read @ 1..) = pipe.read(&mut buffer) {
+                if log && kept.len() < 4096 {
+                    kept.extend_from_slice(&buffer[..read.min(4096 - kept.len())]);
+                }
+            }
             if !kept.is_empty() {
                 tracing::debug!(stderr = %String::from_utf8_lossy(&kept), "wsl.exe standard error");
             }
         })?;
     }
-    let stdout = child.stdout.take();
-    let code = std::thread::scope(|scope| {
-        let reader = stdout.map(|stdout| {
-            scope.spawn(|| {
-                let mut stdout = stdout.take(limit);
-                let mut buffer = vec![0u8; 64 * 1024];
-                while let Ok(read @ 1..) = stdout.read(&mut buffer) {
-                    if !output(&buffer[..read]) {
-                        break;
-                    }
-                }
-            })
-        });
-        let code = wait(&mut child, deadline);
-        if let Some(reader) = reader {
-            let _ = reader.join();
-        }
-        code
-    });
-    Ok(Ran { code })
+    Ok(wait(&mut child, deadline, cancel))
 }
 
-/// Waits for `child` until `deadline`, then kills it: its exit code, `None` when killed.
-fn wait(child: &mut Child, deadline: Instant) -> Option<i32> {
+/// Waits for `child` until `deadline` or a cancel, then kills it: its exit code, `None` when
+/// killed.
+fn wait(child: &mut Child, deadline: Instant, cancel: &Cancel) -> Option<i32> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.code(),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline && !cancel.is_cancelled() => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
-        }
-    }
-}
-
-/// Runs the check of `agent` and decides.
-fn check(
-    launcher: &WslLauncher,
-    target: &WslTarget<'_>,
-    agent: &AgentBinary,
-    timeout: Duration,
-) -> CheckOutcome {
-    let Ok(args) = check_args(target, &agent.file_name()) else { return CheckOutcome::Failed };
-    let mut reader = CheckReader::new(agent);
-    // The header lines, the size line, the file, and one byte more to see trailing data.
-    let limit = (agent.bytes.len() + 2 * MAX_HOME + 256) as u64;
-    let feed = |bytes: &[u8]| {
-        reader.feed(bytes);
-        reader.wants_more()
-    };
-    match run(launcher.command(&args, false), None, limit, timeout, feed) {
-        Ok(ran) => reader.finish(ran.code),
-        Err(error) => {
-            tracing::info!(%error, "wsl.exe could not be started");
-            CheckOutcome::Failed
         }
     }
 }
@@ -221,13 +193,16 @@ fn install(
     target: &WslTarget<'_>,
     agent: &AgentBinary,
     timeout: Duration,
-) -> Result<(), FallbackReason> {
-    let args =
-        install_args(target, &agent.file_name()).map_err(|_| FallbackReason::InstallFailed)?;
-    let ran =
-        run(launcher.command(&args, true), Some(agent.bytes.clone()), 4096, timeout, |_| true)
-            .map_err(|_| FallbackReason::InstallFailed)?;
-    install_result(ran.code)
+    cancel: &Cancel,
+) -> Result<(), LaunchError> {
+    let args = install_args(target, &agent.file_name())
+        .map_err(|_| LaunchError::Fallback(FallbackReason::InstallFailed))?;
+    let code = run(launcher.command(&args, true), Some(agent.bytes.clone()), timeout, cancel)
+        .map_err(|_| LaunchError::Fallback(FallbackReason::InstallFailed))?;
+    if cancel.is_cancelled() {
+        return Err(LaunchError::Cancelled);
+    }
+    install_result(code).map_err(LaunchError::Fallback)
 }
 
 /// Removes older copies of the agent, on a thread of its own; its failure is harmless.
@@ -235,56 +210,61 @@ fn clean_up(launcher: &WslLauncher, target: &WslTarget<'_>, agent: &AgentBinary)
     let Ok(args) = cleanup_args(target, &agent.file_name()) else { return };
     let command = launcher.command(&args, false);
     let started = std::thread::Builder::new().name("wsl-cleanup".into()).spawn(move || {
-        let _ = run(command, None, 4096, Duration::from_secs(30), |_| true);
+        let _ = run(command, None, Duration::from_secs(30), &Cancel::new());
     });
     if let Err(error) = started {
         tracing::debug!(%error, "no thread for the cleanup of older agents");
     }
 }
 
-/// Checks, installs if needed, and starts the agent `agent` in `target` (module
-/// documentation): a running agent that said hello, or why the session falls back.
+/// Starts the verified agent `agent` in `target`, installing it first if needed (module
+/// documentation): a running agent that said hello, or why the session falls back, or that it
+/// was cancelled.
 pub fn start_agent(
     launcher: &WslLauncher,
     target: &WslTarget<'_>,
     agent: &AgentBinary,
     timeouts: Timeouts,
-) -> Result<Agent, FallbackReason> {
+    cancel: &Cancel,
+) -> Result<Agent, LaunchError> {
+    let args = start_args(target, &agent.file_name())
+        .map_err(|_| LaunchError::Fallback(FallbackReason::CheckFailed))?;
+    let command = launcher.agent_command(&args);
     let mut installed = false;
-    let home = loop {
-        match check(launcher, target, agent, timeouts.check) {
-            CheckOutcome::Verified { home } => break home,
-            CheckOutcome::Install { .. } if !installed => {
-                install(launcher, target, agent, timeouts.install)?;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LaunchError::Cancelled);
+        }
+        let started =
+            Agent::start_verified(&command, agent, timeouts.check, timeouts.hello, cancel);
+        let reason = match started {
+            Ok(started) => {
+                if installed {
+                    clean_up(launcher, target, agent);
+                }
+                return Ok(started);
+            }
+            Err(_) if cancel.is_cancelled() => return Err(LaunchError::Cancelled),
+            Err(StartError::NotVerified(CheckOutcome::Install { .. })) if !installed => {
+                install(launcher, target, agent, timeouts.install, cancel)?;
                 installed = true;
+                continue;
             }
-            CheckOutcome::Install { .. } => return Err(FallbackReason::ChecksumMismatch),
-            CheckOutcome::Root => return Err(FallbackReason::RootUser),
-            CheckOutcome::ArchMismatch => return Err(FallbackReason::ArchUnsupported),
-            CheckOutcome::Failed => return Err(FallbackReason::CheckFailed),
-        }
-    };
-    // Between the check and the start the file is not locked (ADR-116).
-    let args =
-        start_args(target, &home, &agent.file_name()).map_err(|_| FallbackReason::CheckFailed)?;
-    tracing::debug!(
-        agent = %agent_path(&home, &agent.file_name()),
-        installed,
-        "starting the verified agent"
-    );
-    match Agent::start(&launcher.agent_command(&args), timeouts.hello) {
-        Ok(started) => {
-            if installed {
-                clean_up(launcher, target, agent);
+            Err(StartError::NotVerified(outcome)) => match outcome {
+                CheckOutcome::Install { .. } => FallbackReason::ChecksumMismatch,
+                CheckOutcome::Root => FallbackReason::RootUser,
+                CheckOutcome::ArchMismatch => FallbackReason::ArchUnsupported,
+                CheckOutcome::Failed | CheckOutcome::Verified { .. } => FallbackReason::CheckFailed,
+            },
+            Err(StartError::Agent(WslError::Cancelled)) => return Err(LaunchError::Cancelled),
+            Err(StartError::Agent(
+                WslError::Refused(Refusal::Root) | WslError::WrongUser { found: 0, .. },
+            )) => FallbackReason::RootUser,
+            Err(StartError::Agent(error)) => {
+                tracing::warn!(%error, "the verified agent did not start");
+                FallbackReason::LaunchFailed
             }
-            Ok(started)
-        }
-        Err(WslError::Refused(console_wsl::protocol::Refusal::Root)) => {
-            Err(FallbackReason::RootUser)
-        }
-        Err(error) => {
-            tracing::warn!(%error, "the verified agent did not start");
-            Err(FallbackReason::LaunchFailed)
-        }
+        };
+        return Err(LaunchError::Fallback(reason));
     }
 }

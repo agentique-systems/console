@@ -7,51 +7,68 @@
 //! root." (spec §6.10)
 //!
 //! This module only *describes* the commands (argument lists for `wsl.exe`) and reads their
-//! output; nothing here starts a process (`console_pty::wsl_launch` does).
+//! output; nothing here starts a process (`console_pty::wsl::launch` does).
 //!
 //! # Commands are argument lists, never command lines
 //!
 //! ```text
-//! wsl.exe --distribution <name> [--user <user>] --exec /bin/sh -c <script> sh <file name>   (check, install, cleanup)
-//! wsl.exe --distribution <name> [--user <user>] --exec <home>/.local/share/console/<file name>   (start)
+//! wsl.exe --distribution <name> [--user <user>] --exec /bin/sh -c <script> sh <file name>
 //! ```
 //!
-//! `--exec` runs the program without a shell of the distribution's choosing. Each `<script>` is
-//! a **constant** of this module; no value is ever pasted into it. The variable parts are
-//! separate arguments: the distribution name, the user name, and the file name, validated
-//! ([`PlanError`]) to a character set without whitespace, quotes, or shell metacharacters, none
-//! starting with `-`. The file name reaches a script as `$1`. The scripts contain no `"`, `'`,
-//! `\`, or line break, so they survive any quoting between here and the distribution, and they
-//! start with `set -f; IFS=`, so an unquoted `$HOME` or `$1` is exactly one word.
+//! for the start, the install, and the cleanup. `--exec` runs the program without a shell of
+//! the distribution's choosing. Each `<script>` is a **constant** of this module; no value is
+//! ever pasted into it. The variable parts are separate arguments: the distribution name, the
+//! user name, and the file name, validated ([`PlanError`]) to a character set without
+//! whitespace, quotes, or shell metacharacters, none starting with `-`. The file name reaches a
+//! script as `$1`. The scripts contain no `"`, `'`, `\`, or line break, so they survive any
+//! quoting between here and the distribution, and they start with `set -f; IFS=`, so an
+//! unquoted `$HOME` or `$1` is exactly one word.
 //!
 //! # Never as root
 //!
 //! 1. `--user root` and numeric users are refused when the arguments are built.
 //! 2. Every script first checks `id -u` and exits with [`EXIT_ROOT`] when it is 0 or not a
 //!    number, before it reads or writes anything; [`CheckOutcome::Root`] then ends the start.
-//! 3. The agent itself refuses to serve as root (A-1 `Refused`).
+//! 3. The agent itself refuses to serve as root (A-1 `Refused`), and the session host refuses a
+//!    hello whose user ID is 0 or not the one the start reported.
 //!
 //! # Where the agent is installed
 //!
 //! `$HOME/.local/share/console/console-wsl-agent-<version>-<arch>-<first 16 hex digits of the
-//! SHA-256>`, directory and file mode 0700. The name carries the checksum, so two builds with
-//! the same version never share a file, and an installed file is never overwritten with other
-//! content (spec §6.8: an update never replaces a binary a running process uses). Old copies are
-//! removed by [`cleanup_args`] when no process executes them.
+//! SHA-256>`, file mode 0700. The name carries the checksum, so two builds with the same version
+//! never share a file, and an installed file is never overwritten with other content (spec
+//! §6.8: an update never replaces a binary a running process uses). Old copies are removed by
+//! [`cleanup_args`] when no process executes them.
 //!
-//! # Verification before every start
+//! The install refuses a directory that is not private ([`EXIT_NOT_PRIVATE`]): each of `$HOME`,
+//! `.local`, `.local/share`, and `.local/share/console` must be a directory, not a symbolic
+//! link, owned by the user, and writable by neither its group nor others. A missing one is
+//! created with mode 0700 (and checked the same way); an existing one is never changed.
 //!
-//! The check streams the installed file to the session host, which hashes it itself (no tool of
-//! the distribution compares anything): `uname -m`, `$HOME`, the file's size, and its bytes,
-//! read through one open descriptor ([`CheckReader`]). Only a byte-exact copy of the agent the
-//! host ships is started, with `--exec` and the absolute path (spec §6.10).
+//! # Verification is part of the start
 //!
-//! **Between the check and the start** the file is not locked: a process of the same user
-//! inside the distribution could replace it in the moment between the two commands. The check
-//! protects against corruption, a stale or truncated copy, and a copy changed at rest; it does
-//! not protect against code already running as the user, which could equally edit the shell's
-//! rc files or attach to the agent. Spec §12.1 places the agent in exactly that zone ("trusted
-//! relay in a user-writable environment"), and everything it reports is untrusted. ADR-116.
+//! There is no command that starts the agent without verifying it. The start ([`START_SCRIPT`]),
+//! in one invocation:
+//!
+//! 1. prints `uname -m`, `id -u`, and `$HOME`;
+//! 2. opens the installed file on descriptor 3 and writes its size and its bytes, each read
+//!    through that descriptor (`/proc/self/fd/3`, opened anew from its start);
+//! 3. waits for one line on standard input;
+//! 4. on [`GO`] executes the file **through the descriptor** (`exec /proc/self/fd/3`); on
+//!    anything else, or the end of input, exits with [`EXIT_NO_GO`].
+//!
+//! The session host feeds the output to a [`CheckReader`], which hashes the bytes itself (no
+//! tool of the distribution compares anything), and answers [`GO`] only for a byte-exact copy
+//! of the agent it ships. From then on the same pipes carry protocol A-1.
+//!
+//! Because the file runs through the descriptor that was read, replacing the installed file
+//! (rename, delete and recreate, a symbolic link) between the check and the execution changes
+//! nothing: the descriptor still names the file that was hashed. What remains is a write into
+//! that same file in place, after it was read and before it runs; the file is mode 0700 in a
+//! private directory, so only a process of the same user can do that, and such a process
+//! already controls the kernel (it can edit the shell's rc files the kernel runs). Spec §12.1
+//! puts the agent in exactly that zone: "trusted relay in a user-writable environment", whose
+//! reports are untrusted. ADR-116 §3.
 
 use std::fmt;
 
@@ -231,7 +248,17 @@ pub const MAX_HOME: usize = 1024;
 /// The interpreter of the constant scripts.
 const SH: &str = "/bin/sh";
 
-/// Exit status of the check when no agent is installed under the name.
+/// The line that lets the waiting start execute the file it streamed.
+pub const GO: &[u8] = b"go\n";
+
+/// The line that makes the waiting start exit with [`EXIT_NO_GO`]; closing its standard input
+/// does the same.
+pub const NO_GO: &[u8] = b"no\n";
+
+/// Exit status of the start when it was not told to go.
+pub const EXIT_NO_GO: i32 = 94;
+
+/// Exit status of the start when no agent is installed under the name.
 pub const EXIT_NOT_INSTALLED: i32 = 95;
 
 /// Exit status of every script when the effective user is root, or cannot be determined.
@@ -242,6 +269,10 @@ pub const EXIT_NO_HOME: i32 = 97;
 
 /// Exit status of the install script when the file could not be written.
 pub const EXIT_WRITE_FAILED: i32 = 98;
+
+/// Exit status of the install script when the install directory or one above it (from `$HOME`
+/// down) is a symbolic link, not the user's, or writable by its group or others.
+pub const EXIT_NOT_PRIVATE: i32 = 99;
 
 // The scripts. Constants: nothing is ever formatted into them. No `"`, `'`, `\`, or line break
 // (module documentation). Every script starts with the same guard:
@@ -260,19 +291,29 @@ macro_rules! guarded {
     };
 }
 
-/// Prints the architecture and `$HOME`, one per line; then, if the agent `$1` is installed, its
-/// size and its bytes, both read through descriptor 3 (`/proc/self/fd/3` is opened anew for
-/// each, so both read the same file from its start, even if the name is replaced meanwhile).
-pub const CHECK_SCRIPT: &str = guarded!(
-    "uname -m; printf %s $HOME; echo; f=$HOME/.local/share/console/$1; [ -f $f ] || exit 95; \
-     exec 3<$f || exit 95; wc -c </proc/self/fd/3 || exit 95; cat /proc/self/fd/3 || exit 95"
+/// Verification and start in one invocation (module documentation): prints the architecture,
+/// the user ID, and `$HOME`, one per line; opens `$1` on descriptor 3; prints its size and its
+/// bytes, each read through the descriptor; waits for a line; on `go` executes the file through
+/// the descriptor.
+pub const START_SCRIPT: &str = guarded!(
+    "uname -m; id -u; printf %s $HOME; echo; f=$HOME/.local/share/console/$1; \
+     [ -f $f ] || exit 95; exec 3<$f || exit 95; wc -c </proc/self/fd/3 || exit 95; \
+     cat /proc/self/fd/3 || exit 95; read -r g || exit 94; \
+     case $g in go) exec /proc/self/fd/3;; esac; exit 94"
 );
 
-/// Reads the agent from standard input into a temporary file in the install directory, makes
-/// it executable for the user only, and renames it to `$1`. The rename is atomic, so `$1` is
-/// never a partly written file, and a running agent of the same name keeps its own file.
+/// Checks that `$HOME` and every directory down to the install directory is private (a
+/// directory, not a symbolic link, owned by the user, not writable by group or others),
+/// creating a missing one with mode 0700; then reads the agent from standard input into a
+/// temporary file there, makes it executable for the user only, and renames it to `$1`. The
+/// rename is atomic, so `$1` is never a partly written file, and a running agent of the same
+/// name keeps its own file.
 pub const INSTALL_SCRIPT: &str = guarded!(
-    "umask 077; d=$HOME/.local/share/console; mkdir -p $d || exit 98; t=$d/.$1.$$; \
+    "umask 077; for d in $HOME $HOME/.local $HOME/.local/share $HOME/.local/share/console; do \
+     [ -e $d ] || [ -L $d ] || mkdir $d || exit 98; [ -L $d ] && exit 99; [ -d $d ] || exit 99; \
+     [ -O $d ] || exit 99; case $(find $d -prune -perm -020) in ?*) exit 99;; esac; \
+     case $(find $d -prune -perm -002) in ?*) exit 99;; esac; done; \
+     d=$HOME/.local/share/console; t=$d/.$1.$$; \
      cat >$t && chmod 700 $t && mv -f $t $d/$1 || { rm -f $t; exit 98; }"
 );
 
@@ -296,10 +337,13 @@ pub enum FallbackReason {
     ArchUnsupported,
     /// The commands would run as root, and the agent never does (spec §6.10).
     RootUser,
-    /// The distribution could not run the check (`wsl.exe` failed, no `/bin/sh`, no `$HOME`).
+    /// The distribution could not run the start (`wsl.exe` failed, no `/bin/sh`, no `$HOME`).
     CheckFailed,
     /// The agent could not be written into the distribution.
     InstallFailed,
+    /// The install directory, or one above it from `$HOME` down, is a symbolic link, another
+    /// user's, or writable by its group or others ([`EXIT_NOT_PRIVATE`]).
+    InstallDirNotPrivate,
     /// The copy just installed does not match the agent the host ships.
     ChecksumMismatch,
     /// The verified agent did not start or did not complete its hello.
@@ -316,6 +360,7 @@ impl FallbackReason {
             Self::RootUser => "the distribution's user is root",
             Self::CheckFailed => "the distribution could not check the agent",
             Self::InstallFailed => "the agent could not be installed",
+            Self::InstallDirNotPrivate => "the agent's install directory is not private",
             Self::ChecksumMismatch => "the installed agent does not match its checksum",
             Self::LaunchFailed => "the agent did not start",
         }
@@ -357,10 +402,11 @@ fn script(target: &WslTarget<'_>, script: &str, file_name: &str) -> Result<Vec<S
     Ok(args)
 }
 
-/// The arguments of `wsl.exe` that check the installed copy of the agent `file_name`
-/// ([`AgentBinary::file_name`]): its output goes to a [`CheckReader`].
-pub fn check_args(target: &WslTarget<'_>, file_name: &str) -> Result<Vec<String>, PlanError> {
-    script(target, CHECK_SCRIPT, file_name)
+/// The arguments of `wsl.exe` that verify and start the installed agent `file_name`
+/// ([`AgentBinary::file_name`]): its output goes to a [`CheckReader`], and only a verified
+/// copy is told [`GO`].
+pub fn start_args(target: &WslTarget<'_>, file_name: &str) -> Result<Vec<String>, PlanError> {
+    script(target, START_SCRIPT, file_name)
 }
 
 /// The arguments that install the agent `file_name`; the binary goes to standard input.
@@ -383,25 +429,6 @@ pub fn checked_home(home: &[u8]) -> Result<String, PlanError> {
     }
     let trimmed = text.trim_end_matches('/');
     Ok(if trimmed.is_empty() { String::new() } else { trimmed.to_owned() })
-}
-
-/// The absolute path of the installed agent `file_name` below `home` (from a
-/// [`CheckOutcome::Verified`]).
-#[must_use]
-pub fn agent_path(home: &str, file_name: &str) -> String {
-    format!("{home}/{INSTALL_DIR}/{file_name}")
-}
-
-/// The arguments that start the verified agent: `--exec <agent path>` (spec §6.10), no shell.
-pub fn start_args(
-    target: &WslTarget<'_>,
-    home: &str,
-    file_name: &str,
-) -> Result<Vec<String>, PlanError> {
-    let mut args = base(target)?;
-    args.push("--exec".to_owned());
-    args.push(agent_path(&checked_home(home.as_bytes())?, file_name));
-    Ok(args)
 }
 
 /// The arguments of the fallback (spec §6.10): `wsl.exe` itself under ConPTY, at Raw level.
@@ -435,15 +462,18 @@ pub fn fallback_args(
     Ok(args)
 }
 
-/// What the check found.
+/// What the start's verification found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome {
-    /// The installed copy is byte for byte the agent: start it from `home`.
+    /// The installed copy is byte for byte the agent: answer [`GO`]; the agent then runs as
+    /// `uid`.
     Verified {
         /// The user's home directory, checked ([`checked_home`]).
         home: String,
+        /// The effective user ID the start runs as (never 0).
+        uid: u32,
     },
-    /// No copy, or not the agent: install it, then check again.
+    /// No copy, or not the agent: install it, then start again.
     Install {
         /// The user's home directory, checked.
         home: String,
@@ -452,13 +482,14 @@ pub enum CheckOutcome {
     Root,
     /// The distribution is of another architecture than the agent.
     ArchMismatch,
-    /// The check did not run as it should (`wsl.exe` failed, no `/bin/sh`, a bad home).
+    /// The start did not run as it should (`wsl.exe` failed, no `/bin/sh`, a bad home).
     Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Arch,
+    Uid,
     Home,
     Size,
     Body,
@@ -466,20 +497,22 @@ enum Part {
     Refused,
 }
 
-/// Reads the output of the check for one [`AgentBinary`] and decides ([`CheckReader::finish`]).
-/// Hashes exactly the announced bytes; memory use is bounded (header lines at most
-/// [`MAX_HOME`] bytes).
+/// Reads the output of the start for one [`AgentBinary`] and decides. Hashes exactly the
+/// announced bytes; memory use is bounded (header lines at most [`MAX_HOME`] bytes).
+///
+/// While the start waits for its answer, [`decided`](Self::decided) says when to stop reading
+/// and [`verdict`](Self::verdict) gives the decision; when the start ended by itself,
+/// [`finish`](Self::finish) decides from its exit status.
 #[derive(Clone)]
 pub struct CheckReader {
     part: Part,
     line: Vec<u8>,
     arch: Option<AgentArch>,
-    arch_ok: bool,
+    uid: Option<u32>,
     home: Option<String>,
     expected_arch: AgentArch,
     expected_sha256: [u8; 32],
     expected_len: u64,
-    announced: Option<u64>,
     hasher: Sha256,
     seen: u64,
 }
@@ -489,37 +522,36 @@ impl fmt::Debug for CheckReader {
         f.debug_struct("CheckReader")
             .field("part", &self.part)
             .field("arch", &self.arch)
-            .field("announced", &self.announced)
+            .field("uid", &self.uid)
             .field("seen", &self.seen)
             .finish_non_exhaustive()
     }
 }
 
 impl CheckReader {
-    /// A reader for the check of `agent`.
+    /// A reader for the start of `agent`.
     #[must_use]
     pub fn new(agent: &AgentBinary) -> CheckReader {
         CheckReader {
             part: Part::Arch,
             line: Vec::new(),
             arch: None,
-            arch_ok: false,
+            uid: None,
             home: None,
             expected_arch: agent.arch,
             expected_sha256: agent.sha256,
             expected_len: u64::try_from(agent.bytes.len()).unwrap_or(u64::MAX),
-            announced: None,
             hasher: Sha256::new(),
             seen: 0,
         }
     }
 
-    /// Feeds the next bytes of the check's standard output.
+    /// Feeds the next bytes of the start's standard output.
     pub fn feed(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             match self.part {
                 Part::Refused => return,
-                Part::Arch | Part::Home | Part::Size => {
+                Part::Arch | Part::Uid | Part::Home | Part::Size => {
                     let limit = if self.part == Part::Home { MAX_HOME } else { 64 };
                     let Some(end) = bytes.iter().position(|byte| *byte == b'\n') else {
                         self.line.extend_from_slice(bytes);
@@ -538,28 +570,20 @@ impl CheckReader {
                     self.part = match self.part {
                         Part::Arch => {
                             self.arch = AgentArch::parse(&line);
-                            self.arch_ok = self.arch == Some(self.expected_arch);
+                            Part::Uid
+                        }
+                        Part::Uid => {
+                            self.uid = decimal(&line).and_then(|uid| u32::try_from(uid).ok());
                             Part::Home
                         }
                         Part::Home => {
                             self.home = checked_home(&line).ok();
                             Part::Size
                         }
-                        _ => {
-                            let size = std::str::from_utf8(line.trim_ascii())
-                                .ok()
-                                .filter(|text| {
-                                    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
-                                })
-                                .and_then(|text| text.parse::<u64>().ok());
-                            match size {
-                                Some(size) if size == self.expected_len => {
-                                    self.announced = Some(size);
-                                    Part::Body
-                                }
-                                _ => Part::Refused,
-                            }
-                        }
+                        _ => match decimal(&line) {
+                            Some(size) if size == self.expected_len => Part::Body,
+                            _ => Part::Refused,
+                        },
                     };
                 }
                 Part::Body => {
@@ -577,44 +601,70 @@ impl CheckReader {
         }
     }
 
-    /// The decision, from everything fed and the check's exit status.
+    /// Whether the output so far decides the start: the whole file arrived, or the copy was
+    /// refused (another size, a header line too long). The start then waits for its answer,
+    /// and its reader stops reading.
+    #[must_use]
+    pub fn decided(&self) -> bool {
+        match self.part {
+            Part::Refused => true,
+            Part::Body => self.seen == self.expected_len,
+            Part::Arch | Part::Uid | Part::Home | Part::Size => false,
+        }
+    }
+
+    /// The decision while the start waits for its answer ([`decided`](Self::decided)):
+    /// [`CheckOutcome::Verified`] only for a byte-exact copy, from a known user who is not
+    /// root, on the agent's architecture.
+    #[must_use]
+    pub fn verdict(self) -> CheckOutcome {
+        let Some(home) = self.home.clone() else { return CheckOutcome::Failed };
+        match (self.arch, self.uid) {
+            (None, _) | (_, None) => return CheckOutcome::Failed,
+            (_, Some(0)) => return CheckOutcome::Root,
+            (Some(arch), _) if arch != self.expected_arch => return CheckOutcome::ArchMismatch,
+            _ => {}
+        }
+        let uid = self.uid.unwrap_or_default();
+        if self.part == Part::Body && self.seen == self.expected_len {
+            let digest: [u8; 32] = self.hasher.finalize().into();
+            if digest == self.expected_sha256 {
+                return CheckOutcome::Verified { home, uid };
+            }
+        }
+        CheckOutcome::Install { home }
+    }
+
+    /// The decision once the start ended by itself with `exit_code` (no answer was given): a
+    /// start that ends never runs the agent.
     #[must_use]
     pub fn finish(self, exit_code: Option<i32>) -> CheckOutcome {
         if exit_code == Some(EXIT_ROOT) {
             return CheckOutcome::Root;
         }
         let Some(home) = self.home.clone() else { return CheckOutcome::Failed };
-        if self.arch.is_none() {
-            return CheckOutcome::Failed;
-        }
-        if !self.arch_ok {
-            return CheckOutcome::ArchMismatch;
+        match (self.arch, self.uid) {
+            (None, _) | (_, None) => return CheckOutcome::Failed,
+            (_, Some(0)) => return CheckOutcome::Root,
+            (Some(arch), _) if arch != self.expected_arch => return CheckOutcome::ArchMismatch,
+            _ => {}
         }
         match (exit_code, self.part) {
-            (Some(0), Part::Body) if self.seen == self.expected_len => {
-                let digest: [u8; 32] = self.hasher.finalize().into();
-                if digest == self.expected_sha256 {
-                    CheckOutcome::Verified { home }
-                } else {
-                    CheckOutcome::Install { home }
-                }
+            // A copy of another size, or one cut short or replaced while it was read.
+            (_, Part::Refused) | (Some(EXIT_NOT_INSTALLED | EXIT_NO_GO), _) => {
+                CheckOutcome::Install { home }
             }
-            // A copy of another size, or with more bytes than announced, is not the agent,
-            // however the check ended (its reader stops reading it: `wants_more`).
-            (_, Part::Refused) => CheckOutcome::Install { home },
-            // No copy, or one cut short: install it.
-            (Some(0 | EXIT_NOT_INSTALLED), _) => CheckOutcome::Install { home },
             _ => CheckOutcome::Failed,
         }
     }
+}
 
-    /// Whether more of the output can change the decision: `false` once the copy was refused
-    /// (another size, trailing bytes, a header line too long), so that its reader can stop
-    /// reading a large file that is not the agent.
-    #[must_use]
-    pub fn wants_more(&self) -> bool {
-        self.part != Part::Refused
-    }
+/// A line of decimal digits, possibly padded with blanks (`wc -c` pads on some systems).
+fn decimal(line: &[u8]) -> Option<u64> {
+    std::str::from_utf8(line.trim_ascii())
+        .ok()
+        .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|text| text.parse().ok())
 }
 
 /// How an install ended, from its exit status.
@@ -622,6 +672,7 @@ pub fn install_result(exit_code: Option<i32>) -> Result<(), FallbackReason> {
     match exit_code {
         Some(0) => Ok(()),
         Some(EXIT_ROOT) => Err(FallbackReason::RootUser),
+        Some(EXIT_NOT_PRIVATE) => Err(FallbackReason::InstallDirNotPrivate),
         _ => Err(FallbackReason::InstallFailed),
     }
 }
@@ -638,9 +689,9 @@ mod tests {
         WslTarget { distro: "Ubuntu-24.04", user: None }
     }
 
-    /// The check's output for `bytes` as a POSIX shell prints it.
-    fn output(arch: &str, home: &str, bytes: Option<&[u8]>) -> Vec<u8> {
-        let mut out = format!("{arch}\n{home}\n").into_bytes();
+    /// The start's output for `bytes` as a POSIX shell prints it, up to its wait.
+    fn output(arch: &str, uid: &str, home: &str, bytes: Option<&[u8]>) -> Vec<u8> {
+        let mut out = format!("{arch}\n{uid}\n{home}\n").into_bytes();
         if let Some(bytes) = bytes {
             out.extend_from_slice(format!("{}\n", bytes.len()).as_bytes());
             out.extend_from_slice(bytes);
@@ -648,12 +699,12 @@ mod tests {
         out
     }
 
-    fn check(agent: &AgentBinary, out: &[u8], code: Option<i32>, chunk: usize) -> CheckOutcome {
+    fn reader(agent: &AgentBinary, out: &[u8], chunk: usize) -> CheckReader {
         let mut reader = CheckReader::new(agent);
         for piece in out.chunks(chunk.max(1)) {
             reader.feed(piece);
         }
-        reader.finish(code)
+        reader
     }
 
     #[test]
@@ -684,7 +735,7 @@ mod tests {
     #[test]
     fn commands_pass_values_as_arguments_and_never_into_a_script() {
         let user = WslTarget { distro: "Ubuntu", user: Some("ada") };
-        let args = check_args(&user, "console-wsl-agent-x").unwrap();
+        let args = start_args(&user, "console-wsl-agent-x").unwrap();
         assert_eq!(
             args,
             [
@@ -695,38 +746,30 @@ mod tests {
                 "--exec",
                 "/bin/sh",
                 "-c",
-                CHECK_SCRIPT,
+                START_SCRIPT,
                 "sh",
                 "console-wsl-agent-x"
             ]
         );
-        for script in [CHECK_SCRIPT, INSTALL_SCRIPT, CLEANUP_SCRIPT] {
+        for script in [START_SCRIPT, INSTALL_SCRIPT, CLEANUP_SCRIPT] {
             assert!(!script.contains(['"', '\'', '\\', '\n', '\r']), "{script}");
             assert!(script.starts_with("set -f; IFS=; case x$(id -u)"), "{script}");
         }
-        let start = start_args(&target(), "/home/ada/", "console-wsl-agent-x").unwrap();
-        assert_eq!(
-            start,
-            [
-                "--distribution",
-                "Ubuntu-24.04",
-                "--exec",
-                "/home/ada/.local/share/console/console-wsl-agent-x"
-            ]
-        );
+        // The start executes the descriptor it streamed, never the name again.
+        assert!(START_SCRIPT.ends_with("case $g in go) exec /proc/self/fd/3;; esac; exit 94"));
     }
 
     #[test]
     fn names_that_could_be_options_or_root_are_refused() {
         for distro in ["", "-d", "a b", "a;b", "..", "x/y"] {
-            assert!(check_args(&WslTarget { distro, user: None }, "f").is_err(), "{distro}");
+            assert!(start_args(&WslTarget { distro, user: None }, "f").is_err(), "{distro}");
         }
         let long = "u".repeat(33);
         for user in ["", "-u", "0", "1000", "a b", "a$b", long.as_str()] {
-            let result = check_args(&WslTarget { distro: "Ubuntu", user: Some(user) }, "f");
+            let result = start_args(&WslTarget { distro: "Ubuntu", user: Some(user) }, "f");
             assert!(matches!(result, Err(PlanError::InvalidUser { .. })), "{user}");
         }
-        let root = check_args(&WslTarget { distro: "Ubuntu", user: Some("root") }, "f");
+        let root = start_args(&WslTarget { distro: "Ubuntu", user: Some("root") }, "f");
         assert_eq!(root, Err(PlanError::RootUser));
     }
 
@@ -741,7 +784,6 @@ mod tests {
             assert_eq!(checked_home(bad), Err(PlanError::BadHome), "{bad:?}");
         }
         assert!(checked_home(&[b'/'; MAX_HOME + 1]).is_err());
-        assert_eq!(agent_path("", "f"), "/.local/share/console/f");
     }
 
     #[test]
@@ -749,73 +791,88 @@ mod tests {
         let bytes: Vec<u8> = (0..=255u8).cycle().take(5000).chain(*b"\r\n\0").collect();
         let agent = agent(&bytes);
         for chunk in [1, 7, 4096, usize::MAX] {
-            let out = output("x86_64", "/home/ada", Some(&bytes));
-            assert_eq!(
-                check(&agent, &out, Some(0), chunk),
-                CheckOutcome::Verified { home: "/home/ada".into() },
-                "chunk {chunk}"
-            );
+            let out = output("x86_64", "1000", "/home/ada", Some(&bytes));
+            let reader = reader(&agent, &out, chunk);
+            assert!(reader.decided(), "chunk {chunk}");
+            let verified = CheckOutcome::Verified { home: "/home/ada".into(), uid: 1000 };
+            assert_eq!(reader.verdict(), verified, "chunk {chunk}");
         }
         let install = CheckOutcome::Install { home: "/home/ada".into() };
-        // Missing.
-        let out = output("x86_64", "/home/ada", None);
-        assert_eq!(check(&agent, &out, Some(EXIT_NOT_INSTALLED), 3), install);
-        // One byte changed: same size, other checksum.
+        // Not decided before the last byte; then one byte changed: same size, other checksum.
+        let out = output("x86_64", "1000", "/home/ada", Some(&bytes));
+        assert!(!reader(&agent, &out[..out.len() - 1], 64).decided());
         let mut changed = bytes.clone();
         changed[100] ^= 1;
-        let out = output("x86_64", "/home/ada", Some(&changed));
-        assert_eq!(check(&agent, &out, Some(0), 64), install);
-        // Shorter, longer, and trailing data after the announced size.
-        let out = output("x86_64", "/home/ada", Some(&bytes[..100]));
-        assert_eq!(check(&agent, &out, Some(0), 64), install);
-        let mut longer = bytes.clone();
-        longer.push(0);
-        let out = output("x86_64", "/home/ada", Some(&longer));
-        assert_eq!(check(&agent, &out, Some(0), 64), install);
-        let mut trailing = output("x86_64", "/home/ada", Some(&bytes));
+        let out = output("x86_64", "1000", "/home/ada", Some(&changed));
+        assert_eq!(reader(&agent, &out, 64).verdict(), install);
+        // Another size is refused from its size line, before the file is read.
+        let larger = output("x86_64", "1000", "/home/ada", Some(&vec![0u8; bytes.len() * 4]));
+        let early = reader(&agent, &larger[..64], 64);
+        assert!(early.decided());
+        assert_eq!(early.verdict(), install);
+        // Trailing data after the announced size.
+        let mut trailing = output("x86_64", "1000", "/home/ada", Some(&bytes));
         trailing.extend_from_slice(b"more");
-        assert_eq!(check(&agent, &trailing, Some(0), 64), install);
-        // Cut short by the end of the stream.
-        let out = output("x86_64", "/home/ada", Some(&bytes));
-        assert_eq!(check(&agent, &out[..out.len() - 1], Some(0), 64), install);
-        // A larger copy is refused from its size line: its reader stops, and the check, ended
-        // by the closed pipe, still means "install".
-        let mut reader = CheckReader::new(&agent);
-        let larger = output("x86_64", "/home/ada", Some(&vec![0u8; bytes.len() * 4]));
-        reader.feed(&larger[..64]);
-        assert!(!reader.wants_more());
-        assert_eq!(reader.finish(None), install);
-        let mut reader = CheckReader::new(&agent);
-        reader.feed(&output("x86_64", "/home/ada", None));
-        assert!(reader.wants_more());
+        assert_eq!(reader(&agent, &trailing, 64).verdict(), install);
     }
 
     #[test]
-    fn root_another_architecture_and_failures_are_told_apart() {
+    fn a_start_that_ends_by_itself_never_verifies() {
         let agent = agent(b"agent");
-        assert_eq!(check(&agent, b"", Some(EXIT_ROOT), 1), CheckOutcome::Root);
-        let out = output("aarch64", "/home/ada", None);
-        assert_eq!(check(&agent, &out, Some(EXIT_NOT_INSTALLED), 1), CheckOutcome::ArchMismatch);
-        let out = output("riscv64", "/home/ada", None);
-        assert_eq!(check(&agent, &out, Some(EXIT_NOT_INSTALLED), 1), CheckOutcome::Failed);
-        assert_eq!(check(&agent, b"", Some(EXIT_NO_HOME), 1), CheckOutcome::Failed);
-        assert_eq!(check(&agent, b"", Some(1), 1), CheckOutcome::Failed);
-        assert_eq!(check(&agent, b"", None, 1), CheckOutcome::Failed);
+        let install = CheckOutcome::Install { home: "/home/ada".into() };
+        let missing = output("x86_64", "1000", "/home/ada", None);
+        assert_eq!(reader(&agent, &missing, 3).finish(Some(EXIT_NOT_INSTALLED)), install);
+        let whole = output("x86_64", "1000", "/home/ada", Some(b"agent"));
+        assert_eq!(reader(&agent, &whole, 3).finish(Some(EXIT_NO_GO)), install);
+        assert_eq!(reader(&agent, &whole, 3).finish(Some(0)), CheckOutcome::Failed);
+        assert_eq!(reader(&agent, b"", 1).finish(Some(EXIT_ROOT)), CheckOutcome::Root);
+        let arm = output("aarch64", "1000", "/home/ada", None);
+        assert_eq!(
+            reader(&agent, &arm, 1).finish(Some(EXIT_NOT_INSTALLED)),
+            CheckOutcome::ArchMismatch
+        );
+        let riscv = output("riscv64", "1000", "/home/ada", None);
+        assert_eq!(
+            reader(&agent, &riscv, 1).finish(Some(EXIT_NOT_INSTALLED)),
+            CheckOutcome::Failed
+        );
+        assert_eq!(reader(&agent, b"", 1).finish(Some(EXIT_NO_HOME)), CheckOutcome::Failed);
+        assert_eq!(reader(&agent, b"", 1).finish(None), CheckOutcome::Failed);
         // What wsl.exe prints when the distribution does not exist.
         let message = b"There is no distribution with the supplied name.\r\n";
-        assert_eq!(check(&agent, message, Some(-1), 5), CheckOutcome::Failed);
-        let out = output("x86_64", "relative", None);
-        assert_eq!(check(&agent, &out, Some(EXIT_NOT_INSTALLED), 1), CheckOutcome::Failed);
+        assert_eq!(reader(&agent, message, 5).finish(Some(-1)), CheckOutcome::Failed);
+        let relative = output("x86_64", "1000", "relative", None);
+        assert_eq!(
+            reader(&agent, &relative, 1).finish(Some(EXIT_NOT_INSTALLED)),
+            CheckOutcome::Failed
+        );
         // A header line without end is bounded.
-        let mut reader = CheckReader::new(&agent);
-        reader.feed(&vec![b'x'; 10_000]);
-        assert_eq!(reader.finish(Some(0)), CheckOutcome::Failed);
+        let mut long = CheckReader::new(&agent);
+        long.feed(&vec![b'x'; 10_000]);
+        assert!(long.decided());
+        assert_eq!(long.verdict(), CheckOutcome::Failed);
+    }
+
+    #[test]
+    fn the_user_id_is_read_and_root_or_none_is_never_verified() {
+        let agent = agent(b"agent");
+        let as_root = output("x86_64", "0", "/home/ada", Some(b"agent"));
+        assert_eq!(reader(&agent, &as_root, 2).verdict(), CheckOutcome::Root);
+        let no_uid = output("x86_64", "ada", "/home/ada", Some(b"agent"));
+        assert_eq!(reader(&agent, &no_uid, 2).verdict(), CheckOutcome::Failed);
+        let padded = output("x86_64", " 1001 ", "/home/ada", Some(b"agent"));
+        let verified = CheckOutcome::Verified { home: "/home/ada".into(), uid: 1001 };
+        assert_eq!(reader(&agent, &padded, 2).verdict(), verified);
     }
 
     #[test]
     fn install_results() {
         assert_eq!(install_result(Some(0)), Ok(()));
         assert_eq!(install_result(Some(EXIT_ROOT)), Err(FallbackReason::RootUser));
+        assert_eq!(
+            install_result(Some(EXIT_NOT_PRIVATE)),
+            Err(FallbackReason::InstallDirNotPrivate)
+        );
         assert_eq!(install_result(Some(EXIT_WRITE_FAILED)), Err(FallbackReason::InstallFailed));
         assert_eq!(install_result(None), Err(FallbackReason::InstallFailed));
     }

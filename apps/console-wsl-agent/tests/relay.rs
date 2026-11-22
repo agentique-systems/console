@@ -21,7 +21,7 @@ use console_kernel::{
 };
 use console_pty::wsl::protocol::{Hello, PTY_OUTPUT_WINDOW, Refusal, Spawn, SpawnFile};
 use console_pty::wsl::{
-    Agent, AgentCommand, AgentEnd, WslError, WslPty, WslReader, WslSession, WslWriter,
+    Agent, AgentCommand, AgentEnd, Cancel, WslError, WslPty, WslReader, WslSession, WslWriter,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -57,7 +57,7 @@ fn command(home: &Path, path_first: Option<&Path>) -> AgentCommand {
 }
 
 fn start(home: &Path) -> Result<Agent> {
-    Agent::start(&command(home, None), TIMEOUT).context("the agent did not start")
+    Agent::start(&command(home, None), TIMEOUT, &Cancel::new()).context("the agent did not start")
 }
 
 /// A plain `Spawn` of `program` with `args` and the agent's own environment.
@@ -176,7 +176,34 @@ fn the_hello_names_the_user_from_passwd_and_never_root() -> Result<()> {
     ensure!(hello.env.iter().any(
         |(name, value)| name == b"HOME" && value == home.path().as_os_str().as_encoded_bytes()
     ));
+    // Without `XDG_RUNTIME_DIR`, a private `$HOME/.cache/console` is the first choice, and
+    // nothing was passed over.
+    ensure!(dir.starts_with(home.path().join(".cache").join("console")), "{dir:?}");
+    ensure!(hello.directory_note.is_none(), "{:?}", hello.directory_note);
     drop(agent);
+    Ok(())
+}
+
+/// Review F7: a `$HOME/.cache` that others can write is passed over, said in the hello, and the
+/// agent still has a private directory (`/tmp/console-<uid>`).
+#[cfg(unix)]
+#[test]
+fn a_cache_directory_that_is_not_private_is_passed_over_and_said() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !linux("a_cache_directory_that_is_not_private_is_passed_over_and_said") {
+        return Ok(());
+    }
+    let home = tempfile::tempdir()?;
+    let cache = home.path().join(".cache");
+    std::fs::create_dir(&cache)?;
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777))?;
+    let agent = start(home.path())?;
+    let hello = agent.hello();
+    let note = String::from_utf8(hello.directory_note.clone().context("a note")?)?;
+    ensure!(note.contains(".cache is not private"), "{note}");
+    let files = String::from_utf8(hello.files_dir.clone().context("a files directory")?)?;
+    ensure!(!files.starts_with(&cache.display().to_string()), "{files}");
+    ensure!(std::fs::read_dir(&cache)?.next().is_none(), "nothing was made in it");
     Ok(())
 }
 
@@ -452,6 +479,7 @@ fn crop_connections_are_relayed_after_the_session_token() -> Result<()> {
         ..plain(agent.hello(), "/bin/sh", &["-c", "sleep 30"])
     };
     let session = agent.spawn(spawn, TIMEOUT)?;
+    let relay = session.crop.as_ref().context("a relay: the spawn gave a token")?;
 
     // A wrong token: closed, never relayed.
     let mut wrong = UnixStream::connect(&endpoint)?;
@@ -461,7 +489,7 @@ fn crop_connections_are_relayed_after_the_session_token() -> Result<()> {
     let _ = wrong.read_to_end(&mut rest);
     ensure!(rest.is_empty());
     ensure!(
-        session.crop.next_event(Duration::from_millis(500)).is_none(),
+        relay.next_event(Duration::from_millis(500)).is_none(),
         "a refused connection was relayed"
     );
 
@@ -469,7 +497,7 @@ fn crop_connections_are_relayed_after_the_session_token() -> Result<()> {
     let mut producer = UnixStream::connect(&endpoint)?;
     producer.write_all(&token)?;
     producer.write_all(b"\n{\"crop\":1}")?;
-    let conn = match session.crop.next_event(TIMEOUT) {
+    let conn = match relay.next_event(TIMEOUT) {
         Some(CropEvent::Open { conn, pid }) => {
             ensure!(pid == Some(std::process::id()), "the producer's pid: {pid:?}");
             conn
@@ -478,20 +506,20 @@ fn crop_connections_are_relayed_after_the_session_token() -> Result<()> {
     };
     let mut received = Vec::new();
     while received.len() < 10 {
-        match session.crop.next_event(TIMEOUT) {
+        match relay.next_event(TIMEOUT) {
             Some(CropEvent::Data { conn: c, data }) if c == conn => received.extend(data),
             other => bail!("expected data, got {other:?}"),
         }
     }
     ensure!(received == b"{\"crop\":1}", "{:?}", String::from_utf8_lossy(&received));
-    session.crop.send(conn, b"ok\n")?;
+    relay.send(conn, b"ok\n")?;
     let mut answer = [0u8; 3];
     producer.set_read_timeout(Some(TIMEOUT))?;
     producer.read_exact(&mut answer)?;
     ensure!(&answer == b"ok\n");
     drop(producer);
-    ensure!(session.crop.next_event(TIMEOUT) == Some(CropEvent::Closed { conn }));
-    session.crop.close(conn)?;
+    ensure!(relay.next_event(TIMEOUT) == Some(CropEvent::Closed { conn }));
+    relay.close(conn)?;
     session.pty.kill()?;
     Ok(())
 }
@@ -516,7 +544,7 @@ fn paths_are_translated_with_wslpath() -> Result<()> {
     )?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&wslpath, std::fs::Permissions::from_mode(0o755))?;
-    let agent = Agent::start(&command(home.path(), Some(bin.path())), TIMEOUT)?;
+    let agent = Agent::start(&command(home.path(), Some(bin.path())), TIMEOUT, &Cancel::new())?;
     let to_linux = agent.translate(Direction::ToLinux, br"C:\x", TIMEOUT)?;
     ensure!(to_linux == Translation::Path(b"/mnt/c/x".to_vec()), "{to_linux:?}");
     let to_windows = agent.translate(Direction::ToWindows, b"/home/u/a b", TIMEOUT)?;
@@ -561,7 +589,7 @@ fn the_agent_refuses_to_run_as_root() -> Result<()> {
     as_root.args =
         vec!["--user".into(), "--map-root-user".into(), agent_program().into_os_string()];
     as_root.program = unshare;
-    match Agent::start(&as_root, TIMEOUT) {
+    match Agent::start(&as_root, TIMEOUT, &Cancel::new()) {
         Err(WslError::Refused(Refusal::Root)) => Ok(()),
         other => bail!("expected a refusal, got {:?}", other.map(|_| ())),
     }
@@ -612,7 +640,7 @@ fn an_agent_that_disappears_is_lost() -> Result<()> {
         println!("SKIP an_agent_that_disappears_is_lost: no timeout(1) on this machine");
         return Ok(());
     }
-    let agent = Agent::start(&dying, TIMEOUT)?;
+    let agent = Agent::start(&dying, TIMEOUT, &Cancel::new())?;
     let hello = agent.hello().clone();
     let session = agent.spawn(plain(&hello, "/bin/sh", &["-c", "sleep 100"]), TIMEOUT)?;
     ensure!(session.pty.wait(TIMEOUT) == Some(AgentEnd::Lost));

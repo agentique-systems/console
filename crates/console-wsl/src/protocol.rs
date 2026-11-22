@@ -268,7 +268,14 @@ pub struct Hello {
     pub files_dir: Option<Vec<u8>>,
     /// The CROP socket the agent serves (spec §9.1), if it could make one safely (ADR-115).
     pub crop_endpoint: Option<Vec<u8>>,
+    /// Why the agent has no private directory or took a later choice, for the host to show
+    /// (another user's `/tmp/console-<uid>`, a `$HOME/.cache` that is not private, …); at most
+    /// [`MAX_NOTE`] bytes of text. Untrusted, like everything the agent reports.
+    pub directory_note: Option<Vec<u8>>,
 }
+
+/// Longest `Hello::directory_note`.
+pub const MAX_NOTE: usize = 512;
 
 /// One file the agent writes into its files directory before it starts the kernel (the
 /// integration scripts of `console_kernel::plan`).
@@ -662,6 +669,10 @@ impl ToHost {
                 }
                 out.option_bytes(hello.files_dir.as_deref(), MAX_TEXT, "files directory")?;
                 out.option_bytes(hello.crop_endpoint.as_deref(), MAX_TEXT, "CROP endpoint")?;
+                if let Some(note) = &hello.directory_note {
+                    check_text(note, "directory note")?;
+                }
+                out.option_bytes(hello.directory_note.as_deref(), MAX_NOTE, "directory note")?;
             }
             ToHost::Refused(refusal) => {
                 out = Out::new(tag::REFUSED);
@@ -770,6 +781,10 @@ impl ToHost {
                 if let Some(socket) = &crop_endpoint {
                     check_absolute(socket, "CROP endpoint")?;
                 }
+                let directory_note = input.option_bytes(MAX_NOTE)?;
+                if let Some(note) = &directory_note {
+                    check_text(note, "directory note")?;
+                }
                 ToHost::Hello(Hello {
                     version,
                     build,
@@ -781,6 +796,7 @@ impl ToHost {
                     channel,
                     files_dir,
                     crop_endpoint,
+                    directory_note,
                 })
             }
             tag::REFUSED => ToHost::Refused(match input.u8()? {

@@ -34,8 +34,17 @@
 //! first channel of a native kernel carries `hello` and `ready` only (K-0 `rebind`): its reader
 //! stops after them and closes the host's end.
 //!
-//! Writes are queued for the writer, and terminate and kill return at once
-//! (`console_pty::Pty`, `console_pty::wsl::WslPty`), so none of them holds up the loop either.
+//! Writes are queued for the writer, and terminate and kill return at once: a native kernel's
+//! (`console_pty::Pty`) are system calls that do not wait; a WSL2 kernel's
+//! (`console_pty::wsl::WslPty`) are queued for the agent's own writer thread, which alone waits
+//! on the agent's pipe, and a terminate or kill that does not reach the agent within
+//! `console_pty::wsl::SIGNAL_DEADLINE` ends the agent's process. So none of them holds up the
+//! loop either.
+//!
+//! A WSL2 kernel starts on a thread of its own ([`spawn`] returns [`Spawned::Starting`]): the
+//! check, install, hello, working-directory translation, and spawn may take seconds or more (a
+//! distribution's VM starting), and the loop goes on meanwhile. The result arrives as
+//! [`Event::Started`]; [`Starting::cancel`] ends the start (and the `wsl.exe` it waits for).
 
 use std::ffi::OsString;
 use std::io::{BufReader, PipeReader, PipeWriter, Read, Write};
@@ -55,12 +64,12 @@ use console_platform::fs::{create_private_dir_all, write_atomic};
 use console_platform::procenv::{
     self, EnvBlock, LoginEnv, LoginEnvOptions, NameCase, SessionIdentity,
 };
-use console_pty::wsl::launch::{Timeouts, WslLauncher, start_agent};
+use console_pty::wsl::launch::{LaunchError, Timeouts, WslLauncher, start_agent};
 use console_pty::wsl::protocol::{
     Direction, EnvVars, Hello, Spawn, SpawnFailure, SpawnFile, Translation,
 };
 use console_pty::wsl::{
-    Agent, AgentArch, AgentBinary, AgentEnd, FallbackReason, WslError, WslPty, WslTarget,
+    Agent, AgentArch, AgentBinary, AgentEnd, Cancel, FallbackReason, WslError, WslPty, WslTarget,
 };
 use console_pty::{InheritedPipe, Pty, PtyBackend, PtyError, PtySize, SpawnSpec};
 use console_session::{Integration, KernelChannel, WriteCredit};
@@ -118,6 +127,38 @@ pub enum Event {
     /// The kernel exited. For a WSL2 kernel whose agent went away without reporting an exit,
     /// this is `KernelExit::Unknown` and [`Kernel::lost`] says `WslStopped`.
     Exited(KernelExit),
+    /// A start on a thread of its own ([`Spawned::Starting`]) finished: the kernel and how it
+    /// is integrated, or why it could not start.
+    Started(Box<Result<(Kernel, Option<Integration>), FailureReason>>),
+}
+
+/// What [`spawn`] did.
+#[derive(Debug)]
+pub enum Spawned {
+    /// The kernel runs.
+    Ready(Kernel, Option<Integration>),
+    /// The kernel starts on a thread of its own; [`Event::Started`] follows.
+    Starting(Starting),
+}
+
+/// A kernel start in progress on a thread of its own. Dropping it cancels the start.
+#[derive(Debug)]
+pub struct Starting {
+    cancel: Cancel,
+}
+
+impl Starting {
+    /// Ends the start and the process it waits for; [`Event::Started`] still follows, with an
+    /// error, unless the start had already finished.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// What a kernel-channel reader hands over, with the number of its channel (0 for the first,
@@ -236,6 +277,8 @@ struct WslInfo {
     identity: Option<(String, String)>,
     /// Why the agent was not used, in fallback mode.
     fallback: Option<FallbackReason>,
+    /// What the agent noted about its private directory (A-1 `directory_note`; untrusted).
+    note: Option<String>,
     /// The agent's stream ended without an exit report.
     lost: Arc<AtomicBool>,
 }
@@ -526,19 +569,29 @@ fn prepare(
 
 /// Starts `launch` in a pseudoterminal of `size` and the threads that serve it. A Full- or
 /// Prompt-level launch gets its integration when it has a bootstrap plan (a Full-level one its
-/// kernel channel); the second value says how (see `console_session::Engine::spawned`). A launch
-/// in a WSL2 distribution goes through the distribution's agent ([`spawn_wsl`], with the
-/// installed [`WslSetup`]).
+/// kernel channel); [`Spawned::Ready`] says how (see `console_session::Engine::spawned`). A
+/// launch in a WSL2 distribution starts on a thread of its own through the distribution's agent
+/// ([`start_wsl`], with the installed [`WslSetup`]): [`Spawned::Starting`].
 pub fn spawn(
     launch: &LaunchSpec,
     size: TerminalSize,
     context: SpawnContext<'_>,
-) -> Result<(Kernel, Option<Integration>), FailureReason> {
+) -> Result<Spawned, FailureReason> {
     if let ExecEnv::Wsl { .. } = launch.env {
         let env = login_environment().to_vec();
         let setup = WslSetup::installed(env).ok_or(FailureReason::EnvironmentUnavailable)?;
-        return spawn_wsl(launch, size, context, &setup);
+        return Ok(Spawned::Starting(start_wsl(launch, size, context, setup)));
     }
+    spawn_native(launch, size, context)
+        .map(|(kernel, integration)| Spawned::Ready(kernel, integration))
+}
+
+/// [`spawn`] of a launch on this host.
+fn spawn_native(
+    launch: &LaunchSpec,
+    size: TerminalSize,
+    context: SpawnContext<'_>,
+) -> Result<(Kernel, Option<Integration>), FailureReason> {
     let cwd = match &launch.cwd {
         None => None,
         Some(EnvPath::Host(path)) => Some(path.clone()),
@@ -698,11 +751,52 @@ fn start_threads<R: TermOutput, W: Write + Send + 'static>(
 /// The kernel runs as the distribution's default user. Its program is the launch spec's (a
 /// path in the distribution, or a name looked up on the distribution's `PATH`), or the user's
 /// default shell from `/etc/passwd` when the launch spec names none.
+///
+/// This blocks until the kernel runs (seconds, more when the distribution's VM starts); the
+/// session host calls [`start_wsl`], which runs it on a thread of its own.
 pub fn spawn_wsl(
     launch: &LaunchSpec,
     size: TerminalSize,
     context: SpawnContext<'_>,
     setup: &WslSetup,
+) -> Result<(Kernel, Option<Integration>), FailureReason> {
+    spawn_wsl_cancellable(launch, size, context, setup, &Cancel::new())
+}
+
+/// [`spawn_wsl`] on a thread of its own: the result arrives as [`Event::Started`] on
+/// `context.events`, and the returned [`Starting`] cancels the start.
+#[must_use]
+pub fn start_wsl(
+    launch: &LaunchSpec,
+    size: TerminalSize,
+    context: SpawnContext<'_>,
+    setup: WslSetup,
+) -> Starting {
+    let cancel = Cancel::new();
+    let starting = Starting { cancel: cancel.clone() };
+    let launch = launch.clone();
+    let SpawnContext { kernel_session, output, events, lines, .. } = context;
+    let (reply, failed) = (events.clone(), events.clone());
+    let started = std::thread::Builder::new().name("wsl-start".into()).spawn(move || {
+        let context = SpawnContext { kernel_session, integration_dir: None, output, events, lines };
+        let result = spawn_wsl_cancellable(&launch, size, context, &setup, &cancel);
+        // A session that stopped meanwhile takes no kernel: dropping it ends it.
+        let _ = reply.send(Event::Started(Box::new(result)));
+    });
+    if let Err(error) = started {
+        tracing::error!(%error, "no thread to start the WSL2 kernel");
+        let _ = failed.send(Event::Started(Box::new(Err(FailureReason::Other))));
+    }
+    starting
+}
+
+/// [`spawn_wsl`], ended early by `cancel` (then without a fallback).
+fn spawn_wsl_cancellable(
+    launch: &LaunchSpec,
+    size: TerminalSize,
+    context: SpawnContext<'_>,
+    setup: &WslSetup,
+    cancel: &Cancel,
 ) -> Result<(Kernel, Option<Integration>), FailureReason> {
     let ExecEnv::Wsl { distro } = &launch.env else {
         return Err(FailureReason::EnvironmentUnavailable);
@@ -713,10 +807,24 @@ pub fn spawn_wsl(
     }
     let target = WslTarget { distro, user: None };
     let started = agent_binary(&setup.agent)
-        .and_then(|agent| start_agent(&setup.launcher, &target, &agent, setup.timeouts));
+        .map_err(LaunchError::Fallback)
+        .and_then(|agent| start_agent(&setup.launcher, &target, &agent, setup.timeouts, cancel));
     match started {
-        Ok(agent) => agent_kernel(agent, launch, size, context, distro),
-        Err(reason) => fallback_kernel(reason, launch, size, context, setup, &target),
+        Ok(agent) => {
+            // Until the kernel runs, a cancel ends the agent (and so its wait).
+            cancel.arm(&agent);
+            let kernel = agent_kernel(agent, launch, size, context, distro);
+            cancel.disarm();
+            if cancel.is_cancelled() {
+                // Dropping the kernel ends it.
+                return Err(FailureReason::Other);
+            }
+            kernel
+        }
+        Err(LaunchError::Cancelled) => Err(FailureReason::Other),
+        Err(LaunchError::Fallback(reason)) => {
+            fallback_kernel(reason, launch, size, context, setup, &target)
+        }
     }
 }
 
@@ -926,14 +1034,16 @@ fn agent_kernel(
         tracing::warn!(%error, "the agent could not start the kernel");
         wsl_failure(&error)
     })?;
-    let console_pty::wsl::WslSession { pty, reader, writer, channel, crop } = session;
-    // The host's CROP endpoint (ADR-115) is not there yet: no token was given, and the agent
-    // serves no socket.
-    drop(crop);
+    // The host's CROP endpoint (ADR-115) is not there yet: no token was given, so there is no
+    // relay, and a producer connection from the agent ends the session (A-1).
+    let console_pty::wsl::WslSession { pty, reader, writer, channel, .. } = session;
     let ends = channel.map(|(to_shell, from_shell)| {
         (Box::new(to_shell) as ChannelOut, Box::new(from_shell) as ChannelIn)
     });
-    let wsl = WslInfo { identity, fallback: None, lost: Arc::new(AtomicBool::new(false)) };
+    let note =
+        hello.directory_note.as_deref().map(|note| String::from_utf8_lossy(note).into_owned());
+    let lost = Arc::new(AtomicBool::new(false));
+    let wsl = WslInfo { identity, fallback: None, note, lost };
     let threads = Threads { reader, writer, ends, rebind: false, degraded: false, wsl: Some(wsl) };
     let kernel = start_threads(Term::Wsl(Arc::new(pty)), threads, context)?;
     tracing::info!(pid = kernel.pid(), distro, ?integration, "WSL2 kernel started by its agent");
@@ -1006,8 +1116,7 @@ fn fallback_kernel(
         env,
         size: PtySize::new(size.cols(), size.rows()),
     };
-    let wsl =
-        WslInfo { identity: None, fallback: Some(reason), lost: Arc::new(AtomicBool::new(false)) };
+    let wsl = WslInfo { fallback: Some(reason), ..WslInfo::default() };
     let kernel = start_native(spec, Vec::new(), None, context, Some(wsl))?;
     tracing::info!(pid = kernel.pid(), "WSL2 kernel started in fallback mode");
     Ok((kernel, None))
@@ -1123,6 +1232,12 @@ fn wait_loop(term: &Term, events: &mpsc::UnboundedSender<Event>, lost: Option<&A
                     }
                     break KernelExit::Unknown;
                 }
+                // The host ended the agent: it broke the protocol or could not be written to
+                // (logged where it was found), not a stopped VM.
+                Some(AgentEnd::Broken) => break KernelExit::Unknown,
+                // The host ended the agent's process after a terminate or kill that did not
+                // reach it: the kernel's process group went with it.
+                Some(AgentEnd::Killed) => break KernelExit::Signal(9),
                 None => {}
             },
         }
@@ -1217,6 +1332,14 @@ impl Kernel {
     #[must_use]
     pub fn wsl_fallback(&self) -> Option<FallbackReason> {
         self.wsl.as_ref().and_then(|wsl| wsl.fallback)
+    }
+
+    /// What the agent of a WSL2 kernel noted about its private directory: why it passed over a
+    /// place, or that it has none (then no Full level for shells that need files, and no CROP).
+    /// Untrusted text from the distribution, for the surface to show (ADR-116).
+    #[must_use]
+    pub fn wsl_note(&self) -> Option<&str> {
+        self.wsl.as_ref()?.note.as_deref()
     }
 
     /// Who a WSL2 kernel started through its agent runs as, and that user's default shell from

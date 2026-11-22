@@ -3,27 +3,35 @@
 //!
 //! The pseudoterminal is a real Linux one, allocated by `console-wsl-agent` inside the
 //! distribution; this module talks to the agent over a child process's standard streams: on
-//! Windows `wsl.exe --distribution <name> --exec <agent>` ([`launch`]), in tests on Linux the
-//! agent itself. Nothing listens, and nothing here is specific to one operating system.
+//! Windows `wsl.exe --distribution <name> --exec /bin/sh -c <start> …` ([`launch`]), in tests on
+//! Linux the agent itself. Nothing listens, and nothing here is specific to one operating
+//! system.
 //!
-//! * [`Agent::start`] starts the child, exchanges the preambles, and waits for the agent's
-//!   `Hello` (refused: [`WslError::Refused`]; another build: [`WslError::OtherBuild`]).
+//! * [`Agent::start_verified`] runs the start of `console_wsl::install`: it reads the installed
+//!   copy the start streams, hashes it, answers `go` only for a byte-exact copy, and then waits
+//!   for the agent's `Hello` on the same pipes. [`Agent::start`] starts a process that speaks
+//!   A-1 at once (tests).
 //! * [`Agent::spawn`] starts the kernel and returns a [`WslSession`]: the same operations a
 //!   native [`crate::Pty`] has ([`WslPty`]), a blocking reader and writer of the terminal, the
-//!   kernel channel's two ends, and the CROP relay.
+//!   kernel channel's two ends, and, when the session has a CROP token, the CROP relay.
 //!
-//! One thread per session reads the agent's frames and sorts them into per-stream buffers. Each
-//! buffer holds at most its A-1 window, because the agent sends no more without credit, and
-//! credit goes back only as the session host takes bytes. So when the host stops reading the
-//! terminal (no daemon credit, spec §6.5), the agent stops reading it too, and the program's
-//! writes block inside the distribution: no memory grows on either side. The kernel channel and
-//! every producer connection have windows of their own, so one never holds up another.
+//! **Nothing waits for the agent but two threads of its own.** One thread reads the agent's
+//! frames and sorts them into per-stream buffers; each holds at most its A-1 window, because the
+//! agent sends no more without credit. One thread writes every frame to the agent from a queue:
+//! credit is summed per stream rather than queued, data is bounded by the agent's windows and
+//! merged per stream, and control frames are at most [`MAX_CONTROL_FRAMES`] (more means the
+//! agent reads nothing: it is ended). So resize, interrupt, terminate, kill, and the terminal's
+//! reader never block on the pipe, whatever the agent does. A terminate or kill that is not
+//! written within [`SIGNAL_DEADLINE`] ends the agent's process (`wsl.exe`), and with it the
+//! session.
 //!
 //! **The end.** The agent reports the kernel's exit status (`Exited`). If its stream ends
-//! without one, the agent is gone (the WSL VM stopped, `wsl --shutdown`, a crash): [`WslPty::wait`]
-//! returns [`AgentEnd::Lost`], which the session host reports as `Lost(WslStopped)` (spec
-//! §6.8 "WSL VM shutdown", §6.10). Dropping the [`WslPty`] ends the child process; the agent
-//! sees the end of its input and kills the kernel's process group.
+//! without one, the agent is gone (the WSL VM stopped, `wsl --shutdown`, a crash):
+//! [`AgentEnd::Lost`], which the session host reports as `Lost(WslStopped)` (spec §6.8 "WSL VM
+//! shutdown", §6.10). A protocol violation, or a write to the agent that fails, is
+//! [`AgentEnd::Broken`]; a process ended for an unanswered terminate or kill is
+//! [`AgentEnd::Killed`]. Dropping the [`WslPty`] ends the child process first; the agent sees
+//! the end of its input and kills the kernel's process group.
 
 #[path = "wsl_launch.rs"]
 pub mod launch;
@@ -31,25 +39,46 @@ pub mod launch;
 /// Protocol A-1 and the install logic, for the session host and its tests.
 pub use console_wsl::install::fallback_args;
 pub use console_wsl::protocol;
-pub use console_wsl::{AgentArch, AgentBinary, FallbackReason, WslTarget, validate_distro_name};
+pub use console_wsl::{
+    AgentArch, AgentBinary, CheckOutcome, FallbackReason, WslTarget, validate_distro_name,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use console_domain::ExitStatus;
+use console_wsl::CheckReader;
+use console_wsl::install::{GO, NO_GO};
 use console_wsl::protocol::{
     A1Error, AGENT_PREAMBLE, CreditWindow, Direction, HOST_PREAMBLE, Hello, Inflow,
     MAX_CROP_CONNECTIONS, MAX_DATA, MAX_TRANSLATIONS, Refusal, Signal, Spawn, SpawnFailure, Stream,
     ToAgent, ToHost, Translation, VERSION, build_id, read_preamble,
 };
 
-/// The most of the agent's standard error kept for the log.
+/// The most of the agent's standard error kept for the log; the rest is read and dropped.
 const MAX_STDERR: usize = 4096;
+
+/// Control frames (everything but data and credit) that may wait for the agent to read them.
+/// More means the agent reads nothing at all: it is ended.
+pub const MAX_CONTROL_FRAMES: usize = 256;
+
+/// How long a terminate or kill may wait to reach the agent before the host ends the agent's
+/// process itself.
+pub const SIGNAL_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Producer events that may wait for the session host's CROP endpoint. Data events of one
+/// connection are merged, so a well-behaved agent never comes near it; beyond it the agent
+/// broke the protocol.
+pub const MAX_CROP_EVENTS: usize = 4 * MAX_CROP_CONNECTIONS;
+
+/// How long the host waits for the start to exit once it said all it says, to read its status.
+const EXIT_WAIT: Duration = Duration::from_secs(5);
 
 /// A process that speaks A-1 on its standard streams: what [`Agent::start`] starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +132,14 @@ pub enum WslError {
     /// The agent is of another A-1 revision or build than this host.
     #[error("the agent is of another build: {0}")]
     OtherBuild(String),
+    /// The agent says it runs as root, or as another user than the start reported.
+    #[error("the agent runs as user {found}, not as {expected:?}")]
+    WrongUser {
+        /// The user ID the start reported, if it was verified.
+        expected: Option<u32>,
+        /// The user ID of the hello.
+        found: u32,
+    },
     /// The agent could not start the kernel.
     #[error("the agent could not start the kernel: {0:?}")]
     SpawnFailed(SpawnFailure),
@@ -112,6 +149,19 @@ pub enum WslError {
     /// Too many questions are in flight ([`MAX_TRANSLATIONS`]).
     #[error("too many questions in flight")]
     Busy,
+    /// The start was cancelled ([`Cancel`]).
+    #[error("the start was cancelled")]
+    Cancelled,
+}
+
+/// Why [`Agent::start_verified`] did not give an agent.
+#[derive(Debug)]
+pub enum StartError {
+    /// The start did not verify the installed copy, and nothing ran: install it (for
+    /// [`CheckOutcome::Install`]) or fall back.
+    NotVerified(CheckOutcome),
+    /// The verified agent did not complete its hello.
+    Agent(WslError),
 }
 
 /// How the kernel of a WSL2 session ended.
@@ -122,12 +172,17 @@ pub enum AgentEnd {
     /// The agent's stream ended without an exit report: the WSL VM stopped, or the agent died
     /// (spec §6.8, §6.10: `Lost(WslStopped)`).
     Lost,
+    /// The agent broke protocol A-1, or the host could not write to it; the host ended it.
+    Broken,
+    /// The host ended the agent's process because a terminate or kill did not reach it within
+    /// [`SIGNAL_DEADLINE`], or because the session was dropped.
+    Killed,
 }
 
 /// What a producer connection relayed by the agent did ([`CropRelay::next_event`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CropEvent {
-    /// A producer connected and presented the session's token.
+    /// A producer connected and presented the session's token (the agent checked it).
     Open {
         /// The connection.
         conn: u32,
@@ -146,6 +201,98 @@ pub enum CropEvent {
         /// The connection.
         conn: u32,
     },
+}
+
+/// Cancels a start in progress: the process it waits for is ended, and the start returns
+/// [`WslError::Cancelled`]. Cheap to clone; every clone cancels the same start.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    inner: Arc<Mutex<CancelState>>,
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    hook: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cancel").field("cancelled", &self.is_cancelled()).finish()
+    }
+}
+
+impl Cancel {
+    /// A start that is not cancelled.
+    #[must_use]
+    pub fn new() -> Cancel {
+        Cancel::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CancelState> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Cancels: ends the process the start waits for, now or as soon as there is one.
+    pub fn cancel(&self) {
+        let hook = {
+            let mut state = self.lock();
+            state.cancelled = true;
+            state.hook.take()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Whether [`cancel`](Self::cancel) was called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    /// Ends `agent` when this is cancelled (at once, if it already is), until
+    /// [`disarm`](Self::disarm).
+    pub fn arm(&self, agent: &Agent) {
+        self.arm_inner(&agent.inner);
+    }
+
+    fn arm_inner(&self, inner: &Arc<Inner>) {
+        let weak: Weak<Inner> = Arc::downgrade(inner);
+        let hook = Box::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.end(End::Killed);
+            }
+        });
+        let run_now = {
+            let mut state = self.lock();
+            if state.cancelled {
+                Some(hook)
+            } else {
+                state.hook = Some(hook);
+                None
+            }
+        };
+        if let Some(hook) = run_now {
+            hook();
+        }
+    }
+
+    /// Stops ending anything on [`cancel`](Self::cancel).
+    pub fn disarm(&self) {
+        self.lock().hook = None;
+    }
+}
+
+/// How the agent's stream ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum End {
+    /// It ended by itself.
+    Stream,
+    /// The agent broke the protocol or could not be written to (logged).
+    Broken(String),
+    /// The host ended its process.
+    Killed,
 }
 
 /// One stream from the agent: what arrived and was not taken yet.
@@ -167,10 +314,29 @@ impl Incoming {
 struct CropConn {
     inflow: Inflow,
     send: CreditWindow,
+    /// The agent said the producer closed it: nothing more may come.
+    closed_by_agent: bool,
+}
+
+/// Where a verified start is ([`Agent::start_verified`]).
+#[derive(Debug, Default)]
+enum Gate {
+    /// No gate: the process speaks A-1 at once.
+    #[default]
+    None,
+    /// Reading the installed copy.
+    Reading,
+    /// The output decided (the start waits for its answer).
+    Decided(Box<CheckReader>),
+    /// The start ended by itself before it decided.
+    Ended(Box<CheckReader>),
+    /// The answer was given: `go` (`true`) or not.
+    Answered(bool),
 }
 
 #[derive(Debug, Default)]
 struct State {
+    gate: Gate,
     hello: Option<Hello>,
     refused: Option<Refusal>,
     spawned: Option<Result<u32, SpawnFailure>>,
@@ -178,22 +344,60 @@ struct State {
     channel: Option<Incoming>,
     send_pty: Option<CreditWindow>,
     send_channel: Option<CreditWindow>,
+    /// The session has a CROP token and a consumer for its connections.
+    crop_enabled: bool,
     crop: HashMap<u32, CropConn>,
+    /// The highest connection number the agent opened (numbers are never reused).
+    crop_highest: u32,
     crop_events: VecDeque<CropEvent>,
     exit: Option<ExitStatus>,
-    /// The agent's stream ended, or broke the protocol (then with the reason).
-    gone: Option<String>,
+    gone: Option<End>,
     translations: HashMap<u32, Option<Translation>>,
     next_req: u32,
     high_water: usize,
+}
+
+/// A frame for the writer.
+#[derive(Debug)]
+enum Item {
+    /// Bytes as they are (`go`, the host's preamble).
+    Raw(Vec<u8>),
+    /// A frame.
+    Frame(ToAgent),
+}
+
+impl Item {
+    fn is_control(&self) -> bool {
+        !matches!(
+            self,
+            Item::Frame(ToAgent::PtyInput(_) | ToAgent::ChannelInput(_) | ToAgent::CropData { .. })
+        )
+    }
+}
+
+/// What waits for the writer thread.
+#[derive(Debug, Default)]
+struct Outbox {
+    items: VecDeque<Item>,
+    /// Credit to return, summed per stream.
+    credit: HashMap<Stream, u32>,
+    /// Control items queued.
+    control: usize,
+    /// Items queued and written so far, to see whether one was written.
+    queued: u64,
+    written: u64,
+    closed: bool,
 }
 
 /// What every handle of one agent shares.
 struct Inner {
     state: Mutex<State>,
     changed: Condvar,
-    out: Mutex<Option<BufWriter<ChildStdin>>>,
+    outbox: Mutex<Outbox>,
+    outbox_changed: Condvar,
     child: Mutex<Option<Child>>,
+    /// A terminate or kill is being watched ([`SIGNAL_DEADLINE`]).
+    watching: AtomicBool,
 }
 
 impl std::fmt::Debug for Inner {
@@ -202,9 +406,13 @@ impl std::fmt::Debug for Inner {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.state)
     }
 
     /// Waits for the next change.
@@ -226,30 +434,168 @@ impl Inner {
         Some(state)
     }
 
-    /// Writes one frame to the agent. A failed write means the agent is gone.
-    fn send(&self, message: &ToAgent) -> Result<(), WslError> {
-        let frame = message.encode().map_err(|error| WslError::Gone(error.to_string()))?;
-        let mut out = self.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(writer) = out.as_mut() else {
+    /// Queues `item` for the writer; never waits. Credit-bounded data is always taken; a
+    /// control item beyond [`MAX_CONTROL_FRAMES`] means the agent reads nothing, and ends it.
+    fn queue(&self, item: Item) -> Result<u64, WslError> {
+        let mut outbox = lock(&self.outbox);
+        if outbox.closed {
             return Err(WslError::Gone("the agent's input is closed".into()));
-        };
-        if let Err(error) = writer.write_all(&frame).and_then(|()| writer.flush()) {
-            *out = None;
-            drop(out);
-            self.ended(format!("writing to the agent failed: {error}"));
-            return Err(WslError::Gone(error.to_string()));
+        }
+        let control = item.is_control();
+        if control && outbox.control >= MAX_CONTROL_FRAMES {
+            drop(outbox);
+            tracing::warn!("the WSL agent reads none of its input; ending it");
+            self.end(End::Broken("the agent reads none of its input".into()));
+            return Err(WslError::Gone("the agent reads none of its input".into()));
+        }
+        // Data of one stream right after more data of it is merged: small writes do not make
+        // many frames.
+        if let Item::Frame(frame) = &item
+            && let Some(Item::Frame(last)) = outbox.items.back_mut()
+            && merge(last, frame)
+        {
+            self.outbox_changed.notify_all();
+            return Ok(outbox.queued);
+        }
+        // An interrupt while one waits is merged into it.
+        if let Item::Frame(ToAgent::Signal(Signal::Interrupt)) = item
+            && outbox
+                .items
+                .iter()
+                .any(|waiting| matches!(waiting, Item::Frame(ToAgent::Signal(Signal::Interrupt))))
+        {
+            return Ok(outbox.queued);
+        }
+        // A resize replaces one still waiting.
+        if let Item::Frame(ToAgent::Resize { .. }) = item
+            && let Some(waiting) = outbox
+                .items
+                .iter_mut()
+                .find(|waiting| matches!(waiting, Item::Frame(ToAgent::Resize { .. })))
+        {
+            *waiting = item;
+            self.outbox_changed.notify_all();
+            return Ok(outbox.queued);
+        }
+        if control {
+            outbox.control += 1;
+        }
+        outbox.items.push_back(item);
+        outbox.queued += 1;
+        let sequence = outbox.queued;
+        drop(outbox);
+        self.outbox_changed.notify_all();
+        Ok(sequence)
+    }
+
+    /// Queues a frame.
+    fn send(&self, message: ToAgent) -> Result<u64, WslError> {
+        self.queue(Item::Frame(message))
+    }
+
+    /// Adds credit for `stream`; the writer sends it. Never waits.
+    fn credit(&self, stream: Stream, bytes: u32) {
+        let mut outbox = lock(&self.outbox);
+        if outbox.closed {
+            return;
+        }
+        let total = outbox.credit.entry(stream).or_insert(0);
+        *total = total.saturating_add(bytes);
+        drop(outbox);
+        self.outbox_changed.notify_all();
+    }
+
+    /// Queues `signal`; a terminate or kill that has not reached the agent within
+    /// [`SIGNAL_DEADLINE`] ends the agent's process (a thread watches it).
+    fn signal(self: &Arc<Self>, signal: Signal) -> Result<(), WslError> {
+        let sequence = self.send(ToAgent::Signal(signal))?;
+        if signal == Signal::Interrupt || self.watching.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let watched = Arc::downgrade(self);
+        let started = std::thread::Builder::new().name("wsl-signal".into()).spawn(move || {
+            let Some(inner) = watched.upgrade() else { return };
+            let deadline = Instant::now() + SIGNAL_DEADLINE;
+            let mut outbox = lock(&inner.outbox);
+            while outbox.written < sequence && !outbox.closed {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+                outbox = inner
+                    .outbox_changed
+                    .wait_timeout(outbox, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            let reached = outbox.written >= sequence;
+            drop(outbox);
+            if !reached && inner.lock().gone.is_none() {
+                tracing::warn!(
+                    "a terminate or kill did not reach the WSL agent; ending its process"
+                );
+                inner.end(End::Killed);
+            }
+            inner.watching.store(false, Ordering::SeqCst);
+        });
+        if started.is_err() {
+            // Without a watcher the agent is ended at once rather than never.
+            self.watching.store(false, Ordering::SeqCst);
+            self.end(End::Killed);
         }
         Ok(())
     }
 
-    /// The agent's stream ended (`reason`).
-    fn ended(&self, reason: String) {
+    /// The agent's stream ended (`end`, unless an earlier end is known).
+    fn ended(&self, end: End) {
         let mut state = self.lock();
         if state.gone.is_none() {
-            state.gone = Some(reason);
+            if let End::Broken(reason) = &end {
+                tracing::warn!(%reason, "the WSL agent session is broken");
+            }
+            state.gone = Some(end);
         }
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// Ends the agent: the child process first (so that nothing waits on its pipes), then the
+    /// writer, which closes the agent's input once it can. The process is reaped on a thread
+    /// of its own.
+    fn end(&self, end: End) {
+        let child = lock(&self.child).take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let reap = std::thread::Builder::new().name("wsl-reap".into()).spawn(move || {
+                let _ = child.wait();
+            });
+            if let Err(error) = reap {
+                tracing::debug!(%error, "no thread to reap the agent's process");
+            }
+        }
+        {
+            let mut outbox = lock(&self.outbox);
+            outbox.closed = true;
+            outbox.items.clear();
+            outbox.credit.clear();
+        }
+        self.outbox_changed.notify_all();
+        self.ended(end);
+    }
+
+    /// The exit code of the child, waiting up to `timeout` for it to end.
+    fn exit_code(&self, timeout: Duration) -> Option<i32> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let mut child = lock(&self.child);
+                let child = child.as_mut()?;
+                if let Ok(Some(status)) = child.try_wait() {
+                    return status.code();
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Sorts one frame from the agent into the state. An error ends the session.
@@ -295,37 +641,55 @@ impl Inner {
                 };
                 match (window, stream) {
                     (Some(window), _) => window.grant(bytes)?,
-                    // Crossed a close.
-                    (None, Stream::Crop(_)) => {}
-                    (None, _) => return Err(A1Error::Violation("credit for a closed stream")),
+                    // Crossed a close of the channel or of a connection by the host.
+                    (None, Stream::Channel | Stream::Crop(_)) => {}
+                    (None, Stream::Pty) => {
+                        return Err(A1Error::Violation("credit before the spawn"));
+                    }
                 }
             }
             ToHost::CropOpen { conn, pid } => {
-                if state.crop.contains_key(&conn) || state.crop.len() >= MAX_CROP_CONNECTIONS {
-                    return Err(A1Error::Violation("a CROP connection beyond the limit"));
+                if !state.crop_enabled {
+                    return Err(A1Error::Violation("a CROP connection without CROP"));
                 }
-                let window = Stream::Crop(conn);
+                if conn <= state.crop_highest || state.crop.len() >= MAX_CROP_CONNECTIONS {
+                    return Err(A1Error::Violation("a CROP connection out of order or too many"));
+                }
+                state.crop_highest = conn;
+                let stream = Stream::Crop(conn);
                 state.crop.insert(
                     conn,
                     CropConn {
-                        inflow: Inflow::new(window.window(true)),
-                        send: CreditWindow::new(window.window(false)),
+                        inflow: Inflow::new(stream.window(true)),
+                        send: CreditWindow::new(stream.window(false)),
+                        closed_by_agent: false,
                     },
                 );
-                state.crop_events.push_back(CropEvent::Open { conn, pid });
+                push_crop(&mut state, CropEvent::Open { conn, pid })?;
             }
-            ToHost::CropData { conn, data } => {
-                // Data of a connection the host closed crossed the close: dropped.
-                if let Some(open) = state.crop.get_mut(&conn) {
+            ToHost::CropData { conn, data } => match state.crop.get_mut(&conn) {
+                Some(open) if open.closed_by_agent => {
+                    return Err(A1Error::Violation("CROP data after its close"));
+                }
+                Some(open) => {
                     open.inflow.received(data.len())?;
-                    state.crop_events.push_back(CropEvent::Data { conn, data });
+                    push_crop(&mut state, CropEvent::Data { conn, data })?;
                 }
-            }
-            ToHost::CropClose { conn } => {
-                if state.crop.contains_key(&conn) {
-                    state.crop_events.push_back(CropEvent::Closed { conn });
+                // Released by the host while this was on its way: dropped.
+                None if state.crop_enabled && conn <= state.crop_highest => {}
+                None => return Err(A1Error::Violation("CROP data of no connection")),
+            },
+            ToHost::CropClose { conn } => match state.crop.get_mut(&conn) {
+                Some(open) if open.closed_by_agent => {
+                    return Err(A1Error::Violation("a second CROP close"));
                 }
-            }
+                Some(open) => {
+                    open.closed_by_agent = true;
+                    push_crop(&mut state, CropEvent::Closed { conn })?;
+                }
+                None if state.crop_enabled && conn <= state.crop_highest => {}
+                None => return Err(A1Error::Violation("a CROP close of no connection")),
+            },
             ToHost::Translated { req, result } => {
                 // An answer nobody waits for any more is dropped.
                 if let Some(slot) = state.translations.get_mut(&req) {
@@ -345,7 +709,7 @@ impl Inner {
     }
 
     /// Reads up to `buf.len()` bytes of an incoming stream, waiting while it is empty; `Ok(0)`
-    /// at its end or when the agent is gone. Returns the credit to send.
+    /// at its end or when the agent is gone. The credit goes back through the writer.
     fn read(&self, channel: bool, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -363,9 +727,7 @@ impl Inner {
                 let credit = incoming.inflow.consumed(len);
                 drop(state);
                 if let Some(bytes) = credit {
-                    let stream = if channel { Stream::Channel } else { Stream::Pty };
-                    // A failure marks the agent gone; the bytes read are still the reader's.
-                    let _ = self.send(&ToAgent::Credit { stream, bytes });
+                    self.credit(if channel { Stream::Channel } else { Stream::Pty }, bytes);
                 }
                 return Ok(len);
             }
@@ -376,15 +738,16 @@ impl Inner {
         }
     }
 
-    /// Sends up to `buf.len()` bytes of an outgoing stream, waiting for credit.
+    /// Sends up to `buf.len()` bytes of an outgoing stream, waiting for the agent's credit
+    /// (never for the pipe).
     fn write(&self, stream: Stream, buf: &[u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
         let mut state = self.lock();
         loop {
-            if let Some(reason) = &state.gone {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
+            if state.gone.is_some() {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the agent is gone"));
             }
             let window = match stream {
                 Stream::Pty => state.send_pty.as_mut(),
@@ -403,7 +766,7 @@ impl Inner {
                     Stream::Channel => ToAgent::ChannelInput(data),
                     Stream::Crop(conn) => ToAgent::CropData { conn, data },
                 };
-                self.send(&message).map_err(|error| {
+                self.send(message).map_err(|error| {
                     io::Error::new(io::ErrorKind::BrokenPipe, error.to_string())
                 })?;
                 return Ok(taken);
@@ -427,7 +790,7 @@ impl Inner {
         let req = state.next_req;
         state.translations.insert(req, None);
         drop(state);
-        let sent = self.send(&ToAgent::Translate { req, to, path: path.to_vec() });
+        let sent = self.send(ToAgent::Translate { req, to, path: path.to_vec() });
         let mut state = self.lock();
         if let Err(error) = sent {
             state.translations.remove(&req);
@@ -438,8 +801,8 @@ impl Inner {
                 let answer = state.translations.remove(&req).flatten();
                 return Ok(answer.unwrap_or(Translation::Failed));
             }
-            if let Some(reason) = &state.gone {
-                let reason = reason.clone();
+            if let Some(end) = &state.gone {
+                let reason = format!("{end:?}");
                 state.translations.remove(&req);
                 return Err(WslError::Gone(reason));
             }
@@ -452,49 +815,162 @@ impl Inner {
             }
         }
     }
+}
 
-    /// Ends the child process: the agent sees the end of its input and kills the kernel's
-    /// process group. The process is reaped on a thread of its own.
-    fn shut_down(&self) {
-        *self.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let reap = std::thread::Builder::new().name("wsl-reap".into()).spawn(move || {
-                let _ = child.wait();
-            });
-            if let Err(error) = reap {
-                tracing::debug!(%error, "no thread to reap the agent's process");
-            }
-        }
+/// Queues a producer event: data right after more data of the same connection is merged, so
+/// the queue holds a few events per connection at most; beyond [`MAX_CROP_EVENTS`] the agent
+/// broke the protocol.
+fn push_crop(state: &mut State, event: CropEvent) -> Result<(), A1Error> {
+    if let CropEvent::Data { conn, data } = &event
+        && let Some(CropEvent::Data { data: queued, .. }) =
+            state.crop_events.iter_mut().rev().find(|queued| crop_conn(queued) == *conn)
+    {
+        queued.extend_from_slice(data);
+        return Ok(());
+    }
+    if state.crop_events.len() >= MAX_CROP_EVENTS {
+        return Err(A1Error::Violation("too many CROP events waiting"));
+    }
+    state.crop_events.push_back(event);
+    Ok(())
+}
+
+fn crop_conn(event: &CropEvent) -> u32 {
+    match event {
+        CropEvent::Open { conn, .. }
+        | CropEvent::Data { conn, .. }
+        | CropEvent::Closed { conn } => *conn,
     }
 }
 
-/// Reads the agent's frames until its stream ends.
-fn demultiplex(inner: &Inner, stdout: impl Read) {
+/// Merges `next` into `last` when both are data of the same stream and fit one frame.
+fn merge(last: &mut ToAgent, next: &ToAgent) -> bool {
+    let (into, from) = match (last, next) {
+        (ToAgent::PtyInput(into), ToAgent::PtyInput(from))
+        | (ToAgent::ChannelInput(into), ToAgent::ChannelInput(from)) => (into, from),
+        (ToAgent::CropData { conn: a, data: into }, ToAgent::CropData { conn: b, data: from })
+            if a == b =>
+        {
+            (into, from)
+        }
+        _ => return false,
+    };
+    if into.len() + from.len() > MAX_DATA {
+        return false;
+    }
+    into.extend_from_slice(from);
+    true
+}
+
+/// Writes what the outbox holds to the agent, credit first, until the outbox closes. Only this
+/// thread ever waits on the agent's input pipe.
+fn write_loop(inner: &Inner, stdin: ChildStdin) {
+    let mut stdin = io::BufWriter::with_capacity(MAX_DATA + 64, stdin);
+    loop {
+        let (credit, items) = {
+            let mut outbox = lock(&inner.outbox);
+            while outbox.items.is_empty() && outbox.credit.is_empty() && !outbox.closed {
+                outbox = inner
+                    .outbox_changed
+                    .wait(outbox)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if outbox.closed {
+                return;
+            }
+            outbox.control = 0;
+            (std::mem::take(&mut outbox.credit), std::mem::take(&mut outbox.items))
+        };
+        let count = items.len() as u64;
+        let mut written = Ok(());
+        for (stream, bytes) in credit {
+            // Credit is summed per stream; a sum beyond one frame's bound goes in several.
+            let mut left = bytes;
+            while left > 0 && written.is_ok() {
+                let part = left.min(stream.window(false).min(stream.window(true)));
+                left -= part;
+                written = ToAgent::Credit { stream, bytes: part }
+                    .encode()
+                    .map_err(|error| io::Error::other(error.to_string()))
+                    .and_then(|frame| stdin.write_all(&frame));
+            }
+        }
+        for item in items {
+            if written.is_err() {
+                break;
+            }
+            written = match item {
+                Item::Raw(bytes) => stdin.write_all(&bytes),
+                Item::Frame(message) => message
+                    .encode()
+                    .map_err(|error| io::Error::other(error.to_string()))
+                    .and_then(|frame| stdin.write_all(&frame)),
+            };
+        }
+        if let Err(error) = written.and_then(|()| stdin.flush()) {
+            let closed = lock(&inner.outbox).closed;
+            if !closed {
+                inner.end(End::Broken(format!("writing to the agent failed: {error}")));
+            }
+            return;
+        }
+        let mut outbox = lock(&inner.outbox);
+        outbox.written += count;
+        drop(outbox);
+        inner.outbox_changed.notify_all();
+    }
+}
+
+/// Reads the start's verification output into its reader (a verified start), then the agent's
+/// frames until its stream ends.
+fn read_loop(inner: &Inner, stdout: impl Read, gate: Option<CheckReader>) {
     let mut input = BufReader::with_capacity(MAX_DATA + 64, stdout);
+    if let Some(mut reader) = gate {
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            if reader.decided() {
+                inner.lock().gate = Gate::Decided(Box::new(reader));
+                inner.changed.notify_all();
+                break;
+            }
+            match input.read(&mut buffer) {
+                Ok(0) | Err(_) => {
+                    inner.lock().gate = Gate::Ended(Box::new(reader));
+                    inner.changed.notify_all();
+                    return;
+                }
+                Ok(read) => reader.feed(&buffer[..read]),
+            }
+        }
+        // The start waits for the answer; nothing more comes until then.
+        let mut state = inner.lock();
+        loop {
+            match state.gate {
+                Gate::Answered(true) => break,
+                Gate::Answered(false) => return,
+                _ if state.gone.is_some() => return,
+                _ => state = inner.wait(state),
+            }
+        }
+    }
     if let Err(error) = read_preamble(&mut input, &AGENT_PREAMBLE) {
-        inner.ended(format!("the agent's stream: {error}"));
+        inner.end(End::Broken(format!("the agent's stream: {error}")));
         return;
     }
     loop {
         match ToHost::read_from(&mut input) {
             Ok(Some(message)) => {
                 if let Err(error) = inner.receive(message) {
-                    tracing::warn!(%error, "the agent broke protocol A-1; ending the session");
-                    inner.ended(error.to_string());
-                    inner.shut_down();
+                    inner.end(End::Broken(format!("the agent broke protocol A-1: {error}")));
                     return;
                 }
             }
             Ok(None) => {
-                inner.ended("the agent's stream ended".into());
+                inner.ended(End::Stream);
                 return;
             }
             Err(error) => {
-                tracing::warn!(%error, "the agent's stream failed");
-                inner.ended(error.to_string());
-                inner.shut_down();
+                inner.end(End::Broken(format!("the agent's stream failed: {error}")));
                 return;
             }
         }
@@ -502,10 +978,15 @@ fn demultiplex(inner: &Inner, stdout: impl Read) {
 }
 
 /// Keeps the beginning of the agent's standard error for the log (`wsl.exe` writes its own
-/// messages there); untrusted text, logged at debug level only.
-fn drain_stderr(stderr: impl Read) {
+/// messages there) and reads and drops the rest, so that the agent never meets a closed pipe;
+/// untrusted text, logged at debug level only.
+fn drain_stderr(mut stderr: impl Read) {
     let mut kept = Vec::new();
-    let _ = stderr.take(MAX_STDERR as u64).read_to_end(&mut kept);
+    let mut buffer = [0u8; 4096];
+    while let Ok(read @ 1..) = stderr.read(&mut buffer) {
+        let room = MAX_STDERR.saturating_sub(kept.len());
+        kept.extend_from_slice(&buffer[..read.min(room)]);
+    }
     if !kept.is_empty() {
         tracing::debug!(stderr = %String::from_utf8_lossy(&kept), "the agent's standard error");
     }
@@ -520,76 +1001,140 @@ pub struct Agent {
     handed_over: bool,
 }
 
-impl Agent {
-    /// Starts `command`, exchanges the A-1 preambles, and waits up to `timeout` for the agent's
-    /// hello. The agent must be of this build ([`build_id`], [`VERSION`]).
-    pub fn start(command: &AgentCommand, timeout: Duration) -> Result<Agent, WslError> {
-        let deadline = Instant::now() + timeout;
-        let mut child = command.command().spawn().map_err(WslError::Start)?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(WslError::Start(io::Error::other("no standard streams")));
-        };
-        let inner = Arc::new(Inner {
-            state: Mutex::new(State::default()),
-            changed: Condvar::new(),
-            out: Mutex::new(Some(BufWriter::with_capacity(MAX_DATA + 64, stdin))),
-            child: Mutex::new(Some(child)),
+/// Starts `command` and the agent's threads; the first item for the writer is `first`.
+fn begin(command: &AgentCommand, gate: Option<CheckReader>) -> Result<Arc<Inner>, WslError> {
+    let mut child = command.command().spawn().map_err(WslError::Start)?;
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(WslError::Start(io::Error::other("no standard streams")));
+    };
+    let gated = gate.is_some();
+    let inner = Arc::new(Inner {
+        state: Mutex::new(State {
+            gate: if gated { Gate::Reading } else { Gate::None },
+            ..State::default()
+        }),
+        changed: Condvar::new(),
+        outbox: Mutex::new(Outbox::default()),
+        outbox_changed: Condvar::new(),
+        child: Mutex::new(Some(child)),
+        watching: AtomicBool::new(false),
+    });
+    if !gated {
+        inner.queue(Item::Raw(HOST_PREAMBLE.to_vec()))?;
+    }
+    let (reader, writer) = (Arc::clone(&inner), Arc::clone(&inner));
+    let started = std::thread::Builder::new()
+        .name("wsl-agent-read".into())
+        .spawn(move || read_loop(&reader, stdout, gate))
+        .and_then(move |_| {
+            std::thread::Builder::new()
+                .name("wsl-agent-write".into())
+                .spawn(move || write_loop(&writer, stdin))
+        })
+        .and_then(move |_| {
+            std::thread::Builder::new()
+                .name("wsl-agent-stderr".into())
+                .spawn(move || drain_stderr(stderr))
         });
-        let failed = |inner: &Inner, error: WslError| {
-            inner.shut_down();
-            error
-        };
-        let reader = Arc::clone(&inner);
-        let started = std::thread::Builder::new()
-            .name("wsl-agent-read".into())
-            .spawn(move || demultiplex(&reader, stdout))
-            .and_then(move |_| {
-                std::thread::Builder::new()
-                    .name("wsl-agent-stderr".into())
-                    .spawn(move || drain_stderr(stderr))
+    if let Err(error) = started {
+        inner.end(End::Killed);
+        return Err(WslError::Start(error));
+    }
+    Ok(inner)
+}
+
+/// Waits for the agent's hello and checks it: this build, and a user who is not root (and is
+/// `expected_uid` when the start reported one).
+fn await_hello(
+    inner: &Inner,
+    deadline: Instant,
+    expected_uid: Option<u32>,
+    cancel: &Cancel,
+) -> Result<Hello, WslError> {
+    let mut state = inner.lock();
+    let hello = loop {
+        if let Some(refusal) = state.refused {
+            return Err(WslError::Refused(refusal));
+        }
+        if let Some(hello) = state.hello.clone() {
+            break hello;
+        }
+        if state.gone.is_some() {
+            return Err(if cancel.is_cancelled() {
+                WslError::Cancelled
+            } else {
+                WslError::Gone(format!("{:?}", state.gone))
             });
-        if let Err(error) = started {
-            return Err(failed(&inner, WslError::Start(error)));
         }
-        {
-            let mut out = inner.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let written = match out.as_mut() {
-                Some(writer) => writer.write_all(&HOST_PREAMBLE).and_then(|()| writer.flush()),
-                None => Err(io::Error::other("closed")),
-            };
-            drop(out);
-            if let Err(error) = written {
-                return Err(failed(&inner, WslError::Gone(error.to_string())));
+        match inner.wait_until(state, deadline) {
+            Some(next) => state = next,
+            None => return Err(WslError::Timeout),
+        }
+    };
+    drop(state);
+    if hello.version != VERSION || hello.build != build_id() {
+        return Err(WslError::OtherBuild(format!("{} (A-1.{})", hello.build, hello.version)));
+    }
+    if hello.uid == 0 || expected_uid.is_some_and(|uid| uid != hello.uid) {
+        return Err(WslError::WrongUser { expected: expected_uid, found: hello.uid });
+    }
+    if let Some(note) = &hello.directory_note {
+        tracing::warn!(note = %String::from_utf8_lossy(note), "the WSL agent's private directory");
+    }
+    Ok(hello)
+}
+
+impl Agent {
+    /// Starts `command`, a process that speaks A-1 at once, and waits up to `timeout` for the
+    /// agent's hello. The agent must be of this build ([`build_id`], [`VERSION`]) and not run as
+    /// root. `cancel` ends the start.
+    pub fn start(
+        command: &AgentCommand,
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> Result<Agent, WslError> {
+        let deadline = Instant::now() + timeout;
+        let inner = begin(command, None)?;
+        cancel.arm_inner(&inner);
+        let hello = await_hello(&inner, deadline, None, cancel);
+        cancel.disarm();
+        match hello {
+            Ok(hello) => Ok(Agent { inner, hello, handed_over: false }),
+            Err(error) => {
+                inner.end(End::Killed);
+                Err(error)
             }
         }
-        let mut state = inner.lock();
-        let hello = loop {
-            if let Some(refusal) = state.refused {
-                drop(state);
-                return Err(failed(&inner, WslError::Refused(refusal)));
+    }
+
+    /// Runs the start of `console_wsl::install` (`command`, its arguments from
+    /// `install::start_args`): reads the installed copy it streams into a [`CheckReader`] for
+    /// `binary` (up to `check_timeout`), answers `go` only for a verified copy, then waits up to
+    /// `hello_timeout` for the hello of the agent it became, which must run as the user the
+    /// start reported. Anything else ends the process. `cancel` ends the start.
+    pub fn start_verified(
+        command: &AgentCommand,
+        binary: &AgentBinary,
+        check_timeout: Duration,
+        hello_timeout: Duration,
+        cancel: &Cancel,
+    ) -> Result<Agent, StartError> {
+        let deadline = Instant::now() + check_timeout;
+        let inner = begin(command, Some(CheckReader::new(binary))).map_err(StartError::Agent)?;
+        cancel.arm_inner(&inner);
+        let result = verify_and_greet(&inner, deadline, hello_timeout, cancel);
+        cancel.disarm();
+        match result {
+            Ok(hello) => Ok(Agent { inner, hello, handed_over: false }),
+            Err(error) => {
+                inner.end(End::Killed);
+                Err(error)
             }
-            if let Some(hello) = state.hello.clone() {
-                break hello;
-            }
-            if let Some(reason) = state.gone.clone() {
-                drop(state);
-                return Err(failed(&inner, WslError::Gone(reason)));
-            }
-            match inner.wait_until(state, deadline) {
-                Some(next) => state = next,
-                None => return Err(failed(&inner, WslError::Timeout)),
-            }
-        };
-        drop(state);
-        if hello.version != VERSION || hello.build != build_id() {
-            let theirs = format!("{} (A-1.{})", hello.build, hello.version);
-            return Err(failed(&inner, WslError::OtherBuild(theirs)));
         }
-        Ok(Agent { inner, hello, handed_over: false })
     }
 
     /// The agent's hello: its user, the user's shell, its environment, the channel's ends, the
@@ -611,10 +1156,12 @@ impl Agent {
     }
 
     /// Starts the kernel and waits up to `timeout` for the agent's answer. On an error the
-    /// agent is ended.
+    /// agent is ended. A `Spawn` without a CROP token gives no [`CropRelay`], and the agent
+    /// then may open no producer connection (A-1: a violation ends the session).
     pub fn spawn(mut self, spawn: Spawn, timeout: Duration) -> Result<WslSession, WslError> {
         let deadline = Instant::now() + timeout;
         let channel = spawn.channel;
+        let crop = spawn.crop_token.is_some();
         {
             let mut state = self.inner.lock();
             state.pty = Some(Incoming::new(Stream::Pty.window(true)));
@@ -623,8 +1170,9 @@ impl Agent {
                 state.channel = Some(Incoming::new(Stream::Channel.window(true)));
                 state.send_channel = Some(CreditWindow::new(Stream::Channel.window(false)));
             }
+            state.crop_enabled = crop;
         }
-        self.inner.send(&ToAgent::Spawn(spawn))?;
+        self.inner.send(ToAgent::Spawn(spawn))?;
         let mut state = self.inner.lock();
         let pid = loop {
             match state.spawned {
@@ -632,8 +1180,8 @@ impl Agent {
                 Some(Err(failure)) => return Err(WslError::SpawnFailed(failure)),
                 None => {}
             }
-            if let Some(reason) = state.gone.clone() {
-                return Err(WslError::Gone(reason));
+            if let Some(end) = &state.gone {
+                return Err(WslError::Gone(format!("{end:?}")));
             }
             match self.inner.wait_until(state, deadline) {
                 Some(next) => state = next,
@@ -652,17 +1200,62 @@ impl Agent {
             reader: WslReader { inner: Arc::clone(&inner) },
             writer: WslWriter { inner: Arc::clone(&inner) },
             channel,
-            crop: CropRelay { inner: Arc::clone(&inner) },
+            crop: crop.then(|| CropRelay { inner: Arc::clone(&inner) }),
             pty: WslPty { inner, pid },
         })
     }
+}
+
+/// The verification and the hello of [`Agent::start_verified`].
+fn verify_and_greet(
+    inner: &Arc<Inner>,
+    deadline: Instant,
+    hello_timeout: Duration,
+    cancel: &Cancel,
+) -> Result<Hello, StartError> {
+    let mut state = inner.lock();
+    let decided = loop {
+        match std::mem::take(&mut state.gate) {
+            Gate::Decided(reader) => break Some(reader),
+            Gate::Ended(reader) => {
+                drop(state);
+                let outcome = reader.finish(inner.exit_code(EXIT_WAIT));
+                return Err(StartError::NotVerified(outcome));
+            }
+            other => state.gate = other,
+        }
+        if cancel.is_cancelled() {
+            return Err(StartError::Agent(WslError::Cancelled));
+        }
+        if let Some(end) = &state.gone {
+            return Err(StartError::Agent(WslError::Gone(format!("{end:?}"))));
+        }
+        match inner.wait_until(state, deadline) {
+            Some(next) => state = next,
+            None => break None,
+        }
+    };
+    let Some(reader) = decided else { return Err(StartError::Agent(WslError::Timeout)) };
+    let outcome = reader.verdict();
+    let CheckOutcome::Verified { uid, .. } = outcome else {
+        inner.lock().gate = Gate::Answered(false);
+        let _ = inner.queue(Item::Raw(NO_GO.to_vec()));
+        inner.changed.notify_all();
+        return Err(StartError::NotVerified(outcome));
+    };
+    let mut go = GO.to_vec();
+    go.extend_from_slice(&HOST_PREAMBLE);
+    inner.queue(Item::Raw(go)).map_err(StartError::Agent)?;
+    inner.lock().gate = Gate::Answered(true);
+    inner.changed.notify_all();
+    await_hello(inner, Instant::now() + hello_timeout, Some(uid), cancel).map_err(StartError::Agent)
 }
 
 impl Drop for Agent {
     /// An agent whose kernel did not start is ended.
     fn drop(&mut self) {
         if !self.handed_over {
-            self.inner.shut_down();
+            self.inner.end(End::Killed);
         }
     }
 }
@@ -678,14 +1271,15 @@ pub struct WslSession {
     pub writer: WslWriter,
     /// The kernel channel (host → shell, shell → host), when the `Spawn` asked for it.
     pub channel: Option<(WslChannelWriter, WslChannelReader)>,
-    /// Producer connections relayed from the agent's CROP socket.
-    pub crop: CropRelay,
+    /// Producer connections relayed from the agent's CROP socket, when the `Spawn` gave a
+    /// token. Dropping it refuses further connections (a violation ends the session).
+    pub crop: Option<CropRelay>,
 }
 
 /// The operations of a WSL2 kernel, as [`crate::Pty`] has them for native ones (spec §6.7,
-/// WSL2 row): the agent carries them out inside the distribution. None of them waits for the
-/// kernel. Dropping it ends the agent's process, and the agent kills the kernel's process
-/// group.
+/// WSL2 row): the agent carries them out inside the distribution. None of them waits, for the
+/// kernel or for the agent. Dropping it ends the agent's process, and the agent kills the
+/// kernel's process group.
 #[derive(Debug)]
 pub struct WslPty {
     inner: Arc<Inner>,
@@ -699,25 +1293,28 @@ impl WslPty {
         self.pid
     }
 
-    /// Changes the terminal size; the foreground program sees `SIGWINCH`.
+    /// Changes the terminal size; the foreground program sees `SIGWINCH`. A resize that has
+    /// not reached the agent yet is replaced.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), WslError> {
-        self.inner.send(&ToAgent::Resize { cols, rows })
+        self.inner.send(ToAgent::Resize { cols, rows }).map(drop)
     }
 
     /// Ctrl-C through the terminal: the line discipline interrupts the foreground process
     /// group.
     pub fn interrupt(&self) -> Result<(), WslError> {
-        self.inner.send(&ToAgent::Signal(Signal::Interrupt))
+        self.inner.signal(Signal::Interrupt)
     }
 
-    /// `SIGHUP` to the kernel's process group.
+    /// `SIGHUP` to the kernel's process group; if that does not reach the agent within
+    /// [`SIGNAL_DEADLINE`], the agent's process is ended.
     pub fn terminate(&self) -> Result<(), WslError> {
-        self.inner.send(&ToAgent::Signal(Signal::Terminate))
+        self.inner.signal(Signal::Terminate)
     }
 
-    /// `SIGKILL` to the kernel's process group.
+    /// `SIGKILL` to the kernel's process group; if that does not reach the agent within
+    /// [`SIGNAL_DEADLINE`], the agent's process is ended.
     pub fn kill(&self) -> Result<(), WslError> {
-        self.inner.send(&ToAgent::Signal(Signal::Kill))
+        self.inner.signal(Signal::Kill)
     }
 
     /// How the kernel ended, if it has, without blocking.
@@ -743,7 +1340,9 @@ impl WslPty {
     fn end(state: &State) -> Option<AgentEnd> {
         match (state.exit, &state.gone) {
             (Some(status), _) => Some(AgentEnd::Exited(status)),
-            (None, Some(_)) => Some(AgentEnd::Lost),
+            (None, Some(End::Stream)) => Some(AgentEnd::Lost),
+            (None, Some(End::Broken(_))) => Some(AgentEnd::Broken),
+            (None, Some(End::Killed)) => Some(AgentEnd::Killed),
             (None, None) => None,
         }
     }
@@ -775,13 +1374,13 @@ impl WslPty {
             }
         }
         self.inner.changed.notify_all();
-        self.inner.send(&ToAgent::CloseChannel)
+        self.inner.send(ToAgent::CloseChannel).map(drop)
     }
 }
 
 impl Drop for WslPty {
     fn drop(&mut self) {
-        self.inner.shut_down();
+        self.inner.end(End::Killed);
     }
 }
 
@@ -842,8 +1441,9 @@ impl Write for WslChannelWriter {
     }
 }
 
-/// Producer connections the agent relays from its CROP socket (spec §9.1, ADR-115). The
-/// session host's CROP endpoint consumes them as it consumes native connections.
+/// Producer connections the agent relays from its CROP socket (spec §9.1, ADR-115 point 5): the
+/// agent checked each producer's token. The session host's CROP endpoint consumes them as
+/// authenticated connections.
 #[derive(Debug)]
 pub struct CropRelay {
     inner: Arc<Inner>,
@@ -868,7 +1468,7 @@ impl CropRelay {
                 };
                 drop(state);
                 if let Some((conn, bytes)) = credit {
-                    let _ = self.inner.send(&ToAgent::Credit { stream: Stream::Crop(conn), bytes });
+                    self.inner.credit(Stream::Crop(conn), bytes);
                 }
                 return Some(event);
             }
@@ -893,6 +1493,15 @@ impl CropRelay {
     pub fn close(&self, conn: u32) -> Result<(), WslError> {
         let known = self.inner.lock().crop.remove(&conn).is_some();
         self.inner.changed.notify_all();
-        if known { self.inner.send(&ToAgent::CropClose { conn }) } else { Ok(()) }
+        if known { self.inner.send(ToAgent::CropClose { conn }).map(drop) } else { Ok(()) }
+    }
+}
+
+impl Drop for CropRelay {
+    /// No consumer any more: queued events go, and further producer connections are refused.
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        state.crop_enabled = false;
+        state.crop_events.clear();
     }
 }

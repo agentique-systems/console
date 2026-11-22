@@ -22,13 +22,13 @@ use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, LaunchSpec, LostReason, TerminalSize,
 };
 use console_host::kernel::{
-    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, WslSetup,
-    spawn_wsl,
+    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, Starting,
+    WslSetup, spawn_wsl, start_wsl,
 };
 use console_kernel::{HostMessage, ShellMessage, Token};
-use console_pty::wsl::FallbackReason;
 use console_pty::wsl::launch::{Timeouts, WslLauncher};
-use console_pty::wsl::protocol::{Direction, Translation};
+use console_pty::wsl::protocol::{CROP_WINDOW, Direction, Spawn, Translation};
+use console_pty::wsl::{Agent, AgentCommand, AgentEnd, Cancel, CropEvent, FallbackReason};
 use console_session::Integration;
 use tokio::sync::mpsc;
 
@@ -194,7 +194,21 @@ impl Collected {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left).context("no exit")? {
                 Event::Exited(exit) => return Ok(exit),
-                Event::Written(_) => {}
+                Event::Written(_) | Event::Started(_) => {}
+            }
+        }
+    }
+
+    /// The result of a start on a thread of its own, within `timeout`.
+    fn started(
+        &self,
+        timeout: Duration,
+    ) -> Result<Result<(Kernel, Option<Integration>), FailureReason>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Event::Started(result) = self.events.recv_timeout(left).context("no start")? {
+                return Ok(*result);
             }
         }
     }
@@ -213,6 +227,21 @@ type Started = (Kernel, Option<Integration>, Collected);
 
 /// Starts `launch` through `setup`, with the kernel's threads handing over to a collector.
 fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<Started, FailureReason> {
+    let (context, collected) = collector();
+    let size = TerminalSize::new(80, 24).expect("a valid size");
+    let (kernel, integration) = spawn_wsl(launch, size, context, setup)?;
+    Ok((kernel, integration, collected))
+}
+
+/// Starts `launch` through `setup` on a thread of its own, as the session host does.
+fn start_async(launch: &LaunchSpec, setup: &WslSetup) -> (Starting, Collected) {
+    let (context, collected) = collector();
+    let size = TerminalSize::new(80, 24).expect("a valid size");
+    (start_wsl(launch, size, context, setup.clone()), collected)
+}
+
+/// A spawn context whose senders hand over to a collector.
+fn collector() -> (SpawnContext<'static>, Collected) {
     let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
@@ -223,8 +252,6 @@ fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<Started, FailureReason
         events: event_tx,
         lines: lines_tx,
     };
-    let size = TerminalSize::new(80, 24).expect("a valid size");
-    let (kernel, integration) = spawn_wsl(launch, size, context, setup)?;
     let output = Arc::new((Mutex::new((Vec::new(), false)), Condvar::new()));
     let collected = Arc::clone(&output);
     std::thread::spawn(move || {
@@ -254,7 +281,7 @@ fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<Started, FailureReason
             }
         }
     });
-    Ok((kernel, integration, Collected { output, events, lines }))
+    (context, Collected { output, events, lines })
 }
 
 #[test]
@@ -379,11 +406,18 @@ fn a_windows_working_directory_is_translated_inside_the_distribution() -> Result
 fn every_failure_of_the_agent_falls_back_to_wsl_exe() -> Result<()> {
     /// A case: its name, the stand-in's variables, the fallback expected.
     type Case = (&'static str, &'static [(&'static str, &'static str)], FallbackReason);
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         ("root", &[("WSL_STANDIN_ROOT", "1")], FallbackReason::RootUser),
         ("refuses root", &[("WSL_STANDIN_AGENT", "refuse-root")], FallbackReason::RootUser),
         ("garbage", &[("WSL_STANDIN_AGENT", "garbage")], FallbackReason::LaunchFailed),
+        // F8: a hello from another user than the start reported.
+        ("other user", &[("WSL_STANDIN_AGENT", "other-uid")], FallbackReason::LaunchFailed),
         ("install fails", &[("WSL_STANDIN_INSTALL", "fail")], FallbackReason::InstallFailed),
+        (
+            "install directory not private",
+            &[("WSL_STANDIN_INSTALL", "not-private")],
+            FallbackReason::InstallDirNotPrivate,
+        ),
         (
             "install corrupts",
             &[("WSL_STANDIN_INSTALL", "corrupt")],
@@ -425,6 +459,145 @@ fn every_failure_of_the_agent_falls_back_to_wsl_exe() -> Result<()> {
     collected.wait_for("standin fallback shell")?;
     ensure!(sandbox.steps() == ["fallback"], "nothing but the fallback ran: {:?}", sandbox.steps());
     kernel.kill();
+    Ok(())
+}
+
+/// Review F1: an agent that floods its window of output and then reads nothing never holds up
+/// the session host. Terminate, kill, resize, and interrupt return at once while the agent's
+/// pipe is full, and the session ends within a few seconds of the kill.
+#[test]
+fn an_agent_that_reads_nothing_never_blocks_the_host() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let agent = sandbox.fake_agent()?;
+    let setup = sandbox.script(&agent, &[("WSL_STANDIN_AGENT", "flood")]);
+    let (kernel, _, collected) = start(&launch("", KernelLevel::Raw), &setup)
+        .map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+    collected.wait_for("standin kernel")?;
+    // The agent's input window of keys (its pipe holds less), and many resizes after it.
+    kernel.write(vec![b'k'; 70_000], None);
+    for n in 0..400u16 {
+        kernel.resize(TerminalSize::new(80 + n % 50, 24).expect("a valid size"));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let calls = Instant::now();
+    kernel.interrupt();
+    kernel.terminate();
+    kernel.resize(TerminalSize::new(100, 40).expect("a valid size"));
+    kernel.kill();
+    ensure!(calls.elapsed() < Duration::from_millis(500), "{:?}", calls.elapsed());
+    let ended = Instant::now();
+    ensure!(collected.exit()? == KernelExit::Signal(9));
+    ensure!(ended.elapsed() < Duration::from_secs(10), "ended after {:?}", ended.elapsed());
+    ensure!(kernel.lost().is_none(), "the host ended it: not a lost VM");
+    Ok(())
+}
+
+/// Review F2 through the session host: no CROP token was given, so a producer connection from
+/// the agent breaks A-1 and ends the session (not reported as a lost VM).
+#[test]
+fn a_crop_connection_without_a_token_ends_the_session() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let agent = sandbox.fake_agent()?;
+    let setup = sandbox.script(&agent, &[("WSL_STANDIN_AGENT", "crop-open")]);
+    let (kernel, _, collected) = start(&launch("", KernelLevel::Raw), &setup)
+        .map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+    ensure!(collected.exit()? == KernelExit::Unknown);
+    ensure!(kernel.lost().is_none());
+    Ok(())
+}
+
+/// The agent's own command in the stand-in's `agent` mode, behaving as `mode`.
+fn direct_agent(mode: &str) -> AgentCommand {
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    env.push(("WSL_STANDIN_MODE".into(), "agent".into()));
+    env.push(("WSL_STANDIN_AGENT".into(), mode.into()));
+    AgentCommand { program: fixture("wsl-standin"), args: Vec::new(), env }
+}
+
+/// A `Spawn` of the stand-in's kernel, with a CROP token.
+fn spawn_with_token(agent: &Agent) -> Spawn {
+    Spawn {
+        program: b"/bin/sh".to_vec(),
+        args: Vec::new(),
+        env: agent.hello().env.clone(),
+        cwd: None,
+        cols: 80,
+        rows: 24,
+        files: Vec::new(),
+        channel: false,
+        user: None,
+        crop_token: Some(vec![b'k'; 32]),
+    }
+}
+
+/// Review F2: hostile producer frames from the agent are bounded or end the session.
+#[test]
+fn hostile_crop_frames_are_bounded_or_end_the_session() -> Result<()> {
+    for mode in ["crop-close-twice", "crop-data-after-close"] {
+        let agent = Agent::start(&direct_agent(mode), TIMEOUT, &Cancel::new())?;
+        let spawn = spawn_with_token(&agent);
+        let session = agent.spawn(spawn, TIMEOUT)?;
+        ensure!(session.pty.wait(TIMEOUT) == Some(AgentEnd::Broken), "{mode}");
+    }
+    // A window of producer bytes in one-byte frames: merged into few events, all delivered.
+    let agent = Agent::start(&direct_agent("crop-trickle"), TIMEOUT, &Cancel::new())?;
+    let spawn = spawn_with_token(&agent);
+    let session = agent.spawn(spawn, TIMEOUT)?;
+    let relay = session.crop.as_ref().context("a relay: the spawn gave a token")?;
+    ensure!(relay.next_event(TIMEOUT) == Some(CropEvent::Open { conn: 1, pid: Some(7) }));
+    let (mut events, mut bytes) = (0, 0);
+    loop {
+        match relay.next_event(TIMEOUT) {
+            Some(CropEvent::Data { conn: 1, data }) => {
+                events += 1;
+                bytes += data.len();
+            }
+            Some(CropEvent::Closed { conn: 1 }) => break,
+            other => bail!("unexpected {other:?}"),
+        }
+    }
+    ensure!(bytes == CROP_WINDOW as usize, "{bytes} bytes");
+    ensure!(events < 1_000, "{events} data events for one-byte frames: not merged");
+    relay.close(1)?;
+    ensure!(session.pty.try_wait().is_none(), "a well-behaved trickle is no violation");
+    Ok(())
+}
+
+/// Review F4: a start that hangs at the hello does not hold up the session host, and a cancel
+/// ends it (and the `wsl.exe` it waits for) at once.
+#[test]
+fn a_start_runs_off_the_host_loop_and_a_cancel_ends_it() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let agent = sandbox.fake_agent()?;
+    let setup = sandbox.script(&agent, &[("WSL_STANDIN_AGENT", "hang")]);
+    let called = Instant::now();
+    let (starting, collected) = start_async(&launch("", KernelLevel::Raw), &setup);
+    ensure!(called.elapsed() < Duration::from_millis(500), "{:?}", called.elapsed());
+    // Wait until the stand-in hangs at its hello.
+    let deadline = Instant::now() + TIMEOUT;
+    while !sandbox.log().contains("hanging") {
+        ensure!(
+            Instant::now() < deadline,
+            "the stand-in never got to its hello: {}",
+            sandbox.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let cancelled = Instant::now();
+    starting.cancel();
+    let result = collected.started(Duration::from_secs(10))?;
+    ensure!(result.is_err(), "a cancelled start gives no kernel");
+    ensure!(cancelled.elapsed() < Duration::from_secs(5), "{:?}", cancelled.elapsed());
+    ensure!(!sandbox.steps().iter().any(|step| step == "fallback"), "no fallback after a cancel");
+
+    // The same start without the hang delivers the kernel.
+    let setup = sandbox.script(&agent, &[]);
+    let (_starting, collected) = start_async(&launch("", KernelLevel::Raw), &setup);
+    let (kernel, _) =
+        collected.started(TIMEOUT)?.map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+    collected.wait_for("standin kernel")?;
+    kernel.kill();
+    ensure!(collected.exit()? == KernelExit::Signal(9));
     Ok(())
 }
 

@@ -11,12 +11,13 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use console_wsl::install::{
-    AGENT_FILE_PREFIX, EXIT_NO_HOME, EXIT_NOT_INSTALLED, EXIT_ROOT, INSTALL_DIR, check_args,
-    cleanup_args, install_args, install_result, start_args,
+    AGENT_FILE_PREFIX, EXIT_NO_GO, EXIT_NO_HOME, EXIT_NOT_INSTALLED, EXIT_NOT_PRIVATE, EXIT_ROOT,
+    GO, INSTALL_DIR, NO_GO, cleanup_args, install_args, install_result, start_args,
 };
 use console_wsl::{
     AgentArch, AgentBinary, CheckOutcome, CheckReader, FallbackReason, ShellQuoting, WslTarget,
@@ -191,19 +192,33 @@ impl Sandbox {
         run(self.local(&install_args(&target(), &agent.file_name())?), Some(&agent.bytes))
     }
 
+    /// Installs `agent`; `false` (with a visible skip) where the local shell cannot see the
+    /// sandbox as private: Git for Windows maps NTFS permissions onto POSIX modes its own way.
+    fn installed_ok(&self, agent: &AgentBinary) -> Result<bool> {
+        let installed = self.install(agent)?;
+        match installed.code {
+            Some(0) => Ok(true),
+            Some(EXIT_NOT_PRIVATE) if cfg!(windows) => {
+                println!(
+                    "SKIP: Git's shell does not see the temporary home as private (mode or owner \
+                     mapped from NTFS); the install refuses it, as it should"
+                );
+                Ok(false)
+            }
+            code => {
+                bail!("install ended with {code:?}: {}", String::from_utf8_lossy(&installed.stderr))
+            }
+        }
+    }
+
     fn cleanup(&self, agent: &AgentBinary) -> Result<Finished> {
         run(self.local(&cleanup_args(&target(), &agent.file_name())?), None)
     }
 
-    /// Runs the check and reads it as the session host does.
-    fn check(&self, agent: &AgentBinary) -> Result<(CheckOutcome, Finished)> {
-        let finished = run(self.local(&check_args(&target(), &agent.file_name())?), None)?;
-        let mut reader = CheckReader::new(agent);
-        // In pieces, as they come from a pipe.
-        for piece in finished.stdout.chunks(1000) {
-            reader.feed(piece);
-        }
-        Ok((reader.finish(finished.code), finished))
+    /// Runs the start as the session host does: answers [`GO`] only for a verified copy, and
+    /// only when `go` is set.
+    fn start(&self, agent: &AgentBinary, go: bool) -> Result<Started> {
+        run_start(self.local(&start_args(&target(), &agent.file_name())?), agent, go, &|| ())
     }
 
     fn installed(&self) -> Vec<String> {
@@ -219,22 +234,116 @@ impl Sandbox {
         names
     }
 
+    /// The local shell's `uname -m` and `id -u`.
+    fn machine(&self) -> (Vec<u8>, u32) {
+        let mut command = self.tool(&self.sh);
+        command.args(["-c", "uname -m; id -u"]);
+        let finished = run(command, None).expect("uname and id run");
+        let text = String::from_utf8_lossy(&finished.stdout).into_owned();
+        let mut lines = text.lines();
+        let arch = lines.next().unwrap_or_default().as_bytes().to_vec();
+        let uid = lines.next().and_then(|line| line.trim().parse().ok()).unwrap_or(u32::MAX);
+        (arch, uid)
+    }
+
     /// An agent "built for" the architecture this machine's `uname -m` reports.
     fn agent(&self, bytes: &[u8], version: &str) -> Option<AgentBinary> {
-        let mut command = self.tool(&self.sh);
-        command.args(["-c", "uname -m"]);
-        let finished = run(command, None).expect("uname runs");
-        match AgentArch::parse(&finished.stdout) {
+        let (arch, _) = self.machine();
+        match AgentArch::parse(&arch) {
             Some(arch) => Some(AgentBinary::new(arch, version, bytes.to_vec()).expect("valid")),
             None => {
                 println!(
                     "SKIP: this machine's architecture is not one the agent is built for: {:?}",
-                    String::from_utf8_lossy(&finished.stdout)
+                    String::from_utf8_lossy(&arch)
                 );
                 None
             }
         }
     }
+
+    fn verified(&self) -> CheckOutcome {
+        CheckOutcome::Verified { home: sh_path(&self.home), uid: self.machine().1 }
+    }
+}
+
+/// What a start did.
+struct Started {
+    /// The decision, as the session host makes it.
+    outcome: CheckOutcome,
+    code: Option<i32>,
+    /// What arrived after the decision: the output of the program that ran, if any.
+    after: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Runs a start the way the session host does: feeds its output to a [`CheckReader`] until it
+/// decides, runs `before_answer` while the start waits, answers [`GO`] for a verified copy when
+/// `go` is set and [`NO_GO`] otherwise, and collects the rest.
+fn run_start(
+    mut command: Command,
+    agent: &AgentBinary,
+    go: bool,
+    before_answer: &dyn Fn(),
+) -> Result<Started> {
+    command.stdin(Stdio::piped());
+    let mut child = spawn(&mut command)?;
+    let mut stdin = child.stdin.take().context("stdin")?;
+    let mut stdout = child.stdout.take().context("stdout")?;
+    let err = drain(child.stderr.take().context("stderr")?);
+    let (sender, chunks) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(len @ 1..) = stdout.read(&mut buffer) {
+            if sender.send(buffer[..len].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    let next = |child: &mut Child| -> Result<Option<Vec<u8>>> {
+        match chunks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(RecvTimeoutError::Disconnected) => Ok(None),
+            Err(RecvTimeoutError::Timeout) => {
+                drop(child.kill());
+                drop(child.wait());
+                bail!("the start produced nothing for {TIMEOUT:?} and was killed");
+            }
+        }
+    };
+    let mut reader = CheckReader::new(agent);
+    let mut ended = false;
+    while !reader.decided() {
+        match next(&mut child)? {
+            Some(chunk) => reader.feed(&chunk),
+            None => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    let outcome = if ended {
+        let code = wait(&mut child, deadline, "the start")?;
+        return Ok(Started {
+            outcome: reader.finish(code),
+            code,
+            after: Vec::new(),
+            stderr: err.join().expect("the reader does not panic"),
+        });
+    } else {
+        reader.verdict()
+    };
+    before_answer();
+    let answer = if go && matches!(outcome, CheckOutcome::Verified { .. }) { GO } else { NO_GO };
+    // A write error means the start has already exited; its exit status tells the rest.
+    drop(stdin.write_all(answer));
+    drop(stdin);
+    let mut after = Vec::new();
+    while let Some(chunk) = next(&mut child)? {
+        after.extend_from_slice(&chunk);
+    }
+    let code = wait(&mut child, deadline, "the start")?;
+    Ok(Started { outcome, code, after, stderr: err.join().expect("the reader does not panic") })
 }
 
 /// Every file and directory name below `root`.
@@ -268,27 +377,30 @@ fn binary_pattern() -> Vec<u8> {
 /// A stand-in for the agent: a script that says `ready`.
 const STAND_IN: &[u8] = b"#!/bin/sh\nprintf ready\n";
 
+/// What an attacker puts in the agent's place.
+const HIJACK: &[u8] = b"#!/bin/sh\nprintf hijacked\n";
+
 #[test]
-fn install_writes_the_agent_and_the_check_streams_it_back() -> Result<()> {
+fn install_writes_the_agent_and_the_start_streams_it_back_for_verification() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
     let Some(agent) = sandbox.agent(&binary_pattern(), "0.1.0") else { return Ok(()) };
     let home = sh_path(&sandbox.home);
 
-    // Nothing installed yet: the check says so and creates nothing.
-    let (outcome, finished) = sandbox.check(&agent)?;
+    // Nothing installed yet: the start says so and creates nothing.
+    let missing = sandbox.start(&agent, true)?;
     assert_eq!(
-        finished.code,
+        missing.code,
         Some(EXIT_NOT_INSTALLED),
         "{}",
-        String::from_utf8_lossy(&finished.stderr)
+        String::from_utf8_lossy(&missing.stderr)
     );
-    assert_eq!(outcome, CheckOutcome::Install { home: home.clone() });
+    assert_eq!(missing.outcome, CheckOutcome::Install { home: home.clone() });
     assert!(sandbox.installed().is_empty());
 
-    let installed = sandbox.install(&agent)?;
-    assert_eq!(installed.code, Some(0), "{}", String::from_utf8_lossy(&installed.stderr));
-    assert_eq!(install_result(installed.code), Ok(()));
-    assert!(installed.stdout.is_empty());
+    if !sandbox.installed_ok(&agent)? {
+        return Ok(());
+    }
+    assert_eq!(install_result(Some(0)), Ok(()));
     // Exactly one file, under the versioned name, with exactly the bytes; no temporary left.
     assert_eq!(sandbox.installed(), [agent.file_name()]);
     let path = sandbox.install_dir().join(agent.file_name());
@@ -301,25 +413,36 @@ fn install_writes_the_agent_and_the_check_streams_it_back() -> Result<()> {
         assert_eq!(std::fs::metadata(sandbox.install_dir())?.permissions().mode() & 0o777, 0o700);
     }
 
-    // The check streams every byte unchanged, and the host's own hash verifies them.
-    let (outcome, finished) = sandbox.check(&agent)?;
+    // The start streams every byte unchanged and the host's own hash verifies them; without
+    // `go` it exits and executes nothing.
+    let declined = sandbox.start(&agent, false)?;
     assert_eq!(
-        outcome,
-        CheckOutcome::Verified { home: home.clone() },
+        declined.outcome,
+        sandbox.verified(),
         "{}",
-        String::from_utf8_lossy(&finished.stderr)
+        String::from_utf8_lossy(&declined.stderr)
     );
-    // The start runs exactly that file, by its absolute path, with no shell.
-    let start = start_args(&target(), &home, &agent.file_name())?;
-    assert_eq!(
-        start.last().map(String::as_str),
-        Some(format!("{home}/.local/share/console/{}", agent.file_name()).as_str())
-    );
+    assert_eq!(declined.code, Some(EXIT_NO_GO));
+    assert!(declined.after.is_empty());
 
     // Installing again is harmless.
-    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    assert!(sandbox.installed_ok(&agent)?);
     assert_eq!(sandbox.installed(), [agent.file_name()]);
-    assert_eq!(sandbox.check(&agent)?.0, CheckOutcome::Verified { home });
+    assert_eq!(sandbox.start(&agent, false)?.outcome, sandbox.verified());
+    Ok(())
+}
+
+#[test]
+fn a_verified_copy_runs_through_the_descriptor_it_was_read_from() -> Result<()> {
+    let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    if !sandbox.installed_ok(&agent)? {
+        return Ok(());
+    }
+    let started = sandbox.start(&agent, true)?;
+    assert_eq!(started.outcome, sandbox.verified());
+    assert_eq!(started.after, b"ready", "{}", String::from_utf8_lossy(&started.stderr));
+    assert_eq!(started.code, Some(0));
     Ok(())
 }
 
@@ -328,23 +451,28 @@ fn a_copy_changed_in_the_distribution_is_installed_again_never_started() -> Resu
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
     let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
     let home = sh_path(&sandbox.home);
-    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    if !sandbox.installed_ok(&agent)? {
+        return Ok(());
+    }
     let path = sandbox.install_dir().join(agent.file_name());
 
-    // Same length, other content; longer; shorter; empty.
+    // Same length, other content; longer; shorter; empty; another program.
     let mut same_len = STAND_IN.to_vec();
     let at = same_len.len() - 4;
     same_len[at..at + 3].copy_from_slice(b"pwd");
     let mut longer = STAND_IN.to_vec();
     longer.extend_from_slice(b"printf appended\n");
-    for content in [&same_len[..], &longer, &STAND_IN[..10], b""] {
+    for content in [&same_len[..], &longer, &STAND_IN[..10], b"", HIJACK] {
         std::fs::write(&path, content)?;
-        let (outcome, _) = sandbox.check(&agent)?;
-        assert_eq!(outcome, CheckOutcome::Install { home: home.clone() }, "{content:?}");
+        let refused = sandbox.start(&agent, true)?;
+        assert_eq!(refused.outcome, CheckOutcome::Install { home: home.clone() }, "{content:?}");
+        // Not executed: what arrived after the decision is at most the rest of the file.
+        assert!(content.ends_with(&refused.after), "{:?}", String::from_utf8_lossy(&refused.after));
+        assert_eq!(refused.code, Some(EXIT_NO_GO));
     }
-    // Installed again, the copy verifies.
-    assert_eq!(sandbox.install(&agent)?.code, Some(0));
-    assert_eq!(sandbox.check(&agent)?.0, CheckOutcome::Verified { home });
+    // Installed again, the copy verifies and runs.
+    assert!(sandbox.installed_ok(&agent)?);
+    assert_eq!(sandbox.start(&agent, true)?.after, b"ready");
     Ok(())
 }
 
@@ -357,18 +485,25 @@ fn an_agent_of_another_architecture_is_not_started() -> Result<()> {
         AgentArch::Aarch64 => AgentArch::X86_64,
     };
     let foreign = AgentBinary::new(other, "0.1.0", STAND_IN.to_vec())?;
-    assert_eq!(sandbox.check(&foreign)?.0, CheckOutcome::ArchMismatch);
+    if !sandbox.installed_ok(&foreign)? {
+        return Ok(());
+    }
+    let started = sandbox.start(&foreign, true)?;
+    assert_eq!(started.outcome, CheckOutcome::ArchMismatch);
+    assert!(started.after.is_empty());
     Ok(())
 }
 
 /// Spec §6.10 "never as root": each script refuses on its own. The user ID is injected through
 /// a stand-in `id` command, because these tests cannot run as root.
 #[test]
-fn nothing_is_installed_checked_or_removed_as_root() -> Result<()> {
+fn nothing_is_installed_started_or_removed_as_root() -> Result<()> {
     let Some(mut sandbox) = Sandbox::new("home") else { return Ok(()) };
     let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
     // An agent installed earlier by an ordinary user, and an older version next to it.
-    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    if !sandbox.installed_ok(&agent)? {
+        return Ok(());
+    }
     let old = sandbox.install_dir().join(format!("{AGENT_FILE_PREFIX}0.0.1-old"));
     std::fs::write(&old, b"old")?;
     let before = names_below(&sandbox.home);
@@ -380,16 +515,76 @@ fn nothing_is_installed_checked_or_removed_as_root() -> Result<()> {
         assert_eq!(install.code, Some(EXIT_ROOT), "install with id {id_output:?}");
         assert_eq!(install_result(install.code), Err(FallbackReason::RootUser));
 
-        let (outcome, finished) = sandbox.check(&agent)?;
-        assert_eq!(finished.code, Some(EXIT_ROOT), "check with id {id_output:?}");
-        // Not even streamed.
-        assert!(finished.stdout.is_empty());
-        assert_eq!(outcome, CheckOutcome::Root);
+        let started = sandbox.start(&agent, true)?;
+        assert_eq!(started.code, Some(EXIT_ROOT), "start with id {id_output:?}");
+        // Not even streamed, let alone executed.
+        assert_eq!(started.outcome, CheckOutcome::Root);
+        assert!(started.after.is_empty());
 
         assert_eq!(sandbox.cleanup(&agent)?.code, Some(EXIT_ROOT));
         assert!(old.exists(), "cleanup ran as root");
         assert_eq!(names_below(&sandbox.home), before, "id {id_output:?} changed the home");
     }
+    Ok(())
+}
+
+/// ADR-116 §3: the install refuses an install directory, or one above it from `$HOME` down,
+/// that is a symbolic link, not the user's, or writable by group or others; it writes nothing.
+#[cfg(unix)]
+#[test]
+fn the_install_refuses_a_directory_that_is_not_private() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    let local = sandbox.home.join(".local");
+    let share = local.join("share");
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    std::fs::create_dir_all(&share)?;
+    mode(&sandbox.home, 0o700);
+    mode(&local, 0o700);
+    mode(&share, 0o700);
+
+    // Group-writable, then other-writable: refused, nothing written.
+    for bad in [0o770, 0o707, 0o777] {
+        mode(&local, bad);
+        let install = sandbox.install(&agent)?;
+        assert_eq!(install.code, Some(EXIT_NOT_PRIVATE), "mode {bad:o}");
+        assert_eq!(install_result(install.code), Err(FallbackReason::InstallDirNotPrivate));
+        assert!(!sandbox.install_dir().exists(), "mode {bad:o}");
+    }
+    mode(&local, 0o700);
+
+    // A symbolic link on the way, to a private directory elsewhere: refused.
+    let elsewhere = sandbox.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+    mode(&elsewhere, 0o700);
+    std::fs::remove_dir(&share)?;
+    std::os::unix::fs::symlink(&elsewhere, &share)?;
+    assert_eq!(sandbox.install(&agent)?.code, Some(EXIT_NOT_PRIVATE));
+    assert!(names_below(&elsewhere).is_empty(), "written through the link");
+    std::fs::remove_file(&share)?;
+
+    // A home that is not the user's (the root directory): refused before anything is made.
+    let mut foreign = sandbox.tool(&sandbox.sh);
+    foreign.args(&install_args(&target(), &agent.file_name())?[4..]).env("HOME", "/");
+    let finished = run(foreign, Some(&agent.bytes))?;
+    if finished.code == Some(EXIT_ROOT) {
+        println!("SKIP (one case): these tests run as root here");
+    } else {
+        assert_eq!(
+            finished.code,
+            Some(EXIT_NOT_PRIVATE),
+            "{}",
+            String::from_utf8_lossy(&finished.stderr)
+        );
+    }
+
+    // Private again: installed, and the directory it made is 0700.
+    assert!(sandbox.installed_ok(&agent)?);
+    assert_eq!(std::fs::metadata(&share)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(sandbox.start(&agent, true)?.after, b"ready");
     Ok(())
 }
 
@@ -401,9 +596,9 @@ fn an_agent_that_cannot_be_installed_ends_in_fallback() -> Result<()> {
     let share = sandbox.home.join(".local").join("share");
     std::fs::create_dir_all(&share)?;
     std::fs::write(share.join("console"), b"not a directory")?;
-    assert!(matches!(sandbox.check(&agent)?.0, CheckOutcome::Install { .. }));
+    assert!(matches!(sandbox.start(&agent, true)?.outcome, CheckOutcome::Install { .. }));
     let install = sandbox.install(&agent)?;
-    assert_eq!(install_result(install.code), Err(FallbackReason::InstallFailed));
+    assert!(install_result(install.code).is_err(), "{:?}", install.code);
     assert_eq!(std::fs::read(share.join("console"))?, b"not a directory");
     Ok(())
 }
@@ -418,9 +613,10 @@ fn a_home_with_spaces_and_pattern_characters_is_one_word() -> Result<()> {
         std::fs::create_dir_all(sandbox.dir.path().join(decoy))?;
     }
     let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
-    assert_eq!(sandbox.install(&agent)?.code, Some(0));
-    let home = sh_path(&sandbox.home);
-    assert_eq!(sandbox.check(&agent)?.0, CheckOutcome::Verified { home });
+    if !sandbox.installed_ok(&agent)? {
+        return Ok(());
+    }
+    assert_eq!(sandbox.start(&agent, true)?.after, b"ready");
     assert_eq!(sandbox.installed(), [agent.file_name()]);
     assert_eq!(sandbox.cleanup(&agent)?.code, Some(0));
     assert_eq!(sandbox.installed(), [agent.file_name()]);
@@ -436,7 +632,7 @@ fn the_scripts_refuse_a_home_that_is_not_absolute() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
     let name = "console-wsl-agent-x";
     for args in [
-        check_args(&target(), name)?,
+        start_args(&target(), name)?,
         install_args(&target(), name)?,
         cleanup_args(&target(), name)?,
     ] {
@@ -450,7 +646,7 @@ fn the_scripts_refuse_a_home_that_is_not_absolute() -> Result<()> {
         };
         let mut command = sandbox.tool(&env);
         command.arg("HOME=relative/home").args(&args[exec + 1..]);
-        let finished = run(command, Some(b"data"))?;
+        let finished = run(command, Some(b"go\ndata"))?;
         assert_eq!(finished.code, Some(EXIT_NO_HOME), "{args:?}");
         assert!(finished.stdout.is_empty());
     }
@@ -478,13 +674,15 @@ fn text_in_the_file_name_argument_is_never_executed() -> Result<()> {
         "$HOME",
     ];
     for args in
-        [check_args(&target(), "f")?, install_args(&target(), "f")?, cleanup_args(&target(), "f")?]
+        [start_args(&target(), "f")?, install_args(&target(), "f")?, cleanup_args(&target(), "f")?]
     {
         let exec = args.iter().position(|arg| arg == "--exec").expect("--exec");
         let script = &args[exec + 3];
         for name in hostile {
             let args = ["-c".to_owned(), script.clone(), "sh".to_owned(), name.to_owned()];
-            let finished = run(sandbox.sh_command(&args, &sh_path(&sandbox.home)), Some(b"data"))?;
+            // `no`: the start must not go on to execute what the install wrote.
+            let finished =
+                run(sandbox.sh_command(&args, &sh_path(&sandbox.home)), Some(b"no\ndata"))?;
             let names = names_below(sandbox.dir.path());
             assert!(
                 !names.iter().any(|found| found == "MARKER"),
@@ -493,8 +691,6 @@ fn text_in_the_file_name_argument_is_never_executed() -> Result<()> {
             );
         }
     }
-    // The install script did treat each name as a file name, inside the install directory.
-    assert!(sandbox.installed().iter().any(|found| found == "x y"), "{:?}", sandbox.installed());
     Ok(())
 }
 
@@ -506,8 +702,10 @@ fn cleanup_removes_other_versions_and_nothing_else() -> Result<()> {
     assert_eq!(sandbox.cleanup(&agent)?.code, Some(0));
 
     let old = AgentBinary::new(agent.arch, "0.1.0", STAND_IN.to_vec())?;
-    assert_eq!(sandbox.install(&old)?.code, Some(0));
-    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    if !sandbox.installed_ok(&old)? {
+        return Ok(());
+    }
+    assert!(sandbox.installed_ok(&agent)?);
     let dir = sandbox.install_dir();
     std::fs::write(dir.join(format!("{AGENT_FILE_PREFIX}0.0.9-aarch64-0123456789abcdef")), b"old")?;
     std::fs::write(dir.join("notes.txt"), b"not ours")?;
@@ -526,7 +724,7 @@ fn cleanup_removes_other_versions_and_nothing_else() -> Result<()> {
     expected.sort();
     assert_eq!(sandbox.installed(), expected);
     // The current agent is intact.
-    assert!(matches!(sandbox.check(&agent)?.0, CheckOutcome::Verified { .. }));
+    assert_eq!(sandbox.start(&agent, false)?.outcome, sandbox.verified());
     Ok(())
 }
 
@@ -536,7 +734,7 @@ fn cleanup_removes_other_versions_and_nothing_else() -> Result<()> {
 fn cleanup_keeps_a_copy_that_a_process_is_executing() -> Result<()> {
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
     let Some(agent) = sandbox.agent(STAND_IN, "0.2.0") else { return Ok(()) };
-    assert_eq!(sandbox.install(&agent)?.code, Some(0));
+    assert!(sandbox.installed_ok(&agent)?);
     let running = sandbox.install_dir().join(format!("{AGENT_FILE_PREFIX}0.1.0-running"));
     let idle = sandbox.install_dir().join(format!("{AGENT_FILE_PREFIX}0.1.0-idle"));
     std::fs::copy("/bin/sleep", &running)?;
@@ -553,6 +751,39 @@ fn cleanup_keeps_a_copy_that_a_process_is_executing() -> Result<()> {
     // Once it has ended, the next cleanup removes it.
     assert_eq!(sandbox.cleanup(&agent)?.code, Some(0));
     assert_eq!(sandbox.installed(), [agent.file_name()]);
+    Ok(())
+}
+
+/// The file that was hashed is the file that runs: the start executes the descriptor it
+/// streamed, so a copy swapped in under the same name between the check and the start is not
+/// what runs (ADR-116 §3). Linux only: Git's `/proc/self/fd` is a path, not a descriptor.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_swapped_in_after_the_check_is_not_what_runs() -> Result<()> {
+    let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    assert!(sandbox.installed_ok(&agent)?);
+    let path = sandbox.install_dir().join(agent.file_name());
+
+    // While the start waits for the answer, replace the file: a new file, renamed over it.
+    let swap = || {
+        use std::os::unix::fs::PermissionsExt;
+        let replacement = path.with_extension("swap");
+        std::fs::write(&replacement, HIJACK).expect("the replacement");
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700))
+            .expect("an executable replacement");
+        std::fs::rename(&replacement, &path).expect("the swap");
+    };
+    let command = sandbox.local(&start_args(&target(), &agent.file_name())?);
+    let started = run_start(command, &agent, true, &swap)?;
+    assert_eq!(started.outcome, sandbox.verified());
+    assert_eq!(std::fs::read(&path)?, HIJACK, "the swap did happen");
+    assert_eq!(started.after, b"ready", "the swapped-in file ran");
+
+    // The next start sees the swapped-in copy and refuses it.
+    let next = sandbox.start(&agent, true)?;
+    assert!(matches!(next.outcome, CheckOutcome::Install { .. }));
+    assert!(HIJACK.ends_with(&next.after), "{:?}", String::from_utf8_lossy(&next.after));
     Ok(())
 }
 

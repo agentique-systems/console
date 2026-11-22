@@ -36,6 +36,12 @@ use crate::passwd;
 use crate::runtime::{self, SessionDir};
 use crate::translate;
 
+/// Writes one diagnostic line to standard error, which the session host keeps for its log. A
+/// standard error that is gone or full is ignored: the agent never fails because of it.
+pub fn log(message: &str) {
+    let _ = writeln!(io::stderr(), "console-wsl-agent: {message}");
+}
+
 /// Exit status when the agent refuses to serve (root, no user).
 const EXIT_REFUSED: i32 = 3;
 
@@ -71,7 +77,7 @@ impl Shared {
         let frame = match message.encode() {
             Ok(frame) => frame,
             Err(error) => {
-                eprintln!("console-wsl-agent: a message could not be encoded: {error}");
+                log(&format!("a message could not be encoded: {error}"));
                 return false;
             }
         };
@@ -511,7 +517,7 @@ pub fn run() -> i32 {
         shared.send(&ToHost::Refused(Refusal::NoUser));
         return EXIT_REFUSED;
     };
-    let session = SessionDir::create(uid);
+    let (session, directory_note) = SessionDir::create(uid);
     let listener = session
         .as_ref()
         .and_then(SessionDir::socket_path)
@@ -532,6 +538,7 @@ pub fn run() -> i32 {
         channel: channel.as_ref().map(|pipes| pipes.fds),
         files_dir: session.as_ref().map(SessionDir::files_dir_bytes),
         crop_endpoint,
+        directory_note: directory_note.map(String::into_bytes),
     };
     write_preamble();
     if !shared.send(&ToHost::Hello(hello)) {
@@ -569,13 +576,13 @@ fn serve(prepared: &mut Prepared) -> i32 {
             // The host closed the stream, or is gone.
             Ok(None) => return ended(&kernel, 0),
             Err(error) => {
-                eprintln!("console-wsl-agent: {error}");
+                log(&error.to_string());
                 return ended(&kernel, EXIT_FAILED);
             }
         };
         let message = match message {
             ToAgent::Spawn(_) if kernel.is_some() => {
-                eprintln!("console-wsl-agent: a second spawn");
+                log("a second spawn");
                 return ended(&kernel, EXIT_FAILED);
             }
             ToAgent::Spawn(spawn) => match start_kernel(prepared, spawn) {
@@ -597,7 +604,7 @@ fn serve(prepared: &mut Prepared) -> i32 {
             other => other,
         };
         let Some(running) = kernel.as_ref() else {
-            eprintln!("console-wsl-agent: a message before the spawn");
+            log("a message before the spawn");
             return EXIT_FAILED;
         };
         let handled = match message {
@@ -644,7 +651,7 @@ fn serve(prepared: &mut Prepared) -> i32 {
             }
         };
         if let Err(error) = handled {
-            eprintln!("console-wsl-agent: {error}");
+            log(&error.to_string());
             return ended(&kernel, EXIT_FAILED);
         }
     }

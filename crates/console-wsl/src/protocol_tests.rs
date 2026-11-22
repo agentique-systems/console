@@ -17,6 +17,7 @@ fn hello() -> Hello {
         channel: Some(ChannelFds { from_host: 5, to_host: 8 }),
         files_dir: Some(b"/run/user/1000/console/s-1/files/".to_vec()),
         crop_endpoint: Some(b"/run/user/1000/console/crop-abc".to_vec()),
+        directory_note: Some(b"/tmp/console-1000 belongs to another user".to_vec()),
     }
 }
 
@@ -38,7 +39,13 @@ fn spawn() -> Spawn {
 fn every_to_host() -> Vec<ToHost> {
     vec![
         ToHost::Hello(hello()),
-        ToHost::Hello(Hello { channel: None, files_dir: None, crop_endpoint: None, ..hello() }),
+        ToHost::Hello(Hello {
+            channel: None,
+            files_dir: None,
+            crop_endpoint: None,
+            directory_note: None,
+            ..hello()
+        }),
         ToHost::Refused(Refusal::Root),
         ToHost::Refused(Refusal::NoUser),
         ToHost::Spawned { pid: 4242 },

@@ -6,13 +6,20 @@
 //!
 //! * `exec`: runs `<program> <args>…` on this machine with `HOME=$WSL_STANDIN_HOME`, its
 //!   standard streams inherited, and exits with its status. On Linux the session host's real
-//!   check, install, and start then run against the real agent; this machine plays the
+//!   start and install scripts then run against the real agent; this machine plays the
 //!   distribution.
-//! * `script`: plays the distribution itself, with no POSIX tools (Windows): the check and the
-//!   install of `console_wsl::install` against the directory `$WSL_STANDIN_DIR` (standing for
-//!   `$HOME/.local/share/console`), and a scripted agent that speaks A-1 when the installed
-//!   copy is started (`$WSL_STANDIN_AGENT`: `ok`, `refuse-root`, `garbage`; an input line
-//!   `vanish` makes it exit without an exit report).
+//! * `script`: plays the distribution itself, with no POSIX tools (Windows): the start (it
+//!   streams `$WSL_STANDIN_DIR/<file>` and becomes the scripted agent on `go`) and the install
+//!   of `console_wsl::install`, `$WSL_STANDIN_DIR` standing for `$HOME/.local/share/console`.
+//! * `agent`: is the scripted agent at once, whatever the arguments.
+//!
+//! The scripted agent follows `$WSL_STANDIN_AGENT`: `ok` (the default) echoes input lines,
+//! `exit <n>` ends with that code, `vanish` exits without an exit report; `refuse-root`,
+//! `garbage` (text instead of A-1), `hang` (the preamble, then nothing, reading nothing),
+//! `other-uid` (a hello from user 1001), `flood` (a window of output, then it reads nothing
+//! more), `crop-open` (a producer connection right after the spawn), `crop-close-twice`,
+//! `crop-data-after-close`, `crop-trickle` (a window of producer bytes in one-byte frames, then
+//! the close).
 //!
 //! Without `--exec` (the fallback, spec §6.10) it prints a banner and echoes its input. Every
 //! command it is given is appended to `$WSL_STANDIN_LOG`, if set.
@@ -20,12 +27,13 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use console_domain::ExitStatus;
-use console_wsl::install::{CHECK_SCRIPT, CLEANUP_SCRIPT, INSTALL_DIR, INSTALL_SCRIPT};
+use console_wsl::install::{CLEANUP_SCRIPT, INSTALL_SCRIPT, START_SCRIPT};
 use console_wsl::protocol::{
-    AGENT_PREAMBLE, HOST_PREAMBLE, Hello, Refusal, Signal, Stream, ToAgent, ToHost, Translation,
-    VERSION, build_id, read_preamble,
+    AGENT_PREAMBLE, CROP_WINDOW, HOST_PREAMBLE, Hello, PTY_OUTPUT_WINDOW, Refusal, Signal, Stream,
+    ToAgent, ToHost, Translation, VERSION, build_id, read_preamble,
 };
 
 fn var(name: &str) -> Option<String> {
@@ -50,6 +58,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&format!("wsl {}", args.join(" | ")));
     let code = match (var("WSL_STANDIN_MODE").as_deref(), exec_part(&args)) {
+        (Some("agent"), _) => agent().unwrap_or(1),
         (_, None) => fallback_shell(),
         (Some("exec"), Some(command)) => exec(command),
         (_, Some(command)) => script(command),
@@ -95,39 +104,29 @@ fn home() -> String {
     var("WSL_STANDIN_HOME").unwrap_or_else(|| "/home/standin".into())
 }
 
-/// Plays the scripts and the agent.
+/// Plays the scripts and, after a verified start, the agent.
 fn script(command: &[String]) -> i32 {
-    match command {
-        [sh, flag, script, _, name] if sh == "/bin/sh" && flag == "-c" => {
-            if var("WSL_STANDIN_ROOT").is_some() {
-                return 96;
-            }
-            let Some(dir) = install_dir() else { return 97 };
-            match script.as_str() {
-                CHECK_SCRIPT => check(&dir, name),
-                INSTALL_SCRIPT => install(&dir, name),
-                CLEANUP_SCRIPT => 0,
-                _ => 2,
-            }
-        }
-        [program] => {
-            let prefix = format!("{}/{INSTALL_DIR}/", home());
-            match program.strip_prefix(&prefix) {
-                Some(name) if install_dir().is_some_and(|dir| dir.join(name).is_file()) => {
-                    log(&format!("start {name}"));
-                    agent().unwrap_or(1)
-                }
-                _ => 127,
-            }
-        }
+    let [sh, flag, script, _, name] = command else { return 2 };
+    if sh != "/bin/sh" || flag != "-c" {
+        return 2;
+    }
+    if var("WSL_STANDIN_ROOT").is_some() {
+        return 96;
+    }
+    let Some(dir) = install_dir() else { return 97 };
+    match script.as_str() {
+        START_SCRIPT => start(&dir, name),
+        INSTALL_SCRIPT => install(&dir, name),
+        CLEANUP_SCRIPT => 0,
         _ => 2,
     }
 }
 
-fn check(dir: &Path, name: &str) -> i32 {
+/// The start: the header, the installed copy, then the answer; on `go` the agent.
+fn start(dir: &Path, name: &str) -> i32 {
     let arch = var("WSL_STANDIN_ARCH").unwrap_or_else(|| std::env::consts::ARCH.into());
     let mut out = io::stdout();
-    let _ = writeln!(out, "{arch}\n{}", home());
+    let _ = writeln!(out, "{arch}\n1000\n{}", home());
     let Ok(bytes) = std::fs::read(dir.join(name)) else {
         let _ = out.flush();
         return 95;
@@ -135,12 +134,26 @@ fn check(dir: &Path, name: &str) -> i32 {
     let _ = writeln!(out, "{}", bytes.len());
     let _ = out.write_all(&bytes);
     let _ = out.flush();
-    0
+    let mut answer = Vec::new();
+    let mut byte = [0u8; 1];
+    while let Ok(1) = io::stdin().read(&mut byte) {
+        if byte[0] == b'\n' {
+            break;
+        }
+        answer.push(byte[0]);
+    }
+    if answer != b"go" {
+        return 94;
+    }
+    log(&format!("start {name}"));
+    agent().unwrap_or(1)
 }
 
 fn install(dir: &Path, name: &str) -> i32 {
-    if var("WSL_STANDIN_INSTALL").as_deref() == Some("fail") {
-        return 98;
+    match var("WSL_STANDIN_INSTALL").as_deref() {
+        Some("fail") => return 98,
+        Some("not-private") => return 99,
+        _ => {}
     }
     let mut bytes = Vec::new();
     if io::stdin().read_to_end(&mut bytes).is_err() || std::fs::create_dir_all(dir).is_err() {
@@ -164,12 +177,54 @@ fn send(out: &mut impl Write, message: &ToHost) -> io::Result<()> {
     out.flush()
 }
 
-/// A scripted agent: echoes input lines, `exit <n>` ends with that code, `vanish` exits
-/// without an exit report (the WSL VM stopped), signals and resizes are reported as text.
+/// Sleeps for good: a process that neither reads nor writes (it is ended from outside).
+fn stall() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// The hostile behaviour after the spawn, if any.
+fn after_spawn(mode: Option<&str>, out: &mut impl Write) -> io::Result<()> {
+    let crop = |conn: u32, data: &[u8]| ToHost::CropData { conn, data: data.to_vec() };
+    match mode {
+        Some("flood") => {
+            let chunk = vec![b'f'; 16 * 1024];
+            for _ in 0..(PTY_OUTPUT_WINDOW as usize / chunk.len()) {
+                send(out, &ToHost::PtyOutput(chunk.clone()))?;
+            }
+            log("flooded");
+            stall();
+        }
+        Some("crop-open") => send(out, &ToHost::CropOpen { conn: 1, pid: None }),
+        Some("crop-close-twice") => {
+            send(out, &ToHost::CropOpen { conn: 1, pid: None })?;
+            send(out, &ToHost::CropClose { conn: 1 })?;
+            send(out, &ToHost::CropClose { conn: 1 })
+        }
+        Some("crop-data-after-close") => {
+            send(out, &ToHost::CropOpen { conn: 1, pid: None })?;
+            send(out, &ToHost::CropClose { conn: 1 })?;
+            send(out, &crop(1, b"late"))
+        }
+        Some("crop-trickle") => {
+            send(out, &ToHost::CropOpen { conn: 1, pid: Some(7) })?;
+            for _ in 0..CROP_WINDOW {
+                send(out, &crop(1, b"x"))?;
+            }
+            send(out, &ToHost::CropClose { conn: 1 })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The scripted agent (module documentation).
 fn agent() -> io::Result<i32> {
+    let mode = var("WSL_STANDIN_AGENT");
+    let mode = mode.as_deref();
     let mut out = io::stdout().lock();
     out.write_all(&AGENT_PREAMBLE)?;
-    match var("WSL_STANDIN_AGENT").as_deref() {
+    match mode {
         Some("refuse-root") => {
             send(&mut out, &ToHost::Refused(Refusal::Root))?;
             return Ok(3);
@@ -178,13 +233,18 @@ fn agent() -> io::Result<i32> {
             out.write_all(b"\r\nnot an agent\r\n")?;
             return Ok(1);
         }
+        Some("hang") => {
+            out.flush()?;
+            log("hanging");
+            stall();
+        }
         _ => {}
     }
     let home = home();
     let hello = Hello {
         version: VERSION,
         build: build_id(),
-        uid: 1000,
+        uid: if mode == Some("other-uid") { 1001 } else { 1000 },
         user: b"standin".to_vec(),
         home: home.clone().into_bytes(),
         shell: b"/bin/sh".to_vec(),
@@ -195,6 +255,7 @@ fn agent() -> io::Result<i32> {
         channel: None,
         files_dir: None,
         crop_endpoint: None,
+        directory_note: None,
     };
     send(&mut out, &ToHost::Hello(hello))?;
     let mut input = io::stdin().lock();
@@ -212,6 +273,7 @@ fn agent() -> io::Result<i32> {
                 send(&mut out, &ToHost::Spawned { pid: 4242 })?;
                 let program = String::from_utf8_lossy(&spawn.program).into_owned();
                 send(&mut out, &output(format!("standin kernel {program}\r\n")))?;
+                after_spawn(mode, &mut out)?;
             }
             ToAgent::PtyInput(bytes) => {
                 let bytes_len = u32::try_from(bytes.len()).unwrap_or(1);
