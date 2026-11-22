@@ -377,7 +377,9 @@ fn a_windows_working_directory_is_translated_inside_the_distribution() -> Result
 /// ConPTY at Raw level, labelled, and nothing unverified is ever started.
 #[test]
 fn every_failure_of_the_agent_falls_back_to_wsl_exe() -> Result<()> {
-    let cases: [(&str, &[(&str, &str)], FallbackReason); 5] = [
+    /// A case: its name, the stand-in's variables, the fallback expected.
+    type Case = (&'static str, &'static [(&'static str, &'static str)], FallbackReason);
+    let cases: [Case; 5] = [
         ("root", &[("WSL_STANDIN_ROOT", "1")], FallbackReason::RootUser),
         ("refuses root", &[("WSL_STANDIN_AGENT", "refuse-root")], FallbackReason::RootUser),
         ("garbage", &[("WSL_STANDIN_AGENT", "garbage")], FallbackReason::LaunchFailed),
