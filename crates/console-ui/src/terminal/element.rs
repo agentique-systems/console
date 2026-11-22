@@ -102,31 +102,35 @@ impl GridCache {
     }
 
     /// The accessibility text of `snapshot` from `first_row` on ([`region_text`], which is
-    /// bounded), built once per snapshot revision and first row.
+    /// bounded), built once per snapshot revision and first row, and while they keep changing
+    /// at most once per [`A11Y_REFRESH_INTERVAL`] (the text of the last build meanwhile).
     fn region_text(&self, snapshot: &GridSnapshot, first_row: usize) -> Arc<str> {
+        self.region_text_at(snapshot, first_row, Instant::now())
+    }
+
+    /// [`Self::region_text`] at the time `now`.
+    fn region_text_at(&self, snapshot: &GridSnapshot, first_row: usize, now: Instant) -> Arc<str> {
         let mut cache = self.0.borrow_mut();
-        match &cache.region_text {
-            Some(cached)
-                if cached.revision == snapshot.revision && cached.first_row == first_row =>
-            {
-                Arc::clone(&cached.text)
-            }
-            _ => {
-                let text: Arc<str> = region_text(snapshot, first_row).into();
-                cache.stats.region_text_builds += 1;
-                cache.region_text = Some(CachedRegionText {
-                    revision: snapshot.revision,
-                    first_row,
-                    text: Arc::clone(&text),
-                    runs: None,
-                });
-                text
+        if let Some(cached) = &cache.region_text {
+            let current = cached.revision == snapshot.revision && cached.first_row == first_row;
+            if current || now.saturating_duration_since(cached.built_at) < A11Y_REFRESH_INTERVAL {
+                return Arc::clone(&cached.text);
             }
         }
+        let text: Arc<str> = region_text(snapshot, first_row).into();
+        cache.stats.region_text_builds += 1;
+        cache.region_text = Some(CachedRegionText {
+            revision: snapshot.revision,
+            first_row,
+            text: Arc::clone(&text),
+            runs: None,
+            built_at: now,
+        });
+        text
     }
 
     /// The accessibility text of `snapshot` from `first_row` on as text runs, one per line
-    /// ([`text_runs`]), made once per snapshot revision and first row.
+    /// ([`text_runs`]), made with the text ([`Self::region_text`]).
     fn region_runs(&self, snapshot: &GridSnapshot, first_row: usize) -> Arc<[A11yTextRun]> {
         let text = self.region_text(snapshot, first_row);
         let mut cache = self.0.borrow_mut();
@@ -134,6 +138,44 @@ impl GridCache {
             Some(cached) => Arc::clone(cached.runs.get_or_insert_with(|| text_runs(&text).into())),
             None => text_runs(&text).into(),
         }
+    }
+
+    /// When the accessibility text is behind `snapshot` (it was held back while output
+    /// streamed): how long until it may be built again. `None` when it is current, or was
+    /// never asked for.
+    fn a11y_refresh_due(
+        &self,
+        snapshot: &GridSnapshot,
+        first_row: usize,
+        now: Instant,
+    ) -> Option<Duration> {
+        let cache = self.0.borrow();
+        let cached = cache.region_text.as_ref()?;
+        let current = cached.revision == snapshot.revision && cached.first_row == first_row;
+        (!current).then(|| {
+            A11Y_REFRESH_INTERVAL.saturating_sub(now.saturating_duration_since(cached.built_at))
+        })
+    }
+
+    /// The trailing refresh: once `due` has passed, the view that drew the region draws again,
+    /// so the accessibility text catches up with output that settled. One at a time.
+    fn schedule_a11y_refresh(&self, due: Duration, window: &Window, cx: &App) {
+        {
+            let mut cache = self.0.borrow_mut();
+            if cache.a11y_refresh_scheduled {
+                return;
+            }
+            cache.a11y_refresh_scheduled = true;
+        }
+        let this = self.clone();
+        let view = window.current_view();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor().timer(due).await;
+                this.0.borrow_mut().a11y_refresh_scheduled = false;
+                let _ = cx.update(|_, cx| cx.notify(view));
+            })
+            .detach();
     }
 }
 
@@ -144,7 +186,16 @@ struct CachedRegionText {
     text: Arc<str>,
     /// The text as text runs, made the first time they are asked for.
     runs: Option<Arc<[A11yTextRun]>>,
+    /// When the text was built.
+    built_at: Instant,
 }
+
+/// How often a region's accessibility text follows a snapshot that keeps changing (spec §8.5,
+/// §1.5 M-03): at most once per interval while output streams, and once more when it settles
+/// (the trailing refresh). Assistive technology reads a screen, not every frame of it: building
+/// the text, its runs, and the platform adapter's text change events on every frame of a flood
+/// costs the window its frames (Linux desktop runs, Scenario H). *(tunable)*
+pub const A11Y_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// One line of a region's accessibility text as an AccessKit text run: the line with its line
 /// break (none after the last line), and the byte length of each of its characters.
@@ -154,7 +205,7 @@ pub struct A11yTextRun {
     pub text: Box<str>,
     /// The byte length of each character of `text`: one per grapheme, one per `char` of a
     /// grapheme longer than 255 bytes (AccessKit counts lengths in a byte each); the line
-    /// break counts as one character.
+    /// break (`\n`, or `\r\n`) counts as one character.
     pub lengths: Box<[u8]>,
 }
 
@@ -181,7 +232,13 @@ pub fn text_runs(text: &str) -> Vec<A11yTextRun> {
             let mut value = (*line).to_owned();
             if index < last {
                 value.push('\n');
-                lengths.push(1);
+                // "\r\n" is one character (one grapheme), as a reader moves over it.
+                if line.ends_with('\r') {
+                    lengths.pop();
+                    lengths.push(2);
+                } else {
+                    lengths.push(1);
+                }
             }
             A11yTextRun { text: value.into(), lengths: lengths.into() }
         })
@@ -206,6 +263,8 @@ struct CacheInner {
     /// Rows painted in the frame before it.
     previous: HashMap<GridRow, Rc<ShapedRow>>,
     region_text: Option<CachedRegionText>,
+    /// A trailing refresh of the accessibility text is on its way.
+    a11y_refresh_scheduled: bool,
     stats: GridStats,
 }
 
@@ -417,6 +476,14 @@ impl Element for TerminalGrid {
         cx: &mut App,
     ) {
         let started = Instant::now();
+        // Output that stops changing while its accessibility text was held back gets one more
+        // frame, so the text catches up ([`A11Y_REFRESH_INTERVAL`]).
+        if window.is_a11y_active()
+            && let Some(due) =
+                self.opts.cache.a11y_refresh_due(&self.snapshot, self.opts.first_row, started)
+        {
+            self.opts.cache.schedule_a11y_refresh(due, window, cx);
+        }
         let metrics = self.opts.metrics;
         let row_top = |index: usize| bounds.top() + metrics.line_height * index;
         let col_left = |col: u16| bounds.left() + metrics.cell_width * usize::from(col);
@@ -808,6 +875,53 @@ mod tests {
 
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    // --- accessibility text while output streams (spec §8.5, M-03) --------------------------
+
+    fn snapshot_at(revision: u64, text: &str) -> GridSnapshot {
+        GridSnapshot {
+            cols: 80,
+            rows: vec![GridRow::plain(text.to_owned())],
+            cursor: None,
+            revision,
+        }
+    }
+
+    /// A region whose snapshot changes every frame has its accessibility text built at most once
+    /// per interval; meanwhile the last text stands and a trailing refresh is due; once the
+    /// interval has passed the newest text is built, and then nothing more is due.
+    #[test]
+    fn streaming_output_refreshes_its_accessibility_text_once_per_interval() {
+        let cache = GridCache::new();
+        let start = Instant::now();
+        let first = cache.region_text_at(&snapshot_at(1, "one"), 0, start);
+        assert_eq!(&*first, "one");
+        assert_eq!(cache.a11y_refresh_due(&snapshot_at(1, "one"), 0, start), None);
+
+        // Frames of streaming output within the interval: the text of the last build.
+        for (step, revision) in (2..20).enumerate() {
+            let at = start + Duration::from_millis(10 * step as u64);
+            let snapshot = snapshot_at(revision, &format!("line {revision}"));
+            assert_eq!(&*cache.region_text_at(&snapshot, 0, at), "one");
+            let due = cache.a11y_refresh_due(&snapshot, 0, at).expect("a refresh is due");
+            assert!(due <= A11Y_REFRESH_INTERVAL);
+        }
+        assert_eq!(cache.stats().region_text_builds, 1);
+
+        // The output settled; the interval passed: the trailing refresh builds the last text.
+        let later = start + A11Y_REFRESH_INTERVAL;
+        let last = snapshot_at(19, "line 19");
+        assert_eq!(cache.a11y_refresh_due(&last, 0, later), Some(Duration::ZERO));
+        assert_eq!(&*cache.region_text_at(&last, 0, later), "line 19");
+        assert_eq!(cache.a11y_refresh_due(&last, 0, later), None);
+        assert_eq!(cache.stats().region_text_builds, 2);
+
+        // A scroll counts as a change too: held back within the interval, built after it.
+        let soon = later + Duration::from_millis(1);
+        assert_eq!(&*cache.region_text_at(&last, 1, soon), "line 19");
+        let after = later + A11Y_REFRESH_INTERVAL;
+        assert_eq!(&*cache.region_text_at(&last, 1, after), "");
     }
 
     // --- visible rows (spec §8.2) -----------------------------------------------------------

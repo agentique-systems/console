@@ -48,8 +48,8 @@ pub use batch::{
 };
 pub use convert::{grid_cursor, grid_row, screen_snapshot, used_rows, wrapped_row};
 pub use element::{
-    A11yTextRun, GridCache, GridOptions, GridPrepaint, GridStats, TerminalGrid, terminal_grid,
-    text_runs,
+    A11Y_REFRESH_INTERVAL, A11yTextRun, GridCache, GridOptions, GridPrepaint, GridStats,
+    TerminalGrid, terminal_grid, text_runs,
 };
 pub use metrics::{
     CellMetrics, DEFAULT_EMOJI_FAMILY, DEFAULT_FONT_FAMILIES, default_terminal_font, grid_size_for,

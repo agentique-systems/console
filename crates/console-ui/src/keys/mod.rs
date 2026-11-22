@@ -395,6 +395,15 @@ impl LiveInput {
         {
             return;
         }
+        if self.dead_key(keystroke.key_char.as_deref(), &info) {
+            return;
+        }
+        if self.marked.is_some() && cfg!(target_os = "linux") {
+            // Any other key ends the compose: GPUI has committed or cancelled it already; the
+            // accent drawn at the cursor goes, and the key reaches the program as always.
+            self.marked = None;
+            cx.notify();
+        }
         let pass_next = std::mem::take(&mut self.pass_next);
         if pass_next {
             // The passthrough key context of the next key is over.
@@ -428,21 +437,30 @@ impl LiveInput {
             cx.stop_propagation();
             return;
         }
-        let command = chord
-            || modifiers.contains(Modifiers::SUPER_LEFT)
-            || modifiers.contains(Modifiers::SUPER_RIGHT);
-        if self.marked.is_some() && keystroke.key_char.is_none() && !command {
-            // A dead key where the platform composes it as a composition (Linux: GPUI marks
-            // the accent, then dispatches the key without a character). The character it
-            // composes comes with the next key; the dead key is not the program's (rule 2 of
-            // `capture`).
-            return;
-        }
         let down = key_down(info, event.is_held, keystroke.key_char.clone());
         if self.keys.key_down(down, &mut out) == Route::Key {
             cx.stop_propagation();
         }
         self.emit_all(out, cx);
+    }
+
+    /// Linux: whether a key-down is a dead key as GPUI's XKB compose delivers it: the accent is
+    /// marked first, then the key comes as a character key without its character, and without
+    /// Control, Alt or Super. The character it composes comes with the next key; the dead key is
+    /// not the program's (rule 2 of `capture`), and it does not use up *Send the next key to the
+    /// program*. Elsewhere a dead key arrives with its character and is told by its text never
+    /// arriving.
+    fn dead_key(&self, key_char: Option<&str>, info: &native::KeyInfo) -> bool {
+        let modifiers = info.modifiers;
+        let command = modifiers.ctrl()
+            || modifiers.alt()
+            || modifiers.contains(Modifiers::SUPER_LEFT)
+            || modifiers.contains(Modifiers::SUPER_RIGHT);
+        cfg!(target_os = "linux")
+            && self.marked.is_some()
+            && key_char.is_none()
+            && !command
+            && matches!(info.key, Key::Char(_))
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {

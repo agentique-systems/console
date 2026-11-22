@@ -584,6 +584,9 @@ impl InputEditor {
     ) {
         #[cfg(target_os = "linux")]
         {
+            // Where the click is, in the text shown now: finishing a history search lays the
+            // text out again (the accepted entry is the text the search showed).
+            let offset = self.offset_at(event.position);
             window.focus(&self.focus, cx);
             self.finish_search(true, window, cx);
             let Some(text) = cx.read_from_primary().and_then(|item| item.text()) else {
@@ -593,7 +596,7 @@ impl InputEditor {
             if text.is_empty() {
                 return;
             }
-            if let Some(offset) = self.offset_at(event.position) {
+            if let Some(offset) = offset {
                 self.model.move_to(offset, false);
             }
             self.model.insert(&text, EditKind::Other);
@@ -1372,6 +1375,8 @@ impl Render for InputEditor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            // A drag that ends outside the editor ends its selection too.
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::paste_primary))
             .a11y_synthetic_children(move |builder| text_field_a11y(builder, &text, anchor, head))
             .w_full()
