@@ -22,8 +22,9 @@
 //!   (ADR-114).
 //!
 //! The kernel manager is in [`kernels`], the client requests in [`requests`], workspaces, views,
-//! layouts, surfaces, and the lifecycle rules in [`workbench`], and the first-run workspace in
-//! [`first_run`]. What the serving layer builds on is in `crate::seam`.
+//! layouts, surfaces, and the lifecycle rules in [`workbench`], run batches in `batches`, and
+//! the first-run workspace and profiles detected on demand in [`first_run`]. What the serving
+//! layer builds on is in `crate::seam`.
 
 mod batches;
 pub mod first_run;
