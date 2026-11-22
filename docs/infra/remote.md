@@ -506,7 +506,8 @@ about 3 hours in total):
   pinned by object version in `pins::NVIDIA_GRID` (grid-20.2, 596.86). The run's client copies
   that version into the farm's bucket (`bundles/nvidia/<version>/`, once every three days); the
   builder's user data downloads it, checks its size and NVIDIA's Authenticode signature,
-  installs it silently, turns GRID's license page off (AWS licenses GRID on EC2), and switches the
+  installs it silently, turns GRID's license page and the driver's "NVIDIA Control Panel is not
+  found" notification off (AWS licenses GRID on EC2), and switches the
   Microsoft Basic Display Adapter off, so that the GPU is the desktop's adapter (GPUI renders on
   the first DXGI adapter and logs it: `Using GPU: …`); the desktop setup's restart then starts
   the driver. A failure fails the desktop probe with the reason.

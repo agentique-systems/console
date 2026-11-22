@@ -1450,6 +1450,10 @@ if (-not (Test-Path -LiteralPath 'C:\console\gpu')) {
     if (@(0, 1, 3010) -notcontains $setup.ExitCode) { throw "the driver's installer exited with $($setup.ExitCode)" }
     New-Item -Path 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\GridLicensing' -Force | Out-Null
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\GridLicensing' -Name 'NvCplDisableManageLicensePage' -Value 1 -Type DWord
+    # The DCH driver's "NVIDIA Control Panel is not found" notification would sit on the desktop
+    # beside the windows under test.
+    New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\Global\NVTweak' -Force | Out-Null
+    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\Global\NVTweak' -Name 'DisableStoreNvCplNotifications' -Value 1 -Type DWord
     Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like 'Microsoft Basic Display*' } | Disable-PnpDevice -Confirm:$false
     Remove-Item -LiteralPath $driver -Force
     Set-Content -Path 'C:\console\gpu' -Value "NVIDIA driver installed, signed by $signer"
@@ -4227,6 +4231,7 @@ mod tests {
         let install = gpu.find("Start-Process -FilePath $driver").unwrap();
         assert!(download < size && size < signed && signed < install);
         assert!(gpu.contains("Disable-PnpDevice -Confirm:$false"));
+        assert!(gpu.contains("-Name 'DisableStoreNvCplNotifications' -Value 1 -Type DWord"));
         assert!(
             gpu.contains(
                 "Set-Content -Path 'C:\\console\\desktop-failed' -Value \"GPU driver: $_\""
