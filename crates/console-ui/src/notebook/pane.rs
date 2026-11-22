@@ -2575,7 +2575,14 @@ impl NotebookPane {
             }
         }
         for (cell, rows) in &wanted {
-            self.model.set_pane_rows(*cell, (*rows).max(1));
+            // A command cell's header may wrap its facts onto a second line: one row more keeps
+            // it clear of what is drawn below it.
+            let command = self
+                .model
+                .document()
+                .and_then(|d| d.cell(*cell))
+                .is_some_and(|found| matches!(found.kind, CellKind::Command(_)));
+            self.model.set_pane_rows(*cell, (*rows).max(1) + u64::from(command));
         }
         self.rows_for = wanted.into_iter().map(|(cell, _)| cell).collect();
     }
@@ -2837,10 +2844,14 @@ impl NotebookPane {
                 );
             } else {
                 let rows: Vec<_> = result.rows.iter().skip(top).take(page).copied().collect();
+                // A row whose side has no line is blank and unmarked on that side.
+                let side = |lines: &[String], at: Option<usize>, changed: bool| {
+                    (line(lines, at), changed && at.is_some())
+                };
                 let old: Vec<(String, bool)> =
-                    rows.iter().map(|row| (line(&result.old, row.old), row.changed)).collect();
+                    rows.iter().map(|row| side(&result.old, row.old, row.changed)).collect();
                 let new: Vec<(String, bool)> =
-                    rows.iter().map(|row| (line(&result.new, row.new), row.changed)).collect();
+                    rows.iter().map(|row| side(&result.new, row.new, row.changed)).collect();
                 let column = |id: &'static str, lines: Vec<(String, bool)>, mark: char| {
                     let value: Vec<&str> = lines.iter().map(|(text, _)| text.as_str()).collect();
                     let value = value.join("\n");
@@ -3092,13 +3103,14 @@ impl Painter<'_> {
                     .map(|(at, field, _)| self.cell_editor(at, &field));
                 let history =
                     (self.history == Some(cell.id)).then(|| self.history(cell.id, command));
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(header)
-                    .children(editor)
-                    .children(history)
-                    .into_any_element()
+                // The editor and the run history take the rows the pane asked for at the bottom
+                // of the cell's chrome: a header that wraps its facts onto a second line covers
+                // none of them.
+                let below: Vec<AnyElement> = editor.into_iter().chain(history).collect();
+                let below = (!below.is_empty()).then(|| {
+                    div().absolute().left_0().right_0().bottom_0().flex().flex_col().children(below)
+                });
+                div().size_full().relative().child(header).children(below).into_any_element()
             }
             Some(CellView::BackgroundOutput { cell, output }) => {
                 let notice = Notice::BackgroundOutput { at: local_time(output.started_at) };
