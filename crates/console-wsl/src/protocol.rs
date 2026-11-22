@@ -248,7 +248,8 @@ pub struct ChannelFds {
 pub struct Hello {
     /// The A-1 revision ([`VERSION`]).
     pub version: u16,
-    /// The agent's own build ID ([`build_id`]).
+    /// The agent's own build ID ([`build_id`]): at most [`MAX_BUILD`] bytes of printable ASCII
+    /// (anything else is malformed), so that the host can log one that is not its own.
     pub build: String,
     /// Its effective user ID (never 0).
     pub uid: u32,
@@ -589,10 +590,11 @@ fn check_text(text: &[u8], what: &'static str) -> Result<(), A1Error> {
     Ok(())
 }
 
-/// A directory note: printable ASCII only (its length is bounded where it is read).
-fn check_note(note: &[u8]) -> Result<(), A1Error> {
-    if !note.iter().all(|byte| (b' '..=b'~').contains(byte)) {
-        return Err(A1Error::Malformed("a directory note that is not printable ASCII"));
+/// Text the host logs (a directory note, a build ID): printable ASCII only (its length is
+/// bounded where it is read).
+fn check_printable(text: &[u8], what: &'static str) -> Result<(), A1Error> {
+    if !text.iter().all(|byte| (b' '..=b'~').contains(byte)) {
+        return Err(A1Error::Malformed(what));
     }
     Ok(())
 }
@@ -664,6 +666,7 @@ impl ToHost {
             ToHost::Hello(hello) => {
                 out = Out::new(tag::HELLO);
                 out.u16(hello.version);
+                check_printable(hello.build.as_bytes(), "a build ID that is not printable ASCII")?;
                 out.bytes(hello.build.as_bytes(), MAX_BUILD, "build ID")?;
                 out.u32(hello.uid);
                 for (text, what) in
@@ -690,7 +693,7 @@ impl ToHost {
                 out.option_bytes(hello.files_dir.as_deref(), MAX_TEXT, "files directory")?;
                 out.option_bytes(hello.crop_endpoint.as_deref(), MAX_TEXT, "CROP endpoint")?;
                 if let Some(note) = &hello.directory_note {
-                    check_note(note)?;
+                    check_printable(note, "a directory note that is not printable ASCII")?;
                 }
                 out.option_bytes(hello.directory_note.as_deref(), MAX_NOTE, "directory note")?;
             }
@@ -781,7 +784,9 @@ impl ToHost {
         let message = match tag {
             tag::HELLO => {
                 let version = input.u16()?;
-                let build = String::from_utf8(input.bytes(MAX_BUILD)?.to_vec())
+                let build = input.bytes(MAX_BUILD)?;
+                check_printable(build, "a build ID that is not printable ASCII")?;
+                let build = String::from_utf8(build.to_vec())
                     .map_err(|_| A1Error::Malformed("a build ID that is not UTF-8"))?;
                 let uid = input.u32()?;
                 let user = input.text(MAX_TEXT, "user")?;
@@ -803,7 +808,7 @@ impl ToHost {
                 }
                 let directory_note = input.option_bytes(MAX_NOTE)?;
                 if let Some(note) = &directory_note {
-                    check_note(note)?;
+                    check_printable(note, "a directory note that is not printable ASCII")?;
                 }
                 ToHost::Hello(Hello {
                     version,

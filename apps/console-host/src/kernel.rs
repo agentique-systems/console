@@ -150,6 +150,9 @@ pub enum Spawned {
 pub struct Starting {
     cancel: Cancel,
     result: oneshot::Receiver<StartResult>,
+    /// The last size the terminal took while the kernel started (the engine resizes while
+    /// `Spawning`); the kernel takes it as soon as it is handed over.
+    resized: Option<TerminalSize>,
 }
 
 impl Starting {
@@ -165,8 +168,15 @@ impl Starting {
         self.cancel.is_cancelled()
     }
 
+    /// The terminal took `size` while the kernel starts: the kernel, which started with the
+    /// size of its launch, is resized to the last such size when it is handed over.
+    pub fn resize(&mut self, size: TerminalSize) {
+        self.resized = Some(size);
+    }
+
     /// The result, once the start finished. The kernel of a start that was cancelled is killed
-    /// at once and still handed over, so that its exit is reported like any kernel's.
+    /// at once and still handed over, so that its exit is reported like any kernel's; any other
+    /// kernel first takes the last size of [`resize`](Self::resize).
     pub async fn finished(&mut self) -> StartResult {
         let result = (&mut self.result).await.unwrap_or(Err(FailureReason::Other));
         self.taken(result)
@@ -183,11 +193,13 @@ impl Starting {
     }
 
     fn taken(&self, result: StartResult) -> StartResult {
-        if self.cancel.is_cancelled()
-            && let Ok((kernel, _)) = &result
-        {
-            tracing::info!("the start was cancelled after it made its kernel; killing it");
-            kernel.kill();
+        if let Ok((kernel, _)) = &result {
+            if self.cancel.is_cancelled() {
+                tracing::info!("the start was cancelled after it made its kernel; killing it");
+                kernel.kill();
+            } else if let Some(size) = self.resized {
+                kernel.resize(size);
+            }
         }
         result
     }
@@ -812,7 +824,7 @@ pub fn start_wsl(
 ) -> Starting {
     let cancel = Cancel::new();
     let (reply, result) = oneshot::channel();
-    let starting = Starting { cancel: cancel.clone(), result };
+    let starting = Starting { cancel: cancel.clone(), result, resized: None };
     let launch = launch.clone();
     let SpawnContext { kernel_session, output, events, lines, .. } = context;
     let started = std::thread::Builder::new().name("wsl-start".into()).spawn(move || {

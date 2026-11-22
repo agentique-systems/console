@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use console_wsl::install::{
     AGENT_FILE_PREFIX, EXIT_NO_GO, EXIT_NO_HOME, EXIT_NOT_INSTALLED, EXIT_NOT_PRIVATE, EXIT_ROOT,
-    GO, INSTALL_DIR, NO_GO, cleanup_args, install_args, install_result, start_args,
+    GO, INSTALL_DIR, INSTALL_SCRIPT, NO_GO, cleanup_args, install_args, install_result, start_args,
 };
 use console_wsl::{
     AgentArch, AgentBinary, CheckOutcome, CheckReader, FallbackReason, ShellQuoting, WslTarget,
@@ -644,6 +644,57 @@ fn a_home_with_spaces_and_pattern_characters_is_one_word() -> Result<()> {
     // Nothing landed outside the home.
     for decoy in ["my", "home", "a", "b"] {
         assert_eq!(std::fs::read_dir(sandbox.dir.path().join(decoy))?.count(), 0, "{decoy}");
+    }
+    Ok(())
+}
+
+/// Review round 3: the install's private-group check reads `/etc/group` and `/etc/passwd` to
+/// their last line, with or without its line break, and any doubt (another member, another
+/// user with the group, a group ID it cannot read as the system does, an NIS line) takes the
+/// relaxation away. The check is the install script's own text, run against sample files.
+#[test]
+fn the_private_group_check_reads_every_line_and_refuses_on_doubt() -> Result<()> {
+    let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
+    let start = INSTALL_SCRIPT.find("k=0;").context("the group check")?;
+    let end = INSTALL_SCRIPT.find(" for d in").context("the directory loop")?;
+    let (group, passwd) = (sandbox.dir.path().join("group"), sandbox.dir.path().join("passwd"));
+    let check = INSTALL_SCRIPT[start..end]
+        .replace("/etc/group", &sh_path(&group))
+        .replace("/etc/passwd", &sh_path(&passwd));
+    let ada = "ada:x:1000:1000::/home/ada:/bin/sh";
+    let cases: [(&str, String, String, &str); 8] = [
+        ("clean", "root:x:0:\nada:x:1000:\n".into(), format!("{ada}\n"), "1"),
+        ("no final line breaks", "root:x:0:\nada:x:1000:".into(), ada.into(), "1"),
+        ("empty lines", "ada:x:1000:\n\n".into(), format!("{ada}\n\n"), "1"),
+        (
+            "another user with the group on an unterminated last line",
+            "ada:x:1000:\n".into(),
+            format!("{ada}\nbob:x:1001:1000::/home/bob:/bin/sh"),
+            "0",
+        ),
+        ("a member on an unterminated last line", "ada:x:1000:bob".into(), ada.into(), "0"),
+        (
+            "a group ID with a leading zero",
+            "ada:x:1000:\n".into(),
+            format!("{ada}\nbob:x:1001:01000::/home/bob:/bin/sh\n"),
+            "0",
+        ),
+        ("an NIS line", "ada:x:1000:\n+:::\n".into(), format!("{ada}\n"), "0"),
+        ("the group is not listed", "root:x:0:".into(), ada.into(), "0"),
+    ];
+    for (name, groups, users, expected) in cases {
+        std::fs::write(&group, groups)?;
+        std::fs::write(&passwd, users)?;
+        let mut command = sandbox.tool(&sandbox.sh);
+        command.args(["-c", &format!("set -f; IFS=; g=1000; n=ada; p=1; {check} echo p=$p")]);
+        let finished = run(command, None)?;
+        let said = String::from_utf8_lossy(&finished.stdout).trim().to_owned();
+        assert_eq!(
+            said,
+            format!("p={expected}"),
+            "{name}: {}",
+            String::from_utf8_lossy(&finished.stderr)
+        );
     }
     Ok(())
 }

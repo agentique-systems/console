@@ -178,6 +178,12 @@ impl Collected {
         }
     }
 
+    /// The terminal output so far, as text.
+    fn text(&self) -> String {
+        let (lock, _) = &*self.output;
+        String::from_utf8_lossy(&lock.lock().unwrap().0).into_owned()
+    }
+
     fn wait_end(&self) -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
         let (lock, changed) = &*self.output;
@@ -631,6 +637,32 @@ fn a_start_runs_off_the_host_loop_and_a_cancel_ends_it() -> Result<()> {
     let (kernel, _) =
         started(&mut starting, TIMEOUT)?.map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
     collected.wait_for("standin kernel")?;
+    kernel.kill();
+    ensure!(collected.exit()? == KernelExit::Signal(9));
+    Ok(())
+}
+
+/// Review round 3: a resize while the kernel starts (the engine sends it while `Spawning`, and
+/// the session host has no kernel yet) reaches the kernel once the start is taken.
+#[test]
+fn a_resize_during_the_start_reaches_the_kernel() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let agent = sandbox.fake_agent()?;
+    let setup = sandbox.script(&agent, &[]);
+    let (mut starting, collected) = start_async(&launch("", KernelLevel::Raw), &setup);
+    starting.resize(TerminalSize::new(100, 30).expect("a valid size"));
+    // The kernel runs with the launch's size; nothing has taken it yet.
+    collected.wait_for("standin kernel")?;
+    starting.resize(TerminalSize::new(132, 43).expect("a valid size"));
+    let (kernel, _) =
+        started(&mut starting, TIMEOUT)?.map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+    // The last size only, once.
+    collected.wait_for("resized 132x43")?;
+    kernel.write(b"done\r".to_vec(), None);
+    collected.wait_for("echo: done")?;
+    let output = collected.text();
+    ensure!(!output.contains("resized 100x30"), "an older size was applied: {output}");
+    ensure!(output.matches("resized").count() == 1, "{output}");
     kernel.kill();
     ensure!(collected.exit()? == KernelExit::Signal(9));
     Ok(())
