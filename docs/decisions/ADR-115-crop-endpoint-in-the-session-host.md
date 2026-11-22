@@ -92,6 +92,16 @@ for native and WSL2 kernels.
    check fails, the session has no CROP endpoint: the variables are not set and the surface
    says so; nothing falls back to a weaker place.
 
+   **Amendment (2026-11-22, M3-13 review, ADR-116).** For WSL2 the **agent** checks the token:
+   a producer's connection starts with a line `<token>\n`; the agent compares it with the
+   host's token in constant time (after the peer-UID check), strips that line, and relays only
+   what follows, with the producer's PID. The session host treats a connection relayed by its
+   agent (`console_pty::wsl::CropRelay`) as already authenticated and does not ask for the
+   token again. Native producers start with the same `<token>\n` line, so `console show` and
+   every other producer speak the same framing everywhere. The agent's other bounds (16
+   connections, the 10 s token deadline, a delay after a refused token) apply as for the
+   host's endpoint.
+
 ## Why here
 
 - **One path for native and WSL2 sessions.** The spec puts the WSL2 endpoint in the agent; the
