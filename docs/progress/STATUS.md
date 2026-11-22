@@ -26,8 +26,7 @@ p95 5.3–6.6 ms).
 
 ## M3 started (2026-11-21)
 
-**History rewrite (2026-11-22).** At the human's request every commit message lost its AI attribution lines (`Co-Authored-By: Claude …`, `Claude-Session: …`); trees are unchanged. All local branches were rewritten except the two agent branches still being worked on (rich output, the window on Linux), which are rewritten with the same filter before they merge. `origin/main` was force-pushed with the cleaned copy of what it held (5eb5143 → 5eb5143). Commit IDs quoted in docs and benchmark baselines were updated. Backups: `refs/original/*` (local only) and a bundle of the old history. Commit messages carry no attribution from now on (COMMON.md; a local commit-msg hook strips such lines).
-
+**History rewrite (2026-11-22).** At the human's request every commit message lost its AI attribution lines (`Co-Authored-By: Claude …`, `Claude-Session: …`); trees are unchanged. All local branches were rewritten except the two agent branches still being worked on (rich output, the window on Linux), which are rewritten with the same filter before they merge. `origin/main` was force-pushed with the cleaned copy of what it held (old d401ec0 → 5eb5143). Commit IDs quoted in docs and benchmark baselines were updated. Backups: `refs/original/*` (local only) and a bundle of the old history. Commit messages carry no attribution from now on (COMMON.md; a local commit-msg hook strips such lines).
 
 Plan: `docs/progress/m3-plan.md` (18 WPs in two EC2 lanes, five phases, trial builds 5–8).
 
