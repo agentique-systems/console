@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 
 use console_domain::document::Document;
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, RunId, SurfaceId, WorkspaceId,
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, WorkspaceId,
 };
 use console_domain::kernel::Profile;
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::search::{SearchPage, SearchPosition, SearchQuery};
-use console_domain::workspace::{Surface, View, Workspace};
+use console_domain::workspace::{Surface, View, Workspace, WorkspaceSettings};
 use console_platform::fs::{
     RetryPolicy, create_private_dir_all, create_private_file, is_private, is_wsl_share,
     long_path_safe, publish_atomic, remove_file_retrying, retry_transient,
@@ -28,7 +28,7 @@ use crate::migrate::{MIGRATIONS, MigrationReport, migrate, unix_millis};
 use crate::output::{
     self, Budgets, CHUNK_CACHE_BYTES, ChunkCache, LineRange, OutputWriter, StreamSize,
 };
-use crate::read::{self, KernelSessionRecord};
+use crate::read::{self, KernelSessionRecord, StoredBatch};
 use crate::search::{self, IndexError, IndexLimits, SearchWork};
 use crate::txn::Txn;
 use crate::{BlobId, Corruption, StoreError, db};
@@ -389,6 +389,24 @@ impl Store {
     /// Every kernel session record, in creation order.
     pub fn kernel_sessions(&self) -> Result<Vec<KernelSessionRecord>, StoreError> {
         read::kernel_sessions(&self.conn)
+    }
+
+    /// The settings of the workspaces whose settings differ from the defaults, in workspace ID
+    /// order (spec §10.6; [`Txn::put_workspace_settings`](crate::Txn::put_workspace_settings)).
+    /// A workspace without a record has the defaults at revision 0.
+    pub fn workspace_settings(&self) -> Result<Vec<WorkspaceSettings>, StoreError> {
+        read::workspace_settings(&self.conn)
+    }
+
+    /// The default profile, if one is set (spec §10.6).
+    pub fn default_profile(&self) -> Result<Option<ProfileId>, StoreError> {
+        read::default_profile(&self.conn)
+    }
+
+    /// The stored run batches, each with its runs still stored in the order they were queued
+    /// ([`Txn::insert_batch`](crate::Txn::insert_batch)).
+    pub fn run_batches(&self) -> Result<Vec<StoredBatch>, StoreError> {
+        read::run_batches(&self.conn)
     }
 
     /// The burst number of an output cell's stream; `None` when it has none (startup output,

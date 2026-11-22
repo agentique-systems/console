@@ -59,7 +59,8 @@
 //!   escaped and bounded by [`logging::sanitized`] (at most [`logging::MAX_LOGGED_CHARS`]
 //!   characters).
 //! * `--clipboard` — what becomes of a program's OSC 52 clipboard write (spec §12.2), for every
-//!   workspace until a request for workspace settings exists: `ask` (the default, and what a
+//!   workspace whose settings are the defaults (client 2.3 `set_workspace_settings` changes a
+//!   workspace's) and every surface no workspace shows: `ask` (the default, and what a
 //!   daemon started on demand by a client always uses) asks the user once per kernel session
 //!   in a GUI that shows the surface, and only the GUI that allowed it writes; `deny` drops
 //!   every write. There is no `allow`. A setting other than `ask` is logged at `warn`. The
@@ -496,6 +497,11 @@ fn serve_channel(
         let core = Core::new(notebook, store, context, orders).with_clipboard_policy(cli.clipboard);
         let (mut hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
         hub.load_operations(operations);
+        // Named in `HelloAck` and `daemon_status` (client 2.3, spec §6.8).
+        hub.set_daemon_build(build.as_ref().and_then(|held| {
+            let build = held.build();
+            console_protocol::common::handshake::daemon_build(build.name(), build.installed())
+        }));
         let hub = Arc::new(Mutex::new(hub));
         tokio::spawn(executor::run(Arc::clone(&hub), reports, ordered));
         tracing::info!(

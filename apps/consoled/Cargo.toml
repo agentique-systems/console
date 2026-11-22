@@ -21,6 +21,8 @@ console-protocol.workspace = true
 console-store.workspace = true
 # The sync service: document deltas, live screens, kernel session status per client (spec §6.4).
 console-sync.workspace = true
+# `file:` URIs a kernel session printed, resolved in its environment (spec §11.3, §13.4).
+console-wsl.workspace = true
 # Encoded sizes of queued frames, for the byte bound of a client's queue.
 prost.workspace = true
 thiserror.workspace = true

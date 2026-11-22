@@ -796,12 +796,21 @@ fn output_stored_before_the_index_is_indexed_after_the_migration_pruned_streams_
         .unwrap();
     h.remove(1, second_chunk);
     h.kill();
-    // Back to version 5: the index's objects dropped, as a store of the previous build.
+    // Back to version 5, as a store of an earlier build: the index's objects dropped, and those
+    // of the versions after it.
     let version = MIGRATIONS.iter().find(|m| m.name == "output_search").unwrap().version;
     {
         let conn = Connection::open(db_path(&h.root)).unwrap();
         conn.execute_batch(
-            "DROP TABLE output_text;
+            "DROP TABLE run_batch_runs;
+             DROP TABLE run_batches;
+             DROP TABLE workspace_settings;
+             DROP TABLE default_profile;
+             DROP TRIGGER output_streams_removed;
+             ALTER TABLE output_streams DROP COLUMN removed;
+             ALTER TABLE runs DROP COLUMN pinned;
+             ALTER TABLE runs DROP COLUMN bookmarked;
+             DROP TABLE output_text;
              DROP TABLE output_search;
              DROP TABLE output_search_meta;",
         )

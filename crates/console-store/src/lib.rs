@@ -6,7 +6,8 @@
 //!   (§10.1 "Output"), and content-addressed blobs (§10.1 "Assets").
 //! * [`Txn`] — one metadata transaction: revision-checked writes of workspaces, views, panes,
 //!   surfaces, kernel session records, profiles, document deltas, published output, and the
-//!   host protocol's acknowledged sequence, committed together (§6.4, §10.2).
+//!   host protocol's acknowledged sequence, committed together (§6.4, §10.2); and (schema v7)
+//!   run marks, run batches, workspace settings, and the default profile.
 //! * [`OutputWriter`] — appends the lines of one output stream for [`Txn::publish`]; lines are
 //!   read back by range with [`Store::read_lines`] (§7.4 kind 2). [`StreamSize`] is the size
 //!   arithmetic it shares with the daemon.
@@ -128,7 +129,7 @@ pub use history::{HistoryEntry, HistoryQuery, NewHistoryEntry, TextMatch};
 pub use migrate::{MIGRATIONS, Migration, MigrationReport, migrate, restore_backup};
 pub use operations::OperationRecord;
 pub use output::{Budgets, CHUNK_CACHE_BYTES, LineRange, OutputWriter, Pruned, StreamSize};
-pub use read::KernelSessionRecord;
+pub use read::{KernelSessionRecord, StoredBatch};
 pub use search::{INDEX_PIECE_BYTES, INDEX_SHARE_PERCENT, IndexError, IndexLimits, SearchWork};
 pub use store::{RecoveryReport, Store};
 pub use txn::{Committed, Txn};

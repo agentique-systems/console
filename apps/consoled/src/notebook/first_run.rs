@@ -2,7 +2,9 @@
 //! the GUI connects and the store holds no workspace and no profile, the daemon stores the
 //! detected profiles and creates a default workspace with one view whose one pane shows a
 //! notebook surface, and starts that surface's kernel from the default profile (Windows:
-//! PowerShell 7, else Windows PowerShell; Linux and macOS: the login shell).
+//! PowerShell 7, else Windows PowerShell; Linux and macOS: the login shell), which it keeps as
+//! the default profile. Profiles are detected again on demand (client 2.3 `detect_profiles`,
+//! [`Notebook::profiles_detected`]).
 //!
 //! The integration level of a profile follows ADR-102 and the M1 plan: PowerShell, bash, and
 //! zsh on the host run at Full level; Git Bash, MSYS2, cmd, and fish at Prompt level; any other
@@ -15,6 +17,7 @@ use console_domain::ids::{DocumentId, ProfileId, SurfaceId, ViewId, WorkspaceId}
 use console_domain::kernel::{KernelLevel, LaunchSpec, Profile};
 use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
 use console_platform::profiles::{DetectedProfile, Detection, HostOs, ProfileSource, ShellFamily};
+use console_protocol::client::{DetectedProfiles, MAX_DETECTED_PROFILES};
 
 use super::{Notebook, Now, Plan};
 use crate::storage::Write;
@@ -64,6 +67,51 @@ pub fn profile_of(detected: &DetectedProfile) -> Option<Profile> {
 }
 
 impl Notebook {
+    /// Profiles detected again on demand (spec §10.6 "auto-detected on first run and on demand",
+    /// client 2.3 `detect_profiles`): a detected shell whose profile has its name already is that
+    /// profile (one profile per shell kind), updated when its launch changed; any other becomes a
+    /// new profile. Nothing is deleted: a profile no longer found stays, because surfaces refer to
+    /// it. With no default profile yet, the detection's default becomes it. Returns the IDs added
+    /// and changed (at most `client::MAX_DETECTED_PROFILES` each) and the plan that stores them.
+    pub fn profiles_detected(&mut self, detection: &Detection) -> (DetectedProfiles, Plan) {
+        let mut plan = Plan::default();
+        let mut detected = DetectedProfiles::default();
+        let mut default = None;
+        for found in detection.profiles.iter().filter(|p| !p.hidden) {
+            let Some(profile) = profile_of(found) else { continue };
+            let known = self.profiles.values().find(|known| known.name == profile.name);
+            let profile = match known {
+                Some(known) if known.launch == profile.launch => {
+                    if detection.default_id.as_deref() == Some(found.id.as_str()) {
+                        default = Some(known.id);
+                    }
+                    continue;
+                }
+                Some(known) if detected.changed.len() < MAX_DETECTED_PROFILES => {
+                    detected.changed.push(known.id);
+                    Profile { id: known.id, ..profile }
+                }
+                None if detected.added.len() < MAX_DETECTED_PROFILES => {
+                    detected.added.push(profile.id);
+                    profile
+                }
+                _ => continue,
+            };
+            if detection.default_id.as_deref() == Some(found.id.as_str()) {
+                default = Some(profile.id);
+            }
+            plan.write(Write::Profile(profile.clone()));
+            self.profiles.insert(profile.id, profile);
+        }
+        if self.default_profile.is_none()
+            && let Some(default) = default
+        {
+            self.default_profile = Some(default);
+            plan.write(Write::DefaultProfile(Some(default)));
+        }
+        (detected, plan)
+    }
+
     /// Whether the store holds neither a workspace nor a profile yet: the first run is due. It
     /// stores the detected profiles, so a user who deleted every workspace (spec §3.10) does not
     /// get the default workspace again, nor the profiles twice.
@@ -92,6 +140,9 @@ impl Notebook {
             tracing::warn!("no shell was detected: no default workspace is created");
             return plan;
         };
+        // The profile that opens by default (spec §10.6), kept until the user picks another.
+        self.default_profile = Some(default);
+        plan.write(Write::DefaultProfile(Some(default)));
         let Some(name) = self.profiles.get(&default).map(|p| p.name.clone()) else { return plan };
         let Ok(surface) = Surface::new(SurfaceId::new(), name, DocumentId::new(), default) else {
             tracing::warn!("the default profile's name is not a valid surface title");

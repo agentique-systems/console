@@ -518,3 +518,88 @@ async fn a_verdict_ends_with_its_kernel_session() {
         a.read_all(&mut fx.hub).into_iter().filter(|m| matches!(m, Message::Request(_))).collect();
     assert_eq!(asked, [fx.asking("b")], "the new kernel session asks again");
 }
+
+impl Fixture {
+    /// A request of `peer` with a place in the store's queue (and an operation ID when it is
+    /// mutating): its answer once what it planned is durable. Clipboard messages that came
+    /// meanwhile stay in the peer's inbox.
+    async fn call(&mut self, peer: &mut Peer, body: Request) -> Answer {
+        let request_id = self.next_request;
+        self.next_request += 1;
+        let operation_id = if client::is_mutating(&body) {
+            client::OperationId::new().to_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
+        let permit = self.permit().await;
+        assert_eq!(self.hub.handle(peer.conn, frame, Some(permit)), Next::Continue);
+        self.settle().await;
+        peer.take();
+        assert_eq!(peer.replies.len(), 1, "one answer: {:?}", peer.replies);
+        peer.replies.remove(0)
+    }
+}
+
+/// Client 2.3 "Workspace settings" ("Settle on a setting change"): a setting of the workspace
+/// that shows the surface decides an open question as an answer would. After Allow the newest
+/// of the question's write and the write held behind it goes to the writer under the setting
+/// (the longest-connected client that shows the surface) before the settlement, every asked
+/// client closes its prompt, and the host hears allow; Deny is told at once and nothing is
+/// written after it. When the view closes the surface is shown in no workspace: the daemon's
+/// own setting (Ask) applies, a verdict that came from a setting is undecided again, and the
+/// next write asks.
+#[tokio::test]
+async fn a_workspace_setting_settles_an_open_question_and_a_closed_view_changes_it() {
+    let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
+    let kernel = fx.kernel;
+    let mut a = fx.client(client::V2_3, true);
+    let mut b = fx.client(client::V2_3, true);
+    let create = Request::CreateWorkspace(pb::CreateWorkspace { name: "W".into(), roots: vec![] });
+    let Answer::Workspace(workspace) = fx.call(&mut a, create).await else { panic!("a workspace") };
+    let layout = console_domain::workspace::LayoutNode::single(
+        console_domain::workspace::Pane::new(fx.surface),
+    );
+    let view = Request::CreateView(pb::CreateView {
+        workspace: workspace.id.clone(),
+        name: "Main".into(),
+        layout: Some((&layout).into()),
+    });
+    let Answer::View(view) = fx.call(&mut a, view).await else { panic!("a view") };
+    fx.write("one");
+    assert_eq!(a.read_all(&mut fx.hub), [fx.asking("one")]);
+    assert_eq!(b.read_all(&mut fx.hub), [fx.asking("one")]);
+    fx.write("two");
+    let settings = |expected_revision, policy| {
+        Request::SetWorkspaceSettings(pb::SetWorkspaceSettings {
+            workspace: workspace.id.clone(),
+            expected_revision,
+            clipboard: console_protocol::common::convert::clipboard_policy_to_wire(policy),
+        })
+    };
+    let answer = fx.call(&mut b, settings(0, ClipboardPolicy::Allow)).await;
+    assert!(matches!(answer, Answer::WorkspaceSettings(_)), "{answer:?}");
+    assert_eq!(
+        a.read_all(&mut fx.hub),
+        [fx.allowed("two"), fx.settled(ClipboardVerdict::Allow)],
+        "the newest write first, to the writer"
+    );
+    assert_eq!(b.read_all(&mut fx.hub), [fx.settled(ClipboardVerdict::Allow)]);
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Allow]);
+
+    fx.call(&mut b, settings(1, ClipboardPolicy::Deny)).await;
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Deny]);
+    fx.write("three");
+    assert!(a.read_all(&mut fx.hub).is_empty(), "denied");
+
+    let close = Request::CloseView(pb::CloseView {
+        view: view.id.clone(),
+        expected_revision: view.revision,
+        end_kernels: Vec::new(),
+    });
+    let closed = fx.call(&mut a, close).await;
+    assert!(matches!(&closed, Answer::View(v) if v.revision == view.revision + 1), "{closed:?}");
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Undecided], "the daemon's own setting");
+    fx.write("four");
+    assert_eq!(a.read_all(&mut fx.hub), [fx.asking("four")], "the next write asks");
+}

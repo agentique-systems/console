@@ -1249,6 +1249,7 @@ impl Notebook {
             }
             plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
         }
+        self.settle_batches(plan);
         let Some(run) = self.kernel(id).and_then(|kernel| kernel.session.fallback_run()) else {
             return;
         };
@@ -1339,6 +1340,8 @@ impl Notebook {
                 plan.commit().close.push(OutputSource::Run(run));
                 self.write_kernel(plan, id, false);
                 plan.write(Write::HistoryFinished(run, status, at));
+                // Before the next run is handed over (`host_event` dispatches after this).
+                self.batch_run_ended(id, run, status, plan, now);
             }
             HostEvent::KernelExited { exit, at } => {
                 self.final_event(id, KernelEvent::Exited(exit), at, plan, now);
@@ -1445,6 +1448,8 @@ impl Notebook {
             }
         }
         self.write_kernel(plan, id, false);
+        // Its queued runs are withdrawn: the batches they belonged to are done.
+        self.settle_batches(plan);
         if let Some(successor) = successor {
             self.start_successor(successor, plan, now);
         }
@@ -1532,6 +1537,7 @@ impl Notebook {
                 }
                 plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
             }
+            self.settle_batches(&mut plan);
             let open: Vec<CellId> = self
                 .documents
                 .get(&document)

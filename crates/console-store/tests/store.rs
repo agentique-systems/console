@@ -40,9 +40,9 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
     let (_dir, root) = new_root();
     let store = Store::open(&root)?;
 
-    assert_eq!(latest(), 6, "this build's schema is v6");
-    assert_eq!(store.schema_version()?, 6);
-    assert_eq!((store.migration().from, store.migration().to), (0, 6));
+    assert_eq!(latest(), 7, "this build's schema is v7");
+    assert_eq!(store.schema_version()?, 7);
+    assert_eq!((store.migration().from, store.migration().to), (0, 7));
     assert_eq!(store.migration().backup, None, "an empty database has nothing to back up");
     assert_eq!(*store.recovery(), RecoveryReport::default());
     assert!(store.root().is_absolute());
@@ -77,6 +77,7 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
         [
             "blobs",
             "cells",
+            "default_profile",
             "documents",
             "history",
             "history_size",
@@ -95,12 +96,15 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
             "output_usage",
             "pane_drafts",
             "profiles",
+            "run_batch_runs",
+            "run_batches",
             "runs",
             "schema_meta",
             "surface_deletions",
             "surfaces",
             "view_panes",
             "views",
+            "workspace_settings",
             "workspaces",
         ]
     );

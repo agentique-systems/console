@@ -1321,6 +1321,7 @@ dependencies = [
  "console-protocol",
  "console-store",
  "console-sync",
+ "console-wsl",
  "proptest",
  "prost",
  "tempfile",

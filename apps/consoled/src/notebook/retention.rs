@@ -3,9 +3,10 @@
 //!
 //! The store enforces the budgets itself, in the transaction that publishes output
 //! (`console_store::Txn::enforce_budgets`, called by the store thread, `crate::storage`), and
-//! reports what it removed. The documents learn it here, one `remove_output` delta per stream
-//! (clients see `first_line` advance: "earlier output removed", or "output removed by
-//! retention" once nothing is left), and a stream that still takes lines counts from its new
+//! reports what it removed. The documents learn it here, one `remove_output_by` delta per stream
+//! with the reason (clients see `first_line` advance: "earlier output removed", or "output
+//! removed by retention" once nothing is left; client 2.3 `OutputSize.removed`, which the store
+//! records too), and a stream that still takes lines counts from its new
 //! first line, so that its next size delta keeps the removed lines removed.
 //!
 //! The deltas only tell; the store holds the removal already (output sizes in deltas are not
@@ -13,7 +14,7 @@
 //! that is gone from the document meanwhile (a deleted cell) or was removed further by a clear:
 //! nothing is planned for it.
 
-use console_domain::output::OutputSource;
+use console_domain::output::{OutputRemoval, OutputSource};
 use console_store::Pruned;
 
 use super::{Notebook, Plan};
@@ -38,7 +39,7 @@ impl Notebook {
                 continue;
             }
             let removed = self.change_document(&mut plan, p.document, |doc| {
-                doc.remove_output(p.source, p.first_line)
+                doc.remove_output_by(p.source, p.first_line, OutputRemoval::Retention)
             });
             if let Err(error) = removed {
                 tracing::warn!(source = ?p.source, %error, "removed output could not be shown");
