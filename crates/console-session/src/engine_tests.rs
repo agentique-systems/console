@@ -12,8 +12,8 @@ use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::time::Timestamp;
 use console_protocol::host::{
-    DAEMON_UNFLUSHED_BUDGET, HOST_INPUT_WINDOW, HOST_UNACKED_BUDGET, HostCommand, HostEvent,
-    OutputStream, is_reliable, pb,
+    CropAssetPart, CropItem, CropMessage, CropReceipt, DAEMON_UNFLUSHED_BUDGET, HOST_INPUT_WINDOW,
+    HOST_UNACKED_BUDGET, HostCommand, HostEvent, OutputStream, is_reliable, pb,
 };
 use console_protocol::{Channel, ProtocolVersion};
 use proptest::prelude::*;
@@ -93,6 +93,8 @@ struct World {
     /// until the next one connects.
     daemon_gone: bool,
     status: Option<HostStatus>,
+    /// CROP messages the daemon received (host 1.3), with their sequence numbers.
+    crops: Vec<(u64, CropReceipt)>,
 }
 
 fn identity() -> DaemonIdentity {
@@ -170,6 +172,7 @@ impl World {
             closed: false,
             daemon_gone: false,
             status: None,
+            crops: Vec::new(),
         }
     }
 
@@ -333,6 +336,11 @@ impl World {
                 Some(FromHost::Clipboard(write)) => self.clipboard.push(write),
                 Some(FromHost::Event { seq, event, credit }) => {
                     self.store_event(seq, event);
+                    self.store.stored_through = seq;
+                    self.unreturned += credit;
+                }
+                Some(FromHost::Crop { seq, receipt, credit }) => {
+                    self.crops.push((seq, receipt));
                     self.store.stored_through = seq;
                     self.unreturned += credit;
                 }
@@ -1732,4 +1740,141 @@ proptest! {
         prop_assert_eq!(shown.count, count);
         prop_assert_eq!(reported, any_shown);
     }
+}
+
+// --- CROP (host protocol 1.3; host.md "Rich output (1.3)", ADR-115) ----------------------------
+
+/// A valid text item as the host's endpoint hands it over (no run yet: the engine sets it).
+fn crop_item(text: &str) -> CropItem {
+    CropItem {
+        id: console_domain::ids::ItemId::new(),
+        run: None,
+        kind: "console.text".into(),
+        schema_version: 1,
+        fallback_text: text.into(),
+        payload: "{}".into(),
+        state: console_domain::item::ItemState::Ok,
+        assets: Vec::new(),
+        producer_pid: Some(4242),
+        at: Timestamp(7),
+    }
+}
+
+/// An item submitted during the run goes to that run, after its `run_started` and before the
+/// end of its kernel (a Raw run's end); an asset part goes into the sequence as it is; an item
+/// the host finds invalid reaches the daemon as an error item, never refused. Every one of them
+/// is acknowledged, and the session ends.
+#[test]
+fn items_of_a_run_follow_its_start_and_precede_its_end() {
+    let (mut world, _) = started(10);
+    assert_eq!(world.engine.crop_gate(), CropGate::Open);
+    let part = CropAssetPart {
+        asset: console_domain::ids::AssetId::new(),
+        offset: 0,
+        data: vec![1, 2, 3],
+        size: 3,
+        media_type: "image/png".into(),
+    };
+    assert_eq!(world.engine.crop(CropMessage::AssetPart(part), world.at()), CropTaken::Part);
+    let item = crop_item("parse\t12.4");
+    let taken = world.engine.crop(CropMessage::Item(item.clone()), world.at());
+    assert_eq!(taken, CropTaken::Item(console_domain::item::ItemState::Ok));
+    let bad = CropItem { kind: "Not A Kind".into(), ..crop_item("a\u{7}b") };
+    let taken = world.engine.crop(CropMessage::Item(bad), world.at());
+    assert!(matches!(taken, CropTaken::Item(console_domain::item::ItemState::Error(_))));
+    world.finish();
+    let started = world.store.started.expect("the run started");
+    assert_eq!(world.crops.len(), 3);
+    for (seq, _) in &world.crops {
+        assert!(*seq > started && *seq < world.store.ended, "{seq}: inside the run");
+    }
+    let CropReceipt::Store(CropMessage::Item(stored)) = &world.crops[1].1 else {
+        panic!("the item is stored: {:?}", world.crops[1].1)
+    };
+    assert_eq!(stored.run, Some(world.run), "the run in progress");
+    assert_eq!((stored.id, stored.producer_pid), (item.id, Some(4242)));
+    let CropReceipt::Store(CropMessage::Item(error)) = &world.crops[2].1 else {
+        panic!("an invalid item arrives as an error item")
+    };
+    assert_eq!((error.kind.as_str(), error.fallback_text.as_str()), ("console.error", "ab"));
+    assert!(matches!(error.state, console_domain::item::ItemState::Error(_)));
+}
+
+/// Host.md "Versions": below 1.3 nothing a producer submits enters the reliable sequence, and
+/// the endpoint answers "unavailable"; a host that holds an unacknowledged CROP message accepts
+/// only a daemon of 1.3 or later.
+#[test]
+fn below_1_3_crop_is_unavailable_and_a_host_holding_crop_refuses_such_a_daemon() {
+    let old = || DaemonIdentity { supported: vec![console_protocol::host::V1_2], ..identity() };
+    let mut world = World::new(Vec::new());
+    assert_eq!(world.engine.crop_gate(), CropGate::Unavailable, "no daemon heard yet");
+    world.reconnect_as(old());
+    world.link.resume(0).unwrap();
+    world.pump_daemon();
+    world.launch();
+    world.settle_until(|world| world.store.started.is_some());
+    assert_eq!(world.engine.crop_gate(), CropGate::Unavailable);
+    let next = world.engine.status().next_seq;
+    let taken = world.engine.crop(CropMessage::Item(crop_item("x")), world.at());
+    assert_eq!(taken, CropTaken::Unavailable);
+    assert_eq!(world.engine.status().next_seq, next, "nothing entered the sequence");
+
+    // A daemon of 1.3: CROP flows. Its item stays unacknowledged when it goes away.
+    world.connect(true, false);
+    assert_eq!(world.engine.crop_gate(), CropGate::Open);
+    world.engine.crop(CropMessage::Item(crop_item("held")), world.at());
+    world.pump_host();
+    world.engine.disconnected();
+    assert_eq!(world.engine.crop_gate(), CropGate::Open, "the last connection carried CROP");
+    let (_, verdict) = world.answer_hello(old());
+    assert!(verdict.is_err(), "a daemon below 1.3 is refused while CROP waits: {verdict:?}");
+    // A daemon of 1.3 gets the item again, and once it is acknowledged 1.2 is fine.
+    world.connect(true, false);
+    world.settle();
+    assert!(world.crops.iter().any(|(_, receipt)| matches!(
+        receipt,
+        CropReceipt::Store(CropMessage::Item(item)) if item.fallback_text == "held"
+    )));
+    let (_, verdict) = world.answer_hello(old());
+    assert!(verdict.is_ok(), "nothing of CROP is held any more: {verdict:?}");
+}
+
+/// While the 8 MB budget has no room for one more message, the endpoint waits (and with it the
+/// producer).
+#[test]
+fn the_endpoint_waits_while_the_budget_is_full() {
+    let (mut world, _) = started(1);
+    let big = "x".repeat(900_000);
+    let mut taken = 0;
+    while world.engine.crop_gate() == CropGate::Open {
+        world.engine.crop(CropMessage::Item(crop_item(&big)), world.at());
+        taken += 1;
+        assert!(taken < 20, "the budget never filled");
+    }
+    assert_eq!(world.engine.crop_gate(), CropGate::Wait);
+    assert!(world.engine.unacked_bytes() <= HOST_UNACKED_BUDGET);
+    world.settle();
+    assert_eq!(world.engine.crop_gate(), CropGate::Open, "acknowledged: room again");
+    assert_eq!(world.crops.len(), taken);
+}
+
+/// Host.md "Paths and links (1.3)": a session that is no WSL2 session answers a path or link
+/// question UNAVAILABLE at once, unreliably, with its `req`.
+#[test]
+fn a_link_question_is_answered_unavailable_at_once() {
+    let (mut world, _) = started(1);
+    let question = pb::ResolveLink { req: 11, uri: "file:///tmp/notes.txt".into() };
+    let question = message(pb::daemon_message::Body::ResolveLink(question));
+    world.engine.receive(question, 0, world.at()).unwrap();
+    let answer = std::iter::from_fn(|| world.engine.poll_message())
+        .map(|frame| decoded(&frame).0)
+        .find_map(|message| match message.body {
+            Some(pb::host_message::Body::LinkResolved(answer)) => Some((message.seq, answer)),
+            _ => None,
+        })
+        .expect("an answer");
+    assert_eq!(answer.0, 0, "not reliable");
+    let answer = console_protocol::host::LinkAnswer::try_from(answer.1).unwrap();
+    assert_eq!(answer.req, 11);
+    assert_eq!(answer.resolution, console_protocol::host::Resolution::Unavailable);
 }

@@ -317,6 +317,16 @@ enum End {
     HostGone,
 }
 
+impl End {
+    /// Why, for the log.
+    fn reason(&self) -> &'static str {
+        match self {
+            End::Gone(why) | End::Broken(why) => why,
+            End::HostGone => "the host is exiting",
+        }
+    }
+}
+
 /// Serves one producer connection over any byte stream (module documentation): the endpoint's
 /// own, or one a WSL agent relays from inside a distribution (`peer_pid` then is what the agent
 /// reports). Returns when the connection ends.
@@ -326,7 +336,7 @@ where
 {
     let mut connection = Connection { stream, peer_pid, context, assets: Vec::new() };
     if let Err(end) = connection.run().await {
-        tracing::debug!(?end, ?peer_pid, "a CROP connection ended");
+        tracing::debug!(reason = end.reason(), ?peer_pid, "a CROP connection ended");
     }
 }
 
