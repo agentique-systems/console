@@ -490,7 +490,9 @@ about 3 hours in total):
 
 - **The builder.** A Windows desktop builder on g4dn.2xlarge, g5.2xlarge, or g6.2xlarge (NVIDIA
   T4, A10G, L4; 8 vCPUs, 32 GiB), the cheapest on spot first (g4dn.2xlarge, about $0.45 an hour on
-  spot and $1.17 on demand in eu-north-1). Never chosen otherwise. It serves the run alone, is
+  spot and $1.17 on demand in eu-north-1). GPU capacity is often missing in a zone, so a GPU (or
+  bare-metal) launch tries every type and zone on spot, then every one on demand. Never chosen
+  otherwise. It serves the run alone, is
   terminated after it, and lives its timeout plus 30 minutes; the budget guard and the builder
   limit apply. `remote status` shows its kind (`windows+desktop+gpu`) and its cost per hour.
 - **The driver.** NVIDIA's GRID driver for Windows Server 2025 from AWS's driver bucket for EC2,

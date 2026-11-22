@@ -209,8 +209,19 @@ pub fn restrict_to_type(
 
 /// The offers a launch tries in order, each with spot (true) or on demand: with `spot`, the
 /// first [`SPOT_ATTEMPTS`] offers on spot and then `best` on demand; without, `best` on demand
-/// only.
-fn market_attempts<'o>(offers: &'o [Offer], best: &'o Offer, spot: bool) -> Vec<(&'o Offer, bool)> {
+/// only. GPU and bare-metal types (launched only when a run asks for them, and often without
+/// capacity in a zone) are tried in every offer: each on spot (with `spot`), then each on
+/// demand.
+fn market_attempts<'o>(
+    offers: &'o [Offer],
+    best: &'o Offer,
+    spot: bool,
+    hardware: Hardware,
+) -> Vec<(&'o Offer, bool)> {
+    if hardware.costly() {
+        let on_spot = offers.iter().filter(|_| spot).map(|o| (o, true));
+        return on_spot.chain(offers.iter().map(|o| (o, false))).collect();
+    }
     let spot_offers = if spot { SPOT_ATTEMPTS } else { 0 };
     let mut attempts: Vec<(&Offer, bool)> =
         offers.iter().take(spot_offers).map(|o| (o, true)).collect();
@@ -480,7 +491,7 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
     let data = scripts::user_data(launch.os, launch.desktop, launch.gpu_driver);
     let user_data = ArgFile::new(&data)?;
     let mut last_error = None;
-    for (offer, spot) in market_attempts(&offers, best, launch.spot) {
+    for (offer, spot) in market_attempts(&offers, best, launch.spot, launch.hardware) {
         let subnet = infra.subnet(&offer.zone).context("no subnet for the offer's zone")?;
         let request = run_instances_request(
             launch,
@@ -1121,18 +1132,47 @@ mod tests {
     fn runs_try_spot_offers_first_and_bakes_launch_on_demand_only() {
         let offers: Vec<Offer> =
             (0..8).map(|i| Offer { itype: format!("c7g.{i}xlarge"), ..offer() }).collect();
-        let run = market_attempts(&offers, &offers[0], true);
+        let run = market_attempts(&offers, &offers[0], true, Hardware::Standard);
         assert_eq!(run.len(), SPOT_ATTEMPTS + 1);
         assert!(run[..SPOT_ATTEMPTS].iter().all(|(_, spot)| *spot));
         assert_eq!(
             run.last().map(|(o, spot)| (o.itype.as_str(), *spot)),
             Some(("c7g.0xlarge", false))
         );
-        let bake = market_attempts(&offers, &offers[0], false);
+        let bake = market_attempts(&offers, &offers[0], false, Hardware::Standard);
         assert_eq!(
             bake.iter().map(|(o, spot)| (o.itype.as_str(), *spot)).collect::<Vec<_>>(),
             [("c7g.0xlarge", false)]
         );
+    }
+
+    /// GPU and bare-metal capacity is often missing in a zone (on 2026-11-22 every spot offer of
+    /// g4dn, g5, and g6 in eu-north-1 was, and on demand g4dn only in one zone): every offer on
+    /// spot, then every offer on demand.
+    #[test]
+    fn gpu_and_bare_metal_launches_try_every_offer_on_spot_then_on_demand() {
+        let offers: Vec<Offer> = ["a", "b", "c"]
+            .into_iter()
+            .flat_map(|zone| {
+                ["g4dn.2xlarge", "g6.2xlarge", "g5.2xlarge"].map(|itype| Offer {
+                    itype: itype.into(),
+                    zone: zone.into(),
+                    ..offer()
+                })
+            })
+            .collect();
+        for hardware in [Hardware::Gpu, Hardware::Metal] {
+            let attempts = market_attempts(&offers, &offers[0], true, hardware);
+            assert_eq!(attempts.len(), 2 * offers.len());
+            assert!(attempts[..offers.len()].iter().all(|(_, spot)| *spot));
+            assert!(attempts[offers.len()..].iter().all(|(_, spot)| !*spot));
+            let on_demand: Vec<&str> =
+                attempts[offers.len()..].iter().map(|(o, _)| o.zone.as_str()).collect();
+            assert!(on_demand.contains(&"b") && on_demand.contains(&"c"), "every zone");
+            let without_spot = market_attempts(&offers, &offers[0], false, hardware);
+            assert!(without_spot.iter().all(|(_, spot)| !*spot));
+            assert_eq!(without_spot.len(), offers.len());
+        }
     }
 
     #[test]
