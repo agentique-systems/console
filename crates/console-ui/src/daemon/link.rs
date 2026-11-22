@@ -28,7 +28,7 @@ use std::pin::Pin;
 
 use console_domain::clipboard::ClipboardRequest;
 use console_domain::completion::{CompletionRequest, Completions};
-use console_domain::document::{Delta, Snapshot};
+use console_domain::document::{Delta, NewCell, Snapshot};
 use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
@@ -308,7 +308,7 @@ pub enum RequestKind {
         /// The first line that was asked for.
         first_line: u64,
     },
-    /// A document operation (run again, interrupt).
+    /// A document operation (insert, edit, move, delete, run again, interrupt, cancel, clear).
     Document,
     /// A command submitted from the input editor to this document.
     Submit(DocumentId),
@@ -472,6 +472,69 @@ pub enum DaemonRequest {
         /// The run.
         run: RunId,
     },
+    /// Insert a command cell without runs or a Markdown cell after `after` (`None`: at the
+    /// start) (`insert_cell`, spec §3.6 "Insert anywhere", §3.7).
+    InsertCell {
+        /// The document.
+        document: DocumentId,
+        /// The cell it follows.
+        after: Option<CellId>,
+        /// What it holds.
+        content: NewCell,
+    },
+    /// Edit a cell at `revision` (`edit_cell`): a command cell's text before its first run, its
+    /// draft afterwards (spec §3.6 "Edit and run"); a Markdown cell's source (spec §3.7).
+    EditCell {
+        /// The document.
+        document: DocumentId,
+        /// The cell.
+        cell: CellId,
+        /// The cell's revision the edit is based on.
+        revision: u64,
+        /// The new text.
+        text: String,
+    },
+    /// Edit a command cell at `revision` and run it (spec §3.6 "Edit and run"): `edit_cell`,
+    /// then `run_cell` at the revision the edit answered with, so that the run takes exactly
+    /// this text.
+    EditAndRun {
+        /// The document.
+        document: DocumentId,
+        /// The cell.
+        cell: CellId,
+        /// The cell's revision the edit is based on.
+        revision: u64,
+        /// The text to run.
+        text: String,
+    },
+    /// Move a cell after `after` (`None`: to the start) (`move_cell`, spec §3.6: moving never
+    /// changes or re-executes a run).
+    MoveCell {
+        /// The document.
+        document: DocumentId,
+        /// The cell.
+        cell: CellId,
+        /// The cell it follows afterwards.
+        after: Option<CellId>,
+    },
+    /// Delete a cell at `revision`, with its runs (`delete_cell`, spec §3.4).
+    DeleteCell {
+        /// The document.
+        document: DocumentId,
+        /// The cell.
+        cell: CellId,
+        /// The cell's revision the deletion is based on.
+        revision: u64,
+    },
+    /// Withdraw a queued run (`cancel_run`, spec §3.6).
+    CancelRun {
+        /// The document.
+        document: DocumentId,
+        /// The run.
+        run: RunId,
+    },
+    /// Delete the output of one finished run (`clear_output`, spec §3.10 "Clear output").
+    ClearRunOutput(RunId),
     /// Append a command cell with this text and run it; the daemon queues it while another
     /// run is in progress (`submit_command`, spec §3.3, §3.6).
     Submit {

@@ -821,3 +821,127 @@ fn a_revealed_line_that_is_gone_is_let_go() {
     assert!(model.reveal(flood, OutputSource::Run(RunId::new()), 5));
     assert!(!model.keeps_revealed(), "a run the cell does not show");
 }
+
+// ---- the current cell, earlier runs, Markdown (spec §3.6, §3.7) -------------------------------
+
+/// Spec §3.6: an earlier run of a cell is shown in its place with its own output, fetched
+/// like any other; a run that starts in the cell shows the latest again.
+#[test]
+fn an_earlier_run_is_shown_in_its_cell_until_a_run_starts() {
+    let mut daemon = Daemon::new();
+    let mut model = connected(&daemon);
+    let (cell, first, appended) = daemon.submit("cargo test");
+    model.apply(DaemonEvent::Delta(appended));
+    for delta in [
+        daemon.start(first, 1),
+        daemon.grow(first, 3),
+        daemon.finish(first, RunStatus::Failed(101)),
+    ] {
+        model.apply(DaemonEvent::Delta(delta));
+    }
+    let second = RunId::new();
+    let revision = daemon.document.cell(cell).unwrap().revision;
+    let kernel = daemon.kernel;
+    let queued = daemon.document.run_cell(cell, revision, second, kernel, RunOrigin::User).unwrap();
+    model.apply(DaemonEvent::Delta(queued));
+    for delta in [
+        daemon.start(second, 2),
+        daemon.grow(second, 1),
+        daemon.finish(second, RunStatus::Succeeded),
+    ] {
+        model.apply(DaemonEvent::Delta(delta));
+    }
+    model.take_started();
+    assert_eq!(model.shown_run(cell), Some(second));
+    assert!(!model.shows_earlier_run(cell));
+
+    model.show_run(cell, Some(first));
+    assert_eq!(model.shown_run(cell), Some(first));
+    assert!(model.shows_earlier_run(cell));
+    assert_eq!(model.output_of(cell).map(|(source, _)| source), Some(OutputSource::Run(first)));
+    let Some(CellView::Command { run: Some(run), .. }) = model.cell_view(cell) else {
+        panic!("a command cell")
+    };
+    assert_eq!(run.id, first);
+    let frame = model.frame(0);
+    assert!(
+        fetches(&frame.requests).iter().any(|(source, _, _)| *source == OutputSource::Run(first))
+    );
+
+    // The latest run is the latest: showing it is showing nothing earlier.
+    model.show_run(cell, Some(second));
+    assert!(!model.shows_earlier_run(cell));
+    model.show_run(cell, Some(first));
+    // A run that starts in the cell shows it.
+    let third = RunId::new();
+    let revision = daemon.document.cell(cell).unwrap().revision;
+    let queued = daemon.document.run_cell(cell, revision, third, kernel, RunOrigin::User).unwrap();
+    model.apply(DaemonEvent::Delta(queued));
+    model.apply(DaemonEvent::Delta(daemon.start(third, 3)));
+    assert_eq!(model.shown_run(cell), Some(third));
+    assert!(!model.shows_earlier_run(cell));
+}
+
+/// Spec §3.6 "Insert anywhere", "moved": where a cell goes, from its neighbours.
+#[test]
+fn cells_know_their_neighbours_and_where_they_move() {
+    let mut daemon = Daemon::new();
+    let mut model = connected(&daemon);
+    let ids: Vec<CellId> = (0..3).map(|_| CellId::new()).collect();
+    let mut after = None;
+    for id in &ids {
+        let delta = daemon
+            .document
+            .insert_cell(*id, after, console_domain::document::NewCell::Markdown("n".into()))
+            .unwrap();
+        model.apply(DaemonEvent::Delta(delta));
+        after = Some(*id);
+    }
+    model.frame(0);
+    assert_eq!(model.last_cell(), Some(ids[2]));
+    assert_eq!(model.cell_before(ids[1]), Some(ids[0]));
+    assert_eq!(model.cell_before(ids[0]), None);
+    assert_eq!(model.cell_after(ids[1]), Some(ids[2]));
+    assert_eq!(model.cell_after(ids[2]), None);
+    assert_eq!(model.cell_following(None), Some(ids[0]));
+    assert_eq!(model.cell_following(Some(ids[0])), Some(ids[1]));
+    // Up: after the cell two places up, or to the start; down: after the next one.
+    assert_eq!(model.move_target(ids[2], true), Some(Some(ids[0])));
+    assert_eq!(model.move_target(ids[1], true), Some(None));
+    assert_eq!(model.move_target(ids[0], true), None);
+    assert_eq!(model.move_target(ids[0], false), Some(Some(ids[1])));
+    assert_eq!(model.move_target(ids[2], false), None);
+}
+
+/// Spec §3.7: a Markdown cell is rendered at the pane's width, and rows its rendering takes
+/// beyond its source lines are counted in its height, as are rows the pane draws itself.
+#[test]
+fn markdown_is_rendered_and_its_rows_are_counted() {
+    let mut daemon = Daemon::new();
+    let mut model = connected(&daemon);
+    let note = CellId::new();
+    let long = "word ".repeat(40);
+    let delta = daemon
+        .document
+        .insert_cell(note, None, console_domain::document::NewCell::Markdown(long.clone()))
+        .unwrap();
+    model.apply(DaemonEvent::Delta(delta));
+    model.frame(0);
+    let rendered = model.markdown(note).expect("rendered by the frame");
+    // 200 columns of words at 80 columns: three rows, two more than the one source line.
+    assert_eq!(rendered.rows.len(), 3);
+    let height = |model: &NotebookModel| model.view.index().height_of(note).map(|(h, _)| h);
+    assert_eq!(height(&model), Some(CHROME + 3 * ROW));
+    // The pane's own rows (an editor) take the place of the rendering's.
+    model.set_pane_rows(note, 5);
+    model.frame(0);
+    assert_eq!(height(&model), Some(CHROME + 6 * ROW));
+    model.set_pane_rows(note, 0);
+    model.frame(0);
+    assert_eq!(height(&model), Some(CHROME + 3 * ROW));
+    // A narrower pane renders it again.
+    model.set_geometry(Geometry { cols: 40, row_height: ROW, cell_chrome: CHROME, metrics: 1 });
+    model.frame(0);
+    assert_eq!(model.markdown(note).map(|r| r.rows.len()), Some(5));
+    assert_eq!(height(&model), Some(CHROME + 5 * ROW));
+}

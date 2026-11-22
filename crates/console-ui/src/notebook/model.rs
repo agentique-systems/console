@@ -26,16 +26,28 @@
 //! as the document view counts it (`chrome + rows × row_height`). The view is told what this
 //! pane draws besides: a running run's live screen adds its rows below the output
 //! ([`DocumentView::set_extra_rows`]), and hidden output (kernel startup output, spec §4.4
-//! item 7; output the user collapsed) takes none ([`DocumentView::set_output_hidden`]).
+//! item 7; output the user collapsed) takes none ([`DocumentView::set_output_hidden`]). Rows
+//! the pane draws in a cell's chrome are counted there too ([`DocumentView::set_header_rows`]):
+//! Markdown rendered taller than its source, and what the pane asks for itself
+//! ([`NotebookModel::set_pane_rows`]: an editor, the run history).
+//!
+//! # Earlier runs (spec §3.6)
+//!
+//! A command cell shows its latest run, or one of its earlier runs the user chose
+//! ([`NotebookModel::show_run`]); the output of the run shown is fetched and laid out like any.
+//! A run that starts in the cell shows the latest run again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
 
 use console_client::find::{Direction, Origin};
 use console_document_view::{
     DocumentView, Layout, OutputRow, ScrollAnchor, ViewConfig, ViewportId,
 };
-use console_domain::document::{Cell, CellKind, CommandCell, Document, OutputCell, SystemNotice};
+use console_domain::document::{
+    Cell, CellKind, CommandCell, Document, DocumentChange, OutputCell, SystemNotice,
+};
 use console_domain::env::ExecEnv;
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
 use console_domain::kernel::{KernelLevel, KernelSessionInfo};
@@ -46,6 +58,7 @@ use console_domain::search::{SearchMatch, SearchPosition, SearchScope};
 use console_domain::workspace::ScrollAnchor as PaneAnchor;
 
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
+use crate::markdown::{self, Rendered};
 use crate::terminal::used_rows;
 
 /// Layout units per logical pixel. Heights are integers so that a long document adds up
@@ -250,6 +263,17 @@ pub struct NotebookModel {
     /// The line find went to ([`NotebookModel::reveal`]): kept in view while the rows above
     /// it are counted, until the pane is moved otherwise.
     revealed: Option<(CellId, OutputSource, u64)>,
+    /// Markdown cells as rendered: the revision and width they were rendered at.
+    markdown: HashMap<CellId, (u64, u32, Arc<Rendered>)>,
+    /// Rows each Markdown cell's rendering takes beyond its source lines.
+    markdown_rows: HashMap<CellId, u64>,
+    /// The Markdown cells must be rendered again: the document or the width changed.
+    markdown_dirty: bool,
+    /// Rows the pane draws in a cell's chrome for its own reasons, in place of what the cell's
+    /// rendering takes.
+    pane_rows: HashMap<CellId, u64>,
+    /// Cells the document view was given rows of the chrome for.
+    header_cells: BTreeSet<CellId>,
 }
 
 impl Default for NotebookModel {
@@ -279,6 +303,11 @@ impl NotebookModel {
             asked: None,
             started: Vec::new(),
             revealed: None,
+            markdown: HashMap::new(),
+            markdown_rows: HashMap::new(),
+            markdown_dirty: false,
+            pane_rows: HashMap::new(),
+            header_cells: BTreeSet::new(),
         }
     }
 
@@ -349,7 +378,10 @@ impl NotebookModel {
                 let ours = self.placement.as_ref().map(|p| p.surface.document);
                 if ours == Some(snapshot.document) {
                     match Document::from_snapshot(snapshot) {
-                        Ok(document) => self.view.install_snapshot(document),
+                        Ok(document) => {
+                            self.view.install_snapshot(document);
+                            self.markdown_dirty = true;
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "the document snapshot is inconsistent");
                             self.resubscribe();
@@ -364,7 +396,22 @@ impl NotebookModel {
                     match self.view.apply_delta(&delta) {
                         Ok(_) => {
                             let after = self.running();
-                            self.started.extend(after.difference(&before));
+                            for run in after.difference(&before) {
+                                // A run that starts in a cell shows it (spec §3.6).
+                                if let Some(cell) = self.view.document().and_then(|d| d.run(*run)) {
+                                    let cell = cell.cell;
+                                    self.view.set_shown_run(cell, None);
+                                }
+                                self.started.push(*run);
+                            }
+                            self.markdown_dirty |= delta.changes.iter().any(|change| {
+                                matches!(
+                                    change,
+                                    DocumentChange::CellInserted { .. }
+                                        | DocumentChange::CellUpdated(_)
+                                        | DocumentChange::CellDeleted(_)
+                                )
+                            });
                         }
                         Err(error) => {
                             tracing::debug!(%error, "a document delta does not apply; subscribing again");
@@ -444,6 +491,10 @@ impl NotebookModel {
             self.failed.clear();
             self.started.clear();
             self.revealed = None;
+            self.markdown.clear();
+            self.markdown_rows.clear();
+            self.pane_rows.clear();
+            self.header_cells.clear();
         }
         self.placement = placement;
     }
@@ -685,10 +736,12 @@ impl NotebookModel {
     #[must_use]
     pub fn cell_view(&self, cell: CellId) -> Option<CellView<'_>> {
         let document = self.view.document()?;
+        let shown = self.view.shown_run(cell);
         let cell = document.cell(cell)?;
         Some(match &cell.kind {
             CellKind::Command(command) => {
-                let run = command.runs.last().and_then(|run| document.run(*run));
+                let run = shown.or_else(|| command.runs.last().copied());
+                let run = run.and_then(|run| document.run(run));
                 let live = run
                     .filter(|run| run.status == RunStatus::Running)
                     .and_then(|run| self.screens.get(&run.id));
@@ -705,10 +758,11 @@ impl NotebookModel {
     #[must_use]
     pub fn output_of(&self, cell: CellId) -> Option<(OutputSource, OutputSize)> {
         let document = self.view.document()?;
+        let shown = self.view.shown_run(cell);
         let cell = document.cell(cell)?;
         match &cell.kind {
             CellKind::Command(command) => {
-                let run = document.run(*command.runs.last()?)?;
+                let run = document.run(shown.or_else(|| command.runs.last().copied())?)?;
                 (!run.never_started()).then_some((OutputSource::Run(run.id), run.output))
             }
             _ => cell.output().map(|output| (OutputSource::Cell(cell.id), output.output)),
@@ -747,8 +801,172 @@ impl NotebookModel {
         }
     }
 
-    // ---- layout and scrolling (spec §8.2) ------------------------------------------------
+    // ---- cells: the run shown, neighbours, Markdown (spec §3.6, §3.7) ----------------------
 
+    /// The run `cell` shows: one of its earlier runs ([`Self::show_run`]), else its latest.
+    #[must_use]
+    pub fn shown_run(&self, cell: CellId) -> Option<RunId> {
+        let document = self.view.document()?;
+        let CellKind::Command(command) = &document.cell(cell)?.kind else { return None };
+        self.view.shown_run(cell).or_else(|| command.runs.last().copied())
+    }
+
+    /// Whether `cell` shows one of its earlier runs rather than its latest.
+    #[must_use]
+    pub fn shows_earlier_run(&self, cell: CellId) -> bool {
+        self.view.shown_run(cell).is_some()
+    }
+
+    /// Shows `run`, one of the runs of command cell `cell`, in its place; the latest run, or
+    /// `None`, shows the latest again (spec §3.6: each earlier run "one click away, with its own
+    /// output"). Its lines are fetched by the next frames like any others.
+    pub fn show_run(&mut self, cell: CellId, run: Option<RunId>) {
+        self.revealed = None;
+        let latest = self.view.document().and_then(|document| match &document.cell(cell)?.kind {
+            CellKind::Command(command) => command.runs.last().copied(),
+            _ => None,
+        });
+        let run = run.filter(|run| Some(*run) != latest);
+        self.view.set_shown_run(cell, run);
+    }
+
+    /// The cell before `cell` in the document.
+    #[must_use]
+    pub fn cell_before(&self, cell: CellId) -> Option<CellId> {
+        let index = self.view.index();
+        let at = index.index_of(cell)?;
+        index.get(at.checked_sub(1)?).map(|info| info.id)
+    }
+
+    /// The cell after `cell` in the document.
+    #[must_use]
+    pub fn cell_after(&self, cell: CellId) -> Option<CellId> {
+        let index = self.view.index();
+        let at = index.index_of(cell)?;
+        index.get(at + 1).map(|info| info.id)
+    }
+
+    /// The document's last cell.
+    #[must_use]
+    pub fn last_cell(&self) -> Option<CellId> {
+        self.view.document()?.cells().last().map(|cell| cell.id)
+    }
+
+    /// The cell right after `after` (`None`: the first cell): where a cell inserted after
+    /// `after` is.
+    #[must_use]
+    pub fn cell_following(&self, after: Option<CellId>) -> Option<CellId> {
+        match after {
+            Some(after) => self.cell_after(after),
+            None => self.view.document()?.cells().first().map(|cell| cell.id),
+        }
+    }
+
+    /// Where `cell` goes when it moves one place up or down: the cell it follows afterwards
+    /// (`None`: the start), or no move at all when it is first or last (spec §3.6 "moved").
+    #[must_use]
+    pub fn move_target(&self, cell: CellId, up: bool) -> Option<Option<CellId>> {
+        let index = self.view.index();
+        let at = index.index_of(cell)?;
+        if up {
+            let before = at.checked_sub(1)?;
+            Some(before.checked_sub(1).and_then(|two| index.get(two)).map(|info| info.id))
+        } else {
+            Some(Some(index.get(at + 1)?.id))
+        }
+    }
+
+    /// Scrolls so that the top of `cell` is in the pane, when it is not (a cell the keyboard
+    /// moved to, spec §8.5). Follow mode ends unless that is the end.
+    pub fn reveal_cell(&mut self, cell: CellId) {
+        let index = self.view.index();
+        let (Some(top), Some(viewport)) =
+            (index.offset_of(cell), self.view.viewport(self.viewport))
+        else {
+            return;
+        };
+        let shown = viewport.top(index);
+        let bottom = shown.saturating_add(viewport.height);
+        let header = top.saturating_add(self.geometry.cell_chrome);
+        if top < shown || header > bottom {
+            self.revealed = None;
+            self.view.scroll_to_offset(self.viewport, top);
+        }
+    }
+
+    /// Markdown cell `cell` as rendered at the pane's width, once a frame rendered it.
+    #[must_use]
+    pub fn markdown(&self, cell: CellId) -> Option<Arc<Rendered>> {
+        let document = self.view.document()?;
+        let revision = document.cell(cell)?.revision;
+        let (at, cols, rendered) = self.markdown.get(&cell)?;
+        (*at == revision && *cols == self.geometry.cols).then(|| Arc::clone(rendered))
+    }
+
+    /// Rows the pane draws in `cell`'s chrome besides its text, in place of what a Markdown
+    /// cell's rendering takes: an editor, the run history; 0 for none. Counted from the next
+    /// frame.
+    pub fn set_pane_rows(&mut self, cell: CellId, rows: u64) {
+        if rows == 0 {
+            self.pane_rows.remove(&cell);
+        } else {
+            self.pane_rows.insert(cell, rows);
+        }
+    }
+
+    /// Renders the Markdown cells that changed or whose width changed, and counts the rows
+    /// each takes beyond its source lines (spec §3.7). O(Markdown cells) when something
+    /// changed, nothing otherwise.
+    fn render_markdown(&mut self) {
+        self.markdown_dirty = false;
+        let Some(document) = self.view.document() else {
+            self.markdown.clear();
+            self.markdown_rows.clear();
+            return;
+        };
+        let cols = self.geometry.cols;
+        let mut kept = HashMap::new();
+        let mut rows = HashMap::new();
+        for cell in document.cells() {
+            let CellKind::Markdown { source } = &cell.kind else { continue };
+            let rendered = match self.markdown.remove(&cell.id) {
+                Some(entry) if entry.0 == cell.revision && entry.1 == cols => entry,
+                _ => (cell.revision, cols, Arc::new(markdown::render(source, cols))),
+            };
+            let lines = source.lines().count().max(1) as u64;
+            let extra = (rendered.2.rows.len() as u64).saturating_sub(lines);
+            if extra > 0 {
+                rows.insert(cell.id, extra);
+            }
+            kept.insert(cell.id, rendered);
+        }
+        self.markdown = kept;
+        self.markdown_rows = rows;
+    }
+
+    /// Tells the document view the rows of each cell's chrome beyond its text: the pane's own
+    /// where it asked for them, else what a Markdown cell's rendering takes.
+    fn give_header_rows(&mut self) {
+        if self.markdown_dirty {
+            self.render_markdown();
+        }
+        let mut wanted: BTreeMap<CellId, u64> =
+            self.markdown_rows.iter().map(|(cell, rows)| (*cell, *rows)).collect();
+        for (cell, rows) in &self.pane_rows {
+            wanted.insert(*cell, *rows);
+        }
+        for cell in std::mem::take(&mut self.header_cells) {
+            if !wanted.contains_key(&cell) {
+                self.view.set_header_rows(cell, 0);
+            }
+        }
+        for (cell, rows) in &wanted {
+            self.view.set_header_rows(*cell, *rows);
+        }
+        self.header_cells = wanted.into_keys().collect();
+    }
+
+    // ---- layout and scrolling (spec §8.2) ------------------------------------------------
     /// The pane's geometry: its width in columns and its font.
     #[must_use]
     pub fn geometry(&self) -> Geometry {
@@ -758,6 +976,7 @@ impl NotebookModel {
     /// Lays the document out for a new width or font.
     pub fn set_geometry(&mut self, geometry: Geometry) {
         if geometry != self.geometry {
+            self.markdown_dirty |= geometry.cols != self.geometry.cols;
             self.geometry = geometry;
             self.view.set_layout(layout_of(geometry));
         }
@@ -1053,6 +1272,7 @@ impl NotebookModel {
     /// find went to is scrolled to again first ([`Self::reveal`]).
     pub fn frame(&mut self, overdraw: u64) -> PaneFrame {
         self.give_live_rows();
+        self.give_header_rows();
         self.keep_revealed();
         let Some(mut frame) = self.view.frame(self.viewport, overdraw) else {
             return PaneFrame::default();
@@ -1141,9 +1361,8 @@ impl NotebookModel {
                 CellKind::Output(_) | CellKind::System(SystemNotice::StartupOutput(_)) => 0,
                 CellKind::System(_) => 1,
             });
-        self.geometry
-            .cell_chrome
-            .saturating_add(text_lines.saturating_mul(self.geometry.row_height))
+        let rows = text_lines.saturating_add(self.view.header_rows(cell));
+        self.geometry.cell_chrome.saturating_add(rows.saturating_mul(self.geometry.row_height))
     }
 
     /// The rows a cell's live screen takes, while its run runs and the screen is held.

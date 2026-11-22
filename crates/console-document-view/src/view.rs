@@ -164,6 +164,7 @@ pub enum OutputRow {
 
 /// A cell's output as the view sees it.
 struct Display {
+    cell: CellId,
     source: Option<OutputSource>,
     size: OutputSize,
     run: Option<(RunId, RunStatus)>,
@@ -180,8 +181,9 @@ struct Shape {
     notice: u64,
 }
 
-fn display_of(document: &Document, cell: &Cell) -> Display {
+fn display_of(document: &Document, cell: &Cell, shown: &HashMap<CellId, RunId>) -> Display {
     let from_cell = |output: &console_domain::document::OutputCell| Display {
+        cell: cell.id,
         source: Some(OutputSource::Cell(cell.id)),
         size: output.output,
         run: None,
@@ -189,8 +191,14 @@ fn display_of(document: &Document, cell: &Cell) -> Display {
     };
     match &cell.kind {
         CellKind::Command(command) => {
-            let run = command.runs.last().and_then(|id| document.run(*id));
+            // The run the caller shows in its place, else the latest (spec §3.6 run history).
+            let run = shown
+                .get(&cell.id)
+                .filter(|run| command.runs.contains(*run))
+                .or_else(|| command.runs.last())
+                .and_then(|id| document.run(*id));
             Display {
+                cell: cell.id,
                 source: run.map(|run| OutputSource::Run(run.id)),
                 size: run.map(|run| run.output).unwrap_or_default(),
                 run: run.map(|run| (run.id, run.status)),
@@ -198,6 +206,7 @@ fn display_of(document: &Document, cell: &Cell) -> Display {
             }
         }
         CellKind::Markdown { source } => Display {
+            cell: cell.id,
             source: None,
             size: OutputSize::default(),
             run: None,
@@ -205,9 +214,13 @@ fn display_of(document: &Document, cell: &Cell) -> Display {
         },
         CellKind::Output(output) => from_cell(output),
         CellKind::System(SystemNotice::StartupOutput(output)) => from_cell(output),
-        CellKind::System(_) => {
-            Display { source: None, size: OutputSize::default(), run: None, text_lines: 1 }
-        }
+        CellKind::System(_) => Display {
+            cell: cell.id,
+            source: None,
+            size: OutputSize::default(),
+            run: None,
+            text_lines: 1,
+        },
     }
 }
 
@@ -227,6 +240,10 @@ pub struct DocumentView {
     hidden: HashMap<CellId, bool>,
     /// Rows the caller draws below a cell's output.
     extra_rows: HashMap<CellId, u64>,
+    /// Rows the caller draws in a cell's chrome besides its own text.
+    header_rows: HashMap<CellId, u64>,
+    /// The run a command cell shows in place of its latest one.
+    shown: HashMap<CellId, RunId>,
     viewports: BTreeMap<ViewportId, Viewport>,
     next_viewport: u64,
 }
@@ -247,6 +264,8 @@ impl DocumentView {
             expanded: HashSet::new(),
             hidden: HashMap::new(),
             extra_rows: HashMap::new(),
+            header_rows: HashMap::new(),
+            shown: HashMap::new(),
             viewports: BTreeMap::new(),
             next_viewport: 0,
         }
@@ -435,7 +454,7 @@ impl DocumentView {
     pub fn is_collapsed(&self, cell: CellId) -> bool {
         let Some(document) = self.model.document() else { return false };
         let Some(cell) = document.cell(cell) else { return false };
-        let display = display_of(document, cell);
+        let display = display_of(document, cell, &self.shown);
         self.shape(cell.id, &display).collapsed.is_some()
     }
 
@@ -480,6 +499,54 @@ impl DocumentView {
     #[must_use]
     pub fn extra_rows(&self, cell: CellId) -> u64 {
         self.extra_rows.get(&cell).copied().unwrap_or(0)
+    }
+
+    /// Sets the rows the caller draws in a cell's chrome besides the cell's own text, above its
+    /// output: the list of its runs (spec §3.6), Markdown rendered taller than its source, an
+    /// editor taller than the text (spec §3.7); 0 for none. The cell's height includes them.
+    pub fn set_header_rows(&mut self, cell: CellId, rows: u64) {
+        let before = self.header_rows(cell);
+        if rows == 0 {
+            self.header_rows.remove(&cell);
+        } else {
+            self.header_rows.insert(cell, rows);
+        }
+        if before != rows {
+            self.relayout(cell);
+        }
+    }
+
+    /// The rows the caller draws in a cell's chrome besides its own text.
+    #[must_use]
+    pub fn header_rows(&self, cell: CellId) -> u64 {
+        self.header_rows.get(&cell).copied().unwrap_or(0)
+    }
+
+    /// Shows `run`, one of a command cell's earlier runs, in place of its latest run, or with
+    /// `None` the latest run again (spec §3.6: earlier runs are kept in the cell's run history,
+    /// one click away, each with its own output). The run's output is fetched, wrapped and
+    /// collapsed like any cell's. A run that is not one of the cell's is not shown.
+    pub fn set_shown_run(&mut self, cell: CellId, run: Option<RunId>) {
+        let before = self.shown.get(&cell).copied();
+        match run {
+            Some(run) => self.shown.insert(cell, run),
+            None => self.shown.remove(&cell),
+        };
+        if before != run {
+            self.relayout(cell);
+        }
+    }
+
+    /// The run a command cell shows in place of its latest run, if [`Self::set_shown_run`]
+    /// chose one and it is still the cell's.
+    #[must_use]
+    pub fn shown_run(&self, cell: CellId) -> Option<RunId> {
+        let run = self.shown.get(&cell).copied()?;
+        let document = self.model.document()?;
+        match &document.cell(cell)?.kind {
+            CellKind::Command(command) if command.runs.contains(&run) => Some(run),
+            _ => None,
+        }
     }
 
     // ---- the height index and viewports ----------------------------------------------
@@ -622,7 +689,7 @@ impl DocumentView {
         if let Some(document) = self.model.document() {
             for visible in &first.cells {
                 let Some(cell) = document.cell(visible.id) else { continue };
-                let display = display_of(document, cell);
+                let display = display_of(document, cell, &self.shown);
                 if let Some((run, RunStatus::Running)) = display.run {
                     live_runs.push(run);
                 }
@@ -761,7 +828,7 @@ impl DocumentView {
             .cells
             .iter()
             .filter_map(|v| document.cell(v.id))
-            .filter_map(|cell| display_of(document, cell).source)
+            .filter_map(|cell| display_of(document, cell, &self.shown).source)
             .collect();
         self.rows.retain(|source, map| on_screen.contains(source) && !map.is_empty());
     }
@@ -775,7 +842,7 @@ impl DocumentView {
         if self.is_output_hidden(cell.id) {
             return Vec::new();
         }
-        let display = display_of(document, cell);
+        let display = display_of(document, cell, &self.shown);
         let Some(source) = display.source else { return Vec::new() };
         let shape = self.shape(cell.id, &display);
         let wanted = rows.end.saturating_sub(rows.start);
@@ -822,7 +889,7 @@ impl DocumentView {
         if self.is_output_hidden(cell.id) {
             return None;
         }
-        let display = display_of(document, cell);
+        let display = display_of(document, cell, &self.shown);
         if display.source != Some(source) {
             return None;
         }
@@ -861,7 +928,7 @@ impl DocumentView {
         if self.is_output_hidden(cell.id) {
             return None;
         }
-        let display = display_of(document, cell);
+        let display = display_of(document, cell, &self.shown);
         let source = display.source?;
         let shape = self.shape(cell.id, &display);
         let map = self.rows.get(&source);
@@ -950,13 +1017,12 @@ impl DocumentView {
     }
 
     fn chrome(&self, display: &Display) -> u64 {
-        self.layout
-            .cell_chrome
-            .saturating_add(display.text_lines.saturating_mul(self.layout.row_height))
+        let rows = display.text_lines.saturating_add(self.header_rows(display.cell));
+        self.layout.cell_chrome.saturating_add(rows.saturating_mul(self.layout.row_height))
     }
 
     fn estimate(&self, document: &Document, cell: &Cell) -> CellEstimate {
-        let display = display_of(document, cell);
+        let display = display_of(document, cell, &self.shown);
         let chrome = self.chrome(&display);
         let extra = self.extra_rows(cell.id);
         if self.is_output_hidden(cell.id) {
@@ -993,7 +1059,7 @@ impl DocumentView {
 
     /// The height of a cell from its counted rows, when every line it shows is counted.
     fn measure(&self, document: &Document, cell: &Cell) -> Option<u64> {
-        let display = display_of(document, cell);
+        let display = display_of(document, cell, &self.shown);
         let chrome = self.chrome(&display);
         let extra = self.extra_rows(cell.id).saturating_mul(self.layout.row_height);
         if self.is_output_hidden(cell.id) {
@@ -1029,7 +1095,7 @@ impl DocumentView {
         let Some(document) = self.model.document() else { return false };
         let Some(cell) = document.cell(id) else { return true };
         let estimate = self.estimate(document, cell);
-        let display = display_of(document, cell);
+        let display = display_of(document, cell, &self.shown);
         let Some(info) = self.index.info(id) else { return false };
         self.index.update(id, info.revision + 1, estimate);
         if let Some(source) = display.source {
@@ -1059,8 +1125,8 @@ impl DocumentView {
                 let _ = index.push(cell.id, cell.revision, estimate);
             }
             for cell in document.cells() {
-                if let Some(source) = display_of(document, cell).source {
-                    let first = display_of(document, cell).size.first_line;
+                if let Some(source) = display_of(document, cell, &self.shown).source {
+                    let first = display_of(document, cell, &self.shown).size.first_line;
                     let known = self.kept_from.get(&source).copied().unwrap_or(0);
                     if first > known {
                         self.kept_from.insert(source, first);
@@ -1072,6 +1138,8 @@ impl DocumentView {
             self.expanded.retain(|id| document.cell(*id).is_some());
             self.hidden.retain(|id, _| document.cell(*id).is_some());
             self.extra_rows.retain(|id, _| document.cell(*id).is_some());
+            self.header_rows.retain(|id, _| document.cell(*id).is_some());
+            self.shown.retain(|id, _| document.cell(*id).is_some());
         }
         self.index = index;
         self.changed();
@@ -1092,6 +1160,8 @@ impl DocumentView {
                     self.expanded.remove(id);
                     self.hidden.remove(id);
                     self.extra_rows.remove(id);
+                    self.header_rows.remove(id);
+                    self.shown.remove(id);
                     true
                 }
                 DocumentChange::RunUpdated(run) => self.refresh(run.cell),
@@ -1137,8 +1207,8 @@ impl DocumentView {
         };
         let estimate = self.estimate(document, cell);
         let revision = cell.revision;
-        let source = display_of(document, cell).source;
-        let first_line = display_of(document, cell).size.first_line;
+        let source = display_of(document, cell, &self.shown).source;
+        let first_line = display_of(document, cell, &self.shown).size.first_line;
         if self.index.insert(at, id, revision, estimate).is_err() {
             return false;
         }
