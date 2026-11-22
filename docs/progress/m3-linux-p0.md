@@ -19,7 +19,7 @@ workbench S, C, R, M, C2, L, P, K 93/95; Spike I first pass),
 H in a debug build 16/17: typing during the flood failed, see F-020),
 **H1** 20261122-152811-5a24 at 3967838 (H in the `bench` profile, 16/17, the same check failed),
 **S1** 20261122-154753-f93c at d1d6579 (Scenario A on a headless sway, Wayland: 6/6 checks),
-RUN_GATES_LINE
+gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), LINUX_GATES.
 
 | ID | Requirement | Linux evidence | Missing for parity |
 |---|---|---|---|
