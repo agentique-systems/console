@@ -2,8 +2,8 @@
 //!
 //! These tests run on a `--wsl` Windows builder, where `CONSOLE_WSL_DISTRO` names the fresh
 //! Ubuntu the run imported (default user `runner`, not root), and where the real agent was
-//! built first (`cargo xtask wsl-agent --release --target x86_64-unknown-linux-musl --out
-//! target/debug`). Anywhere else each test prints a visible `SKIP` line and passes. They never
+//! built first (`cargo xtask wsl-agent --release --target x86_64-unknown-linux-musl`).
+//! Anywhere else each test prints a visible `SKIP` line and passes. They never
 //! run `wsl.exe` without `CONSOLE_WSL_DISTRO`.
 //!
 //! Measurements are printed as `MEASURE <name> …` lines: indicative, from a debug session host
@@ -61,12 +61,19 @@ fn profile_dir() -> PathBuf {
     }
 }
 
-/// The agent `cargo xtask wsl-agent` put next to the profile's executables.
+/// The agent `cargo xtask wsl-agent` built: the release build (as shipped) when there is one,
+/// else the one next to the profile's executables.
 fn agent_path() -> Result<PathBuf> {
     let arch = AgentArch::of_this_machine().context("an architecture the agent is built for")?;
-    let path = profile_dir().join("wsl-agent").join(arch.as_str()).join("console-wsl-agent");
-    ensure!(path.is_file(), "{} is missing: run `cargo xtask wsl-agent` first", path.display());
-    Ok(path)
+    let profile = profile_dir();
+    let release = profile.parent().map(|target| target.join("release"));
+    for dir in release.iter().chain(std::iter::once(&profile)) {
+        let path = dir.join("wsl-agent").join(arch.as_str()).join("console-wsl-agent");
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    bail!("no agent below {}: run `cargo xtask wsl-agent` first", profile.display())
 }
 
 /// The agent as the session host ships and installs it.
@@ -155,17 +162,16 @@ fn sh(distro: &str, user: Option<&str>, script: &str) -> Result<Ran> {
 
 // --- the kernel's output, collected -----------------------------------------------------------
 
-/// Everything the terminal wrote, whether it ended, and when each wait was satisfied.
+/// Everything the terminal wrote, and whether it ended.
+type Written = Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>;
+
+/// The terminal's output as the kernel's reader hands it over.
 #[derive(Clone)]
-struct Terminal(Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>);
+struct Terminal(Written);
 
 impl Terminal {
     fn len(&self) -> usize {
         self.0.0.lock().unwrap().0.len()
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.0.lock().unwrap().0).into_owned()
     }
 
     fn bytes_from(&self, from: usize) -> Vec<u8> {
