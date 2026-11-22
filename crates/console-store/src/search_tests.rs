@@ -526,12 +526,43 @@ proptest! {
                 }
             }
         }
-        h.check(0, UNBOUNDED);
-        h.check_rows();
-        h.index_all();
-        h.check(2, EAGER);
-        h.check_rows();
+        h.check_at_the_end();
     }
+}
+
+impl Harness {
+    /// The checks that end every case: searches before indexing, in one page each, then after
+    /// indexing everything, in pages of two that end as soon as they moved on; the rows after
+    /// each.
+    fn check_at_the_end(&mut self) {
+        self.check(0, UNBOUNDED);
+        self.check_rows();
+        self.index_all();
+        self.check(2, EAGER);
+        self.check_rows();
+    }
+}
+
+/// A case the property test found. Stream 1 ends in a logical line cut off after an empty
+/// segment ("Ab", then "", both continuing), and a later source follows it. The query `ab`,
+/// case ignored, has 43 matches in the lines kept, so the last page of two holds one, the match
+/// at "A": that page finished the stream and stopped before the next source, and went on from
+/// the end of the line before, ahead of the match it held (`SearchError::OutOfOrder`). It goes
+/// on from the cut-off line's last character, after the match.
+#[test]
+fn a_page_that_ends_after_a_line_cut_off_by_an_empty_segment_goes_on_after_its_matches() {
+    let mut h = Harness::new(512);
+    let tail: Vec<(String, bool)> = (155..157)
+        .map(|i| word_line(1, i))
+        .map(|l| (l.text.text().to_owned(), l.continues))
+        .collect();
+    assert_eq!(tail, [("Ab".to_owned(), true), (String::new(), true)], "the case's last lines");
+    let position = |s: usize| SearchPosition { source: h.source(s), line: 0, offset: 0 };
+    assert!(position(1) < position(2), "a source follows the stream");
+    h.append(1, 157);
+    h.publish(0b110, None);
+    h.remove(1, 44);
+    h.check_at_the_end();
 }
 
 /// A harness whose three streams hold `lines` published lines each, indexed or not, published

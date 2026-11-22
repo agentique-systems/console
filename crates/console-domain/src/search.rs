@@ -377,20 +377,30 @@ impl<'q> OutputSearch<'q> {
     pub fn finish(&mut self) -> Vec<SearchMatch> {
         self.skip_resumed(true);
         let found = self.query.find(&self.window).into_iter().map(|r| self.locate(r)).collect();
+        // The last character the window holds, which every match found here starts at or before.
+        let last_held = self
+            .window
+            .chars()
+            .next_back()
+            .map(|c| self.position(self.window.len() - c.len_utf8()));
         self.window.clear();
         self.window_start = 0;
         self.line_len = 0;
         self.segments.clear();
         // Where a later page resumes: the end of the line when it ended; when it was cut off
         // (it may go on in lines not fed yet), its last character, so that a match starting
-        // where it goes on is not taken for one answered (`SearchQuery::resume_after`).
-        let resume = self.last_fed.and_then(|fed| match fed {
-            Fed { continues: false, .. } => Some(fed.len),
-            Fed { last_char: 0, .. } => None,
-            Fed { len, last_char, .. } => Some(len - last_char),
+        // where it goes on is not taken for one answered (`SearchQuery::resume_after`). When the
+        // last segment fed is empty, that character is in an earlier segment: the last one the
+        // window holds (none when it holds nothing, and then nothing was found here).
+        let resume = self.last_fed.and_then(|fed| {
+            let at = |offset| SearchPosition { source: self.source, line: fed.line, offset };
+            match fed {
+                Fed { continues: false, .. } => Some(at(fed.len)),
+                Fed { last_char: 0, .. } => last_held,
+                Fed { len, last_char, .. } => Some(at(len - last_char)),
+            }
         });
-        if let (Some(fed), Some(offset)) = (self.last_fed, resume) {
-            let at = SearchPosition { source: self.source, line: fed.line, offset };
+        if let Some(at) = resume {
             self.answered = Some(self.answered.map_or(at, |answered| answered.max(at)));
         }
         found
@@ -906,6 +916,30 @@ mod tests {
     }
 
     #[test]
+    fn a_line_cut_off_after_an_empty_segment_goes_on_after_its_matches() {
+        // "Ab" and then an empty segment, both continuing, end what is fed: the logical line is
+        // cut off, its last character is in the segment before the last, and a page that stops
+        // there goes on from it, after the match at "A", not from the end of the line before.
+        let q = query("ab", true);
+        let cell = CellId::new();
+        let source = OutputSource::Run(RunId::new());
+        let at = |line, offset| SearchPosition { source, line, offset };
+        let lines = vec![segment("x", false), segment("Ab", true), segment("", true)];
+        let mut search = OutputSearch::new(&q, cell, source);
+        let mut found = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            found.extend(search.push(index as u64, line));
+        }
+        found.extend(search.finish());
+        assert_eq!(found.iter().map(|m| m.at).collect::<Vec<_>>(), vec![at(1, 0)]);
+        assert_eq!(search.next_position(), Some(at(1, 1)));
+        // Resumed there, it finds nothing more.
+        let mut resumed = OutputSearch::resume(&q, cell, at(1, 1));
+        assert!(lines.iter().enumerate().all(|(i, l)| resumed.push(i as u64, l).is_empty()));
+        assert!(resumed.finish().is_empty());
+    }
+
+    #[test]
     fn a_page_holds_what_its_limit_says() {
         assert_eq!(page_limit(0), MAX_SEARCH_MATCHES);
         assert_eq!(page_limit(10), 10);
@@ -1057,6 +1091,10 @@ mod tests {
                 loop {
                     let Some(line) = lines.get(index) else {
                         page.extend(search.finish());
+                        // A page that stops at the end goes on from there: after its matches.
+                        if let Some(next) = search.next_position() {
+                            prop_assert!(page.iter().all(|m| m.at <= next), "{page:?} {next:?}");
+                        }
                         got.extend(page);
                         break 'pages;
                     };
