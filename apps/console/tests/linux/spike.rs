@@ -342,6 +342,19 @@ struct Ibus {
 
 impl Ibus {
     fn start(d: &Driver) -> Option<Ibus> {
+        // Mozc comes up in direct input unless told otherwise (`active_on_launch`), in the
+        // builder user's own configuration: the builder is disposable.
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = std::path::Path::new(&home).join(".config").join("mozc");
+            let config = "engines {\n  name : \"mozc-jp\"\n  longname : \"Mozc\"\n  \
+                          layout : \"default\"\n  layout_variant : \"\"\n  layout_option : \"\"\n  \
+                          rank : 80\n}\nactive_on_launch: True\n";
+            let written = std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(dir.join("ibus_config.textproto"), config));
+            if let Err(error) = written {
+                d.log(format!("Mozc's configuration: {error}"));
+            }
+        }
         let log = d.setup.out.join("logs").join("ibus.log");
         let file = std::fs::File::create(&log).ok()?;
         let daemon = Command::new("ibus-daemon")
@@ -371,12 +384,23 @@ impl Ibus {
                 .join(" ")
         ));
         engines.as_ref()?;
+        // The window finds the input method through its XIM server, once, when it starts.
+        let xim = wait_for(30, || {
+            X11::connect()
+                .and_then(|x| x.xim_servers())
+                .ok()
+                .filter(|servers| servers.iter().any(|s| s.contains("ibus")))
+        });
+        d.log(format!("XIM servers: {xim:?}"));
+        xim?;
         Some(ibus)
     }
 
-    /// Selects `engine` (`mozc-jp`, `mozc-on`, or none: `xkb:us::eng`).
+    /// Selects `engine` (`mozc-jp`, or none: `xkb:us::eng`); true when IBus then names it as
+    /// its engine (`ibus engine` exits with 1 here even when it switched).
     fn engine(&self, name: &str) -> bool {
-        super::desktop::succeeds("ibus", &["engine", name])
+        super::desktop::run("ibus", &["engine", name]);
+        wait_until(5, || output("ibus", &["engine"]).is_some_and(|now| now.trim() == name))
     }
 }
 
@@ -391,7 +415,7 @@ fn japanese(d: &mut Driver, ibus: &Ibus) {
     let case = "ime-ja";
     focus_editor(d);
     clear_editor(d);
-    let engine = ["mozc-on", "mozc-jp"].into_iter().find(|engine| ibus.engine(engine));
+    let engine = ["mozc-jp"].into_iter().find(|engine| ibus.engine(engine));
     d.check(
         case,
         "the Mozc engine is selected",
@@ -399,6 +423,19 @@ fn japanese(d: &mut Driver, ibus: &Ibus) {
         output("ibus", &["engine"]).unwrap_or_default(),
     );
     pause(1000);
+    // Mozc in direct input types letters as they are: switch it to Hiragana (Hankaku/Zenkaku),
+    // as a person does.
+    d.type_text("a");
+    pause(500);
+    if editor(d) == "a" {
+        d.log("Mozc is in direct input: Hankaku/Zenkaku");
+        clear_editor(d);
+        d.keys("Zenkaku_Hankaku");
+        pause(500);
+    } else {
+        d.keys("Escape");
+        clear_editor(d);
+    }
     d.type_text("nihon");
     pause(800);
     let composing = editor(d);

@@ -96,6 +96,21 @@ impl X11 {
         Ok(None)
     }
 
+    /// The XIM servers registered on the display (the names in the root window's
+    /// `XIM_SERVERS`, such as `@server=ibus`): an X client finds its input method there when it
+    /// starts.
+    pub(crate) fn xim_servers(&self) -> anyhow::Result<Vec<String>> {
+        let property = self.atom("XIM_SERVERS")?;
+        let reply =
+            self.conn.get_property(false, self.root, property, AtomEnum::ATOM, 0, 1024)?.reply()?;
+        let mut names = Vec::new();
+        for atom in reply.value32().into_iter().flatten() {
+            let name = self.conn.get_atom_name(atom)?.reply()?.name;
+            names.push(String::from_utf8_lossy(&name).into_owned());
+        }
+        Ok(names)
+    }
+
     /// A copy of a box of the screen, 4 bytes a pixel.
     pub(crate) fn grab(&self, x: i16, y: i16, width: u16, height: u16) -> anyhow::Result<Vec<u8>> {
         Ok(self

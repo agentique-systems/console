@@ -156,6 +156,31 @@ fn an_input_method_commit_is_one_text_and_the_composition_is_never_sent(cx: &mut
     assert_eq!(t.input.read_with(t.cx, |input, _| input.composition().map(str::to_owned)), None);
 }
 
+/// A dead key as GPUI delivers it on Linux: the accent is marked first, then the key comes
+/// without a character. Nothing is sent for it; the composed character comes as text.
+#[gpui::test]
+fn a_dead_key_composed_as_marked_text_sends_nothing(cx: &mut TestAppContext) {
+    let mut t = open(cx);
+    t.take();
+    t.input.update_in(t.cx, |input, window, cx| {
+        input.replace_and_mark_text_in_range(None, "^", None, window, cx);
+    });
+    let dead = Keystroke { key: "`".into(), key_char: None, ..Keystroke::default() };
+    t.cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: dead.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    t.cx.simulate_event(KeyUpEvent { keystroke: dead });
+    t.draw();
+    assert_eq!(t.take(), vec![], "neither press nor release of the dead key");
+    t.input.update_in(t.cx, |input, window, cx| {
+        input.replace_text_in_range(None, "ê", window, cx);
+    });
+    t.draw();
+    assert_eq!(t.take(), vec![LiveInputEvent::Input(InputEvent::Text("ê".into()))]);
+}
+
 #[gpui::test]
 fn escape_returns_to_the_editor_and_a_double_escape_reaches_the_program(cx: &mut TestAppContext) {
     let mut t = open(cx);

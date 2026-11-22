@@ -428,6 +428,16 @@ impl LiveInput {
             cx.stop_propagation();
             return;
         }
+        let command = chord
+            || modifiers.contains(Modifiers::SUPER_LEFT)
+            || modifiers.contains(Modifiers::SUPER_RIGHT);
+        if self.marked.is_some() && keystroke.key_char.is_none() && !command {
+            // A dead key where the platform composes it as a composition (Linux: GPUI marks
+            // the accent, then dispatches the key without a character). The character it
+            // composes comes with the next key; the dead key is not the program's (rule 2 of
+            // `capture`).
+            return;
+        }
         let down = key_down(info, event.is_held, keystroke.key_char.clone());
         if self.keys.key_down(down, &mut out) == Route::Key {
             cx.stop_propagation();
