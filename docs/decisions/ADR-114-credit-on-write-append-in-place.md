@@ -1,8 +1,9 @@
 # ADR-114: Output credit returns when lines are written; chunk files grow by appending
 
 Status: Proposed 2026-11-20 (M2-11; review 1 APPROVE_WITH_FOLLOWUPS, round 1 applied); decision
-7 added 2026-11-21 (M2-14), with the measurements below ("Measured"). The spec text changes
-below wait for the human's approval (STATUS question 6).
+7 added 2026-11-21 (M2-14), with the measurements below ("Measured"); credit per written
+message added 2026-11-23 (M3-07, "Addendum" at the end). The spec text changes below wait for
+the human's approval (STATUS question 6).
 Spec: §1.5 M-08, §6.3, §6.5, §10.1, §10.2, §10.3, §10.4, §15.1
 Code: `crates/console-store/src/output/` (`mod.rs` writer, publish, and `truncate_tails`,
 `chunk.rs` format, `cache.rs`, `crc.rs`), `crates/console-store/src/store.rs`
@@ -207,3 +208,42 @@ same. End to end 34.8 MB/s (run 20261121-140121-551a), still limited by the sess
   `console_protocol::host::Consumption::WhenFlushed` (contract C-2.2) now says "written to
   their chunk files (not necessarily durable, ADR-114)": a doc change only, signed off by the
   lead, with no wire change.
+
+## Addendum (M3-07, 2026-11-23): credit per written message
+
+Status: Proposed 2026-11-23 (M3-07). Code: `apps/consoled/src/notebook/kernels.rs`
+(`WRITE_BYTES`, `Notebook::host_event`); evidence `docs/progress/bench.md`, "M3-07".
+
+**What changed.** The daemon writes a kernel session's lines to their chunk files, and returns
+their output credit, once the `output` messages whose lines are still in its memory add up to
+`WRITE_BYTES` (32 KiB, half a full message, `STREAM_TARGET_LEN`), instead of the flush size
+(256 KB). So every full message of a flood is written and its credit returned as it arrives,
+and the host gets its window back in steps of one message instead of a quarter of the window.
+Short interactive output still stays in memory until its flush (spec §10.2: 1 s or 256 KB) and
+is written once. Decision 1's "every flush size (256 KB) of host messages" now reads "every
+`WRITE_BYTES` of host messages"; nothing else of the decision changes.
+
+**Why it is still correct.**
+
+- *Credit still means written.* The credit effect follows the `Step::Write` in the same plan,
+  as before; the store thread's rules for what runs while a commit is flushed (decision 7) are
+  unchanged: a credit-only effect never overtakes a line or a write before it.
+- *The window is unchanged:* 1 MB (`DAEMON_UNFLUSHED_BUDGET`), and with it the bound on lines
+  in the daemon's memory (spec §10.3). Writing sooner only shortens the time lines stay there.
+- *Acknowledgement is unchanged:* after the commit that makes the lines durable, with
+  `acked_seq` in the same transaction.
+- *Chunk files:* a write appends one frame, so a chunk holds frames of 32–64 KiB instead of
+  256 KB: a frame's header and CRC per frame more, nothing else. Decisions 2–5 (append in place,
+  recorded prefixes, cut tails, extending readers) hold for any frame size; the kill tests and
+  the write path's property test already write frames of every size.
+- *Tests:* `consoled::storage::tests::credit_and_acknowledgements_hold_under_random_timings`
+  drives the notebook's plans for a Raw session through the store thread, with random message
+  sizes, random completion of the flush thread, random delivery of what the store thread
+  reported, and time passing: credit never comes back for more than was spent (the host's credit
+  never exceeds the window), never for lines still in the daemon's memory, and no
+  acknowledgement is reported before the commit that stores its sequence number and lines.
+
+**The text of `docs/protocols/host.md` "Flow control"** that says the daemon writes the lines of
+every 256 KB changes accordingly (requested in the M3-07 report; no message changes).
+
+**Measured.** See `docs/progress/bench.md`, "M3-07".

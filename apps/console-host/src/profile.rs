@@ -19,7 +19,7 @@ pub(crate) enum Counter {
     FullReads,
     /// Time in those reads (waiting for the program and the pseudoterminal).
     ReadNs,
-    /// Time the reader waited to hand a chunk to the loop.
+    /// Time the reader took to append what it read to the loop's queue, waiting while it was full.
     HandNs,
     /// Turns of the loop.
     Turns,
@@ -32,7 +32,7 @@ pub(crate) enum Counter {
     QueueNs,
     /// Time in what woke the loop (taking a chunk, a daemon message, …).
     BranchNs,
-    /// Turns woken by a chunk of the pseudoterminal.
+    /// Turns woken by output in the queue from the pseudoterminal.
     WakeChunk,
     /// The time those turns waited.
     WaitChunkNs,
