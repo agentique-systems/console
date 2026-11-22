@@ -14,8 +14,8 @@ use serde_json::Value;
 use super::aws::{AwsError, ErrorKind, array_at, is_expired, str_at};
 use super::builder::{self, Builder};
 use super::lease::{self, S3Store};
-use super::prices::Hardware;
-use super::{Ctx, LOG_GROUP, Os, SECURITY_GROUP, ami, clock, setup, tags};
+use super::prices::{self, Hardware};
+use super::{Ctx, LOG_GROUP, SECURITY_GROUP, ami, clock, setup, tags};
 
 /// Approximate list prices, USD (us-east-1; other regions differ by a few percent).
 const GP3_GB_MONTH: f64 = 0.08;
@@ -121,54 +121,9 @@ fn spot_price(ctx: &Ctx, b: &Builder) -> Option<f64> {
     str_at(&value, "/SpotPriceHistory/0/SpotPrice")?.parse().ok()
 }
 
-/// The region of the AWS Price List API's endpoint (it serves every region's prices).
-const PRICING_REGION: &str = "us-east-1";
-
-/// The Price List API's operating system of a builder.
-fn pricing_os(os: Os) -> &'static str {
-    if os.is_windows() { "Windows" } else { "Linux" }
-}
-
-/// The filters of a Price List query for the on-demand price of `itype` running `os` in
-/// `region`: shared tenancy, the OS's licence included, no preinstalled software, and only
-/// the product of a running instance (not a capacity reservation).
-pub fn on_demand_filters(region: &str, os: Os, itype: &str) -> Vec<String> {
-    [
-        ("instanceType", itype),
-        ("regionCode", region),
-        ("operatingSystem", pricing_os(os)),
-        ("tenancy", "Shared"),
-        ("preInstalledSw", "NA"),
-        ("licenseModel", "No License required"),
-        ("capacitystatus", "Used"),
-    ]
-    .into_iter()
-    .map(|(field, value)| format!("Type=TERM_MATCH,Field={field},Value={value}"))
-    .collect()
-}
-
-/// The USD price per hour in a `get-products` answer: the first on-demand price dimension of
-/// the first product (its price list entries are JSON documents in strings).
-pub fn parse_on_demand(value: &Value) -> Option<f64> {
-    let product: Value =
-        serde_json::from_str(array_at(value, "/PriceList").first()?.as_str()?).ok()?;
-    let term = product.pointer("/terms/OnDemand")?.as_object()?.values().next()?;
-    let dimension = term.get("priceDimensions")?.as_object()?.values().next()?;
-    str_at(dimension, "/pricePerUnit/USD")?.parse().ok()
-}
-
-/// The on-demand price per hour of a builder's type (the Price List API; `None` when it cannot
-/// be read).
+/// The on-demand price per hour of a builder's type (`None` when it cannot be read).
 fn on_demand_price(ctx: &Ctx, b: &Builder) -> Option<f64> {
-    let os = b.os?;
-    let pricing = ctx.aws.in_region(PRICING_REGION);
-    let args: Vec<String> = ["pricing", "get-products", "--service-code", "AmazonEC2", "--filters"]
-        .into_iter()
-        .map(str::to_string)
-        .chain(on_demand_filters(&ctx.region, os, &b.itype))
-        .chain(["--max-items".to_string(), "1".to_string()])
-        .collect();
-    parse_on_demand(&pricing.json(&args).ok()?)
+    prices::on_demand_price(ctx, b.os?, &b.itype)
 }
 
 /// The kind of a builder as `status` shows it: its OS, `+desktop` for a desktop builder, and
@@ -614,6 +569,7 @@ mod tests {
 
     #[test]
     fn the_on_demand_price_of_a_builder_is_read_from_the_price_list() {
+        use crate::remote::prices::{on_demand_filters, parse_on_demand};
         let filters = on_demand_filters("eu-north-1", Os::Windows, "g4dn.2xlarge");
         assert!(filters.contains(&"Type=TERM_MATCH,Field=instanceType,Value=g4dn.2xlarge".into()));
         assert!(filters.contains(&"Type=TERM_MATCH,Field=regionCode,Value=eu-north-1".into()));

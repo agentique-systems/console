@@ -230,7 +230,7 @@
 //! ([`WINDOWS_GPU_SETUP`]): the run's client copies the pinned object version of AWS's driver
 //! bucket ([`pins::NVIDIA_GRID`]) into the farm's bucket under `bundles/` (which builders may
 //! read but not write; the builders' role cannot read AWS's bucket), and the builder downloads
-//! it with its role, checks its size and that NVIDIA's Authenticode signature is valid, installs
+//! it with its role, checks its pinned SHA-256 and NVIDIA's valid Authenticode signature, installs
 //! it silently, and switches the basic display adapter off, so that GPUI (which renders on the
 //! first DXGI adapter) uses the GPU.
 //!
@@ -561,6 +561,8 @@ pub struct GpuDriver<'a> {
     pub region: &'a str,
     /// The size in bytes the builder checks.
     pub size: u64,
+    /// The lowercase hex SHA-256 the builder checks before it runs the installer.
+    pub sha256: &'a str,
 }
 
 /// How long one desktop probe waits for the user's desktop session (seconds).
@@ -754,6 +756,7 @@ pub fn user_data(os: Os, desktop: bool, gpu: Option<&GpuDriver<'_>>) -> String {
                     ("DRIVER_URL", ps_quote(driver.url)),
                     ("REGION", ps_quote(driver.region)),
                     ("DRIVER_SIZE", driver.size.to_string()),
+                    ("DRIVER_SHA", driver.sha256.to_string()),
                 ],
             )
         });
@@ -1428,7 +1431,8 @@ Register-ScheduledTask -TaskName 'console-guard' -Action $action -Trigger @($eve
 
 /// The part of a GPU desktop builder's user data before the desktop setup (see "GPU builders"):
 /// the NVIDIA driver, downloaded from the farm's bucket with the instance's role, checked (its
-/// size, NVIDIA's valid Authenticode signature), and installed silently; GRID's license page
+/// size, its pinned SHA-256, NVIDIA's valid Authenticode signature), and installed silently;
+/// GRID's license page
 /// off (AWS licenses GRID on EC2); and the basic display adapter switched off, so that the
 /// NVIDIA GPU is the desktop's adapter (GPUI renders on the first DXGI adapter). The desktop
 /// setup's restart then starts the driver. Once per instance (the marker `C:\console\gpu`); a
@@ -1443,6 +1447,8 @@ if (-not (Test-Path -LiteralPath 'C:\console\gpu')) {
     if ($LASTEXITCODE -ne 0) { throw "downloading the driver exited with $LASTEXITCODE" }
     $size = (Get-Item -LiteralPath $driver).Length
     if ($size -ne @DRIVER_SIZE@) { throw "the driver has $size bytes, not @DRIVER_SIZE@" }
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $driver).Hash.ToLowerInvariant()
+    if ($hash -ne '@DRIVER_SHA@') { throw "the driver has sha256 $hash, not the pinned @DRIVER_SHA@" }
     $signature = Get-AuthenticodeSignature -LiteralPath $driver
     $signer = "$($signature.SignerCertificate.Subject)"
     if ($signature.Status -ne 'Valid' -or $signer -notmatch '(^|, )O=NVIDIA Corporation(,|$)') { throw "the driver is not validly signed by NVIDIA: $($signature.Status), $signer" }
@@ -2438,6 +2444,13 @@ const PS_WSL_SETUP: &str = r##"  if ($wsl) {
     $wslExe = @WSL_EXE@
     $log.WriteLine('== WSL: a fresh ' + @DISTRO@ + ' for this run')
     Invoke-Step $wslExe @('--version')
+    # On a reused builder, the WSL settings an earlier run left in the profile (they shape every
+    # later VM of the user) go first, and the VM stops, so that the next one starts without them.
+    foreach ($config in '.wslconfig', '.wslgconfig') {
+      Remove-Item -LiteralPath (Join-Path $env:USERPROFILE $config) -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE $config)) { throw "$config could not be deleted" }
+    }
+    Invoke-Step $wslExe @('--shutdown')
     # The user's distributions (none: wsl.exe says so and exits non-zero); a name has no space.
     $registered = & {
       $ErrorActionPreference = 'Continue'
@@ -4060,6 +4073,11 @@ mod tests {
             .find("Invoke-Step $wslExe @('--import', 'Ubuntu', \"$runDir\\wsl\", 'C:\\console-dev\\wsl\\ubuntu-24.04-rootfs.tar.gz', '--version', '2')")
             .unwrap();
         assert!(unregister < import);
+        // An earlier run's WSL settings go before anything else of WSL starts (then the VM).
+        let configs = setup.find("foreach ($config in '.wslconfig', '.wslgconfig') {").unwrap();
+        let shutdown = setup.find("Invoke-Step $wslExe @('--shutdown')").unwrap();
+        assert!(configs < shutdown && shutdown < unregister);
+        assert!(setup.contains("throw \"$config could not be deleted\""));
         assert!(setup.contains(
             "'--exec', '/usr/sbin/useradd', '--create-home', '--shell', '/bin/bash', 'runner')"
         ));
@@ -4213,11 +4231,12 @@ mod tests {
     }
 
     #[test]
-    fn a_gpu_builder_installs_only_a_validly_signed_driver_of_the_pinned_size() {
+    fn a_gpu_builder_installs_only_a_validly_signed_driver_of_the_pinned_size_and_hash() {
         let driver = GpuDriver {
             url: "s3://bucket-1/bundles/nvidia/v/d.exe",
             region: "eu-north-1",
             size: 748_151_912,
+            sha256: pins::NVIDIA_GRID.sha256,
         };
         let data = user_data(Os::Windows, true, Some(&driver));
         no_placeholder_left(&data);
@@ -4227,9 +4246,14 @@ mod tests {
             .find("s3 cp 's3://bucket-1/bundles/nvidia/v/d.exe' $driver --region 'eu-north-1'")
             .unwrap();
         let size = gpu.find("if ($size -ne 748151912)").unwrap();
+        // The pinned SHA-256, as for every download of the farm: an older NVIDIA-signed
+        // installer of the same size would pass the signature and size checks alone.
+        let hash =
+            gpu.find(&format!("if ($hash -ne '{}') {{ throw", pins::NVIDIA_GRID.sha256)).unwrap();
+        assert!(gpu.contains("(Get-FileHash -Algorithm SHA256 -LiteralPath $driver)"));
         let signed = gpu.find("$signature.Status -ne 'Valid'").unwrap();
         let install = gpu.find("Start-Process -FilePath $driver").unwrap();
-        assert!(download < size && size < signed && signed < install);
+        assert!(download < size && size < hash && hash < signed && signed < install);
         assert!(gpu.contains("Disable-PnpDevice -Confirm:$false"));
         assert!(gpu.contains("-Name 'DisableStoreNvCplNotifications' -Value 1 -Type DWord"));
         assert!(
@@ -4459,7 +4483,8 @@ mod tests {
             .unwrap();
         let wsl_job = session_job(Os::Windows, Some(Desktop::Windows), false, true);
         let wsl_bake = bake(Os::Windows, &toolchain(), &source(), true);
-        let driver = GpuDriver { url: "s3://b/bundles/nvidia/v/d.exe", region: "r", size: 1 };
+        let driver =
+            GpuDriver { url: "s3://b/bundles/nvidia/v/d.exe", region: "r", size: 1, sha256: "ab" };
         let gpu_user_data = user_data(Os::Windows, true, Some(&driver));
         let gpu_data = gpu_user_data
             .strip_prefix("<powershell>\n")
@@ -5474,7 +5499,7 @@ mod tests {
     #[test]
     fn no_script_overrides_the_execution_policy_or_encodes_itself() {
         let cargo = args(&["check"]);
-        let driver = GpuDriver { url: "s3://b/k", region: "r", size: 1 };
+        let driver = GpuDriver { url: "s3://b/k", region: "r", size: 1, sha256: "ab" };
         let mut scripts = vec![
             desktop_probe(),
             desktop_job(),

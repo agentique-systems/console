@@ -29,6 +29,10 @@ pub const METAL_MAX_VCPUS: u32 = 96;
 /// made, whatever it then uses.
 pub const METAL_MINUTES_PER_DAY: u32 = 240;
 
+/// Builder lifetime a day (UTC) that GPU launches may take together (the human approved about
+/// three hours of GPU time for M3), charged as [`METAL_MINUTES_PER_DAY`] is.
+pub const GPU_MINUTES_PER_DAY: u32 = 180;
+
 /// What a builder needs beyond its OS's tools: the instance types it may run on and how it is
 /// launched. Only `Standard` is ever chosen without being asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -44,7 +48,8 @@ pub enum Hardware {
     /// when asked for, for at most [`METAL_MINUTES_PER_DAY`] of builder lifetime a day.
     Metal,
     /// An NVIDIA GPU (`remote run --desktop --gpu`: the frame-time measurements M-02, M-03, and
-    /// M-06 on real graphics hardware): launched only when asked for.
+    /// M-06 on real graphics hardware): launched only when asked for, for at most
+    /// [`GPU_MINUTES_PER_DAY`] of builder lifetime a day.
     Gpu,
 }
 
@@ -74,6 +79,61 @@ impl Hardware {
     pub fn costly(self) -> bool {
         matches!(self, Hardware::Metal | Hardware::Gpu)
     }
+
+    /// The builder lifetime a day (UTC) launches of this hardware may take together; `None`
+    /// for no cap (the budget guard and the builder limit still apply).
+    pub fn daily_minutes(self) -> Option<u32> {
+        match self {
+            Hardware::Metal => Some(METAL_MINUTES_PER_DAY),
+            Hardware::Gpu => Some(GPU_MINUTES_PER_DAY),
+            Hardware::Standard | Hardware::Nested => None,
+        }
+    }
+}
+
+/// The region of the AWS Price List API's endpoint (it serves every region's prices).
+const PRICING_REGION: &str = "us-east-1";
+
+/// The filters of a Price List query for the on-demand price of `itype` running `os` in
+/// `region`: shared tenancy, the OS's licence included, no preinstalled software, and only
+/// the product of a running instance (not a capacity reservation).
+pub fn on_demand_filters(region: &str, os: Os, itype: &str) -> Vec<String> {
+    let system = if os.is_windows() { "Windows" } else { "Linux" };
+    [
+        ("instanceType", itype),
+        ("regionCode", region),
+        ("operatingSystem", system),
+        ("tenancy", "Shared"),
+        ("preInstalledSw", "NA"),
+        ("licenseModel", "No License required"),
+        ("capacitystatus", "Used"),
+    ]
+    .into_iter()
+    .map(|(field, value)| format!("Type=TERM_MATCH,Field={field},Value={value}"))
+    .collect()
+}
+
+/// The USD price per hour in a `get-products` answer: the first on-demand price dimension of
+/// the first product (its price list entries are JSON documents in strings).
+pub fn parse_on_demand(value: &Value) -> Option<f64> {
+    let product: Value =
+        serde_json::from_str(aws::array_at(value, "/PriceList").first()?.as_str()?).ok()?;
+    let term = product.pointer("/terms/OnDemand")?.as_object()?.values().next()?;
+    let dimension = term.get("priceDimensions")?.as_object()?.values().next()?;
+    aws::str_at(dimension, "/pricePerUnit/USD")?.parse().ok()
+}
+
+/// The on-demand price per hour of `itype` running `os` in the farm's region (the Price List
+/// API; `None` when it cannot be read).
+pub fn on_demand_price(ctx: &Ctx, os: Os, itype: &str) -> Option<f64> {
+    let pricing = ctx.aws.in_region(PRICING_REGION);
+    let args: Vec<String> = ["pricing", "get-products", "--service-code", "AmazonEC2", "--filters"]
+        .into_iter()
+        .map(str::to_string)
+        .chain(on_demand_filters(&ctx.region, os, itype))
+        .chain(["--max-items".to_string(), "1".to_string()])
+        .collect();
+    parse_on_demand(&pricing.json(&args).ok()?)
 }
 
 /// Candidate instance types per OS: one size per family (16 vCPU for Linux, 8 or 4 vCPU for

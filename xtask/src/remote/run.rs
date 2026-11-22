@@ -182,8 +182,8 @@ impl Args {
     /// The lifetime of a new builder in minutes: the longest for a standard builder (a warm
     /// Windows builder may take later runs); for a bare-metal or GPU builder, which serves this
     /// run alone and costs several times as much, only what the run can need (its timeout, a
-    /// GPU desktop's driver and restart, the results) — also what a bare-metal launch is charged
-    /// against its daily cap.
+    /// GPU desktop's driver and restart, the results) — also what the launch is charged against
+    /// its hardware's daily cap.
     fn lifetime_minutes(&self) -> u32 {
         if self.hardware().costly() {
             (self.timeout + COSTLY_MARGIN_MINUTES).min(scripts::MAX_LIFETIME_MINUTES)
@@ -237,9 +237,10 @@ impl Args {
     }
 }
 
-/// A bare-metal or GPU builder lives this much longer than its run's timeout: a GPU desktop's
-/// driver install and restart (up to the desktop wait of 15 minutes), SSM's grace, the results.
-const COSTLY_MARGIN_MINUTES: u32 = 30;
+/// A bare-metal or GPU builder lives this much longer than its run's timeout: what the client
+/// allows its setup (up to 20 minutes until SSM is online, then up to 15 for a GPU desktop's
+/// driver, restart, and logon), SSM's grace after the timeout (5), and the results' upload.
+const COSTLY_MARGIN_MINUTES: u32 = 50;
 
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     let output = Command::new("git").current_dir(root).args(args).output().context("git")?;
@@ -339,6 +340,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         url,
         region: &ctx.region,
         size: pins::NVIDIA_GRID.size,
+        sha256: pins::NVIDIA_GRID.sha256,
     });
 
     let (_, size) = upload_bundle(ctx, &run_id, &dir)?;
@@ -516,21 +518,31 @@ fn exclusive(args: &Args) -> bool {
 
 /// The bucket's copy of the GPU builders' NVIDIA driver ([`pins::NVIDIA_GRID`]), as an
 /// `s3://` URL: `bundles/nvidia/<version>/<file>` (`bundles/` is readable by builders and
-/// written only by clients; it expires after three days). If it is not there with the pinned
-/// size, the pinned object version of AWS's driver bucket is copied there (server side, only if
-/// it is still that version's ETag).
+/// written only by clients; it expires after three days). A copy is used only when S3 reports
+/// the pinned SHA-256 and size for it; otherwise the pinned object version of AWS's driver
+/// bucket is copied there (server side, only while it is still that version's ETag, with S3
+/// computing the copy's SHA-256), and the copy's SHA-256 is checked against the pin.
 fn stage_gpu_driver(ctx: &Ctx) -> anyhow::Result<String> {
     let pin = pins::NVIDIA_GRID;
     let bucket = ctx.bucket();
     let key = gpu_driver_key(&pin);
     let url = format!("s3://{bucket}/{key}");
-    let present = ctx
-        .aws
-        .json(["s3api", "head-object", "--bucket", &bucket, "--key", &key])
-        .ok()
-        .and_then(|head| head.get("ContentLength").and_then(serde_json::Value::as_u64));
-    if present == Some(pin.size) {
-        println!("gpu: driver {} in the bucket already", pin.file_name());
+    let head = || {
+        ctx.aws
+            .json([
+                "s3api",
+                "head-object",
+                "--bucket",
+                &bucket,
+                "--key",
+                &key,
+                "--checksum-mode",
+                "ENABLED",
+            ])
+            .ok()
+    };
+    if head().is_some_and(|head| staged_as_pinned(&head, &pin)) {
+        println!("gpu: driver {} in the bucket already (sha256 checked)", pin.file_name());
         return Ok(url);
     }
     println!("gpu: copying the driver {} into the bucket", pin.file_name());
@@ -543,12 +555,56 @@ fn stage_gpu_driver(ctx: &Ctx) -> anyhow::Result<String> {
         &source,
         "--copy-source-if-match",
         &etag,
+        "--checksum-algorithm",
+        "SHA256",
         "--bucket",
         &bucket,
         "--key",
         &key,
     ])?;
-    Ok(url)
+    match head() {
+        Some(head) if staged_as_pinned(&head, &pin) => Ok(url),
+        other => bail!(
+            "the bucket's copy of {} does not have the pinned SHA-256 and size: {other:?}",
+            pin.file_name()
+        ),
+    }
+}
+
+/// Whether S3's `head-object` (with checksums) of a copy reports the pin's size and the pin's
+/// SHA-256 of the whole object (S3 gives it in Base64).
+fn staged_as_pinned(head: &serde_json::Value, pin: &pins::S3Object) -> bool {
+    let size = head.get("ContentLength").and_then(serde_json::Value::as_u64);
+    let sha256 = head.get("ChecksumSHA256").and_then(serde_json::Value::as_str);
+    size == Some(pin.size)
+        && sha256.is_some_and(|sha| hex_to_base64(pin.sha256) == Some(sha.into()))
+}
+
+/// Standard Base64 (with padding) of the bytes a hex string spells; `None` for odd length or a
+/// character that is not hex.
+fn hex_to_base64(hex: &str) -> Option<String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect();
+    let bytes = bytes?;
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = chunk.iter().fold(0_u32, |word, byte| (word << 8) | u32::from(*byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(char::from(ALPHABET[((word >> (18 - 6 * index)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The key of the bucket's copy of a pinned driver.
@@ -908,7 +964,7 @@ mod tests {
         assert_eq!(metal.hardware(), Hardware::Metal);
         assert_eq!(metal.image_kind(), ImageKind::Wsl);
         assert!(exclusive(&metal));
-        assert_eq!(metal.lifetime_minutes(), 75);
+        assert_eq!(metal.lifetime_minutes(), 95);
         // A reference type must be a candidate of the run's hardware.
         let nested_type = parse(&[
             "run",
@@ -938,6 +994,35 @@ mod tests {
     }
 
     #[test]
+    fn the_staged_driver_is_used_only_with_the_pinned_sha256_and_size() {
+        // RFC 4648's test vectors, and 32 bytes as S3 reports a SHA-256.
+        assert_eq!(hex_to_base64("").as_deref(), Some(""));
+        assert_eq!(hex_to_base64("66").as_deref(), Some("Zg=="));
+        assert_eq!(hex_to_base64("666f").as_deref(), Some("Zm8="));
+        assert_eq!(hex_to_base64("666f6f").as_deref(), Some("Zm9v"));
+        assert_eq!(hex_to_base64("666f6f626172").as_deref(), Some("Zm9vYmFy"));
+        assert_eq!(hex_to_base64("6"), None);
+        assert_eq!(hex_to_base64("zz"), None);
+        let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(
+            hex_to_base64(empty_sha).as_deref(),
+            Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")
+        );
+        let pin = pins::S3Object { sha256: empty_sha, size: 7, ..pins::NVIDIA_GRID };
+        let head = |size: u64, sha: Option<&str>| match sha {
+            Some(sha) => serde_json::json!({"ContentLength": size, "ChecksumSHA256": sha}),
+            None => serde_json::json!({"ContentLength": size}),
+        };
+        let good = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        assert!(staged_as_pinned(&head(7, Some(good)), &pin));
+        // A copy of the right size but another content (an older signed installer padded to
+        // the size), or one S3 has no SHA-256 for, is not used.
+        assert!(!staged_as_pinned(&head(7, Some("AAAA")), &pin));
+        assert!(!staged_as_pinned(&head(7, None), &pin));
+        assert!(!staged_as_pinned(&head(8, Some(good)), &pin));
+    }
+
+    #[test]
     fn gpu_runs_are_windows_desktop_runs_on_a_builder_of_their_own() {
         let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
         let gpu = parse(&["run", "--os", "windows", "--desktop", "--gpu", "--", "test"]).unwrap();
@@ -945,7 +1030,10 @@ mod tests {
         assert_eq!(gpu.hardware(), Hardware::Gpu);
         assert_eq!(gpu.image_kind(), ImageKind::Plain);
         assert!(exclusive(&gpu), "never kept warm");
-        assert_eq!(gpu.lifetime_minutes(), 90);
+        assert_eq!(gpu.lifetime_minutes(), 110);
+        // The margin covers what the client allows the setup (20 minutes to SSM, 15 to the
+        // desktop), SSM's grace after the timeout, and some minutes for the results.
+        const { assert!(COSTLY_MARGIN_MINUTES >= 20 + 15 + (scripts::SSM_GRACE_SECS / 60) as u32 + 5) };
         assert!(parse(&["run", "--os", "windows", "--gpu", "--", "x"]).is_err(), "needs --desktop");
         assert!(
             parse(&["run", "--os", "windows", "--desktop", "--gpu", "--wsl", "--", "x"]).is_err()

@@ -336,15 +336,18 @@ compromised release could turn against the farm). Within that, the farm protects
   password is the desktop builder's auto-logon secret, which LSA keeps as before).
 - **GPU drivers' source.** A GPU builder installs NVIDIA's GRID driver from AWS's driver bucket
   for EC2 (`ec2-windows-nvidia-drivers`), pinned by its S3 object version (which never changes)
-  in `pins.rs`. The builders' role cannot read that bucket; the run's client copies that exact
-  version (only while it has the pinned ETag) into the farm's bucket under `bundles/`, which
-  builders may read but not write, and the builder's user data checks its size and that it is
-  validly signed by NVIDIA (Authenticode) before SYSTEM installs it, before any run's code is
-  on the builder.
+  and its SHA-256 in `pins.rs`, like every other download of the farm. The builders' role
+  cannot read that bucket; the run's client copies that exact version (only while it has the
+  pinned ETag) into the farm's bucket under `bundles/`, which builders may read but not write,
+  and uses the copy only when S3's SHA-256 of it is the pinned one; the builder's user data
+  checks the SHA-256 again and that the file is validly signed by NVIDIA (Authenticode) before
+  SYSTEM installs it, before any run's code is on the builder.
 - **The cost limits of costly hardware.** Bare-metal and GPU builders are launched only when a
   run asks for them, serve that run alone, are terminated after it, and live only its timeout
-  plus 30 minutes. Bare-metal launches are capped at 240 minutes of builder lifetime per UTC
-  day, recorded under the launch lock; the budget guard and the builder limit apply as always.
+  plus 50 minutes. Bare-metal launches are capped at 240 and GPU launches at 180 minutes of
+  builder lifetime per UTC day (`leases/<hardware>-<date>/`), recorded under the launch lock;
+  the budget guard and the builder limit apply as always. A launch line names the price it
+  pays: the spot price, or on demand the Price List's.
 
 It does not protect:
 
@@ -366,9 +369,12 @@ It does not protect:
   from them, so a value there, `COR_PROFILER` for example, reaches the job's PowerShell before
   its script replaces the environment), the rest of its registry and profile, Run keys and
   Startup items (run at a desktop builder's next logon), per-user COM registrations, the profile's other settings and its
-  `sccache` directory, and the sources cargo extracted into its registry and git caches. It can
-  also write the shared `sccache` cache in the bucket, which every builder writes with the same
-  role. This is the same class as the S3 cache scoping that is deferred. It is accepted for
+  `sccache` directory, and the sources cargo extracted into its registry and git caches. On a WSL
+  builder, its WSL settings (`%USERPROFILE%\.wslconfig`, `.wslgconfig`, which shape the user's
+  next VM; each `--wsl` run deletes both and stops the VM before it unregisters the earlier
+  distributions) and anything it stored in the earlier run's distribution until that is
+  unregistered. It can also write the shared `sccache` cache in the bucket, which every builder
+  writes with the same role. This is the same class as the S3 cache scoping that is deferred. It is accepted for
   disposable builders that run Console's own code; the measures above keep runs from
   disturbing one another by accident and keep root, SYSTEM, the image, the toolchain, and the
   account out of a run's reach.
@@ -483,7 +489,7 @@ instances of the 7i and 8i families (not on 6i, which the standard choice usuall
 - **Bare metal (`--wsl --bare-metal`).** The fallback if WSL2 fails under nested virtualization:
   c7i.metal-24xl or m7i.metal-24xl (96 vCPUs; about $4.9 an hour on spot and $8–9 on demand for
   Windows in eu-north-1), from the same image. Never chosen otherwise. The builder serves the run
-  alone and lives its timeout plus 30 minutes; bare-metal launches may take at most 240 minutes
+  alone and lives its timeout plus 50 minutes; bare-metal launches may take at most 240 minutes
   of builder lifetime per UTC day together (each launch is charged its whole lifetime when it is
   made, in `leases/metal-<date>/` of the bucket, under the launch lock); a launch beyond that is
   refused.
@@ -499,13 +505,16 @@ about 3 hours in total):
   T4, A10G, L4; 8 vCPUs, 32 GiB), the cheapest on spot first (g4dn.2xlarge, about $0.45 an hour on
   spot and $1.17 on demand in eu-north-1). GPU capacity is often missing in a zone, so a GPU (or
   bare-metal) launch tries every type and zone on spot, then every one on demand. Never chosen
-  otherwise. It serves the run alone, is
-  terminated after it, and lives its timeout plus 30 minutes; the budget guard and the builder
-  limit apply. `remote status` shows its kind (`windows+desktop+gpu`) and its cost per hour.
+  otherwise. It serves the run alone, is terminated after it, and lives its timeout plus 50
+  minutes; GPU launches take at most 180 minutes of builder lifetime per UTC day together; the
+  budget guard and the builder limit apply. `remote status` shows its kind
+  (`windows+desktop+gpu`) and its cost per hour.
 - **The driver.** NVIDIA's GRID driver for Windows Server 2025 from AWS's driver bucket for EC2,
-  pinned by object version in `pins::NVIDIA_GRID` (grid-20.2, 596.86). The run's client copies
-  that version into the farm's bucket (`bundles/nvidia/<version>/`, once every three days); the
-  builder's user data downloads it, checks its size and NVIDIA's Authenticode signature,
+  pinned in `pins::NVIDIA_GRID` (grid-20.2, 596.86) by its object version and its SHA-256. The
+  run's client copies that version (only while it has the pinned ETag) into the farm's bucket
+  (`bundles/nvidia/<version>/`, once every three days), with S3 computing the copy's SHA-256,
+  and uses a copy only when S3 reports the pinned SHA-256; the builder's user data downloads it,
+  checks its SHA-256 (`Get-FileHash`) and NVIDIA's Authenticode signature,
   installs it silently, turns GRID's license page and the driver's "NVIDIA Control Panel is not
   found" notification off (AWS licenses GRID on EC2), and switches the
   Microsoft Basic Display Adapter off, so that the GPU is the desktop's adapter (GPUI renders on
@@ -619,6 +628,13 @@ The instance profile `console-builder-<region>` carries two policies, nothing el
 | `linux-arm64`, `linux-x64` | Ubuntu 24.04 LTS (Canonical's SSM parameter) | build-essential, pkg-config, git, bash, zsh, fish, musl-tools, the cross C compiler for the other architecture (configured as its linker), GPUI's build dependencies (fontconfig, FreeType, Wayland, xkbcommon with X11, X11/XCB, the Vulkan loader and headers), the desktop runs' packages (Xvfb, x11-utils, xdotool, ImageMagick, sway, wtype, grim, Mesa's Vulkan drivers with lavapipe, vulkan-tools, dbus with the user session bus, at-spi2-core, gdbus, IBus with Mozc, Noto CJK and colour emoji fonts), Neovim and Python 3 (Scenarios D and E), PowerShell 7 (pinned release archive, `/opt/microsoft/powershell/7`, `pwsh` on the PATH), AWS CLI, Rust from `rust-toolchain.toml` with its components and the §13.5 Linux and toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; libghostty-vt for `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` in `/opt/console-dev`; user `runner`; the guard. The bake fails unless lavapipe is a Vulkan device. |
 | `windows` | Latest Windows Server 2025 base (`ami-windows-latest`), SSM preinstalled | AWS CLI, Git for Windows (Git Bash), PowerShell 7, Neovim and Python 3 on the machine Path (the programs of Scenarios D and E; Git Bash is that of F and G), Visual Studio Build Tools (MSVC x64 and ARM64, Windows 11 SDK), Rust with `aarch64-pc-windows-msvc`, the musl targets of the WSL agent, and the toolchain-file targets, cargo-nextest, cargo-deny, sccache; the dependency cache of the baked commit; the pinned ConPTY pair and libghostty-vt for `x86_64-pc-windows-msvc` in `C:\console-dev`; user `console-runner` with the input methods and desktop settings above; the guard; the hydration task |
 | `windows-wsl` (`--wsl`) | The same | Everything of `windows`, plus the WSL features, the pinned WSL package, and the pinned Ubuntu 24.04 root file system (see "WSL builders") |
+
+**Never sweep, prune, or bake Windows with an xtask older than the image kinds** (M3-02). An
+older build knows one current image per OS: it would take `windows-wsl` (tagged
+`ConsoleOs=windows`) for the current Windows image when it is the newer one, so its `sweep` or
+`ami prune` would deregister the plain Windows image, its `ami build --os windows` would
+deregister `windows-wsl`, and its Windows runs would boot the WSL image. Every build from M3-02 on
+keeps one current image per OS and kind (an image with `ConsoleImage` is never the plain one).
 
 Every downloaded tool is pinned by version and SHA-256 in `xtask/src/remote/pins.rs`; a
 mismatch fails the bake. To update a tool, change its version, URL, and hash there and rebake.

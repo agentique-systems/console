@@ -23,11 +23,12 @@
 //!
 //! A launch's [`Hardware`] decides its candidate types (see `prices`) and is recorded in the
 //! `ConsoleHardware` tag. A nested builder (`remote run --wsl`) is launched with nested
-//! virtualization enabled (`CpuOptions`). A bare-metal launch is refused when today's (UTC)
-//! bare-metal launches, with this one, would take more than [`prices::METAL_MINUTES_PER_DAY`] of
-//! builder lifetime: each launch records its lifetime in the bucket
-//! (`leases/metal-<date>/<instance>`, under the launch lock, which serialises the count and the
-//! record). A GPU builder's user data installs the NVIDIA driver (see `scripts`).
+//! virtualization enabled (`CpuOptions`). A bare-metal or GPU launch is refused when today's
+//! (UTC) launches of its hardware, with this one, would take more than its daily builder
+//! lifetime ([`prices::METAL_MINUTES_PER_DAY`], [`prices::GPU_MINUTES_PER_DAY`]): each launch
+//! records its lifetime in the bucket (`leases/<hardware>-<date>/<instance>`, under the launch
+//! lock, which serialises the count and the record). A GPU builder's user data installs the
+//! NVIDIA driver (see `scripts`).
 //!
 //! [`follow`] survives transient AWS errors. When it cannot reach AWS for
 //! [`FOLLOW_GIVE_UP`] in a row, it cancels the command and reports the run abandoned; the
@@ -316,41 +317,51 @@ pub fn run_instances_request(
     request
 }
 
-/// The UTC day a bare-metal launch at `now` is charged to (`YYYY-MM-DD`).
-pub fn metal_day(now: u64) -> String {
+/// The UTC day a launch at `now` is charged to (`YYYY-MM-DD`).
+pub fn ledger_day(now: u64) -> String {
     clock::format_utc(now).chars().take(10).collect()
 }
 
-/// The prefix of the records of the bare-metal launches of `day` (the bucket's `leases/`
-/// prefix expires after three days).
-fn metal_prefix(day: &str) -> String {
-    format!("leases/metal-{day}/")
+/// The prefix of the records of the launches of `hardware` on `day`
+/// (`leases/<hardware>-<day>/`; the bucket's `leases/` prefix expires after three days).
+fn ledger_prefix(hardware: Hardware, day: &str) -> String {
+    format!("leases/{}-{day}/", hardware.name())
 }
 
-/// `Ok` when a bare-metal launch with a lifetime of `minutes` fits beside today's launches,
-/// which took `charged` minutes of lifetime together.
-pub fn check_metal_budget(charged: u32, minutes: u32) -> Result<(), String> {
-    let cap = prices::METAL_MINUTES_PER_DAY;
+/// `Ok` when a launch of `hardware` with a lifetime of `minutes` fits beside today's launches of
+/// it, which took `charged` minutes of lifetime together, within `cap` minutes a day.
+pub fn check_daily_budget(
+    hardware: Hardware,
+    cap: u32,
+    charged: u32,
+    minutes: u32,
+) -> Result<(), String> {
     if charged.saturating_add(minutes) > cap {
         return Err(format!(
-            "bare-metal builders have used {charged} of {cap} minutes of lifetime today (UTC); \
-             this launch needs {minutes} (a shorter --timeout needs less)"
+            "{} builders have used {charged} of {cap} minutes of lifetime today (UTC); this \
+             launch needs {minutes} (a shorter --timeout needs less)",
+            hardware.name()
         ));
     }
     Ok(())
 }
 
-/// The minutes of lifetime today's bare-metal launches took (each record holds its minutes).
-fn metal_charged(store: &dyn lease::Store, day: &str) -> anyhow::Result<u32> {
+/// The minutes of lifetime today's launches of `hardware` took (each record holds its minutes;
+/// one that cannot be read counts as `cap`, a whole day's worth).
+fn daily_charged(
+    store: &dyn lease::Store,
+    hardware: Hardware,
+    cap: u32,
+    day: &str,
+) -> anyhow::Result<u32> {
     let mut charged = 0_u32;
-    for key in store.list(&metal_prefix(day))? {
+    for key in store.list(&ledger_prefix(hardware, day))? {
         if let Some((_, text)) = store.get(&key)? {
-            // A record that cannot be read counts as a whole day's worth.
             let minutes = serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| v.get("minutes").and_then(Value::as_u64))
                 .and_then(|m| u32::try_from(m).ok())
-                .unwrap_or(prices::METAL_MINUTES_PER_DAY);
+                .unwrap_or(cap);
             charged = charged.saturating_add(minutes);
         }
     }
@@ -401,26 +412,27 @@ pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<B
     let store = S3Store::new(&ctx.aws, ctx.bucket());
     let holder = format!("launch-{}-{}", std::process::id(), clock::now());
     let lock = take_launch_lock(&store, &holder, LAUNCH_LOCK_WAIT)?;
-    let metal = launch.hardware == Hardware::Metal;
-    let day = metal_day(clock::now());
-    let allowed = if metal {
-        metal_charged(&store, &day).and_then(|charged| {
-            check_metal_budget(charged, launch.lifetime_minutes).map_err(anyhow::Error::msg)
-        })
-    } else {
-        Ok(())
+    let cap = launch.hardware.daily_minutes();
+    let day = ledger_day(clock::now());
+    let allowed = match cap {
+        Some(cap) => daily_charged(&store, launch.hardware, cap, &day).and_then(|charged| {
+            check_daily_budget(launch.hardware, cap, charged, launch.lifetime_minutes)
+                .map_err(anyhow::Error::msg)
+        }),
+        None => Ok(()),
     };
     let result = allowed.and_then(|()| launch_counted(ctx, infra, launch)).and_then(|builder| {
-        if metal {
-            // Recorded under the launch lock, so the next bare-metal launch counts it.
-            let key = format!("{}{}", metal_prefix(&day), builder.id);
+        if cap.is_some() {
+            // Recorded under the launch lock, so the next launch of this hardware counts it.
+            let key = format!("{}{}", ledger_prefix(launch.hardware, &day), builder.id);
             let record = json!({"minutes": launch.lifetime_minutes, "run": launch.purpose});
             if let Err(error) = lease::Store::create(&store, &key, &record.to_string()) {
                 if let Err(error) = terminate(ctx, std::slice::from_ref(&builder.id)) {
                     eprintln!("warning: terminating {} failed: {error:#}", builder.id);
                 }
                 bail!(
-                    "recording the bare-metal launch failed ({error:#}); terminated {}",
+                    "recording the {} launch failed ({error:#}); terminated {}",
+                    launch.hardware.name(),
                     builder.id
                 );
             }
@@ -503,14 +515,15 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
             clock::now(),
         );
         let request = ArgFile::new(&request.to_string())?;
-        let market = if spot { "spot" } else { "on-demand" };
-        println!(
-            "launch: {} {} in {} ({market}, spot price ${:.4}/h)",
-            launch.os.name(),
-            offer.itype,
-            offer.zone,
-            offer.price
-        );
+        let price = if spot {
+            format!("spot, ${:.4}/h", offer.price)
+        } else {
+            match prices::on_demand_price(ctx, launch.os, &offer.itype) {
+                Some(price) => format!("on-demand, ${price:.4}/h"),
+                None => "on-demand, price not read".to_string(),
+            }
+        };
+        println!("launch: {} {} in {} ({price})", launch.os.name(), offer.itype, offer.zone);
         // The instance profile can take a few seconds to become usable after `setup`.
         let mut result = Err(None);
         for _ in 0..6 {
@@ -1369,31 +1382,45 @@ mod tests {
     }
 
     #[test]
-    fn bare_metal_takes_at_most_four_hours_of_lifetime_a_day() {
-        assert_eq!(metal_day(1_794_769_445), "2026-11-15");
-        assert_eq!(metal_prefix("2026-11-15"), "leases/metal-2026-11-15/");
-        assert!(check_metal_budget(0, 75).is_ok());
-        assert!(check_metal_budget(165, 75).is_ok());
-        let refused = check_metal_budget(166, 75).unwrap_err();
-        assert!(refused.contains("166 of 240 minutes"), "{refused}");
-        assert!(check_metal_budget(0, 241).is_err());
-        // The records of the day, read back from the bucket; an unreadable one counts as a
-        // whole day.
+    fn bare_metal_and_gpu_builders_take_at_most_their_daily_lifetime() {
+        assert_eq!(Hardware::Metal.daily_minutes(), Some(240));
+        assert_eq!(Hardware::Gpu.daily_minutes(), Some(180));
+        assert_eq!(Hardware::Standard.daily_minutes(), None);
+        assert_eq!(Hardware::Nested.daily_minutes(), None);
+        assert_eq!(ledger_day(1_794_769_445), "2026-11-15");
+        assert_eq!(ledger_prefix(Hardware::Metal, "2026-11-15"), "leases/metal-2026-11-15/");
+        assert_eq!(ledger_prefix(Hardware::Gpu, "2026-11-15"), "leases/gpu-2026-11-15/");
+        let metal = Hardware::Metal;
+        assert!(check_daily_budget(metal, 240, 0, 75).is_ok());
+        assert!(check_daily_budget(metal, 240, 165, 75).is_ok());
+        let refused = check_daily_budget(metal, 240, 166, 75).unwrap_err();
+        assert!(refused.contains("metal builders have used 166 of 240 minutes"), "{refused}");
+        assert!(check_daily_budget(metal, 240, 0, 241).is_err());
+        let gpu = check_daily_budget(Hardware::Gpu, 180, 100, 90).unwrap_err();
+        assert!(gpu.contains("gpu builders have used 100 of 180 minutes"), "{gpu}");
+        // The records of the day and hardware, read back from the bucket; an unreadable one
+        // counts as a whole day.
         let store = crate::remote::lease::tests::Fake::default();
-        let prefix = metal_prefix("2026-11-15");
+        let prefix = ledger_prefix(metal, "2026-11-15");
         lease::Store::create(&store, &format!("{prefix}i-1"), r#"{"minutes":75}"#).unwrap();
         lease::Store::create(&store, &format!("{prefix}i-2"), r#"{"minutes":45}"#).unwrap();
         lease::Store::create(&store, "leases/metal-2026-11-14/i-0", r#"{"minutes":200}"#).unwrap();
-        assert_eq!(metal_charged(&store, "2026-11-15").unwrap(), 120);
+        lease::Store::create(&store, "leases/gpu-2026-11-15/i-9", r#"{"minutes":90}"#).unwrap();
+        assert_eq!(daily_charged(&store, metal, 240, "2026-11-15").unwrap(), 120);
+        assert_eq!(daily_charged(&store, Hardware::Gpu, 180, "2026-11-15").unwrap(), 90);
         lease::Store::create(&store, &format!("{prefix}i-3"), "damaged").unwrap();
-        assert_eq!(metal_charged(&store, "2026-11-15").unwrap(), 360);
+        assert_eq!(daily_charged(&store, metal, 240, "2026-11-15").unwrap(), 360);
     }
 
     #[test]
     fn a_gpu_builders_user_data_installs_the_pinned_driver_before_the_desktop_restart() {
         let image = image();
-        let driver =
-            scripts::GpuDriver { url: "s3://b/bundles/nvidia/x.exe", region: "r", size: 9 };
+        let driver = scripts::GpuDriver {
+            url: "s3://b/bundles/nvidia/x.exe",
+            region: "r",
+            size: 9,
+            sha256: "ab",
+        };
         let gpu = Launch {
             os: Os::Windows,
             desktop: true,

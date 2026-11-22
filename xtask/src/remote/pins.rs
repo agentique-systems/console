@@ -11,8 +11,10 @@
 //! Operating-system packages (apt on Ubuntu) are verified by their archive signatures instead.
 //!
 //! The NVIDIA driver of the GPU builders ([`NVIDIA_GRID`]) is pinned by its S3 object version
-//! in AWS's driver bucket for EC2 (an object version never changes), and the builder checks its
-//! size and NVIDIA's Authenticode signature before it installs it.
+//! in AWS's driver bucket for EC2 (an object version never changes) and by its SHA-256 (read on
+//! a builder; AWS publishes none): the client uses the farm's copy only when S3 reports that
+//! SHA-256 for it, and the builder checks the SHA-256 and NVIDIA's Authenticode signature before
+//! it installs it.
 
 use super::Os;
 
@@ -90,6 +92,8 @@ pub struct S3Object {
     pub size: u64,
     /// The ETag S3 reports for the version (a multipart upload's: not a hash of the file).
     pub etag: &'static str,
+    /// Lowercase hex SHA-256 of the file, checked on the farm's copy and on the builder.
+    pub sha256: &'static str,
 }
 
 impl S3Object {
@@ -104,8 +108,9 @@ impl S3Object {
 /// on EC2; it is the driver AWS documents for graphics on these types). Its version and size
 /// as `list-object-versions` reports them (grid-20.2, driver 596.86, 2026-08-14). The bucket
 /// is readable by any AWS account, not by the builders' role: the run's client copies this
-/// version into the farm's bucket (`bundles/`, which builders may read and not write), and the
-/// builder checks the size and NVIDIA's Authenticode signature before it installs it.
+/// version into the farm's bucket (`bundles/`, which builders may read and not write) and uses
+/// the copy only when S3 reports its SHA-256 as pinned, and the builder checks the SHA-256 and
+/// NVIDIA's Authenticode signature before it installs it.
 pub const NVIDIA_GRID: S3Object = S3Object {
     name: "NVIDIA GRID driver",
     bucket: "ec2-windows-nvidia-drivers",
@@ -113,6 +118,9 @@ pub const NVIDIA_GRID: S3Object = S3Object {
     version_id: "w1r6WqhUSf11po1LklM3nywhLykXeavP",
     size: 748_151_912,
     etag: "65dc23a5d3989f0ab34e3861fec1504e-90",
+    // Read on a builder from the farm's copy (made from this version only while it had the
+    // pinned ETag), run 20261122-234345-52e5.
+    sha256: "e847099942f9e17e859fc151e725aeab9d23639c54d976a651732691b5fca6a1",
 };
 
 /// The downloads only the Windows image has.
@@ -379,6 +387,9 @@ mod tests {
         assert!(NVIDIA_GRID.key.contains("server2025"));
         assert_eq!(NVIDIA_GRID.version_id.len(), 32);
         const { assert!(NVIDIA_GRID.size > 100 << 20) };
+        // Pinned by its SHA-256 too, as every download of the farm.
+        assert_eq!(NVIDIA_GRID.sha256.len(), 64);
+        assert!(NVIDIA_GRID.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_eq!(
             NVIDIA_GRID.file_name(),
             "596.86__grid_win10_win11_server2022_server2025_dch_64bit_international_aws_swl.exe"
