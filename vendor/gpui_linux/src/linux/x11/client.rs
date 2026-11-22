@@ -1159,7 +1159,7 @@ impl X11Client {
                     let keysym = key_event_state.key_get_one_sym(code);
 
                     if keysym.is_modifier_key() {
-                        crate::linux::modifier_key(u32::from(event.detail), keysym, false);
+                        crate::linux::modifier_pressed(u32::from(event.detail), keysym);
                         return Some(());
                     }
 
@@ -1223,9 +1223,9 @@ impl X11Client {
                     let code = event.detail.into();
                     let keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
+                    crate::linux::key_released(u32::from(event.detail));
 
                     if keysym.is_modifier_key() {
-                        crate::linux::modifier_key(u32::from(event.detail), keysym, true);
                         return Some(());
                     }
 

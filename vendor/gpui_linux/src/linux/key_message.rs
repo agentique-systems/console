@@ -77,16 +77,23 @@ fn held() -> u16 {
     HELD.with(|held| held.borrow().iter().fold(0, |bits, (_, bit)| bits | bit))
 }
 
-/// A modifier key with XKB key code `keycode` went down (with its symbol `keysym`) or up.
-pub(crate) fn modifier_key(keycode: u32, keysym: Keysym, key_up: bool) {
+/// A modifier key with XKB key code `keycode` went down, with the symbol `keysym`.
+pub(crate) fn modifier_pressed(keycode: u32, keysym: Keysym) {
     HELD.with(|held| {
         let mut held = held.borrow_mut();
         held.retain(|(code, _)| *code != keycode);
         let bit = held_bit(keysym);
-        if !key_up && bit != 0 {
+        if bit != 0 {
             held.push((keycode, bit));
         }
     });
+}
+
+/// Any key with XKB key code `keycode` went up: what its press set is cleared, whatever its
+/// symbol is now (released with Shift down, AltGr's key can read as `Multi_key`, which is no
+/// modifier).
+pub(crate) fn key_released(keycode: u32) {
+    HELD.with(|held| held.borrow_mut().retain(|(code, _)| *code != keycode));
 }
 
 /// A window got the keyboard: what was held for another window is not held for it. `keys`
@@ -95,7 +102,7 @@ pub(crate) fn modifier_key(keycode: u32, keysym: Keysym, key_up: bool) {
 pub(crate) fn keyboard_entered(keys: impl IntoIterator<Item = (u32, Keysym)>) {
     keyboard_left();
     for (keycode, keysym) in keys {
-        modifier_key(keycode, keysym, false);
+        modifier_pressed(keycode, keysym);
     }
 }
 
@@ -115,4 +122,48 @@ pub(crate) fn with_key_message<R>(keycode: u32, key_up: bool, dispatch: impl FnO
     let result = dispatch();
     CURRENT.with(|current| current.set(previous));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RALT: u32 = 108;
+    const LEFT_SHIFT: u32 = 50;
+    const RIGHT_CTRL: u32 = 105;
+
+    fn message(keycode: u32) -> KeyMessage {
+        with_key_message(keycode, false, || current_key_message()).unwrap()
+    }
+
+    #[test]
+    fn a_release_clears_its_key_whatever_its_symbol_is_by_then() {
+        keyboard_left();
+        // `lv3:ralt_switch_multikey`: AltGr, then Shift; AltGr's key goes up as `Multi_key`.
+        modifier_pressed(RALT, Keysym::ISO_Level3_Shift);
+        modifier_pressed(LEFT_SHIFT, Keysym::Shift_L);
+        assert_eq!(message(38).held, HELD_ALT_GRAPH | HELD_SHIFT_LEFT);
+        key_released(RALT);
+        assert_eq!(message(38).held, HELD_SHIFT_LEFT);
+        key_released(LEFT_SHIFT);
+        assert_eq!(message(38).held, 0);
+        // A key that is no modifier sets nothing, and its release clears nothing else.
+        modifier_pressed(RIGHT_CTRL, Keysym::Control_R);
+        modifier_pressed(24, Keysym::q);
+        key_released(24);
+        assert_eq!(message(24), KeyMessage { evdev: 16, key_up: false, held: HELD_CONTROL_RIGHT });
+        key_released(RIGHT_CTRL);
+    }
+
+    #[test]
+    fn the_keyboard_moving_resets_what_is_held() {
+        modifier_pressed(RIGHT_CTRL, Keysym::Control_R);
+        keyboard_left();
+        assert_eq!(message(38).held, 0);
+        keyboard_entered([(RALT, Keysym::Mode_switch), (LEFT_SHIFT, Keysym::Shift_L)]);
+        assert_eq!(message(38).held, HELD_ALT_GRAPH | HELD_SHIFT_LEFT);
+        keyboard_entered(std::iter::empty());
+        assert_eq!(message(38).held, 0);
+        assert_eq!(current_key_message(), None, "only while a key is dispatched");
+    }
 }
