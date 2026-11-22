@@ -102,13 +102,9 @@ impl GridCache {
     }
 
     /// The accessibility text of `snapshot` from `first_row` on ([`region_text`], which is
-    /// bounded), built once per snapshot revision and first row, and while they keep changing
-    /// at most once per [`A11Y_REFRESH_INTERVAL`] (the text of the last build meanwhile).
-    fn region_text(&self, snapshot: &GridSnapshot, first_row: usize) -> Arc<str> {
-        self.region_text_at(snapshot, first_row, Instant::now())
-    }
-
-    /// [`Self::region_text`] at the time `now`.
+    /// bounded) at the time `now`, built once per snapshot revision and first row, and while
+    /// they keep changing at most once per [`A11Y_REFRESH_INTERVAL`] (the text of the last
+    /// build meanwhile).
     fn region_text_at(&self, snapshot: &GridSnapshot, first_row: usize, now: Instant) -> Arc<str> {
         let mut cache = self.0.borrow_mut();
         if let Some(cached) = &cache.region_text {
@@ -130,9 +126,15 @@ impl GridCache {
     }
 
     /// The accessibility text of `snapshot` from `first_row` on as text runs, one per line
-    /// ([`text_runs`]), made with the text ([`Self::region_text`]).
-    fn region_runs(&self, snapshot: &GridSnapshot, first_row: usize) -> Arc<[A11yTextRun]> {
-        let text = self.region_text(snapshot, first_row);
+    /// ([`text_runs`]), made with the text ([`Self::region_text_at`]): asked at the same `now`,
+    /// the runs are always those of the value.
+    fn region_runs_at(
+        &self,
+        snapshot: &GridSnapshot,
+        first_row: usize,
+        now: Instant,
+    ) -> Arc<[A11yTextRun]> {
+        let text = self.region_text_at(snapshot, first_row, now);
         let mut cache = self.0.borrow_mut();
         match cache.region_text.as_mut() {
             Some(cached) => Arc::clone(cached.runs.get_or_insert_with(|| text_runs(&text).into())),
@@ -358,7 +360,7 @@ pub fn terminal_grid(
     theme: Arc<TerminalTheme>,
     opts: GridOptions,
 ) -> TerminalGrid {
-    TerminalGrid { snapshot, theme, opts }
+    TerminalGrid { snapshot, theme, opts, made_at: Instant::now() }
 }
 
 /// The element made by [`terminal_grid`].
@@ -366,6 +368,9 @@ pub struct TerminalGrid {
     snapshot: Arc<GridSnapshot>,
     theme: Arc<TerminalTheme>,
     opts: GridOptions,
+    /// When the element was made for its frame: the one time its accessibility value and text
+    /// runs are refreshed at ([`A11Y_REFRESH_INTERVAL`]), so they are always the same text.
+    made_at: Instant,
 }
 
 impl TerminalGrid {
@@ -537,7 +542,9 @@ impl Element for TerminalGrid {
         node.set_label(self.opts.label.to_string());
         // GPUI asks for this on every frame while assistive technology is connected. The text
         // is bounded and cached by snapshot revision; what remains per frame is one copy of it.
-        node.set_value(&*self.opts.cache.region_text(&self.snapshot, self.opts.first_row));
+        let text =
+            self.opts.cache.region_text_at(&self.snapshot, self.opts.first_row, self.made_at);
+        node.set_value(&*text);
     }
 
     fn a11y_synthetic_children(
@@ -547,7 +554,8 @@ impl Element for TerminalGrid {
     ) {
         // The same text as text runs, one per line, for the platforms that read text through
         // them (AT-SPI's Text interface; UI Automation's Text pattern). Cached like the value.
-        let runs = self.opts.cache.region_runs(&self.snapshot, self.opts.first_row);
+        let runs =
+            self.opts.cache.region_runs_at(&self.snapshot, self.opts.first_row, self.made_at);
         for (index, run) in runs.iter().enumerate() {
             let mut node = accesskit::Node::new(Role::TextRun);
             node.set_value(run.text.clone());
@@ -917,9 +925,20 @@ mod tests {
         assert_eq!(cache.a11y_refresh_due(&last, 0, later), None);
         assert_eq!(cache.stats().region_text_builds, 2);
 
+        // The value and the runs asked at one time are one text, also at the deadline.
+        let next = snapshot_at(20, "line 20");
+        let deadline = later + A11Y_REFRESH_INTERVAL;
+        let just_before = deadline - Duration::from_millis(1);
+        assert_eq!(&*cache.region_text_at(&next, 0, just_before), "line 19");
+        assert_eq!(&*cache.region_runs_at(&next, 0, just_before)[0].text, "line 19");
+        assert_eq!(&*cache.region_runs_at(&next, 0, deadline)[0].text, "line 20");
+        assert_eq!(&*cache.region_text_at(&next, 0, deadline), "line 20");
+
         // A scroll counts as a change too: held back within the interval, built after it.
+        let later = deadline;
+        let last = next;
         let soon = later + Duration::from_millis(1);
-        assert_eq!(&*cache.region_text_at(&last, 1, soon), "line 19");
+        assert_eq!(&*cache.region_text_at(&last, 1, soon), "line 20");
         let after = later + A11Y_REFRESH_INTERVAL;
         assert_eq!(&*cache.region_text_at(&last, 1, after), "");
     }

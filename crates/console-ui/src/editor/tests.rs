@@ -391,3 +391,32 @@ fn a_selection_becomes_primary_and_a_middle_click_pastes_it(cx: &mut TestAppCont
     let text = t.text();
     assert!(text.contains(" -h") && !text.contains('\u{1b}'), "{text:?}");
 }
+
+/// Linux: a middle click during a history search pastes where it is clicked in the entry the
+/// search shows (which becomes the text), not in the draft the search hides.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_middle_click_during_a_search_pastes_into_the_shown_entry(cx: &mut TestAppContext) {
+    let mut t = open(cx);
+    t.keys("ctrl-r");
+    let first = t.history_request();
+    t.supply_history(first.id, &["ls"]);
+    t.type_text("car");
+    let request = t.history_request();
+    t.supply_history(request.id, &["cargo build"]);
+    t.cx.update(|_, cx| cx.write_to_primary(gpui::ClipboardItem::new_string(" --release".into())));
+    t.editor.update_in(t.cx, |editor, window, cx| {
+        let layout = editor.current_layout().expect("the search was drawn");
+        let end = layout.position("cargo build".len()).expect("the end of the entry");
+        let event = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Middle,
+            position: layout.bounds.origin + end,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        editor.paste_primary(&event, window, cx);
+    });
+    t.draw();
+    assert_eq!(t.text(), "cargo build --release");
+}
