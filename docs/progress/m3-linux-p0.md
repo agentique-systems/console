@@ -17,7 +17,7 @@ checks, the daemon's copy of R's five loops whole; W 43/43, the daemon's copy of
 workbench S, C, R, M, C2, L, P, K 93/95; Spike I first pass),
 **D2** 20261122-150506-ed6e at 33467f2 (window: workbench 95/95; Spike I 37/37, one KNOWN;
 H in a debug build 16/17: typing during the flood failed, see F-020),
-**H1** 20261122-152811-5a24 at 3967838 (H in the `bench` profile, 16/17, the same check failed),
+**H1** 20261122-152811-5a24 at 3967838 and **H2** 20261122-173328-f238 at 32b3aa3 (H in the `bench` profile, 16/17 each, the same check failed; H2 measures where the time goes),
 **S1** 20261122-154753-f93c at d1d6579 (Scenario A on a headless sway, Wayland: 6/6 checks),
 gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), Linux `xtask ci` 20261122-162912-927f at 2191e29 (fmt, hygiene, clippy, checks, deny ok; nextest 2,638/2,640: the two failures are `console-host::full` pwsh shell-start tests, known on fresh builders; headless scenarios A, C, D, E, F, G pass with bash), Linux `xtask ci --gui` 20261122-164731-0153 at 4c34733 (fmt, hygiene, clippy, nextest 550/550, deny ok; the x86_64 Linux and Apple cross checks of the GUI crates fail on their C dependencies, as before M3-03).
 
@@ -42,7 +42,7 @@ gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hyg
 | F-017 | Kernel restart | Window M (D1: "Kernel restarted", run 1, last directory, earlier cells kept) | — |
 | F-018 | Command palette, full keyboard operation | Window K walk (D2 all pass: palette, commands with keys, workspace and view from the palette, bash and PowerShell notebooks, split, focus moves, resize, a command, a live program entered and left, Send the next key (bash read the Escape), close view, keymap file's notice and keys) | The focused live cell has no accessible node (below) |
 | F-019 | Search, including output not loaded | Window H (D2 and H1: Ctrl+F finds the line near the end of 5.2 million kept lines, "1 of 1" 0.5–0.9 s after typing, and the cell shows it) | — |
-| F-020 | Output budgets, pruning, memory | Window H (H1, `bench` profile: 1,000 MB, 12,500,001 lines, the cell succeeds in 92.5 s; daemon 8 → 103 MiB, window 168 → 186 MiB; "earlier output removed" above the head, "5,264,876 lines hidden", Ctrl+Home/End; the daemon's copy: all lines counted, first kept line 7,235,025, the needle and the end there) | **Typing in another notebook during the flood (M-03 × 2) fails in the Linux window**: debug build p95 1,272 ms against 25 ms idle (D2); `bench` build: no typed glyph showed within 2 s while the flood ran (H1). Headless typing (M2) is unaffected; the window's own cost under a flood on Linux is M3-17's (Spike S, M-06) |
+| F-020 | Output budgets, pruning, memory | Window H (H1, `bench` profile: 1,000 MB, 12,500,001 lines, the cell succeeds in 92.5 s; daemon 8 → 103 MiB, window 168 → 186 MiB; "earlier output removed" above the head, "5,264,876 lines hidden", Ctrl+Home/End; the daemon's copy: all lines counted, first kept line 7,235,025, the needle and the end there) | **Typing in another notebook during the flood (M-03 × 2) fails in the Linux window**: debug build p95 1,272 ms against 25 ms idle (D2); `bench` build: no typed glyph showed within 2 s while the flood ran (H1); in H2 the window used 267 s of CPU during the 52 s flood (about five cores: lavapipe renders on the CPU), the daemon 25 s, and typed keys reached neither the screen nor the AT-SPI text within 10 s. Headless typing (M2) is unaffected; the window's cost under a flood on Linux is M3-17's (Spike S, M-06) |
 | F-021 | Daemon autostart, detachment, single instance, idle exit | The window starts its daemon (`setsid`: the builder's user has no user manager here) and starts it again after a kill (R, W); platform contract tests on Linux | systemd user unit path: M3-05 (`--user-manager` runs) |
 | F-022 | SSH and nested shells as live cells | Window O (D1: `ssh` to a user sshd on 127.0.0.1 stays live until the connection ends; the remote side read exactly `bye`: no title, clipboard or other answer injected); headless `ssh_stays_live…` (M2) | — |
 | F-023 | Pinned ConPTY, Job Objects, named pipes | Not applicable on Linux: POSIX PTY, process groups, Unix sockets (spec §13.2), covered by `console-pty` and `console-platform` suites in the Linux gates | — |
@@ -70,4 +70,6 @@ gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hyg
   spec §8.5).
 * The focused live cell is an element without a role: AT-SPI (and UI Automation) announce the
   whole window when it takes the focus (GUI log: "focused element … has no accessibility node").
+* The window under a flood on Linux (F-020 above): typing in another notebook is not served
+  while the flood runs.
 * Scenario B on Linux (M3-18), the x86_64 pass (M3-18), fish Full and systemd units (M3-05).
