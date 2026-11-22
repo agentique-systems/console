@@ -731,7 +731,7 @@ mod tests {
             vec![("console-ui", &["pulldown-cmark"]), ("consoled", &["pulldown-cmark"])];
         let found = run(&Graph::from_edges(&["console-ui", "consoled"], &edges));
         assert_eq!(found.len(), 1, "{found:#?}");
-        assert!(found[0].starts_with("consoled "), "{found:#?}");
+        assert!(found[0].contains("consoled must not depend on pulldown-cmark"), "{found:#?}");
     }
 
     #[test]
