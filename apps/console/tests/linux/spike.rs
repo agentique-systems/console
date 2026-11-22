@@ -187,7 +187,7 @@ fn layout_case(d: &mut Driver, case: &str, layout: &str, keys: &[&[&str]], expec
     pause(500);
     d.keys("Return");
     let header = wait_for(20, || d.header_of(None, &command).filter(|h| !h.busy()));
-    let got = header.as_ref().and_then(|h| d.output_of(None, &h.cell)).unwrap_or_default();
+    let got = header.as_ref().and_then(|h| d.output_settled(None, &h.cell)).unwrap_or_default();
     let line = got
         .lines()
         .find_map(|l| l.strip_prefix(&format!("{case}:")))
@@ -299,7 +299,7 @@ fn sides(d: &mut Driver) {
     pause(500);
     d.keys("x");
     let header = wait_for(20, || d.header_of(None, &command).filter(|h| !h.busy()));
-    let got = header.as_ref().and_then(|h| d.output_of(None, &h.cell)).unwrap_or_default();
+    let got = header.as_ref().and_then(|h| d.output_settled(None, &h.cell)).unwrap_or_default();
     // vk, scan, char, down, state, repeat.
     let records: Vec<Vec<u32>> = got
         .lines()
@@ -381,7 +381,7 @@ fn clipboard(d: &mut Driver) {
     pause(500);
     d.keys("Return");
     let header = wait_for(20, || d.header_of(None, command).filter(|h| !h.busy()));
-    let got = header.as_ref().and_then(|h| d.output_of(None, &h.cell)).unwrap_or_default();
+    let got = header.as_ref().and_then(|h| d.output_settled(None, &h.cell)).unwrap_or_default();
     d.check(
         case,
         "Ctrl+Shift+V in the live cell pastes CLIPBOARD into the program",
@@ -431,7 +431,7 @@ fn primary(d: &mut Driver) {
     pause(500);
     d.keys("Return");
     let header = wait_for(20, || d.header_of(None, command).filter(|h| !h.busy()));
-    let got = header.as_ref().and_then(|h| d.output_of(None, &h.cell)).unwrap_or_default();
+    let got = header.as_ref().and_then(|h| d.output_settled(None, &h.cell)).unwrap_or_default();
     d.check(
         case,
         "a middle click in the live cell pastes PRIMARY into the program",
@@ -585,7 +585,7 @@ fn japanese(d: &mut Driver, ibus: &Ibus) {
     pause(500);
     d.keys("Return");
     let header = wait_for(20, || d.header_of(None, command).filter(|h| !h.busy()));
-    let got = header.as_ref().and_then(|h| d.output_of(None, &h.cell)).unwrap_or_default();
+    let got = header.as_ref().and_then(|h| d.output_settled(None, &h.cell)).unwrap_or_default();
     d.check(
         case,
         "live cell: the program read 日本 once",

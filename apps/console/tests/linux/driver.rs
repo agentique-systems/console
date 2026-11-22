@@ -104,6 +104,22 @@ pub(crate) fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+/// What `read` gives once two reads 300 ms apart agree (at most 5 s). A region's accessibility
+/// text follows a change at most every 250 ms (`console_ui::terminal::A11Y_REFRESH_INTERVAL`),
+/// so one read right after the output changed can be the text from before.
+pub(crate) fn settled<T: PartialEq>(read: impl Fn() -> T) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = read();
+    loop {
+        pause(300);
+        let next = read();
+        if next == last || Instant::now() >= deadline {
+            return next;
+        }
+        last = next;
+    }
+}
+
 /// Whether `id` is a pane's id, `console.pane.<uuid>`.
 fn pane_id(id: &str) -> Option<&str> {
     let rest = id.strip_prefix("console.pane.")?;
@@ -456,6 +472,17 @@ impl Driver {
     pub(crate) fn output_of(&self, pane: Option<&str>, cell: &str) -> Option<String> {
         let node = self.within(pane, &format!("console.cell.{cell}.output.0"))?;
         self.text(&node)
+    }
+
+    /// [`Self::output_of`] once it has stopped changing ([`settled`]): for a single read right
+    /// after the output changed.
+    pub(crate) fn output_settled(&self, pane: Option<&str>, cell: &str) -> Option<String> {
+        settled(|| self.output_of(pane, cell))
+    }
+
+    /// [`Self::outputs_of`] once it has stopped changing ([`settled`]).
+    pub(crate) fn outputs_settled(&self, pane: Option<&str>, cell: &str) -> String {
+        settled(|| self.outputs_of(pane, cell))
     }
 
     /// The text of every output region of a cell, joined by line breaks.

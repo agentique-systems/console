@@ -228,7 +228,7 @@ fn scenario_d(d: &mut Driver) {
         nvim.is_some() && count == 1,
         format!("{}; cells: {count}", label(&nvim)),
     );
-    let frames = nvim.as_ref().and_then(|h| d.output_of(None, &h.cell)).unwrap_or_default();
+    let frames = nvim.as_ref().and_then(|h| d.output_settled(None, &h.cell)).unwrap_or_default();
     d.checks.known(
         "D",
         "its output holds no screen of nvim and nothing of earlier runs",
@@ -267,7 +267,7 @@ fn scenario_g(d: &mut Driver) {
         background.is_some(),
         background.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
     );
-    let inside = d.output_of(None, &cell.cell).unwrap_or_default();
+    let inside = d.output_settled(None, &cell.cell).unwrap_or_default();
     d.check(
         "G",
         "\"done\" is not inside the command cell",
@@ -331,7 +331,7 @@ fn scenario_o(d: &mut Driver, repo: &Path) {
         ended.as_ref().is_some_and(|h| h.is("succeeded")),
         format!("{}; sshd: {}", label(&ended), server.log_tail()),
     );
-    let output = ended.as_ref().map(|h| d.outputs_of(None, &h.cell)).unwrap_or_default();
+    let output = ended.as_ref().map(|h| d.outputs_settled(None, &h.cell)).unwrap_or_default();
     let got = output
         .lines()
         .find_map(|line| line.trim().strip_prefix("ck-remote-got ").map(str::to_owned));
