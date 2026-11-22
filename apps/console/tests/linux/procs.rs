@@ -76,6 +76,18 @@ pub(crate) fn daemons(exe: &Path, channel: &str) -> Vec<u32> {
         .collect()
 }
 
+/// The processes that have `arg` among their arguments (a script's name).
+pub(crate) fn with_arg(arg: &str) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|args| args.split(|byte| *byte == 0).any(|a| a == arg.as_bytes()))
+        })
+        .collect()
+}
+
 /// Ends process `pid` the hard way (`SIGKILL`), as a crash would.
 pub(crate) fn kill(pid: u32) -> bool {
     super::desktop::succeeds("kill", &["-KILL", &pid.to_string()])

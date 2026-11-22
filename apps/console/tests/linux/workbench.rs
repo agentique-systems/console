@@ -27,7 +27,8 @@
 //!   and notes in four notebooks, across a close and reopen of the window and a kill of the
 //!   daemon.
 //! * **H** (a run of its own) a flood of `CONSOLE_FLOOD_MB` MB with typing in another notebook,
-//!   then the collapsed cell, "earlier output removed", and search near the end.
+//!   twice: with the session's assistive technology off, then on; then the collapsed cell,
+//!   "earlier output removed", and search near the end.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -1453,6 +1454,25 @@ fn workflow(d: &mut Driver) {
 
 // ---- H: the huge output -----------------------------------------------------------------------
 
+/// Switches the session's assistive technology on or off (`org.a11y.Status.IsEnabled`), as
+/// starting or quitting Orca does: AccessKit builds and serves the window's tree only while on.
+fn set_a11y(enabled: bool) {
+    let value = format!("variant:boolean:{enabled}");
+    super::desktop::run(
+        "dbus-send",
+        &[
+            "--session",
+            "--print-reply",
+            "--dest=org.a11y.Bus",
+            "/org/a11y/bus",
+            "org.freedesktop.DBus.Properties.Set",
+            "string:org.a11y.Status",
+            "string:IsEnabled",
+            &value,
+        ],
+    );
+}
+
 const FLOOD: &str = r#"import sys
 total = int(sys.argv[1]) * 1000 * 1000
 lines = total // 80
@@ -1680,103 +1700,107 @@ fn flood(d: &mut Driver, flood_mb: u64) {
     let daemon_pid = procs::daemons(&consoled, &d.setup.channel).first().copied();
     let gui_pid = d.pid();
     let rss = |pid: Option<u32>| pid.map_or(0, procs::resident);
+    let cpu = |pid: Option<u32>| pid.map_or(0, procs::cpu_ticks);
     let (base_daemon, base_gui) = (rss(daemon_pid), rss(gui_pid));
     let (mut peak_daemon, mut peak_gui) = (base_daemon, base_gui);
-    d.focus_editor(&flood_pane);
     let command = format!("python3 flood.py {flood_mb}");
-    d.type_text(&command);
-    let started = Instant::now();
-    d.keys("Return");
-    let running = wait_until(30, || {
-        d.header_of(Some(&flood_pane), &command).is_some_and(|h| h.is("running"))
-    });
-    d.check(
-        "H",
-        &format!("the flood ({flood_mb} MB, {} lines) runs in a cell", flood_mb * 1_000_000 / 80),
-        running,
-        "",
-    );
-    if let Some(screen) = d.live_screens(Some(&type_pane)).into_iter().next() {
-        d.click(&screen);
-    }
-    let cpu = |pid: Option<u32>| pid.map_or(0, procs::cpu_ticks);
-    let (cpu_gui, cpu_daemon) = (cpu(gui_pid), cpu(daemon_pid));
-    // At most three seconds a glyph: a window that does not answer then is not waited for.
-    let busy_probe = probe.as_ref().map(|p| probe_samples(&x, p, 40, Duration::from_secs(3)));
-    let probe_seconds = started.elapsed().as_secs_f64();
-    let mut during = Vec::new();
-    let mut shot = false;
-    let deadline = Instant::now() + Duration::from_secs(1200);
-    while Instant::now() < deadline {
-        if d.header_of(Some(&flood_pane), &command).is_some_and(|h| !h.busy()) {
-            break;
+    // Where to click, read while AT-SPI is on: the flood's editor and the prompt's screen.
+    let flood_editor =
+        d.within(Some(&flood_pane), "console.input-editor").and_then(|editor| d.point_of(&editor));
+    let prompt_screen =
+        d.live_screens(Some(&type_pane)).into_iter().next().and_then(|screen| d.point_of(&screen));
+    let (Some(flood_editor), Some(prompt_screen)) = (flood_editor, prompt_screen) else {
+        d.check("H", "the flood's editor and the prompt's screen are found", false, "");
+        return;
+    };
+    // Two floods: the first with assistive technology off (`org.a11y.Status.IsEnabled` false:
+    // the window builds no accessibility tree), the second with it on, as with Orca running.
+    // While a flood runs nothing is asked through AT-SPI: the screen probe types and reads the
+    // screen, and the flood's end is its process ending.
+    let mut done = None;
+    for (phase, a11y) in [("assistive technology off", false), ("AT-SPI on", true)] {
+        if !a11y {
+            set_a11y(false);
+            pause(2000);
+            let registered = gui_pid.is_some_and(|pid| d.atspi.application_of(pid).is_some());
+            d.log(format!("AT-SPI switched off; the window still on the bus: {registered}"));
         }
-        peak_daemon = peak_daemon.max(rss(daemon_pid));
-        peak_gui = peak_gui.max(rss(gui_pid));
-        if during.len() < 20 {
-            during.push(echo_sample(d, &type_pane, Duration::from_secs(10)));
-            if !shot && during.len() >= 5 {
-                d.shot("h-1-flood-running");
-                shot = true;
+        d.desktop.click(flood_editor.0, flood_editor.1);
+        d.desktop.type_text(&command);
+        let started = Instant::now();
+        d.desktop.keys("Return");
+        pause(1000);
+        d.desktop.click(prompt_screen.0, prompt_screen.1);
+        let (cpu_gui, cpu_daemon) = (cpu(gui_pid), cpu(daemon_pid));
+        // At most three seconds a glyph: a window that does not answer then is not waited for.
+        let busy = probe.as_ref().map(|p| probe_samples(&x, p, 40, Duration::from_secs(3)));
+        let probed = started.elapsed().as_secs_f64();
+        let ended = wait_until(1200, || {
+            peak_daemon = peak_daemon.max(rss(daemon_pid));
+            peak_gui = peak_gui.max(rss(gui_pid));
+            procs::with_arg("flood.py").is_empty()
+        });
+        let seconds = started.elapsed().as_secs_f64();
+        let ticks = |now: u64, then: u64| now.saturating_sub(then) as f64 / 100.0;
+        d.log(format!(
+            "{phase}: the flood ran {seconds:.1} s ({:.1} MB/s through the window); CPU: window \
+             {:.1} s, daemon {:.1} s; probe samples in the first {probed:.1} s",
+            flood_mb as f64 / seconds.max(0.1),
+            ticks(cpu(gui_pid), cpu_gui),
+            ticks(cpu(daemon_pid), cpu_daemon)
+        ));
+        if !a11y {
+            set_a11y(true);
+            let back = d.refresh_app();
+            d.log(format!("AT-SPI switched on again; the tree is back: {back}"));
+        }
+        let header =
+            wait_for(60, || d.header_of(Some(&flood_pane), &command).filter(|h| !h.busy()));
+        d.check(
+            "H",
+            &format!("{phase}: the flood finishes and its cell succeeded"),
+            ended && header.as_ref().is_some_and(|h| h.is("succeeded")),
+            format!("{}; {seconds:.1} s", label(&header)),
+        );
+        match (&idle_probe, &busy) {
+            (Some((idle_ms, idle_lost)), Some((busy_ms, busy_lost)))
+                if idle_ms.len() >= 10 && busy_ms.len() >= 10 =>
+            {
+                let (idle95, busy95) = (percentile(idle_ms, 0.95), percentile(busy_ms, 0.95));
+                d.check(
+                    "H",
+                    &format!(
+                        "{phase}: typing in the other notebook during the flood, p95 within twice \
+                         the idle p95 (M-03 x 2, screen probe)"
+                    ),
+                    busy95 <= 2.0 * idle95,
+                    format!(
+                        "during: {}, {busy_lost} lost; idle: {}, {idle_lost} lost; ratio {:.2}",
+                        summary(busy_ms),
+                        summary(idle_ms),
+                        busy95 / idle95.max(0.1)
+                    ),
+                );
+            }
+            _ => {
+                d.check(
+                    "H",
+                    &format!(
+                        "{phase}: typing in the other notebook during the flood was sampled with \
+                         the screen probe"
+                    ),
+                    false,
+                    format!(
+                        "idle {:?} samples; during {:?} samples and {:?} keys whose glyph did not \
+                         show within 3 s",
+                        idle_probe.as_ref().map(|p| p.0.len()),
+                        busy.as_ref().map(|p| p.0.len()),
+                        busy.as_ref().map(|p| p.1)
+                    ),
+                );
             }
         }
-        pause(300);
-    }
-    let seconds = started.elapsed().as_secs_f64();
-    let done = d.header_of(Some(&flood_pane), &command);
-    d.check(
-        "H",
-        "the flood finishes and its cell succeeded",
-        done.as_ref().is_some_and(|h| h.is("succeeded")),
-        format!(
-            "{}; {seconds:.1} s, {:.1} MB/s through the window",
-            label(&done),
-            flood_mb as f64 / seconds.max(0.1)
-        ),
-    );
-    d.checks.figure("flood_seconds", format!("{seconds:.1}"));
-    // Where the time went while the flood ran: CPU seconds of the window and of the daemon.
-    let ticks = |now: u64, then: u64| now.saturating_sub(then) as f64 / 100.0;
-    d.log(format!(
-        "CPU during the flood: window {:.1} s, daemon {:.1} s, in {seconds:.1} s",
-        ticks(cpu(gui_pid), cpu_gui),
-        ticks(cpu(daemon_pid), cpu_daemon)
-    ));
-    peak_daemon = peak_daemon.max(rss(daemon_pid));
-    peak_gui = peak_gui.max(rss(gui_pid));
-    d.log(format!(
-        "probe samples during the flood: {} in the first {probe_seconds:.1} s; AT-SPI samples: {}",
-        busy_probe.as_ref().map_or(0, |(ms, _)| ms.len()),
-        during.len()
-    ));
-    match (&idle_probe, &busy_probe) {
-        (Some((idle_ms, idle_lost)), Some((busy_ms, busy_lost)))
-            if idle_ms.len() >= 10 && busy_ms.len() >= 10 =>
-        {
-            let (idle95, busy95) = (percentile(idle_ms, 0.95), percentile(busy_ms, 0.95));
-            d.check("H", "typing in the other notebook during the flood: p95 within twice the idle p95 (M-03 x 2, screen probe)", busy95 <= 2.0 * idle95, format!("during: {}, {busy_lost} lost; idle: {}, {idle_lost} lost; ratio {:.2}", summary(busy_ms), summary(idle_ms), busy95 / idle95.max(0.1)));
-        }
-        _ => {
-            d.check(
-                "H",
-                "typing in the other notebook during the flood was sampled with the screen probe",
-                false,
-                format!(
-                    "idle {:?} samples, during {:?} samples and {:?} keys whose glyph did not                      show within 3 s; AT-SPI polling during the flood: {}",
-                    idle_probe.as_ref().map(|p| p.0.len()),
-                    busy_probe.as_ref().map(|p| p.0.len()),
-                    busy_probe.as_ref().map(|p| p.1),
-                    summary(&during)
-                ),
-            );
-        }
-    }
-    if during.len() >= 5 {
-        d.log(format!(
-            "typing during the flood, AT-SPI polling: during {}; idle {}",
-            summary(&during),
-            summary(&idle)
-        ));
+        done = header;
     }
     let growth = peak_daemon.saturating_sub(base_daemon) / (1 << 20);
     d.check(

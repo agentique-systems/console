@@ -206,6 +206,17 @@ impl Driver {
         tree
     }
 
+    /// Finds the window's application on the accessibility bus again (after assistive
+    /// technology was switched off and on it may have registered anew) and waits for its tree.
+    pub(crate) fn refresh_app(&mut self) -> bool {
+        let Some(pid) = self.pid() else { return false };
+        let app = wait_for(60, || self.atspi.application_of(pid));
+        if let (Some(window), Some(app)) = (self.window.as_mut(), app) {
+            window.app = app;
+        }
+        wait_until(30, || self.by_id("console.status-bar").is_some())
+    }
+
     /// The process ID of the running `console`.
     pub(crate) fn pid(&self) -> Option<u32> {
         self.window.as_ref().map(|window| window.pid)
