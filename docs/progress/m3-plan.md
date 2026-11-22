@@ -410,6 +410,7 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
     - an Explorer drag gives `'C:\src\app\file.txt'` and `'/mnt/c/src/app/file.txt'`;
     - Ctrl+click opens `\\wsl.localhost\…`.
   - **Profiles:** detection on demand uses `wsl.exe --list --verbose` with a timeout and falls back to Lxss.
+  - **[added after M3-13's review, F5]** Fallback mode and its reason, and `Lost(WslStopped)`, reach the surface: host protocol `kernel_lost {reason}` and a fallback field in `kernel_hello` (a small contract addition before host 1.3 ships), the engine's `kernel_lost`, `KernelHello.wsl` filled from `Kernel::wsl_identity`. Until then a lost WSL kernel reads as `Ended(Unknown)`; no WSL profile is offered to users before this lands.
 
 - **M3-15.** Scenario K passes on the Windows and Linux desktops:
   - one surface shows in two windows, and input from both is serialized exactly once;
