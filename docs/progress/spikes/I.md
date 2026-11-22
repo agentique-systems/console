@@ -206,10 +206,10 @@ xtask remote run --os linux-arm64 --desktop --direct-nextest --prepare "build -p
 
 | Run | Commit | Cases |
 |---|---|---|
-| 20261122-143228-46a0 | 054c9a2 | all; 6 failed: dead keys in the live cell (a stray character, gap L3), and the Japanese case: IBus was not reached (the window started before IBus's XIM server was registered, and GPUI looks for it once, at start). The next run waits for the XIM server, starts the window for this case only, and sets Mozc's `active_on_launch` (Mozc otherwise starts in direct input) |
-| 20261122-150506-ed6e | 33467f2 | all, **35/35 checks pass** (one KNOWN: no live region) |
-| 20261122-183623-b16a | 10e2578 | review round, `gpui_linux` patch applied: all pass but Right Ctrl, which `xdotool` sent together with Control_L (it presses a modifier's first key for any key of that modifier) |
-| 20261122-190336-fe27 | f50701e | review round, the keys of `modifier-sides` pressed by key code through XTEST: **41/41 checks pass** (one KNOWN: no live region) |
+| 20261122-143228-46a0 | 3e4c99d | all; 6 failed: dead keys in the live cell (a stray character, gap L3), and the Japanese case: IBus was not reached (the window started before IBus's XIM server was registered, and GPUI looks for it once, at start). The next run waits for the XIM server, starts the window for this case only, and sets Mozc's `active_on_launch` (Mozc otherwise starts in direct input) |
+| 20261122-150506-ed6e | 44b3f87 | all, **35/35 checks pass** (one KNOWN: no live region) |
+| 20261122-183623-b16a | 1b813d8 | review round, `gpui_linux` patch applied: all pass but Right Ctrl, which `xdotool` sent together with Control_L (it presses a modifier's first key for any key of that modifier) |
+| 20261122-190336-fe27 | bc3efa6 | review round, the keys of `modifier-sides` pressed by key code through XTEST: **41/41 checks pass** (one KNOWN: no live region) |
 
 Evidence of each run: `target/remote/<run>/` (job log with the `CHECK` lines, the window's and
 IBus's logs in it, `criterion/m3-03-i/results.json`, screenshots `screenshots/i-*.png`).

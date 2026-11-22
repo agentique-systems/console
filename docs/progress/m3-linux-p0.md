@@ -12,21 +12,21 @@ what is still missing; M3-18 turns it into the exit's table.
 * **Headless**: `integration-tests/tests/scenarios_m1.rs` (A, C, D, E, F, G with bash on
   Linux since M3-03) and the integration and contract suites on a Linux arm64 builder.
 
-Runs: **D1** 20261122-143228-46a0 at 054c9a2 (window: notebook A, C, D, E, F, G, O, R 49/49
+Runs: **D1** 20261122-143228-46a0 at 3e4c99d (window: notebook A, C, D, E, F, G, O, R 49/49
 checks, the daemon's copy of R's five loops whole; W 43/43, the daemon's copy of the loop whole;
 workbench S, C, R, M, C2, L, P, K 93/95; Spike I first pass),
-**D2** 20261122-150506-ed6e at 33467f2 (window: workbench 95/95; Spike I 37/37, one KNOWN;
+**D2** 20261122-150506-ed6e at 44b3f87 (window: workbench 95/95; Spike I 37/37, one KNOWN;
 H in a debug build 16/17: typing during the flood failed, see F-020),
-**H1** 20261122-152811-5a24 at 3967838 and **H2** 20261122-173328-f238 at 32b3aa3 (H in the `bench` profile, 16/17 each, the same check failed; H2 measures where the time goes),
-**S1** 20261122-154753-f93c at d1d6579 (Scenario A on a headless sway, Wayland: 6/6 checks),
-**H3** 20261122-181148-ae32 at dfea652 (review round, `bench`: H with two floods, assistive
+**H1** 20261122-152811-5a24 at 77603c7 and **H2** 20261122-173328-f238 at 462ccfd (H in the `bench` profile, 16/17 each, the same check failed; H2 measures where the time goes),
+**S1** 20261122-154753-f93c at c75f03c (Scenario A on a headless sway, Wayland: 6/6 checks),
+**H3** 20261122-181148-ae32 at 5239a4a (review round, `bench`: H with two floods, assistive
 technology off and then on; 22/24, the two typing checks failed),
-**D3** 20261122-183623-b16a at 10e2578 (review round, `gpui_linux` patch applied: notebook A,
+**D3** 20261122-183623-b16a at 1b813d8 (review round, `gpui_linux` patch applied: notebook A,
 C, D, E, F, G, O, R, workbench S, C, R, M, C2, L, P, K, W and Spike I: 226 checks pass, one
 KNOWN, one failed: Right Ctrl, which `xdotool` sent with Control_L),
-**S2** 20261122-190336-fe27 at f50701e (Spike I with `modifier-sides` pressed by key code through
+**S2** 20261122-190336-fe27 at bc3efa6 (Spike I with `modifier-sides` pressed by key code through
 XTEST: 41/41, one KNOWN),
-gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at 68a4263 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), Linux `xtask ci` 20261122-162912-927f at 2191e29 (fmt, hygiene, clippy, checks, deny ok; nextest 2,638/2,640: the two failures are `console-host::full` pwsh shell-start tests, known on fresh builders; headless scenarios A, C, D, E, F, G pass with bash), Linux `xtask ci --gui` 20261122-164731-0153 at 4c34733 (fmt, hygiene, clippy, nextest 550/550, deny ok; the x86_64 Linux and Apple cross checks of the GUI crates fail on their C dependencies, as before M3-03).
+gates: Windows `--gpui xtask ci --gui` 20261122-155301-ee63 at e2c14c3 (fmt, hygiene, clippy, nextest 550/550, aarch64 check, deny), Linux `xtask ci` 20261122-162912-927f at df3ed5c (fmt, hygiene, clippy, checks, deny ok; nextest 2,638/2,640: the two failures are `console-host::full` pwsh shell-start tests, known on fresh builders; headless scenarios A, C, D, E, F, G pass with bash), Linux `xtask ci --gui` 20261122-164731-0153 at 457610b (fmt, hygiene, clippy, nextest 550/550, deny ok; the x86_64 Linux and Apple cross checks of the GUI crates fail on their C dependencies, as before M3-03).
 
 | ID | Requirement | Linux evidence | Missing for parity |
 |---|---|---|---|
