@@ -598,10 +598,20 @@ impl Inner {
         self.changed.notify_all();
     }
 
-    /// Ends the agent: the child process first (so that nothing waits on its pipes), then the
-    /// writer, which closes the agent's input once it can. The process is reaped on a thread
-    /// of its own.
+    /// Ends the agent. The end is recorded and the writer's queue closed first (neither waits
+    /// on the agent), so that what the kill causes (the writer's failed write, the end of the
+    /// agent's stream) is not taken for a broken or lost agent; then the child process is
+    /// killed, before anything could wait on its pipes. The process is reaped on a thread of its
+    /// own.
     fn end(&self, end: End) {
+        self.ended(end);
+        {
+            let mut outbox = lock(&self.outbox);
+            outbox.closed = true;
+            outbox.items.clear();
+            outbox.credit.clear();
+        }
+        self.outbox_changed.notify_all();
         let child = lock(&self.child).take();
         if let Some(mut child) = child {
             let _ = child.kill();
@@ -612,14 +622,6 @@ impl Inner {
                 tracing::debug!(%error, "no thread to reap the agent's process");
             }
         }
-        {
-            let mut outbox = lock(&self.outbox);
-            outbox.closed = true;
-            outbox.items.clear();
-            outbox.credit.clear();
-        }
-        self.outbox_changed.notify_all();
-        self.ended(end);
     }
 
     /// The exit code of the child, waiting up to `timeout` for it to end.

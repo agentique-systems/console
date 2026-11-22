@@ -16,9 +16,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use console_wsl::install::{
-    AGENT_FILE_PREFIX, EXIT_FILE_NOT_PRIVATE, EXIT_NO_GO, EXIT_NO_HOME, EXIT_NOT_INSTALLED,
-    EXIT_NOT_PRIVATE, EXIT_ROOT, GO, INSTALL_DIR, NO_GO, cleanup_args, install_args,
-    install_result, start_args,
+    AGENT_FILE_PREFIX, EXIT_NO_GO, EXIT_NO_HOME, EXIT_NOT_INSTALLED, EXIT_NOT_PRIVATE, EXIT_ROOT,
+    GO, INSTALL_DIR, NO_GO, cleanup_args, install_args, install_result, start_args,
 };
 use console_wsl::{
     AgentArch, AgentBinary, CheckOutcome, CheckReader, FallbackReason, ShellQuoting, WslTarget,
@@ -783,6 +782,7 @@ fn cleanup_keeps_a_copy_that_a_process_is_executing() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_start_refuses_a_copy_that_another_user_could_write() -> Result<()> {
+    use console_wsl::install::EXIT_FILE_NOT_PRIVATE;
     use std::os::unix::fs::PermissionsExt;
     let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
     let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
