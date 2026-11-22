@@ -44,12 +44,15 @@
 //! plan runs at Raw level; a kernel whose integration does not start in time continues at
 //! Prompt level where its shell marks its prompt without it (PowerShell), else at Raw level.
 //!
-//! The loop is a [`console_session::Engine`] driven by one Tokio task on a current-thread
-//! runtime, plus the kernel's reader, writer, waiter, and interrupter threads and, for a
-//! Full-level kernel, its channel's writer and readers ([`kernel`]), one reader and one writer
-//! task for the daemon connection, and one task for a new connection until it has answered
-//! `hello`. Nothing polls: with an idle kernel and no daemon traffic every thread sleeps (spec
-//! §1.5 M-09). Timers run on a monotonic clock; the wall clock only stamps events (spec §5.3).
+//! The loop is a [`console_session::Engine`] driven by one Tokio task on the thread that calls
+//! [`run`], plus the kernel's reader, writer, waiter, and interrupter threads and, for a
+//! Full-level kernel, its channel's writer and readers ([`kernel`]). The daemon connection's
+//! reader and writer tasks, and the task of a new connection until it has answered `hello`, run
+//! on one I/O thread of their own (the runtime's one worker): frames go on to the daemon, and
+//! its credit comes in, while the loop feeds the emulator, which under a flood takes the loop's
+//! whole time (spec §1.5 M-08). Nothing polls: with an idle kernel and no daemon traffic every
+//! thread sleeps (spec §1.5 M-09). Timers run on a monotonic clock; the wall clock only stamps
+//! events (spec §5.3).
 //!
 //! **CROP.** The kernel session's CROP endpoint ([`crop`], spec §9.1, ADR-115) runs on a thread
 //! of its own, apart from the pseudoterminal path; the loop hands what it accepted to the engine
@@ -442,10 +445,13 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-/// Runs the host on a current-thread runtime until its session is over, or until `shutdown`
-/// receives a message (the kernel is killed first). Logging is the caller's.
+/// Runs the host until its session is over, or until `shutdown` receives a message (the
+/// kernel is killed first). Logging is the caller's. The loop runs on the calling thread, the
+/// connections' tasks on one I/O thread (see the crate documentation).
 pub fn run(options: &HostOptions, shutdown: mpsc::UnboundedReceiver<()>) -> Result<(), HostError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("host-io")
         .enable_all()
         .build()
         .map_err(HostError::Runtime)?;

@@ -354,6 +354,14 @@ fn flood() -> anyhow::Result<()> {
             ),
             busy.p95 / 1e6 <= LIVE_CELL_BOUND_MS,
         ),
+        (
+            format!(
+                "live cell p95 during the flood {:.2} ms <= twice its idle p95 {:.2} ms",
+                busy.p95 / 1e6,
+                idle.p95 / 1e6
+            ),
+            busy.p95 <= 2.0 * idle.p95,
+        ),
     ] {
         println!("TARGET {}: {what}", if met { "met" } else { "NOT met" });
     }

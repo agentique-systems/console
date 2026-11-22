@@ -2170,28 +2170,26 @@ mod tests {
         /// acknowledgement only for messages whose lines and sequence number are durable.
         fn check_reports(&mut self) {
             while let Ok(done) = self.reports.try_recv() {
-                let Done::Effects(effects) = done else { panic!("unexpected {done:?}") };
+                let effects = match done {
+                    Done::Effects(effects) => effects,
+                    other => panic!("unexpected {other:?}"),
+                };
                 for effect in effects {
                     if let Effect::Host { request, .. } = &effect {
-                        match request {
-                            HostRequest::Credit { credit }
-                            | HostRequest::Durable { credit, .. } => {
-                                self.returned += credit;
-                                let spent: u64 = self.sent.iter().map(|(_, bytes, _)| bytes).sum();
-                                assert!(
-                                    self.returned <= spent,
-                                    "never more credit back than spent"
-                                );
-                                let returned_lines = self.lines_returned(self.returned);
-                                assert!(
-                                    self.in_memory() <= self.lines - returned_lines,
-                                    "credit returned for lines still in memory: {} in memory, \
-                                     {} lines of messages without their credit",
-                                    self.in_memory(),
-                                    self.lines - returned_lines
-                                );
-                            }
-                            _ => {}
+                        if let HostRequest::Credit { credit }
+                        | HostRequest::Durable { credit, .. } = request
+                        {
+                            self.returned += credit;
+                            let spent: u64 = self.sent.iter().map(|(_, bytes, _)| bytes).sum();
+                            assert!(self.returned <= spent, "never more credit back than spent");
+                            let returned_lines = self.lines_returned(self.returned);
+                            assert!(
+                                self.in_memory() <= self.lines - returned_lines,
+                                "credit returned for lines still in memory: {} in memory, {} \
+                                 lines of messages without their credit",
+                                self.in_memory(),
+                                self.lines - returned_lines
+                            );
                         }
                         if let HostRequest::Durable { seq, .. } = request {
                             let stored = self.thread.store.acked_seq(self.kernel).unwrap();
@@ -2300,7 +2298,6 @@ mod tests {
     }
 
     fn credit_case(ops: &[Op]) {
-        use console_domain::kernel::Profile;
         use console_protocol::host::{HostEvent, HostStatus};
 
         let dir = tempfile::tempdir().expect("a temporary directory");
