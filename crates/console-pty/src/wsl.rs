@@ -667,29 +667,36 @@ impl Inner {
                 );
                 push_crop(&mut state, CropEvent::Open { conn, pid })?;
             }
-            ToHost::CropData { conn, data } => match state.crop.get_mut(&conn) {
-                Some(open) if open.closed_by_agent => {
-                    return Err(A1Error::Violation("CROP data after its close"));
+            ToHost::CropData { conn, data } => {
+                // A number the agent opened that the host released already: the frame crossed
+                // the host's close, and is dropped.
+                let released = state.crop_enabled && conn <= state.crop_highest;
+                match state.crop.get_mut(&conn) {
+                    Some(open) if open.closed_by_agent => {
+                        return Err(A1Error::Violation("CROP data after its close"));
+                    }
+                    Some(open) => {
+                        open.inflow.received(data.len())?;
+                        push_crop(&mut state, CropEvent::Data { conn, data })?;
+                    }
+                    None if released => {}
+                    None => return Err(A1Error::Violation("CROP data of no connection")),
                 }
-                Some(open) => {
-                    open.inflow.received(data.len())?;
-                    push_crop(&mut state, CropEvent::Data { conn, data })?;
+            }
+            ToHost::CropClose { conn } => {
+                let released = state.crop_enabled && conn <= state.crop_highest;
+                match state.crop.get_mut(&conn) {
+                    Some(open) if open.closed_by_agent => {
+                        return Err(A1Error::Violation("a second CROP close"));
+                    }
+                    Some(open) => {
+                        open.closed_by_agent = true;
+                        push_crop(&mut state, CropEvent::Closed { conn })?;
+                    }
+                    None if released => {}
+                    None => return Err(A1Error::Violation("a CROP close of no connection")),
                 }
-                // Released by the host while this was on its way: dropped.
-                None if state.crop_enabled && conn <= state.crop_highest => {}
-                None => return Err(A1Error::Violation("CROP data of no connection")),
-            },
-            ToHost::CropClose { conn } => match state.crop.get_mut(&conn) {
-                Some(open) if open.closed_by_agent => {
-                    return Err(A1Error::Violation("a second CROP close"));
-                }
-                Some(open) => {
-                    open.closed_by_agent = true;
-                    push_crop(&mut state, CropEvent::Closed { conn })?;
-                }
-                None if state.crop_enabled && conn <= state.crop_highest => {}
-                None => return Err(A1Error::Violation("a CROP close of no connection")),
-            },
+            }
             ToHost::Translated { req, result } => {
                 // An answer nobody waits for any more is dropped.
                 if let Some(slot) = state.translations.get_mut(&req) {
