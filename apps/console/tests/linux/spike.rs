@@ -82,10 +82,10 @@ fn editor(d: &Driver) -> String {
 }
 
 fn focus_editor(d: &Driver) -> bool {
-    if !d.editor_focused(None) {
-        if let Some(editor) = d.by_id("console.input-editor") {
-            d.click(&editor);
-        }
+    if !d.editor_focused(None)
+        && let Some(editor) = d.by_id("console.input-editor")
+    {
+        d.click(&editor);
     }
     wait_until(10, || d.editor_focused(None))
 }
