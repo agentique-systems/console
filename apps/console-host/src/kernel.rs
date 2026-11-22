@@ -425,9 +425,12 @@ fn channel_ends() -> Option<ChannelEnds> {
     Some(ChannelEnds { inherited, to_shell, from_shell })
 }
 
+/// An environment as the operating system has it.
+type OsEnv = Vec<(OsString, OsString)>;
+
 /// Splits an environment into text variables, which a plan reads, and the others, which pass
 /// through unless the plan sets them itself.
-fn split_env(env: Vec<(OsString, OsString)>) -> (Vec<(String, String)>, Vec<(OsString, OsString)>) {
+fn split_env(env: OsEnv) -> (Vec<(String, String)>, OsEnv) {
     let (mut text, mut other) = (Vec::new(), Vec::new());
     for (name, value) in env {
         match (name.to_str(), value.to_str()) {
@@ -823,7 +826,7 @@ fn wsl_plan(
         from_host: fds.from_host.to_string(),
         to_host: fds.to_host.to_string(),
     });
-    let dir = hello.files_dir.as_deref().and_then(|dir| text(dir));
+    let dir = hello.files_dir.as_deref().and_then(text);
     let spec = LaunchSpec { env: ExecEnv::Host, program: program.to_owned(), ..launch.clone() };
     let request = BootstrapRequest {
         spec: &spec,
@@ -977,7 +980,7 @@ fn fallback_kernel(
         _ => None,
     };
     let program =
-        (!launch.program.is_empty()).then(|| (launch.program.as_str(), launch.args.as_slice()));
+        (!launch.program.is_empty()).then_some((launch.program.as_str(), launch.args.as_slice()));
     let args = console_pty::wsl::fallback_args(target, cwd, program).map_err(|error| {
         tracing::warn!(%error, "the fallback cannot be started");
         FailureReason::EnvironmentUnavailable

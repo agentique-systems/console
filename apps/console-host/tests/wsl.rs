@@ -399,8 +399,8 @@ fn every_failure_of_the_agent_falls_back_to_wsl_exe() -> Result<()> {
     let (kernel, _, collected) = start(&launch("", KernelLevel::Full), &setup)
         .map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
     ensure!(kernel.wsl_fallback() == Some(FallbackReason::NotShipped));
-    ensure!(sandbox.steps() == ["fallback"], "{:?}", sandbox.steps());
     collected.wait_for("standin fallback shell")?;
+    ensure!(sandbox.steps() == ["fallback"], "nothing but the fallback ran: {:?}", sandbox.steps());
     kernel.kill();
     Ok(())
 }

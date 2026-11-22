@@ -21,25 +21,25 @@
 //! agent keeps no durable state, and nothing listens except the CROP socket in the user's
 //! `0700` directory (ADR-115).
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod crop;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod passwd;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod runtime;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod serve;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod translate;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn main() {
     std::process::exit(serve::run());
 }
 
 /// The agent runs inside a Linux distribution only; this build exists so that the workspace
 /// builds on every platform (spec §13.1 rule 3).
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("console-wsl-agent runs inside a WSL2 distribution (a Linux build)");
     std::process::exit(2);
