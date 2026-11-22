@@ -205,16 +205,23 @@ pub fn prepare(path: &Path, format: Option<Format>) -> Result<Shown, ShowError> 
     if named == Some(Format::Image) {
         return image_item(path);
     }
-    let (bytes, cut) = read_input(path, MAX_TEXT_INPUT)?;
+    // Standard input cannot be read twice: as much as an image may take, the first time.
+    let stdin = path.as_os_str() == "-";
+    let limit = if stdin && named.is_none() { MAX_ASSET_BYTES } else { MAX_TEXT_INPUT };
+    let (mut bytes, mut cut) = read_input(path, limit)?;
     let format = match named {
         Some(format) => format,
         None => match Format::of_bytes(&bytes) {
             // An image whose name says nothing: read it again as one, whole.
-            Format::Image if path.as_os_str() != "-" => return image_item(path),
+            Format::Image if !stdin => return image_item(path),
             Format::Image => return image_of_bytes(&display_name(path), bytes, cut),
             other => other,
         },
     };
+    if bytes.len() as u64 > MAX_TEXT_INPUT {
+        bytes.truncate(usize::try_from(MAX_TEXT_INPUT).unwrap_or(usize::MAX));
+        cut = true;
+    }
     let text = String::from_utf8_lossy(&bytes);
     let item = match format {
         Format::Csv | Format::Tsv => {
