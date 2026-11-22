@@ -20,7 +20,9 @@
 //! `other-uid` (a hello from user 1001), `flood` (a window of output, then it reads nothing
 //! more), `crop-open` (a producer connection right after the spawn), `crop-close-twice`,
 //! `crop-data-after-close`, `crop-trickle` (a window of producer bytes in one-byte frames, then
-//! the close), `ignore-signals` (reads terminate and kill and does nothing). With
+//! the close), `ignore-signals` (reads terminate and kill and does nothing), `crop-submit` (a
+//! producer connection that submits one CROP item; every answer it gets is logged as
+//! `crop answer …`). With
 //! `$WSL_STANDIN_LOCK` it holds an exclusive lock on that file for as long as its process lives,
 //! so a test can tell that the process is gone.
 //!
@@ -216,6 +218,14 @@ fn after_spawn(mode: Option<&str>, out: &mut impl Write) -> io::Result<()> {
             send(out, &ToHost::CropClose { conn: 1 })?;
             send(out, &crop(1, b"late"))
         }
+        Some("crop-submit") => {
+            let item = br#"{"crop":1,"kind":"console.text","schema_version":1,"fallback_text":"from the agent","payload":{"text":"from the agent"}}"#;
+            let mut frame = vec![b'J'];
+            frame.extend_from_slice(&u32::try_from(item.len()).unwrap_or(0).to_le_bytes());
+            frame.extend_from_slice(item);
+            send(out, &ToHost::CropOpen { conn: 1, pid: Some(77) })?;
+            send(out, &crop(1, &frame))
+        }
         Some("crop-trickle") => {
             send(out, &ToHost::CropOpen { conn: 1, pid: Some(7) })?;
             for _ in 0..CROP_WINDOW {
@@ -334,11 +344,11 @@ fn agent() -> io::Result<i32> {
                 let result = Translation::Path(b"/mnt/c/standin".to_vec());
                 send(&mut out, &ToHost::Translated { req, result })?;
             }
-            ToAgent::ChannelInput(_)
-            | ToAgent::CloseChannel
-            | ToAgent::Credit { .. }
-            | ToAgent::CropData { .. }
-            | ToAgent::CropClose { .. } => {}
+            ToAgent::CropData { conn, data } => {
+                log(&format!("crop answer {conn} {}", String::from_utf8_lossy(&data)));
+            }
+            ToAgent::CropClose { conn } => log(&format!("crop closed {conn}")),
+            ToAgent::ChannelInput(_) | ToAgent::CloseChannel | ToAgent::Credit { .. } => {}
         }
     }
 }

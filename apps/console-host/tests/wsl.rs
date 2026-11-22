@@ -23,7 +23,7 @@ use console_domain::kernel::{
 };
 use console_host::kernel::{
     CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, StartResult,
-    Starting, WslSetup, spawn_wsl, start_wsl,
+    Starting, WslSetup, serve_wsl_crop, spawn_wsl, start_wsl,
 };
 use console_kernel::{HostMessage, ShellMessage, Token};
 use console_pty::wsl::launch::{Timeouts, WslLauncher};
@@ -610,6 +610,47 @@ fn hostile_crop_frames_are_bounded_or_end_the_session() -> Result<()> {
     ensure!(events <= 8, "{events} data events for one-byte frames: not merged");
     relay.close(1)?;
     ensure!(session.pty.try_wait().is_none(), "a well-behaved trickle is no violation");
+    Ok(())
+}
+
+/// Half 2: a producer connection the agent relays is served as the session's own, by the
+/// session's CROP endpoint (`crop::serve_submissions`): the submission reaches the host's loop
+/// with what the producer sent, and the endpoint's answers reach the producer.
+#[test]
+fn relayed_crop_connections_are_served_by_the_sessions_endpoint() -> Result<()> {
+    use console_host::crop::Endpoint;
+    use console_protocol::host::CropMessage;
+    use console_session::CropTaken;
+    let sandbox = Sandbox::new()?;
+    let mut command = direct_agent("crop-submit");
+    command.env.push(("WSL_STANDIN_LOG".into(), sandbox.log_path().into_os_string()));
+    let agent = Agent::start(&command, TIMEOUT, &Cancel::new())?;
+    let spawn = spawn_with_token(&agent);
+    let session = agent.spawn(spawn, TIMEOUT)?;
+    let relay = session.crop.context("a relay: the spawn gave a token")?;
+    let (submissions_tx, mut submissions) = mpsc::channel(1);
+    let endpoint = Endpoint::start(submissions_tx)?;
+    serve_wsl_crop(relay, endpoint.context())?;
+    let deadline = Instant::now() + TIMEOUT;
+    let submission = loop {
+        match submissions.try_recv() {
+            Ok(submission) => break submission,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                ensure!(Instant::now() < deadline, "no submission: {}", sandbox.log());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => bail!("the endpoint is gone"),
+        }
+    };
+    let CropMessage::Item(item) = &submission.message else {
+        bail!("not an item: {:?}", submission.message)
+    };
+    ensure!(item.kind == "console.text" && item.fallback_text == "from the agent", "{item:?}");
+    let _ = submission.reply.send(CropTaken::Item(console_domain::item::ItemState::Ok));
+    // The producer got `ready`, then the item's answer with its ID.
+    wait_log(&sandbox, "\"item\"")?;
+    ensure!(sandbox.log().contains("\"status\":\"ok\""), "{}", sandbox.log());
+    session.pty.kill()?;
     Ok(())
 }
 

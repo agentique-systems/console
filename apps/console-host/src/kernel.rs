@@ -72,7 +72,8 @@ use console_pty::wsl::protocol::{
     Direction, EnvVars, Hello, Spawn, SpawnFailure, SpawnFile, Translation,
 };
 use console_pty::wsl::{
-    Agent, AgentArch, AgentBinary, AgentEnd, Cancel, FallbackReason, WslError, WslPty, WslTarget,
+    Agent, AgentArch, AgentBinary, AgentEnd, Cancel, CropEvent, CropRelay, FallbackReason,
+    WslError, WslPty, WslTarget,
 };
 use console_pty::{InheritedPipe, Pty, PtyBackend, PtyError, PtySize, SpawnSpec};
 use console_session::{Integration, KernelChannel, WriteCredit};
@@ -1142,6 +1143,140 @@ fn forward_to_wsl(env: &mut Vec<(OsString, OsString)>, names: &[&str]) {
     match at {
         Some(at) => env[at].1 = value,
         None => env.push(("WSLENV".into(), value)),
+    }
+}
+
+/// Serves the producer connections a WSL2 agent relays (ADR-115 item 5, ADR-116 §7) as the
+/// session's own: each goes to [`crate::crop::serve_submissions`] with `context`, the session
+/// endpoint's (its token was checked and removed by the agent; the limits, among them the 16
+/// open connections, are shared with the native endpoint's), and the producer's PID as the agent
+/// reports it. A connection's data is passed on before its credit goes back to the agent, so a
+/// connection whose submissions wait holds at most its window and slows only its own producer.
+/// Runs on threads of its own until the agent is gone (the session ended).
+pub fn serve_wsl_crop(relay: CropRelay, context: crate::crop::Context) -> std::io::Result<()> {
+    let relay = Arc::new(relay);
+    let (events_tx, events) = mpsc::channel::<CropEvent>(64);
+    let reader = Arc::clone(&relay);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    std::thread::Builder::new().name("wsl-crop".into()).spawn(move || {
+        runtime.block_on(relay_connections(reader, context, events));
+    })?;
+    std::thread::Builder::new().name("wsl-crop-events".into()).spawn(move || {
+        loop {
+            match relay.next_event_held(Duration::from_secs(1)) {
+                Some(event) => {
+                    if events_tx.blocking_send(event).is_err() {
+                        return;
+                    }
+                }
+                None if relay.ended() || events_tx.is_closed() => return,
+                None => {}
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// What one relayed connection's task takes from the agent: data, or the producer's close.
+enum FromProducer {
+    Data(Vec<u8>),
+    Closed,
+}
+
+/// Dispatches the relay's events to one task per connection.
+async fn relay_connections(
+    relay: Arc<CropRelay>,
+    context: crate::crop::Context,
+    mut events: mpsc::Receiver<CropEvent>,
+) {
+    let mut connections: std::collections::HashMap<u32, mpsc::UnboundedSender<FromProducer>> =
+        std::collections::HashMap::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            CropEvent::Open { conn, pid } => {
+                // Unbounded, but never more than the connection's A-1 window: its credit goes
+                // back only once the task has passed the bytes on.
+                let (to_task, from_agent) = mpsc::unbounded_channel();
+                connections.insert(conn, to_task);
+                tasks.spawn(relay_connection(
+                    conn,
+                    pid,
+                    Arc::clone(&relay),
+                    context.clone(),
+                    from_agent,
+                ));
+            }
+            CropEvent::Data { conn, data } => {
+                let len = data.len();
+                let delivered = connections
+                    .get(&conn)
+                    .is_some_and(|task| task.send(FromProducer::Data(data)).is_ok());
+                if !delivered {
+                    // The connection's task has ended: the bytes go nowhere.
+                    relay.consumed(conn, len);
+                }
+            }
+            CropEvent::Closed { conn } => {
+                if let Some(task) = connections.remove(&conn) {
+                    let _ = task.send(FromProducer::Closed);
+                }
+            }
+        }
+        while tasks.try_join_next().is_some() {}
+    }
+    connections.clear();
+    while tasks.join_next().await.is_some() {}
+}
+
+/// One relayed connection: [`crate::crop::serve_submissions`] on one end of an in-memory
+/// stream, the agent's connection on the other.
+async fn relay_connection(
+    conn: u32,
+    pid: Option<u32>,
+    relay: Arc<CropRelay>,
+    context: crate::crop::Context,
+    mut from_agent: mpsc::UnboundedReceiver<FromProducer>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (host_side, agent_side) = tokio::io::duplex(64 * 1024);
+    let (mut from_host, mut to_host) = tokio::io::split(agent_side);
+    let served = tokio::spawn(crate::crop::serve_submissions(host_side, pid, context));
+    let credit = Arc::clone(&relay);
+    // Producer → endpoint; the credit goes back as the endpoint takes the bytes.
+    let inbound = tokio::spawn(async move {
+        while let Some(item) = from_agent.recv().await {
+            match item {
+                FromProducer::Data(data) => {
+                    if to_host.write_all(&data).await.is_err() {
+                        break;
+                    }
+                    credit.consumed(conn, data.len());
+                }
+                FromProducer::Closed => break,
+            }
+        }
+        let _ = to_host.shutdown().await;
+    });
+    // Endpoint → producer, until the endpoint ends the connection.
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        match from_host.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let data = buffer[..read].to_vec();
+                let sender = Arc::clone(&relay);
+                let sent = tokio::task::spawn_blocking(move || sender.send(conn, &data)).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }
+    }
+    inbound.abort();
+    let _ = served.await;
+    if let Err(error) = relay.close(conn) {
+        tracing::debug!(%error, conn, "a relayed CROP connection could not be closed");
     }
 }
 
