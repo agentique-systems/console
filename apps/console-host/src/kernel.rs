@@ -56,7 +56,9 @@ use console_platform::procenv::{
     self, EnvBlock, LoginEnv, LoginEnvOptions, NameCase, SessionIdentity,
 };
 use console_pty::wsl::launch::{Timeouts, WslLauncher, start_agent};
-use console_pty::wsl::protocol::{Direction, Hello, Spawn, SpawnFailure, SpawnFile, Translation};
+use console_pty::wsl::protocol::{
+    Direction, EnvVars, Hello, Spawn, SpawnFailure, SpawnFile, Translation,
+};
 use console_pty::wsl::{
     Agent, AgentArch, AgentBinary, AgentEnd, FallbackReason, WslError, WslPty, WslTarget,
 };
@@ -738,7 +740,7 @@ fn wsl_environment(
     base: &[(Vec<u8>, Vec<u8>)],
     launch: &LaunchSpec,
     kernel_session: KernelSessionId,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>, FailureReason> {
+) -> Result<EnvVars, FailureReason> {
     let mut block = EnvBlock::new(NameCase::Sensitive);
     let mut raw = Vec::new();
     for (name, value) in base {

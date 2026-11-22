@@ -607,7 +607,6 @@ impl CheckReader {
 }
 
 /// How an install ended, from its exit status.
-#[must_use]
 pub fn install_result(exit_code: Option<i32>) -> Result<(), FallbackReason> {
     match exit_code {
         Some(0) => Ok(()),

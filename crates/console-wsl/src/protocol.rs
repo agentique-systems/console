@@ -147,6 +147,9 @@ pub enum A1Error {
     Violation(&'static str),
 }
 
+/// An environment as Linux has it: names and values as bytes, in order.
+pub type EnvVars = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// A credited data stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stream {
@@ -1139,7 +1142,7 @@ impl<'a> In<'a> {
         }
     }
 
-    fn env(&mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, A1Error> {
+    fn env(&mut self) -> Result<EnvVars, A1Error> {
         let count = self.count(MAX_ENV)?;
         let mut env = Vec::with_capacity(count.min(256));
         for _ in 0..count {

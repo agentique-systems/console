@@ -137,11 +137,6 @@ impl SessionDir {
         }
         Ok(())
     }
-
-    /// The directory's path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
 }
 
 /// `O_NOFOLLOW` as the standard library's open flags take it.

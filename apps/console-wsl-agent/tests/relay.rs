@@ -19,11 +19,9 @@ use console_domain::kernel::{KernelLevel, LaunchSpec};
 use console_kernel::{
     BootstrapRequest, ChannelNames, HostMessage, LineReader, ShellMessage, Token, plan,
 };
-use console_pty::wsl::protocol::{
-    Direction, Hello, PTY_OUTPUT_WINDOW, Refusal, Spawn, SpawnFile, Translation,
-};
+use console_pty::wsl::protocol::{Hello, PTY_OUTPUT_WINDOW, Refusal, Spawn, SpawnFile};
 use console_pty::wsl::{
-    Agent, AgentCommand, AgentEnd, CropEvent, WslError, WslPty, WslReader, WslSession, WslWriter,
+    Agent, AgentCommand, AgentEnd, WslError, WslPty, WslReader, WslSession, WslWriter,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -436,6 +434,8 @@ fn bash_and_zsh_run_at_full_level_through_the_posix_scripts() -> Result<()> {
 #[test]
 fn crop_connections_are_relayed_after_the_session_token() -> Result<()> {
     use std::os::unix::net::UnixStream;
+
+    use console_pty::wsl::CropEvent;
     if !linux("crop_connections_are_relayed_after_the_session_token") {
         return Ok(());
     }
@@ -498,6 +498,8 @@ fn crop_connections_are_relayed_after_the_session_token() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn paths_are_translated_with_wslpath() -> Result<()> {
+    use console_pty::wsl::protocol::{Direction, Translation};
+
     if !linux("paths_are_translated_with_wslpath") {
         return Ok(());
     }
