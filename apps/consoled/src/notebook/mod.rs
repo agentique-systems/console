@@ -28,6 +28,7 @@
 
 mod batches;
 pub mod first_run;
+pub mod items;
 pub mod kernels;
 pub mod requests;
 mod retention;
@@ -408,6 +409,8 @@ pub struct Notebook {
     pub(crate) detected: BTreeMap<ProfileId, String>,
     /// The run batches with a run queued or running, by their first run (`requests`).
     pub(crate) batches: BTreeMap<RunId, Batch>,
+    /// The assets of typed output items (`items`, spec §9.5, §10.1).
+    pub(crate) assets: items::AssetBook,
     /// Changes not yet taken by the hub.
     changes: Changes,
 }
@@ -433,6 +436,7 @@ impl Notebook {
             default_profile: None,
             detected: BTreeMap::new(),
             batches: BTreeMap::new(),
+            assets: items::AssetBook::default(),
             changes: Changes::default(),
         }
     }
@@ -506,6 +510,7 @@ impl Notebook {
         }
         notebook.default_profile = store.default_profile()?;
         notebook.detected = store.profile_detections()?.into_iter().collect();
+        notebook.assets = items::AssetBook::load(store.assets()?);
         // A batch keeps its rule across a restart (client 2.3 "Run batches"); one with no run
         // left to stop is done.
         for stored in store.run_batches()? {

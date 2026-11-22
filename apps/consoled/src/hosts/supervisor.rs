@@ -355,6 +355,10 @@ async fn serve(
                     }
                 }
                 Ok(Some(FromHost::Clipboard(write))) => lock(hub).host_clipboard(kernel, write),
+                Ok(Some(FromHost::Crop { seq, receipt, credit })) => {
+                    let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
+                    lock(hub).host_crop(kernel, seq, receipt, credit, permit);
+                }
                 Ok(Some(FromHost::Status(_))) => {
                     return Ended::Broken("a second status on one connection".into());
                 }

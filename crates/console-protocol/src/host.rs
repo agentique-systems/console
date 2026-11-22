@@ -68,19 +68,16 @@ pub const V1_3: ProtocolVersion = ProtocolVersion::new(1, 3);
 /// The newest host protocol version of the contract (C-2.3).
 pub const CURRENT: ProtocolVersion = V1_3;
 
-/// Versions a daemon of this build serves: 1.0 to 1.2 hosts, by negotiation. A daemon supports
+/// Versions a daemon of this build serves: 1.0 to 1.3 hosts, by negotiation. A daemon supports
 /// the current and the previous host protocol major, so that it reconnects to the hosts of the
-/// release before (spec §6.8); 1 is the first major, so there is no previous one yet.
-///
-/// Not 1.3 yet: a daemon that negotiated 1.3 must store what `crop_item` and `crop_asset_part`
-/// carry, and a host that has them would send them; it offers 1.3 once it does (host.md
-/// "Versions"). Until then a host of 1.3 negotiates 1.2 with it and keeps its items.
-pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[V1_2];
+/// release before (spec §6.8); 1 is the first major, so there is no previous one yet. A daemon
+/// of 1.3 stores what `crop_item` and `crop_asset_part` carry (host.md "Versions").
+pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[V1_3];
 
-/// Versions a session host of this build speaks: up to 1.2. Not 1.3 yet: a host that negotiated
-/// 1.3 must answer `translate_path` and `resolve_link`, which a daemon of 1.3 may ask at any
-/// time; it offers 1.3 once it does (host.md "Versions").
-pub const HOST_SUPPORTED: &[ProtocolVersion] = &[V1_2];
+/// Versions a session host of this build speaks: up to 1.3. A host of 1.3 relays CROP items and
+/// assets and answers `translate_path` and `resolve_link` (a session that is no WSL2 session
+/// answers UNAVAILABLE at once, host.md "Paths and links (1.3)").
+pub const HOST_SUPPORTED: &[ProtocolVersion] = &[V1_3];
 
 /// The client kinds a session host's endpoint conversation accepts: the host itself.
 pub const ACCEPTED_KINDS: &[ClientKind] = &[ClientKind::Host];

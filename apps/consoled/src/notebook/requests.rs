@@ -121,11 +121,6 @@ impl Notebook {
             Request::SetDefaultProfile(set) => self.set_default_profile(set),
             Request::TranslatePath(translate) => self.translate_path(translate),
             Request::ResolveLink(resolve) => self.resolve_link(resolve),
-            // Typed output items arrive through CROP (host protocol 1.3), which this daemon does
-            // not serve yet: a client of 2.3 gets UNSUPPORTED, and nothing changes.
-            Request::FetchItem(_) | Request::FetchAsset(_) => {
-                Err(RemoteError::new(ErrorCode::Unsupported, "this daemon does not serve it yet"))
-            }
             _ => return None,
         };
         Some(served)

@@ -777,7 +777,29 @@ pub(super) fn connect_blocking<'a>(
 ) -> Result<BlockingStream, IpcError> {
     let me = Identity::current()?;
     let name = pipe_name_for(label, &me)?;
-    let wide = HSTRING::from(name.as_str());
+    connect_blocking_to(&name, &me)
+}
+
+/// Connects to a local named pipe by its full name (a CROP endpoint, `super::CropEndpoint`):
+/// only `\\.\pipe\...`, never a pipe of another machine, and only one served by this user.
+pub(super) fn connect_blocking_named(name: &str) -> Result<BlockingStream, IpcError> {
+    const LOCAL: &str = r"\\.\pipe\";
+    let local = name.len() > LOCAL.len()
+        && name.is_char_boundary(LOCAL.len())
+        && name[..LOCAL.len()].eq_ignore_ascii_case(LOCAL)
+        && name.len() <= MAX_PIPE_NAME;
+    if !local {
+        return Err(IpcError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not the name of a local named pipe",
+        )));
+    }
+    connect_blocking_to(name, &Identity::current()?)
+}
+
+/// Opens the pipe `name` and checks that its server runs as `me`.
+fn connect_blocking_to(name: &str, me: &Identity) -> Result<BlockingStream, IpcError> {
+    let wide = HSTRING::from(name);
     let deadline = Instant::now() + BUSY_TIMEOUT;
     let mut delay = BUSY_RETRY_MIN;
     let pipe = loop {
@@ -803,7 +825,7 @@ pub(super) fn connect_blocking<'a>(
         std::thread::sleep(delay);
         delay = next_delay(delay);
     };
-    verify_server(HANDLE(pipe.as_raw_handle()), &name, &me)?;
+    verify_server(HANDLE(pipe.as_raw_handle()), name, me)?;
     Ok(BlockingStream { pipe, event: new_event()?, shutdown: Arc::new(new_event()?) })
 }
 

@@ -517,7 +517,9 @@ pub fn read_delimited(text: &str, delimiter: char) -> Result<Table, ReadError> {
 enum Json {
     Null,
     Bool(bool),
-    Number(f64),
+    Integer(i64),
+    Unsigned(u64),
+    Float(f64),
     String(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -550,18 +552,16 @@ impl<'de> Visitor<'de> for JsonVisitor {
         Ok(Json::Bool(value))
     }
 
-    #[allow(clippy::cast_precision_loss, reason = "a table shows numbers as doubles")]
     fn visit_i64<E: de::Error>(self, value: i64) -> Result<Json, E> {
-        Ok(Json::Number(value as f64))
+        Ok(Json::Integer(value))
     }
 
-    #[allow(clippy::cast_precision_loss, reason = "a table shows numbers as doubles")]
     fn visit_u64<E: de::Error>(self, value: u64) -> Result<Json, E> {
-        Ok(Json::Number(value as f64))
+        Ok(Json::Unsigned(value))
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<Json, E> {
-        Ok(Json::Number(value))
+        Ok(Json::Float(value))
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Json, E> {
@@ -598,7 +598,9 @@ impl Serialize for Json {
         match self {
             Json::Null => serializer.serialize_unit(),
             Json::Bool(value) => serializer.serialize_bool(*value),
-            Json::Number(value) => serializer.serialize_f64(*value),
+            Json::Integer(value) => serializer.serialize_i64(*value),
+            Json::Unsigned(value) => serializer.serialize_u64(*value),
+            Json::Float(value) => serializer.serialize_f64(*value),
             Json::String(value) => serializer.serialize_str(value),
             Json::Array(items) => {
                 let mut seq = serializer.serialize_seq(Some(items.len()))?;
@@ -621,11 +623,14 @@ impl Serialize for Json {
 impl Json {
     /// The value as a cell before its column's type is known: nested arrays and objects as
     /// their JSON text.
+    #[allow(clippy::cast_precision_loss, reason = "a table shows numbers as doubles")]
     fn cell(&self) -> Option<Infer> {
         match self {
             Json::Null => None,
             Json::Bool(value) => Some(Infer::Boolean(*value)),
-            Json::Number(value) => Some(Infer::Number(*value)),
+            Json::Integer(value) => Some(Infer::Number(*value as f64)),
+            Json::Unsigned(value) => Some(Infer::Number(*value as f64)),
+            Json::Float(value) => Some(Infer::Number(*value)),
             Json::String(value) => Some(Infer::Text(value.clone())),
             nested => Some(Infer::Text(serde_json::to_string(nested).unwrap_or_default())),
         }
@@ -791,7 +796,7 @@ mod tests {
         let table = read_json(r#"[{"z": 1, "a": "x"}, {"a": "y", "n": {"k": [1]}}]"#).unwrap();
         let names: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["z", "a", "n"]);
-        assert_eq!(table.rows[1][2], Cell::String(r#"{"k":[1.0]}"#.into()));
+        assert_eq!(table.rows[1][2], Cell::String(r#"{"k":[1]}"#.into()));
         let arrays = read_json("[[1, 2], [3]]").unwrap();
         assert_eq!(arrays.rows[1], [Cell::Number(3.0), Cell::Null]);
         let values = read_json(r#"[1, "a", true]"#).unwrap();

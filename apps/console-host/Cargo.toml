@@ -18,6 +18,7 @@ profile = []
 
 [dependencies]
 clap.workspace = true
+console-crop.workspace = true
 console-domain.workspace = true
 console-kernel.workspace = true
 console-platform.workspace = true
@@ -25,6 +26,9 @@ console-protocol.workspace = true
 console-pty.workspace = true
 console-session.workspace = true
 console-terminal.workspace = true
+# The CROP endpoint's name and token (spec §9.1, ADR-115).
+getrandom.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true

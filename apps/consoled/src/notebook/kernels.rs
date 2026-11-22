@@ -46,7 +46,9 @@ use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
 use console_protocol::ProtocolVersion;
 use console_protocol::common::{ErrorCode, RemoteError};
-use console_protocol::host::{self, HostCommand, HostEvent, HostStatus, OutputStream};
+use console_protocol::host::{
+    self, CropMessage, CropReceipt, HostCommand, HostEvent, HostStatus, OutputStream,
+};
 use console_store::{KernelSessionRecord, StreamSize};
 use tokio::time::Instant;
 
@@ -394,7 +396,7 @@ impl Notebook {
         self.surfaces.get(&surface).map(|surface| surface.document)
     }
 
-    fn document_of_kernel(&self, id: KernelSessionId) -> Option<DocumentId> {
+    pub(super) fn document_of_kernel(&self, id: KernelSessionId) -> Option<DocumentId> {
         let surface = self.kernel(id)?.session.surface();
         self.document_of_surface(surface)
     }
@@ -998,6 +1000,60 @@ impl Notebook {
         plan
     }
 
+    /// One reliable CROP message of a kernel session's host (host 1.3; host.md "Rich output
+    /// (1.3)", module `items`), as the daemon read it again (`CropReceipt`). An asset part is
+    /// written to its upload and its credit returns once written; it is acknowledged with the
+    /// next flush, like output. An item is attached and acknowledged once its commit is durable.
+    /// A message found invalid is dropped and acknowledged all the same: no producer wedges its
+    /// session.
+    pub fn host_crop(
+        &mut self,
+        id: KernelSessionId,
+        seq: u64,
+        receipt: CropReceipt,
+        credit: u64,
+        now: Now,
+    ) -> Plan {
+        let mut plan = Plan::default();
+        let flush_bytes = self.tunables.flush_bytes;
+        let Some(kernel) = self.kernel_mut(id) else {
+            tracing::warn!(kernel_session = %id, seq, "a host message for an unknown kernel session");
+            return plan;
+        };
+        kernel.routed = seq;
+        match receipt {
+            CropReceipt::Store(CropMessage::AssetPart(part)) => {
+                self.asset_part(id, part, &mut plan, now);
+                // Written by the step before it: the credit returns (host.md "Flow control").
+                plan.effect(Effect::Host { kernel: id, request: HostRequest::Credit { credit } });
+                let Some(kernel) = self.kernel_mut(id) else { return plan };
+                kernel.output.unflushed += credit;
+                kernel.output.since.get_or_insert(now.mono);
+                if kernel.output.full(flush_bytes) {
+                    self.flush(id, &mut plan, now);
+                }
+            }
+            CropReceipt::Store(CropMessage::Item(item)) => {
+                self.flush_writes(id, &mut plan);
+                self.attach_item(id, item, &mut plan);
+                if let Some(kernel) = self.kernel_mut(id) {
+                    kernel.output.credit += credit;
+                }
+                self.durable(id, &mut plan);
+            }
+            CropReceipt::Drop(error) => {
+                tracing::warn!(kernel_session = %id, seq, %error, "an invalid CROP message was dropped");
+                if let Some(kernel) = self.kernel_mut(id) {
+                    kernel.output.credit += credit;
+                }
+                self.flush_writes(id, &mut plan);
+                self.durable(id, &mut plan);
+            }
+        }
+        self.caught_up(id, seq, &mut plan);
+        plan
+    }
+
     /// Once the host's resent messages are handled, runs may be handed over again
     /// ([`Notebook::resume_runs`]).
     fn caught_up(&mut self, id: KernelSessionId, seq: u64, plan: &mut Plan) {
@@ -1448,6 +1504,8 @@ impl Notebook {
             }
         }
         self.write_kernel(plan, id, false);
+        // The assets no item names go with the session (module `items`).
+        self.session_assets_end(id, plan);
         // Its queued runs are withdrawn: the batches they belonged to are done.
         self.settle_batches(plan);
         if let Some(successor) = successor {

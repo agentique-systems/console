@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use console_domain::document::Document;
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, WorkspaceId,
+    AssetId, CellId, DocumentId, ItemId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId,
+    WorkspaceId,
 };
 use console_domain::kernel::Profile;
 use console_domain::output::{OutputSize, OutputSource};
@@ -24,6 +25,7 @@ use console_platform::fs::{
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::history::{self, HistoryEntry, HistoryQuery};
+use crate::items::{self, AssetBytes, AssetUpload, StoredAsset};
 use crate::migrate::{MIGRATIONS, MigrationReport, migrate, unix_millis};
 use crate::output::{
     self, Budgets, CHUNK_CACHE_BYTES, ChunkCache, LineRange, OutputWriter, StreamSize,
@@ -32,6 +34,7 @@ use crate::read::{self, KernelSessionRecord, StoredBatch};
 use crate::search::{self, IndexError, IndexLimits, SearchWork};
 use crate::txn::Txn;
 use crate::{BlobId, Corruption, StoreError, db};
+use sha2::Sha256;
 
 /// Directory of the metadata database and the files SQLite creates next to it.
 const DB_DIR: &str = "db";
@@ -986,6 +989,61 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+/// Typed output items and their assets (schema v8, [`crate::items`]).
+impl Store {
+    /// Starts receiving the asset `asset` of `size` bytes: a temporary file that
+    /// [`Store::append_asset`] fills and [`Txn::insert_asset`](crate::Txn::insert_asset)
+    /// publishes, or [`AssetUpload::discard`] removes.
+    pub fn begin_asset(&mut self, asset: AssetId, size: u64) -> Result<AssetUpload, StoreError> {
+        let temp = self.next_temp_path();
+        let file = create_private_file(&temp)?;
+        Ok(AssetUpload {
+            asset,
+            size,
+            written: 0,
+            temp,
+            file: Some(file),
+            hasher: <Sha256 as sha2::Digest>::new(),
+        })
+    }
+
+    /// Writes the next part of an upload. Refused when it would go past the asset's size.
+    pub fn append_asset(&self, upload: &mut AssetUpload, data: &[u8]) -> Result<(), StoreError> {
+        let end = upload.written.saturating_add(data.len() as u64);
+        if end > upload.size {
+            return Err(StoreError::invalid("asset", "a part past the asset's size"));
+        }
+        let Some(file) = upload.file.as_mut() else {
+            return Err(StoreError::invalid("asset", "the upload is closed"));
+        };
+        file.write_all(data).map_err(|err| StoreError::io("write", &upload.temp, err))?;
+        sha2::Digest::update(&mut upload.hasher, data);
+        upload.written = end;
+        Ok(())
+    }
+
+    /// An item's payload and whole fallback text; `None` for an item the store does not hold.
+    pub fn item_content(&self, item: ItemId) -> Result<Option<(String, String)>, StoreError> {
+        items::item_content(&self.conn, item)
+    }
+
+    /// Up to `max` bytes of `asset` from `offset` (fewer at its end), with its size; `None` for
+    /// an asset the store does not hold (never recorded, or removed for a quota).
+    pub fn read_asset(
+        &self,
+        asset: AssetId,
+        offset: u64,
+        max: usize,
+    ) -> Result<Option<AssetBytes>, StoreError> {
+        items::read_asset(&self.conn, &self.paths, asset, offset, max)
+    }
+
+    /// Every asset the store holds.
+    pub fn assets(&self) -> Result<Vec<StoredAsset>, StoreError> {
+        items::assets(&self.conn)
     }
 }
 

@@ -29,6 +29,7 @@
 
 pub mod clipboard;
 pub(crate) mod durable;
+mod items;
 mod kernels;
 mod search;
 mod serving;
@@ -839,6 +840,8 @@ impl Hub {
             }
             Request::GetPaneDraft(get) => return self.pane_draft(conn, request_id, get),
             Request::Search(search) => return self.search(conn, request_id, search),
+            Request::FetchItem(fetch) => return self.fetch_item(conn, request_id, fetch),
+            Request::FetchAsset(fetch) => return self.fetch_asset(conn, request_id, fetch),
             _ => {}
         }
         if let Some(outcome) = self.serve_clients(conn, request_id, request) {

@@ -63,11 +63,12 @@ use console_protocol::Channel;
 use console_protocol::common::codec;
 use console_protocol::host::pb;
 use console_session::engine::Action;
-use console_session::{Engine, Frame};
+use console_session::{CropGate, Engine, Frame, KernelPhase};
 use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+pub mod crop;
 pub mod kernel;
 mod profile;
 
@@ -449,6 +450,7 @@ fn act(
     kernel_session: KernelSessionId,
     integration_dir: Option<&Path>,
     senders: &Senders,
+    crop: Option<&crop::CropVariables>,
 ) {
     while let Some(action) = engine.poll_action() {
         match action {
@@ -459,6 +461,7 @@ fn act(
                     output: senders.output.clone(),
                     events: senders.events.clone(),
                     lines: senders.lines.clone(),
+                    crop,
                 };
                 match kernel::spawn(&launch, size, context) {
                     Ok((started, integration)) => {
@@ -547,6 +550,17 @@ pub async fn serve(
         engine.set_hello_timeout(timeout);
     }
     let integration_dir = options.integration_dir();
+    // The kernel session's CROP endpoint (spec §9.1, ADR-115) on a thread of its own; without
+    // one the kernel gets no CROP variables.
+    let (crop_tx, mut crop_rx) = mpsc::channel::<crop::Submission>(crop::QUEUED_SUBMISSIONS);
+    let mut crop_endpoint = match crop::Endpoint::start(crop_tx) {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            tracing::warn!(%error, "the session has no CROP endpoint");
+            None
+        }
+    };
+    let crop_variables = crop_endpoint.as_ref().map(|endpoint| endpoint.variables().clone());
     let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
@@ -583,10 +597,25 @@ pub async fn serve(
             }
         }
         timer.lap(Counter::FeedNs);
-        act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
+        let crop_env = crop_variables.as_ref();
+        act(
+            &mut engine,
+            &mut kernel,
+            kernel_session,
+            integration_dir.as_deref(),
+            &senders,
+            crop_env,
+        );
         engine.tick(origin.elapsed());
         // Timers may have produced actions (a fallback closes the channel).
-        act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
+        act(
+            &mut engine,
+            &mut kernel,
+            kernel_session,
+            integration_dir.as_deref(),
+            &senders,
+            crop_env,
+        );
         timer.lap(Counter::ActNs);
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
@@ -600,6 +629,11 @@ pub async fn serve(
         if engine.is_done() || (stopping && (exited || kernel.is_none())) {
             break;
         }
+        // The end of the session invalidates its token (spec §9.1): the endpoint closes.
+        if crop_endpoint.is_some() && engine.kernel() == KernelPhase::Ended {
+            crop_endpoint = None;
+        }
+        let crop_takes = engine.crop_gate() != CropGate::Wait;
         let screen_due = engine.next_deadline().map(|after| origin + after);
         let take_output = pending.is_none() && engine.wants_pty_output();
         let output_cut = grace.deadline(Instant::now(), engine.wants_pty_output());
@@ -718,6 +752,11 @@ pub async fn serve(
                     }
                 }
             },
+            Some(submission) = crop_rx.recv(), if crop_takes => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                let taken = engine.crop(submission.message, now());
+                let _ = submission.reply.send(taken);
+            },
             () = sleep_until(screen_due) => woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs),
             () = sleep_until(output_cut) => {
                 woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
@@ -746,7 +785,7 @@ pub async fn serve(
     }
     profile::log();
     tracing::info!(done = engine.is_done(), "session host exiting");
-    drop((candidate, incoming, listener, kernel));
+    drop((crop_endpoint, candidate, incoming, listener, kernel));
     if let Some(outgoing) = outgoing {
         outgoing.finish().await;
     }

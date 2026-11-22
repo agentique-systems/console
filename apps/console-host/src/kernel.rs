@@ -168,6 +168,9 @@ pub struct SpawnContext<'a> {
     pub events: mpsc::UnboundedSender<Event>,
     /// Kernel-channel lines, to the host's loop.
     pub lines: mpsc::Sender<ChannelEvent>,
+    /// The session's CROP endpoint and token for the kernel's environment (spec §9.1), if it
+    /// has one.
+    pub crop: Option<&'a crate::crop::CropVariables>,
 }
 
 /// The pseudoterminal backend: the pinned ConPTY on Windows when it is installed, else the
@@ -217,6 +220,7 @@ pub fn kernel_exit(status: ExitStatus) -> KernelExit {
 fn environment(
     launch: &LaunchSpec,
     kernel_session: KernelSessionId,
+    crop: Option<&crate::crop::CropVariables>,
 ) -> Result<Vec<(OsString, OsString)>, FailureReason> {
     let login = LoginEnv::new(LoginEnvOptions::default()).current().unwrap_or_else(|error| {
         tracing::warn!(%error, "the login environment is not available; using the host's");
@@ -227,11 +231,16 @@ fn environment(
         kernel_session_id: &kernel_session_id,
         console_version: env!("CARGO_PKG_VERSION"),
     };
-    let block =
+    let mut block =
         procenv::session_environment(login, &identity, &launch.env_overrides).map_err(|error| {
             tracing::warn!(%error, "the launch spec's environment cannot be honoured");
             FailureReason::Other
         })?;
+    // The session's own CROP endpoint and token (spec §9.1, ADR-115), over anything else.
+    if let Some(crop) = crop {
+        block.set(console_crop::ENDPOINT_VARIABLE, &crop.endpoint);
+        block.set(console_crop::TOKEN_VARIABLE, crop.token());
+    }
     Ok(block.to_vec())
 }
 
@@ -382,7 +391,7 @@ pub fn spawn(
         Some(EnvPath::Wsl { .. }) => return Err(FailureReason::EnvironmentUnavailable),
     };
     let program = program(launch)?;
-    let env = environment(launch, context.kernel_session)?;
+    let env = environment(launch, context.kernel_session, context.crop)?;
     let prepared = if launch.level == KernelLevel::Raw {
         None
     } else {

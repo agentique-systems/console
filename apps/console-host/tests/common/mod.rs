@@ -30,7 +30,7 @@ use console_domain::run::RunStatus;
 use console_domain::screen::ScreenUpdate;
 use console_platform::registry::{Registration, kernel_session_of};
 use console_protocol::Channel;
-use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
+use console_protocol::host::{CropReceipt, HostCommand, HostEvent, HostStatus, OutputStream};
 use consoled::hosts::{ConnectionError, DaemonIdentity, FromHost, HostConnection};
 
 /// Selects the role of a re-executed test binary.
@@ -424,6 +424,10 @@ pub struct Daemon {
     pub runs: HashMap<RunId, RunRecord>,
     /// Every event stored, in order.
     pub events: Vec<HostEvent>,
+    /// The sequence number of each event of [`Daemon::events`].
+    pub event_seqs: Vec<u64>,
+    /// Every CROP message (host 1.3) with its sequence number, in order.
+    pub crops: Vec<(u64, CropReceipt)>,
     /// Bytes of `output` messages received on this connection.
     pub output_bytes: u64,
     /// The last reliable sequence number stored.
@@ -469,6 +473,8 @@ impl Daemon {
             streams: HashMap::new(),
             runs: HashMap::new(),
             events: Vec::new(),
+            event_seqs: Vec::new(),
+            crops: Vec::new(),
             output_bytes: 0,
             stored,
             acked: stored,
@@ -540,8 +546,20 @@ impl Daemon {
             FromHost::InputCredit(_) => {}
             FromHost::Completions(_) => bail!("completions this daemon did not ask for"),
             FromHost::Clipboard(write) => self.clipboard.push(write),
+            FromHost::Crop { seq, receipt, credit } => {
+                self.crops.push((seq, receipt));
+                self.stored = seq;
+                if !self.hold_acks {
+                    self.conn.ack(seq).await?;
+                    self.acked = seq;
+                }
+                if !self.hold_credit {
+                    self.conn.consumed(credit).await?;
+                }
+            }
             FromHost::Event { seq, event, credit } => {
                 self.store(event)?;
+                self.event_seqs.push(seq);
                 self.stored = seq;
                 if credit > 0 {
                     self.output_bytes += credit;

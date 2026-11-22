@@ -3,6 +3,10 @@
 //! The GUI is a client of the per-user daemon. It owns no pseudoterminal and no process:
 //! closing the window or quitting this program ends nothing (spec §3.10). When no daemon serves
 //! the channel, the GUI starts one, detached, and that daemon outlives it (spec §6.8).
+//!
+//! With a command (`console show`, spec §9.2) the binary runs it and opens no window ([`cli`]).
+
+mod cli;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -56,6 +60,10 @@ struct Cli {
     /// must click within it.
     #[arg(long, value_name = "MS", hide = true)]
     clipboard_grace_ms: Option<u64>,
+
+    /// A command to run instead of opening the window.
+    #[command(subcommand)]
+    command: Option<cli::Command>,
 }
 
 impl From<Cli> for AppOptions {
@@ -95,12 +103,17 @@ impl From<Cli> for AppOptions {
 /// no GUI log.
 const GUI_LOG_VARIABLE: &str = "CONSOLE_GUI_LOG";
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    let cli = Cli::parse();
+    if let Some(command) = &cli.command {
+        return Ok(cli::run(command));
+    }
     init_log();
-    let mut options = AppOptions::from(Cli::parse());
+    let mut options = AppOptions::from(cli);
     options.cache_dir = gui_cache_dir(&options);
     options.keymap = keymap_file(&options);
-    console_ui::run(options).context("Console could not start its window")
+    console_ui::run(options).context("Console could not start its window")?;
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 /// The user's keymap file (spec §10.6): [`console_ui::keymap::FILE_NAME`] in the channel's
@@ -178,6 +191,19 @@ mod tests {
             let error = options(&["console", &format!("--channel={bad}")]).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ValueValidation, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn show_is_a_command_that_opens_no_window() {
+        let cli = Cli::try_parse_from(["console", "show", "results.csv"]).unwrap();
+        let Some(cli::Command::Show(show)) = cli.command else { panic!("a show command") };
+        assert_eq!(show.path, PathBuf::from("results.csv"));
+        assert_eq!(show.format, None);
+        let cli = Cli::try_parse_from(["console", "show", "-", "--as", "csv"]).unwrap();
+        let Some(cli::Command::Show(show)) = cli.command else { panic!("a show command") };
+        assert_eq!((show.path, show.format), (PathBuf::from("-"), Some(cli::show::Format::Csv)));
+        assert!(Cli::try_parse_from(["console", "show"]).is_err(), "a file is needed");
+        assert_eq!(Cli::try_parse_from(["console"]).unwrap().command, None);
     }
 
     #[test]
