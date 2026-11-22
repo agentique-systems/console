@@ -11,8 +11,11 @@
 //!   interrupts).
 //! * **modifier-sides**: which side, AltGr, and the physical key reach a program (the patched
 //!   `gpui_linux`): a program in the live cell asks for win32-input-mode, whose key records
-//!   carry the scan code and the modifier keys by side; Right and Left Ctrl+A, and AltGr+Q on
-//!   the German layout (`@`, on the Q key).
+//!   carry the scan code and the modifier keys by side; Right and Left Ctrl+A, AltGr+Q on the
+//!   German layout (`@`, on the Q key), and AltGr released as `Multi_key` (Shift pressed after
+//!   it, `lv3:ralt_switch_multikey`) leaving nothing held.
+//! * **compose**: the Compose key's sequence `'` `e` gives é, in the editor and in a live cell,
+//!   with nothing before it.
 //! * **clipboard**, **primary**: CLIPBOARD copy and paste with another application; PRIMARY
 //!   takes the editor's selection, and a middle click pastes PRIMARY in the editor and in a live
 //!   cell (spec §8.4).
@@ -213,6 +216,8 @@ fn layouts(d: &mut Driver) {
         "ąłĄ",
     );
     layout_case(d, "dead-altgr-sv", "se", &[&["dead_diaeresis"], &["u"], &[altgr, "2"]], "ü@");
+    // xdotool maps Multi_key to a spare key code for the press when the layout has none.
+    layout_case(d, "compose", "us", &[&["Multi_key"], &["apostrophe"], &["e"]], "é");
 }
 
 fn modifiers(d: &mut Driver) {
@@ -309,6 +314,15 @@ fn sides(d: &mut Driver) {
     pressed_all &= press(&[LEVEL3_SHIFT, u32::from(b'q')]);
     d.desktop.layout("us", None);
     pause(500);
+    // AltGr, then Shift; AltGr goes up first, as `Multi_key` on this option (key codes of the
+    // farm's evdev keymap: Right Alt 108, Left Shift 50); then a plain A.
+    let multikey = d.desktop.layout_options("us", "lv3:ralt_switch_multikey");
+    pause(800);
+    let sequence = [(true, 108), (true, 50), (false, 108), (false, 50)];
+    pressed_all &= multikey && x.as_ref().is_ok_and(|x| x.fake_keys(&sequence).is_ok());
+    pressed_all &= press(&[u32::from(b'a')]);
+    d.desktop.layout_options("us", "");
+    pause(500);
     d.keys("x");
     let header = wait_for(20, || d.header_of(None, &command).filter(|h| !h.busy()));
     d.check(case, "the keys are pressed by key code (XTEST)", pressed_all, "");
@@ -346,6 +360,16 @@ fn sides(d: &mut Driver) {
         "AltGr+Q on the German layout reaches the program as @ with AltGr on the Q key (scan \
          code 16)",
         at,
+        &detail,
+    );
+    let plain_a = records.iter().any(|r| {
+        r[1] == 30 && r[2] == u32::from(b'a') && r[3] == 1 && r[4] & (altgr | control) == 0
+    });
+    d.check(
+        case,
+        "AltGr released as Multi_key (Shift pressed after it) leaves nothing held: a plain A \
+         after it carries no AltGr",
+        plain_a,
         &detail,
     );
 }

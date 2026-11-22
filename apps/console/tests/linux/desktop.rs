@@ -209,6 +209,19 @@ impl Desktop {
         saved
     }
 
+    /// The X keyboard layout with exactly the XKB options `options` (`setxkbmap -layout
+    /// <layout> -option "" [-option <options>]`; none for an empty string); X11 only.
+    pub(crate) fn layout_options(&self, layout: &str, options: &str) -> bool {
+        if self.kind != Kind::X11 {
+            return false;
+        }
+        let mut args = vec!["-layout", layout, "-option", ""];
+        if !options.is_empty() {
+            args.extend(["-option", options]);
+        }
+        succeeds("setxkbmap", &args)
+    }
+
     /// The X keyboard layout (`setxkbmap -layout <layout> [-variant <variant>]`); X11 only.
     pub(crate) fn layout(&self, layout: &str, variant: Option<&str>) -> bool {
         if self.kind != Kind::X11 {
