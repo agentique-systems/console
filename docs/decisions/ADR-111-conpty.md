@@ -1,6 +1,6 @@
 # ADR-111: Pinned side-by-side ConPTY build for native Windows sessions
 
-Status: Recorded 2026-11-18 (D-11, spec §19.1), from Spike E part 1 (M0-06, merged dbe9786).
+Status: Recorded 2026-11-18 (D-11, spec §19.1), from Spike E part 1 (M0-06, merged 9a9791a).
 The pin was first accepted 2026-11-14 (ADR-015, reviewed APPROVE_WITH_FOLLOWUPS); this record
 replaces ADR-015 and amends its facts with Spike E part 1's results (2026-11-15). Spike E part 1
 is **PARTIAL**: see Validation.

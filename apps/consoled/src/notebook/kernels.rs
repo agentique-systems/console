@@ -46,7 +46,9 @@ use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
 use console_protocol::ProtocolVersion;
 use console_protocol::common::{ErrorCode, RemoteError};
-use console_protocol::host::{self, HostCommand, HostEvent, HostStatus, OutputStream};
+use console_protocol::host::{
+    self, CropMessage, CropReceipt, HostCommand, HostEvent, HostStatus, OutputStream,
+};
 use console_store::{KernelSessionRecord, StreamSize};
 use tokio::time::Instant;
 
@@ -394,7 +396,7 @@ impl Notebook {
         self.surfaces.get(&surface).map(|surface| surface.document)
     }
 
-    fn document_of_kernel(&self, id: KernelSessionId) -> Option<DocumentId> {
+    pub(super) fn document_of_kernel(&self, id: KernelSessionId) -> Option<DocumentId> {
         let surface = self.kernel(id)?.session.surface();
         self.document_of_surface(surface)
     }
@@ -903,7 +905,8 @@ impl Notebook {
         }
     }
 
-    /// When the host task has to call [`Notebook::tick`] next: a flush or an escalation step.
+    /// When the host task has to call [`Notebook::tick`] next: a flush, an escalation step, or
+    /// giving up an upload of a CROP asset that receives nothing more (module `items`).
     #[must_use]
     pub fn deadline(&self, id: KernelSessionId) -> Option<Instant> {
         let kernel = self.kernel(id)?;
@@ -914,16 +917,19 @@ impl Notebook {
             kernel.output.since.map(|since| since + self.tunables.flush_interval)
         };
         let end = kernel.ending.map(|(_, at)| at);
-        match (flush, end) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let uploads = self.assets.idle_deadline(id, self.tunables.upload_idle);
+        [flush, end, uploads].into_iter().flatten().min()
     }
 
     /// Lets time pass for `id`: flushes output that waited [`super::Tunables::flush_interval`],
-    /// and takes the next step of an end request (spec §6.7).
+    /// takes the next step of an end request (spec §6.7), and gives up the uploads that received
+    /// nothing for [`super::Tunables::upload_idle`].
     pub fn tick(&mut self, id: KernelSessionId, now: Now) -> Plan {
         let mut plan = Plan::default();
+        let idle = self.tunables.upload_idle;
+        if self.assets.idle_deadline(id, idle).is_some_and(|at| now.mono >= at) {
+            self.expire_uploads(Some(id), &mut plan, now);
+        }
         let interval = self.tunables.flush_interval;
         let step = self.tunables.end_step;
         let flush_bytes = self.tunables.flush_bytes;
@@ -993,6 +999,60 @@ impl Notebook {
             self.event(id, event, &mut plan, now);
             self.durable(id, &mut plan);
             self.dispatch(id, &mut plan);
+        }
+        self.caught_up(id, seq, &mut plan);
+        plan
+    }
+
+    /// One reliable CROP message of a kernel session's host (host 1.3; host.md "Rich output
+    /// (1.3)", module `items`), as the daemon read it again (`CropReceipt`). An asset part is
+    /// written to its upload and its credit returns once written; it is acknowledged with the
+    /// next flush, like output. An item is attached and acknowledged once its commit is durable.
+    /// A message found invalid is dropped and acknowledged all the same: no producer wedges its
+    /// session.
+    pub fn host_crop(
+        &mut self,
+        id: KernelSessionId,
+        seq: u64,
+        receipt: CropReceipt,
+        credit: u64,
+        now: Now,
+    ) -> Plan {
+        let mut plan = Plan::default();
+        let flush_bytes = self.tunables.flush_bytes;
+        let Some(kernel) = self.kernel_mut(id) else {
+            tracing::warn!(kernel_session = %id, seq, "a host message for an unknown kernel session");
+            return plan;
+        };
+        kernel.routed = seq;
+        match receipt {
+            CropReceipt::Store(CropMessage::AssetPart(part)) => {
+                self.asset_part(id, part, &mut plan, now);
+                // Written by the step before it: the credit returns (host.md "Flow control").
+                plan.effect(Effect::Host { kernel: id, request: HostRequest::Credit { credit } });
+                let Some(kernel) = self.kernel_mut(id) else { return plan };
+                kernel.output.unflushed += credit;
+                kernel.output.since.get_or_insert(now.mono);
+                if kernel.output.full(flush_bytes) {
+                    self.flush(id, &mut plan, now);
+                }
+            }
+            CropReceipt::Store(CropMessage::Item(item)) => {
+                self.flush_writes(id, &mut plan);
+                self.attach_item(id, item, &mut plan);
+                if let Some(kernel) = self.kernel_mut(id) {
+                    kernel.output.credit += credit;
+                }
+                self.durable(id, &mut plan);
+            }
+            CropReceipt::Drop(error) => {
+                tracing::warn!(kernel_session = %id, seq, %error, "an invalid CROP message was dropped");
+                if let Some(kernel) = self.kernel_mut(id) {
+                    kernel.output.credit += credit;
+                }
+                self.flush_writes(id, &mut plan);
+                self.durable(id, &mut plan);
+            }
         }
         self.caught_up(id, seq, &mut plan);
         plan
@@ -1249,6 +1309,7 @@ impl Notebook {
             }
             plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
         }
+        self.settle_batches(plan);
         let Some(run) = self.kernel(id).and_then(|kernel| kernel.session.fallback_run()) else {
             return;
         };
@@ -1267,7 +1328,7 @@ impl Notebook {
     fn event(&mut self, id: KernelSessionId, event: HostEvent, plan: &mut Plan, now: Now) {
         let Some(document) = self.document_of_kernel(id) else { return };
         match event {
-            HostEvent::KernelHello { level, cwd } => {
+            HostEvent::KernelHello { level, cwd, .. } => {
                 let Some(kernel) = self.kernel_mut(id) else { return };
                 let applied = match kernel.session.apply(KernelEvent::Hello(level)) {
                     Ok(applied) => applied,
@@ -1339,6 +1400,8 @@ impl Notebook {
                 plan.commit().close.push(OutputSource::Run(run));
                 self.write_kernel(plan, id, false);
                 plan.write(Write::HistoryFinished(run, status, at));
+                // Before the next run is handed over (`host_event` dispatches after this).
+                self.batch_run_ended(id, run, status, plan, now);
             }
             HostEvent::KernelExited { exit, at } => {
                 self.final_event(id, KernelEvent::Exited(exit), at, plan, now);
@@ -1445,6 +1508,10 @@ impl Notebook {
             }
         }
         self.write_kernel(plan, id, false);
+        // The assets no item names go with the session (module `items`).
+        self.session_assets_end(id, plan);
+        // Its queued runs are withdrawn: the batches they belonged to are done.
+        self.settle_batches(plan);
         if let Some(successor) = successor {
             self.start_successor(successor, plan, now);
         }
@@ -1532,6 +1599,7 @@ impl Notebook {
                 }
                 plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
             }
+            self.settle_batches(&mut plan);
             let open: Vec<CellId> = self
                 .documents
                 .get(&document)
@@ -1553,6 +1621,8 @@ impl Notebook {
                 doc.append_notice(CellId::new(), notice)
             });
         }
+        // Its uploads that the store went on with go with it.
+        self.session_assets_end(id, &mut plan);
         let mut info = record.info.clone();
         info.state = KernelState::Lost(reason);
         let ended = KernelSessionRecord {

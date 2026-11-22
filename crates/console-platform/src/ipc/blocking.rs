@@ -73,6 +73,17 @@ pub fn connect(channel: &Channel) -> Result<Stream, IpcError> {
     Ok(Stream { inner: sys::connect_blocking(channel)? })
 }
 
+/// Connects to a CROP endpoint by its native name (spec §9.1: the value of
+/// `CONSOLE_CROP_ENDPOINT`, [`super::crop_endpoint_name`]), blocking the calling thread: a local
+/// named pipe (`\\.\pipe\...`) on Windows, the absolute path of a Unix socket elsewhere. The
+/// server is checked as for [`connect`]: it must run as the current user
+/// ([`IpcError::PeerRejected`]), so a producer never hands its token to another user's process.
+/// [`IpcError::NotRunning`] when nothing listens there; a name of another form (a remote pipe, a
+/// relative path) is an [`IpcError::Io`] error of kind `InvalidInput`.
+pub fn connect_crop(name: &str) -> Result<Stream, IpcError> {
+    Ok(Stream { inner: sys::connect_blocking_named(name)? })
+}
+
 /// Size of the buffer that one transport read fills: the size of the pipe's own buffer.
 const READ_LEN: usize = 64 * 1024;
 

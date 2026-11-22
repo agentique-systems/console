@@ -11,8 +11,8 @@ use common::{
     record, start_run,
 };
 use console_domain::ids::{DocumentId, RunId};
-use console_domain::output::{LogicalLine, OutputSource};
-use console_domain::run::RunStatus;
+use console_domain::output::{LogicalLine, OutputRemoval, OutputSource};
+use console_domain::run::{RunMarks, RunStatus};
 use console_domain::time::Timestamp;
 use console_store::{Budgets, Pruned, Store};
 
@@ -49,7 +49,8 @@ fn enforce(store: &mut Store, notebooks: &mut [&mut Notebook]) -> Vec<Pruned> {
             .iter_mut()
             .find(|nb| nb.surface.document == p.document)
             .expect("a document of the test");
-        let delta = nb.document.remove_output(p.source, p.first_line).unwrap();
+        let delta =
+            nb.document.remove_output_by(p.source, p.first_line, OutputRemoval::Retention).unwrap();
         txn.apply_delta(&delta).unwrap();
     }
     txn.commit().unwrap();
@@ -203,6 +204,64 @@ fn kept_output_is_removed_last() -> Result<()> {
     let mut txn = store.begin()?;
     assert!(txn.set_output_kept(OutputSource::Run(RunId::new()), true).is_err());
     drop(txn);
+    drop(store);
+    assert_counts_are_exact(&root);
+    Ok(())
+}
+
+/// Spec §3.4, §10.3 (client 2.3 "Run marks"): a pinned or bookmarked run is pruned last. Its
+/// marks are set on the finished run through the document's delta (the one change a finished
+/// run allows besides losing output), survive a reopen, and the removal reads back as done by
+/// retention; unmarking a run makes its output an ordinary candidate again.
+#[test]
+fn pinned_and_bookmarked_runs_are_pruned_last() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("store");
+    let mut store = Store::open(&root)?;
+    let mut nb = notebook(&mut store);
+    let runs: Vec<RunId> = (0..4).map(|i| finished_run(&mut store, &mut nb, i)).collect();
+    let document = nb.surface.document;
+    let marks = [
+        (runs[0], RunMarks { pinned: true, bookmarked: false }),
+        (runs[1], RunMarks { pinned: false, bookmarked: true }),
+    ];
+    let mut txn = store.begin()?;
+    for (run, mark) in marks {
+        let delta = nb.document.set_run_marks(run, mark)?.expect("a change");
+        txn.apply_delta(&delta)?;
+    }
+    txn.commit()?;
+    assert_eq!(store.document(document)?, nb.document, "the marks are stored");
+    let total = held(&store, document);
+    let full = kept_lines(&store, runs[0]).1;
+
+    // Room for about two runs: the two unmarked ones go although they are newer.
+    let budget = (total / 2 + 8192) * 16 / 15;
+    store.set_budgets(Budgets { surface: budget, total: u64::MAX });
+    enforce(&mut store, &mut [&mut nb]);
+    for run in &runs[..2] {
+        assert_eq!(kept_lines(&store, *run), (0, full), "a marked run is whole");
+    }
+    for run in &runs[2..] {
+        let (first, lines) = kept_lines(&store, *run);
+        assert_eq!(first, lines, "an unmarked run went first");
+    }
+    drop(store);
+    let mut store = Store::open(&root)?;
+    let stored = store.document(document)?;
+    assert_eq!(stored, nb.document, "marks and removal reasons survive a reopen");
+    assert_eq!(stored.run(runs[0]).unwrap().marks, marks[0].1);
+    assert_eq!(stored.run(runs[3]).unwrap().output.removed, Some(OutputRemoval::Retention));
+
+    // Unmarked, the oldest run is the first to go again.
+    let mut txn = store.begin()?;
+    let delta = nb.document.set_run_marks(runs[0], RunMarks::default())?.expect("a change");
+    txn.apply_delta(&delta)?;
+    txn.commit()?;
+    store.set_budgets(Budgets { surface: held(&store, document) - 1024, total: u64::MAX });
+    enforce(&mut store, &mut [&mut nb]);
+    assert!(kept_lines(&store, runs[0]).0 > 0, "the unmarked run lost lines");
+    assert_eq!(kept_lines(&store, runs[1]).0, 0, "the bookmarked run is whole");
     drop(store);
     assert_counts_are_exact(&root);
     Ok(())
@@ -432,8 +491,8 @@ fn a_store_from_before_the_budgets_counts_its_output_when_it_migrates() -> Resul
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("store");
     // A store with output, written by this build, then taken back to the version before the
-    // budgets: their columns, table, indexes, and triggers dropped, and the search index of the
-    // version after them (`output_search`).
+    // budgets: their columns, table, indexes, and triggers dropped, and what the versions after
+    // them added (`output_search`, `client_2_3`).
     let document;
     {
         let mut store = Store::open(&root)?;
@@ -446,6 +505,21 @@ fn a_store_from_before_the_budgets_counts_its_output_when_it_migrates() -> Resul
         let conn: Connection = connection(&root);
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DROP TRIGGER kernel_sessions_end_assets;
+             DROP TABLE blob_garbage;
+             DROP TABLE asset_uploads;
+             DROP TABLE assets;
+             DROP TABLE items;
+             DROP TABLE run_batch_runs;
+             DROP TABLE run_batches;
+             DROP TABLE workspace_settings;
+             DROP TABLE default_profile;
+             DROP INDEX profiles_by_detected;
+             ALTER TABLE profiles DROP COLUMN detected;
+             DROP TRIGGER output_streams_removed;
+             ALTER TABLE output_streams DROP COLUMN removed;
+             ALTER TABLE runs DROP COLUMN pinned;
+             ALTER TABLE runs DROP COLUMN bookmarked;
              DROP TABLE output_text;
              DROP TABLE output_search;
              DROP TABLE output_search_meta;
@@ -543,6 +617,19 @@ fn a_version_3_database_with_output_migrates_through_every_later_version() -> Re
         |row| row.get(0),
     )?;
     assert_eq!(documents, 2, "every stream knows its document");
+    // Version 7: the finished run has no marks and takes them, and nothing else; the output
+    // removed before has no recorded reason.
+    let marks: (i64, i64) =
+        conn.query_row("SELECT pinned, bookmarked FROM runs WHERE id = ?1", [run], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    assert_eq!(marks, (0, 0));
+    conn.execute("UPDATE runs SET pinned = 1, bookmarked = 1 WHERE id = ?1", [run])?;
+    let changed = conn.execute("UPDATE runs SET body = x'00' WHERE id = ?1", [run]);
+    assert!(changed.is_err(), "a finished run's body never changes");
+    let removed: Option<i64> =
+        conn.query_row("SELECT removed FROM output_streams WHERE id = 1", [], |row| row.get(0))?;
+    assert_eq!(removed, None);
     // The triggers count from here on.
     conn.execute("DELETE FROM output_chunks WHERE stream = 1 AND seq = 0", [])?;
     assert_eq!(counted(&conn), (500, 700, 1200, 1200));

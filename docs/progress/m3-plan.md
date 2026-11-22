@@ -58,7 +58,7 @@ The starting point is `lead-int6`: main plus M2-15 and M2-16, about to merge.
 - **Linux key events are thin.** They carry only GPUI's modifier booleans: no modifier side, physical key or shifted character (`console-ui/src/keys/native.rs`).
 - **fish does not run integrated.** `first_run::level_of` maps fish to Prompt level, but `console-kernel/src/bootstrap.rs` has no Prompt plan for fish on POSIX (`UnsupportedShell`). The Full kernel `scripts/kernel.fish` exists but was not adopted, because programs that fish starts inherit the kernel channel (K.md).
 - **The systemd path is untested.** `console-platform/src/spawn/unix.rs` already starts the daemon with `systemd-run --user --scope` and falls back to `setsid`. The builder's `runner` user has no systemd user manager, so that path has never run.
-- **Linux M-08 is unknown after M2-16.** The last measurement was 41–43 MB/s on c7g.4xlarge with stores in `/dev/shm` (run 20261121-183153-f081 at `42d8bad`). That commit does not contain M2-16's host changes; I checked: `cd1c433` is not an ancestor of it.
+- **Linux M-08 is unknown after M2-16.** The last measurement was 41–43 MB/s on c7g.4xlarge with stores in `/dev/shm` (run 20261121-183153-f081 at `4995e4a`). That commit does not contain M2-16's host changes; I checked: `fbf2a6c` is not an ancestor of it.
 - **Linux image gaps.** The image has zsh, fish, musl-tools, the musl targets and GPUI's build libraries. It has no nvim, python3, pwsh, display server, Mesa or AT-SPI. There is no linux-x64 image, although `remote run --os linux-x64` exists.
 
 ### WSL today
@@ -175,7 +175,7 @@ C-2.3 adds:
   - this matters most on arm64.
 - **Then Spike S:** 10,000 cells and 1,000,000 lines in one surface, and 20 surfaces × 100 MB, measuring M-06, M-08 and M-10 on both platforms.
 - **[added]** Day 0: the lead runs one Linux M-08 now (`xtask bench --os linux-arm64 --metric M-08`, about $0.3) to size the Linux gap.
-- **Day-0 result (lead, run 20261121-202401-c99a at b2f8fbb, c7g.4xlarge, scratch volume):** Linux end
+- **Day-0 result (lead, run 20261121-202401-c99a at ee62e7c, c7g.4xlarge, scratch volume):** Linux end
   to end **32.3 MB/s**. The pseudoterminal stage is the slowest (53.5 MB/s, against 169 on Windows),
   and the session host sends 221,698 messages of 1.3 KiB on average (Windows: ~8,800 of 31 KiB): it
   frames each small pty read alone. The engine alone runs at 87–101 MB/s and the store thread at
@@ -366,6 +366,8 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
     - Run all lists the three commands, then stops at the first failure.
   - Exporting and importing again keeps the cells.
   - The CLI works: `console runbook open|export` and `console daemon status`, from inside a kernel and from a plain terminal.
+  - **[added after M3-11's review, F10]** The CLI (`console show`, `runbook`, `daemon`) is a binary without GPUI on every platform, so that `console show` runs inside a WSL2 distribution without GPUI's shared libraries (§9.2); the Windows split of decision 10 follows the same line.
+  - **[added after M3-08's review, F3]** `console-client` starts the newest installed daemon build of its channel, ordered by (installed, name), never simply its own build's. Test: after `hand_over`, an older client reconnecting first still starts the newest build.
 
 - **M3-11.**
   - **Scenario J, headless:** `console show results.csv` attaches a table to the run that ran it. The fallback text is searchable and exportable.
@@ -409,6 +411,14 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
     - an Explorer drag gives `'C:\src\app\file.txt'` and `'/mnt/c/src/app/file.txt'`;
     - Ctrl+click opens `\\wsl.localhost\…`.
   - **Profiles:** detection on demand uses `wsl.exe --list --verbose` with a timeout and falls back to Lxss.
+  - **[added after M3-13's review, F5]** Fallback mode and its reason, and `Lost(WslStopped)`, reach the surface: host protocol `kernel_lost {reason}` and a fallback field in `kernel_hello` (a small contract addition before host 1.3 ships), the engine's `kernel_lost`, `KernelHello.wsl` filled from `Kernel::wsl_identity`. Until then a lost WSL kernel reads as `Ended(Unknown)`; no WSL profile is offered to users before this lands.
+  - **[added after M3-11's fix check]** CROP inside WSL: the agent's relayed connections go through `serve_submissions` (its 16-connection limit) and the spawn's `crop_token` and in-distribution endpoint are filled. CROP follow-ups, minor, in the same package:
+    - an upload's reservation can be evicted, or capped, once it has been idle well beyond its parts' pace (today a trickled 100 MB upload pins its room);
+    - the store's upload give-ups are reported to the book (no OK item with a missing asset);
+    - `fit_content` evicts only after the item is known to be added;
+    - resumed uploads get their idle time from the host's reconnection, not from load;
+    - numbers in exponent form do not grow in the canonical table (`1e15`);
+    - `read_json` memory is bounded for many small objects.
 
 - **M3-15.** Scenario K passes on the Windows and Linux desktops:
   - one surface shows in two windows, and input from both is serialized exactly once;

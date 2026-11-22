@@ -187,20 +187,34 @@ impl Fixture {
             last_input_seq: 0,
         };
         let permit = self.permit().await;
-        self.hub.host_connected(info.id, &status, console_protocol::host::CURRENT, permit);
+        self.hub.host_connected(info.id, &status, console_protocol::host::V1_2, permit);
         self.settle().await;
         self.told(info.id);
         info.id
     }
 
+    /// Carries out what the store thread hands back, until a read queued behind its work finds
+    /// nothing new: the condition is "the store is idle", not a quiet period, so a slow builder
+    /// only makes it wait longer (bounded by a generous deadline). It keeps the request channels
+    /// of the host tasks the hub starts meanwhile.
     async fn settle(&mut self) {
-        while let Ok(Some(done)) =
-            tokio::time::timeout(Duration::from_millis(300), self.reports.recv()).await
-        {
-            match done {
-                Done::Effects(effects) => self.hub.execute(effects),
-                Done::Pruned(_) => {}
-                Done::Failed(why) => panic!("the store failed: {why}"),
+        loop {
+            let barrier = self.store.read(|_| ());
+            tokio::time::timeout(Duration::from_secs(30), barrier)
+                .await
+                .expect("the store answers within the deadline")
+                .expect("the store thread runs");
+            let mut any = false;
+            while let Ok(done) = self.reports.try_recv() {
+                any = true;
+                match done {
+                    Done::Effects(effects) => self.hub.execute(effects),
+                    Done::Pruned(_) => {}
+                    Done::Failed(why) => panic!("the store failed: {why}"),
+                }
+            }
+            if !any {
+                break;
             }
         }
         while let Ok(order) = self.orders.try_recv() {
@@ -477,7 +491,7 @@ async fn the_setting_allows_or_denies_without_asking() {
     let mut a = fx.client(client::V2_2, true);
     fx.write("a");
     assert!(a.read_all(&mut fx.hub).is_empty());
-    assert_eq!(fx.told(kernel), [ClipboardVerdict::Deny]);
+    assert!(fx.told(kernel).is_empty(), "it heard deny when it connected");
     assert_eq!(decided(&fx.decide(&mut a, kernel, true)), ClipboardVerdict::Deny);
 }
 
@@ -517,4 +531,145 @@ async fn a_verdict_ends_with_its_kernel_session() {
     let asked: Vec<Message> =
         a.read_all(&mut fx.hub).into_iter().filter(|m| matches!(m, Message::Request(_))).collect();
     assert_eq!(asked, [fx.asking("b")], "the new kernel session asks again");
+}
+
+impl Fixture {
+    /// A request of `peer` with a place in the store's queue (and an operation ID when it is
+    /// mutating): its answer once what it planned is durable. Clipboard messages that came
+    /// meanwhile stay in the peer's inbox.
+    async fn call(&mut self, peer: &mut Peer, body: Request) -> Answer {
+        let request_id = self.next_request;
+        self.next_request += 1;
+        let operation_id = if client::is_mutating(&body) {
+            client::OperationId::new().to_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
+        let permit = self.permit().await;
+        assert_eq!(self.hub.handle(peer.conn, frame, Some(permit)), Next::Continue);
+        self.settle().await;
+        peer.take();
+        assert_eq!(peer.replies.len(), 1, "one answer: {:?}", peer.replies);
+        peer.replies.remove(0)
+    }
+}
+
+/// A workspace whose one view shows the fixture's surface, created by `peer`: the workspace
+/// as `create_view` left it (its revision went up) and the view.
+async fn showing_workspace(
+    fx: &mut Fixture,
+    peer: &mut Peer,
+) -> (common_pb::Workspace, common_pb::View) {
+    let create = Request::CreateWorkspace(pb::CreateWorkspace { name: "W".into(), roots: vec![] });
+    let Answer::Workspace(workspace) = fx.call(peer, create).await else { panic!("a workspace") };
+    let layout = console_domain::workspace::LayoutNode::single(
+        console_domain::workspace::Pane::new(fx.surface),
+    );
+    let view = Request::CreateView(pb::CreateView {
+        workspace: workspace.id.clone(),
+        name: "Main".into(),
+        layout: Some((&layout).into()),
+    });
+    let Answer::View(view) = fx.call(peer, view).await else { panic!("a view") };
+    (common_pb::Workspace { revision: workspace.revision + 1, ..workspace }, view)
+}
+
+/// `set_workspace_settings` of `workspace` at `expected_revision`.
+fn settings(
+    workspace: &common_pb::Workspace,
+    expected_revision: u64,
+    policy: ClipboardPolicy,
+) -> Request {
+    Request::SetWorkspaceSettings(pb::SetWorkspaceSettings {
+        workspace: workspace.id.clone(),
+        expected_revision,
+        clipboard: console_protocol::common::convert::clipboard_policy_to_wire(policy),
+    })
+}
+
+/// Client 2.3 "Workspace settings" ("Settle on a setting change"): a setting of the workspace
+/// that shows the surface decides an open question as an answer would. After Allow the newest
+/// of the question's write and the write held behind it goes to the writer under the setting
+/// (the longest-connected client that shows the surface) before the settlement, every asked
+/// client closes its prompt, and the host hears allow; Deny is told at once and nothing is
+/// written after it. When the view closes the surface is shown in no workspace: the daemon's
+/// own setting (Ask) applies, a verdict that came from a setting is undecided again, and the
+/// next write asks. Reopened, the workspace's Deny settles that question; when the workspace is
+/// deleted, the daemon's own setting applies again.
+#[tokio::test]
+async fn a_workspace_setting_settles_an_open_question_and_layout_changes_apply_it() {
+    let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
+    let kernel = fx.kernel;
+    let mut a = fx.client(client::V2_3, true);
+    let mut b = fx.client(client::V2_3, true);
+    let (workspace, view) = showing_workspace(&mut fx, &mut a).await;
+    fx.write("one");
+    assert_eq!(a.read_all(&mut fx.hub), [fx.asking("one")]);
+    assert_eq!(b.read_all(&mut fx.hub), [fx.asking("one")]);
+    fx.write("two");
+    let answer = fx.call(&mut b, settings(&workspace, 0, ClipboardPolicy::Allow)).await;
+    assert!(matches!(answer, Answer::WorkspaceSettings(_)), "{answer:?}");
+    assert_eq!(
+        a.read_all(&mut fx.hub),
+        [fx.allowed("two"), fx.settled(ClipboardVerdict::Allow)],
+        "the newest write first, to the writer"
+    );
+    assert_eq!(b.read_all(&mut fx.hub), [fx.settled(ClipboardVerdict::Allow)]);
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Allow]);
+
+    fx.call(&mut b, settings(&workspace, 1, ClipboardPolicy::Deny)).await;
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Deny]);
+    fx.write("three");
+    assert!(a.read_all(&mut fx.hub).is_empty(), "denied");
+
+    let close = Request::CloseView(pb::CloseView {
+        view: view.id.clone(),
+        expected_revision: view.revision,
+        end_kernels: Vec::new(),
+    });
+    let Answer::View(closed) = fx.call(&mut a, close).await else { panic!("the closed view") };
+    assert_eq!(closed.revision, view.revision + 1);
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Undecided], "the daemon's own setting");
+    fx.write("four");
+    assert_eq!(a.read_all(&mut fx.hub), [fx.asking("four")], "the next write asks");
+    assert_eq!(b.read_all(&mut fx.hub), [fx.asking("four")]);
+
+    let reopen = Request::ReopenView(pb::ReopenView {
+        view: view.id.clone(),
+        expected_revision: closed.revision,
+    });
+    assert!(matches!(fx.call(&mut a, reopen).await, Answer::View(_)));
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Deny], "shown again: the workspace's Deny");
+    assert_eq!(a.read_all(&mut fx.hub), [fx.settled(ClipboardVerdict::Deny)]);
+    assert_eq!(b.read_all(&mut fx.hub), [fx.settled(ClipboardVerdict::Deny)]);
+
+    let delete = Request::DeleteWorkspace(pb::DeleteWorkspace {
+        workspace: workspace.id.clone(),
+        expected_revision: workspace.revision,
+        end_kernels: Vec::new(),
+    });
+    assert_eq!(fx.call(&mut a, delete).await, Answer::Done(pb::Done {}));
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Undecided], "shown nowhere again");
+}
+
+/// A host told Deny when it connected drops every write, so no write makes a clipboard state
+/// for its session; a loosened setting still reaches it (the daemon keeps a state from the
+/// connection on).
+#[tokio::test]
+async fn a_host_told_deny_at_its_connection_hears_a_loosened_setting() {
+    let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
+    let kernel = fx.kernel;
+    let mut a = fx.client(client::V2_3, true);
+    let (workspace, _) = showing_workspace(&mut fx, &mut a).await;
+    fx.call(&mut a, settings(&workspace, 0, ClipboardPolicy::Deny)).await;
+    assert!(fx.told(kernel).is_empty(), "no state yet: nothing to settle");
+    // The host (re)connects: it hears Deny.
+    assert_eq!(fx.hub.clipboard_host_verdict(kernel), ClipboardVerdict::Deny);
+    fx.call(&mut a, settings(&workspace, 1, ClipboardPolicy::Ask)).await;
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Undecided], "the next write may ask");
+    fx.call(&mut a, settings(&workspace, 2, ClipboardPolicy::Allow)).await;
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Allow]);
+    fx.write("x");
+    assert_eq!(a.read_all(&mut fx.hub), [fx.allowed("x")]);
 }

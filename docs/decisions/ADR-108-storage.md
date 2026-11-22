@@ -1,6 +1,6 @@
 # ADR-108: SQLite (WAL) for metadata; append-only chunk files for output; content-addressed assets
 
-Status: Recorded 2026-11-18 (D-08, spec §19.1), from the store skeleton (M0-08, merged 1112ac1,
+Status: Recorded 2026-11-18 (D-08, spec §19.1), from the store skeleton (M0-08, merged 2fb8f55,
 2026-11-16). A dedicated Linux run of the store is **pending** (the records disagree, see
 Validation); Spike S (scale) runs in M3.
 Spec: §2.2, §3.6, §10.1–§10.5, §13.4, §15.1 (storage tests), §19.2 Spike S
@@ -80,7 +80,7 @@ Windows only so far (the Windows PC, debug builds; M0-08 report and STATUS):
   commit) → fixed → APPROVE_WITH_FOLLOWUPS → round 2 (Windows publish through one handle).
 
 **Linux (records disagree).** The M0-08 report and STATUS's M0-08 row say the Linux run is
-pending. STATUS's "Gates on main" table says the first Linux arm64 run (commit `22ac9fe`,
+pending. STATUS's "Gates on main" table says the first Linux arm64 run (commit `8cb2672`,
 2026-11-16, listed as "after M0-02, M0-03, M0-08") found `console-store` clean, with no test
 count. Treat Linux as **not separately verified** until a run names `console-store` and its
 counts; `console-store` for `x86_64-unknown-linux-gnu` passes `check` (Spike H, run

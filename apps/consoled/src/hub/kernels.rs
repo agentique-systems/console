@@ -16,7 +16,7 @@ use crate::notebook::{Effect, HostFailure, HostRequest, Now, Plan};
 use crate::storage::Permit;
 
 impl Hub {
-    fn plan_with(
+    pub(super) fn plan_with(
         &mut self,
         permit: Permit,
         plan: impl FnOnce(&mut crate::notebook::Notebook, Now) -> Plan,

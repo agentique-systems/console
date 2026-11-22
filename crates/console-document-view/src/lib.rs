@@ -23,6 +23,8 @@
 //!   mode.
 //! - [`collapsed_lines`] decides the head and tail shown for output beyond 2,000 lines (spec
 //!   §3.4).
+//! - [`diff_lines`] compares two runs' outputs line by line within stated bounds, and
+//!   [`side_by_side`] pairs their lines for a side-by-side view (spec §3.6 "Compare runs").
 //!
 //! # Units
 //!
@@ -32,6 +34,7 @@
 
 mod cache;
 mod collapse;
+mod diff;
 mod height_index;
 mod model;
 mod ranges;
@@ -41,6 +44,7 @@ mod viewport;
 
 pub use cache::{DEFAULT_LINE_CACHE_BYTES, LineCache, LineKey, line_cost};
 pub use collapse::collapsed_lines;
+pub use diff::{Diff, DiffLimits, DiffOp, SideBySideRow, diff_lines, side_by_side};
 pub use height_index::{
     CellEstimate, CellInfo, Cells, DEFAULT_FANOUT, HeightIndex, HeightIndexError, Hit,
     InvariantViolation, LayoutKey,

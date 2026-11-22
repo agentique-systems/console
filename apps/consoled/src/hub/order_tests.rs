@@ -81,16 +81,28 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Carries out what the store thread hands back until it is quiet, and keeps the request
-    /// channels of the host tasks the hub starts meanwhile.
+    /// Carries out what the store thread hands back, until a read queued behind its work finds
+    /// nothing new: the condition is "the store is idle", not a quiet period, so a slow builder
+    /// only makes it wait longer (bounded by a generous deadline). It keeps the request channels
+    /// of the host tasks the hub starts meanwhile.
     async fn settle(&mut self) {
-        while let Ok(Some(done)) =
-            tokio::time::timeout(Duration::from_millis(300), self.reports.recv()).await
-        {
-            match done {
-                Done::Effects(effects) => self.hub.execute(effects),
-                Done::Pruned(_) => {}
-                Done::Failed(why) => panic!("the store failed: {why}"),
+        loop {
+            let barrier = self.store.read(|_| ());
+            tokio::time::timeout(Duration::from_secs(30), barrier)
+                .await
+                .expect("the store answers within the deadline")
+                .expect("the store thread runs");
+            let mut any = false;
+            while let Ok(done) = self.reports.try_recv() {
+                any = true;
+                match done {
+                    Done::Effects(effects) => self.hub.execute(effects),
+                    Done::Pruned(_) => {}
+                    Done::Failed(why) => panic!("the store failed: {why}"),
+                }
+            }
+            if !any {
+                break;
             }
         }
         while let Ok(order) = self.orders.try_recv() {
@@ -166,11 +178,11 @@ async fn input_waits_only_behind_its_own_sessions_queued_requests() {
             last_input_seq: 0,
         };
         let permit = fx.permit().await;
-        fx.hub.host_connected(kernel, &status, console_protocol::host::CURRENT, permit);
+        fx.hub.host_connected(kernel, &status, console_protocol::host::V1_2, permit);
     }
     fx.settle().await;
     let (k, other) = (kernels[0], kernels[1]);
-    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None };
+    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None };
     let permit = fx.permit().await;
     fx.hub.host_event(k, 1, hello, 0, permit);
     fx.settle().await;

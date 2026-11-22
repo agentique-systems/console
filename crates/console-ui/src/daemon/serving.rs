@@ -40,9 +40,10 @@ use console_client::{
     Answer, Client, ClientError, ClientEvent, DisconnectReason, EventReceiver, PASTE_RETRY_PAUSES,
     Request, StreamMessage, Subscription,
 };
-use console_domain::ids::{DocumentId, RunId};
+use console_domain::document::NewCell;
+use console_domain::ids::{CellId, DocumentId, RunId};
 use console_domain::input::InputEvent;
-use console_protocol::client::{SnapshotAssembler, pb};
+use console_protocol::client::{Reply, SnapshotAssembler, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::{ErrorCode, WireId, pb as common_pb};
 
@@ -320,6 +321,75 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
             .interrupt_run(document, run)
             .err()
             .and_then(|error| failed(RequestKind::Document, error)),
+        DaemonRequest::InsertCell { document, after, content } => {
+            let content = match content {
+                NewCell::Command(text) => pb::insert_cell::Content::Command(text),
+                NewCell::Markdown(text) => pb::insert_cell::Content::Markdown(text),
+            };
+            let insert = pb::InsertCell {
+                document: document.to_wire(),
+                after: after.map(WireId::to_wire).unwrap_or_default(),
+                content: Some(content),
+            };
+            client
+                .request(Request::InsertCell(insert))
+                .err()
+                .and_then(|error| failed(RequestKind::Document, error))
+        }
+        DaemonRequest::EditCell { document, cell, revision, text } => {
+            edit_cell(client, document, cell, revision, text)
+                .err()
+                .and_then(|error| failed(RequestKind::Document, error))
+        }
+        DaemonRequest::EditAndRun { document, cell, revision, text } => {
+            let edited = edit_cell(client, document, cell, revision, text);
+            let ran = edited.and_then(|revision| {
+                let run = pb::RunCell {
+                    document: document.to_wire(),
+                    cell: cell.to_wire(),
+                    expected_revision: revision,
+                };
+                client.request(Request::RunCell(run))
+            });
+            ran.err().and_then(|error| failed(RequestKind::Document, error))
+        }
+        DaemonRequest::MoveCell { document, cell, after } => {
+            let moved = pb::MoveCell {
+                document: document.to_wire(),
+                cell: cell.to_wire(),
+                after: after.map(WireId::to_wire).unwrap_or_default(),
+            };
+            client
+                .request(Request::MoveCell(moved))
+                .err()
+                .and_then(|error| failed(RequestKind::Document, error))
+        }
+        DaemonRequest::DeleteCell { document, cell, revision } => {
+            let delete = pb::DeleteCell {
+                document: document.to_wire(),
+                cell: cell.to_wire(),
+                expected_revision: revision,
+            };
+            client
+                .request(Request::DeleteCell(delete))
+                .err()
+                .and_then(|error| failed(RequestKind::Document, error))
+        }
+        DaemonRequest::CancelRun { document, run } => {
+            let cancel = pb::CancelRun { document: document.to_wire(), run: run.to_wire() };
+            client
+                .request(Request::CancelRun(cancel))
+                .err()
+                .and_then(|error| failed(RequestKind::Document, error))
+        }
+        DaemonRequest::ClearRunOutput(run) => {
+            let clear =
+                pb::ClearOutput { scope: Some(pb::clear_output::Scope::Run(run.to_wire())) };
+            client
+                .request(Request::ClearOutput(clear))
+                .err()
+                .and_then(|error| failed(RequestKind::Document, error))
+        }
         DaemonRequest::Submit { document, text } => client
             .submit_command(document, &text)
             .err()
@@ -376,6 +446,26 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
             }
             Err(error) => failed(RequestKind::Search(id), error),
         },
+    }
+}
+
+/// Edits a cell at `revision` (`edit_cell`); the cell's revision after the edit.
+fn edit_cell(
+    client: &Client,
+    document: DocumentId,
+    cell: CellId,
+    revision: u64,
+    text: String,
+) -> Result<u64, ClientError> {
+    let edit = pb::EditCell {
+        document: document.to_wire(),
+        cell: cell.to_wire(),
+        expected_revision: revision,
+        text,
+    };
+    match client.request(Request::EditCell(edit))? {
+        Answer::Cell(cell) => Ok(cell.revision),
+        _ => Err(ClientError::UnexpectedReply { expected: Reply::Cell }),
     }
 }
 
@@ -471,9 +561,11 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
         }
         StreamMessage::Delta(delta) => Translated::Event(Box::new(DaemonEvent::Delta(delta))),
         StreamMessage::Screen(update) => Translated::Event(Box::new(DaemonEvent::Screen(update))),
-        StreamMessage::KernelSession(info) => {
-            Translated::Event(Box::new(DaemonEvent::Kernel(*info)))
+        StreamMessage::KernelSession(change) => {
+            Translated::Event(Box::new(DaemonEvent::Kernel(change.info)))
         }
+        // Client protocol 2.3 messages the window does not subscribe to yet.
+        StreamMessage::KernelSessionRemoved(_) | StreamMessage::Workbench(_) => Translated::Nothing,
         StreamMessage::Unsubscribed(ended) => match ended.subscription {
             // Fell behind or deleted: the window subscribes again, resuming (M1-07).
             Subscription::Document(document) => {
@@ -484,6 +576,7 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
             Subscription::KernelSessions => {
                 Translated::End("the daemon ended the kernel status subscription".to_owned())
             }
+            Subscription::Workbench => Translated::Nothing,
         },
         // OSC 52 writes (spec §12.2): the window writes them or asks (`crate::clipboard`).
         StreamMessage::Clipboard(request) => {

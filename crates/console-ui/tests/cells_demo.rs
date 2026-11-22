@@ -81,9 +81,15 @@ fn demo_models() -> Vec<CommandHeaderModel> {
                 ended_at: (status != RunStatus::Running).then_some(Timestamp(start + 12_000)),
                 cwd_before: None,
                 cwd_after: None,
-                output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 30, first_line: 0 },
+                output: OutputSize {
+                    lines: 40,
+                    bytes: 400,
+                    longest_line_cells: 30,
+                    ..OutputSize::default()
+                },
                 interactive: false,
                 type_ahead_discarded: 0,
+                marks: Default::default(),
             }),
             earlier_runs: 0,
             exec_env: ExecEnv::Host,

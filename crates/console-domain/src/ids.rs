@@ -140,6 +140,12 @@ id_type!(
     /// Identifies a profile: a named, reusable launch spec (spec §2.1 "Profile", §2.5).
     ProfileId
 );
+id_type!(
+    /// Identifies a typed output item: a table, image, or text a producer attached to a run or
+    /// an `Output` cell through CROP (spec §2.3, §9.1). Chosen by the session host that relays
+    /// it, so a resent item is recognised.
+    ItemId
+);
 
 #[cfg(test)]
 mod tests {

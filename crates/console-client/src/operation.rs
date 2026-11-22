@@ -208,7 +208,7 @@ mod tests {
     use super::*;
 
     fn stop() -> Request {
-        Request::StopDaemon(pb::StopDaemon { force: false })
+        Request::StopDaemon(pb::StopDaemon { force: false, hand_over: false })
     }
 
     #[test]

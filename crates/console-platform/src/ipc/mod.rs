@@ -38,6 +38,10 @@
 //! * [`blocking`] — the same client side without Tokio types, for the GUI and the CLI.
 //! * [`HostEndpoint`], [`Listener::bind_host`], [`connect_host`] — the private endpoint of a
 //!   session host (spec §6.3), with the same access control and peer check.
+//! * [`CropEndpoint`], [`Listener::bind_crop`], [`blocking::connect_crop`] — a kernel session's
+//!   CROP endpoint (spec §9.1, ADR-115): served by its session host under a fresh random name,
+//!   with the same access control and peer check; producers connect by the native name the
+//!   session's environment gives them.
 
 use std::fmt;
 use std::io;
@@ -192,6 +196,12 @@ impl<'a> From<&'a HostEndpoint> for Label<'a> {
     }
 }
 
+impl<'a> From<&'a CropEndpoint> for Label<'a> {
+    fn from(endpoint: &'a CropEndpoint) -> Self {
+        Label(&endpoint.label)
+    }
+}
+
 /// The private endpoint of the session host that serves one kernel session (spec §6.3: "one
 /// private local endpoint for its daemon"): a named pipe with a user-only DACL and first-instance
 /// creation on Windows, a socket in the user's `0700` runtime directory elsewhere, with the peer
@@ -238,6 +248,43 @@ impl fmt::Display for HostEndpoint {
     }
 }
 
+/// A kernel session's CROP endpoint (spec §9.1; ADR-115): served by its session host, with the
+/// access control, first-instance creation, and peer check of every Console endpoint (spec
+/// §7.1). Its name is `crop-<32 hex digits>` of 16 random bytes the caller draws fresh for each
+/// session. The name is not a secret (any process can list `\\.\pipe\`, and the user's own
+/// processes the `0700` directory); the session's token is the guard.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CropEndpoint {
+    label: String,
+}
+
+impl CropEndpoint {
+    /// The endpoint named after `random`, 16 bytes from the operating system's cryptographic
+    /// random source.
+    #[must_use]
+    pub fn from_random(random: [u8; 16]) -> Self {
+        let mut label = String::with_capacity(37);
+        label.push_str("crop-");
+        for byte in random {
+            // Writing to a `String` cannot fail.
+            let _ = fmt::Write::write_fmt(&mut label, format_args!("{byte:02x}"));
+        }
+        Self { label }
+    }
+
+    /// The name, `crop-<hex>`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.label
+    }
+}
+
+impl fmt::Display for CropEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 /// The native endpoint name for `channel` and the current user, for diagnostics: the pipe
 /// name on Windows, the socket path on Linux and macOS (spec §6.5 transport table).
 ///
@@ -250,6 +297,12 @@ pub fn endpoint_name(channel: &Channel) -> Result<String, IpcError> {
 
 /// The native name of a session host's endpoint, for diagnostics (see [`endpoint_name`]).
 pub fn host_endpoint_name(endpoint: &HostEndpoint) -> Result<String, IpcError> {
+    sys::endpoint_name(endpoint)
+}
+
+/// The native name of a CROP endpoint: what a kernel session's `CONSOLE_CROP_ENDPOINT` holds
+/// (spec §9.1), for [`blocking::connect_crop`].
+pub fn crop_endpoint_name(endpoint: &CropEndpoint) -> Result<String, IpcError> {
     sys::endpoint_name(endpoint)
 }
 
@@ -295,6 +348,17 @@ impl Listener {
     ///
     /// Must be called inside a Tokio runtime with I/O enabled.
     pub fn bind_host(endpoint: &HostEndpoint) -> Result<Listener, IpcError> {
+        tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+        let expected = sys::Identity::current()?;
+        Ok(Listener { inner: sys::Listener::bind(endpoint, expected)? })
+    }
+
+    /// Creates a kernel session's CROP endpoint (spec §9.1, ADR-115), with the same access
+    /// control, first-instance creation, and peer check as [`Listener::bind`]. Returns
+    /// [`IpcError::AddrInUse`] when the name is taken.
+    ///
+    /// Must be called inside a Tokio runtime with I/O enabled.
+    pub fn bind_crop(endpoint: &CropEndpoint) -> Result<Listener, IpcError> {
         tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         let expected = sys::Identity::current()?;
         Ok(Listener { inner: sys::Listener::bind(endpoint, expected)? })
@@ -494,6 +558,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got, Some((ping.clone(), ping.encoded_len() as u64)));
+    }
+
+    #[tokio::test]
+    async fn a_crop_endpoint_is_random_first_instance_and_reachable_by_its_name() {
+        use std::io::{Read as _, Write as _};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let endpoint = CropEndpoint::from_random([0xab; 16]);
+        assert_eq!(endpoint.as_str(), format!("crop-{}", "ab".repeat(16)));
+        let endpoint = CropEndpoint::from_random(KernelSessionId::new().to_bytes());
+        let name = crop_endpoint_name(&endpoint).unwrap();
+        assert!(name.contains(endpoint.as_str()));
+        assert!(matches!(blocking::connect_crop(&name), Err(IpcError::NotRunning)));
+        let mut listener = Listener::bind_crop(&endpoint).unwrap();
+        assert!(matches!(Listener::bind_crop(&endpoint), Err(IpcError::AddrInUse)));
+        let client = std::thread::spawn(move || {
+            let mut stream = blocking::connect_crop(&name).unwrap();
+            stream.write_all(b"ping").unwrap();
+            let mut answer = [0u8; 4];
+            stream.read_exact(&mut answer).unwrap();
+            answer
+        });
+        let mut server =
+            timeout(Duration::from_secs(20), listener.accept()).await.unwrap().unwrap();
+        assert_eq!(server.peer_pid(), Some(std::process::id()));
+        let mut ping = [0u8; 4];
+        server.read_exact(&mut ping).await.unwrap();
+        server.write_all(b"pong").await.unwrap();
+        assert_eq!(&ping, b"ping");
+        let answer = tokio::task::spawn_blocking(move || client.join().unwrap()).await.unwrap();
+        assert_eq!(&answer, b"pong");
+    }
+
+    #[test]
+    fn a_crop_name_that_is_no_local_endpoint_is_refused() {
+        for name in ["", "relative/socket", r"\\server\pipe\x", "//server/pipe/x"] {
+            assert!(blocking::connect_crop(name).is_err(), "{name:?}");
+        }
     }
 
     #[test]

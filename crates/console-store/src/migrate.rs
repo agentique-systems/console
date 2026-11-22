@@ -50,6 +50,12 @@ pub struct Migration {
 /// * v6 — the search index of output (`schema_v6.sql`, spec §3.8, §10.5, F-019): one row per
 ///   published batch of lines, removed with its chunk, and a full-text index of their folded
 ///   text; output stored before it is indexed afterwards, a few chunks at a time.
+/// * v7 — client protocol 2.3 state (`schema_v7.sql`): run marks outside the run's body (a
+///   finished run's one change), why output was removed, run batches, workspace settings, and
+///   the default profile.
+/// * v8 — typed output items and their assets (`schema_v8.sql`, spec §9.1, §10.1): items with
+///   their descriptor and content, assets recorded once complete with their content-addressed
+///   blob, and the blobs an asset's removal may leave unreferenced.
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") },
     Migration { version: 2, name: "history_and_operations", sql: include_str!("schema_v2.sql") },
@@ -57,6 +63,8 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 4, name: "surface_deletions", sql: include_str!("schema_v4.sql") },
     Migration { version: 5, name: "output_budgets", sql: include_str!("schema_v5.sql") },
     Migration { version: 6, name: "output_search", sql: include_str!("schema_v6.sql") },
+    Migration { version: 7, name: "client_2_3", sql: include_str!("schema_v7.sql") },
+    Migration { version: 8, name: "output_items", sql: include_str!("schema_v8.sql") },
 ];
 
 /// What [`migrate`] did.

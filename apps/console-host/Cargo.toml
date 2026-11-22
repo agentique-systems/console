@@ -18,6 +18,7 @@ profile = []
 
 [dependencies]
 clap.workspace = true
+console-crop.workspace = true
 console-domain.workspace = true
 console-kernel.workspace = true
 console-platform.workspace = true
@@ -25,6 +26,9 @@ console-protocol.workspace = true
 console-pty.workspace = true
 console-session.workspace = true
 console-terminal.workspace = true
+# The CROP endpoint's name and token (spec §9.1, ADR-115).
+getrandom.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
@@ -41,6 +45,7 @@ consoled.workspace = true
 # the one crate whose test helpers may hold OS-specific code (spec §13.1 rule 3).
 console-integration-tests = { path = "../../integration-tests" }
 # Checks the pinned PowerShell for Linux that the Full-level tests fetch on a builder.
+serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
@@ -59,6 +64,11 @@ harness = false
 # Prompt-level kernels through the real binary: cmd.exe and Git Bash (Windows).
 [[test]]
 name = "prompt"
+harness = false
+
+# The CROP endpoint against the real binary (spec §9.1, ADR-115).
+[[test]]
+name = "crop"
 harness = false
 
 # Spike H load and measurement tests (EC2 only).

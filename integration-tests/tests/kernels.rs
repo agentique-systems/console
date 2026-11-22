@@ -455,7 +455,7 @@ fn durable_operation() -> anyhow::Result<()> {
         // Carried out again, it would be refused: its expected revision is stale now.
         let again = ask(harness, rename)?;
         ensure!(again == first, "{again:?} after {first:?}");
-        let other = Request::StopDaemon(pb::StopDaemon { force: false });
+        let other = Request::StopDaemon(pb::StopDaemon { force: false, hand_over: false });
         match ask(harness, other)? {
             Answer::Error(error) => {
                 let error = console_protocol::common::RemoteError::from(error);

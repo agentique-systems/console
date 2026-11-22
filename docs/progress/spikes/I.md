@@ -28,15 +28,15 @@ xtask remote run --os windows --gpui --desktop --wp M0-22 -- run -p console-ui -
 
 | Run | Commit | GPUI | Cases |
 |---|---|---|---|
-| 20261118-174839-69c4 | 68ccc94 | as pinned | all 22 |
-| 20261118-174911-3f06 | bd8208f | patched | keys, layouts, IMEs, reconversion |
-| 20261118-180420-53cf | 354b947 | patched | all 22 + 4 Notepad reference cases |
-| 20261118-181212-6728 | e2da09e | patched | emoji panel, its two variants, Notepad reference |
+| 20261118-174839-69c4 | 8ba2e0d | as pinned | all 22 |
+| 20261118-174911-3f06 | 023288a | patched | keys, layouts, IMEs, reconversion |
+| 20261118-180420-53cf | bc74b25 | patched | all 22 + 4 Notepad reference cases |
+| 20261118-181212-6728 | 95f3660 | patched | emoji panel, its two variants, Notepad reference |
 
 Evidence of each run: `target/remote/<run>/` (job log, `criterion/spike-i/results.json`, app logs
 `*-log.json`, screenshots `*-png.json`, the job's own desktop screenshots).
 
-Gates at e2da09e (EC2): Windows `clippy -p console-ui --all-targets -- -D warnings` passes;
+Gates at 95f3660 (EC2): Windows `clippy -p console-ui --all-targets -- -D warnings` passes;
 Linux arm64 `clippy -p console-ui --example text_input --lib -- -D warnings` passes
 (`--all-targets` fails on main's `tests/blocks_demo.rs:44`, not this WP's file);
 `cargo fmt --all --check` passes. The spike has no tests of its own: it is a measurement, and its

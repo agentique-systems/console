@@ -23,7 +23,7 @@ fn layout(width_cols: u32) -> Layout {
 }
 
 fn size(lines: u64, longest: u64) -> OutputSize {
-    OutputSize { lines, bytes: lines * 10, longest_line_cells: longest, first_line: 0 }
+    OutputSize { lines, bytes: lines * 10, longest_line_cells: longest, ..OutputSize::default() }
 }
 
 fn seg(text: &str) -> LogicalLine {
@@ -770,4 +770,80 @@ fn settings_of_deleted_cells_are_dropped() {
     world.push(&deleted);
     assert!(!world.view.is_output_hidden(cell));
     assert_eq!(world.view.extra_rows(cell), 0);
+}
+
+// ---- run history and rows of the chrome (spec §3.6, §3.7) --------------------------------------
+
+/// Spec §3.6: an earlier run of a cell is shown in its place, with its own output fetched like
+/// any other; `None` shows the latest run again.
+#[test]
+fn a_cell_shows_an_earlier_run_in_place_of_its_latest() {
+    let mut world = World::standard();
+    let (cell, first) = world.command();
+    world.grow(first, 3, 5);
+    world.finish(first);
+    // Run again: a second run of the same cell, with one line.
+    let second = RunId::new();
+    let revision = world.daemon.cell(cell).unwrap().revision;
+    let kernel = world.daemon.run(first).unwrap().kernel_session;
+    let queued = world.daemon.run_cell(cell, revision, second, kernel, RunOrigin::User).unwrap();
+    world.push(&queued);
+    let started = world.daemon.start_run(second, 2, Timestamp(2), None, true, 0).unwrap();
+    world.push(&started);
+    world.grow(second, 1, 5);
+    world.finish(second);
+    assert_eq!(world.height(cell).0, 15 + ROW);
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), false);
+    let frame = world.view.frame(viewport, 0).unwrap();
+    let asked: Vec<OutputSource> = frame.fetch.iter().map(|fetch| fetch.source).collect();
+    assert_eq!(asked, [source(second)]);
+
+    world.view.set_shown_run(cell, Some(first));
+    assert_eq!(world.view.shown_run(cell), Some(first));
+    assert_eq!(world.height(cell).0, 15 + 3 * ROW);
+    let frame = world.view.frame(viewport, 0).unwrap();
+    let asked: Vec<OutputSource> = frame.fetch.iter().map(|fetch| fetch.source).collect();
+    assert_eq!(asked, [source(first)]);
+    world.view.receive_lines(source(first), 0, numbered(0..3));
+    let rows = world.view.output_rows(cell, 0..3);
+    assert!(
+        matches!(&rows[0], OutputRow::Text { line, .. } if line.text() == "line 0"),
+        "{rows:?}"
+    );
+
+    world.view.set_shown_run(cell, None);
+    assert_eq!(world.view.shown_run(cell), None);
+    assert_eq!(world.height(cell).0, 15 + ROW);
+    // A run that is not the cell's is not shown.
+    world.view.set_shown_run(cell, Some(RunId::new()));
+    assert_eq!(world.view.shown_run(cell), None);
+    assert_eq!(world.height(cell).0, 15 + ROW);
+}
+
+/// Rows a pane draws in a cell's chrome (its runs, rendered Markdown) are counted above the
+/// output, in command and Markdown cells alike.
+#[test]
+fn header_rows_are_counted_with_the_chrome() {
+    let mut world = World::standard();
+    let (cell, run) = world.command();
+    world.grow(run, 2, 5);
+    assert_eq!(world.height(cell).0, 15 + 2 * ROW);
+    world.view.set_header_rows(cell, 3);
+    assert_eq!(world.view.header_rows(cell), 3);
+    assert_eq!(world.height(cell).0, 15 + 3 * ROW + 2 * ROW);
+    world.view.set_header_rows(cell, 0);
+    assert_eq!(world.height(cell).0, 15 + 2 * ROW);
+
+    let note = CellId::new();
+    let inserted =
+        world.daemon.insert_cell(note, None, NewCell::Markdown("# a\nb".into())).unwrap();
+    world.push(&inserted);
+    assert_eq!(world.height(note).0, CHROME + 2 * ROW);
+    world.view.set_header_rows(note, 4);
+    assert_eq!(world.height(note).0, CHROME + 6 * ROW);
+    // Deleting the cell forgets them.
+    let revision = world.daemon.cell(note).unwrap().revision;
+    let deleted = world.daemon.delete_cell(note, revision).unwrap();
+    world.push(&deleted);
+    assert_eq!(world.view.header_rows(note), 0);
 }

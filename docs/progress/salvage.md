@@ -1,6 +1,6 @@
 # Salvage audit: v1.2 code against spec v2.0 (WP M0-01)
 
-Base: `main` at `305063f` (2026-11-15). Read-only audit; nothing was built. Spec citations are
+Base: `main` at `51f00ef` (2026-11-15). Read-only audit; nothing was built. Spec citations are
 v2.0 sections. Line counts are from `wc -l` on tracked files; "src" means everything outside
 `tests/`, `benches/`, `examples/` and `*_tests.rs` (so inline `#[cfg(test)]` modules count as
 src). Test counts are `#[test]`/`#[gpui::test]`/`#[tokio::test]` attributes plus `proptest!`

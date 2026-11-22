@@ -44,7 +44,7 @@ use console_protocol::client::{
     self, CLIENT_SUPPORTED, OperationId, OperationKey, Reply as ReplyKind, SequencedId, StreamId,
     expected_reply, pb, reply_kind,
 };
-use console_protocol::common::handshake::{DaemonInstanceId, check_ack, hello};
+use console_protocol::common::handshake::{DaemonBuild, DaemonInstanceId, check_ack, hello};
 use console_protocol::common::{ErrorCode, RemoteError, codec};
 use console_protocol::{Channel, ProtocolVersion};
 
@@ -107,6 +107,11 @@ pub struct DaemonInfo {
     pub instance: DaemonInstanceId,
     /// The capabilities it announced.
     pub capabilities: Vec<String>,
+    /// The build it runs from (client protocol 2.3; spec §6.8): `None` for a daemon that runs
+    /// from no build directory, or one of an earlier minor. A GUI whose own build is newer
+    /// (installed later) offers *Keep it running* ([`Client::hand_over_daemon`]) or *Restart the
+    /// engine*.
+    pub build: Option<DaemonBuild>,
 }
 
 /// Why a connection ended.
@@ -670,6 +675,7 @@ impl Client {
             channel: accepted.channel,
             instance: accepted.instance,
             capabilities: accepted.capabilities,
+            build: accepted.build,
         };
         tracing::debug!(
             channel = %daemon.channel,
@@ -829,7 +835,22 @@ impl Client {
     /// the kernel sessions that end with it (spec §3.10: never without an explicit choice).
     /// On success the connection ends shortly afterwards.
     pub fn stop_daemon(&self, force: bool) -> Result<pb::DaemonStopping, ClientError> {
-        match self.request(Request::StopDaemon(pb::StopDaemon { force }))? {
+        let request = pb::StopDaemon { force, hand_over: false };
+        match self.request(Request::StopDaemon(request))? {
+            Answer::DaemonStopping(stopping) => Ok(stopping),
+            _ => Err(ClientError::UnexpectedReply { expected: ReplyKind::DaemonStopping }),
+        }
+    }
+
+    /// Asks the daemon to hand its kernel sessions over and exit (client protocol 2.3; spec §6.8
+    /// *Keep it running*): it ends no kernel, makes what it acknowledged durable, and exits; its
+    /// session hosts keep their kernels and wait for the next daemon, which the caller starts
+    /// (the newer build) and which reconnects to them. Never `BUSY` for live kernels.
+    /// `UNSUPPORTED` without sending on a connection of 2.2 or earlier (a daemon of 2.2 would read
+    /// it as a plain stop).
+    pub fn hand_over_daemon(&self) -> Result<pb::DaemonStopping, ClientError> {
+        let request = client::stop_daemon_request(false, true).map_err(ClientError::Malformed)?;
+        match self.request(Request::StopDaemon(request))? {
             Answer::DaemonStopping(stopping) => Ok(stopping),
             _ => Err(ClientError::UnexpectedReply { expected: ReplyKind::DaemonStopping }),
         }

@@ -840,9 +840,13 @@ impl StandIn {
                 Subscription::Screen(run) => {
                     self.watched.remove(&run);
                 }
-                Subscription::Document(_) | Subscription::KernelSessions => {}
+                Subscription::Document(_)
+                | Subscription::KernelSessions
+                | Subscription::Workbench => {}
             },
             StreamMessage::KernelSession(_)
+            | StreamMessage::KernelSessionRemoved(_)
+            | StreamMessage::Workbench(_)
             | StreamMessage::Clipboard(_)
             | StreamMessage::ClipboardSettled(_) => {}
         }

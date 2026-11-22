@@ -37,7 +37,7 @@ bootstrap to work under the platform's default security settings and under Micro
 | Shell | Level | Evidence |
 |---|---|---|
 | PowerShell 7.5, Windows PowerShell 5.1 on Windows | **Full** (pinned ConPTY) | 33 contract tests each, 66 of 66 pass on Windows 10 22H2 (this PC, Defender on, no 4104 or threat events), round 5 |
-| bash 5.2, zsh 5.9 on Linux arm64 | **Full** | 270 of 270 pass (EC2, run `20261116-202400-1928` at `47bdab0`, includes console-pty); zsh has no `complete` (recorded gap) |
+| bash 5.2, zsh 5.9 on Linux arm64 | **Full** | 270 of 270 pass (EC2, run `20261116-202400-1928` at `20e6b65`, includes console-pty); zsh has no `complete` (recorded gap) |
 | pwsh 7.6.9 on Linux arm64 | **Full** with a profile-program gap (lead, round 5) | same run |
 | Git Bash and any MSYS2 or Cygwin shell on Windows | **Prompt** | MSYS2 bash cannot open inherited handles (descriptors 0–2 only; "Bad file descriptor"), and its only IPC is named pipes |
 | fish 3.7 on Linux arm64 | **Not adopted at Full; Prompt** (lead, round 5) | children of runs inherit the channel (below) |
@@ -199,12 +199,12 @@ history, background output, multi-line, secrets, wrong-token marker, programs ca
 channel, code page, optional requests, incomplete and empty text.
 
 - **Windows 10 22H2, pinned ConPTY, PowerShell 7.5 and 5.1** (this PC, test profile, no release build; elevated test
-  processes, Defender on, `RemoteSigned`): 66 of 66 at `242cff2`, 2026-11-16, 20:55–20:56;
+  processes, Defender on, `RemoteSigned`): 66 of 66 at `bfb1f03`, 2026-11-16, 20:55–20:56;
   `Get-MpThreatDetection` empty over ten hours; about 150 PowerShell sessions with the kernel
   across rounds, no detection. Channel hygiene: after `exit`, while a child the shell started
   runs, the host's pipe from the shell ends within 12–16 µs and writing fails; both tests fail
   with the rebind off.
-- **Linux arm64 (EC2), test profile:** bash, zsh, fish, pwsh: 270 of 270 at `47bdab0`, 2026-11-16, with
+- **Linux arm64 (EC2), test profile:** bash, zsh, fish, pwsh: 270 of 270 at `20e6b65`, 2026-11-16, with
   starship, oh-my-zsh, bash-preexec 0.7.0, heavy `.bashrc` with `set -u` (hello after 197 ms).
 - **Windows Server 2025 (EC2), in-box ConPTY:** 21 of 66 PowerShell tests fail (above); not a
   kernel defect.

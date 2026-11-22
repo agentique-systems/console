@@ -163,6 +163,7 @@ fn cases() -> Vec<(&'static str, Encode, Decode)> {
                         bytes: 200_000,
                         longest_line_cells: 100,
                         first_line: 0,
+                        removed: None,
                     }
                     .into(),
                 ),

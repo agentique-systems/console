@@ -21,8 +21,8 @@
 //! Values of environment variables can be secrets. Nothing here logs a value, and the `Debug`
 //! output of [`EnvBlock`] and [`LoginEnv`] shows names and counts only.
 //!
-//! WSL2 environments and `WSLENV`, setting the CROP variables of a session, and the console
-//! code page are handled by other crates.
+//! WSL2 environments and `WSLENV`, setting the CROP variables of a session (its session host
+//! does), and the console code page are handled by other crates.
 
 mod block;
 #[cfg(any(not(windows), test))]
@@ -57,10 +57,11 @@ pub const INTERNAL_PREFIX: &str = "CONSOLE_INTERNAL_";
 /// this list.
 pub const INTERNAL_VARIABLES: &[&str] = &["CONSOLE_LOG", "CONSOLE_LOG_LEVEL"];
 
-/// Prefix of the CROP endpoint variables (spec §8.2: `CONSOLE_CROP_SOCKET`,
-/// `CONSOLE_CROP_TOKEN`). They are public, but each session gets its own from the daemon: a
-/// value found in the login environment belongs to whatever session the daemon was started
-/// from, so [`session_environment`] removes it.
+/// Prefix of the CROP endpoint variables (spec §9.1: `CONSOLE_CROP_ENDPOINT`,
+/// `CONSOLE_CROP_TOKEN`). They are public, but each kernel session gets its own from its session
+/// host, which serves the endpoint and holds the token (ADR-115): a value found in the login
+/// environment belongs to whatever session the daemon was started from, so
+/// [`session_environment`] removes it, and the host sets the session's own afterwards.
 pub const CROP_PREFIX: &str = "CONSOLE_CROP_";
 
 /// Default upper bound for a login-shell capture *(tunable)*.

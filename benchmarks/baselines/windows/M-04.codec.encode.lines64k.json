@@ -86,7 +86,7 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "f2c7b2a37021aa5422cced82715e93d4260f646f",
+    "git_commit": "e8a379f46ddd7ac5cc0bf0996fe56e693610f36c",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 1,

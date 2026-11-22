@@ -6,7 +6,7 @@ Scenarios H, L, M, O, R pass; a realistic workflow (API server, tests, shell, no
 restart and daemon restart without losing a process.*
 
 Every result below names its run. Run IDs are `xtask remote run` IDs; the commit is the worktree
-`HEAD` the run was built from: main's `dc2c29f` plus this package's commits, which touch only
+`HEAD` the run was built from: main's `cf821c7` plus this package's commits, which touch only
 `apps/console/tests/**`, one dev-dependency (`console-domain` in `apps/console/Cargo.toml`,
 `Cargo.lock`), screenshots and docs. Product code is exactly main's. Windows builders are EC2
 m6i/c6i-class (Windows Server 2025, 8 vCPU); desktop builders have a basic display adapter
@@ -70,19 +70,19 @@ loop's finished cell was not scrolled to its end (shot `w-w7-loop-done` shows ti
 
 Runs: 20261121-111624-1866 (first full pass of the process checks; its one failing check was the
 window-text check described above, replaced), 20261121-112938-a2e8 (all three desktop tests in
-one run: W 43/44, the same single check), **20261121-114545-37c6 (final, at `5d7fb61`: 1 test,
+one run: W 43/44, the same single check), **20261121-114545-37c6 (final, at `10f2197`: 1 test,
 0 failed checks, 454 s)**.
 
 ## P0 checklist (spec §16, Windows)
 
 "Pass" means the named test or run passed on Windows at a commit after the last product change
-(non-GUI crates are unchanged since `f6cb5cd`: the lead's gates `windows ci 2727/2727`
+(non-GUI crates are unchanged since `8121cb3`: the lead's gates `windows ci 2727/2727`
 (20261120-220928-6a89) and `linux-arm64 ci 2519/2519` (20261120-215925-8ea1); GUI crates were
 last changed by M2-04 and gated `windows ci --gui 522/522` (20261121-100957-fdc8),
 `linux-arm64 ci --gui 517/517` (20261121-102625-c8c3)). "Run 1" is windows
-`direct-nextest` of `console-integration-tests`, `console-host`, `consoled` at `dc2c29f`:
+`direct-nextest` of `console-integration-tests`, `console-host`, `consoled` at `cf821c7`:
 **358/358, 0 failed** (20261121-103646-1aee). "Run 6" is windows 20261121-122512-9e6b (22/22 with
-output shown). "Desktop 4" is 20261121-112938-a2e8 at `b587b69`: notebook window A, C, D, E, F
+output shown). "Desktop 4" is 20261121-112938-a2e8 at `30ff568`: notebook window A, C, D, E, F
 **31/31 checks**; workbench S, C, R, M, C2, L, P, K **94/94 checks**.
 
 | ID | Requirement | Evidence on Windows | Result |
@@ -114,7 +114,7 @@ output shown). "Desktop 4" is 20261121-112938-a2e8 at `b587b69`: notebook window
 
 ## Scenario H — huge output
 
-Headless flood, Windows c7i.2xlarge reference builder, `bench` profile, run 20261121-151300-ea10 at `c0df6a0` (M2-14 merged): passes the test's functional assertions (12,500,001 lines, oldest 7,265,296 removed while it ran, 476 MB of chunk files kept under the 500 MB surface budget).
+Headless flood, Windows c7i.2xlarge reference builder, `bench` profile, run 20261121-151300-ea10 at `cad7870` (M2-14 merged): passes the test's functional assertions (12,500,001 lines, oldest 7,265,296 removed while it ran, 476 MB of chunk files kept under the 500 MB surface budget).
 
 | Item | Result |
 |---|---|
@@ -125,7 +125,7 @@ Headless flood, Windows c7i.2xlarge reference builder, `bench` profile, run 2026
 
 No slow-flush distortion in this run (chunk files durable 4.9 ms per commit), so no rerun.
 
-Window part, desktop run 20261121-152535-cd58 at `c0df6a0` (`the_flood_on_a_desktop`, 1000 MB, m6i.2xlarge desktop, software rendering). 6 checks failed; each stands on its own:
+Window part, desktop run 20261121-152535-cd58 at `cad7870` (`the_flood_on_a_desktop`, 1000 MB, m6i.2xlarge desktop, software rendering). 6 checks failed; each stands on its own:
 
 | Item | Result |
 |---|---|
@@ -154,7 +154,7 @@ frame every 16.7 ms whose fetches go one at a time to a request thread, as `cons
 `fetch-only` and `screens-only` split it; `unread` subscribes and never reads.
 
 Linux arm64 reference builder (c7g.4xlarge, exclusive, `bench`), the phases' stores in
-`/dev/shm` so that no disk stalls them, run **20261121-183153-f081** (at `42d8bad`): every phase
+`/dev/shm` so that no disk stalls them, run **20261121-183153-f081** (at `4995e4a`): every phase
 finished its 12,500,001 lines without a stall, and the test's check passed (a client costs at
 most 10 % of the median headless rate, 41.6 MB/s):
 
@@ -199,7 +199,7 @@ the "hidden lines" row at the top after Ctrl+Home; following again after Ctrl+En
 followed output whose lines wrap shows its last line (`console-document-view`: 200 lines of three
 rows each), the cause of Scenario W's `w-w7-loop-done`.
 
-**The window part, run again by the lead** (desktop 20261121-200143-8a3c at `c0b3215` = main +
+**The window part, run again by the lead** (desktop 20261121-200143-8a3c at `7b8d95f` = main +
 M2-15 + M2-16, `bench` profile, m6i.2xlarge desktop with the Basic Render Driver; the command:
 `xtask remote run --os windows --desktop --direct-nextest --prepare "build --profile bench -p
 consoled -p console-host" -- nextest run --cargo-profile bench --config-file
@@ -218,17 +218,17 @@ the_flood_on_a_desktop`):
 | Find: the line near the end | **ok**: "1 of 1" 0.6 s after typing |
 | … and the cell shows the line | FAIL: in a pane 290 px wide the find bar wraps its query a character per line and grows to ~200 px; the match is counted but its line is not in view (M2-15b) |
 
-**After M2-15b, every check passes** (desktop 20261121-222449-34a3 at `65626aa` = the above plus
+**After M2-15b, every check passes** (desktop 20261121-222449-34a3 at `7646ad8` = the above plus
 M2-15b's find fixes and its narrow-pane find bar; the first builder was lost to a spot
 interruption and the run continued on a second): typing during the flood p95 111.6 ms against
 62.5 ms idle (ratio 1.79); daemon 15 → 89 MiB, window 53 → 93 MiB; the finished cell shows its
 end; Ctrl+Home shows "earlier output removed" above the head (first kept line 7,202,603) and,
 below the head, "5,297,298 lines hidden, show all lines"; Ctrl+End; find "1 of 1:
 needle-near-the-end 00012499900" 0.6 s after typing, and the cell shows that line. Gates at
-`65626aa`: Linux `xtask ci` 2,554/2,554 (20261121-222449-1ac2), Windows `--gpui xtask ci --gui`
+`7646ad8`: Linux `xtask ci` 2,554/2,554 (20261121-222449-1ac2), Windows `--gpui xtask ci --gui`
 528/528 (20261121-223138-67d6).
 
-Gates at `9979cc3`: Linux `xtask ci` 2,535/2,535 (20261121-183822-efdd); Linux `--gpui xtask ci
+Gates at `54edeed`: Linux `xtask ci` 2,535/2,535 (20261121-183822-efdd); Linux `--gpui xtask ci
 --gui` fmt, hygiene, clippy, nextest 520/520 (20261121-184428-a15c; its cross checks fail as on
 every Linux GUI gate, the image lacks the other platforms' libraries); Windows `xtask ci`
 2,743/2,743 (20261121-184944-5709); Windows `--gpui xtask ci --gui` 525/525, passed
@@ -238,8 +238,8 @@ every Linux GUI gate, the image lacks the other platforms' libraries); Windows `
 
 | Metric | Target | Measured | Status |
 |---|---|---|---|
-| M-05 submit → run started, p95 (PowerShell 7 / Windows PowerShell 5.1 / Git Bash) | ≤ 15 ms | 5.3–6.6 ms end to end (M1-11 numbers 5.71 / 5.79 / 5.24 ms, baselines re-saved from one commit after M2 phase 2, `docs/progress/bench.md`) | Met. The kernel-level `M-05.pwsh` was re-measured (p95 0.40 ms, gate passed against its baseline, run 20261121-125655-2247, built from the lead's checkout `73af240`, which has the same non-GUI code); the end-to-end numbers are not re-measured at this commit |
-| M-03 key → echo in a live cell (Python prompt), p95 | ≤ 20 ms at 60 Hz | p50 46.9 / **p95 63.0** / max 78.5 ms, n = 100 (desktop 20261121-123336-8d18, `bench` profile, at `664dd81`); M-02 in the input editor 46.9 / 63.9 / 78.4 ms | **Inconclusive, as in M1.** Identical to M1-11's 46.9 / 62.5 ms: the number is the basic display adapter's frame floor (≈ 47 ms, steps of ≈ 16 ms; Windows reports 1 Hz), not Console's. The workbench (sidebar, panes) did not move it. A real answer needs a GPU instance (the question for the human, M1 plan decision 5) or an in-process frame-presented timestamp |
+| M-05 submit → run started, p95 (PowerShell 7 / Windows PowerShell 5.1 / Git Bash) | ≤ 15 ms | 5.3–6.6 ms end to end (M1-11 numbers 5.71 / 5.79 / 5.24 ms, baselines re-saved from one commit after M2 phase 2, `docs/progress/bench.md`) | Met. The kernel-level `M-05.pwsh` was re-measured (p95 0.40 ms, gate passed against its baseline, run 20261121-125655-2247, built from the lead's checkout `d331bae`, which has the same non-GUI code); the end-to-end numbers are not re-measured at this commit |
+| M-03 key → echo in a live cell (Python prompt), p95 | ≤ 20 ms at 60 Hz | p50 46.9 / **p95 63.0** / max 78.5 ms, n = 100 (desktop 20261121-123336-8d18, `bench` profile, at `95d49fa`); M-02 in the input editor 46.9 / 63.9 / 78.4 ms | **Inconclusive, as in M1.** Identical to M1-11's 46.9 / 62.5 ms: the number is the basic display adapter's frame floor (≈ 47 ms, steps of ≈ 16 ms; Windows reports 1 Hz), not Console's. The workbench (sidebar, panes) did not move it. A real answer needs a GPU instance (the question for the human, M1 plan decision 5) or an in-process frame-presented timestamp |
 | M-08 output flood | ≥ 50 MB/s; typing elsewhere within M-03 x 2 | **Median 47.6 MB/s** (43.7 / 52.2 / 47.6, scratch volume, exclusive c7i.2xlarge); headless live cell p95 ≤ 1.21 ms during the flood (met); in the window typing p95 111.6 ms against 62.5 ms idle, ratio 1.79 (met, 34a3) | Rate ~5 % short in the median, at the target on a typical builder; margin carried to M3 (performance package, Spike S). Linux: 32.3 MB/s (pty reader) |
 
 ## What M2 gives the human

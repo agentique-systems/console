@@ -85,6 +85,87 @@ impl EnvPath {
         }
         Ok(())
     }
+
+    /// Checks that a valid path ([`EnvPath::validate`]) is absolute, as every path a
+    /// translation takes must be (spec §13.4; client.md "Paths and links"): on the host
+    /// drive-absolute (`C:\…`, `C:/…`), a UNC or device path (`\\server\…`), or POSIX-absolute
+    /// (`/…`); in a WSL2 distribution `/…`. A relative path (`notes.md`, `..\x`, `C:x`, `\x`) or
+    /// an option-like one (`-u`) is [`PathError::NotAbsolute`], so the agent is never handed one.
+    pub fn check_absolute(&self) -> Result<(), PathError> {
+        self.validate()?;
+        match self {
+            EnvPath::Host(path) => match host_form(path.to_str().unwrap_or_default()) {
+                HostForm::Relative => Err(PathError::NotAbsolute),
+                HostForm::Drive | HostForm::Posix | HostForm::Network => Ok(()),
+            },
+            // `validate` checks that a WSL path starts with `/`.
+            EnvPath::Wsl { .. } => Ok(()),
+        }
+    }
+
+    /// Checks that this is a file of this machine that the host opens on the user's click, after
+    /// percent-decoding (spec §12.2 "Links": `file` links of local kernels open without
+    /// confirmation; §13.4). It must be a valid absolute host path ([`EnvPath::check_absolute`])
+    /// that is drive-absolute (`C:\…`, `C:/…`) or POSIX-absolute (`/…`), never a network or device
+    /// path: none that starts with two separators, of either kind or mixed (`\\server\…`,
+    /// `//server/…`, `\/server`, `/\server`, `\\?\UNC\…`, `\\.\…`, `\\?\…`), which Windows would
+    /// open over the network (an SMB connection, NTLM credentials) or as a device. The one
+    /// exception is `\\wsl.localhost\<distro>\…` and `\\wsl$\<distro>\…` for `own_distro`, the WSL2
+    /// distribution of the kernel that printed the link, with no `..` component.
+    /// [`PathError::NotLocal`] otherwise; a WSL path is never one the host opens.
+    pub fn check_local_file(&self, own_distro: Option<&str>) -> Result<(), PathError> {
+        self.check_absolute()?;
+        let EnvPath::Host(path) = self else { return Err(PathError::NotLocal) };
+        let text = path.to_str().unwrap_or_default();
+        match host_form(text) {
+            HostForm::Drive | HostForm::Posix => Ok(()),
+            HostForm::Network if own_distro.is_some_and(|own| is_own_distro_path(text, own)) => {
+                Ok(())
+            }
+            HostForm::Network => Err(PathError::NotLocal),
+            HostForm::Relative => Err(PathError::NotAbsolute),
+        }
+    }
+}
+
+/// How a host path is anchored ([`EnvPath::check_absolute`], [`EnvPath::check_local_file`]). The
+/// rules hold for every host, so the daemon, a client, and a session host of any platform agree.
+enum HostForm {
+    /// `X:\…` or `X:/…`.
+    Drive,
+    /// Two separators first, of either kind: a UNC or device path (`\\server\…`, `//server/…`,
+    /// `\\?\…`, `\\.\…`, mixed `\/…`).
+    Network,
+    /// One `/` first: POSIX-absolute (on Windows, the current drive's root).
+    Posix,
+    /// Anything else: relative to something (`a`, `..\a`, `C:a`, `\a`, `-u`).
+    Relative,
+}
+
+fn host_form(text: &str) -> HostForm {
+    let separator = |b: u8| b == b'/' || b == b'\\';
+    match text.as_bytes() {
+        [a, b, ..] if separator(*a) && separator(*b) => HostForm::Network,
+        [b'/', ..] => HostForm::Posix,
+        [drive, b':', slash, ..] if drive.is_ascii_alphabetic() && separator(*slash) => {
+            HostForm::Drive
+        }
+        _ => HostForm::Relative,
+    }
+}
+
+/// Whether `text` is `\\wsl.localhost\<own>` or `\\wsl$\<own>`, alone or followed by `\` and a
+/// path without a `..` component: a file of the kernel's own WSL2 distribution as the host
+/// opens it (spec §13.4). Names compare without regard to ASCII case, as Windows compares them.
+fn is_own_distro_path(text: &str, own: &str) -> bool {
+    let Some(rest) = text.strip_prefix("\\\\") else { return false };
+    let mut parts = rest.split('\\');
+    let server = parts.next().unwrap_or_default();
+    let distro = parts.next().unwrap_or_default();
+    let wsl = server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$");
+    wsl && is_valid_distro_name(own)
+        && distro.eq_ignore_ascii_case(own)
+        && !rest.split(['\\', '/']).any(|part| part == "..")
 }
 
 impl ExecEnv {
@@ -121,9 +202,14 @@ pub enum PathError {
     /// The path contains a control character.
     #[error("path contains a control character")]
     ControlCharacter,
-    /// A WSL path is not absolute.
-    #[error("WSL path is not absolute")]
+    /// The path is not absolute where it must be ([`EnvPath::check_absolute`]); a WSL path
+    /// always must.
+    #[error("path is not absolute")]
     NotAbsolute,
+    /// The path is not a file of this machine that the host may open: a network or device path,
+    /// or a path of a distribution ([`EnvPath::check_local_file`]).
+    #[error("not a local file: a network, device, or foreign path")]
+    NotLocal,
     /// The WSL distribution name is not one WSL accepts.
     #[error("invalid WSL distribution name")]
     BadDistro,
@@ -203,5 +289,87 @@ mod tests {
         }
         assert!(!is_valid_distro_name(&"d".repeat(MAX_DISTRO_NAME_BYTES + 1)));
         assert_eq!(ExecEnv::Host.validate(), Ok(()));
+    }
+
+    fn host(text: &str) -> EnvPath {
+        EnvPath::Host(PathBuf::from(text))
+    }
+
+    #[test]
+    fn a_translation_takes_only_absolute_paths() {
+        // Client.md "Paths and links": the agent is never handed a relative or option-like path.
+        for absolute in [r"C:\src\app", "C:/src", r"\\server\share\x", "/home/u", "/"] {
+            assert_eq!(host(absolute).check_absolute(), Ok(()), "{absolute:?}");
+        }
+        for relative in ["notes.md", r"..\x", "C:x", r"\x", "-u", "--", "C:"] {
+            assert_eq!(
+                host(relative).check_absolute(),
+                Err(PathError::NotAbsolute),
+                "{relative:?}"
+            );
+        }
+        assert_eq!(host("").check_absolute(), Err(PathError::Empty));
+        let wsl = EnvPath::Wsl { distro: "Ubuntu".into(), path: "/mnt/c".into() };
+        assert_eq!(wsl.check_absolute(), Ok(()));
+        let option = EnvPath::Wsl { distro: "Ubuntu".into(), path: "-u".into() };
+        assert_eq!(option.check_absolute(), Err(PathError::NotAbsolute));
+    }
+
+    #[test]
+    fn a_link_never_opens_a_network_or_device_path() {
+        // Spec §12.2 "Links": a click on `file:////evil/share/doc.pdf` or
+        // `file:///%5C%5Cevil%5Cshare%5Cdoc.pdf` must not connect to `\\evil` (the paths below are
+        // what those URIs decode to, with and without the leading slash of a drive path).
+        for local in [r"C:\Users\dev\notes.md", "C:/Users/dev/notes.md", "/home/dev/notes.md", "/"]
+        {
+            assert_eq!(host(local).check_local_file(None), Ok(()), "{local:?}");
+            assert_eq!(host(local).check_local_file(Some("Ubuntu")), Ok(()), "{local:?}");
+        }
+        for network in [
+            r"\\evil\share\doc.pdf",
+            "//evil/share/doc.pdf",
+            r"/\\evil\share\doc.pdf",
+            r"\/evil/share",
+            r"/\evil\share",
+            r"\\?\UNC\evil\share\doc.pdf",
+            r"//?/UNC/evil/share",
+            r"\\.\pipe\x",
+            r"\\.\C:\x",
+            r"\\?\C:\x",
+            r"\\localhost\C$\x",
+            "///evil/share",
+        ] {
+            assert_eq!(
+                host(network).check_local_file(None),
+                Err(PathError::NotLocal),
+                "{network:?}"
+            );
+            assert_eq!(
+                host(network).check_local_file(Some("Ubuntu")),
+                Err(PathError::NotLocal),
+                "{network:?}"
+            );
+        }
+        for relative in [r"\??\UNC\evil\share", "evil", r"C:evil"] {
+            assert_eq!(host(relative).check_local_file(None), Err(PathError::NotAbsolute));
+        }
+        // The kernel's own distribution, and only it.
+        let own = r"\\wsl.localhost\Ubuntu\home\dev\notes.md";
+        assert_eq!(host(own).check_local_file(Some("Ubuntu")), Ok(()));
+        assert_eq!(host(r"\\WSL$\ubuntu\home").check_local_file(Some("Ubuntu")), Ok(()));
+        assert_eq!(host(r"\\wsl.localhost\Ubuntu").check_local_file(Some("Ubuntu")), Ok(()));
+        for foreign in [
+            (own, None),
+            (own, Some("Debian")),
+            (r"\\wsl.localhost\Ubuntu-2\x", Some("Ubuntu")),
+            (r"\\wsl.localhost\Ubuntu\..\..\evil\share", Some("Ubuntu")),
+            (r"\\wsl.localhost\Ubuntu/../../evil/share", Some("Ubuntu")),
+            ("//wsl.localhost/Ubuntu/home", Some("Ubuntu")),
+            (r"\\wsl.localhost.evil\Ubuntu\x", Some("Ubuntu")),
+        ] {
+            assert_eq!(host(foreign.0).check_local_file(foreign.1), Err(PathError::NotLocal));
+        }
+        let inside = EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home".into() };
+        assert_eq!(inside.check_local_file(Some("Ubuntu")), Err(PathError::NotLocal));
     }
 }

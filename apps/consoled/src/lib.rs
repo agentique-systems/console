@@ -59,10 +59,12 @@
 //!   escaped and bounded by [`logging::sanitized`] (at most [`logging::MAX_LOGGED_CHARS`]
 //!   characters).
 //! * `--clipboard` — what becomes of a program's OSC 52 clipboard write (spec §12.2), for every
-//!   workspace until a request for workspace settings exists: `ask` (the default, and what a
+//!   workspace whose settings are the defaults (client 2.3 `set_workspace_settings` changes a
+//!   workspace's) and every surface no workspace shows: `ask` (the default, and what a
 //!   daemon started on demand by a client always uses) asks the user once per kernel session
 //!   in a GUI that shows the surface, and only the GUI that allowed it writes; `deny` drops
-//!   every write. There is no `allow`. A setting other than `ask` is logged at `warn`. The
+//!   every write, whatever any workspace's setting says (a floor). There is no `allow`. A
+//!   setting other than `ask` is logged at `warn`. The
 //!   daemon itself never touches the clipboard; clipboard reads are always denied
 //!   ([`hub::clipboard`]).
 //!
@@ -182,6 +184,9 @@ pub mod log_message {
     pub const IDLE_EXIT: &str = "no client and no kernel session: exiting idle";
     /// Logged at `info` when the daemon has stopped serving and is about to exit with 0.
     pub const STOPPED: &str = "daemon stopped";
+    /// Logged at `info` at start when the store holds unfinished uploads of CROP assets of live
+    /// kernel sessions (`resumed=`), which go on from where they were durable.
+    pub const UPLOADS_RESUMED: &str = "unfinished asset uploads go on where they were durable";
     /// Logged at `warn` by a daemon that exits with [`ENDPOINT_IN_USE`].
     ///
     /// [`ENDPOINT_IN_USE`]: super::exit_code::ENDPOINT_IN_USE
@@ -456,6 +461,10 @@ fn serve_channel(
     let store = Store::open(&store_root(&dirs.data)).context("cannot open the store")?;
     let (notebook, live) =
         Notebook::load(&store, Tunables::default()).context("cannot load the store")?;
+    let resumed = store.resumed_uploads().len();
+    if resumed > 0 {
+        tracing::info!(resumed, "{}", log_message::UPLOADS_RESUMED);
+    }
     let operations = store
         .operations(hub::durable::load_since(notebook::Now::current().wall))
         .context("cannot load the operations of the daemon before")?;
@@ -496,6 +505,11 @@ fn serve_channel(
         let core = Core::new(notebook, store, context, orders).with_clipboard_policy(cli.clipboard);
         let (mut hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
         hub.load_operations(operations);
+        // Named in `HelloAck` and `daemon_status` (client 2.3, spec §6.8).
+        hub.set_daemon_build(build.as_ref().and_then(|held| {
+            let build = held.build();
+            console_protocol::common::handshake::daemon_build(build.name(), build.installed())
+        }));
         let hub = Arc::new(Mutex::new(hub));
         tokio::spawn(executor::run(Arc::clone(&hub), reports, ordered));
         tracing::info!(

@@ -16,7 +16,7 @@ fn seq(stream: StreamId, counter: u64) -> OperationKey {
 }
 
 fn stop(force: bool) -> Request {
-    Request::StopDaemon(pb::StopDaemon { force })
+    Request::StopDaemon(pb::StopDaemon { force, hand_over: false })
 }
 
 fn stopping() -> Answer {

@@ -59,7 +59,7 @@ in the image) and, where a brief says so (Windows 10's in-box ConPTY, Defender o
 configuration, quick compile checks), locally through the build slot. Linux arm64 runs on EC2.
 Compile checks (`check --target x86_64-unknown-linux-gnu`, `--target aarch64-apple-darwin`) run
 for every crate that does not prevent it. Every merge batch runs clippy and nextest on Linux
-(STATUS rule since adca946).
+(STATUS rule since e0b225b).
 
 ## Consequences
 
@@ -78,17 +78,17 @@ Gates recorded in `docs/progress/STATUS.md` (commits and dates from `git log`; d
 
 | Commit (date) | Where | Result |
 |---|---|---|
-| ac7d784 (2026-11-15) | Windows 10, local slot | fmt ok; hygiene 0 violations; clippy `-D warnings` ok on six crates; nextest 1148 of 1148 |
-| 22ac9fe (2026-11-16) | Linux arm64 EC2, first Linux run ever | nextest default members 2,444 of 2,511; 67 failed, all in v1 code being rewritten, `console-platform` (9, group-writable test roots, fixed in M0-11) and retired crates; domain, protocol, store, terminal, xtask clean |
-| 18fab42 (2026-11-16) | Linux arm64 EC2 | 2,140 of 2,143; failing only retiring `console-shell` (2) and deferred `console-wsl` (1) |
-| 65371cd (2026-11-17) | Linux arm64 EC2 | 2,074 of 2,075; only deferred `console-wsl` |
-| 466697e (after Spike V, date as in STATUS) | Linux arm64 and Windows EC2 | clippy clean; `console-terminal` 230 of 230 each |
-| adca946 (2026-11-18) | Linux arm64 EC2 | clippy `--all-targets -D warnings` clean on all default members |
+| a2a60d1 (2026-11-15) | Windows 10, local slot | fmt ok; hygiene 0 violations; clippy `-D warnings` ok on six crates; nextest 1148 of 1148 |
+| 8cb2672 (2026-11-16) | Linux arm64 EC2, first Linux run ever | nextest default members 2,444 of 2,511; 67 failed, all in v1 code being rewritten, `console-platform` (9, group-writable test roots, fixed in M0-11) and retired crates; domain, protocol, store, terminal, xtask clean |
+| 04439f2 (2026-11-16) | Linux arm64 EC2 | 2,140 of 2,143; failing only retiring `console-shell` (2) and deferred `console-wsl` (1) |
+| 1ca5cd6 (2026-11-17) | Linux arm64 EC2 | 2,074 of 2,075; only deferred `console-wsl` |
+| 369b521 (after Spike V, date as in STATUS) | Linux arm64 and Windows EC2 | clippy clean; `console-terminal` 230 of 230 each |
+| e0b225b (2026-11-18) | Linux arm64 EC2 | clippy `--all-targets -D warnings` clean on all default members |
 | Spike H runs (2026-11-17) | Linux arm64 EC2; Windows EC2 | Linux 825 of 825; Windows 859 of 862 (2 known `procenv_windows` failures from batch logons; 1 flaky `consoled` idle test) |
 
 The `console-platform` Linux failures were caused by group-writable test roots on the builder
 (umask 002), not by `/tmp`; tests use `0700` roots, no check was weakened, and a real second-user
-peer test (root run) was added: Linux 444 of 444 (M0-11, merged fec5b56). On Windows EC2, two
+peer test (root run) was added: Linux 444 of 444 (M0-11, merged 34ef5e3). On Windows EC2, two
 `procenv` tests fail under batch logons (no `USERPROFILE` in `HKCU\\Volatile Environment`): a
 pre-existing follow-up.
 

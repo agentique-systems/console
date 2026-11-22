@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use console_domain::ids::CellId;
 use gpui::{
-    App, Bounds, Div, ElementId, GlobalElementId, InspectorElementId, LayoutId, Pixels, Position,
-    Role, SharedString, Stateful, Style, Task, Window, div, prelude::*,
+    App, Bounds, Div, ElementId, FocusHandle, GlobalElementId, InspectorElementId, LayoutId,
+    Pixels, Position, Role, SharedString, Stateful, Style, Task, Window, div, prelude::*,
 };
 
 use super::model::{
@@ -87,7 +87,29 @@ pub fn command_header_from<F>(
 where
     F: Fn(CellId, CellAction, &mut Window, &mut App) + 'static,
 {
-    CommandHeader { cell, content, theme: theme.clone(), on_action: Rc::new(on_action) }
+    CommandHeader {
+        cell,
+        content,
+        theme: theme.clone(),
+        focus: None,
+        on_action: Rc::new(on_action),
+    }
+}
+
+/// [`command_header_from`] in a notebook pane: the header takes the keyboard focus through
+/// `focus`, which the pane holds to know which cell its cell commands act on (spec §3.6, §8.5).
+pub fn command_header_focusable<F>(
+    cell: CellId,
+    content: Arc<HeaderContent>,
+    theme: &CellTheme,
+    focus: FocusHandle,
+    on_action: F,
+) -> impl IntoElement + use<F>
+where
+    F: Fn(CellId, CellAction, &mut Window, &mut App) + 'static,
+{
+    let on_action: ActionHandler = Rc::new(on_action);
+    CommandHeader { cell, content, theme: theme.clone(), focus: Some(focus), on_action }
 }
 
 /// [`command_header`] as a component: it needs the application to know whether motion is
@@ -97,12 +119,15 @@ struct CommandHeader {
     cell: CellId,
     content: Arc<HeaderContent>,
     theme: CellTheme,
+    focus: Option<FocusHandle>,
     on_action: ActionHandler,
 }
 
 impl RenderOnce for CommandHeader {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        header_element(self.cell, &self.content, &self.theme, cx.reduce_motion(), &self.on_action)
+        let motion = cx.reduce_motion();
+        header_element(self.cell, &self.content, &self.theme, motion, &self.on_action)
+            .when_some(self.focus, |header, focus| header.track_focus(&focus))
     }
 }
 
@@ -131,8 +156,12 @@ fn header_element(
     let id = header_id(cell);
     let focus_ring = theme.focus_ring;
 
-    let other_actions =
-        content.actions.iter().filter(|action| **action != CellAction::ToggleCollapse);
+    // The collapse toggle stands before the command and the run history is the "earlier runs"
+    // fact; the other actions are buttons after the command.
+    let other_actions = content
+        .actions
+        .iter()
+        .filter(|action| !matches!(action, CellAction::ToggleCollapse | CellAction::ShowHistory));
     // The collapse toggle stands before the command text. Like every other action it is
     // drawn, and is a tab stop, only when the content offers it.
     let toggle = content.actions.contains(&CellAction::ToggleCollapse).then(|| {
@@ -176,12 +205,12 @@ fn header_element(
         .py_1()
         .bg(theme.background)
         .border_1()
-        .border_color(theme.border)
+        .border_color(if content.current { focus_ring } else { theme.border })
         .focus(move |style| style.border_color(focus_ring))
         .text_color(theme.text)
         .text_sm()
         .child(top)
-        .child(facts_row(cell, content, theme, reduce_motion))
+        .child(facts_row(cell, content, theme, reduce_motion, on_action))
 }
 
 /// The command text, or an empty spacer when the run was given no text.
@@ -229,7 +258,13 @@ fn tag(cell: CellId, which: HeaderPart, text: impl Into<SharedString>) -> Div {
 
 /// Status, duration, working directory, environment tag, trust badge, runbook marker, earlier
 /// runs and line count.
-fn facts_row(cell: CellId, content: &HeaderContent, theme: &CellTheme, reduce_motion: bool) -> Div {
+fn facts_row(
+    cell: CellId,
+    content: &HeaderContent,
+    theme: &CellTheme,
+    reduce_motion: bool,
+    on_action: &ActionHandler,
+) -> Div {
     let mut row = div().flex().flex_wrap().items_center().gap_2().text_xs();
     match (status_face(content, reduce_motion), &content.status) {
         (Some((glyph, text)), Some(status)) => {
@@ -292,12 +327,51 @@ fn facts_row(cell: CellId, content: &HeaderContent, theme: &CellTheme, reduce_mo
         );
     }
     if let Some(earlier) = &content.earlier_runs {
+        let fact = part(cell, HeaderPart::EarlierRuns).flex_none().text_color(theme.muted_text);
+        if content.actions.contains(&CellAction::ShowHistory) {
+            // The fact opens the run history (spec §3.6 "one click away").
+            let id = action_id(cell, CellAction::ShowHistory);
+            let on_action = Rc::clone(on_action);
+            let focus_ring = theme.focus_ring;
+            let face = if content.history_open {
+                format!("▾ {earlier}")
+            } else {
+                format!("▸ {earlier}")
+            };
+            row = row.child(
+                fact.id(element_id(&id))
+                    .accessibility_id(id)
+                    .role(Role::Button)
+                    .aria_label(earlier.clone())
+                    .aria_expanded(content.history_open)
+                    .aria_description("Shows the cell's runs; choose one to see its output.")
+                    .tab_index(0)
+                    .px_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme.border)
+                    .focus(move |style| style.border_color(focus_ring))
+                    .on_click(move |_, window, cx| {
+                        on_action(cell, CellAction::ShowHistory, window, cx)
+                    })
+                    .child(face),
+            );
+        } else {
+            row = row.child(fact.child(earlier.clone()));
+        }
+    }
+    if let Some(showing) = &content.showing {
         row = row.child(
-            part(cell, HeaderPart::EarlierRuns)
-                .flex_none()
-                .text_color(theme.muted_text)
-                .child(earlier.clone()),
+            tag(cell, HeaderPart::Showing, showing.clone())
+                .bg(theme.tag_background)
+                .text_color(theme.tag_text),
         );
+    }
+    if let Some(draft) = &content.draft {
+        row =
+            row.child(part(cell, HeaderPart::Draft).min_w_0().text_color(theme.muted_text).child(
+                untrusted_text(format!("draft: {draft}")).whitespace_nowrap().text_ellipsis(),
+            ));
     }
     if let Some(lines) = &content.lines {
         row = row.child(
@@ -367,7 +441,14 @@ fn action_button(
         CellAction::Interrupt => {
             button.aria_description("Interrupts the program the command is running.")
         }
-        CellAction::CopyCommand => button,
+        CellAction::Cancel => button.aria_description("Withdraws the queued run."),
+        CellAction::Edit => button.aria_description(
+            "Edits the command in place; Enter runs it, Escape keeps it as a draft.",
+        ),
+        CellAction::Compare => button.aria_description(
+            "Shows this run and the one before it side by side, and the differences.",
+        ),
+        CellAction::CopyCommand | CellAction::ShowHistory => button,
     }
 }
 
@@ -528,9 +609,15 @@ mod tests {
             ended_at: (status != RunStatus::Running).then_some(Timestamp(13_000)),
             cwd_before: None,
             cwd_after: None,
-            output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 10, first_line: 0 },
+            output: OutputSize {
+                lines: 40,
+                bytes: 400,
+                longest_line_cells: 10,
+                ..OutputSize::default()
+            },
             interactive: false,
             type_ahead_discarded: 0,
+            marks: Default::default(),
         }
     }
 

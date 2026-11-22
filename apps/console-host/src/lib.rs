@@ -50,6 +50,10 @@
 //! task for the daemon connection, and one task for a new connection until it has answered
 //! `hello`. Nothing polls: with an idle kernel and no daemon traffic every thread sleeps (spec
 //! §1.5 M-09). Timers run on a monotonic clock; the wall clock only stamps events (spec §5.3).
+//!
+//! **CROP.** The kernel session's CROP endpoint ([`crop`], spec §9.1, ADR-115) runs on a thread
+//! of its own, apart from the pseudoterminal path; the loop hands what it accepted to the engine
+//! while the engine takes it, and closes the endpoint when the session ends.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -63,15 +67,19 @@ use console_protocol::Channel;
 use console_protocol::common::codec;
 use console_protocol::host::pb;
 use console_session::engine::Action;
-use console_session::{Engine, Frame};
+use console_session::{CropGate, Engine, Frame, KernelPhase};
 use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+pub mod crop;
 pub mod kernel;
 mod profile;
 
-use kernel::{CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext};
+use kernel::{
+    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, Spawned,
+    StartResult, Starting,
+};
 use profile::Counter;
 
 /// The emulator library of this build (spec §5.7): libghostty-vt (ADR-103).
@@ -408,6 +416,14 @@ async fn receive(
     }
 }
 
+/// The result of the kernel start in progress; never without one.
+async fn finished(starting: &mut Option<Starting>) -> StartResult {
+    match starting {
+        Some(starting) => starting.finished().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A place in the writer's queue. Owned, so that no borrow of the connection outlives the
 /// `select!` that waits for it.
 async fn reserve(sender: Option<mpsc::Sender<Frame>>) -> Option<mpsc::OwnedPermit<Frame>> {
@@ -442,13 +458,17 @@ struct Senders {
     lines: mpsc::Sender<ChannelEvent>,
 }
 
-/// Carries out the engine's actions.
+/// Carries out the engine's actions. A kernel that starts on a thread of its own (WSL2) is held
+/// in `starting` until it has finished ([`Starting::finished`]); a terminate or kill meanwhile
+/// cancels the start, and a kernel it still delivers is killed at once.
 fn act(
     engine: &mut Engine<Screen>,
     kernel: &mut Option<Kernel>,
+    starting: &mut Option<Starting>,
     kernel_session: KernelSessionId,
     integration_dir: Option<&Path>,
     senders: &Senders,
+    crop: Option<&crop::CropVariables>,
 ) {
     while let Some(action) = engine.poll_action() {
         match action {
@@ -459,13 +479,20 @@ fn act(
                     output: senders.output.clone(),
                     events: senders.events.clone(),
                     lines: senders.lines.clone(),
+                    crop,
                 };
                 match kernel::spawn(&launch, size, context) {
-                    Ok((started, integration)) => {
-                        *kernel = Some(started);
+                    Ok(Spawned::Ready(started, integration)) => {
+                        *kernel = Some(*started);
                         engine.spawned(now(), integration);
                     }
+                    Ok(Spawned::Starting(start)) => *starting = Some(start),
                     Err(reason) => engine.spawn_failed(reason, now()),
+                }
+            }
+            Action::Terminate | Action::Kill if kernel.is_none() => {
+                if let Some(start) = starting.as_ref() {
+                    start.cancel();
                 }
             }
             Action::Channel(line) => {
@@ -507,6 +534,11 @@ fn act(
             Action::Resize(size) => {
                 if let Some(kernel) = kernel.as_ref() {
                     kernel.resize(size);
+                } else if let Some(start) = starting.as_mut() {
+                    // A WSL2 kernel starting on its own thread takes the size when it is
+                    // handed over. (A native kernel is taken in the same call as its spawn, so
+                    // a resize after it in the queue finds it.)
+                    start.resize(size);
                 }
             }
             Action::Interrupt => {
@@ -547,11 +579,23 @@ pub async fn serve(
         engine.set_hello_timeout(timeout);
     }
     let integration_dir = options.integration_dir();
+    // The kernel session's CROP endpoint (spec §9.1, ADR-115) on a thread of its own; without
+    // one the kernel gets no CROP variables.
+    let (crop_tx, mut crop_rx) = mpsc::channel::<crop::Submission>(crop::QUEUED_SUBMISSIONS);
+    let mut crop_endpoint = match crop::Endpoint::start(crop_tx) {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            tracing::warn!(%error, "the session has no CROP endpoint");
+            None
+        }
+    };
+    let crop_variables = crop_endpoint.as_ref().map(|endpoint| endpoint.variables().clone());
     let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
     let senders = Senders { output: output_tx, events: event_tx, lines: lines_tx };
     let mut kernel: Option<Kernel> = None;
+    let mut starting: Option<Starting> = None;
     let mut pending: Option<(Vec<u8>, usize)> = None;
     let mut incoming: Option<mpsc::Receiver<(u64, Incoming)>> = None;
     let mut outgoing: Option<Outgoing> = None;
@@ -583,10 +627,27 @@ pub async fn serve(
             }
         }
         timer.lap(Counter::FeedNs);
-        act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
+        let crop_env = crop_variables.as_ref();
+        act(
+            &mut engine,
+            &mut kernel,
+            &mut starting,
+            kernel_session,
+            integration_dir.as_deref(),
+            &senders,
+            crop_env,
+        );
         engine.tick(origin.elapsed());
         // Timers may have produced actions (a fallback closes the channel).
-        act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
+        act(
+            &mut engine,
+            &mut kernel,
+            &mut starting,
+            kernel_session,
+            integration_dir.as_deref(),
+            &senders,
+            crop_env,
+        );
         timer.lap(Counter::ActNs);
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
@@ -597,9 +658,14 @@ pub async fn serve(
             }
         }
         timer.lap(Counter::QueueNs);
-        if engine.is_done() || (stopping && (exited || kernel.is_none())) {
+        if engine.is_done() || (stopping && (exited || (kernel.is_none() && starting.is_none()))) {
             break;
         }
+        // The end of the session invalidates its token (spec §9.1): the endpoint closes.
+        if crop_endpoint.is_some() && engine.kernel() == KernelPhase::Ended {
+            crop_endpoint = None;
+        }
+        let crop_takes = engine.crop_gate() != CropGate::Wait;
         let screen_due = engine.next_deadline().map(|after| origin + after);
         let take_output = pending.is_none() && engine.wants_pty_output();
         let output_cut = grace.deadline(Instant::now(), engine.wants_pty_output());
@@ -676,7 +742,9 @@ pub async fn serve(
                     permit.send(frame);
                 }
             },
-            chunk = output_rx.recv(), if take_output => {
+            // A kernel that is starting is not the loop's yet: its output, lines, and events
+            // wait until its start has finished, so that none comes ahead of it.
+            chunk = output_rx.recv(), if take_output && starting.is_none() => {
                 woke(&mut timer, Counter::WakeChunk, Counter::WaitChunkNs);
                 match chunk {
                     Some(Output::TransportStart(bytes)) => engine.transport_start(&bytes),
@@ -687,7 +755,7 @@ pub async fn serve(
                     }
                 }
             },
-            Some(line) = lines_rx.recv() => {
+            Some(line) = lines_rx.recv(), if starting.is_none() => {
                 woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
                 match line {
                     ChannelEvent::Line(_, line) => engine.channel_line(line),
@@ -701,7 +769,7 @@ pub async fn serve(
                     }
                 }
             },
-            Some(event) = event_rx.recv() => {
+            Some(event) = event_rx.recv(), if starting.is_none() => {
                 woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
                 match event {
                     Event::Written(credit) => engine.written(credit),
@@ -717,6 +785,24 @@ pub async fn serve(
                         grace.start();
                     }
                 }
+            },
+            // A start that was cancelled (a terminate or kill, or the stop) delivers its kernel
+            // killed: its exit then ends the session as any kernel's does.
+            result = finished(&mut starting), if starting.is_some() => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                starting = None;
+                match result {
+                    Ok((started, integration)) => {
+                        kernel = Some(started);
+                        engine.spawned(now(), integration);
+                    }
+                    Err(reason) => engine.spawn_failed(reason, now()),
+                }
+            },
+            Some(submission) = crop_rx.recv(), if crop_takes => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                let taken = engine.crop(submission.message, now());
+                let _ = submission.reply.send(taken);
             },
             () = sleep_until(screen_due) => woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs),
             () = sleep_until(output_cut) => {
@@ -740,13 +826,16 @@ pub async fn serve(
                 if let Some(kernel) = kernel.as_ref() {
                     kernel.kill();
                 }
+                if let Some(start) = starting.as_ref() {
+                    start.cancel();
+                }
             },
         }
         timer.lap(Counter::BranchNs);
     }
     profile::log();
     tracing::info!(done = engine.is_done(), "session host exiting");
-    drop((candidate, incoming, listener, kernel));
+    drop((crop_endpoint, candidate, incoming, listener, kernel, starting));
     if let Some(outgoing) = outgoing {
         outgoing.finish().await;
     }

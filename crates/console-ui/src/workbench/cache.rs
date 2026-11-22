@@ -63,6 +63,7 @@ pub fn encode(state: &WorkbenchState, selection: &Selection) -> Vec<u8> {
             .filter_map(|profile| common_pb::Profile::try_from(profile).ok())
             .collect(),
         more: false,
+        default_profile: Vec::new(),
     };
     let mut out = MAGIC.to_vec();
     for part in [

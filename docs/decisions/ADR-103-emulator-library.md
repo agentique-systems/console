@@ -1,7 +1,7 @@
 # ADR-103: One emulator library, libghostty-vt, through Console's own binding, built by a pinned `cargo xtask` step
 
-Status: Recorded 2026-11-18 (D-03, spec §19.1), from Spike V (M0-05, merged 65371cd; lead
-decision "libghostty-vt" in `docs/progress/STATUS.md`). `alacritty_terminal` is **removed (M0-21, 41289cb)**.
+Status: Recorded 2026-11-18 (D-03, spec §19.1), from Spike V (M0-05, merged 1ca5cd6; lead
+decision "libghostty-vt" in `docs/progress/STATUS.md`). `alacritty_terminal` is **removed (M0-21, 9c707ac)**.
 Spec: §5.1–§5.3, §5.7, §7.4, §10.3, §12.2, §13.5, §14.2, §14.3, §15.1
 Evidence: `docs/progress/spikes/V.md`
 Replaces: ADR-011 (VT library: `alacritty_terminal` for M1–M3), deleted with this record.
@@ -37,7 +37,7 @@ at run time, refusing a layout it does not understand). The library is built by 
 from a pin (`crates/console-terminal/vt_pin.rs`: Zig 0.17.1 for six hosts and the libghostty-vt
 source and dependency tarballs, with SHA-256 each, verified before extraction). `build.rs`
 only links the stamped library and never downloads. `alacritty_terminal` is
-removed (M0-21, 41289cb): the library is always built, there is no feature switch.
+removed (M0-21, 9c707ac): the library is always built, there is no feature switch.
 
 Adapter behaviour that the decision includes (V.md "What was built"):
 
@@ -62,7 +62,7 @@ Adapter behaviour that the decision includes (V.md "What was built"):
   once (APPROVE_WITH_FOLLOWUPS, follow-ups done in round 4).
 - **Open before M1 relies on it:** SGR-heavy output is below M-08 (≥ 50 MB/s) on the EC2
   machines (38–46 MiB/s for the emulator stage alone), and `alacritty_terminal` is no better
-  (40–47 MiB/s). Where the time goes (Linux arm64, instruction counts, commit `a0a8998`): the
+  (40–47 MiB/s). Where the time goes (Linux arm64, instruction counts, commit `5e3ad79`): the
   library 35.5 %, Console's parser follow 29 %, row conversion 17 %, allocation 5.3 %. The fix is
   in Console's code (one shared pass instead of two; a fast path over parameter bytes; cheaper
   row conversion), not in the choice of library. Follow-up work package queued in STATUS.
@@ -101,8 +101,8 @@ macOS: not built.
 | Rust crates in the build graph | 55 | 7 plus serde_json |
 | `cargo deny --all-features check licenses` | ok | ok |
 
-Gates: `console-terminal` 219 of 219 on Linux arm64 (run `20261116-183209-4bee` at `a0a8998`)
-and on Windows EC2 (run `20261116-183209-1464`); the lead's gate at 466697e: Linux arm64 and
+Gates: `console-terminal` 219 of 219 on Linux arm64 (run `20261116-183209-4bee` at `5e3ad79`)
+and on Windows EC2 (run `20261116-183209-1464`); the lead's gate at 369b521: Linux arm64 and
 Windows clippy clean, `console-terminal` 230/230 each (STATUS). Property tests cover split
 independence, blank screen after `finish_run`, parser-state agreement with the library, and
 bulk-versus-cell reads. Licences of everything in both build graphs were checked

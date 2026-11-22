@@ -9,11 +9,13 @@
 //! (`console_protocol::client::apply_layout_request`): a layout outside the canonical form, or
 //! too large or too deep to decode, is refused here as `UNSUPPORTED`, as the daemon would.
 
+use console_domain::clipboard::ClipboardPolicy;
+use console_domain::document::NewCell;
 use console_domain::ids::{KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::{KernelSessionInfo, Profile, TerminalSize};
-use console_domain::workspace::{LayoutNode, Surface, View, Workspace};
-use console_protocol::client::{Reply, apply_layout_request, pb};
-use console_protocol::common::convert::optional_id_bytes;
+use console_domain::workspace::{LayoutNode, Surface, View, Workspace, WorkspaceSettings};
+use console_protocol::client::{DetectedProfiles, Reply, RunbookImport, apply_layout_request, pb};
+use console_protocol::common::convert::{clipboard_policy_to_wire, optional_id, optional_id_bytes};
 use console_protocol::common::{ConvertError, ErrorCode, RemoteError, WireId, pb as common_pb};
 
 use crate::client::{Answer, Client, Request};
@@ -352,6 +354,135 @@ impl Client {
         let request = pb::EndKernel { kernel_session: kernel.to_wire() };
         done(self.request(Request::EndKernel(request))?)
     }
+
+    // --- runbooks (spec §3.7; client protocol 2.3) ----------------------------------------------
+
+    /// Opens a runbook the caller parsed (spec §3.7): a new notebook surface titled `title`
+    /// from `profile` with `cells` in order, in one transaction; its command cells are imported
+    /// and have no runs, nothing runs and no kernel starts. The surface is placed nowhere:
+    /// show it with a layout transaction. Checked first ([`RunbookImport::validate`]: at most
+    /// [`console_domain::limits::MAX_RUNBOOK_CELLS`] cells, one frame). `UNSUPPORTED` without
+    /// sending on a connection of 2.2 or earlier.
+    pub fn import_runbook(
+        &self,
+        title: &str,
+        profile: ProfileId,
+        cells: Vec<NewCell>,
+    ) -> Result<Surface, ClientError> {
+        let import = RunbookImport { title: title.to_owned(), profile, cells };
+        import.validate().map_err(|error| refused_with(&format!("invalid runbook: {error}")))?;
+        surface(self.request(Request::ImportRunbook((&import).into()))?)
+    }
+
+    // --- workspace settings (spec §10.6, §12.2; client protocol 2.3) ---------------------------
+
+    /// A workspace's settings: its clipboard setting, with their own revision.
+    pub fn get_workspace_settings(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceSettings, ClientError> {
+        let request = pb::GetWorkspaceSettings { workspace: workspace_id.to_wire() };
+        settings(self.request(Request::GetWorkspaceSettings(request))?)
+    }
+
+    /// Replaces a workspace's settings at `revision` (their own; `STALE_REVISION` for another).
+    /// A new clipboard setting that decides an open OSC 52 question settles it: the asked
+    /// clients get `clipboard_settled` (client.md "Settle on a setting change").
+    pub fn set_workspace_settings(
+        &self,
+        workspace_id: WorkspaceId,
+        revision: u64,
+        clipboard: ClipboardPolicy,
+    ) -> Result<WorkspaceSettings, ClientError> {
+        let request = pb::SetWorkspaceSettings {
+            workspace: workspace_id.to_wire(),
+            expected_revision: revision,
+            clipboard: clipboard_policy_to_wire(clipboard),
+        };
+        settings(self.request(Request::SetWorkspaceSettings(request))?)
+    }
+
+    // --- the workbench stream (client protocol 2.3) ----------------------------------------------
+
+    /// Subscribes to changes of workspaces, views, surfaces, profiles, and workspace settings:
+    /// [`crate::StreamMessage::Workbench`] events follow on [`Client::events`] (call it first).
+    /// With `resume_after` (the last event applied, from this daemon instance) the daemon sends
+    /// the later ones if it still keeps them (`resumed`); otherwise the caller lists everything
+    /// again after this reply and applies events in arrival order. The caller passes
+    /// `resume_after` only when [`Client::daemon`]'s instance ID is the one its events came from:
+    /// a sequence number of another daemon instance is void (spec §7.2), and the daemon cannot
+    /// tell one that happens to be within its own range.
+    pub fn subscribe_workbench(
+        &self,
+        resume_after: Option<u64>,
+    ) -> Result<pb::WorkbenchSubscribed, ClientError> {
+        let request = pb::SubscribeWorkbench { resume_after };
+        match self.request(Request::SubscribeWorkbench(request))? {
+            Answer::WorkbenchSubscribed(reply) => Ok(reply),
+            _ => Err(unexpected(Reply::WorkbenchSubscribed)),
+        }
+    }
+
+    /// Ends the workbench subscription.
+    pub fn unsubscribe_workbench(&self) -> Result<(), ClientError> {
+        done(self.request(Request::UnsubscribeWorkbench(pb::UnsubscribeWorkbench {}))?)
+    }
+
+    // --- profiles (spec §10.6, F-040; client protocol 2.3) -------------------------------------
+
+    /// Every profile, in the daemon's order, and the default profile (`None` from a daemon of
+    /// 2.2, or without one).
+    pub fn list_profiles_and_default(
+        &self,
+    ) -> Result<(Vec<Profile>, Option<ProfileId>), ClientError> {
+        let mut default = Vec::new();
+        let wire = all_pages(
+            |after| match self
+                .request(Request::ListProfiles(pb::ListProfiles { after, limit: 0 }))?
+            {
+                Answer::Profiles(page) => {
+                    default = page.default_profile;
+                    Ok((page.profiles, page.more))
+                }
+                _ => Err(unexpected(Reply::Profiles)),
+            },
+            |profile: &common_pb::Profile| &profile.id,
+        )?;
+        let default = optional_id("default_profile", &default).map_err(ClientError::Malformed)?;
+        Ok((decode_all(wire)?, default))
+    }
+
+    /// Detects this machine's profiles again (spec §10.6 "on demand", F-040), WSL2
+    /// distributions included: what it added and changed. Nothing is deleted. Waits for the
+    /// detection (at most about 10 s); `BUSY` while another one runs.
+    pub fn detect_profiles(&self) -> Result<DetectedProfiles, ClientError> {
+        match self.request(Request::DetectProfiles(pb::DetectProfiles {}))? {
+            Answer::ProfilesDetected(detected) => {
+                DetectedProfiles::try_from(detected).map_err(ClientError::Malformed)
+            }
+            _ => Err(unexpected(Reply::ProfilesDetected)),
+        }
+    }
+
+    /// Makes `profile` the default (spec §10.6).
+    pub fn set_default_profile(&self, profile: ProfileId) -> Result<(), ClientError> {
+        let request = pb::SetDefaultProfile { profile: profile.to_wire() };
+        done(self.request(Request::SetDefaultProfile(request))?)
+    }
+}
+
+fn settings(answer: Answer) -> Result<WorkspaceSettings, ClientError> {
+    match answer {
+        Answer::WorkspaceSettings(settings) => {
+            WorkspaceSettings::try_from(settings).map_err(ClientError::Malformed)
+        }
+        _ => Err(unexpected(Reply::WorkspaceSettings)),
+    }
+}
+
+/// A request refused on this side, before anything was sent: the daemon would refuse it too.
+fn refused_with(why: &str) -> ClientError {
+    ClientError::Remote(RemoteError::new(ErrorCode::Unsupported, why))
 }
 
 /// A request refused on this side, before anything was sent: the daemon would refuse it too.

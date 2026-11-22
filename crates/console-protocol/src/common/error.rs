@@ -168,17 +168,23 @@ impl From<DocumentError> for RemoteError {
     fn from(e: DocumentError) -> Self {
         let code = match &e {
             DocumentError::StaleRevision { .. } => ErrorCode::StaleRevision,
-            DocumentError::CellNotFound(_) | DocumentError::RunNotFound(_) => ErrorCode::NotFound,
+            DocumentError::CellNotFound(_)
+            | DocumentError::RunNotFound(_)
+            | DocumentError::ItemNotFound(_) => ErrorCode::NotFound,
             DocumentError::WrongRunStatus { .. }
             | DocumentError::ExecutionOrder(_)
             | DocumentError::FinishedRun(_)
             | DocumentError::OutputChange(_) => ErrorCode::Busy,
-            DocumentError::TooManyRuns(_) => ErrorCode::QuotaExceeded,
+            DocumentError::TooManyRuns(_)
+            | DocumentError::TooManyItems(_)
+            | DocumentError::TooManyCells => ErrorCode::QuotaExceeded,
             DocumentError::WrongCellKind(_)
             | DocumentError::InvalidRun { .. }
-            | DocumentError::InvalidCell { .. } => ErrorCode::Unsupported,
+            | DocumentError::InvalidCell { .. }
+            | DocumentError::InvalidItem { .. } => ErrorCode::Unsupported,
             DocumentError::DuplicateCell(_)
             | DocumentError::DuplicateRun(_)
+            | DocumentError::DuplicateItem(_)
             | DocumentError::WrongDocument
             | DocumentError::OutOfSequence { .. }
             | DocumentError::Inconsistent(_) => ErrorCode::Internal,

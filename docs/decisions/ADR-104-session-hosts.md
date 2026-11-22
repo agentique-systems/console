@@ -97,12 +97,12 @@ Spike H (`docs/progress/spikes/H.md`, 2026-11-17; runs on EC2 as the builders' s
 | Start-up, child process: spawn → listening / kernel running, p50 (n = 10) | 32.3 / 189.7 ms | 7.1 / 10.6 ms |
 | Start-up, `spawn_detached`: spawn → listening / kernel running, p50 | 15.6 / 171.3 ms | 11.1 / 14.5 ms |
 
-A second Windows load run (B at `930cfbb`) and second Linux run gave the same results within the
+A second Windows load run (B at `537c23d`) and second Linux run gave the same results within the
 spread (Windows share p95 0.225 ms; Linux 0.269 ms). Windows run B's survival test hung on a bug
-of the test's own daemon (fixed in `e93a686`), not on the host.
+of the test's own daemon (fixed in `ee005ea`), not on the host.
 
-Gates: Linux clippy clean, nextest 825 of 825 (run `20261117-230142-e9cb` at `d3c3d77`).
-Windows clippy clean, nextest 859 of 862 (run `20261117-233728-7ce7` at `2886705`): the 2 known
+Gates: Linux clippy clean, nextest 825 of 825 (run `20261117-230142-e9cb` at `6e967d4`).
+Windows clippy clean, nextest 859 of 862 (run `20261117-233728-7ce7` at `e7a86af`): the 2 known
 `procenv_windows` failures of batch logons, and `consoled::daemon
 a_daemon_with_a_client_does_not_exit_idle`, which passed in two other runs. Compile checks for
 `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` pass for `console-session`, `console-host`,

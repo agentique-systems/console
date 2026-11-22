@@ -106,7 +106,7 @@ session, not a trusted one.
 
 ### 2.2 For the adapter to the session engine
 
-Read at `worktree-agent-a1e7cadbd960469ca`, head `03208ae`
+Read at `worktree-agent-a1e7cadbd960469ca`, head `f705e58`
 (`crates/console-blocks/src/engine/marker.rs`): `MarkerVerifier::verify(&mut self, payload:
 &str) -> Verification { Verified(VerifiedMarker), Rejected, Poisoned }`. The adapter calls
 `accept(payload.as_bytes())`.

@@ -63,7 +63,9 @@ use std::time::{Duration, Instant};
 
 use console_domain::document::Delta;
 use console_domain::env::EnvPath;
-use console_domain::ids::{KernelSessionId, PaneId, RunId, SurfaceId, ViewId, WorkspaceId};
+use console_domain::ids::{
+    AssetId, ItemId, KernelSessionId, PaneId, RunId, SurfaceId, ViewId, WorkspaceId,
+};
 use console_domain::kernel::Profile;
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::RunStatus;
@@ -71,8 +73,8 @@ use console_domain::time::Timestamp;
 use console_domain::workspace::{Pane, Surface, View, Workspace};
 use console_store::output::{DurablePublication, Publication};
 use console_store::{
-    IndexError, IndexLimits, KernelSessionRecord, NewHistoryEntry, OutputWriter, Pruned, Store,
-    StoreError, Txn,
+    AssetUpload, IndexError, IndexLimits, KernelSessionRecord, NewHistoryEntry, OutputWriter,
+    PendingAsset, Pruned, Store, StoreError, StoredAsset, Txn,
 };
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
@@ -136,6 +138,27 @@ pub enum Step {
     Effects(Vec<Effect>),
     /// A read, in order with the writes before it. It reports its own result.
     Read(Box<dyn FnOnce(&Store) + Send>),
+    /// A part of a CROP asset (host 1.3), written to the asset's upload
+    /// (`console_store::Store::append_asset`); the first part starts the upload, unless one goes
+    /// on from a restart. A part that does not continue its upload, or that fails to be written,
+    /// gives the upload up: the asset is then never recorded, and an item that names it is
+    /// served without it. What was written is flushed and recorded in the next commit that
+    /// acknowledges the kernel session's messages (`Txn::record_upload`), so that the upload goes
+    /// on from there after a restart.
+    AssetPart {
+        /// The asset.
+        asset: AssetId,
+        /// Where the part starts.
+        offset: u64,
+        /// The bytes.
+        data: Vec<u8>,
+        /// For the first part: the asset, whose upload it starts.
+        start: Option<PendingAsset>,
+    },
+    /// Gives up the upload of an asset (unfinished when an item named it, its session ended, it
+    /// stopped arriving, or a part did not continue it): its file now, its record with the next
+    /// commit.
+    AssetDrop(AssetId),
 }
 
 impl std::fmt::Debug for Step {
@@ -152,6 +175,13 @@ impl std::fmt::Debug for Step {
             Step::Commit(commit) => f.debug_tuple("Commit").field(commit).finish(),
             Step::Effects(effects) => f.debug_tuple("Effects").field(&effects.len()).finish(),
             Step::Read(_) => f.write_str("Read"),
+            Step::AssetPart { asset, offset, data, .. } => f
+                .debug_struct("AssetPart")
+                .field("asset", asset)
+                .field("offset", offset)
+                .field("len", &data.len())
+                .finish(),
+            Step::AssetDrop(asset) => f.debug_tuple("AssetDrop").field(asset).finish(),
         }
     }
 }
@@ -218,8 +248,20 @@ pub enum Write {
     PaneState(ViewId, Pane),
     /// [`Txn::set_pane_draft`].
     PaneDraft(PaneId, String),
-    /// [`Txn::remove_output`].
-    RemoveOutput(OutputSource, u64),
+    /// [`Txn::clear_output`]: the user's clear (spec §3.10), with its reason.
+    ClearOutput(OutputSource, u64),
+    /// [`Txn::insert_surface_with`]: a surface with its document at sequence 0 (spec §3.7).
+    InsertSurfaceWith(Surface, Box<console_domain::document::Document>),
+    /// [`Txn::insert_batch`]: a run batch, after the deltas that queue its runs (spec §3.6).
+    InsertBatch(Vec<RunId>, bool),
+    /// [`Txn::delete_batch`]: the batch named by its first run is done.
+    DeleteBatch(RunId),
+    /// [`Txn::put_workspace_settings`] (spec §10.6).
+    WorkspaceSettings(console_domain::workspace::WorkspaceSettings),
+    /// [`Txn::set_default_profile`] (spec §10.6).
+    DefaultProfile(Option<console_domain::ids::ProfileId>),
+    /// [`Txn::set_profile_detected`]: the detection ID of a profile's shell (spec §10.6).
+    ProfileDetected(console_domain::ids::ProfileId, String),
     /// [`Txn::add_history`].
     AddHistory(NewHistoryEntry),
     /// [`Txn::history_started`].
@@ -232,6 +274,21 @@ pub enum Write {
     Operation(console_store::OperationRecord, Timestamp),
     /// [`Txn::set_output_burst`]: the burst number of a new output cell (spec §4.5 rule 2).
     OutputBurst(console_domain::ids::CellId, u64),
+    /// [`Txn::insert_asset`]: the complete upload of this asset ([`Step::AssetPart`]) recorded.
+    /// Skipped, and logged, when the upload was given up.
+    InsertAsset(StoredAsset),
+    /// [`Txn::delete_asset`]: an asset no item names, or one over a quota.
+    DeleteAsset(AssetId),
+    /// [`Txn::set_item_content`]: a typed output item's payload and whole fallback text, after
+    /// the delta that adds it.
+    ItemContent {
+        /// The item.
+        item: ItemId,
+        /// Its payload, as the daemon validated it.
+        payload: String,
+        /// Its whole fallback text.
+        fallback_text: String,
+    },
 }
 
 /// What the store thread reports to the daemon.
@@ -483,6 +540,10 @@ struct StoreThread<'d> {
     parked: VecDeque<Step>,
     upkeep: Upkeep,
     slow: SlowCommits,
+    /// The CROP assets being received ([`Step::AssetPart`]).
+    uploads: HashMap<AssetId, AssetUpload>,
+    /// Uploads given up whose records the next commit removes.
+    forgotten: Vec<AssetId>,
 }
 
 fn run(
@@ -508,10 +569,16 @@ fn run(
 
 impl<'d> StoreThread<'d> {
     fn new(
-        store: Store,
+        mut store: Store,
         done: &'d mpsc::UnboundedSender<Done>,
         flushes: std::sync::mpsc::Sender<FlushJob>,
     ) -> Self {
+        // The uploads the store went on with after a restart take their next parts here.
+        let uploads = store
+            .take_resumed_uploads()
+            .into_iter()
+            .map(|upload| (upload.asset(), upload))
+            .collect();
         StoreThread {
             store,
             writers: Writers::new(),
@@ -521,6 +588,8 @@ impl<'d> StoreThread<'d> {
             parked: VecDeque::new(),
             upkeep: Upkeep::at_start(),
             slow: SlowCommits::default(),
+            uploads,
+            forgotten: Vec::new(),
         }
     }
 
@@ -630,9 +699,14 @@ impl<'d> StoreThread<'d> {
                     && effects.iter().all(|effect| {
                         matches!(effect, Effect::Host { request: HostRequest::Credit { .. }, .. })
                     })
-                    && !waiting(|step| matches!(step, Step::Append { .. } | Step::Write { .. }))
+                    && !waiting(|step| {
+                        matches!(
+                            step,
+                            Step::Append { .. } | Step::Write { .. } | Step::AssetPart { .. }
+                        )
+                    })
             }
-            Step::Commit(_) | Step::Read(_) => false,
+            Step::Commit(_) | Step::Read(_) | Step::AssetPart { .. } | Step::AssetDrop(_) => false,
         }
     }
 
@@ -661,8 +735,82 @@ impl<'d> StoreThread<'d> {
                 let _ = self.done.send(Done::Effects(effects));
             }
             Step::Read(read) => read(&self.store),
+            Step::AssetPart { asset, offset, data, start } => {
+                self.asset_part(asset, offset, &data, start);
+            }
+            Step::AssetDrop(asset) => self.give_up(asset),
         }
         Ok(())
+    }
+
+    /// Writes a part of an asset to its upload, which the first part starts (`start`) unless the
+    /// store went on with it after a restart. A part that does not continue its upload, or that
+    /// fails, gives the upload up (module documentation of [`Step::AssetPart`]).
+    fn asset_part(
+        &mut self,
+        asset: AssetId,
+        offset: u64,
+        data: &[u8],
+        start: Option<PendingAsset>,
+    ) {
+        let upload = match (self.uploads.entry(asset), start) {
+            (std::collections::hash_map::Entry::Occupied(entry), _) => entry.into_mut(),
+            (std::collections::hash_map::Entry::Vacant(entry), Some(pending)) => {
+                match self.store.begin_asset(pending) {
+                    Ok(upload) => entry.insert(upload),
+                    Err(error) => {
+                        tracing::warn!(%error, "an asset could not be started");
+                        return;
+                    }
+                }
+            }
+            (std::collections::hash_map::Entry::Vacant(_), None) => return,
+        };
+        let written = if upload.written() == offset {
+            self.store.append_asset(upload, data)
+        } else {
+            Err(StoreError::Invalid {
+                what: "asset",
+                reason: "a part that does not continue its upload".to_owned(),
+            })
+        };
+        if let Err(error) = written {
+            tracing::warn!(%error, "an asset was given up");
+            self.give_up(asset);
+        }
+    }
+
+    /// Gives up the upload of `asset`: its file now, its record with the next commit.
+    fn give_up(&mut self, asset: AssetId) {
+        if let Some(upload) = self.uploads.remove(&asset) {
+            upload.discard();
+        }
+        self.forgotten.push(asset);
+    }
+
+    /// Flushes what was written to the uploads of `kernel` (module documentation of
+    /// [`Step::AssetPart`]), giving up one that cannot be flushed; returns what the commit that
+    /// acknowledges the session's messages records of them.
+    fn sync_uploads(&mut self, kernel: KernelSessionId) -> Vec<PendingAsset> {
+        let mut synced = Vec::new();
+        let mut failed = Vec::new();
+        for upload in self.uploads.values_mut() {
+            if upload.pending().kernel_session != kernel {
+                continue;
+            }
+            match self.store.sync_asset(upload) {
+                Ok(true) => synced.push(upload.pending().clone()),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "an asset could not be flushed; it is given up");
+                    failed.push(upload.asset());
+                }
+            }
+        }
+        for asset in failed {
+            self.give_up(asset);
+        }
+        synced
     }
 
     /// Starts a commit: prepares the publications of the kernel session it publishes, and
@@ -779,6 +927,9 @@ impl<'d> StoreThread<'d> {
     ) -> Result<(), StoreError> {
         let Commit { publish, expect, writes, acked, close } = commit;
         let mut durable: HashMap<OutputSource, DurablePublication> = durable.into_iter().collect();
+        // The asset parts this commit acknowledges are flushed first and recorded with it.
+        let synced = acked.map(|(kernel, _)| self.sync_uploads(kernel)).unwrap_or_default();
+        let forgotten = std::mem::take(&mut self.forgotten);
         let mut txn = self.store.begin()?;
         for (source, (_, writer)) in &mut self.writers {
             let Some(publication) = durable.remove(source) else { continue };
@@ -803,7 +954,36 @@ impl<'d> StoreThread<'d> {
                 reason: "a publication of a writer the thread no longer has".to_owned(),
             });
         }
+        // An upload's record is a convenience for a restart: one that cannot be written (its
+        // document went) is logged, never the store's failure.
+        for asset in forgotten {
+            if let Err(error) = txn.forget_upload(asset) {
+                tracing::warn!(%error, "the record of an asset given up could not be removed");
+            }
+        }
+        for pending in &synced {
+            if let Err(error) = txn.record_upload(pending) {
+                tracing::warn!(%error, "how far an asset is could not be recorded");
+            }
+        }
         for write in writes {
+            if let Write::InsertAsset(asset) = write {
+                // An asset that cannot be recorded is lost, not the store: its item is served
+                // without it (`fetch_asset` NOT_FOUND).
+                match self.uploads.remove(&asset.id) {
+                    Some(upload) if upload.is_complete() => {
+                        if let Err(error) = txn.insert_asset(upload, &asset) {
+                            tracing::warn!(%error, "an asset could not be recorded");
+                        }
+                    }
+                    Some(upload) => {
+                        tracing::warn!("an incomplete asset was not recorded");
+                        upload.discard();
+                    }
+                    None => tracing::warn!("an asset whose upload was given up was not recorded"),
+                }
+                continue;
+            }
             apply(&mut txn, write)?;
         }
         // Only output that grew can take a budget past its limit.
@@ -924,11 +1104,27 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::Delta(delta) => txn.apply_delta(&delta),
         Write::PaneState(view, pane) => txn.set_pane_state(view, &pane),
         Write::PaneDraft(pane, draft) => txn.set_pane_draft(pane, &draft),
-        Write::RemoveOutput(source, first_line) => txn.remove_output(source, first_line).map(drop),
+        Write::ClearOutput(source, first_line) => txn.clear_output(source, first_line).map(drop),
+        Write::InsertSurfaceWith(surface, document) => txn.insert_surface_with(&surface, &document),
+        Write::InsertBatch(runs, continue_on_failure) => {
+            txn.insert_batch(&runs, continue_on_failure)
+        }
+        Write::DeleteBatch(first) => txn.delete_batch(first),
+        Write::WorkspaceSettings(settings) => txn.put_workspace_settings(&settings),
+        Write::DefaultProfile(profile) => txn.set_default_profile(profile),
+        Write::ProfileDetected(profile, detected) => txn.set_profile_detected(profile, &detected),
         Write::AddHistory(entry) => txn.add_history(&entry),
         Write::HistoryStarted(run, cwd, at) => txn.history_started(run, cwd.as_ref(), at),
         Write::HistoryFinished(run, status, at) => txn.history_finished(run, status, at),
         Write::OutputBurst(cell, burst) => txn.set_output_burst(cell, burst),
+        Write::InsertAsset(_) => Err(StoreError::Invalid {
+            what: "asset",
+            reason: "recorded by the store thread with its upload".to_owned(),
+        }),
+        Write::DeleteAsset(asset) => txn.delete_asset(asset).map(drop),
+        Write::ItemContent { item, payload, fallback_text } => {
+            txn.set_item_content(item, &payload, &fallback_text)
+        }
         Write::Operation(record, forget_before) => {
             txn.remember_operation(&record)?;
             txn.prune_operations(forget_before).map(|_| ())

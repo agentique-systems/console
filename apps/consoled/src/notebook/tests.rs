@@ -25,7 +25,8 @@ use crate::storage::{Commit, Step, Write};
 type Request = pb::client_message::Body;
 
 /// The host protocol of the hosts in these tests: with the fallback to Raw level.
-const HOST: console_protocol::ProtocolVersion = console_protocol::host::CURRENT;
+// The newest host protocol a daemon of this build negotiates (`host::DAEMON_SUPPORTED`).
+const HOST: console_protocol::ProtocolVersion = console_protocol::host::V1_2;
 
 fn at(ms: u64) -> Now {
     Now { wall: Timestamp(ms), mono: tokio::time::Instant::now() }
@@ -150,6 +151,8 @@ fn step_kinds(plan: &Plan) -> Vec<&'static str> {
             Step::Commit(_) => "commit",
             Step::Effects(_) => "effects",
             Step::Read(_) => "read",
+            Step::AssetPart { .. } => "asset part",
+            Step::AssetDrop(_) => "asset drop",
         })
         .collect()
 }
@@ -271,7 +274,7 @@ fn a_raw_kernel_is_one_run_that_ends_unknown_with_its_kernel() {
         commit.expect,
         vec![(
             OutputSource::Run(run),
-            OutputSize { lines: 2, bytes: 10, longest_line_cells: 5, first_line: 0 }
+            OutputSize { lines: 2, bytes: 10, longest_line_cells: 5, ..OutputSize::default() }
         )]
     );
     assert_eq!(durable(&plan), vec![(3, 100)], "acknowledged with the output's credit");
@@ -302,7 +305,7 @@ fn runs_queue_in_order_with_execution_numbers_and_submit_after_their_commit() {
     let plan = notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -384,7 +387,7 @@ fn a_queued_run_is_committed_before_its_submit_run() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -420,7 +423,7 @@ fn startup_and_background_output_get_cells_of_their_own() {
     let plan = notebook.host_event(
         kernel,
         2,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -569,7 +572,7 @@ fn a_kernel_that_exits_interrupts_its_run_and_withdraws_the_queue() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -618,7 +621,7 @@ fn restart_ends_the_kernel_then_starts_a_new_session_numbered_from_one() {
     notebook.host_event(
         old,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -685,7 +688,7 @@ fn restart_ends_the_kernel_then_starts_a_new_session_numbered_from_one() {
     notebook.host_event(
         new,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(9),
     );
@@ -707,7 +710,7 @@ fn ending_a_kernel_escalates_after_each_step() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -733,7 +736,7 @@ fn interrupt_and_cancel_act_only_on_runs_in_the_right_state() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -777,7 +780,7 @@ fn a_lost_host_interrupts_the_run_and_says_why_in_the_document() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -824,7 +827,7 @@ fn after_a_reconnect_runs_wait_until_the_resent_messages_are_handled() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -942,6 +945,16 @@ fn the_first_run_creates_a_workspace_and_starts_the_default_profile() {
     let surface_at = writes.iter().position(|w| matches!(w, Write::InsertSurface(_))).unwrap();
     let view_at = writes.iter().position(|w| matches!(w, Write::InsertView(_))).unwrap();
     assert!(profile_at < surface_at && surface_at < view_at);
+    // The default profile is kept (spec §10.6), after the profile it names.
+    assert_eq!(notebook.default_profile(), Some(surface.profile));
+    let default_at = writes.iter().position(|w| matches!(w, Write::DefaultProfile(Some(_))));
+    assert!(default_at.is_some_and(|at| at > profile_at), "{default_at:?}");
+    // Each profile keeps the ID its detection gave it, by which detection finds it again.
+    let ids = |id: &str| {
+        writes.iter().any(|w| matches!(w, Write::ProfileDetected(_, detected) if detected == id))
+    };
+    assert!(ids("host:pwsh") && ids("host:sh"));
+    assert_eq!(notebook.detected.get(&surface.profile).map(String::as_str), Some("host:pwsh"));
     // A second call does nothing.
     assert!(notebook.first_run(&detection, at(2)).is_empty());
 }
@@ -973,7 +986,7 @@ fn a_live_session_without_its_host_at_start_is_lost() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -1021,7 +1034,7 @@ fn changes_are_taken_in_order_and_the_document_is_at_the_last_one() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -1042,7 +1055,7 @@ fn hello(notebook: &mut Notebook, kernel: KernelSessionId) {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None },
         0,
         at(4),
     );
@@ -1229,7 +1242,7 @@ fn a_kernel_that_falls_back_to_raw_is_its_fallback_run() {
     let plan = notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None, wsl: None },
         0,
         at(20),
     );
@@ -1277,7 +1290,7 @@ fn a_session_that_fell_back_is_restored_with_its_fallback_run() {
     notebook.host_event(
         kernel,
         1,
-        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None },
+        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None, wsl: None },
         0,
         at(20),
     );
@@ -1744,3 +1757,7 @@ fn a_waiting_session_refuses_interrupts_and_ends_from_what_it_is_when_found_lost
         .expect("the record is written");
     assert_eq!(written.info.state, KernelState::Lost(LostReason::SystemRestart));
 }
+
+/// Client protocol 2.3 in the notebook.
+#[path = "features_tests.rs"]
+mod features;

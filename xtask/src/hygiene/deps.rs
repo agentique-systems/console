@@ -175,6 +175,16 @@ pub(crate) const RULES: &[DepRule] = &[
         dev_deps: DevDeps::Count,
         why: "only console-terminal may depend on the emulator libraries (spec §5.7, §14.2)",
     },
+    DepRule {
+        // Markdown is parsed in one crate, with one parser: the GUI's renderer serves Markdown
+        // cells and Markdown output items alike, and its rules (no raw HTML, no images, links
+        // only on a click; spec §12.2) hold everywhere Markdown is shown.
+        subjects: Subjects::AllExcept(&["console-ui"]),
+        reach: Reach::Direct,
+        forbidden: &[Forbid::Crate("pulldown-cmark")],
+        dev_deps: DevDeps::Count,
+        why: "only console-ui parses Markdown (spec §3.7, §12.2; M3 plan addition 8)",
+    },
 ];
 
 /// One package of the resolved graph.
@@ -713,6 +723,15 @@ mod tests {
         let found = run(&Graph::from_edges(&["console-ui"], &edges));
         // Once for the GUI rule and once for the emulator-library rule.
         assert_eq!(found.len(), 4, "{found:#?}");
+    }
+
+    #[test]
+    fn only_the_gui_parses_markdown() {
+        let edges: Vec<(&str, &[&str])> =
+            vec![("console-ui", &["pulldown-cmark"]), ("consoled", &["pulldown-cmark"])];
+        let found = run(&Graph::from_edges(&["console-ui", "consoled"], &edges));
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("consoled must not depend on pulldown-cmark"), "{found:#?}");
     }
 
     #[test]

@@ -8,6 +8,8 @@
 //! | [`pane_header`], [`kernel_label`], [`editor_prompt`], [`local_time`] | the words the pane shows about its surface and kernel |
 //! | [`OpenFind`], [`FindInCell`], [`FindNext`], [`FindPrevious`], [`CloseFind`], [`highlight`] | find in the pane's output (spec §3.8, F-019), output no client has loaded included |
 //! | [`SendEscape`], [`SendNextKey`], [`RunLastAgain`], [`CopyLastOutput`], [`GoToCellStart`], … | the pane's commands for the command palette (spec §3.4, §3.5, §8.2, §8.3, F-018) |
+//! | [`RunCell`], [`EditCell`], [`FocusPreviousCell`], [`InsertMarkdownBelow`], [`MoveCellUp`], [`CompareRuns`], … | the commands on the current cell: run again, edit in place, insert, move, delete, run history, compare runs (spec §3.6, §3.7, F-024, F-025, F-027) |
+//! | [`history_rows`], [`RunText`], [`compare`], [`Comparison`] | a cell's run history and the comparison of two runs, without GPUI |
 //!
 //! The pane is a projection (spec §2.2): it holds the document as the daemon sent it, and only
 //! the window's own state besides (which cells are collapsed, scroll position, caches).
@@ -17,12 +19,16 @@ mod commands;
 mod find;
 mod model;
 mod pane;
+mod runs;
 mod text;
 
 pub use commands::{
-    COPY_MAX_BYTES, COPY_PAGE_LINES, CopyLastCommand, CopyLastOutput, FocusEditor,
-    FocusRunningProgram, GoToCellEnd, GoToCellStart, GoToNotebookEnd, GoToNotebookStart,
-    InterruptRun, OutputCopy, RunLastAgain, SendEscape, SendNextKey, ToggleLastOutput,
+    COPY_MAX_BYTES, COPY_PAGE_LINES, CancelCellRun, ClearCellOutput, CloseComparison, CompareRuns,
+    CopyLastCommand, CopyLastOutput, DeleteCell, EditCell, FocusEditor, FocusNextCell,
+    FocusPreviousCell, FocusRunningProgram, GoToCellEnd, GoToCellStart, GoToNotebookEnd,
+    GoToNotebookStart, InsertCommandAbove, InsertCommandBelow, InsertMarkdownAbove,
+    InsertMarkdownBelow, InterruptRun, MoveCellDown, MoveCellUp, OutputCopy, RunCell, RunLastAgain,
+    SendEscape, SendNextKey, ShowRunHistory, ToggleLastOutput,
 };
 
 pub use find::{
@@ -37,8 +43,13 @@ pub use model::{
 };
 pub use pane::{
     DRAFT_SAVE_DELAY, FETCH_RETRY_DELAY, NotebookPane, PaneAction, PaneChrome, PaneEvent, PaneText,
-    cell_id, editor_request_id, editor_request_tag, live_screen_id, output_id, pane_action_id,
-    pane_id, pane_node_id,
+    cell_editor_id, cell_id, editor_request_id, editor_request_tag, history_row_id, live_screen_id,
+    markdown_id, markdown_link_id, markdown_row_id, output_id, pane_action_id, pane_id,
+    pane_node_id,
+};
+pub use runs::{
+    COMPARE_PAGE_LINES, Compared, Comparison, HISTORY_ROWS, HistoryRow, RunText, compare,
+    compare_pair, history_row, history_rows, run_title, summary, unified_rows,
 };
 pub use text::{
     LIVE_TITLE_MAX_COLS, NO_SURFACE, PANE_CWD_MAX_COLS, TITLE_MAX_COLS, editor_prompt,

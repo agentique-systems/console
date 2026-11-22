@@ -2,15 +2,17 @@
 
 Spec §6.3. Authoritative schema: `crates/console-protocol/proto/console/host/v1/host.proto`,
 with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
-`console_protocol::host`. Contract version C-2.2, protocol version **1.2**: 1.0 plus, in 1.1,
+`console_protocol::host`. Contract version C-2.3, protocol version **1.3**: 1.0 plus, in 1.1,
 `complete` / `completions`, the discarded type-ahead in `run_started`, and the fallback to Raw
-level (a fallback run in `launch`, `kernel_hello` RAW), and in 1.2 the modifier and media keys
+level (a fallback run in `launch`, `kernel_hello` RAW), in 1.2 the modifier and media keys
 and a key event's shifted character and Windows virtual key in `input` (see "Keys (1.2)") and
-OSC 52 clipboard writes (see "Clipboard (1.2)"). A daemon of this build serves 1.0, 1.1, and
-1.2 hosts (negotiation takes the lower minor), asks only hosts of 1.1 or later to complete
-(`host::supports_completion`), names a fallback run only to them, and sends the keys of 1.2
-and `clipboard_decision` only to hosts of 1.2 (`host::supports_input`,
-`host::supports_clipboard`).
+OSC 52 clipboard writes (see "Clipboard (1.2)"), and in 1.3 CROP items and assets (see "Rich
+output (1.3)"), path and link questions (see "Paths and links (1.3)"), and a WSL2 kernel's user
+and shell in `kernel_hello` (see "WSL2 identity (1.3)"). A daemon of this build serves 1.0, 1.1,
+and 1.2 hosts (negotiation takes the lower minor; 1.3 once it takes items, see "Versions"), asks
+only hosts of 1.1 or later to complete (`host::supports_completion`), names a fallback run only
+to them, and sends the keys of 1.2 and `clipboard_decision` only to hosts of 1.2
+(`host::supports_input`, `host::supports_clipboard`).
 
 It is a subset of the client protocol's messages (the shared `console.common.v1` package:
 launch specs, input events, output lines, screen updates, kernel exits) plus credit-based
@@ -32,6 +34,12 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
    another channel, or answers with anything else is closed and changes nothing. An accepted
    connection replaces the current one, which the host closes. Of the connections that have
    not answered yet the host keeps only the newest.
+
+   A host that lost its daemon and starts one (spec §6.8, rate-limited) starts the newest daemon
+   build installed for its channel (builds ordered by (installed, name)), never its own build's
+   when a newer one is installed: after a `stop_daemon` `hand_over` (client.md "Daemon control")
+   a host of the old build cannot bring the old daemon back before the client starts the new one
+   (ADR-115 "Hand-over").
 3. The host sends `status` (`host::HostStatus`): its kernel session ID, whether the kernel was
    launched, the next reliable sequence number, the terminal size, **the run handed to the
    kernel and not yet finished** (started or not), and **the last input sequence number
@@ -51,17 +59,20 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 | `watch_screen` | Start or stop sending a run's live screen |
 | `complete` (1.1) | A question for the kernel's completion system: `req`, the text before and after the cursor |
 | `clipboard_decision` (1.2) | The daemon's verdict on the kernel session's OSC 52 writes, on every connection and when it changes |
+| `translate_path`, `resolve_link` (1.3) | A question about a path in another environment, or the file a `file:` URI names: `req` and the path or URI |
 | `credit`, `ack` | Flow control and durability |
 
 | Host → daemon | Purpose |
 |---|---|
-| `kernel_hello` * | Kernel ready, at the level achieved (Full or Prompt; spec §4.2 fallback; 1.1: Raw, then `run_started` for the fallback run) |
+| `kernel_hello` * | Kernel ready, at the level achieved (Full or Prompt; spec §4.2 fallback; 1.1: Raw, then `run_started` for the fallback run); 1.3: a WSL2 kernel's user and shell |
 | `run_started` * / `run_finished` * | Run boundaries: from verified markers at Full level, from the shell's prompt markers at Prompt level (unverified, see "Prompt level"); (1.1) the bytes of type-ahead discarded before the run as its start marker (Full) or the prompt before it (Prompt) counts them (spec §4.4 item 4); final status, cwd, alternate-screen use |
 | `output` * | Lines (segments, and "cleared here" marker lines, spec §5.3) appended to a stream (a run, startup output, or a numbered burst of background output), with the first line's index |
 | `kernel_exited` * / `spawn_failed` * | Spec §6.6 final states |
 | `screen` | Live-screen updates while watched |
 | `completions` (1.1) | The answer to `complete` with its `req` |
 | `clipboard_write` (1.2) | A program asked to write the clipboard (OSC 52) |
+| `crop_asset_part` * , `crop_item` * (1.3) | What a producer submitted on the kernel session's CROP endpoint: an asset in parts, then the item that names it |
+| `path_translated`, `link_resolved` (1.3) | The answers to `translate_path` and `resolve_link` with their `req` |
 | `status`, `credit` | Connection state and flow control |
 
 \* reliable (see below).
@@ -305,6 +316,130 @@ base64 and made valid UTF-8, at most 768 KiB, without NUL, empty to clear).
   credit, consumed on receipt (`Consumption::Now`): the daemon passes it to clients or drops it
   and never stores it. A write waiting for credit is held the same way: one, the newest.
 
+## Rich output (1.3)
+
+Spec §9.1, §9.5, §12.1; ADR-115; the client side is in `client.md` "Typed output items and
+assets", the producer side in `crop.md`. The session host serves its kernel session's private CROP endpoint (ADR-115: a named
+pipe with a user-only DACL and first-instance creation on Windows, a Unix socket in the `0700`
+runtime directory on POSIX, a socket inside the distribution relayed by the agent for WSL2), with
+a per-session token that is never stored and ends with the session. It reads what producers
+submit, validates it (`console-crop`), and relays it:
+
+- **`crop_asset_part`** (`host::CropAssetPart`): an asset in parts in order, each 1 byte to
+  768 KiB, `offset` the sum of the earlier parts, `size` at most 100 MB and `media_type` (the
+  producer's, `image/png`) valid, both the same in every part; the part that reaches `size`
+  completes it. The asset ID is the host's (a UUIDv7).
+- **`crop_item`** (`host::CropItem`): an item after the assets it names: its ID (the host's), the
+  run in progress when the producer submitted it (a run of this host's kernel session; none: the
+  daemon attaches it to an `Output` cell, client.md "Where an item goes"), kind and schema
+  version, the whole fallback text and the payload (together at most 1 MB, so the message fits a
+  frame), the state, up to 16 asset references, the producer's PID from the endpoint's peer
+  credentials, and when.
+- **The host encodes only valid messages.** An invalid or oversized submission becomes an ERROR
+  item, never a refused message (`CropItem::sanitized`, applied by the encoder): it keeps its ID,
+  run, time, and producer; its fallback text loses control characters but tab and line feed and
+  is cut to 1 MB; its kind stays when valid and is otherwise `console.error`; it has no payload
+  and no assets, and its reason says why. An asset part that fails `CropAssetPart::validate` is
+  never encoded (`TryFrom<&CropMessage>` refuses it): its asset stays incomplete, so the item
+  that names it becomes an ERROR item at the daemon.
+- **Reliable, ordered, credited, on 1.3 only.** Both carry `seq` in the one reliable sequence, so
+  they are acknowledged once durable, resent after a reconnect, and ordered with the run events:
+  an item submitted during a run comes before that run's `run_finished`. Both count against the
+  daemon's credit and are consumed once the daemon has written them (`Consumption::WhenFlushed`),
+  or at once as a duplicate. When the host's 8 MB budget is full it stops reading the endpoint as
+  it stops reading the pseudoterminal, so a producer blocks instead of growing memory. **Below
+  1.3 nothing a producer submits enters the reliable sequence** (`host::supports_crop`): a daemon
+  below 1.3 could not decode it, and the run events behind it must never wait for it. While its
+  connection, or with none its last one, is below 1.3, the host's endpoint answers each
+  submission "unavailable" and keeps nothing. A host that holds an unacknowledged CROP message
+  (taken under a daemon of 1.3 that then went away) accepts only a `hello_ack` of 1.3 or later,
+  and treats another like one of a version it does not speak, as a host that has fallen back to
+  Raw level does for 1.1: the old daemon of a rollback never sees a message it cannot read.
+- **The daemon validates again** (`host::CropReceipt::read`: `CropMessage::try_from`,
+  `CropItem::validate`; spec §12.1: untrusted). It checks an OK item of a kind it knows against
+  that kind again (`console_crop::message::check`, with the assets the item names) and stores
+  the canonical payload; an item that fails becomes an ERROR item that keeps its fallback text.
+  It stores items and assets (assets content-addressed, within their quotas with item contents,
+  client.md "Asset quotas"), and turns an item into a descriptor of the
+  document (`CropItem::descriptor`, `Document::add_item`), in a delta with its target's record.
+  It **acknowledges every CROP message in the sequence and never makes one a protocol error**:
+  one it still finds invalid (a host of another build or limits, a bug) it drops (`CropReceipt::
+  Drop`, logged without content); so is an item whose run or `Output` cell is gone (resent after
+  a restart, the cell deleted meanwhile), or whose run is not one of this host's kernel session
+  (`Document::add_item` refuses both: the daemon checks that a run a host names belongs to that
+  host's session, so a host of a restarted session cannot attach to the earlier session's runs).
+  So no producer can wedge its session.
+- **Assets belong to their session** (`CropItem::with_assets_checked`, `host::UploadedAsset`). The
+  daemon keeps an asset for the kernel session whose host connection sent its parts. An item may
+  name an asset only when that same session uploaded it completely, with the size and media type
+  the item gives; otherwise the item becomes an ERROR item without assets or payload. An asset
+  still incomplete when an item naming it arrives, or when its kernel session ends, is dropped,
+  and `fetch_asset` never serves an incomplete one. An upload counts its whole size against the
+  quotas from its first part on; one beyond a quota, or beyond the 16 a session may have
+  unfinished, is refused, one that receives no part for 60 s is given up, and the item that names
+  it becomes an ERROR item.
+- **Uploads survive a daemon restart.** Before the daemon acknowledges asset parts it flushes
+  them to the upload's file and records how far the upload is in the same commit as the
+  acknowledged sequence number (`console_store::PendingAsset`). The next daemon goes on from
+  there: it cuts the file back to what was recorded and hashes it again, skips a resent part that
+  ends where the upload already is, and takes the parts after it.
+
+## Paths and links (1.3)
+
+Spec §13.4; the client side is in `client.md` "Paths and links". The daemon asks
+`translate_path` (`host::PathQuery`: a path and the environment wanted) and `resolve_link`
+(`host::LinkQuery`: a `file:` URI a program in the session printed) only on a 1.3 connection
+(`host::supports_paths`), with a `req` that is non-zero and unique on the connection. The host
+answers each with exactly one `path_translated` or `link_resolved` of the same `req`, on the
+connection it came from (`host::PathAnswer`, `host::LinkAnswer`):
+
+| The host's session | Its answer |
+|---|---|
+| A WSL2 session with its agent | The agent's answer from inside the distribution (`wslpath` rules; the distribution's automount root): OK with the path (for a link, the path in the distribution and its `\\wsl.localhost\<distro>\…` form), or NONE when the path or URI has no form there |
+| Any other session | UNAVAILABLE, at once (the daemon translates host paths and resolves host links itself) |
+
+Not reliable, no credit (one answer per question, each within a frame). The daemon stops waiting
+after 2 s *(tunable)* and drops a later answer by `req`; an answer to a question of an earlier
+connection is dropped by the host. A resolution of a later minor reads as UNAVAILABLE.
+
+- **Absolute paths, passed as data.** A path asked about is absolute
+  (`EnvPath::check_absolute`, checked in `PathQuery`'s conversions both ways): a relative or
+  option-like path (`-u`) never reaches the agent. The agent runs `wslpath` with the path as one
+  argument after `--`, never through a shell.
+- **Bounded.** The daemon keeps at most 16 questions outstanding per host connection
+  (`host::MAX_PATH_QUESTIONS`, *tunable*) and answers a client's question beyond them `BUSY`, so
+  no client can make a distribution start `wslpath` without bound.
+- **Links are local files.** A `link_resolved` of OK names a `host_path` that is a file of this
+  machine (`client::ResolvedLink::validate`): never a network or device path, and
+  `\\wsl.localhost\<distro>\…` only for the session's own distribution. The host encodes a
+  resolution that fails this as NONE (`TryFrom<&LinkAnswer>`), and the daemon refuses one on the
+  wire and checks that `path` is in the session's distribution (`ResolvedLink::check_for`).
+
+## WSL2 identity (1.3)
+
+Spec §6.10. A WSL2 session's `kernel_hello` names the distribution's user the kernel runs as and
+that user's default shell from `/etc/passwd` (`host::WslIdentity`), as the agent found them;
+absent for a host kernel, and from a host below 1.3, whose hello a daemon of 1.3 reads as
+before. What the distribution reports is untrusted (spec §12.1): the user is 1 to 256 bytes
+without control characters and the shell an absolute POSIX path; the host drops an identity
+that fails this before it encodes the reliable hello, and a daemon that still finds one invalid
+(a host of another build, other limits) reads it as absent: it never refuses the reliable hello
+for it.
+
+## Versions
+
+The negotiated version applies to the whole connection. A host sends `crop_item`,
+`crop_asset_part`, `path_translated`, and `link_resolved` only on a 1.3 connection, and the daemon
+`translate_path` and `resolve_link` only there. A receiver below 1.3 cannot decode them, so a
+peer offers 1.3 only once it serves them: a daemon that negotiated 1.3 must store items, and a
+host that negotiated 1.3 must answer path questions. This build's daemon and hosts do, and speak
+1.3 (`host::DAEMON_SUPPORTED`, `host::HOST_SUPPORTED`); with a peer of an earlier build they
+negotiate the highest version both speak. A host of this build that meets a daemon below 1.3
+answers producers "unavailable" from its CROP endpoint and lets nothing of CROP into its reliable
+sequence ("Rich output (1.3)"), and while it holds an unacknowledged CROP message from an earlier
+1.3 connection it accepts no daemon below 1.3. The field of 1.3 in `kernel_hello` (`wsl`) is
+ignored by an earlier daemon.
+
 ## Interrupt and input
 
 `interrupt` is **not ordered with input**. Input is written to the pseudoterminal in order, as
@@ -359,13 +494,15 @@ never has to refuse a reliable message, and a program cannot wedge its session.
 
 Credit bounds data, never control, and is a **bounded window** per connection.
 
-- **Counted:** `output`, `screen`, and (1.2) `clipboard_write` against the window the daemon
-  grants the host; `input` against the window the host grants the daemon. A message counts its encoded length (frame
-  header excluded).
+- **Counted:** `output`, `screen`, (1.2) `clipboard_write`, and (1.3) `crop_item` and
+  `crop_asset_part` against the window the daemon grants the host; `input` against the window the
+  host grants the daemon. A message counts its encoded length (frame header excluded).
+  A CROP message the daemon drops (invalid, or its target gone) is consumed at once.
 - **Exempt:** everything else — `launch`, `submit_run`, `resize`, `interrupt`, `terminate`,
-  `kill`, `watch_screen`, `complete`, `completions`, `clipboard_decision`, `credit`, `ack`,
-  `hello`, `hello_ack`, `error`, `status`, and the reliable run events. An interrupt or kill therefore reaches a
-  program that reads no input.
+  `kill`, `watch_screen`, `complete`, `completions`, `clipboard_decision`, (1.3)
+  `translate_path`, `resolve_link`, `path_translated`, `link_resolved`, `credit`, `ack`,
+  `hello`, `hello_ack`, `error`, `status`, and the reliable run events. An interrupt or kill
+  therefore reaches a program that reads no input.
 - **Window.** The first `credit` on a connection opens the window, at least the frame limit
   (`host::MIN_WINDOW`, 1 MiB): the daemon opens 1 MB for output and screens (its §10.3 budget
   of output per kernel session held in its memory, not yet written to the store,
@@ -379,6 +516,7 @@ Credit bounds data, never control, and is a **bounded window** per connection.
   `input_consumption`):
   - `output`: its lines written to their chunk files and out of the daemon's memory, not
     necessarily durable yet (ADR-114), or discarded as a duplicate resent after a reconnect;
+  - (1.3) `crop_item`, `crop_asset_part`: written by the daemon, or discarded as a duplicate;
   - `screen`: applied to the relay's screen state, on receipt;
   - `clipboard_write`: on receipt (passed on or dropped, never stored);
   - `input`: written to the pseudoterminal, or dropped because its run is not running or its

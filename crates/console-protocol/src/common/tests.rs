@@ -22,10 +22,10 @@ use console_domain::kernel::{
     Profile, TerminalSize,
 };
 use console_domain::output::{
-    Color, LineKind, Link, LogicalLine, OutputSize, OutputSource, Style, StyleFlags, StyleRun,
-    StyledText, Underline,
+    Color, LineKind, Link, LogicalLine, OutputRemoval, OutputSize, OutputSource, Style, StyleFlags,
+    StyleRun, StyledText, Underline,
 };
-use console_domain::run::{Run, RunOrigin, RunStatus};
+use console_domain::run::{Run, RunMarks, RunOrigin, RunStatus};
 use console_domain::screen::{
     Cursor, CursorShape, MouseTracking, ScreenModes, ScreenRow, ScreenUpdate,
 };
@@ -234,7 +234,13 @@ fn cells_of_every_kind_and_changes_round_trip() {
     let held = OutputCell {
         kernel_session: kernel,
         started_at: Timestamp(5),
-        output: OutputSize { lines: 3, bytes: 40, longest_line_cells: 20, first_line: 1 },
+        output: OutputSize {
+            lines: 3,
+            bytes: 40,
+            longest_line_cells: 20,
+            first_line: 1,
+            removed: Some(OutputRemoval::Cleared),
+        },
         sealed: true,
     };
     let cells = [
@@ -242,6 +248,12 @@ fn cells_of_every_kind_and_changes_round_trip() {
             text: "cargo test".into(),
             draft: Some("cargo test parser".into()),
             runs: vec![RunId::new()],
+            imported: false,
+        }),
+        CellKind::Command(CommandCell {
+            text: "Get-Process".into(),
+            imported: true,
+            ..CommandCell::default()
         }),
         CellKind::Command(CommandCell::default()),
         CellKind::Markdown { source: "## Deploy\n\nRun after the release.".into() },
@@ -301,9 +313,10 @@ fn finished_run(status: RunStatus) -> Run {
         ended_at: Some(Timestamp(39_200)),
         cwd_before: Some(EnvPath::Host(PathBuf::from("C:\\src\\api"))),
         cwd_after: Some(EnvPath::Host(PathBuf::from("C:\\src\\api"))),
-        output: OutputSize { lines: 2, bytes: 80, longest_line_cells: 50, first_line: 0 },
+        output: OutputSize { lines: 2, bytes: 80, longest_line_cells: 50, ..OutputSize::default() },
         interactive: false,
         type_ahead_discarded: 3,
+        marks: RunMarks { pinned: true, bookmarked: false },
     }
 }
 
@@ -867,6 +880,7 @@ fn the_largest_records_fit_one_frame() {
             text: "t".repeat(MAX_CELL_TEXT_BYTES),
             draft: Some("d".repeat(MAX_CELL_TEXT_BYTES)),
             runs: (0..MAX_RUNS_PER_CELL).map(|_| RunId::new()).collect(),
+            imported: false,
         }),
         revision: u64::MAX,
     };

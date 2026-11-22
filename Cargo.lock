@@ -1006,12 +1006,17 @@ dependencies = [
  "anyhow",
  "clap",
  "console-client",
+ "console-crop",
  "console-domain",
+ "console-integration-tests",
  "console-platform",
  "console-protocol",
  "console-pty",
  "console-ui",
+ "consoled",
+ "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tracing-subscriber",
 ]
 
@@ -1053,10 +1058,22 @@ dependencies = [
  "console-protocol",
  "console-pty",
  "console-store",
+ "proptest",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "console-crop"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1087,6 +1104,7 @@ dependencies = [
  "anyhow",
  "clap",
  "console-benchmarks",
+ "console-crop",
  "console-domain",
  "console-integration-tests",
  "console-kernel",
@@ -1096,7 +1114,10 @@ dependencies = [
  "console-session",
  "console-terminal",
  "consoled",
+ "getrandom 0.4.3",
+ "serde_json",
  "sha2 0.11.1",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1179,6 +1200,7 @@ version = "0.1.0"
 dependencies = [
  "console-domain",
  "console-terminal",
+ "console-wsl",
  "libc",
  "proptest",
  "rustix",
@@ -1273,6 +1295,7 @@ dependencies = [
  "jiff",
  "png 0.18.1",
  "prost",
+ "pulldown-cmark",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -1297,6 +1320,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-wsl-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "console-domain",
+ "console-kernel",
+ "console-pty",
+ "console-wsl",
+ "rustix",
+ "subtle",
+ "tempfile",
+]
+
+[[package]]
 name = "console_error_panic_hook"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1314,13 +1351,16 @@ dependencies = [
  "bytes",
  "clap",
  "console-client",
+ "console-crop",
  "console-domain",
  "console-platform",
  "console-protocol",
  "console-store",
  "console-sync",
+ "console-wsl",
  "proptest",
  "prost",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2129,9 +2169,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -4876,6 +4916,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6312,6 +6363,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
+
+[[package]]
 name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6379,9 +6436,9 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

@@ -117,6 +117,11 @@ mod full;
 #[path = "engine_prompt.rs"]
 mod prompt;
 
+#[path = "engine_crop.rs"]
+mod crop;
+
+pub use crop::{CropGate, CropTaken};
+
 pub use full::KernelChannel;
 
 /// How the driver set up the kernel's integration (see [`Engine::spawned`]).
@@ -323,6 +328,8 @@ struct Conn {
     credit_to_return: u64,
     /// Parts of a screen update not yet sent, with their payload lengths.
     screen_parts: VecDeque<(Frame, u64)>,
+    /// The connection carries path and link questions (host 1.3, [`host::supports_paths`]).
+    paths: bool,
 }
 
 fn host_message(body: HostBody) -> pb::HostMessage {
@@ -347,6 +354,7 @@ impl Conn {
             control: VecDeque::new(),
             credit_to_return: 0,
             screen_parts: VecDeque::new(),
+            paths: false,
         }
     }
 
@@ -845,6 +853,8 @@ pub struct Engine<S: VtScreen> {
     /// reported; of the writes the credit does not cover yet only one waits, the newest
     /// ([`Self::report_clipboard`]).
     clipboard_out: VecDeque<(common_pb::ClipboardWrite, u64)>,
+    // --- CROP (host 1.3, `engine_crop.rs`) -----------------------------------------------------
+    crop: crop::CropState,
     actions: VecDeque<Action>,
 }
 
@@ -920,6 +930,7 @@ impl<S: VtScreen> Engine<S> {
             sync_since: None,
             clipboard: host::ClipboardGate::new(),
             clipboard_out: VecDeque::new(),
+            crop: crop::CropState::default(),
             actions: VecDeque::new(),
         }
     }
@@ -1086,11 +1097,18 @@ impl<S: VtScreen> Engine<S> {
                 got: accepted.channel,
             });
         }
+        if !self.crop_accepts(accepted.negotiated) {
+            return Err(ProtocolError::Unexpected(
+                "a daemon below host protocol 1.3 while a CROP message waits",
+            ));
+        }
         tracing::info!(negotiated = %accepted.negotiated, "connected to a daemon");
         self.disconnected();
         self.epoch += 1;
         let status = pb::HostStatus::from(&self.status());
         let mut conn = Conn::new(self.epoch, host::supports_clipboard(accepted.negotiated));
+        conn.paths = host::supports_paths(accepted.negotiated);
+        self.crop_connected(accepted.negotiated);
         conn.control.push_back(unsequenced(HostBody::Status(status)));
         if self.old_input_held == 0 {
             conn.open_input_window();
@@ -1152,6 +1170,11 @@ impl<S: VtScreen> Engine<S> {
                 self.complete(host::CompletionQuery::try_from(complete)?);
                 Ok(())
             }
+            (Phase::Ready, body @ (DaemonBody::TranslatePath(_) | DaemonBody::ResolveLink(_)))
+                if self.conn.as_ref().is_some_and(|conn| conn.paths) =>
+            {
+                self.path_question(body)
+            }
             (Phase::Ack | Phase::Ready, DaemonBody::ClipboardDecision(decision)) => {
                 if self.conn.as_ref().is_some_and(|conn| conn.clipboard) {
                     self.clipboard_verdict(host::clipboard_verdict(&decision));
@@ -1209,6 +1232,7 @@ impl<S: VtScreen> Engine<S> {
     }
 
     fn drop_acked(&mut self, through_seq: u64) {
+        self.crop_acked(through_seq);
         while self.unacked.front().is_some_and(|entry| entry.seq <= through_seq) {
             if let Some(entry) = self.unacked.pop_front() {
                 self.unacked_bytes -= entry.len;
@@ -1546,7 +1570,32 @@ impl<S: VtScreen> Engine<S> {
     }
 
     fn push_event(&mut self, event: &HostEvent) {
+        self.crop_before_event(event);
         self.push_reliable(HostBody::from(event));
+        self.crop_after_event(event);
+    }
+
+    /// A path or link question (host 1.3): a session that is no WSL2 session answers
+    /// UNAVAILABLE at once (`docs/protocols/host.md` "Paths and links (1.3)": the daemon
+    /// translates host paths and resolves host links itself).
+    fn path_question(&mut self, body: DaemonBody) -> Result<(), ProtocolError> {
+        let answer = match body {
+            DaemonBody::TranslatePath(question) => {
+                let req = host::PathQuery::try_from(question)?.req;
+                let answer = host::PathAnswer { req, resolution: host::Resolution::Unavailable };
+                HostBody::PathTranslated(pb::PathTranslated::try_from(&answer)?)
+            }
+            DaemonBody::ResolveLink(question) => {
+                let req = host::LinkQuery::try_from(question)?.req;
+                let answer = host::LinkAnswer { req, resolution: host::Resolution::Unavailable };
+                HostBody::LinkResolved(pb::LinkResolved::try_from(&answer)?)
+            }
+            _ => return Err(ProtocolError::Unexpected("not a path or link question")),
+        };
+        if let Some(conn) = self.conn.as_mut() {
+            conn.control.push_back(unsequenced(answer));
+        }
+        Ok(())
     }
 
     fn push_reliable(&mut self, body: HostBody) {

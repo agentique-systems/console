@@ -284,7 +284,9 @@ mod tests {
         }
 
         async fn stop(&mut self) {
-            let reply = self.call(Request::StopDaemon(pb::StopDaemon { force: false })).await;
+            let reply = self
+                .call(Request::StopDaemon(pb::StopDaemon { force: false, hand_over: false }))
+                .await;
             assert_eq!(
                 reply,
                 Reply::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() })

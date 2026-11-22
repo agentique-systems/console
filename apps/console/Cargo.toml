@@ -20,17 +20,29 @@ tracing-subscriber.workspace = true
 # All GPUI code lives in console-ui (spec §8.1); this binary does not depend on GPUI itself. The
 # daemon is reached through console-ui's connection to it.
 console-ui.workspace = true
+# `console show` (spec §9.2): the reference CROP producer, also inside a WSL2 distribution.
+console-crop.workspace = true
+console-domain.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
+# `tests/show.rs`, Scenario J without a window: a real daemon, session host, and kernel.
+console-integration-tests = { path = "../../integration-tests" }
+# `tests/show.rs`: the default profile as the daemon's first run makes it.
+consoled.workspace = true
 # `tests/e2e.rs`, the one real end-to-end run: it talks to the daemon as a second client (to
 # ask it to stop, and to see that it is alive) and gives the daemons a directory of their own.
 console-client.workspace = true
-# `tests/workbench.rs` reads a run's output from the daemon (history and output fetch).
-console-domain.workspace = true
 # `tests/workbench.rs` puts the pinned ConPTY pair beside an optimised session host
 # (`console_pty::pin`: paths only).
 console-pty.workspace = true
 tempfile.workspace = true
+
+# Scenario J without a window (its own `main`: `console_integration_tests::runner`).
+[[test]]
+name = "show"
+harness = false
 
 [lints]
 workspace = true

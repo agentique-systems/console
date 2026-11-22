@@ -4,8 +4,9 @@
 //! (`crate::storage::Done`), has the documents show output the store removed to keep its disk
 //! budgets (spec §10.3), stops the daemon when the store fails, starts host tasks
 //! (`crate::hosts::supervisor`), stops the daemon when a forced stop's kernels do not end in
-//! time (`crate::hub::FORCED_STOP_LIMIT`), and wakes the serving layer when something of it is
-//! due (`crate::hub::Hub::serving_tick`: a debounced resize, the end of a paste).
+//! time (`crate::hub::FORCED_STOP_LIMIT`), wakes the serving layer when something of it is
+//! due (`crate::hub::Hub::serving_tick`: a debounced resize, the end of a paste), and detects
+//! profiles on demand off the runtime thread (`crate::hub::Hub::profiles_detected`).
 
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -65,6 +66,23 @@ pub async fn run(
                 }
                 Some(Order::StopAt(at)) => stop_at = Some(stop_at.map_or(at, |s| s.min(at))),
                 Some(Order::Wake(at)) => wake_at = Some(wake_at.map_or(at, |w| w.min(at))),
+                Some(Order::DetectProfiles(detecting)) => {
+                    // Off the runtime thread: detection reads files and the registry. Then a
+                    // place in the store's queue, outside the lock and outside this loop.
+                    let hub = hub.clone();
+                    tokio::spawn(async move {
+                        let detection =
+                            tokio::task::spawn_blocking(console_platform::profiles::detect)
+                                .await
+                                .ok();
+                        let store = lock(&hub).store();
+                        let permit = match store {
+                            Some(store) => store.reserve().await.ok(),
+                            None => None,
+                        };
+                        lock(&hub).profiles_detected(detecting, detection.as_ref(), permit);
+                    });
+                }
                 None => orders_open = false,
             },
             () = sleep_until(wake_at) => {

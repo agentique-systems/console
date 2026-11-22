@@ -99,6 +99,9 @@ fn defender_reported_no_detection() {
 /// for anything else that waits for a shell.
 const SLOW: Duration = Duration::from_secs(100);
 
+/// Bound for the warm-up start of a shell ([`warm_up`]).
+const WARM_UP: Duration = Duration::from_secs(120);
+
 /// The shells with a Full-level kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -175,6 +178,39 @@ fn shell(kind: Kind) -> Option<Shell> {
     }
     Some(Shell { kind, program, env })
 }
+
+/// Starts `shell` once to completion, once per test process, so that the timed sessions find it
+/// in the disk cache: a first start of PowerShell from a cold disk takes longer than the short
+/// hello timeouts the tests use to provoke the fallbacks of spec §4.2.
+fn warm_up(shell: &Shell) {
+    static DONE: [std::sync::OnceLock<()>; 4] = [const { std::sync::OnceLock::new() }; 4];
+    DONE[shell.kind as usize].get_or_init(|| {
+        let mut command = std::process::Command::new(&shell.program);
+        match shell.kind {
+            Kind::Pwsh | Kind::WindowsPowerShell => {
+                command.args(["-NoLogo", "-NonInteractive", "-Command", "exit"])
+            }
+            Kind::Bash | Kind::Zsh => command.args(["-c", "exit"]),
+        };
+        command
+            .envs(shell.env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let start = Instant::now();
+        let mut child = command.spawn().expect("the shell starts");
+        while child.try_wait().expect("wait").is_none() {
+            if start.elapsed() > WARM_UP {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{:?}: the warm-up start took longer than {WARM_UP:?}", shell.kind);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        note(shell.kind, &format!("warm-up start took {:.2}s", start.elapsed().as_secs_f64()));
+    });
+}
+
 /// Whether ICU is installed (Linux), which .NET needs unless told to run without it.
 fn has_icu() -> bool {
     ["/usr/lib/aarch64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"]
@@ -347,6 +383,7 @@ impl Session {
     /// A host for a new kernel session of `shell`, whose startup file says `startup`; the
     /// kernel must say hello within `hello` or the session runs at Raw level.
     fn new(shell: &Shell, startup: &str, hello: Duration) -> Session {
+        warm_up(shell);
         let dir = private_dir();
         let home = dir.path().join("home");
         let work = dir.path().join("work");
@@ -703,7 +740,8 @@ fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
     } else {
         "i=1; while [ $i -le 80 ]; do echo \"ck-early-$i\"; i=$((i+1)); done\necho ck-waiting\nread -r ck_answer\n"
     };
-    let session = Session::new(&shell, startup, Duration::from_secs(4));
+    // Long enough for a warmed shell to print its lines and the question before the fallback.
+    let session = Session::new(&shell, startup, Duration::from_secs(10));
     runtime().block_on(async {
         let mut daemon = session.daemon().await;
         wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
@@ -767,18 +805,23 @@ fn a_kernel_that_starts_late_continues_at_prompt_level(kind: Kind) {
         return;
     }
     let Some(shell) = shell(kind) else { return };
-    let session = Session::new(&shell, "", Duration::from_secs(4));
-    // The profile goes on only once the host has given up waiting for the kernel.
+    // The prompt window that follows the hello timeout is as long as the timeout, which covers
+    // the profile's exit once it is released.
+    let session = Session::new(&shell, "", Duration::from_secs(10));
+    // The profile (which marks that it has started) goes on only once the host has given up
+    // waiting for the kernel.
     let go = session.dir.path().join("ck-go");
+    let started = session.dir.path().join("ck-started");
     let profile = format!(
-        "Write-Output 'ck-slow-profile'\nwhile (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 100 }}\n",
+        "Write-Output 'ck-slow-profile'\nSet-Content -LiteralPath '{}' -Value started\nwhile (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 100 }}\n",
+        started.display(),
         go.display()
     );
     std::fs::write(kind.startup_file(&session.home()), profile).expect("startup file");
     runtime().block_on(async {
         let mut daemon = session.daemon().await;
         let deadline = Instant::now() + SLOW;
-        while !session.log().contains("waits for the shell's prompt") {
+        while !(session.log().contains("waits for the shell's prompt") && started.exists()) {
             assert!(Instant::now() < deadline, "{kind:?}: no fallback\n{}", session.log());
             let _ = daemon.until(Duration::from_millis(200), |_| false).await;
         }

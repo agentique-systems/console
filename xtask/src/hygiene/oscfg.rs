@@ -35,10 +35,13 @@ pub(crate) enum Scope {
 pub(crate) const OS_CFG_ALLOW: &[(&str, Scope)] = &[
     ("crates/console-platform/", Scope::Full),
     ("crates/console-pty/", Scope::Full),
-    // The WSL channel and installer crate still contains `cfg` for its Windows and Linux
-    // halves until the WSL adapter is rebuilt as `apps/console-wsl-agent` (M3); until then its
-    // `cfg` uses stay permitted, and this entry is removed together with the crate.
-    ("crates/console-wsl/", Scope::Full),
+    // The WSL2 crate (protocol A-1, the agent install, path translation, ADR-116) is
+    // platform-neutral; only these files may name an OS: the host's path style in `uri`, a test
+    // of `path`, and the system tests' POSIX shell sandbox (Git for Windows' `sh.exe`,
+    // Linux-only cases).
+    ("crates/console-wsl/src/uri.rs", Scope::Full),
+    ("crates/console-wsl/src/path.rs", Scope::Full),
+    ("crates/console-wsl/tests/system.rs", Scope::Full),
     ("apps/console-wsl-agent/", Scope::Full),
     ("xtask/", Scope::Full),
     ("benchmarks/", Scope::Full),

@@ -80,11 +80,11 @@ kill-on-close job (Windows) or a process group that is killed (POSIX).
 ### Windows (EC2 c6i.2xlarge, Windows Server, `console-runner` standard user, in-box ConPTY, debug build)
 
 The image has no pinned ConPTY, so every Windows number is the **in-box ConPTY** (the host falls
-back with a warning in its log). Load runs: **A** = 20261117-232113-f65a at 2886705 (code as
-d3c3d77), **B** = 20261117-223547-b553 at 930cfbb (its survival test hung on a bug of the
-*test* daemon, which dropped "flowing" reports of earlier hosts; fixed in e93a686). Both with
+back with a warning in its log). Load runs: **A** = 20261117-232113-f65a at e7a86af (code as
+6e967d4), **B** = 20261117-223547-b553 at 537c23d (its survival test hung on a bug of the
+*test* daemon, which dropped "flowing" reports of earlier hosts; fixed in ee005ea). Both with
 libghostty-vt, `--direct-nextest --prepare "xtask vt"`, outside cargo's kill-on-close job.
-Functional tests: run 20261117-222508-a703 at 930cfbb (`--direct-nextest`).
+Functional tests: run 20261117-222508-a703 at 537c23d (`--direct-nextest`).
 
 | What | Result (A; B in brackets) | Backend |
 |---|---|---|
@@ -118,10 +118,10 @@ backend was compared on Linux only.
 
 ### Linux arm64 (EC2 c6g.4xlarge, Ubuntu 24.04, `runner`, debug build)
 
-Two load runs: **A** = 20261117-225749-0c50 at 70b3f4d (the current survival test), **B** =
-20261117-223831-d3a6 at e93a686; both with libghostty-vt (`--prepare "xtask vt"`, `--features
-load-tests,ghostty`). **D** = 20261117-224927-47ac at e93a686, default backend
-(alacritty_terminal). Functional tests: run 20261117-230142-e9cb at d3c3d77.
+Two load runs: **A** = 20261117-225749-0c50 at a356f31 (the current survival test), **B** =
+20261117-223831-d3a6 at ee005ea; both with libghostty-vt (`--prepare "xtask vt"`, `--features
+load-tests,ghostty`). **D** = 20261117-224927-47ac at ee005ea, default backend
+(alacritty_terminal). Functional tests: run 20261117-230142-e9cb at 6e967d4.
 
 | What | Result (A; B in brackets) | Backend |
 |---|---|---|
@@ -160,15 +160,15 @@ deviation).
 | Gate | Result |
 |---|---|
 | `cargo fmt --all --check` (local) | pass |
-| Linux clippy `-D warnings`, nextest | **pass**: clippy clean; nextest 825 passed, 0 failed (run 20261117-230142-e9cb at d3c3d77) |
-| Windows clippy `-D warnings`, nextest (`--direct-nextest`) | clippy clean; nextest 859 of 862 passed (run 20261117-233728-7ce7 at 2886705): the 2 known `procenv_windows` failures of batch logons (STATUS.md) and `consoled::daemon a_daemon_with_a_client_does_not_exit_idle` (the daemon process was still alive 4 s after logging "daemon stopped"), which passed in run 20261117-222508-a703 and in the rerun 20261117-234239-f6f7 (`-p consoled -p console-platform`: 435 of 437, only the 2 known). Nothing this package changed runs after that log line. |
-| `check --all-targets --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin` (Linux builder) | **pass** for `console-session`, `console-host`, `consoled`, `console-platform`, `console-client` (run 20261117-230800-4d72 at 1964de6); `console-store` x86_64 pass (run 20261117-230800-7255); `console-store` for macOS is prevented by its C dependency: `libsqlite3-sys v0.40.0`: `cc: error: unrecognized command-line option '-mmacosx-version-min=11.0'` (run 20261117-230142-3786) |
+| Linux clippy `-D warnings`, nextest | **pass**: clippy clean; nextest 825 passed, 0 failed (run 20261117-230142-e9cb at 6e967d4) |
+| Windows clippy `-D warnings`, nextest (`--direct-nextest`) | clippy clean; nextest 859 of 862 passed (run 20261117-233728-7ce7 at e7a86af): the 2 known `procenv_windows` failures of batch logons (STATUS.md) and `consoled::daemon a_daemon_with_a_client_does_not_exit_idle` (the daemon process was still alive 4 s after logging "daemon stopped"), which passed in run 20261117-222508-a703 and in the rerun 20261117-234239-f6f7 (`-p consoled -p console-platform`: 435 of 437, only the 2 known). Nothing this package changed runs after that log line. |
+| `check --all-targets --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin` (Linux builder) | **pass** for `console-session`, `console-host`, `consoled`, `console-platform`, `console-client` (run 20261117-230800-4d72 at 098ef81); `console-store` x86_64 pass (run 20261117-230800-7255); `console-store` for macOS is prevented by its C dependency: `libsqlite3-sys v0.40.0`: `cc: error: unrecognized command-line option '-mmacosx-version-min=11.0'` (run 20261117-230142-3786) |
 
 Clippy covers `console-session`, `console-host` (with `load-tests`), `consoled`,
 `console-platform`, and the other direct dependents of `console-platform` (`console-client`,
 `console-store`). `xtask` is tested but not linted: clippy on it fails on `main` already
 (`hygiene/policy.rs`: variant `Lines` never constructed; `deps.rs:504`, `policy.rs:1216`: for
-loop over a single element; run 20261117-215943-7bba at 31db423), none of it in files this
+loop over a single element; run 20261117-215943-7bba at 6e52c78), none of it in files this
 package touched.
 
 ## Findings
@@ -251,7 +251,7 @@ said; runs listed in `docs/progress/wp/M0-13.report.md`):
    (`Frame`), written as they are; a resend is the same bytes. Linux arm64, host at its full
    budget (6,147 KiB unacknowledged, flooding kernel): **13,412–13,440 KiB RSS** (+8.9 MiB over
    the bare host's 4,500 KiB), against **34,760 KiB** (+30.3 MiB) for the code before
-   (11a100b with the same test).
+   (1312bf0 with the same test).
 7. **Property test**: reconnects that stop at each handshake stage (hanging or closing), the
    kernel's exit and the PTY's end at random points, and stores that forget what lies beyond
    the point they resume from.

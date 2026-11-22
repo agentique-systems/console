@@ -9,16 +9,97 @@
 use std::collections::BTreeMap;
 
 use console_domain::document::{Document, Snapshot};
-use console_domain::ids::{DocumentId, KernelSessionId, PaneId, WorkspaceId};
+use console_domain::ids::{DocumentId, KernelSessionId, PaneId, ProfileId, RunId, WorkspaceId};
 use console_domain::kernel::{KernelSessionInfo, Profile};
 use console_domain::output::OutputSize;
 use console_domain::time::Timestamp;
-use console_domain::workspace::{ScrollAnchor, Surface, View, Workspace};
+use console_domain::workspace::{ScrollAnchor, Surface, View, Workspace, WorkspaceSettings};
 use console_protocol::common::pb;
 use rusqlite::{Connection, OptionalExtension as _, Row};
 
 use crate::StoreError;
-use crate::codec::{cell_output_mut, convert, decode, id};
+use crate::codec::{cell_output_mut, clipboard_of, convert, decode, id, removal_of};
+
+/// A stored run batch (spec §3.6; client 2.3 "Run batches"): its runs that are still stored, in
+/// the order they were queued, and its rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBatch {
+    /// The batch's first run, which names it (it may have been deleted with its cell since).
+    pub first: RunId,
+    /// Its runs still stored, in the order they were queued.
+    pub runs: Vec<RunId>,
+    /// Whether it runs on after a failure.
+    pub continue_on_failure: bool,
+}
+
+/// Every stored workspace settings record, in workspace ID order: those that differ from the
+/// defaults (spec §10.6).
+pub(crate) fn workspace_settings(conn: &Connection) -> Result<Vec<WorkspaceSettings>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT workspace, revision, clipboard FROM workspace_settings ORDER BY workspace",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, [u8; 16]>(0)?, row.get::<_, u64>(1)?, row.get::<_, i64>(2)?))
+    })?;
+    let mut settings = Vec::new();
+    for row in rows {
+        let (workspace, revision, clipboard) = row?;
+        settings.push(WorkspaceSettings {
+            workspace: id("workspace settings", &workspace)?,
+            revision,
+            clipboard: clipboard_of(clipboard)?,
+        });
+    }
+    Ok(settings)
+}
+
+/// The detection IDs of the profiles that have one, in profile ID order.
+pub(crate) fn profile_detections(
+    conn: &Connection,
+) -> Result<Vec<(ProfileId, String)>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, detected FROM profiles WHERE detected IS NOT NULL ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, [u8; 16]>(0)?, row.get::<_, String>(1)?)))?;
+    let mut detections = Vec::new();
+    for row in rows {
+        let (profile, detected) = row?;
+        detections.push((id("profile", &profile)?, detected));
+    }
+    Ok(detections)
+}
+
+/// The default profile, if one is set.
+pub(crate) fn default_profile(conn: &Connection) -> Result<Option<ProfileId>, StoreError> {
+    let profile: Option<[u8; 16]> = conn
+        .prepare_cached("SELECT profile FROM default_profile WHERE one = 1")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    profile.map(|profile| id("default profile", &profile)).transpose()
+}
+
+/// Every stored run batch, by its first run, with its runs in order.
+pub(crate) fn run_batches(conn: &Connection) -> Result<Vec<StoredBatch>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT b.id, b.continue_on_failure, r.run FROM run_batches b \
+         JOIN run_batch_runs r ON r.batch = b.id ORDER BY b.id, r.position",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, [u8; 16]>(0)?, row.get::<_, bool>(1)?, row.get::<_, [u8; 16]>(2)?))
+    })?;
+    let mut batches: Vec<StoredBatch> = Vec::new();
+    for row in rows {
+        let (first, continue_on_failure, run) = row?;
+        let first: RunId = id("run batch", &first)?;
+        let run: RunId = id("run batch", &run)?;
+        match batches.last_mut() {
+            Some(batch) if batch.first == first => batch.runs.push(run),
+            _ => batches.push(StoredBatch { first, runs: vec![run], continue_on_failure }),
+        }
+    }
+    Ok(batches)
+}
 
 /// The stored record of a kernel session (spec §2.1 "Kernel session", §6.6): what clients see
 /// of it, plus what the daemon needs to restore it after a restart.
@@ -34,6 +115,7 @@ pub struct KernelSessionRecord {
     pub ended_at: Option<Timestamp>,
 }
 
+/// The output size in the columns `lines, bytes, longest_cells, first_line, removed` from `at`.
 fn output_size(row: &Row<'_>, at: usize) -> rusqlite::Result<Option<OutputSize>> {
     let lines: Option<u64> = row.get(at)?;
     Ok(match lines {
@@ -43,6 +125,8 @@ fn output_size(row: &Row<'_>, at: usize) -> rusqlite::Result<Option<OutputSize>>
             bytes: row.get(at + 1)?,
             longest_line_cells: row.get(at + 2)?,
             first_line: row.get(at + 3)?,
+            // Not recorded for output removed before schema v7.
+            removed: removal_of(row.get(at + 4)?),
         }),
     })
 }
@@ -243,8 +327,8 @@ pub(crate) fn document(conn: &Connection, document: DocumentId) -> Result<Docume
         .ok_or_else(|| StoreError::not_found("document", document))?;
 
     let mut statement = conn.prepare_cached(
-        "SELECT c.id, c.revision, c.body, s.lines, s.bytes, s.longest_cells, s.first_line \
-         FROM cells c LEFT JOIN output_streams s ON s.cell = c.id \
+        "SELECT c.id, c.revision, c.body, s.lines, s.bytes, s.longest_cells, s.first_line, \
+         s.removed FROM cells c LEFT JOIN output_streams s ON s.cell = c.id \
          WHERE c.document = ?1 ORDER BY c.position",
     )?;
     let rows = statement.query_map([key], |row| {
@@ -271,21 +355,37 @@ pub(crate) fn document(conn: &Connection, document: DocumentId) -> Result<Docume
     }
 
     let mut statement = conn.prepare_cached(
-        "SELECT r.body, s.lines, s.bytes, s.longest_cells, s.first_line \
-         FROM runs r JOIN cells c ON c.id = r.cell LEFT JOIN output_streams s ON s.run = r.id \
-         WHERE c.document = ?1 ORDER BY r.id",
+        "SELECT r.body, r.pinned, r.bookmarked, s.lines, s.bytes, s.longest_cells, s.first_line, \
+         s.removed FROM runs r JOIN cells c ON c.id = r.cell \
+         LEFT JOIN output_streams s ON s.run = r.id WHERE c.document = ?1 ORDER BY r.id",
     )?;
-    let rows =
-        statement.query_map([key], |row| Ok((row.get::<_, Vec<u8>>(0)?, output_size(row, 1)?)))?;
+    let rows = statement.query_map([key], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, bool>(2)?,
+            output_size(row, 3)?,
+        ))
+    })?;
     let mut runs = Vec::new();
     for row in rows {
-        let (body, size) = row?;
+        let (body, pinned, bookmarked, size) = row?;
         let mut wire = decode::<pb::Run>("run", &body)?;
         let size = size.ok_or_else(|| StoreError::corrupt("run", "no output stream"))?;
         wire.output = Some(size.into());
+        // The marks' columns are authoritative (schema v7).
+        wire.pinned = pinned;
+        wire.bookmarked = bookmarked;
         runs.push(convert("run", wire)?);
     }
 
-    let snapshot = Snapshot { document, surface: id("document", &surface)?, seq, cells, runs };
+    let snapshot = Snapshot {
+        document,
+        surface: id("document", &surface)?,
+        seq,
+        cells,
+        runs,
+        items: crate::items::document_items(conn, document)?,
+    };
     Document::from_snapshot(snapshot).map_err(|err| StoreError::corrupt("document", err))
 }

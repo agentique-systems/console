@@ -50,13 +50,13 @@ All values in milliseconds, p50 / p95 / max.
 
 | Run | Grid | Frames | Frame interval | Over 16.7 / over 50 | Frame build | of which prepaint | of which paint |
 |---|---|---:|---|---|---|---|---|
-| **D** (`aed036b`) | 80×24 | 600 | 6.04 / 7.51 / 14.13 | 0 / 0 | 1.41 / 2.08 / 2.63 | 0.42 / 0.63 / 1.09 | 0.80 / 1.23 / 1.76 |
-| **D** (`aed036b`) | 200×60 | 600 | 10.21 / 13.30 / 24.74 | 10 / 0 | 9.17 / 11.76 / 23.35 | 0.92 / 1.28 / 2.83 | 7.93 / 10.20 / 22.14 |
-| **C** (`74ed0ef`) | 80×24 | 600 | 6.55 / 10.00 / 45.21 | 4 / 0 | 1.83 / 2.45 / 3.02 | 0.54 / 0.73 / 1.24 | 1.09 / 1.33 / 2.00 |
-| **C** (`74ed0ef`) | 200×60 | 600 | 7.93 / 12.56 / 33.71 | 2 / 0 | 6.89 / 11.22 / 13.53 | 0.68 / 1.25 / 2.67 | 5.93 / 9.57 / 11.88 |
+| **D** (`90f3203`) | 80×24 | 600 | 6.04 / 7.51 / 14.13 | 0 / 0 | 1.41 / 2.08 / 2.63 | 0.42 / 0.63 / 1.09 | 0.80 / 1.23 / 1.76 |
+| **D** (`90f3203`) | 200×60 | 600 | 10.21 / 13.30 / 24.74 | 10 / 0 | 9.17 / 11.76 / 23.35 | 0.92 / 1.28 / 2.83 | 7.93 / 10.20 / 22.14 |
+| **C** (`84ebb68`) | 80×24 | 600 | 6.55 / 10.00 / 45.21 | 4 / 0 | 1.83 / 2.45 / 3.02 | 0.54 / 0.73 / 1.24 | 1.09 / 1.33 / 2.00 |
+| **C** (`84ebb68`) | 200×60 | 600 | 7.93 / 12.56 / 33.71 | 2 / 0 | 6.89 / 11.22 / 13.53 | 0.68 / 1.25 / 2.67 | 5.93 / 9.57 / 11.88 |
 | B — before the scene statistics | 80×24 | 600 | 6.92 / 9.04 / 10.94 | 0 / 0 | 1.52 / 2.45 / 3.50 | 0.47 / 0.72 / 1.26 | 0.87 / 1.36 / 1.84 |
 | B | 200×60 | 600 | 12.04 / 18.22 / 59.61 | 39 / 3 | 10.91 / 15.60 / 57.82 | 1.04 / 1.46 / 7.18 | 9.40 / 13.87 / 56.33 |
-| A3 — first build (`511924b`) | 80×24 | 300 | 6.05 / 6.33 / 6.93 | 0 / 0 | 1.49 / 2.34 / 2.80 | 0.79 / 1.24 / 1.52 | 0.58 / 0.91 / 1.09 |
+| A3 — first build (`da49249`) | 80×24 | 300 | 6.05 / 6.33 / 6.93 | 0 / 0 | 1.49 / 2.34 / 2.80 | 0.79 / 1.24 / 1.52 | 0.58 / 0.91 / 1.09 |
 | A3 | 200×60 | 300 | 8.93 / 11.88 / 15.01 | 0 / 0 | 8.31 / 11.27 / 14.35 | 3.27 / 5.14 / 5.95 | 4.73 / 7.20 / 8.25 |
 | A2 — first build | 80×24 | 300 | 6.05 / 6.63 / 12.19 | 0 / 0 | 1.45 / 2.34 / 2.80 | — | — |
 | A2 | 200×60 | 300 | 14.94 / 16.88 / 19.50 | 21 / 0 | 14.03 / 15.97 / 18.52 | — | — |
@@ -78,7 +78,7 @@ How the runs differ:
   frames per run longer than 1.5 periods): with a game on the same GPU the compositor's pacing
   is irregular. The frame build column does not depend on that and is the number to compare
   between runs. D differs from C by one lint fix in the demo.
-- **Not measured:** the review round after run D (`b97f4b5`: cursor lookup in `u32`, bounded
+- **Not measured:** the review round after run D (`d5e790d`: cursor lookup in `u32`, bounded
   and cached accessibility text, and the demo's new defaults — unfocused, off the primary
   display, no console window, never activating itself). No window was opened for it, because
   the machine was in use; it is covered by the headless tests only.

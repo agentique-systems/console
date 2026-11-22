@@ -19,7 +19,7 @@ use console_domain::run::RunStatus;
 use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
 use console_domain::search::{SearchPage, SearchPosition, SearchQuery, SearchRequest, SearchScope};
 use console_domain::time::Timestamp;
-use console_protocol::client::{ClipboardSettled, SnapshotAssembler};
+use console_protocol::client::{ClipboardSettled, KernelSessionChange, SnapshotAssembler};
 use console_protocol::common::ErrorCode;
 
 use crate::fake::{NotebookDaemon, STEP};
@@ -503,9 +503,10 @@ fn kernel_sessions_are_listed_then_followed() {
     let client = daemon.connect().unwrap();
     let events = client.events();
     client.subscribe_kernel_sessions().unwrap();
-    assert_eq!(next(&events), StreamMessage::KernelSession(Box::new(info.clone())));
+    let changed = |info: KernelSessionInfo| KernelSessionChange { info, last_input: None };
+    assert_eq!(next(&events), StreamMessage::KernelSession(Box::new(changed(info.clone()))));
     let idle = KernelSessionInfo { state: KernelState::Idle, ..info };
     daemon.kernel_session_changed(idle.clone());
-    assert_eq!(next(&events), StreamMessage::KernelSession(Box::new(idle)));
+    assert_eq!(next(&events), StreamMessage::KernelSession(Box::new(changed(idle))));
     client.unsubscribe_kernel_sessions().unwrap();
 }

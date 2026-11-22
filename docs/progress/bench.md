@@ -120,7 +120,7 @@ a new chunk file and three flushes to disk (the chunk before and after its renam
 whatever it carries: about 12 ms per 256 KB on this builder; (3) the pinned ConPTY alone
 moves 34 MB/s with the kernel writing through Rust's console stdout (UTF-16 pieces of 8 KiB).
 
-Fixes before run 2 (all in `9e9f910`): input waits only behind commands and input of its own
+Fixes before run 2 (all in `2f135b0`): input waits only behind commands and input of its own
 kernel session still queued on the store thread (`consoled` hub, `Core::host_order`); a
 session's output that reaches the flush size while its previous acknowledgement is still on its
 way waits for it and goes with the next flush (group commit, ADR-113); the flood
@@ -143,9 +143,9 @@ must all come from one commit (`compare_cli`), and M-08 runs alone (`--metric M-
 back with the next full `--save-baseline` once M2-11 is measured; until then the six metrics are
 informational (`NOT_GATED`).
 
-### M2-11: credit on write, chunks appended in place (ADR-114) — measured at fac8085 (M2-05, below)
+### M2-11: credit on write, chunks appended in place (ADR-114) — measured at ee97521 (M2-05, below)
 
-What changed after run 3 (measured at fac8085 in the M2-05 section below):
+What changed after run 3 (measured at ee97521 in the M2-05 section below):
 
 * **Credit separate from acknowledgement.** The daemon writes a session's lines to their chunk
   file every 256 KB of host messages and before every flush, and returns their credit then; it
@@ -189,7 +189,7 @@ per second, and the median and slowest step.
   output of a full surface (500 MB: 7,629 indexed rows of 64 KiB) and prints the time, and the
   part of it that the index's size bookkeeping takes (one update per row, by trigger).
 
-Measured at fac8085 in the test build (`nextest`, SQLite at `opt-level = 1`), Windows
+Measured at ee97521 in the test build (`nextest`, SQLite at `opt-level = 1`), Windows
 c6i.2xlarge and linux-arm64 c6g.4xlarge; the sizes are the same on both:
 
 | Text (640 KiB) | Rows | Counted | Pages (`dbstat`) | Counted / pages |
@@ -211,7 +211,7 @@ The deletion is about 100 ms in a test build; the per-row size bookkeeping is un
 it, the rest is FTS5's deletion of each row's entries and the rows themselves. Doing the
 bookkeeping once per statement would save at most those 7–10 ms and needs a schema change
 (version 7, the triggers), so it is kept per row (lead decision 6: proposal, not done).
-**M-08 at fac8085** (run 20261120-180335-34ee, Windows c7i.2xlarge, exclusive, `bench` profile;
+**M-08 at ee97521** (run 20261120-180335-34ee, Windows c7i.2xlarge, exclusive, `bench` profile;
 the first builder was lost to a spot interruption and the run went again on a new one; the
 installed `xtask.exe` of 07:08 predates M-08 in `xtask bench`, so the flood command of
 `xtask/src/bench.rs` was run with `remote run` directly):
@@ -256,12 +256,12 @@ What changed (ADR-114 decision 7; `consoled::storage`, `console_store::output`, 
 
 | Run (commit) | Steps of indexing (pieces or merges): p50 / p99 / slowest | Checkpoints: p50 / p99 / slowest |
 |---|---|---|
-| fac8085, M2-05 (before) | 4.27 ms / – / 143.3 ms, checkpoints and merges inside | – |
-| 20261121-102940-eac7 (cd9076d) | 5.89 / 8.63 / 8.75 ms (424) | 24.8 / 66.1 / 70.8 ms (215) |
-| 20261121-110107-8050 (6d41b11) | 5.97 / 8.93 / 12.0 ms (424) | 23.3 / 61.8 / 69.9 ms (215) |
-| 20261121-115735-648f (000d00f), slow volume | 6.03 / 20.6 / 89.3 ms (334) | 24.9 / 254 / 4,438 ms (169) |
-| 20261121-140121-551a (9aba04e, review 1), volume slow after the stage | 5.91 / 8.74 / 15.4 ms (246) | 23.8 / 242 / 6,793 ms (123) |
-| 20261121-142946-b6d1 (21ef3ba), slow volume | 5.94 / 8.83 / 518 ms (408) | 25.0 / 531 / 12,663 ms (206) |
+| ee97521, M2-05 (before) | 4.27 ms / – / 143.3 ms, checkpoints and merges inside | – |
+| 20261121-102940-eac7 (1e9e476) | 5.89 / 8.63 / 8.75 ms (424) | 24.8 / 66.1 / 70.8 ms (215) |
+| 20261121-110107-8050 (dab3eab) | 5.97 / 8.93 / 12.0 ms (424) | 23.3 / 61.8 / 69.9 ms (215) |
+| 20261121-115735-648f (6fb5517), slow volume | 6.03 / 20.6 / 89.3 ms (334) | 24.9 / 254 / 4,438 ms (169) |
+| 20261121-140121-551a (9d1f74c, review 1), volume slow after the stage | 5.91 / 8.74 / 15.4 ms (246) | 23.8 / 242 / 6,793 ms (123) |
+| 20261121-142946-b6d1 (80c0d97), slow volume | 5.94 / 8.83 / 518 ms (408) | 25.0 / 531 / 12,663 ms (206) |
 
 Steps of indexing are bounded; a checkpoint is two flushes (the log, then the scattered pages
 of the database file), about 25 ms on this volume whatever it copies, and as slow as the volume
@@ -276,14 +276,14 @@ and that FTS5's automerge is off.
 
 | Run (commit) | pty | host | host's work, one thread: emulator / + lines / + encoding | store, 256 KB | store, 1 MiB | through the store thread | end to end |
 |---|---:|---:|---|---:|---:|---:|---:|
-| 20261121-100701-9c60 (043804f) | 169.9 | 47.9 | 124.0 / 86.6 / 78.0 | 20.7 | 52.2 | 83.7 | 3.5 † |
-| 20261121-110107-8050 (6d41b11) | 158.2 | 39.8 | 117.2 / 83.2 / 74.5 | 1.7 † | 51.4 | 79.4 | (time out) |
-| 20261121-112055-d39f (8d995d6), flood first | 162.8 | 48.2 | 121.6 / 84.7 / 76.0 | 2.2 † | 53.4 | 80.2 | 4.0 † |
-| 20261121-114048-8857 (466b27c), flood first | 164.5 | 45.5 | 118.7 / 83.4 / 73.9 | 12.4 † | 3.6 † | 7.8 † | 33.2 |
-| 20261121-115735-648f (000d00f) | 160.5 | 44.9 | 102.6 / 70.9 / 63.8 | 9.0 † | 3.1 † | 5.1 † | 4.6 † |
-| 20261121-124745-fc64 (2fd21d7) | 168.7 | 48.9 | 125.1 / 86.0 / 76.7 | 1.6 † | 4.1 † | 5.1 † | 13.3: quarters 4.8 †, 20.4 †, 45.1, 43.5 |
-| 20261121-140121-551a (9aba04e, review 1) | 169.4 | 49.0 | 123.7 / 86.6 / 76.9 | 21.8 | 34.0 † | 31.2 † | 34.8: quarters 39.7, 40.0, 39.1, 25.5 † |
-| 20261121-142946-b6d1 (21ef3ba) | 168.9 | 48.3 | 123.2 / 86.6 / 75.7 | 20.7 | 43.4 | 67.1 | 9.7 †: did not finish in 90 s |
+| 20261121-100701-9c60 (a329e51) | 169.9 | 47.9 | 124.0 / 86.6 / 78.0 | 20.7 | 52.2 | 83.7 | 3.5 † |
+| 20261121-110107-8050 (dab3eab) | 158.2 | 39.8 | 117.2 / 83.2 / 74.5 | 1.7 † | 51.4 | 79.4 | (time out) |
+| 20261121-112055-d39f (53778fc), flood first | 162.8 | 48.2 | 121.6 / 84.7 / 76.0 | 2.2 † | 53.4 | 80.2 | 4.0 † |
+| 20261121-114048-8857 (172a1d4), flood first | 164.5 | 45.5 | 118.7 / 83.4 / 73.9 | 12.4 † | 3.6 † | 7.8 † | 33.2 |
+| 20261121-115735-648f (6fb5517) | 160.5 | 44.9 | 102.6 / 70.9 / 63.8 | 9.0 † | 3.1 † | 5.1 † | 4.6 † |
+| 20261121-124745-fc64 (2568a61) | 168.7 | 48.9 | 125.1 / 86.0 / 76.7 | 1.6 † | 4.1 † | 5.1 † | 13.3: quarters 4.8 †, 20.4 †, 45.1, 43.5 |
+| 20261121-140121-551a (9d1f74c, review 1) | 169.4 | 49.0 | 123.7 / 86.6 / 76.9 | 21.8 | 34.0 † | 31.2 † | 34.8: quarters 39.7, 40.0, 39.1, 25.5 † |
+| 20261121-142946-b6d1 (80c0d97) | 168.9 | 48.3 | 123.2 / 86.6 / 75.7 | 20.7 | 43.4 | 67.1 | 9.7 †: did not finish in 90 s |
 
 † The builder's volume was slow then: chunk-file flushes of about 1 MB took 150–900 ms (the
 daemon's slow-commit reports: `flush_ms` up to 913, `commit_ms` up to 1,018), so the store ran at
@@ -313,7 +313,7 @@ Where the time goes, on a volume that was not slow:
   close to what the session host gives; M-08's 50 MB/s needs a faster session host.
 * **Live cell** during the flood: p95 0.29–0.89 ms against 0.28–0.45 ms idle (all runs).
 
-**Review 1** (commits 9aba04e and 21ef3ba; runs 551a and b6d1 above, both on new builders whose
+**Review 1** (commits 9d1f74c and 80c0d97; runs 551a and b6d1 above, both on new builders whose
 volume turned slow during the run: chunk-file flushes of 92–179 ms in 551a and up to 2 s in b6d1,
 idle checkpoints up to 6.8 and 12.7 s):
 
@@ -347,10 +347,10 @@ profile, root volume (no scratch volume yet).
 
 | Run (commit) | host stage | loop feeding the engine | host CPU | engine alone, one thread | its parts alone: emulator / + lines / + encoding | daemon's decoding |
 |---|---:|---:|---:|---:|---|---:|
-| 20261121-162117-be67 (c1fd208) | 43.7 MB/s | 5,644 of 5,875 ms (22.0 ms/MB) | 1.04 cores | – | 114.9 / 80.9 / 70.9 MB/s | – |
-| 20261121-163901-7fdc (fae66d7) | 45.2 MB/s | 5,433 of 5,675 ms (21.2 ms/MB) | 1.03 cores | 49.9 MB/s | 112.6 / 77.9 / 69.5 MB/s | 255 MB/s |
-| 20261121-170958-8191 (72a14da = 5d513c6 + docs), scratch volume | 62.8 MB/s | 3,865 of 4,085 ms (15.1 ms/MB) | 1.01 cores | 79.8 MB/s | 123.9 / 111.1 / 107.2 MB/s; with the engine's scanning and framing 95.2 | 272 MB/s |
-| 20261121-172655-5baf (cd1c433), scratch volume | 62.4 MB/s | 3,904 of 4,118 ms (15.2 ms/MB) | 1.04 cores | 86.7 MB/s | 122.7 / 112.9 / 110.5 MB/s; with the engine's scanning and framing 104.1 | 271 MB/s |
+| 20261121-162117-be67 (45ebba2) | 43.7 MB/s | 5,644 of 5,875 ms (22.0 ms/MB) | 1.04 cores | – | 114.9 / 80.9 / 70.9 MB/s | – |
+| 20261121-163901-7fdc (c2069b6) | 45.2 MB/s | 5,433 of 5,675 ms (21.2 ms/MB) | 1.03 cores | 49.9 MB/s | 112.6 / 77.9 / 69.5 MB/s | 255 MB/s |
+| 20261121-170958-8191 (3e28c02 = 4d01d2e + docs), scratch volume | 62.8 MB/s | 3,865 of 4,085 ms (15.1 ms/MB) | 1.01 cores | 79.8 MB/s | 123.9 / 111.1 / 107.2 MB/s; with the engine's scanning and framing 95.2 | 272 MB/s |
+| 20261121-172655-5baf (fbf2a6c), scratch volume | 62.4 MB/s | 3,904 of 4,118 ms (15.2 ms/MB) | 1.04 cores | 86.7 MB/s | 122.7 / 112.9 / 110.5 MB/s; with the engine's scanning and framing 104.1 | 271 MB/s |
 
 * **The loop thread is saturated by the engine**, not by I/O: over the stage it spent 96 % of
   its time feeding the engine, under 4 % waiting for chunks, the daemon, or room in the
@@ -362,11 +362,11 @@ profile, root volume (no scratch volume yet).
 * **The engine costs more than its parts.** On one thread with nothing else running the real
   engine moves 49.9 MB/s (20.0 ms/MB), its parts measured alone 69.5 MB/s (14.4 ms/MB). In the
   host it costs 21.2 ms/MB, so contention with the pseudoterminal and the daemon adds little.
-* **Step 1 (fae66d7): the shown-text tracker** (Prompt level's `Shown`) ran a per-byte state
+* **Step 1 (c2069b6): the shown-text tracker** (Prompt level's `Shown`) ran a per-byte state
   machine with a deque push and pop on every byte of output; it now takes the text between
   escape sequences a run at a time (property test against the per-byte rules): feeding 22.0 →
   21.2 ms/MB, host stage 43.7 → 45.2 MB/s.
-* **Step 2 (5d513c6): plain lines straight to their wire form** (printable ASCII, one cell per
+* **Step 2 (4d01d2e): plain lines straight to their wire form** (printable ASCII, one cell per
   byte, one segment: the text is moved, not copied through the domain's types and back;
   property test that the result equals the general path's). The detour through `LogicalLine`
   (sanitizing and counting each line's characters, validating it, several allocations and two
@@ -378,20 +378,20 @@ profile, root volume (no scratch volume yet).
   (`S:\<run>`): **51.4 MB/s** (quarters 50.8, 54.2, 51.4, 49.5), commits every 17.6 ms (p50,
   slowest 61 ms), no warning in the daemon's log, the daemon 0.50 cores, its working set 14 →
   24 MiB, the live cell p95 0.27 ms idle and 0.91 ms during the flood.
-* **Step 3 (cd1c433): each line encoded once.** Lines are encoded into their message's buffer
+* **Step 3 (fbf2a6c): each line encoded once.** Lines are encoded into their message's buffer
   as they join it and the `output` frame is built around them (`host::output_frame`, byte for
   byte the codec's frame, property test), instead of prost measuring every line three more
   times with the whole message: the engine alone 79.8 → 86.7 MB/s, the framed pass 95.2 →
   104.1; the host stage unchanged (62.4, within noise). End to end (5baf) **52.9 MB/s**
   (quarters 52.7, 54.3, 53.1, 51.5).
 * **What bounds the end-to-end flood now: the daemon's output credit.** The flood's own session
-  host (counters printed by the flood since cd1c433) fed its engine 72 % of the 18.9 s and
+  host (counters printed by the flood since fbf2a6c) fed its engine 72 % of the 18.9 s and
   waited for the daemon 26 % (5,267 waits, 5.0 s): the 1 MB window (spec §10.3) returns 256 KB
   at a time once the store thread has written those lines (ADR-114), about 19 ms after they
   were sent. More end-to-end headroom needs that round trip shorter (the store thread's order
   of work) or the window or write size changed; the host has about a quarter to spare.
 * **The three confirming runs (lead, after the merge; shipped build, no counters; product code of
-  main b2f8fbb, sent from 10e838f; exclusive c7i.2xlarge, scratch volume):**
+  main ee62e7c, sent from e1ad835; exclusive c7i.2xlarge, scratch volume):**
 
   | Run | End to end | pty | host stage | emulator alone | store thread | live cell p95 in the flood |
   |---|---|---|---|---|---|---|
@@ -406,7 +406,7 @@ profile, root volume (no scratch volume yet).
   the host's ~25 % between its engine alone and its stage) goes to M3 with Spike S, which meets
   M-08 on Windows and Linux. Baselines are not registered: they come from one full
   `--save-baseline` run at one commit.
-* **Linux after M2-16 (lead, 20261121-202401-c99a at b2f8fbb; c7g.4xlarge, exclusive, the scratch
+* **Linux after M2-16 (lead, 20261121-202401-c99a at ee62e7c; c7g.4xlarge, exclusive, the scratch
   volume's first Linux run: `/dev/nvme1n1`, ext4):** end to end **32.3 MB/s** (quarters 32.3, 31.8,
   32.3, 32.8); pty 53.5, host stage 37.3 (221,698 messages of 1.3 KiB: one per small pty read),
   engine alone 86.8–101.4, store thread 107.4; live cell p95 1.24 ms in the flood; daemon 8 → 14 MiB.
@@ -498,7 +498,7 @@ M-04.host.*, M-05.pwsh, M-07.ipc.connect, the three vt.throughput.*.
 
 ## M-05 end to end (Windows, c7i.2xlarge, optimised build)
 
-Measured on the reference builder in three runs at different commits (pwsh and winps at d43d05e, Git Bash at 24fcee2). **No baseline is stored yet**: `compare_cli::committed_baselines_for_this_platform_are_usable_by_the_gate` requires every committed baseline to come from one commit, so the e2e baselines must be saved together with the others by one `cargo xtask bench --os windows --save-baseline` (my attempt stopped on an expired AWS SSO session). Until then `xtask bench` reports these three as having no baseline. They are listed in `NOT_GATED` (spread unknown).
+Measured on the reference builder in three runs at different commits (pwsh and winps at 5c83bc1, Git Bash at 2e34b6f). **No baseline is stored yet**: `compare_cli::committed_baselines_for_this_platform_are_usable_by_the_gate` requires every committed baseline to come from one commit, so the e2e baselines must be saved together with the others by one `cargo xtask bench --os windows --save-baseline` (my attempt stopped on an expired AWS SSO session). Until then `xtask bench` reports these three as having no baseline. They are listed in `NOT_GATED` (spread unknown).
 
 | Metric | p50 | p95 | Target | n |
 |---|---:|---:|---:|---:|

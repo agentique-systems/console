@@ -225,7 +225,7 @@ fn every_request_gets_exactly_one_answer_and_unserved_ones_are_unsupported() {
     // hello. One answer each, in order, and nothing else.
     let mut raw = Raw::connect(&daemon.channel);
     raw.handshake();
-    let stop = raw.send(Request::StopDaemon(pb::StopDaemon { force: true }));
+    let stop = raw.send(Request::StopDaemon(pb::StopDaemon { force: true, hand_over: false }));
     raw.send_frame(&pb::ClientMessage {
         request_id: 100,
         operation_id: vec![9; 16],
@@ -277,7 +277,7 @@ fn an_operation_repeated_on_a_new_connection_gets_its_first_answer() {
     raw.send_frame(&pb::ClientMessage {
         request_id: 5,
         operation_id: id,
-        body: Some(Request::StopDaemon(pb::StopDaemon { force: true })),
+        body: Some(Request::StopDaemon(pb::StopDaemon { force: true, hand_over: false })),
     });
     match raw.recv(STEP) {
         Received::Frame(pb::ServerMessage { request_id: 5, body: Some(Reply::Error(e)) }) => {

@@ -1,6 +1,6 @@
 # M3: remote-run slots (binding for every M3 work package)
 
-The human's PC allows at most **two** local `xtask remote run` watchers at a time across all agents
+The human's PC allows at most **three** local (two while the human is gaming) `xtask remote run` watchers at a time across all agents
 and the lead. Before **every** remote run (including `xtask bench` and `remote try`):
 
 1. Run `pwsh -File C:\Users\phili\AppData\Local\Temp\claude\ba6e7f80ee4264a4\b37651bf-9aeb-40bb-a419-573e63f99848\scratchpad\slot.ps1`.

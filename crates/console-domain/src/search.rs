@@ -18,6 +18,8 @@
 //! * Case is compared by [`fold_case`]; a search resumes after a position as
 //!   [`SearchQuery::resume_after`] says; [`OutputSearch`] searches a stream of any length in
 //!   bounded memory.
+//! * With an item scope ([`SearchScope::Item`]), the whole fallback text of one typed output
+//!   item (spec §9.1), which document metadata holds only the start of.
 //! * Not the text of cells (commands, drafts, Markdown sources): that is document metadata,
 //!   which every subscribed client holds (spec §7.4 kind 1) and searches itself with
 //!   [`SearchQuery::find`].
@@ -28,7 +30,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use crate::ids::{CellId, SurfaceId};
+use crate::ids::{CellId, ItemId, SurfaceId};
 use crate::limits::{MAX_SEARCH_MATCHES, MAX_SEARCH_TEXT_BYTES, MAX_TEXT_BYTES, has_control_chars};
 use crate::output::{LogicalLine, OutputSource};
 
@@ -198,6 +200,41 @@ impl SearchQuery {
         }
         found.extend(search.finish());
         found
+    }
+
+    /// One page of a search of an item's fallback text `text` (client.md "Search", item scope):
+    /// its matches after `after`, as matches in `cell` at positions of `target` (the item's
+    /// target) in the lines [`crate::item::fallback_lines`] makes of the text, at most
+    /// [`page_limit`] of `limit`. While more remain, `next` is the page's last match. The text
+    /// is read one line at a time and the search stops once the page is full, so the work and
+    /// the memory are bounded by the page, not by the text (a whole fallback text is up to
+    /// 1 MB).
+    #[must_use]
+    pub fn item_page(
+        &self,
+        cell: CellId,
+        target: OutputSource,
+        text: &str,
+        after: Option<&SearchPosition>,
+        limit: u32,
+    ) -> SearchPage {
+        let limit = page_limit(limit);
+        let mut search = OutputSearch::new(self, cell, target);
+        let mut matches: Vec<SearchMatch> = Vec::new();
+        for (index, line) in (0..).zip(crate::item::fallback_lines(text)) {
+            let found = search.push(index, &line);
+            matches.extend(found.into_iter().filter(|m| comes_after(&m.at, after)));
+            if matches.len() > limit {
+                break;
+            }
+        }
+        if matches.len() <= limit {
+            let found = search.finish();
+            matches.extend(found.into_iter().filter(|m| comes_after(&m.at, after)));
+        }
+        let next = (matches.len() > limit).then(|| matches[limit - 1].at);
+        matches.truncate(limit);
+        SearchPage { matches, next, unsearchable: false }
     }
 }
 
@@ -461,6 +498,13 @@ pub enum SearchScope {
     Cell(CellId),
     /// Every cell of a surface's document.
     Surface(SurfaceId),
+    /// The whole fallback text of one typed output item (client 2.3; spec §9.1 "used for
+    /// search"), as the lines [`crate::item::fallback_lines`] makes of it
+    /// ([`SearchQuery::item_page`]). Its matches name the item's cell and, as their source, the
+    /// item's target; their positions are compared only with each other, and on the wire each
+    /// names the item (client.md "Search"), so a find that merges scopes never takes one for a
+    /// match in output.
+    Item(ItemId),
 }
 
 /// A place in the order of search results: output sources in the order of their IDs (UUIDv7:
@@ -866,6 +910,29 @@ mod tests {
         assert_eq!(page_limit(0), MAX_SEARCH_MATCHES);
         assert_eq!(page_limit(10), 10);
         assert_eq!(page_limit(u32::MAX), MAX_SEARCH_MATCHES);
+    }
+
+    #[test]
+    fn an_items_fallback_text_is_searched_in_pages_as_its_lines() {
+        // Client.md "Search", item scope: the lines `fallback_lines` makes, paged.
+        let q = SearchQuery { text: "ab".into(), ignore_case: false };
+        let (cell, target) = (CellId::new(), OutputSource::Run(RunId::new()));
+        let text = "ab\tab\nx\nab";
+        let lines: Vec<LogicalLine> = crate::item::fallback_lines(text).collect();
+        let all = q.find_in_output(cell, target, 0, &lines);
+        assert_eq!(all.len(), 3);
+        let whole = q.item_page(cell, target, text, None, 0);
+        assert_eq!((whole.matches.clone(), whole.next), (all.clone(), None));
+        let first = q.item_page(cell, target, text, None, 2);
+        assert_eq!(first.matches, all[..2]);
+        assert_eq!(first.next, Some(all[1].at), "the last match of a full page");
+        let rest = q.item_page(cell, target, text, first.next.as_ref(), 2);
+        assert_eq!((rest.matches, rest.next), (all[2..].to_vec(), None));
+        // A text of a million matches stops at the page.
+        let many = "a".repeat(1_000_000);
+        let one = SearchQuery { text: "a".into(), ignore_case: false };
+        let page = one.item_page(cell, target, &many, None, 10);
+        assert_eq!((page.matches.len(), page.next), (10, Some(page.matches[9].at)));
     }
 
     proptest! {

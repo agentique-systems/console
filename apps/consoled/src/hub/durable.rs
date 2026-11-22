@@ -194,7 +194,7 @@ mod tests {
         let mut durable = DurableOperations::load(vec![record, other], Timestamp(1_060_000), start);
         assert_eq!(durable.len(), 1);
         assert_eq!(durable.repeat(id, &rename("b"), start), Some(Ok(answer)));
-        let stop = Request::StopDaemon(pb::StopDaemon { force: false });
+        let stop = Request::StopDaemon(pb::StopDaemon { force: false, hand_over: false });
         assert_eq!(
             durable.repeat(id, &stop, start).map(|r| r.map_err(|e| e.code)),
             Some(Err(ErrorCode::Unsupported))
@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn kinds_are_field_numbers() {
-        let stop = Request::StopDaemon(pb::StopDaemon { force: true });
+        let stop = Request::StopDaemon(pb::StopDaemon { force: true, hand_over: false });
         assert_ne!(request_kind(&rename("a")), request_kind(&stop));
         assert_eq!(request_kind(&rename("a")), request_kind(&rename("b")));
     }

@@ -4,9 +4,15 @@
 //! The daemon is the one authority. It keeps, per kernel session and in memory only, a
 //! [`ClipboardSession`] (the verdict, at most one open question, at most one write held behind
 //! it), the clients its open question went to, and the one client that writes. It decides from
-//! its own setting ([`Clipboards::policy`]: the daemon's `--clipboard`, Ask or Deny, default
-//! Ask; every workspace has it until workspace settings exist) and the user's answer, never
-//! from anything a session host says. A daemon that restarts holds no verdict and asks again,
+//! its own setting for the kernel session's surface (`Notebook::clipboard_policy`: the strictest
+//! of the settings of the workspaces that show it, client 2.3 "Workspace settings"; a workspace
+//! with default settings, and a surface no workspace shows, has the daemon's `--clipboard`, Ask or
+//! Deny, default Ask; the daemon's Deny is a floor) and the user's answer, never from anything a
+//! session host says. A host is told a verdict at every connection, and the daemon keeps a state
+//! for its session from then on. A change of
+//! that setting (a settings change, a layout transaction, a view's close or reopen, a workspace's
+//! deletion) is applied to every session with a state at once ("Settle on a setting change",
+//! [`Hub::reapply_clipboard_policies`]). A daemon that restarts holds no verdict and asks again,
 //! as does a restarted kernel (a new kernel session).
 //!
 //! * **Who is asked:** every client of client protocol 2.2 subscribed to the document of the
@@ -21,8 +27,8 @@
 //!   kernel session. Only it gets the session's writes (requests without `ask`): first the
 //!   newest of the question's write and the write held behind it, then every later one. The
 //!   other clients only close their questions. When the writer leaves, the session is undecided
-//!   again and its next write asks again. (Under the setting Allow, which only tests set, the
-//!   writer is the longest-connected 2.2 client that shows the surface.)
+//!   again and its next write asks again. (Under the setting Allow the writer is the
+//!   longest-connected 2.2 client that shows the surface.)
 //! * **Bounded per client:** a client's clipboard messages wait here until its queue has room
 //!   (`Hub::pump` takes them before its other stream messages). Per kernel session at most one
 //!   request and one settlement wait, a newer one replacing the one waiting in its place, and a
@@ -72,12 +78,13 @@ struct ClientMessages {
 /// One kernel session's writes (see the module documentation).
 #[derive(Debug, Default)]
 struct KernelClipboard {
+    /// The verdict, the open question, and the newest write held while it is open.
     session: ClipboardSession,
+    /// The setting last applied to the session (the strictest of the workspaces that show its
+    /// surface): a change of it is applied with `ClipboardSession::policy_changed`.
+    policy: ClipboardPolicy,
     /// The clients the open question went to.
     asked: BTreeSet<ConnId>,
-    /// The write the open question shows: the writer gets it when it allows, unless a newer
-    /// one was held behind the question.
-    question: Option<ClipboardWrite>,
     /// The one client that gets the session's writes.
     writer: Option<ConnId>,
 }
@@ -85,30 +92,15 @@ struct KernelClipboard {
 /// The daemon's state for OSC 52 writes (see the module documentation).
 #[derive(Debug, Default)]
 pub struct Clipboards {
-    policy: ClipboardPolicy,
     kernels: HashMap<KernelSessionId, KernelClipboard>,
     clients: HashMap<ConnId, ClientMessages>,
 }
 
 impl Clipboards {
-    /// No kernel session asked anything yet; the setting is `policy`.
-    #[must_use]
-    pub fn new(policy: ClipboardPolicy) -> Self {
-        Self { policy, ..Self::default() }
-    }
-
-    /// The daemon's setting for every workspace (spec §12.2 "per-workspace setting"; until
-    /// workspace settings exist every workspace has the daemon's), so for every surface
-    /// ([`ClipboardPolicy::strictest`] of equal settings).
-    #[must_use]
-    pub fn policy(&self) -> ClipboardPolicy {
-        self.policy
-    }
-
-    /// The verdict in effect for `kernel`: the setting's when it decides (Allow, Deny), the
-    /// session's under Ask (Undecided before any answer).
-    fn verdict(&self, kernel: KernelSessionId) -> ClipboardVerdict {
-        match self.policy {
+    /// The verdict in effect for `kernel` under the setting `policy`: the setting's when it
+    /// decides (Allow, Deny), the session's under Ask (Undecided before any answer).
+    fn verdict(&self, kernel: KernelSessionId, policy: ClipboardPolicy) -> ClipboardVerdict {
+        match policy {
             ClipboardPolicy::Allow => ClipboardVerdict::Allow,
             ClipboardPolicy::Deny => ClipboardVerdict::Deny,
             ClipboardPolicy::Ask => self
@@ -186,16 +178,15 @@ impl Clipboards {
         for (kernel, state) in &mut self.kernels {
             if state.writer == Some(conn) {
                 state.writer = None;
-                if self.policy == ClipboardPolicy::Ask {
+                if state.policy == ClipboardPolicy::Ask {
                     // The allow was this client's: the session asks again.
-                    *state = KernelClipboard::default();
+                    *state = KernelClipboard { policy: state.policy, ..KernelClipboard::default() };
                     closed
                         .push((*kernel, vec![ClipboardAction::TellHost(state.session.verdict())]));
                     continue;
                 }
             }
             if state.asked.remove(&conn) && state.asked.is_empty() {
-                state.question = None;
                 closed.push((*kernel, state.session.abandon()));
             }
         }
@@ -206,11 +197,65 @@ impl Clipboards {
 impl Hub {
     /// The verdict the host of `kernel` hears when its connection is resumed (host.md
     /// "Clipboard (1.2)": on every connection, Undecided when there is none).
+    ///
+    /// From then on the daemon keeps a state for the live kernel session, with the setting the
+    /// verdict came from, so that a later change of the setting reaches its host
+    /// ([`Hub::reapply_clipboard_policies`]): a host told Deny at its connection drops every
+    /// write, so no write would ever make one.
     #[must_use]
-    pub fn clipboard_host_verdict(&self, kernel: KernelSessionId) -> ClipboardVerdict {
-        self.core
-            .as_ref()
-            .map_or(ClipboardVerdict::Undecided, |core| core.clipboards.verdict(kernel))
+    pub fn clipboard_host_verdict(&mut self, kernel: KernelSessionId) -> ClipboardVerdict {
+        let policy = self.clipboard_policy_of(kernel);
+        let Some(core) = self.core.as_mut() else { return ClipboardVerdict::Undecided };
+        let live = core.notebook.kernel(kernel).is_some_and(|k| k.session().state().is_live());
+        if live {
+            let created = !core.clipboards.kernels.contains_key(&kernel);
+            let state = core.clipboards.kernels.entry(kernel).or_default();
+            let actions = if created {
+                // The host hears the setting's verdict now: nothing else to tell.
+                state.policy = policy;
+                let _ = state.session.policy_changed(policy);
+                Vec::new()
+            } else if state.policy != policy {
+                state.policy = policy;
+                state.session.policy_changed(policy)
+            } else {
+                Vec::new()
+            };
+            self.clipboard_actions(kernel, actions);
+        }
+        let Some(core) = self.core.as_ref() else { return ClipboardVerdict::Undecided };
+        core.clipboards.verdict(kernel, policy)
+    }
+
+    /// The clipboard setting for the kernel session `kernel` now: the strictest of the settings
+    /// of the workspaces that show its surface (`Notebook::clipboard_policy`).
+    fn clipboard_policy_of(&self, kernel: KernelSessionId) -> ClipboardPolicy {
+        let Some(core) = self.core.as_ref() else { return ClipboardPolicy::default() };
+        match core.notebook.kernel(kernel).map(|live| live.session().surface()) {
+            Some(surface) => core.notebook.clipboard_policy(surface),
+            None => core.notebook.clipboard_default,
+        }
+    }
+
+    /// Applies the clipboard setting now in effect to every kernel session the daemon keeps a
+    /// clipboard state for, where it changed (client.md "Workspace settings": a settings change,
+    /// a layout transaction, a view's close or reopen, or a workspace's deletion): an open
+    /// question the new setting decides is settled as an answer would settle it, and the host is
+    /// told a changed verdict. Called under the lock of the change, before any later request.
+    pub(super) fn reapply_clipboard_policies(&mut self) {
+        let Some(core) = self.core.as_ref() else { return };
+        let kernels: Vec<KernelSessionId> = core.clipboards.kernels.keys().copied().collect();
+        for kernel in kernels {
+            let policy = self.clipboard_policy_of(kernel);
+            let Some(core) = self.core.as_mut() else { return };
+            let Some(state) = core.clipboards.kernels.get_mut(&kernel) else { continue };
+            if state.policy == policy {
+                continue;
+            }
+            state.policy = policy;
+            let actions = state.session.policy_changed(policy);
+            self.clipboard_actions(kernel, actions);
+        }
     }
 
     /// The host of `kernel` reported an OSC 52 write: decided by the setting, by the session's
@@ -221,9 +266,10 @@ impl Hub {
             tracing::debug!(kernel_session = %kernel, "a clipboard write of a kernel session that is not live was dropped");
             return;
         };
+        let policy = self.clipboard_policy_of(kernel);
         let Some(core) = self.core.as_mut() else { return };
-        let policy = core.clipboards.policy;
         let state = core.clipboards.kernels.entry(kernel).or_default();
+        state.policy = policy;
         let actions = state.session.write(policy, write, !clients.is_empty());
         self.clipboard_actions(kernel, actions);
     }
@@ -244,6 +290,7 @@ impl Hub {
                 return refuse(RemoteError::new(ErrorCode::Unsupported, error.to_string()));
             }
         };
+        let policy = self.clipboard_policy_of(kernel);
         let Some(core) = self.core.as_mut() else {
             return refuse(RemoteError::new(ErrorCode::NotFound, "no such kernel session"));
         };
@@ -253,20 +300,17 @@ impl Hub {
         }
         let actions = match core.clipboards.kernels.get_mut(&kernel) {
             Some(state) => {
-                let (verdict, mut actions) = state.session.answer(decide.allow);
+                // The session delivers the newest of the question's write and the one held
+                // behind it (`ClipboardSession::answer`).
+                let (verdict, actions) = state.session.answer(decide.allow);
                 if verdict == ClipboardVerdict::Allow && !actions.is_empty() {
                     state.writer = Some(conn);
-                    // The question's own write, unless a newer one was held behind it.
-                    let held = actions.iter().any(|a| matches!(a, ClipboardAction::Deliver(_)));
-                    if let Some(asked) = state.question.take().filter(|_| !held) {
-                        actions.insert(0, ClipboardAction::Deliver(asked));
-                    }
                 }
                 actions
             }
             None => Vec::new(),
         };
-        let verdict = core.clipboards.verdict(kernel);
+        let verdict = core.clipboards.verdict(kernel, policy);
         self.clipboard_actions(kernel, actions);
         let settled = ClipboardSettled { kernel_session: kernel, verdict };
         Outcome::Now(Answer::ClipboardDecided((&settled).into()), Next::Continue)
@@ -336,16 +380,12 @@ impl Hub {
                     }
                     let state = clipboards.kernels.entry(kernel).or_default();
                     state.asked = clients.iter().copied().collect();
-                    state.question = Some(write);
                 }
                 ClipboardAction::Settle(verdict) => {
                     let asked = clipboards
                         .kernels
                         .get_mut(&kernel)
-                        .map(|state| {
-                            state.question = None;
-                            std::mem::take(&mut state.asked)
-                        })
+                        .map(|state| std::mem::take(&mut state.asked))
                         .unwrap_or_default();
                     let settled = ClipboardSettled { kernel_session: kernel, verdict };
                     for conn in asked {

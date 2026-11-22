@@ -165,6 +165,7 @@ impl DaemonDocument {
                     bytes: old.bytes + 10 * u64::from(k),
                     longest_line_cells: old.longest_line_cells.max(u64::from(k) * 3),
                     first_line: old.first_line,
+                    removed: old.removed,
                 };
                 one(self.doc.grow_output(OutputSource::Run(run), size))
             }
