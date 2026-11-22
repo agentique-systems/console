@@ -1128,9 +1128,12 @@ mod tests {
   $cell = $failed.Cell
   $first = NumberOf $failed
 
-  # 2. Edited in place to `cargo test parser` and run in the same cell: a click on its header, F2,
-  # the text, Enter.
-  [void](ClickId "console.cell.$cell.header")
+  # 2. Edited in place to `cargo test parser` and run in the same cell, by keyboard: Ctrl+Up from
+  # the input editor gives the last cell the keyboard (and scrolls to it), F2, the text, Enter.
+  [void](FocusEditor $pane)
+  Keys '^{UP}'
+  $current = WaitFor { $h = ById "console.cell.$cell.header"; if ($h -and $h.Current.HasKeyboardFocus) { $h } } 10
+  Check 'B' 'Ctrl+Up gives the cell the keyboard' ($null -ne $current)
   Keys '{F2}'
   $editor = WaitFor { ById "console.cell.$cell.editor" } 10
   Check 'B' "F2 opens the cell's editor in place" ($null -ne $editor)
@@ -1148,8 +1151,13 @@ mod tests {
   $cargoCells = @(HeadersIn $pane | Where-Object { $_.Label -match 'command: "cargo test' })
   Check 'B' 'no new cell: the run was in place' ($cargoCells.Count -eq 1) "$($cargoCells.Count) cargo cells"
 
-  # 3. The run history, one click away; one more click shows the earlier run with its output.
-  [void](ClickId "console.cell.$cell.action.history")
+  # 3. The run history (Ctrl+Up to the cell, Ctrl+Shift+H, or a click on "1 earlier run"); one
+  # click on a run shows it with its output.
+  Check 'B' '"1 earlier run" is a button that opens the run history' ($null -ne (ById "console.cell.$cell.action.history"))
+  [void](FocusEditor $pane)
+  Keys '^{UP}'
+  [void](WaitFor { $h = ById "console.cell.$cell.header"; if ($h -and $h.Current.HasKeyboardFocus) { $h } } 10)
+  Keys '^+h'
   $rows = WaitFor {
     $r = @(Matching (PaneById $pane).Element "^console\.cell\.$cell\.run\.[0-9a-f-]+$")
     if ($r.Count -ge 2) { $r }
