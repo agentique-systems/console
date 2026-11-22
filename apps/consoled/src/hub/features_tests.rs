@@ -144,6 +144,31 @@ fn a_subscriber_behind_the_events_kept_is_overrun() {
     assert_eq!(next.seq, 2);
 }
 
+/// The events kept are bounded by their bytes as well as by their count: a subscriber behind
+/// them is overrun, a resume from before them starts afresh, one within them resumes.
+#[test]
+fn the_events_kept_are_bounded_by_bytes_too() {
+    const BYTES: usize = 256;
+    let mut stream =
+        super::super::WorkbenchStream::with_limits(client::WORKBENCH_EVENTS_KEPT, BYTES);
+    assert_eq!(stream.subscribe(1, None).seq, 0);
+    for _ in 0..64 {
+        let change =
+            console_protocol::client::WorkbenchChange::DefaultProfile(Some(ProfileId::new()));
+        stream.publish(change);
+    }
+    let kept = stream.kept_bytes();
+    assert!(kept > 0 && kept <= BYTES, "{kept} bytes kept");
+    assert!(matches!(stream.next(1), Some(Answer::Unsubscribed(_))), "event 1 is gone: overrun");
+    let afresh = stream.subscribe(1, Some(1));
+    assert!(!afresh.resumed && afresh.seq == 64, "{afresh:?}");
+    let resumed = stream.subscribe(1, Some(63));
+    assert!(resumed.resumed);
+    let Some(Answer::WorkbenchEvent(last)) = stream.next(1) else { panic!("event 64") };
+    assert_eq!(last.seq, 64);
+    assert_eq!(stream.next(1), None);
+}
+
 /// Spec §10.6: a workspace's settings are stored with their revision and read back by the
 /// next daemon.
 #[tokio::test]

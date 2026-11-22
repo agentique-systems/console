@@ -477,7 +477,7 @@ async fn the_setting_allows_or_denies_without_asking() {
     let mut a = fx.client(client::V2_2, true);
     fx.write("a");
     assert!(a.read_all(&mut fx.hub).is_empty());
-    assert_eq!(fx.told(kernel), [ClipboardVerdict::Deny]);
+    assert!(fx.told(kernel).is_empty(), "it heard deny when it connected");
     assert_eq!(decided(&fx.decide(&mut a, kernel, true)), ClipboardVerdict::Deny);
 }
 
@@ -541,22 +541,14 @@ impl Fixture {
     }
 }
 
-/// Client 2.3 "Workspace settings" ("Settle on a setting change"): a setting of the workspace
-/// that shows the surface decides an open question as an answer would. After Allow the newest
-/// of the question's write and the write held behind it goes to the writer under the setting
-/// (the longest-connected client that shows the surface) before the settlement, every asked
-/// client closes its prompt, and the host hears allow; Deny is told at once and nothing is
-/// written after it. When the view closes the surface is shown in no workspace: the daemon's
-/// own setting (Ask) applies, a verdict that came from a setting is undecided again, and the
-/// next write asks.
-#[tokio::test]
-async fn a_workspace_setting_settles_an_open_question_and_a_closed_view_changes_it() {
-    let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
-    let kernel = fx.kernel;
-    let mut a = fx.client(client::V2_3, true);
-    let mut b = fx.client(client::V2_3, true);
+/// A workspace whose one view shows the fixture's surface, created by `peer`: the workspace
+/// as `create_view` left it (its revision went up) and the view.
+async fn showing_workspace(
+    fx: &mut Fixture,
+    peer: &mut Peer,
+) -> (common_pb::Workspace, common_pb::View) {
     let create = Request::CreateWorkspace(pb::CreateWorkspace { name: "W".into(), roots: vec![] });
-    let Answer::Workspace(workspace) = fx.call(&mut a, create).await else { panic!("a workspace") };
+    let Answer::Workspace(workspace) = fx.call(peer, create).await else { panic!("a workspace") };
     let layout = console_domain::workspace::LayoutNode::single(
         console_domain::workspace::Pane::new(fx.surface),
     );
@@ -565,19 +557,44 @@ async fn a_workspace_setting_settles_an_open_question_and_a_closed_view_changes_
         name: "Main".into(),
         layout: Some((&layout).into()),
     });
-    let Answer::View(view) = fx.call(&mut a, view).await else { panic!("a view") };
+    let Answer::View(view) = fx.call(peer, view).await else { panic!("a view") };
+    (common_pb::Workspace { revision: workspace.revision + 1, ..workspace }, view)
+}
+
+/// `set_workspace_settings` of `workspace` at `expected_revision`.
+fn settings(
+    workspace: &common_pb::Workspace,
+    expected_revision: u64,
+    policy: ClipboardPolicy,
+) -> Request {
+    Request::SetWorkspaceSettings(pb::SetWorkspaceSettings {
+        workspace: workspace.id.clone(),
+        expected_revision,
+        clipboard: console_protocol::common::convert::clipboard_policy_to_wire(policy),
+    })
+}
+
+/// Client 2.3 "Workspace settings" ("Settle on a setting change"): a setting of the workspace
+/// that shows the surface decides an open question as an answer would. After Allow the newest
+/// of the question's write and the write held behind it goes to the writer under the setting
+/// (the longest-connected client that shows the surface) before the settlement, every asked
+/// client closes its prompt, and the host hears allow; Deny is told at once and nothing is
+/// written after it. When the view closes the surface is shown in no workspace: the daemon's
+/// own setting (Ask) applies, a verdict that came from a setting is undecided again, and the
+/// next write asks. Reopened, the workspace's Deny settles that question; when the workspace is
+/// deleted, the daemon's own setting applies again.
+#[tokio::test]
+async fn a_workspace_setting_settles_an_open_question_and_layout_changes_apply_it() {
+    let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
+    let kernel = fx.kernel;
+    let mut a = fx.client(client::V2_3, true);
+    let mut b = fx.client(client::V2_3, true);
+    let (workspace, view) = showing_workspace(&mut fx, &mut a).await;
     fx.write("one");
     assert_eq!(a.read_all(&mut fx.hub), [fx.asking("one")]);
     assert_eq!(b.read_all(&mut fx.hub), [fx.asking("one")]);
     fx.write("two");
-    let settings = |expected_revision, policy| {
-        Request::SetWorkspaceSettings(pb::SetWorkspaceSettings {
-            workspace: workspace.id.clone(),
-            expected_revision,
-            clipboard: console_protocol::common::convert::clipboard_policy_to_wire(policy),
-        })
-    };
-    let answer = fx.call(&mut b, settings(0, ClipboardPolicy::Allow)).await;
+    let answer = fx.call(&mut b, settings(&workspace, 0, ClipboardPolicy::Allow)).await;
     assert!(matches!(answer, Answer::WorkspaceSettings(_)), "{answer:?}");
     assert_eq!(
         a.read_all(&mut fx.hub),
@@ -587,7 +604,7 @@ async fn a_workspace_setting_settles_an_open_question_and_a_closed_view_changes_
     assert_eq!(b.read_all(&mut fx.hub), [fx.settled(ClipboardVerdict::Allow)]);
     assert_eq!(fx.told(kernel), [ClipboardVerdict::Allow]);
 
-    fx.call(&mut b, settings(1, ClipboardPolicy::Deny)).await;
+    fx.call(&mut b, settings(&workspace, 1, ClipboardPolicy::Deny)).await;
     assert_eq!(fx.told(kernel), [ClipboardVerdict::Deny]);
     fx.write("three");
     assert!(a.read_all(&mut fx.hub).is_empty(), "denied");
@@ -597,9 +614,48 @@ async fn a_workspace_setting_settles_an_open_question_and_a_closed_view_changes_
         expected_revision: view.revision,
         end_kernels: Vec::new(),
     });
-    let closed = fx.call(&mut a, close).await;
-    assert!(matches!(&closed, Answer::View(v) if v.revision == view.revision + 1), "{closed:?}");
+    let Answer::View(closed) = fx.call(&mut a, close).await else { panic!("the closed view") };
+    assert_eq!(closed.revision, view.revision + 1);
     assert_eq!(fx.told(kernel), [ClipboardVerdict::Undecided], "the daemon's own setting");
     fx.write("four");
     assert_eq!(a.read_all(&mut fx.hub), [fx.asking("four")], "the next write asks");
+    assert_eq!(b.read_all(&mut fx.hub), [fx.asking("four")]);
+
+    let reopen = Request::ReopenView(pb::ReopenView {
+        view: view.id.clone(),
+        expected_revision: closed.revision,
+    });
+    assert!(matches!(fx.call(&mut a, reopen).await, Answer::View(_)));
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Deny], "shown again: the workspace's Deny");
+    assert_eq!(a.read_all(&mut fx.hub), [fx.settled(ClipboardVerdict::Deny)]);
+    assert_eq!(b.read_all(&mut fx.hub), [fx.settled(ClipboardVerdict::Deny)]);
+
+    let delete = Request::DeleteWorkspace(pb::DeleteWorkspace {
+        workspace: workspace.id.clone(),
+        expected_revision: workspace.revision,
+        end_kernels: Vec::new(),
+    });
+    assert_eq!(fx.call(&mut a, delete).await, Answer::Done(pb::Done {}));
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Undecided], "shown nowhere again");
+}
+
+/// A host told Deny when it connected drops every write, so no write makes a clipboard state
+/// for its session; a loosened setting still reaches it (the daemon keeps a state from the
+/// connection on).
+#[tokio::test]
+async fn a_host_told_deny_at_its_connection_hears_a_loosened_setting() {
+    let mut fx = Fixture::new(ClipboardPolicy::Ask).await;
+    let kernel = fx.kernel;
+    let mut a = fx.client(client::V2_3, true);
+    let (workspace, _) = showing_workspace(&mut fx, &mut a).await;
+    fx.call(&mut a, settings(&workspace, 0, ClipboardPolicy::Deny)).await;
+    assert!(fx.told(kernel).is_empty(), "no state yet: nothing to settle");
+    // The host (re)connects: it hears Deny.
+    assert_eq!(fx.hub.clipboard_host_verdict(kernel), ClipboardVerdict::Deny);
+    fx.call(&mut a, settings(&workspace, 1, ClipboardPolicy::Ask)).await;
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Undecided], "the next write may ask");
+    fx.call(&mut a, settings(&workspace, 2, ClipboardPolicy::Allow)).await;
+    assert_eq!(fx.told(kernel), [ClipboardVerdict::Allow]);
+    fx.write("x");
+    assert_eq!(a.read_all(&mut fx.hub), [fx.allowed("x")]);
 }

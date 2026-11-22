@@ -63,7 +63,8 @@
 //!   workspace's) and every surface no workspace shows: `ask` (the default, and what a
 //!   daemon started on demand by a client always uses) asks the user once per kernel session
 //!   in a GUI that shows the surface, and only the GUI that allowed it writes; `deny` drops
-//!   every write. There is no `allow`. A setting other than `ask` is logged at `warn`. The
+//!   every write, whatever any workspace's setting says (a floor). There is no `allow`. A
+//!   setting other than `ask` is logged at `warn`. The
 //!   daemon itself never touches the clipboard; clipboard reads are always denied
 //!   ([`hub::clipboard`]).
 //!

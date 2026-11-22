@@ -68,31 +68,39 @@ pub fn profile_of(detected: &DetectedProfile) -> Option<Profile> {
 
 impl Notebook {
     /// Profiles detected again on demand (spec §10.6 "auto-detected on first run and on demand",
-    /// client 2.3 `detect_profiles`): a detected shell whose profile has its name already is that
-    /// profile (one profile per shell kind), updated when its launch changed; any other becomes a
-    /// new profile. Nothing is deleted: a profile no longer found stays, because surfaces refer to
-    /// it. With no default profile yet, the detection's default becomes it. Returns the IDs added
-    /// and changed (at most `client::MAX_DETECTED_PROFILES` each) and the plan that stores them.
+    /// client 2.3 `detect_profiles`). A detected shell is the profile stored with its detection ID
+    /// (`host:pwsh`, [`Notebook::detected`]); a profile stored without one (before the daemon
+    /// kept them) is matched by its name once and then gets it. A matched profile is updated
+    /// when its launch changed; any other detected shell becomes a new profile. Nothing is
+    /// deleted: a profile no longer found stays, because surfaces refer to it. With no default
+    /// profile yet, the detection's default becomes it. Returns the IDs added and changed (at
+    /// most `client::MAX_DETECTED_PROFILES` each) and the plan that stores them.
     pub fn profiles_detected(&mut self, detection: &Detection) -> (DetectedProfiles, Plan) {
         let mut plan = Plan::default();
         let mut detected = DetectedProfiles::default();
         let mut default = None;
         for found in detection.profiles.iter().filter(|p| !p.hidden) {
             let Some(profile) = profile_of(found) else { continue };
-            let known = self.profiles.values().find(|known| known.name == profile.name);
+            let by_id = self.detected.iter().find(|(_, id)| **id == found.id).map(|(p, _)| *p);
+            let known = by_id
+                .or_else(|| {
+                    self.profiles
+                        .values()
+                        .find(|p| p.name == profile.name && !self.detected.contains_key(&p.id))
+                        .map(|p| p.id)
+                })
+                .and_then(|id| self.profiles.get(&id));
             let profile = match known {
-                Some(known) if known.launch == profile.launch => {
-                    if detection.default_id.as_deref() == Some(found.id.as_str()) {
-                        default = Some(known.id);
-                    }
-                    continue;
-                }
+                Some(known) if known.launch == profile.launch => known.clone(),
                 Some(known) if detected.changed.len() < MAX_DETECTED_PROFILES => {
                     detected.changed.push(known.id);
-                    Profile { id: known.id, ..profile }
+                    let changed = Profile { id: known.id, ..profile };
+                    plan.write(Write::Profile(changed.clone()));
+                    changed
                 }
                 None if detected.added.len() < MAX_DETECTED_PROFILES => {
                     detected.added.push(profile.id);
+                    plan.write(Write::Profile(profile.clone()));
                     profile
                 }
                 _ => continue,
@@ -100,7 +108,7 @@ impl Notebook {
             if detection.default_id.as_deref() == Some(found.id.as_str()) {
                 default = Some(profile.id);
             }
-            plan.write(Write::Profile(profile.clone()));
+            self.record_detected(&mut plan, profile.id, &found.id);
             self.profiles.insert(profile.id, profile);
         }
         if self.default_profile.is_none()
@@ -112,6 +120,18 @@ impl Notebook {
         (detected, plan)
     }
 
+    /// Records `detected` as the detection ID of `profile`, after the write that stores it, unless
+    /// it is recorded already or is no valid ID (1 to 256 bytes).
+    fn record_detected(&mut self, plan: &mut Plan, profile: ProfileId, detected: &str) {
+        if self.detected.get(&profile).map(String::as_str) == Some(detected)
+            || detected.is_empty()
+            || detected.len() > 256
+        {
+            return;
+        }
+        self.detected.insert(profile, detected.to_owned());
+        plan.write(Write::ProfileDetected(profile, detected.to_owned()));
+    }
     /// Whether the store holds neither a workspace nor a profile yet: the first run is due. It
     /// stores the detected profiles, so a user who deleted every workspace (spec §3.10) does not
     /// get the default workspace again, nor the profiles twice.
@@ -134,6 +154,7 @@ impl Notebook {
                 default = Some(profile.id);
             }
             plan.write(Write::Profile(profile.clone()));
+            self.record_detected(&mut plan, profile.id, &detected.id);
             self.profiles.insert(profile.id, profile);
         }
         let Some(default) = default.or_else(|| self.profiles.keys().next().copied()) else {

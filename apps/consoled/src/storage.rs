@@ -230,6 +230,8 @@ pub enum Write {
     WorkspaceSettings(console_domain::workspace::WorkspaceSettings),
     /// [`Txn::set_default_profile`] (spec §10.6).
     DefaultProfile(Option<console_domain::ids::ProfileId>),
+    /// [`Txn::set_profile_detected`]: the detection ID of a profile's shell (spec §10.6).
+    ProfileDetected(console_domain::ids::ProfileId, String),
     /// [`Txn::add_history`].
     AddHistory(NewHistoryEntry),
     /// [`Txn::history_started`].
@@ -942,6 +944,7 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::DeleteBatch(first) => txn.delete_batch(first),
         Write::WorkspaceSettings(settings) => txn.put_workspace_settings(&settings),
         Write::DefaultProfile(profile) => txn.set_default_profile(profile),
+        Write::ProfileDetected(profile, detected) => txn.set_profile_detected(profile, &detected),
         Write::AddHistory(entry) => txn.add_history(&entry),
         Write::HistoryStarted(run, cwd, at) => txn.history_started(run, cwd.as_ref(), at),
         Write::HistoryFinished(run, status, at) => txn.history_finished(run, status, at),

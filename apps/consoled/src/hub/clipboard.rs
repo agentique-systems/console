@@ -7,7 +7,9 @@
 //! its own setting for the kernel session's surface (`Notebook::clipboard_policy`: the strictest
 //! of the settings of the workspaces that show it, client 2.3 "Workspace settings"; a workspace
 //! with default settings, and a surface no workspace shows, has the daemon's `--clipboard`, Ask or
-//! Deny, default Ask) and the user's answer, never from anything a session host says. A change of
+//! Deny, default Ask; the daemon's Deny is a floor) and the user's answer, never from anything a
+//! session host says. A host is told a verdict at every connection, and the daemon keeps a state
+//! for its session from then on. A change of
 //! that setting (a settings change, a layout transaction, a view's close or reopen, a workspace's
 //! deletion) is applied to every session with a state at once ("Settle on a setting change",
 //! [`Hub::reapply_clipboard_policies`]). A daemon that restarts holds no verdict and asks again,
@@ -195,12 +197,34 @@ impl Clipboards {
 impl Hub {
     /// The verdict the host of `kernel` hears when its connection is resumed (host.md
     /// "Clipboard (1.2)": on every connection, Undecided when there is none).
+    ///
+    /// From then on the daemon keeps a state for the live kernel session, with the setting the
+    /// verdict came from, so that a later change of the setting reaches its host
+    /// ([`Hub::reapply_clipboard_policies`]): a host told Deny at its connection drops every
+    /// write, so no write would ever make one.
     #[must_use]
-    pub fn clipboard_host_verdict(&self, kernel: KernelSessionId) -> ClipboardVerdict {
+    pub fn clipboard_host_verdict(&mut self, kernel: KernelSessionId) -> ClipboardVerdict {
         let policy = self.clipboard_policy_of(kernel);
-        self.core
-            .as_ref()
-            .map_or(ClipboardVerdict::Undecided, |core| core.clipboards.verdict(kernel, policy))
+        let Some(core) = self.core.as_mut() else { return ClipboardVerdict::Undecided };
+        let live = core.notebook.kernel(kernel).is_some_and(|k| k.session().state().is_live());
+        if live {
+            let created = !core.clipboards.kernels.contains_key(&kernel);
+            let state = core.clipboards.kernels.entry(kernel).or_default();
+            let actions = if created {
+                // The host hears the setting's verdict now: nothing else to tell.
+                state.policy = policy;
+                let _ = state.session.policy_changed(policy);
+                Vec::new()
+            } else if state.policy != policy {
+                state.policy = policy;
+                state.session.policy_changed(policy)
+            } else {
+                Vec::new()
+            };
+            self.clipboard_actions(kernel, actions);
+        }
+        let Some(core) = self.core.as_ref() else { return ClipboardVerdict::Undecided };
+        core.clipboards.verdict(kernel, policy)
     }
 
     /// The clipboard setting for the kernel session `kernel` now: the strictest of the settings

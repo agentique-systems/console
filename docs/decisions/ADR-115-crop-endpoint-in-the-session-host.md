@@ -113,14 +113,16 @@ for native and WSL2 kernels.
 ## Hand-over
 
 `stop_daemon` with `hand_over` (client protocol 2.3) lets a daemon exit without ending a kernel,
-so that a newer build takes over its hosts. Spec §6.8 also has a host that lost its daemon start
-one. The race: a host of the old build could start the old daemon before the client starts the
-new one, and the upgrade would silently not happen. **Rule:** a session host that starts a
-daemon starts the newest daemon build installed for its channel (builds ordered by
+so that a newer build takes over its hosts. Session hosts never start a daemon: they keep their
+kernels and wait for one to reconnect. The race is between clients: a client of the old build
+(an older GUI or CLI still running) could start the old daemon before the newer client starts
+the new one, and the upgrade would silently not happen. **Rule:** a client that finds no daemon
+and starts one starts the newest daemon build installed for its channel (builds ordered by
 (installed, name), spec §6.8 "versioned paths"), never its own build's when a newer one is
-installed. Whoever starts first, the client or any host, starts the same newest build, and the
-channel's lock keeps it to one daemon. A host of an older build than every installed daemon that
-still speaks its host protocol is adopted as spec §6.8 "Daemon upgrade" says.
+installed. Whoever starts first starts the same newest build, and the channel's lock keeps it to
+one daemon. Not implemented yet: `console-client` starts its own build's daemon. A host of an
+older build than every installed daemon that still speaks its host protocol is adopted as spec
+§6.8 "Daemon upgrade" says.
 
 ## Alternatives
 

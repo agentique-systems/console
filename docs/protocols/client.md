@@ -442,7 +442,8 @@ workspace's settings: its clipboard setting (Ask, Allow, Deny) with a revision o
 while they are the defaults, then +1 per change; renaming the workspace does not change it).
 `set_workspace_settings(workspace, expected_revision, clipboard)` replaces them
 (`STALE_REVISION` for another revision; `UNSUPPORTED` for an unspecified or unknown policy, never
-read as a weaker one) and answers the new settings; the workbench stream carries them.
+read as a weaker one) and answers the new settings; the workbench stream carries them. A daemon
+started with `--clipboard deny` drops every write whatever the settings say (a floor).
 *Settle on a setting change:* the daemon applies the new setting to every kernel session of a
 surface the workspace shows, as the strictest of the workspaces that show it
 (`ClipboardSession::policy_changed`). Allow or Deny decides an open question as an answer would:
@@ -464,17 +465,20 @@ answers `workbench_subscribed { resumed, seq }`.
 
 - Events carry sequence numbers of their own, +1 per event, per daemon instance (another
   `daemon_instance_id` voids them). With `resume_after` the daemon sends the later events if it
-  still keeps them (at least the last 4,096, `client::WORKBENCH_EVENTS_KEPT`): `resumed`, and
-  `seq` is `resume_after`. Otherwise `seq` is the last event so far, events from `seq + 1` follow,
+  still keeps them (at least the last 4,096 events, `client::WORKBENCH_EVENTS_KEPT`, or the last
+  16 MiB of them, whichever is less *(tunable)*): `resumed`, and `seq` is `resume_after`.
+  Otherwise `seq` is the last event so far, events from `seq + 1` follow,
   and the client lists everything again after the reply. A client sends `resume_after` only to
   the daemon instance its events came from: after a reconnect to another `daemon_instance_id` it
   drops it and subscribes afresh (the daemon cannot tell a number of another instance that
   happens to be within its own range).
 - An event is one record created or changed, sent whole (workspace, view, surface, profile,
-  settings), one deleted (by ID; IDs are never reused), or the new default profile. The daemon
-  sends events and replies in the order the changes happen, so a client applies list pages and
-  events in arrival order; a record of a lower revision than the one held is ignored. Every event
-  fits a frame.
+  settings), one deleted (by ID; IDs are never reused), or the new default profile. Events come in
+  the order of the changes, each after its change is committed. The reply to the request that
+  made a change usually follows the change's event, but can come before it while the client's
+  stream is held back (the daemon never holds a reply for an event); so a client applies list
+  pages, replies, and events in arrival order by revision: a record of a lower revision than the
+  one held is ignored. Every event fits a frame.
 - A client that falls behind gets `unsubscribed` (`workbench`, `OVERRUN`) and subscribes again
   with `resume_after`. Two windows and `console ls` rely on it instead of listing after each
   change.
@@ -555,11 +559,12 @@ without that explicit choice.
   their kernels and wait for the next daemon, which reconnects to them (host.md "Connection"); the
   client starts that daemon (the newer build). An upgrade without a kill; a daemon of 2.2 would
   read the field as a plain stop, so a client never sends it there. *Who starts the next daemon:*
-  a session host that lost its daemon and starts one (spec §6.8, rate-limited) always starts the
-  newest daemon build installed for its channel (builds ordered by (installed, name)), never
-  its own build's when a newer one is installed, so a host of the old build cannot bring the old
-  daemon back during a hand-over: whoever starts first, the newer build runs, and the channel's
-  lock keeps it to one (ADR-115 "Hand-over").
+  session hosts never start a daemon; they wait for one to reconnect. A client that finds no
+  daemon and starts one must start the newest daemon build installed for its channel (builds
+  ordered by (installed, name)), never its own build's when a newer one is installed, so a client
+  of the old build cannot bring the old daemon back during a hand-over: whoever starts first, the
+  newer build runs, and the channel's lock keeps it to one (ADR-115 "Hand-over"). Not
+  implemented yet: `console-client` starts its own build's daemon.
 
 **Paste.** A paste larger than one frame is sent as several `paste` parts in order, the first
 with `first`, the last with `last` (a paste that fits is one part with both). The daemon keeps
@@ -602,8 +607,11 @@ its sequence number. Such a client sees an `Output` cell the daemon made only fo
 empty `Output` cell. One function applies all of this to every stream message on its way to a
 connection (`client::stream_message_for`: nothing of a later minor, items stripped below 2.3),
 and the daemon sends every stream message through it. A daemon of this build negotiates 2.3 and
-answers every request of 2.3 `UNSUPPORTED` until it serves it (the stand-in daemon
-`console_client::fake::NotebookDaemon` serves all of them).
+serves its requests, except those it does not serve yet, which it answers `UNSUPPORTED`:
+`fetch_item`, `fetch_asset`, and a `search` of an item scope (until it serves typed output items);
+for a WSL2 distribution, `translate_path` is `NOT_FOUND` and `resolve_link` `UNSUPPORTED` (until
+it asks the distribution's agent); and `detect_profiles` does not detect WSL2 distributions yet.
+The stand-in daemon `console_client::fake::NotebookDaemon` serves all of them.
 ## Errors
 
 Exactly the codes of spec §7.3: `STALE_REVISION`, `NOT_FOUND`, `PERMISSION_DENIED`,
