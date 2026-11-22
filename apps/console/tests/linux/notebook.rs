@@ -205,8 +205,8 @@ fn scenario_d(d: &mut Driver) {
     let full = wait_for(30, || d.by_id("console.pane.full-screen"));
     d.check("D", "nvim fills the pane", full.is_some(), "");
     std::thread::sleep(Duration::from_millis(800));
-    if let Some(full) = &full {
-        let text = d.text(full).unwrap_or_default();
+    if full.is_some() {
+        let text = d.live_text(None).unwrap_or_default();
         d.check(
             "D",
             "the full-screen program's screen is readable (AT-SPI text)",

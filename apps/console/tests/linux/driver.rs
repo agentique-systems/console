@@ -256,7 +256,7 @@ impl Driver {
                 let focused = output("xdotool", &["getwindowfocus"])
                     .and_then(|text| text.trim().parse::<u32>().ok());
                 if focused != Some(xid) {
-                    super::desktop::run("xdotool", &["windowfocus", "--sync", &xid.to_string()]);
+                    super::desktop::run("xdotool", &["windowfocus", &xid.to_string()]);
                     pause(100);
                 }
             }

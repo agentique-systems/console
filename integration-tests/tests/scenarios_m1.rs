@@ -1,14 +1,16 @@
-//! Spec §18 Scenarios A, C, D, E, F (and G, Git Bash) end to end without a window: a fresh store,
-//! the first client, the default profile's kernel at Full level in a real session host, and real
-//! programs (`git`, `nvim`, `python`, `ping`), driven through `console-client` the way the GUI
-//! drives the daemon (submitted commands, watched screens, key events, interrupts).
+//! Spec §18 Scenarios A, C, D, E, F, G end to end without a window: a fresh store, the first
+//! client, the default profile's kernel at Full level in a real session host, and real programs
+//! (`git`, `nvim`, `python`, `ping`), driven through `console-client` the way the GUI drives the
+//! daemon (submitted commands, watched screens, key events, interrupts).
 //!
 //! Every scenario starts a daemon on a channel of its own as a child of the test, lets the first
 //! GUI client create the default workspace (Scenario A's "fresh install"), and ends its kernel
 //! and daemon through the daemon. A tool the machine lacks prints `SKIP` on a developer's
 //! machine and fails where session hosts must start detached (`CONSOLE_REQUIRE_DETACHMENT`, set
-//! on builders by `remote run --direct-nextest`). The commands are PowerShell's, so the
-//! scenarios run on Windows only and print `SKIP` elsewhere.
+//! on builders by `remote run --direct-nextest`). The commands are the default kernel's
+//! ([`COMMANDS`]): PowerShell's on Windows, bash's elsewhere (the login shell of the farm's
+//! Linux builders; another login shell prints `SKIP`). Scenario G runs in Git Bash at Prompt
+//! level on Windows and in the default bash at Full level elsewhere.
 
 use std::path::Path;
 use std::process::Command;
@@ -116,9 +118,58 @@ fn tool_missing(tool: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// PowerShell text that makes `dir` the working directory.
+/// The scenarios' commands in the default kernel's language: PowerShell on Windows (the default
+/// profile there), the login shell's (bash on the farm's Linux builders) elsewhere.
+struct Commands {
+    /// Prints `ready`.
+    ready: &'static str,
+    /// Prints `tick 1` … `tick 400`, one every 250 ms.
+    ticks: &'static str,
+    /// The Python REPL.
+    python: &'static str,
+    /// Prints `after-python`.
+    after_python: &'static str,
+    /// Sets the variable `marker` to 4242.
+    set_marker: &'static str,
+    /// Pings localhost until interrupted.
+    ping: &'static str,
+    /// What a ping reply line contains.
+    reply: &'static str,
+    /// Prints `marker=<marker> cwd=<working directory>`.
+    show_marker: &'static str,
+}
+
+const COMMANDS: Commands = if cfg!(windows) {
+    Commands {
+        ready: "Write-Output 'ready'",
+        ticks: "1..400 | ForEach-Object { \"tick $_\"; Start-Sleep -Milliseconds 250 }",
+        python: "python",
+        after_python: "Write-Output 'after-python'",
+        set_marker: "$marker = 4242",
+        ping: "ping -t localhost",
+        reply: "Reply from",
+        show_marker: "\"marker=$marker cwd=$PWD\"",
+    }
+} else {
+    Commands {
+        ready: "echo ready",
+        ticks: "for i in $(seq 1 400); do echo \"tick $i\"; sleep 0.25; done",
+        python: "python3",
+        after_python: "echo after-python",
+        set_marker: "marker=4242",
+        ping: "ping localhost",
+        reply: "bytes from",
+        show_marker: "echo \"marker=$marker cwd=$PWD\"",
+    }
+};
+
+/// Shell text that makes `dir` the working directory.
 fn enter(dir: &Path) -> String {
-    format!("Set-Location -LiteralPath '{}'", dir.display())
+    if cfg!(windows) {
+        format!("Set-Location -LiteralPath '{}'", dir.display())
+    } else {
+        format!("cd -- '{}'", dir.display())
+    }
 }
 
 /// Runs `body` against a fresh daemon whose first GUI client made the default notebook, with a
@@ -128,10 +179,6 @@ fn with_default_notebook(
     tag: &str,
     body: impl FnOnce(&mut DaemonHarness, &mut Follower, &Notebook) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    if !cfg!(windows) {
-        println!("SKIP: {tag}: the scenario's commands are PowerShell's");
-        return Ok(());
-    }
     let mut harness = DaemonHarness::without_daemon(tag)?;
     let hosts = HostsGuard::new(&harness);
     let result = (|| -> anyhow::Result<()> {
@@ -143,7 +190,14 @@ fn with_default_notebook(
         };
         let mut follower = Follower::new(gui);
         follower.subscribe(notebook.document)?;
-        let outcome = body(&mut harness, &mut follower, &notebook);
+        // The commands are PowerShell's on Windows and a POSIX shell's elsewhere ([`COMMANDS`]).
+        let shell = Path::new(&notebook.shell).file_name().and_then(|name| name.to_str());
+        let outcome = if cfg!(windows) || matches!(shell, Some("bash" | "zsh")) {
+            body(&mut harness, &mut follower, &notebook)
+        } else {
+            println!("SKIP: {tag}: the default kernel {} is not bash or zsh", notebook.shell);
+            Ok(())
+        };
         if outcome.is_ok() {
             let end =
                 Request::EndKernel(pb::EndKernel { kernel_session: notebook.kernel.to_wire() });
@@ -297,7 +351,7 @@ fn a_first_notebook() -> anyhow::Result<()> {
         let cell = document.cell(run.cell).context("the run's cell")?;
         ensure!(matches!(cell.kind, CellKind::Command(_)));
         idle(follower, notebook)?;
-        let next = run_to_end(follower, notebook, "Write-Output 'ready'")?;
+        let next = run_to_end(follower, notebook, COMMANDS.ready)?;
         ensure!(next.status == RunStatus::Succeeded && next.execution_number == Some(3));
         Ok(())
     })
@@ -316,11 +370,7 @@ fn last_tick(screen: &str) -> Option<u32> {
 /// meanwhile.
 fn c_close_and_return() -> anyhow::Result<()> {
     with_default_notebook("scenc", |harness, follower, notebook| {
-        let run = submit(
-            follower,
-            notebook.document,
-            "1..400 | ForEach-Object { \"tick $_\"; Start-Sleep -Milliseconds 250 }",
-        )?;
+        let run = submit(follower, notebook.document, COMMANDS.ticks)?;
         running(follower, run)?;
         follower.watch(run)?;
         follower.until("some ticks", RUN, |f| last_tick(&f.screen_text(run)) >= Some(4))?;
@@ -402,11 +452,11 @@ fn d_full_screen() -> anyhow::Result<()> {
 /// Scenario E (spec §18): `python` is live and answers typed lines; a command submitted while it
 /// runs is queued and runs after it exits.
 fn e_repl() -> anyhow::Result<()> {
-    if !on_path("python") {
-        return tool_missing("python");
+    if !on_path(COMMANDS.python) {
+        return tool_missing(COMMANDS.python);
     }
     with_default_notebook("scene", |_, follower, notebook| {
-        let python = submit(follower, notebook.document, "python")?;
+        let python = submit(follower, notebook.document, COMMANDS.python)?;
         running(follower, python)?;
         follower.watch(python)?;
         follower.until("the prompt", RUN, |f| f.screen_text(python).contains(">>>"))?;
@@ -415,7 +465,7 @@ fn e_repl() -> anyhow::Result<()> {
             f.screen_text(python).lines().any(|l| l.trim() == "42")
         })?;
         // Escape returns focus to the editor in the GUI; a command submitted there is queued.
-        let queued = submit(follower, notebook.document, "Write-Output 'after-python'")?;
+        let queued = submit(follower, notebook.document, COMMANDS.after_python)?;
         follower.until("the queued run", RUN, |f| f.status(queued).is_some())?;
         ensure!(follower.status(queued) == Some(RunStatus::Queued), "queued while python runs");
         ensure!(follower.status(python) == Some(RunStatus::Running));
@@ -448,12 +498,12 @@ fn f_ctrl_c_key() -> anyhow::Result<()> {
 fn interrupt_ping(tag: &str, key: bool) -> anyhow::Result<()> {
     let dir = tempfile::Builder::new().prefix("scen-").tempdir()?;
     with_default_notebook(tag, |_, follower, notebook| {
-        run_to_end(follower, notebook, "$marker = 4242")?;
+        run_to_end(follower, notebook, COMMANDS.set_marker)?;
         run_to_end(follower, notebook, &enter(dir.path()))?;
-        let ping = submit(follower, notebook.document, "ping -t localhost")?;
+        let ping = submit(follower, notebook.document, COMMANDS.ping)?;
         running(follower, ping)?;
         follower.watch(ping)?;
-        follower.until("a reply", RUN, |f| f.screen_text(ping).contains("Reply from"))?;
+        follower.until("a reply", RUN, |f| f.screen_text(ping).contains(COMMANDS.reply))?;
         if key {
             follower.client().input(ping, &ctrl('c'))?;
         } else {
@@ -462,7 +512,7 @@ fn interrupt_ping(tag: &str, key: bool) -> anyhow::Result<()> {
         let ended = follower.finished(ping, RUN)?;
         ensure!(ended.status == RunStatus::Interrupted, "{:?}", ended.status);
         idle(follower, notebook)?;
-        let after = run_to_end(follower, notebook, "\"marker=$marker cwd=$PWD\"")?;
+        let after = run_to_end(follower, notebook, COMMANDS.show_marker)?;
         ensure!(after.status == RunStatus::Succeeded, "{:?}", after.status);
         let text = follower.output(after.id)?.join("\n");
         ensure!(text.contains("marker=4242"), "variables intact: {text}");
@@ -573,38 +623,51 @@ fn background_cells(follower: &Follower) -> anyhow::Result<Vec<Vec<String>>> {
     Ok(all)
 }
 
-/// Scenario G (spec §18, F-009): in Git Bash `(sleep 2; echo done) &` finishes its cell at once,
-/// and two seconds later "done" lands in a background-output cell, not inside any command cell.
+/// Scenario G (spec §18, F-009): in bash `(sleep 2; echo done) &` finishes its cell at once, and
+/// two seconds later "done" lands in a background-output cell, not inside any command cell. On
+/// Windows bash is Git Bash at Prompt level (its runs are unverified); elsewhere the default
+/// notebook's bash at Full level.
 fn g_background_output() -> anyhow::Result<()> {
-    with_git_bash("sceng", None, |follower, notebook| {
-        let began = Instant::now();
-        let run = submit(follower, notebook.document, "(sleep 2; echo done) &")?;
-        let finished = follower.finished(run, RUN)?;
-        let took = began.elapsed();
-        ensure!(
-            took < Duration::from_millis(1500),
-            "the cell finished at once, not after {took:?}"
-        );
-        ensure!(!finished.verified, "a Prompt-level run is labelled unverified");
-        ensure!(
-            matches!(finished.status, RunStatus::Succeeded | RunStatus::Unknown),
-            "{:?}",
-            finished.status
-        );
-        ensure!(
-            !follower.output(run)?.iter().any(|l| l.contains("done")),
-            "\"done\" is not in the command cell"
-        );
-        // Two seconds later the burst has its own cell.
-        let mut found = false;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !found && Instant::now() < deadline {
-            follower.pump(Duration::from_millis(300));
-            found = background_cells(follower)?.iter().flatten().any(|l| l.contains("done"));
-        }
-        ensure!(found, "\"done\" arrived in a background-output cell");
-        Ok(())
+    if cfg!(windows) {
+        return with_git_bash("sceng", None, |follower, notebook| {
+            background_job(follower, notebook.document, false)
+        });
+    }
+    with_default_notebook("sceng", |_, follower, notebook| {
+        background_job(follower, notebook.document, true)
     })
+}
+
+/// Scenario G's run in `document`, whose kernel is at Full level (`full`) or Prompt level.
+fn background_job(follower: &mut Follower, document: DocumentId, full: bool) -> anyhow::Result<()> {
+    let began = Instant::now();
+    let run = submit(follower, document, "(sleep 2; echo done) &")?;
+    let finished = follower.finished(run, RUN)?;
+    let took = began.elapsed();
+    ensure!(took < Duration::from_millis(1500), "the cell finished at once, not after {took:?}");
+    ensure!(
+        finished.verified == full,
+        "a Full-level run is verified, a Prompt-level one is labelled unverified: {}",
+        finished.verified
+    );
+    ensure!(
+        matches!(finished.status, RunStatus::Succeeded | RunStatus::Unknown),
+        "{:?}",
+        finished.status
+    );
+    ensure!(
+        !follower.output(run)?.iter().any(|l| l.contains("done")),
+        "\"done\" is not in the command cell"
+    );
+    // Two seconds later the burst has its own cell.
+    let mut found = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !found && Instant::now() < deadline {
+        follower.pump(Duration::from_millis(300));
+        found = background_cells(follower)?.iter().flatten().any(|l| l.contains("done"));
+    }
+    ensure!(found, "\"done\" arrived in a background-output cell");
+    Ok(())
 }
 
 /// Spec §4.2, §4.5 rule 2, §5.5: fifty Git Bash commands back to back, as a person types them

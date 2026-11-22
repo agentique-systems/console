@@ -1,0 +1,226 @@
+--- a/crates/gpui_linux/src/gpui_linux.rs
++++ b/vendor/gpui_linux/src/gpui_linux.rs
+@@ -2,3 +2,9 @@
+ mod linux;
+ 
+ pub use linux::{current_platform, linux_platform};
++#[cfg(any(feature = "wayland", feature = "x11"))]
++pub use linux::{
++    HELD_ALT_GRAPH, HELD_ALT_LEFT, HELD_ALT_RIGHT, HELD_CONTROL_LEFT, HELD_CONTROL_RIGHT,
++    HELD_SHIFT_LEFT, HELD_SHIFT_RIGHT, HELD_SUPER_LEFT, HELD_SUPER_RIGHT, KeyMessage,
++    current_key_message,
++};
+--- /dev/null
++++ b/vendor/gpui_linux/src/linux/key_message.rs
+@@ -0,0 +1,85 @@
++use std::cell::Cell;
++
++use xkbcommon::xkb::Keysym;
++
++/// The key event a window of this thread is dispatching, as the display server delivered it:
++/// what [`gpui::Keystroke`] leaves out. Read it from a key-down or key-up handler with
++/// [`current_key_message`].
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct KeyMessage {
++    /// The evdev code of the physical key (the XKB key code minus 8).
++    pub evdev: u32,
++    /// Whether the event is the key's release.
++    pub key_up: bool,
++    /// The modifier keys held, by side ([`HELD_SHIFT_LEFT`] …).
++    pub held: u16,
++}
++
++/// Left Shift is held.
++pub const HELD_SHIFT_LEFT: u16 = 1 << 0;
++/// Right Shift is held.
++pub const HELD_SHIFT_RIGHT: u16 = 1 << 1;
++/// Left Control is held.
++pub const HELD_CONTROL_LEFT: u16 = 1 << 2;
++/// Right Control is held.
++pub const HELD_CONTROL_RIGHT: u16 = 1 << 3;
++/// Left Alt (or Meta) is held.
++pub const HELD_ALT_LEFT: u16 = 1 << 4;
++/// Right Alt (or Meta) is held.
++pub const HELD_ALT_RIGHT: u16 = 1 << 5;
++/// Left Super is held.
++pub const HELD_SUPER_LEFT: u16 = 1 << 6;
++/// Right Super is held.
++pub const HELD_SUPER_RIGHT: u16 = 1 << 7;
++/// AltGr (`ISO_Level3_Shift`) is held.
++pub const HELD_ALT_GRAPH: u16 = 1 << 8;
++
++thread_local! {
++    static CURRENT: Cell<Option<KeyMessage>> = const { Cell::new(None) };
++    static HELD: Cell<u16> = const { Cell::new(0) };
++}
++
++/// The key event being dispatched on this thread: `Some` only while a window handles a
++/// key-down or key-up.
++pub fn current_key_message() -> Option<KeyMessage> {
++    CURRENT.with(Cell::get)
++}
++
++fn held_bit(keysym: Keysym) -> u16 {
++    match keysym {
++        Keysym::Shift_L => HELD_SHIFT_LEFT,
++        Keysym::Shift_R => HELD_SHIFT_RIGHT,
++        Keysym::Control_L => HELD_CONTROL_LEFT,
++        Keysym::Control_R => HELD_CONTROL_RIGHT,
++        Keysym::Alt_L | Keysym::Meta_L => HELD_ALT_LEFT,
++        Keysym::Alt_R | Keysym::Meta_R => HELD_ALT_RIGHT,
++        Keysym::Super_L => HELD_SUPER_LEFT,
++        Keysym::Super_R => HELD_SUPER_RIGHT,
++        Keysym::ISO_Level3_Shift => HELD_ALT_GRAPH,
++        _ => 0,
++    }
++}
++
++/// A modifier key went down or up: it is held, or no longer.
++pub(crate) fn modifier_key(keysym: Keysym, key_up: bool) {
++    let bit = held_bit(keysym);
++    HELD.with(|held| held.set(if key_up { held.get() & !bit } else { held.get() | bit }));
++}
++
++/// The window lost the keyboard: no modifier key is held for it any more.
++pub(crate) fn keyboard_left() {
++    HELD.with(|held| held.set(0));
++}
++
++/// Runs `dispatch` with the key event of XKB key code `keycode` as the current one.
++pub(crate) fn with_key_message<R>(keycode: u32, key_up: bool, dispatch: impl FnOnce() -> R) -> R {
++    let message = KeyMessage {
++        evdev: keycode.saturating_sub(8),
++        key_up,
++        held: HELD.with(Cell::get),
++    };
++    let previous = CURRENT.with(|current| current.replace(Some(message)));
++    let result = dispatch();
++    CURRENT.with(|current| current.set(previous));
++    result
++}
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/vendor/gpui_linux/src/linux/wayland/client.rs
+@@ -2117,6 +2117,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                     }
+                     state.pre_edit_text.take();
+                     drop(state);
++                    crate::linux::keyboard_left();
+                     window.handle_ime(ImeInput::DeleteText);
+                     window.set_focused(false);
+                 }
+@@ -2261,7 +2262,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                                         state.keyboard_focused_window.as_ref().unwrap().clone();
+ 
+                                     drop(state);
+-                                    focused_window.handle_input(input.clone());
++                                    crate::linux::with_key_message(keycode.raw(), false, || {
++                                        focused_window.handle_input(input.clone())
++                                    });
+ 
+                                     // If the new scheduled time is in the past the event will repeat as soon as possible
+                                     TimeoutAction::ToInstant(event_timestamp + repeat_interval)
+@@ -2270,7 +2273,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                             .unwrap();
+ 
+                         drop(state);
+-                        focused_window.handle_input(input);
++                        crate::linux::with_key_message(keycode.raw(), false, || {
++                            focused_window.handle_input(input)
++                        });
+                     }
+                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
+                         let input = PlatformInput::KeyUp(KeyUpEvent {
+@@ -2282,9 +2287,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                         }
+ 
+                         drop(state);
+-                        focused_window.handle_input(input);
++                        crate::linux::with_key_message(keycode.raw(), true, || {
++                            focused_window.handle_input(input)
++                        });
++                    }
++                    _ => {
++                        if keysym.is_modifier_key() {
++                            let released = key_state == wl_keyboard::KeyState::Released;
++                            crate::linux::modifier_key(keysym, released);
++                        }
+                     }
+-                    _ => {}
+                 }
+             }
+             _ => {}
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/vendor/gpui_linux/src/linux/x11/client.rs
+@@ -1081,6 +1081,7 @@ impl X11Client {
+                 state.pre_edit_text.take();
+                 state.restore_cursor_after_hide();
+                 drop(state);
++                crate::linux::keyboard_left();
+                 self.reset_ime();
+                 window.handle_ime_delete();
+             }
+@@ -1157,6 +1158,7 @@ impl X11Client {
+                     let keysym = key_event_state.key_get_one_sym(code);
+ 
+                     if keysym.is_modifier_key() {
++                        crate::linux::modifier_key(keysym, false);
+                         return Some(());
+                     }
+ 
+@@ -1200,11 +1202,13 @@ impl X11Client {
+                     keystroke
+                 };
+                 drop(state);
+-                window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+-                    keystroke,
+-                    is_held: false,
+-                    prefer_character_input: false,
+-                }));
++                crate::linux::with_key_message(event.detail.into(), false, || {
++                    window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
++                        keystroke,
++                        is_held: false,
++                        prefer_character_input: false,
++                    }))
++                });
+             }
+             Event::KeyRelease(event) => {
+                 let window = self.get_window(event.event)?;
+@@ -1220,13 +1224,16 @@ impl X11Client {
+                     let keysym = key_event_state.key_get_one_sym(code);
+ 
+                     if keysym.is_modifier_key() {
++                        crate::linux::modifier_key(keysym, true);
+                         return Some(());
+                     }
+ 
+                     keystroke
+                 };
+                 drop(state);
+-                window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
++                crate::linux::with_key_message(event.detail.into(), true, || {
++                    window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }))
++                });
+             }
+             Event::XinputButtonPress(event) => {
+                 let window = self.get_window(event.event)?;
+--- a/crates/gpui_linux/src/linux.rs
++++ b/vendor/gpui_linux/src/linux.rs
+@@ -1,6 +1,8 @@
+ mod dispatcher;
+ mod display_connection;
+ mod headless;
++#[cfg(any(feature = "wayland", feature = "x11"))]
++mod key_message;
+ mod keyboard;
+ mod platform;
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+@@ -19,6 +21,8 @@ mod xdg_desktop_portal;
+ pub use dispatcher::*;
+ pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
+ pub(crate) use headless::*;
++#[cfg(any(feature = "wayland", feature = "x11"))]
++pub use key_message::*;
+ pub(crate) use keyboard::*;
+ pub(crate) use platform::*;
+ #[cfg(any(feature = "wayland", feature = "x11"))]
