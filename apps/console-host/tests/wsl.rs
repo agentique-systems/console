@@ -200,21 +200,19 @@ impl Collected {
     }
 
     fn message(&self) -> Result<ShellMessage> {
-        loop {
-            match self.lines.recv_timeout(Duration::from_secs(90)).context("no channel line")? {
-                ChannelEvent::Line(_, Ok(line)) => return Ok(ShellMessage::decode_bytes(&line)?),
-                ChannelEvent::Line(_, Err(error)) => bail!("a bad channel line: {error}"),
-                ChannelEvent::Closed(_) => bail!("the channel closed"),
-            }
+        match self.lines.recv_timeout(Duration::from_secs(90)).context("no channel line")? {
+            ChannelEvent::Line(_, Ok(line)) => Ok(ShellMessage::decode_bytes(&line)?),
+            ChannelEvent::Line(_, Err(error)) => bail!("a bad channel line: {error}"),
+            ChannelEvent::Closed(_) => bail!("the channel closed"),
         }
     }
 }
 
+/// A started WSL2 kernel, its integration, and what its threads hand over.
+type Started = (Kernel, Option<Integration>, Collected);
+
 /// Starts `launch` through `setup`, with the kernel's threads handing over to a collector.
-fn start(
-    launch: &LaunchSpec,
-    setup: &WslSetup,
-) -> Result<(Kernel, Option<Integration>, Collected), FailureReason> {
+fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<Started, FailureReason> {
     let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
@@ -310,6 +308,29 @@ fn the_agent_is_installed_verified_started_and_relays() -> Result<()> {
     ensure!(sandbox.steps() == ["check", "start", "spawn"], "{:?}", sandbox.steps());
     kernel.kill();
     ensure!(collected.exit()? == KernelExit::Signal(9));
+    Ok(())
+}
+
+/// A copy under the agent's name with other bytes (a larger one: refused from its size line,
+/// so its reader stops early) is installed again before anything starts.
+#[test]
+fn a_stale_copy_under_the_agents_name_is_replaced_before_the_start() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let agent = sandbox.fake_agent()?;
+    let bytes = std::fs::read(&agent)?;
+    let arch = console_pty::wsl::AgentArch::of_this_machine().context("an agent architecture")?;
+    let name = console_pty::wsl::AgentBinary::new(arch, env!("CARGO_PKG_VERSION"), bytes.clone())?
+        .file_name();
+    std::fs::create_dir_all(sandbox.share())?;
+    std::fs::write(sandbox.share().join(&name), vec![0x7f; 4 * 1024 * 1024])?;
+    let setup = sandbox.script(&agent, &[]);
+    let (kernel, _, collected) = start(&launch("", KernelLevel::Raw), &setup)
+        .map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+    collected.wait_for("standin kernel")?;
+    let steps: Vec<String> = sandbox.steps().into_iter().filter(|step| step != "cleanup").collect();
+    ensure!(steps == ["check", "install", "check", "start", "spawn"], "{steps:?}");
+    ensure!(std::fs::read(sandbox.share().join(&name))? == bytes, "the stale copy was replaced");
+    kernel.kill();
     Ok(())
 }
 

@@ -127,14 +127,15 @@ struct Ran {
     code: Option<i32>,
 }
 
-/// Runs `command`, writes `stdin` to it, feeds its output to `output` (at most `limit` bytes;
-/// then the pipe is closed), and kills it at `timeout`.
+/// Runs `command`, writes `stdin` to it, feeds its output to `output` until that returns
+/// `false` or `limit` bytes were read (then the pipe is closed, and a command that goes on
+/// writing ends), and kills it at `timeout`.
 fn run(
     mut command: Command,
     stdin: Option<Vec<u8>>,
     limit: u64,
     timeout: Duration,
-    mut output: impl FnMut(&[u8]) + Send,
+    mut output: impl FnMut(&[u8]) -> bool + Send,
 ) -> std::io::Result<Ran> {
     let deadline = Instant::now() + timeout;
     let mut child = command.spawn()?;
@@ -160,7 +161,9 @@ fn run(
                 let mut stdout = stdout.take(limit);
                 let mut buffer = vec![0u8; 64 * 1024];
                 while let Ok(read @ 1..) = stdout.read(&mut buffer) {
-                    output(&buffer[..read]);
+                    if !output(&buffer[..read]) {
+                        break;
+                    }
                 }
             })
         });
@@ -199,7 +202,11 @@ fn check(
     let mut reader = CheckReader::new(agent);
     // The header lines, the size line, the file, and one byte more to see trailing data.
     let limit = (agent.bytes.len() + 2 * MAX_HOME + 256) as u64;
-    match run(launcher.command(&args, false), None, limit, timeout, |bytes| reader.feed(bytes)) {
+    let feed = |bytes: &[u8]| {
+        reader.feed(bytes);
+        reader.wants_more()
+    };
+    match run(launcher.command(&args, false), None, limit, timeout, feed) {
         Ok(ran) => reader.finish(ran.code),
         Err(error) => {
             tracing::info!(%error, "wsl.exe could not be started");
@@ -217,8 +224,9 @@ fn install(
 ) -> Result<(), FallbackReason> {
     let args =
         install_args(target, &agent.file_name()).map_err(|_| FallbackReason::InstallFailed)?;
-    let ran = run(launcher.command(&args, true), Some(agent.bytes.clone()), 4096, timeout, |_| {})
-        .map_err(|_| FallbackReason::InstallFailed)?;
+    let ran =
+        run(launcher.command(&args, true), Some(agent.bytes.clone()), 4096, timeout, |_| true)
+            .map_err(|_| FallbackReason::InstallFailed)?;
     install_result(ran.code)
 }
 
@@ -227,7 +235,7 @@ fn clean_up(launcher: &WslLauncher, target: &WslTarget<'_>, agent: &AgentBinary)
     let Ok(args) = cleanup_args(target, &agent.file_name()) else { return };
     let command = launcher.command(&args, false);
     let started = std::thread::Builder::new().name("wsl-cleanup".into()).spawn(move || {
-        let _ = run(command, None, 4096, Duration::from_secs(30), |_| {});
+        let _ = run(command, None, 4096, Duration::from_secs(30), |_| true);
     });
     if let Err(error) = started {
         tracing::debug!(%error, "no thread for the cleanup of older agents");

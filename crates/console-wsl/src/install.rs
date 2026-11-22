@@ -599,10 +599,21 @@ impl CheckReader {
                     CheckOutcome::Install { home }
                 }
             }
-            // A missing copy, a wrong size or checksum, or a copy cut short: install it.
+            // A copy of another size, or with more bytes than announced, is not the agent,
+            // however the check ended (its reader stops reading it: `wants_more`).
+            (_, Part::Refused) => CheckOutcome::Install { home },
+            // No copy, or one cut short: install it.
             (Some(0 | EXIT_NOT_INSTALLED), _) => CheckOutcome::Install { home },
             _ => CheckOutcome::Failed,
         }
+    }
+
+    /// Whether more of the output can change the decision: `false` once the copy was refused
+    /// (another size, trailing bytes, a header line too long), so that its reader can stop
+    /// reading a large file that is not the agent.
+    #[must_use]
+    pub fn wants_more(&self) -> bool {
+        self.part != Part::Refused
     }
 }
 
@@ -767,6 +778,16 @@ mod tests {
         // Cut short by the end of the stream.
         let out = output("x86_64", "/home/ada", Some(&bytes));
         assert_eq!(check(&agent, &out[..out.len() - 1], Some(0), 64), install);
+        // A larger copy is refused from its size line: its reader stops, and the check, ended
+        // by the closed pipe, still means "install".
+        let mut reader = CheckReader::new(&agent);
+        let larger = output("x86_64", "/home/ada", Some(&vec![0u8; bytes.len() * 4]));
+        reader.feed(&larger[..64]);
+        assert!(!reader.wants_more());
+        assert_eq!(reader.finish(None), install);
+        let mut reader = CheckReader::new(&agent);
+        reader.feed(&output("x86_64", "/home/ada", None));
+        assert!(reader.wants_more());
     }
 
     #[test]

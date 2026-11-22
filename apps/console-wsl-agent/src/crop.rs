@@ -24,7 +24,7 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use console_wsl::protocol::{A1Error, MAX_CROP_CONNECTIONS, Stream, TOKEN_LEN, ToHost};
 use subtle::ConstantTimeEq;
@@ -154,13 +154,16 @@ impl Crop {
     }
 
     /// The bytes after the token line, or `None` when the connection did not present the
-    /// session's token in time.
+    /// session's token within [`TOKEN_TIMEOUT`] of connecting (however it spreads its bytes).
     fn read_token(&self, socket: &mut UnixStream) -> Option<Vec<u8>> {
-        socket.set_read_timeout(Some(TOKEN_TIMEOUT)).ok()?;
+        let deadline = Instant::now() + TOKEN_TIMEOUT;
         let limit = *TOKEN_LEN.end() + 1;
         let mut received = Vec::with_capacity(256);
         let mut buffer = [0u8; 256];
         loop {
+            let left =
+                deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
+            socket.set_read_timeout(Some(left)).ok()?;
             let read = socket.read(&mut buffer).ok()?;
             if read == 0 {
                 return None;
