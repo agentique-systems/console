@@ -2575,14 +2575,14 @@ impl NotebookPane {
             }
         }
         for (cell, rows) in &wanted {
-            // A command cell's header may wrap its facts onto a second line: one row more keeps
-            // it clear of what is drawn below it.
+            // A command cell's header may wrap its facts onto a second line (a long directory,
+            // the earlier runs, the run shown): two rows more keep it clear of what is below.
             let command = self
                 .model
                 .document()
                 .and_then(|d| d.cell(*cell))
                 .is_some_and(|found| matches!(found.kind, CellKind::Command(_)));
-            self.model.set_pane_rows(*cell, (*rows).max(1) + u64::from(command));
+            self.model.set_pane_rows(*cell, (*rows).max(1) + 2 * u64::from(command));
         }
         self.rows_for = wanted.into_iter().map(|(cell, _)| cell).collect();
     }
@@ -3068,9 +3068,14 @@ impl Painter<'_> {
         let heading_px = px_of(frame.chrome as i64) - CELL_GAP - HEADER_GAP;
         let heading = match model.cell_view(frame.id) {
             Some(CellView::Command { cell, command, run, .. }) => {
+                // An earlier run shows the exact text it ran (spec §3.6), the latest the cell's.
+                let text = match run.filter(|_| model.shows_earlier_run(cell.id)) {
+                    Some(run) => run.submitted_text.clone(),
+                    None => command.text.clone(),
+                };
                 let header = CommandHeaderModel {
                     cell: cell.id,
-                    text: command.text.clone(),
+                    text,
                     run: run.cloned(),
                     earlier_runs: command.runs.len().saturating_sub(1),
                     exec_env: model.exec_env(),

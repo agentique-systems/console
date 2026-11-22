@@ -1168,7 +1168,7 @@ mod tests {
   ) ($rowNames -join ' | ')
   if ($rows.Count -ge 2) { ClickCenter $rows[1] }
   $earlier = WaitFor { $h = HeaderOf $pane $cell; if ($h -and $h.Label.Contains('showing run 1 of 2')) { $h } } 10
-  Check 'B' 'one click shows the earlier run in the cell' ($earlier -and $earlier.Label -match "^run $first, failed") "$(if ($earlier) { $earlier.Label })"
+  Check 'B' 'one click shows the earlier run in the cell, with the text it ran' ($earlier -and $earlier.Label -match "^run $first, failed" -and $earlier.Label.EndsWith('command: "cargo test"')) "$(if ($earlier) { $earlier.Label })"
   $output = WaitFor { $t = OutputIn $pane $cell; if ($t -and $t -match 'test result: FAILED') { $t } } 30
   Check 'B' "the earlier run's whole output is there: the failing test and the result" ($output -and $output -match 'tests::adds' -and $output -match 'test result: FAILED') "$(if ($output) { $output.Length } else { 0 }) characters"
   Shot 'b-1-history'

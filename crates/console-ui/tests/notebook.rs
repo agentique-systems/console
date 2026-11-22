@@ -1832,6 +1832,7 @@ fn edit_and_run_in_place_then_browse_and_compare_the_runs(cx: &mut TestAppContex
     let label = shown(window, &cx).cells[0].clone();
     assert!(label.starts_with("run 1, failed, exit code 101"), "{label}");
     assert!(label.contains("showing run 1 of 2"), "{label}");
+    assert!(label.ends_with("command: \"cargo test\""), "the text that run ran: {label}");
     let output = painted(&mut cx, output_id(cell, 0));
     assert_close(output.size.height, metrics(&mut cx).line_height * 3);
 
