@@ -2433,11 +2433,12 @@ const PS_WSL_SETUP: &str = r##"  if ($wsl) {
     }
     foreach ($name in @($registered)) { Invoke-Step $wslExe @('--unregister', $name) }
     Invoke-Step $wslExe @('--import', @DISTRO@, "$runDir\wsl", @ROOTFS@, '--version', '2')
-    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--user', 'root', '--exec', 'useradd', '--create-home', '--shell', '/bin/bash', '@WSL_USER@')
-    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--user', 'root', '--exec', 'sh', '-c', 'printf ''\n[user]\ndefault=@WSL_USER@\n'' >> /etc/wsl.conf')
+    # --exec runs a program without a shell, so without a login shell's PATH: full paths.
+    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--user', 'root', '--exec', '/usr/sbin/useradd', '--create-home', '--shell', '/bin/bash', '@WSL_USER@')
+    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--user', 'root', '--exec', '/bin/sh', '-c', 'printf ''\n[user]\ndefault=@WSL_USER@\n'' >> /etc/wsl.conf')
     Invoke-Step $wslExe @('--terminate', @DISTRO@)
-    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--exec', 'id')
-    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--exec', 'uname', '-a')
+    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--exec', '/usr/bin/id')
+    Invoke-Step $wslExe @('--distribution', @DISTRO@, '--exec', '/usr/bin/uname', '-a')
     $env:@DISTRO_VAR@ = @DISTRO@
   }"##;
 
@@ -3984,15 +3985,18 @@ mod tests {
             .find("Invoke-Step $wslExe @('--import', 'Ubuntu', \"$runDir\\wsl\", 'C:\\console-dev\\wsl\\ubuntu-24.04-rootfs.tar.gz', '--version', '2')")
             .unwrap();
         assert!(unregister < import);
-        assert!(
-            setup.contains(
-                "'--exec', 'useradd', '--create-home', '--shell', '/bin/bash', 'runner')"
-            )
-        );
+        assert!(setup.contains(
+            "'--exec', '/usr/sbin/useradd', '--create-home', '--shell', '/bin/bash', 'runner')"
+        ));
         assert!(setup.contains("'printf ''\\n[user]\\ndefault=runner\\n'' >> /etc/wsl.conf'"));
         assert!(setup.contains(
-            "Invoke-Step $wslExe @('--distribution', 'Ubuntu', '--exec', 'uname', '-a')"
+            "Invoke-Step $wslExe @('--distribution', 'Ubuntu', '--exec', '/usr/bin/uname', '-a')"
         ));
+        // --exec has no login shell's PATH (useradd in /usr/sbin was not found): every program
+        // the setup runs in the distribution is named by its full path.
+        for line in setup.lines().filter(|l| l.contains("'--exec', '")) {
+            assert!(line.contains("'--exec', '/"), "{line}");
+        }
         assert!(setup.contains("$env:CONSOLE_WSL_DISTRO = 'Ubuntu'"));
         assert!(setup.contains("$wslExe = 'C:\\Program Files\\WSL\\wsl.exe'"));
         // No argument has a double quote (Windows PowerShell 5.1 would mangle it).
