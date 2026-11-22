@@ -157,6 +157,7 @@ fn an_input_method_commit_is_one_text_and_the_composition_is_never_sent(cx: &mut
 }
 
 /// A key-down without a character, as GPUI delivers keys on Linux.
+#[cfg(target_os = "linux")]
 fn bare_key_down(key: &str) -> gpui::KeyDownEvent {
     gpui::KeyDownEvent {
         keystroke: Keystroke { key: key.into(), key_char: None, ..Keystroke::default() },
