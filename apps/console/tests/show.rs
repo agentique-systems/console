@@ -9,13 +9,17 @@
 //!   or upgrades"): the parts the first daemon stored are not sent again, the next daemon goes
 //!   on from them, and the item is an OK image whose asset holds every byte.
 //!
-//! Build the daemon and the session host next to `console` in the same command, and run with
-//! `--direct-nextest` on Windows so that hosts start detached:
+//! The two scenarios with a daemon need `consoled` and `console-host` built next to `console` in
+//! the same command, and on Windows hosts that start detached (`--direct-nextest`):
 //!
 //! ```text
 //! xtask remote run --os windows --gpui --direct-nextest -- nextest run -p console -p consoled \
 //!     -p console-host -E 'binary(show)'
 //! ```
+//!
+//! A run of the GUI crates alone (`xtask ci --gui`) builds neither: there they print `SKIP` with
+//! the reason, as the window's end-to-end test does (`tests/e2e.rs`). A run that must make the
+//! real check (`CONSOLE_REQUIRE_DETACHMENT` set, as `--direct-nextest` does) fails instead.
 
 use std::io::{Read, Write as _};
 use std::path::Path;
@@ -65,6 +69,30 @@ fn console() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_console"))
 }
 
+/// Whether the daemon and the session host were built next to `console` (module
+/// documentation). When they were not, prints `SKIP` for `scenario` and returns `false`; where
+/// the real check is required (`CONSOLE_REQUIRE_DETACHMENT`), that is an error.
+fn daemon_built(scenario: &str) -> anyhow::Result<bool> {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let missing: Vec<String> = [console_client::DAEMON_PROGRAM_NAME, "console-host"]
+        .into_iter()
+        .map(|name| console().with_file_name(format!("{name}{suffix}")))
+        .filter(|path| !path.is_file())
+        .map(|path| path.display().to_string())
+        .collect();
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    let how = "build them in the same command: `-p console -p consoled -p console-host`";
+    ensure!(
+        std::env::var_os(REQUIRE_DETACHMENT).is_none(),
+        "{scenario}: {} missing, and {REQUIRE_DETACHMENT} is set; {how}",
+        missing.join(" and ")
+    );
+    println!("SKIP: {scenario}: {} missing; {how}", missing.join(" and "));
+    Ok(false)
+}
+
 /// The shell of Scenario J here: PowerShell 7 on Windows, bash elsewhere, as detection finds it
 /// and the first run makes its profile (Full level); `None` when this machine has none.
 fn full_launch() -> Option<LaunchSpec> {
@@ -103,6 +131,9 @@ fn quoted(path: &Path) -> String {
 /// table item to its run, with the producer's PID; the run succeeds; a search of the item finds
 /// its fallback text, and `fetch_item` (what export uses) returns the table and its text.
 fn scenario_j() -> anyhow::Result<()> {
+    if !daemon_built("scenario J")? {
+        return Ok(());
+    }
     let Some(launch) = full_launch() else {
         // A builder has the shell; a developer's machine may not.
         ensure!(std::env::var_os(REQUIRE_DETACHMENT).is_none(), "no Full-level shell here");
@@ -231,6 +262,9 @@ fn crop_answer(stream: &mut impl Read) -> anyhow::Result<CropAnswer> {
 /// with the upload where it was durable (it says so in its log), takes the last two parts, and
 /// the item that names the image is an OK image item whose asset holds every byte.
 fn hand_over() -> anyhow::Result<()> {
+    if !daemon_built("hand-over")? {
+        return Ok(());
+    }
     let Some(launch) = full_launch() else {
         ensure!(std::env::var_os(REQUIRE_DETACHMENT).is_none(), "no Full-level shell here");
         println!("SKIP: hand-over: no Full-level PowerShell 7 or bash on this machine");
