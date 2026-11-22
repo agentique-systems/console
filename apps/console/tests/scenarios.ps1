@@ -417,7 +417,8 @@ $pipe.Dispose()
   } 30
   $names = @(Items | Where-Object { $before -notcontains $_.Item } | ForEach-Object { $_.Name }) -join ' | '
   Check 'J' 'a broken image, one over 50 megapixels, and an invalid payload are error items' (@($errors).Count -ge 3) "$names; runs: $($bad.Label) / $($over.Label) / $($raw.Label)"
-  $texts = @($errors | ForEach-Object { ValueOf (ById "console.item.$($_.Item).row.0") }) -join ' | '
+  # A row of text is a label: AccessKit gives its text as its name.
+  $texts = @($errors | ForEach-Object { $row = ById "console.item.$($_.Item).row.0"; "$(NameOf $row)$(ValueOf $row)" }) -join ' | '
   Check 'J' 'each error item shows its fallback text' ($texts -match 'broken\.png' -and $texts -match 'huge\.png: PNG image, 20000x20000' -and $texts -match 'broken-table fallback') "$texts"
   Check 'J' 'the over-limit image says why' ($names -match '50 megapixels') "$names"
   Shot 'j-3-error'
