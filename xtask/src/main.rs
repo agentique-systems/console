@@ -10,6 +10,7 @@ mod conpty;
 mod hygiene;
 mod remote;
 mod vt;
+mod wsl;
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "Console build automation (spec §11.4)")]
@@ -34,6 +35,8 @@ enum Command {
     Remote(remote::Args),
     /// Build the pinned libghostty-vt static library with the pinned Zig (spec §5.7).
     Vt(vt::Args),
+    /// Build the WSL2 agent for both musl targets and print their SHA-256 (spec §6.10, §13.5).
+    WslAgent(wsl::Args),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -45,5 +48,6 @@ fn main() -> anyhow::Result<()> {
         Command::Hygiene(args) => hygiene::run(args),
         Command::Remote(args) => remote::run(args),
         Command::Vt(args) => vt::run(args),
+        Command::WslAgent(args) => wsl::run(args),
     }
 }

@@ -37,6 +37,10 @@ mod pty;
 mod unix;
 #[cfg(windows)]
 mod win;
+/// WSL2 kernels: the session host's side of protocol A-1, over the standard streams of
+/// `wsl.exe` (spec §6.10, ADR-116), and the verified start of the agent ([`wsl::launch`]).
+#[cfg(any(unix, windows))]
+pub mod wsl;
 
 #[cfg(any(unix, windows))]
 pub use error::PtyError;

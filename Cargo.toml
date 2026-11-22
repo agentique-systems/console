@@ -24,6 +24,7 @@ default-members = [
   "crates/console-text",
   "crates/console-document-view",
   "crates/console-sync",
+  "apps/console-wsl-agent",
 ]
 
 [workspace.package]

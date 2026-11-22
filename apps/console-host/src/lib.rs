@@ -71,7 +71,10 @@ use tokio::task::JoinHandle;
 pub mod kernel;
 mod profile;
 
-use kernel::{CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext};
+use kernel::{
+    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, Spawned,
+    Starting,
+};
 use profile::Counter;
 
 /// The emulator library of this build (spec §5.7): libghostty-vt (ADR-103).
@@ -442,10 +445,12 @@ struct Senders {
     lines: mpsc::Sender<ChannelEvent>,
 }
 
-/// Carries out the engine's actions.
+/// Carries out the engine's actions. A kernel that starts on a thread of its own (WSL2) is held
+/// in `starting` until [`Event::Started`]; ending the session meanwhile cancels the start.
 fn act(
     engine: &mut Engine<Screen>,
     kernel: &mut Option<Kernel>,
+    starting: &mut Option<Starting>,
     kernel_session: KernelSessionId,
     integration_dir: Option<&Path>,
     senders: &Senders,
@@ -461,11 +466,17 @@ fn act(
                     lines: senders.lines.clone(),
                 };
                 match kernel::spawn(&launch, size, context) {
-                    Ok((started, integration)) => {
-                        *kernel = Some(started);
+                    Ok(Spawned::Ready(started, integration)) => {
+                        *kernel = Some(*started);
                         engine.spawned(now(), integration);
                     }
+                    Ok(Spawned::Starting(start)) => *starting = Some(start),
                     Err(reason) => engine.spawn_failed(reason, now()),
+                }
+            }
+            Action::Terminate | Action::Kill if kernel.is_none() => {
+                if let Some(start) = starting.as_ref() {
+                    start.cancel();
                 }
             }
             Action::Channel(line) => {
@@ -552,6 +563,7 @@ pub async fn serve(
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
     let senders = Senders { output: output_tx, events: event_tx, lines: lines_tx };
     let mut kernel: Option<Kernel> = None;
+    let mut starting: Option<Starting> = None;
     let mut pending: Option<(Vec<u8>, usize)> = None;
     let mut incoming: Option<mpsc::Receiver<(u64, Incoming)>> = None;
     let mut outgoing: Option<Outgoing> = None;
@@ -583,10 +595,24 @@ pub async fn serve(
             }
         }
         timer.lap(Counter::FeedNs);
-        act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
+        act(
+            &mut engine,
+            &mut kernel,
+            &mut starting,
+            kernel_session,
+            integration_dir.as_deref(),
+            &senders,
+        );
         engine.tick(origin.elapsed());
         // Timers may have produced actions (a fallback closes the channel).
-        act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
+        act(
+            &mut engine,
+            &mut kernel,
+            &mut starting,
+            kernel_session,
+            integration_dir.as_deref(),
+            &senders,
+        );
         timer.lap(Counter::ActNs);
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
@@ -597,7 +623,7 @@ pub async fn serve(
             }
         }
         timer.lap(Counter::QueueNs);
-        if engine.is_done() || (stopping && (exited || kernel.is_none())) {
+        if engine.is_done() || (stopping && (exited || (kernel.is_none() && starting.is_none()))) {
             break;
         }
         let screen_due = engine.next_deadline().map(|after| origin + after);
@@ -716,6 +742,20 @@ pub async fn serve(
                         }
                         grace.start();
                     }
+                    Event::Started(result) => {
+                        starting = None;
+                        match *result {
+                            Ok((started, integration)) => {
+                                // Asked to stop while it started: it ends at once.
+                                if stopping {
+                                    started.kill();
+                                }
+                                kernel = Some(started);
+                                engine.spawned(now(), integration);
+                            }
+                            Err(reason) => engine.spawn_failed(reason, now()),
+                        }
+                    }
                 }
             },
             () = sleep_until(screen_due) => woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs),
@@ -740,13 +780,16 @@ pub async fn serve(
                 if let Some(kernel) = kernel.as_ref() {
                     kernel.kill();
                 }
+                if let Some(start) = starting.as_ref() {
+                    start.cancel();
+                }
             },
         }
         timer.lap(Counter::BranchNs);
     }
     profile::log();
     tracing::info!(done = engine.is_done(), "session host exiting");
-    drop((candidate, incoming, listener, kernel));
+    drop((candidate, incoming, listener, kernel, starting));
     if let Some(outgoing) = outgoing {
         outgoing.finish().await;
     }
