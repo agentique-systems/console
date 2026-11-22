@@ -808,21 +808,20 @@ fn a_kernel_that_starts_late_continues_at_prompt_level(kind: Kind) {
     // The prompt window that follows the hello timeout is as long as the timeout, which covers
     // the profile's exit once it is released.
     let session = Session::new(&shell, "", Duration::from_secs(10));
-    // The profile goes on only once it has started and the host has given up waiting for the
+    // The profile (which marks that it has started) goes on only once the host has given up waiting for the
     // kernel.
     let go = session.dir.path().join("ck-go");
+    let started = session.dir.path().join("ck-started");
     let profile = format!(
-        "Write-Output 'ck-slow-profile'\nwhile (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 100 }}\n",
+        "Write-Output 'ck-slow-profile'\nSet-Content -LiteralPath '{}' -Value started\nwhile (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 100 }}\n",
+        started.display(),
         go.display()
     );
     std::fs::write(kind.startup_file(&session.home()), profile).expect("startup file");
     runtime().block_on(async {
         let mut daemon = session.daemon().await;
         let deadline = Instant::now() + SLOW;
-        let started = |daemon: &Daemon| {
-            daemon.stream(OutputStream::Startup).iter().any(|l| l.contains("ck-slow-profile"))
-        };
-        while !(session.log().contains("waits for the shell's prompt") && started(&daemon)) {
+        while !(session.log().contains("waits for the shell's prompt") && started.exists()) {
             assert!(Instant::now() < deadline, "{kind:?}: no fallback\n{}", session.log());
             let _ = daemon.until(Duration::from_millis(200), |_| false).await;
         }
