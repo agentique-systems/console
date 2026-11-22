@@ -537,7 +537,9 @@ fn nothing_is_installed_started_or_removed_as_root() -> Result<()> {
 }
 
 /// ADR-116 §3: the install refuses an install directory, or one above it from `$HOME` down,
-/// that is a symbolic link, not the user's, or writable by group or others; it writes nothing.
+/// that is a symbolic link, not the user's, or writable by others; and an install directory
+/// writable by its group; it writes nothing. (A group-writable directory above it:
+/// `a_parent_writable_only_by_the_users_private_group_is_accepted`.)
 #[cfg(unix)]
 #[test]
 fn the_install_refuses_a_directory_that_is_not_private() -> Result<()> {
@@ -554,8 +556,8 @@ fn the_install_refuses_a_directory_that_is_not_private() -> Result<()> {
     mode(&local, 0o700);
     mode(&share, 0o700);
 
-    // Group-writable, then other-writable: refused, nothing written.
-    for bad in [0o770, 0o707, 0o777] {
+    // Other-writable: refused, nothing written.
+    for bad in [0o707, 0o777, 0o702] {
         mode(&local, bad);
         let install = sandbox.install(&agent)?;
         assert_eq!(install.code, Some(EXIT_NOT_PRIVATE), "mode {bad:o}");
@@ -563,6 +565,17 @@ fn the_install_refuses_a_directory_that_is_not_private() -> Result<()> {
         assert!(!sandbox.install_dir().exists(), "mode {bad:o}");
     }
     mode(&local, 0o700);
+
+    // The install directory itself writable by its group or others: refused, nothing written.
+    let console = sandbox.install_dir();
+    std::fs::create_dir(&console)?;
+    for bad in [0o770, 0o720, 0o702] {
+        mode(&console, bad);
+        let install = sandbox.install(&agent)?;
+        assert_eq!(install.code, Some(EXIT_NOT_PRIVATE), "mode {bad:o}");
+        assert!(sandbox.installed().is_empty(), "mode {bad:o}");
+    }
+    std::fs::remove_dir(&console)?;
 
     // A symbolic link on the way, to a private directory elsewhere: refused.
     let elsewhere = sandbox.dir.path().join("elsewhere");
@@ -759,6 +772,199 @@ fn cleanup_keeps_a_copy_that_a_process_is_executing() -> Result<()> {
     // Once it has ended, the next cleanup removes it.
     assert_eq!(sandbox.cleanup(&agent)?.code, Some(0));
     assert_eq!(sandbox.installed(), [agent.file_name()]);
+    Ok(())
+}
+
+/// Review F3: the start checks the file it opened before it streams a byte of it: a copy the
+/// group or others could write, a file of another owner (here: the installed name links to
+/// `/etc/passwd`, root's), or one with an ACL is refused ([`EXIT_FILE_NOT_PRIVATE`]); nothing
+/// is read or run. Linux: `/proc/self/fd/3` is the opened file.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_start_refuses_a_copy_that_another_user_could_write() -> Result<()> {
+    use console_wsl::install::EXIT_FILE_NOT_PRIVATE;
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    assert!(sandbox.installed_ok(&agent)?);
+    let path = sandbox.install_dir().join(agent.file_name());
+    let refused = |what: &str| -> Result<()> {
+        let started = sandbox.start(&agent, true)?;
+        assert_eq!(
+            started.code,
+            Some(EXIT_FILE_NOT_PRIVATE),
+            "{what}: {}",
+            String::from_utf8_lossy(&started.stderr)
+        );
+        assert_eq!(started.outcome, CheckOutcome::NotPrivate, "{what}");
+        assert!(started.after.is_empty(), "{what}: something ran");
+        Ok(())
+    };
+
+    // A genuine copy, writable by its group, then by others.
+    for bad in [0o720, 0o702, 0o766] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bad))?;
+        refused(&format!("mode {bad:o}"))?;
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(sandbox.start(&agent, true)?.after, b"ready");
+
+    // A file of another owner under the agent's name.
+    if sandbox.machine().1 == 0 {
+        println!("SKIP (one case): these tests run as root here");
+    } else {
+        let own = path.with_extension("own");
+        std::fs::rename(&path, &own)?;
+        std::os::unix::fs::symlink("/etc/passwd", &path)?;
+        refused("a file of another owner")?;
+        std::fs::remove_file(&path)?;
+        std::fs::rename(&own, &path)?;
+    }
+
+    // An ACL that grants nothing writable (its mask stays read-only): still refused.
+    match add_acl(&path, 0o4, 0o700) {
+        Some(()) => refused("an ACL")?,
+        None => println!("SKIP (one case): no ACLs can be set here"),
+    }
+    Ok(())
+}
+
+/// Gives `path` (of `mode`) an ACL entry for user 65534 with `perm` (`rwx` bits), and the mask
+/// that needs: with `setfacl -m`, or where that tool is missing, the same ACL written as the
+/// `system.posix_acl_access` attribute through Python. `None` where neither can.
+#[cfg(target_os = "linux")]
+fn add_acl(path: &Path, perm: u16, mode: u32) -> Option<()> {
+    let quiet = |command: &mut Command| {
+        command.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    };
+    let rwx: String = [(4, 'r'), (2, 'w'), (1, 'x')]
+        .iter()
+        .map(|&(bit, letter)| if perm & bit == 0 { '-' } else { letter })
+        .collect();
+    let entry = format!("u:65534:{rwx}");
+    if quiet(Command::new("setfacl").args(["-m", &entry]).arg(path)) {
+        return Some(());
+    }
+    // `posix_acl_xattr`: version 2, then (tag, perm, id) entries in tag order.
+    let bits = |shift: u32| u16::try_from((mode >> shift) & 0o7).expect("three bits");
+    let (owner, group, other) = (bits(6), bits(3), bits(0));
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, owner, u32::MAX),
+        (0x02, perm, 65534),
+        (0x04, group, u32::MAX),
+        (0x10, perm | group, u32::MAX),
+        (0x20, other, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let hex: String = acl.iter().map(|byte| format!("{byte:02x}")).collect();
+    let script = "import os, sys; \
+                  os.setxattr(sys.argv[1], 'system.posix_acl_access', bytes.fromhex(sys.argv[2]))";
+    quiet(Command::new("python3").args(["-c", script]).arg(path).arg(hex)).then_some(())
+}
+
+/// Whether the install may accept a directory above the install directory that the user's
+/// primary group can write, here: the conditions of `console_wsl::install`, read from the
+/// system independently of the script. The text says why not.
+#[cfg(target_os = "linux")]
+fn private_group(sandbox: &Sandbox) -> Result<Result<u32, String>> {
+    let mut command = sandbox.tool(&sandbox.sh);
+    command.args(["-c", "id -g; id -un; id -gn; ls --version | head -n 1"]);
+    let text = String::from_utf8_lossy(&run(command, None)?.stdout).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    let [gid, user, group, ls] = lines[..] else {
+        return Ok(Err(format!("`id` and `ls` printed {text:?}")));
+    };
+    if group != user {
+        return Ok(Err(format!("the primary group {group:?} is not named {user:?}")));
+    }
+    if !(ls.contains("GNU") && ls.contains("coreutils")) {
+        return Ok(Err(format!("`ls` is not GNU's: {ls:?}")));
+    }
+    let fields = |line: &str| -> Vec<String> { line.split(':').map(str::to_owned).collect() };
+    let groups: Vec<Vec<String>> = std::fs::read_to_string("/etc/group")?
+        .lines()
+        .map(fields)
+        .filter(|entry| entry.get(2).map(String::as_str) == Some(gid))
+        .collect();
+    let alone = |entry: &Vec<String>| {
+        entry[0] == user && entry.get(3).is_none_or(|members| members.is_empty())
+    };
+    if groups.is_empty() || !groups.iter().all(alone) {
+        return Ok(Err(format!("group {gid} in /etc/group: {groups:?}")));
+    }
+    let shared = std::fs::read_to_string("/etc/passwd")?
+        .lines()
+        .map(fields)
+        .any(|entry| entry.get(3).map(String::as_str) == Some(gid) && entry[0] != user);
+    if shared {
+        return Ok(Err(format!("another user has group {gid} as its primary group")));
+    }
+    Ok(gid.parse().map_err(|_| format!("a group ID {gid:?}")))
+}
+
+/// Review F3: a directory above the install directory may be writable by the user's own private
+/// group (its only member, by `/etc/group` and `/etc/passwd`), and by no other group, and not
+/// with an ACL. Where the user's group is not private here, it is refused, as it must be.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_parent_writable_only_by_the_users_private_group_is_accepted() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sandbox) = Sandbox::new("home") else { return Ok(()) };
+    let Some(agent) = sandbox.agent(STAND_IN, "0.1.0") else { return Ok(()) };
+    if sandbox.machine().1 == 0 {
+        println!("SKIP: these tests run as root here");
+        return Ok(());
+    }
+    let local = sandbox.home.join(".local");
+    std::fs::create_dir(&local)?;
+    std::fs::set_permissions(&sandbox.home, std::fs::Permissions::from_mode(0o770))?;
+    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o770))?;
+    let gid = match private_group(&sandbox)? {
+        Ok(gid) => gid,
+        Err(why) => {
+            println!("SKIP (acceptance): the user's group is not private here: {why}");
+            assert_eq!(sandbox.install(&agent)?.code, Some(EXIT_NOT_PRIVATE));
+            assert!(!sandbox.install_dir().exists());
+            return Ok(());
+        }
+    };
+
+    // Writable by the private group: accepted; the install directory itself is still 0700.
+    assert!(sandbox.installed_ok(&agent)?, "a private-group parent was refused");
+    assert_eq!(std::fs::metadata(sandbox.install_dir())?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(sandbox.start(&agent, true)?.after, b"ready");
+    std::fs::remove_dir_all(&local)?;
+    std::fs::create_dir(&local)?;
+    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o770))?;
+
+    // Writable by another group of the user: refused.
+    let mut command = sandbox.tool(&sandbox.sh);
+    command.args(["-c", "id -G"]);
+    let groups = String::from_utf8_lossy(&run(command, None)?.stdout).into_owned();
+    let other =
+        groups.split_whitespace().filter_map(|id| id.parse::<u32>().ok()).find(|id| *id != gid);
+    match other {
+        Some(other) => {
+            std::os::unix::fs::chown(&local, None, Some(other))?;
+            assert_eq!(sandbox.install(&agent)?.code, Some(EXIT_NOT_PRIVATE), "group {other}");
+            assert!(!sandbox.install_dir().exists());
+            std::os::unix::fs::chown(&local, None, Some(gid))?;
+        }
+        None => println!("SKIP (one case): the user is in no other group"),
+    }
+
+    // Writable by the private group, with an ACL: refused.
+    match add_acl(&local, 0o7, 0o770) {
+        Some(()) => {
+            assert_eq!(sandbox.install(&agent)?.code, Some(EXIT_NOT_PRIVATE), "an ACL");
+            assert!(!sandbox.install_dir().exists());
+        }
+        None => println!("SKIP (one case): no ACLs can be set here"),
+    }
     Ok(())
 }
 

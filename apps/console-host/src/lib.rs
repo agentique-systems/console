@@ -73,7 +73,7 @@ mod profile;
 
 use kernel::{
     CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, Spawned,
-    Starting,
+    StartResult, Starting,
 };
 use profile::Counter;
 
@@ -411,6 +411,14 @@ async fn receive(
     }
 }
 
+/// The result of the kernel start in progress; never without one.
+async fn finished(starting: &mut Option<Starting>) -> StartResult {
+    match starting {
+        Some(starting) => starting.finished().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A place in the writer's queue. Owned, so that no borrow of the connection outlives the
 /// `select!` that waits for it.
 async fn reserve(sender: Option<mpsc::Sender<Frame>>) -> Option<mpsc::OwnedPermit<Frame>> {
@@ -446,7 +454,8 @@ struct Senders {
 }
 
 /// Carries out the engine's actions. A kernel that starts on a thread of its own (WSL2) is held
-/// in `starting` until [`Event::Started`]; ending the session meanwhile cancels the start.
+/// in `starting` until it has finished ([`Starting::finished`]); a terminate or kill meanwhile
+/// cancels the start, and a kernel it still delivers is killed at once.
 fn act(
     engine: &mut Engine<Screen>,
     kernel: &mut Option<Kernel>,
@@ -702,7 +711,9 @@ pub async fn serve(
                     permit.send(frame);
                 }
             },
-            chunk = output_rx.recv(), if take_output => {
+            // A kernel that is starting is not the loop's yet: its output, lines, and events
+            // wait until its start has finished, so that none comes ahead of it.
+            chunk = output_rx.recv(), if take_output && starting.is_none() => {
                 woke(&mut timer, Counter::WakeChunk, Counter::WaitChunkNs);
                 match chunk {
                     Some(Output::TransportStart(bytes)) => engine.transport_start(&bytes),
@@ -713,7 +724,7 @@ pub async fn serve(
                     }
                 }
             },
-            Some(line) = lines_rx.recv() => {
+            Some(line) = lines_rx.recv(), if starting.is_none() => {
                 woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
                 match line {
                     ChannelEvent::Line(_, line) => engine.channel_line(line),
@@ -727,7 +738,7 @@ pub async fn serve(
                     }
                 }
             },
-            Some(event) = event_rx.recv() => {
+            Some(event) = event_rx.recv(), if starting.is_none() => {
                 woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
                 match event {
                     Event::Written(credit) => engine.written(credit),
@@ -742,20 +753,19 @@ pub async fn serve(
                         }
                         grace.start();
                     }
-                    Event::Started(result) => {
-                        starting = None;
-                        match *result {
-                            Ok((started, integration)) => {
-                                // Asked to stop while it started: it ends at once.
-                                if stopping {
-                                    started.kill();
-                                }
-                                kernel = Some(started);
-                                engine.spawned(now(), integration);
-                            }
-                            Err(reason) => engine.spawn_failed(reason, now()),
-                        }
+                }
+            },
+            // A start that was cancelled (a terminate or kill, or the stop) delivers its kernel
+            // killed: its exit then ends the session as any kernel's does.
+            result = finished(&mut starting), if starting.is_some() => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                starting = None;
+                match result {
+                    Ok((started, integration)) => {
+                        kernel = Some(started);
+                        engine.spawned(now(), integration);
                     }
+                    Err(reason) => engine.spawn_failed(reason, now()),
                 }
             },
             () = sleep_until(screen_due) => woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs),

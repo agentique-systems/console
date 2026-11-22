@@ -22,8 +22,9 @@
 //! merged per stream, and control frames are at most [`MAX_CONTROL_FRAMES`] (more means the
 //! agent reads nothing: it is ended). So resize, interrupt, terminate, kill, and the terminal's
 //! reader never block on the pipe, whatever the agent does. A terminate or kill that is not
-//! written within [`SIGNAL_DEADLINE`] ends the agent's process (`wsl.exe`), and with it the
-//! session.
+//! written within [`SIGNAL_DEADLINE`], or a kill after which no exit arrives within
+//! [`KILL_DEADLINE`] (whatever became of its write), ends the agent's process (`wsl.exe`), and
+//! with it the session.
 //!
 //! **The end.** The agent reports the kernel's exit status (`Exited`). If its stream ends
 //! without one, the agent is gone (the WSL VM stopped, `wsl --shutdown`, a crash):
@@ -71,6 +72,10 @@ pub const MAX_CONTROL_FRAMES: usize = 256;
 /// How long a terminate or kill may wait to reach the agent before the host ends the agent's
 /// process itself.
 pub const SIGNAL_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How long after a kill was queued the kernel's exit may take before the host ends the agent's
+/// process itself, whether or not the kill was written.
+pub const KILL_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Producer events that may wait for the session host's CROP endpoint. Data events of one
 /// connection are merged, so a well-behaved agent never comes near it; beyond it the agent
@@ -174,8 +179,9 @@ pub enum AgentEnd {
     Lost,
     /// The agent broke protocol A-1, or the host could not write to it; the host ended it.
     Broken,
-    /// The host ended the agent's process because a terminate or kill did not reach it within
-    /// [`SIGNAL_DEADLINE`], or because the session was dropped.
+    /// The host ended the agent's process: a terminate or kill did not reach it within
+    /// [`SIGNAL_DEADLINE`], no exit came within [`KILL_DEADLINE`] of a kill, or the session was
+    /// dropped.
     Killed,
 }
 
@@ -396,8 +402,10 @@ struct Inner {
     outbox: Mutex<Outbox>,
     outbox_changed: Condvar,
     child: Mutex<Option<Child>>,
-    /// A terminate or kill is being watched ([`SIGNAL_DEADLINE`]).
-    watching: AtomicBool,
+    /// A terminate is being watched ([`SIGNAL_DEADLINE`]).
+    watching_terminate: AtomicBool,
+    /// A kill is being watched ([`SIGNAL_DEADLINE`], [`KILL_DEADLINE`]).
+    watching_kill: AtomicBool,
 }
 
 impl std::fmt::Debug for Inner {
@@ -505,42 +513,76 @@ impl Inner {
         self.outbox_changed.notify_all();
     }
 
-    /// Queues `signal`; a terminate or kill that has not reached the agent within
-    /// [`SIGNAL_DEADLINE`] ends the agent's process (a thread watches it).
+    /// Queues `signal`. A thread watches a terminate or kill: one not written within
+    /// [`SIGNAL_DEADLINE`], or a kill whose kernel exit has not arrived within [`KILL_DEADLINE`],
+    /// ends the agent's process. Terminates and kills are watched separately, so a kill while a
+    /// terminate is watched is watched too; a later one of a kind already watched is covered by
+    /// the earlier one's deadlines.
     fn signal(self: &Arc<Self>, signal: Signal) -> Result<(), WslError> {
         let sequence = self.send(ToAgent::Signal(signal))?;
-        if signal == Signal::Interrupt || self.watching.swap(true, Ordering::SeqCst) {
+        let kill = match signal {
+            Signal::Interrupt => return Ok(()),
+            Signal::Terminate => false,
+            Signal::Kill => true,
+        };
+        if self.watching(kill).swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        let queued = Instant::now();
         let watched = Arc::downgrade(self);
         let started = std::thread::Builder::new().name("wsl-signal".into()).spawn(move || {
             let Some(inner) = watched.upgrade() else { return };
-            let deadline = Instant::now() + SIGNAL_DEADLINE;
-            let mut outbox = lock(&inner.outbox);
-            while outbox.written < sequence && !outbox.closed {
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
-                outbox = inner
-                    .outbox_changed
-                    .wait_timeout(outbox, left)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
-            }
-            let reached = outbox.written >= sequence;
-            drop(outbox);
-            if !reached && inner.lock().gone.is_none() {
-                tracing::warn!(
-                    "a terminate or kill did not reach the WSL agent; ending its process"
-                );
+            let reached = inner.written_by(sequence, queued + SIGNAL_DEADLINE);
+            let ended = reached && (!kill || inner.exited_by(queued + KILL_DEADLINE));
+            if !ended && inner.lock().gone.is_none() {
+                if reached {
+                    tracing::warn!("no exit within the kill deadline; ending the WSL agent");
+                } else {
+                    tracing::warn!("a terminate or kill did not reach the WSL agent; ending it");
+                }
                 inner.end(End::Killed);
             }
-            inner.watching.store(false, Ordering::SeqCst);
+            inner.watching(kill).store(false, Ordering::SeqCst);
         });
         if started.is_err() {
             // Without a watcher the agent is ended at once rather than never.
-            self.watching.store(false, Ordering::SeqCst);
+            self.watching(kill).store(false, Ordering::SeqCst);
             self.end(End::Killed);
         }
         Ok(())
+    }
+
+    fn watching(&self, kill: bool) -> &AtomicBool {
+        if kill { &self.watching_kill } else { &self.watching_terminate }
+    }
+
+    /// Whether the writer wrote item `sequence` by `deadline` (`false` once the input closed
+    /// without it).
+    fn written_by(&self, sequence: u64, deadline: Instant) -> bool {
+        let mut outbox = lock(&self.outbox);
+        while outbox.written < sequence && !outbox.closed {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+            outbox = self
+                .outbox_changed
+                .wait_timeout(outbox, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        outbox.written >= sequence
+    }
+
+    /// Whether the kernel's exit arrived, or the agent's stream ended, by `deadline`.
+    fn exited_by(&self, deadline: Instant) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.exit.is_some() || state.gone.is_some() {
+                return true;
+            }
+            match self.wait_until(state, deadline) {
+                Some(next) => state = next,
+                None => return false,
+            }
+        }
     }
 
     /// The agent's stream ended (`end`, unless an earlier end is known).
@@ -556,10 +598,20 @@ impl Inner {
         self.changed.notify_all();
     }
 
-    /// Ends the agent: the child process first (so that nothing waits on its pipes), then the
-    /// writer, which closes the agent's input once it can. The process is reaped on a thread
-    /// of its own.
+    /// Ends the agent. The end is recorded and the writer's queue closed first (neither waits
+    /// on the agent), so that what the kill causes (the writer's failed write, the end of the
+    /// agent's stream) is not taken for a broken or lost agent; then the child process is
+    /// killed, before anything could wait on its pipes. The process is reaped on a thread of its
+    /// own.
     fn end(&self, end: End) {
+        self.ended(end);
+        {
+            let mut outbox = lock(&self.outbox);
+            outbox.closed = true;
+            outbox.items.clear();
+            outbox.credit.clear();
+        }
+        self.outbox_changed.notify_all();
         let child = lock(&self.child).take();
         if let Some(mut child) = child {
             let _ = child.kill();
@@ -570,14 +622,6 @@ impl Inner {
                 tracing::debug!(%error, "no thread to reap the agent's process");
             }
         }
-        {
-            let mut outbox = lock(&self.outbox);
-            outbox.closed = true;
-            outbox.items.clear();
-            outbox.credit.clear();
-        }
-        self.outbox_changed.notify_all();
-        self.ended(end);
     }
 
     /// The exit code of the child, waiting up to `timeout` for it to end.
@@ -1028,7 +1072,8 @@ fn begin(command: &AgentCommand, gate: Option<CheckReader>) -> Result<Arc<Inner>
         outbox: Mutex::new(Outbox::default()),
         outbox_changed: Condvar::new(),
         child: Mutex::new(Some(child)),
-        watching: AtomicBool::new(false),
+        watching_terminate: AtomicBool::new(false),
+        watching_kill: AtomicBool::new(false),
     });
     if !gated {
         inner.queue(Item::Raw(HOST_PREAMBLE.to_vec()))?;
@@ -1322,7 +1367,8 @@ impl WslPty {
     }
 
     /// `SIGKILL` to the kernel's process group; if that does not reach the agent within
-    /// [`SIGNAL_DEADLINE`], the agent's process is ended.
+    /// [`SIGNAL_DEADLINE`], or the kernel's exit does not arrive within [`KILL_DEADLINE`], the
+    /// agent's process is ended.
     pub fn kill(&self) -> Result<(), WslError> {
         self.inner.signal(Signal::Kill)
     }

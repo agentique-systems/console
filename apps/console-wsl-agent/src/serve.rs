@@ -538,7 +538,7 @@ pub fn run() -> i32 {
         channel: channel.as_ref().map(|pipes| pipes.fds),
         files_dir: session.as_ref().map(SessionDir::files_dir_bytes),
         crop_endpoint,
-        directory_note: directory_note.map(String::into_bytes),
+        directory_note,
     };
     write_preamble();
     if !shared.send(&ToHost::Hello(hello)) {

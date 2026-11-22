@@ -11,6 +11,7 @@
 //! * `script`: plays the distribution itself, with no POSIX tools (Windows): the start (it
 //!   streams `$WSL_STANDIN_DIR/<file>` and becomes the scripted agent on `go`) and the install
 //!   of `console_wsl::install`, `$WSL_STANDIN_DIR` standing for `$HOME/.local/share/console`.
+//!   `WSL_STANDIN_FILE=not-private` makes the start refuse the installed copy (exit 93).
 //! * `agent`: is the scripted agent at once, whatever the arguments.
 //!
 //! The scripted agent follows `$WSL_STANDIN_AGENT`: `ok` (the default) echoes input lines,
@@ -19,7 +20,9 @@
 //! `other-uid` (a hello from user 1001), `flood` (a window of output, then it reads nothing
 //! more), `crop-open` (a producer connection right after the spawn), `crop-close-twice`,
 //! `crop-data-after-close`, `crop-trickle` (a window of producer bytes in one-byte frames, then
-//! the close).
+//! the close), `ignore-signals` (reads terminate and kill and does nothing). With
+//! `$WSL_STANDIN_LOCK` it holds an exclusive lock on that file for as long as its process lives,
+//! so a test can tell that the process is gone.
 //!
 //! Without `--exec` (the fallback, spec §6.10) it prints a banner and echoes its input. Every
 //! command it is given is appended to `$WSL_STANDIN_LOG`, if set.
@@ -131,6 +134,12 @@ fn start(dir: &Path, name: &str) -> i32 {
         let _ = out.flush();
         return 95;
     };
+    // An installed copy another user could write (`WSL_STANDIN_FILE=not-private`): refused
+    // before a byte of it is streamed.
+    if var("WSL_STANDIN_FILE").as_deref() == Some("not-private") {
+        let _ = out.flush();
+        return 93;
+    }
     let _ = writeln!(out, "{}", bytes.len());
     let _ = out.write_all(&bytes);
     let _ = out.flush();
@@ -222,6 +231,14 @@ fn after_spawn(mode: Option<&str>, out: &mut impl Write) -> io::Result<()> {
 
 /// The scripted agent (module documentation).
 fn agent() -> io::Result<i32> {
+    if let Some(path) = var("WSL_STANDIN_LOCK") {
+        let file =
+            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+        file.lock()?;
+        // Held until the process ends, however it ends.
+        std::mem::forget(file);
+        log("locked");
+    }
     let mode = var("WSL_STANDIN_AGENT");
     let mode = mode.as_deref();
     let mut out = io::stdout().lock();
@@ -302,6 +319,9 @@ fn agent() -> io::Result<i32> {
                 send(&mut out, &output(format!("resized {cols}x{rows}\r\n")))?;
             }
             ToAgent::Signal(Signal::Interrupt) => send(&mut out, &output("^C\r\n".into()))?,
+            ToAgent::Signal(Signal::Terminate | Signal::Kill) if mode == Some("ignore-signals") => {
+                log("ignored a signal");
+            }
             ToAgent::Signal(Signal::Terminate) => {
                 send(&mut out, &ToHost::Exited(ExitStatus::Signaled(1)))?;
                 send(&mut out, &ToHost::PtyEnd)?;

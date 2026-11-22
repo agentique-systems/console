@@ -22,13 +22,15 @@ use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, LaunchSpec, LostReason, TerminalSize,
 };
 use console_host::kernel::{
-    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, Starting,
-    WslSetup, spawn_wsl, start_wsl,
+    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, StartResult,
+    Starting, WslSetup, spawn_wsl, start_wsl,
 };
 use console_kernel::{HostMessage, ShellMessage, Token};
 use console_pty::wsl::launch::{Timeouts, WslLauncher};
 use console_pty::wsl::protocol::{CROP_WINDOW, Direction, Spawn, Translation};
-use console_pty::wsl::{Agent, AgentCommand, AgentEnd, Cancel, CropEvent, FallbackReason};
+use console_pty::wsl::{
+    Agent, AgentCommand, AgentEnd, Cancel, CropEvent, FallbackReason, KILL_DEADLINE,
+};
 use console_session::Integration;
 use tokio::sync::mpsc;
 
@@ -194,21 +196,7 @@ impl Collected {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left).context("no exit")? {
                 Event::Exited(exit) => return Ok(exit),
-                Event::Written(_) | Event::Started(_) => {}
-            }
-        }
-    }
-
-    /// The result of a start on a thread of its own, within `timeout`.
-    fn started(
-        &self,
-        timeout: Duration,
-    ) -> Result<Result<(Kernel, Option<Integration>), FailureReason>> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if let Event::Started(result) = self.events.recv_timeout(left).context("no start")? {
-                return Ok(*result);
+                Event::Written(_) => {}
             }
         }
     }
@@ -238,6 +226,44 @@ fn start_async(launch: &LaunchSpec, setup: &WslSetup) -> (Starting, Collected) {
     let (context, collected) = collector();
     let size = TerminalSize::new(80, 24).expect("a valid size");
     (start_wsl(launch, size, context, setup.clone()), collected)
+}
+
+/// The result of a start on a thread of its own, within `timeout`.
+fn started(starting: &mut Starting, timeout: Duration) -> Result<StartResult> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(result) = starting.try_finished() {
+            return Ok(result);
+        }
+        ensure!(Instant::now() < deadline, "the start did not finish within {timeout:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits until `sandbox`'s log has `text`.
+fn wait_log(sandbox: &Sandbox, text: &str) -> Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    while !sandbox.log().contains(text) {
+        ensure!(Instant::now() < deadline, "no {text:?} in the log: {}", sandbox.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Waits until the process holding the lock on `path` (the stand-in's `WSL_STANDIN_LOCK`) is
+/// gone: its lock is released only when it ends.
+fn wait_gone(path: &Path) -> Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        ensure!(Instant::now() < deadline, "the stand-in's process is still running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A spawn context whose senders hand over to a collector.
@@ -406,7 +432,7 @@ fn a_windows_working_directory_is_translated_inside_the_distribution() -> Result
 fn every_failure_of_the_agent_falls_back_to_wsl_exe() -> Result<()> {
     /// A case: its name, the stand-in's variables, the fallback expected.
     type Case = (&'static str, &'static [(&'static str, &'static str)], FallbackReason);
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         ("root", &[("WSL_STANDIN_ROOT", "1")], FallbackReason::RootUser),
         ("refuses root", &[("WSL_STANDIN_AGENT", "refuse-root")], FallbackReason::RootUser),
         ("garbage", &[("WSL_STANDIN_AGENT", "garbage")], FallbackReason::LaunchFailed),
@@ -417,6 +443,12 @@ fn every_failure_of_the_agent_falls_back_to_wsl_exe() -> Result<()> {
             "install directory not private",
             &[("WSL_STANDIN_INSTALL", "not-private")],
             FallbackReason::InstallDirNotPrivate,
+        ),
+        // Review F3: an installed copy another user could write is never read.
+        (
+            "installed copy not private",
+            &[("WSL_STANDIN_FILE", "not-private")],
+            FallbackReason::AgentFileNotPrivate,
         ),
         (
             "install corrupts",
@@ -582,33 +614,79 @@ fn a_start_runs_off_the_host_loop_and_a_cancel_ends_it() -> Result<()> {
     let agent = sandbox.fake_agent()?;
     let setup = sandbox.script(&agent, &[("WSL_STANDIN_AGENT", "hang")]);
     let called = Instant::now();
-    let (starting, collected) = start_async(&launch("", KernelLevel::Raw), &setup);
+    let (mut starting, _collected) = start_async(&launch("", KernelLevel::Raw), &setup);
     ensure!(called.elapsed() < Duration::from_millis(500), "{:?}", called.elapsed());
     // Wait until the stand-in hangs at its hello.
-    let deadline = Instant::now() + TIMEOUT;
-    while !sandbox.log().contains("hanging") {
-        ensure!(
-            Instant::now() < deadline,
-            "the stand-in never got to its hello: {}",
-            sandbox.log()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_log(&sandbox, "hanging")?;
     let cancelled = Instant::now();
     starting.cancel();
-    let result = collected.started(Duration::from_secs(10))?;
+    let result = started(&mut starting, Duration::from_secs(10))?;
     ensure!(result.is_err(), "a cancelled start gives no kernel");
     ensure!(cancelled.elapsed() < Duration::from_secs(5), "{:?}", cancelled.elapsed());
     ensure!(!sandbox.steps().iter().any(|step| step == "fallback"), "no fallback after a cancel");
 
     // The same start without the hang delivers the kernel.
     let setup = sandbox.script(&agent, &[]);
-    let (_starting, collected) = start_async(&launch("", KernelLevel::Raw), &setup);
+    let (mut starting, collected) = start_async(&launch("", KernelLevel::Raw), &setup);
     let (kernel, _) =
-        collected.started(TIMEOUT)?.map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+        started(&mut starting, TIMEOUT)?.map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
     collected.wait_for("standin kernel")?;
     kernel.kill();
     ensure!(collected.exit()? == KernelExit::Signal(9));
+    Ok(())
+}
+
+/// Review F4 follow-up: a kill that arrives after the start has delivered its kernel (the
+/// stand-in said hello and runs it) but before the session host has taken it ends that kernel
+/// at once; it is not lost, and once the session lets go of it (as the host does when it ends)
+/// no `wsl.exe` is left behind.
+#[test]
+fn a_kill_after_the_start_finished_but_before_it_was_taken_ends_the_kernel() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let agent = sandbox.fake_agent()?;
+    let lock = sandbox.dir.path().join("standin.lock");
+    let lock_path = lock.to_str().context("a Unicode path")?;
+    let setup = sandbox.script(&agent, &[("WSL_STANDIN_LOCK", lock_path)]);
+    let (mut starting, collected) = start_async(&launch("", KernelLevel::Raw), &setup);
+    wait_log(&sandbox, "locked")?;
+    // The kernel runs and its output arrived: the start's thread has delivered it (it returns
+    // right after), and nothing has taken it yet.
+    collected.wait_for("standin kernel")?;
+    std::thread::sleep(Duration::from_secs(1));
+    starting.cancel();
+    let (kernel, _) =
+        started(&mut starting, TIMEOUT)?.map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+    ensure!(collected.exit()? == KernelExit::Signal(9), "the kernel was not ended");
+    ensure!(kernel.lost().is_none());
+    drop(kernel);
+    wait_gone(&lock)?;
+    Ok(())
+}
+
+/// Review F1 follow-up: an agent that reads a kill but never reports the kernel's exit is ended
+/// once [`KILL_DEADLINE`] has passed since the kill was queued, also when the kill comes while
+/// a terminate is being watched.
+#[test]
+fn an_agent_that_ignores_a_kill_is_ended_after_the_kill_deadline() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let agent = sandbox.fake_agent()?;
+    let lock = sandbox.dir.path().join("standin.lock");
+    let lock_path = lock.to_str().context("a Unicode path")?;
+    let vars = [("WSL_STANDIN_AGENT", "ignore-signals"), ("WSL_STANDIN_LOCK", lock_path)];
+    let setup = sandbox.script(&agent, &vars);
+    let (kernel, _, collected) = start(&launch("", KernelLevel::Raw), &setup)
+        .map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
+    collected.wait_for("standin kernel")?;
+    let queued = Instant::now();
+    kernel.terminate();
+    kernel.kill();
+    ensure!(collected.exit()? == KernelExit::Signal(9));
+    let took = queued.elapsed();
+    ensure!(took >= KILL_DEADLINE - Duration::from_millis(500), "ended early: {took:?}");
+    ensure!(took < KILL_DEADLINE + Duration::from_secs(10), "ended late: {took:?}");
+    ensure!(sandbox.log().contains("ignored a signal"), "the kill was written: {}", sandbox.log());
+    ensure!(kernel.lost().is_none());
+    wait_gone(&lock)?;
     Ok(())
 }
 

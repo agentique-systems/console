@@ -134,7 +134,7 @@ fn random_name() -> io::Result<String> {
 impl SessionDir {
     /// Makes this agent's session directory, or `None` (module documentation); and a note of
     /// the places passed over, if any.
-    pub fn create(uid: u32) -> (Option<SessionDir>, Option<String>) {
+    pub fn create(uid: u32) -> (Option<SessionDir>, Option<Vec<u8>>) {
         let (base, mut notes) = user_dir(uid);
         let session = base.and_then(|base| {
             let name = format!("s-{}-{}", std::process::id(), random_name().ok()?);
@@ -151,15 +151,8 @@ impl SessionDir {
         if session.is_none() {
             notes.push("no private directory: no integration files, no CROP".to_owned());
         }
-        let note = (!notes.is_empty()).then(|| {
-            let mut note = notes.join("; ");
-            let mut end = note.len().min(console_wsl::protocol::MAX_NOTE);
-            while !note.is_char_boundary(end) {
-                end -= 1;
-            }
-            note.truncate(end);
-            note
-        });
+        // Printable ASCII of at most `MAX_NOTE` bytes, as A-1 requires (paths may hold more).
+        let note = (!notes.is_empty()).then(|| console_wsl::protocol::note_text(&notes.join("; ")));
         (session, note)
     }
 

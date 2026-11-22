@@ -269,13 +269,25 @@ pub struct Hello {
     /// The CROP socket the agent serves (spec §9.1), if it could make one safely (ADR-115).
     pub crop_endpoint: Option<Vec<u8>>,
     /// Why the agent has no private directory or took a later choice, for the host to show
-    /// (another user's `/tmp/console-<uid>`, a `$HOME/.cache` that is not private, …); at most
-    /// [`MAX_NOTE`] bytes of text. Untrusted, like everything the agent reports.
+    /// (another user's `/tmp/console-<uid>`, a `$HOME/.cache` that is not private, …): at most
+    /// [`MAX_NOTE`] bytes of printable ASCII ([`note_text`]); anything else is malformed.
+    /// Untrusted, like everything the agent reports, so it is checked before it is logged or
+    /// kept.
     pub directory_note: Option<Vec<u8>>,
 }
 
 /// Longest `Hello::directory_note`.
-pub const MAX_NOTE: usize = 512;
+pub const MAX_NOTE: usize = 256;
+
+/// `text` as a directory note may carry it: every byte that is not printable ASCII (space to
+/// `~`) becomes `?`, and it is cut to [`MAX_NOTE`] bytes.
+#[must_use]
+pub fn note_text(text: &str) -> Vec<u8> {
+    text.bytes()
+        .map(|byte| if (b' '..=b'~').contains(&byte) { byte } else { b'?' })
+        .take(MAX_NOTE)
+        .collect()
+}
 
 /// One file the agent writes into its files directory before it starts the kernel (the
 /// integration scripts of `console_kernel::plan`).
@@ -577,6 +589,14 @@ fn check_text(text: &[u8], what: &'static str) -> Result<(), A1Error> {
     Ok(())
 }
 
+/// A directory note: printable ASCII only (its length is bounded where it is read).
+fn check_note(note: &[u8]) -> Result<(), A1Error> {
+    if !note.iter().all(|byte| (b' '..=b'~').contains(byte)) {
+        return Err(A1Error::Malformed("a directory note that is not printable ASCII"));
+    }
+    Ok(())
+}
+
 fn check_absolute(path: &[u8], what: &'static str) -> Result<(), A1Error> {
     if path.first() != Some(&b'/') || path.contains(&0) {
         return Err(A1Error::Malformed(what));
@@ -670,7 +690,7 @@ impl ToHost {
                 out.option_bytes(hello.files_dir.as_deref(), MAX_TEXT, "files directory")?;
                 out.option_bytes(hello.crop_endpoint.as_deref(), MAX_TEXT, "CROP endpoint")?;
                 if let Some(note) = &hello.directory_note {
-                    check_text(note, "directory note")?;
+                    check_note(note)?;
                 }
                 out.option_bytes(hello.directory_note.as_deref(), MAX_NOTE, "directory note")?;
             }
@@ -783,7 +803,7 @@ impl ToHost {
                 }
                 let directory_note = input.option_bytes(MAX_NOTE)?;
                 if let Some(note) = &directory_note {
-                    check_text(note, "directory note")?;
+                    check_note(note)?;
                 }
                 ToHost::Hello(Hello {
                     version,

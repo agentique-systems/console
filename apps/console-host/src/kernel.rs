@@ -43,8 +43,11 @@
 //!
 //! A WSL2 kernel starts on a thread of its own ([`spawn`] returns [`Spawned::Starting`]): the
 //! check, install, hello, working-directory translation, and spawn may take seconds or more (a
-//! distribution's VM starting), and the loop goes on meanwhile. The result arrives as
-//! [`Event::Started`]; [`Starting::cancel`] ends the start (and the `wsl.exe` it waits for).
+//! distribution's VM starting), and the loop goes on meanwhile. [`Starting::finished`] gives
+//! the result; the loop reads none of the kernel's output, lines, or events before it, so they
+//! never come ahead of the kernel. [`Starting::cancel`] ends the start (and the `wsl.exe` it
+//! waits for); a kernel that a cancelled start still delivers is killed at once
+//! ([`Starting::finished`]), and one that nobody takes any more is killed by the start's thread.
 
 use std::ffi::OsString;
 use std::io::{BufReader, PipeReader, PipeWriter, Read, Write};
@@ -73,7 +76,7 @@ use console_pty::wsl::{
 };
 use console_pty::{InheritedPipe, Pty, PtyBackend, PtyError, PtySize, SpawnSpec};
 use console_session::{Integration, KernelChannel, WriteCredit};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::profile;
 
@@ -127,31 +130,66 @@ pub enum Event {
     /// The kernel exited. For a WSL2 kernel whose agent went away without reporting an exit,
     /// this is `KernelExit::Unknown` and [`Kernel::lost`] says `WslStopped`.
     Exited(KernelExit),
-    /// A start on a thread of its own ([`Spawned::Starting`]) finished: the kernel and how it
-    /// is integrated, or why it could not start.
-    Started(Box<Result<(Kernel, Option<Integration>), FailureReason>>),
 }
+
+/// What a start gives: the kernel and how it is integrated, or why it could not start.
+pub type StartResult = Result<(Kernel, Option<Integration>), FailureReason>;
 
 /// What [`spawn`] did.
 #[derive(Debug)]
 pub enum Spawned {
     /// The kernel runs.
     Ready(Box<Kernel>, Option<Integration>),
-    /// The kernel starts on a thread of its own; [`Event::Started`] follows.
+    /// The kernel starts on a thread of its own; [`Starting::finished`] gives it.
     Starting(Starting),
 }
 
-/// A kernel start in progress on a thread of its own. Dropping it cancels the start.
+/// A kernel start in progress on a thread of its own. Dropping it cancels the start; a kernel
+/// the start still makes is then killed by the start's thread, as nobody takes it.
 #[derive(Debug)]
 pub struct Starting {
     cancel: Cancel,
+    result: oneshot::Receiver<StartResult>,
 }
 
 impl Starting {
-    /// Ends the start and the process it waits for; [`Event::Started`] still follows, with an
-    /// error, unless the start had already finished.
+    /// Ends the start and the process it waits for. [`finished`](Self::finished) still gives
+    /// a result: an error, or, when the start had already finished, its kernel, killed.
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// Whether [`cancel`](Self::cancel) was called (or the session stopped).
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// The result, once the start finished. The kernel of a start that was cancelled is killed
+    /// at once and still handed over, so that its exit is reported like any kernel's.
+    pub async fn finished(&mut self) -> StartResult {
+        let result = (&mut self.result).await.unwrap_or(Err(FailureReason::Other));
+        self.taken(result)
+    }
+
+    /// [`finished`](Self::finished) without waiting: `None` while the start runs.
+    pub fn try_finished(&mut self) -> Option<StartResult> {
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Closed) => Err(FailureReason::Other),
+        };
+        Some(self.taken(result))
+    }
+
+    fn taken(&self, result: StartResult) -> StartResult {
+        if self.cancel.is_cancelled()
+            && let Ok((kernel, _)) = &result
+        {
+            tracing::info!("the start was cancelled after it made its kernel; killing it");
+            kernel.kill();
+        }
+        result
     }
 }
 
@@ -763,8 +801,8 @@ pub fn spawn_wsl(
     spawn_wsl_cancellable(launch, size, context, setup, &Cancel::new())
 }
 
-/// [`spawn_wsl`] on a thread of its own: the result arrives as [`Event::Started`] on
-/// `context.events`, and the returned [`Starting`] cancels the start.
+/// [`spawn_wsl`] on a thread of its own: the returned [`Starting`] gives the result
+/// ([`Starting::finished`]) and cancels the start.
 #[must_use]
 pub fn start_wsl(
     launch: &LaunchSpec,
@@ -773,19 +811,23 @@ pub fn start_wsl(
     setup: WslSetup,
 ) -> Starting {
     let cancel = Cancel::new();
-    let starting = Starting { cancel: cancel.clone() };
+    let (reply, result) = oneshot::channel();
+    let starting = Starting { cancel: cancel.clone(), result };
     let launch = launch.clone();
     let SpawnContext { kernel_session, output, events, lines, .. } = context;
-    let (reply, failed) = (events.clone(), events.clone());
     let started = std::thread::Builder::new().name("wsl-start".into()).spawn(move || {
         let context = SpawnContext { kernel_session, integration_dir: None, output, events, lines };
         let result = spawn_wsl_cancellable(&launch, size, context, &setup, &cancel);
-        // A session that stopped meanwhile takes no kernel: dropping it ends it.
-        let _ = reply.send(Event::Started(Box::new(result)));
+        // Nobody takes the kernel any more (the session host dropped the start): it is killed,
+        // never left running.
+        if let Err(Ok((kernel, _))) = reply.send(result) {
+            tracing::info!("nobody takes the WSL2 kernel that started; killing it");
+            kernel.kill();
+        }
     });
     if let Err(error) = started {
+        // The thread's closure, and the sender in it, are gone: the start ends with an error.
         tracing::error!(%error, "no thread to start the WSL2 kernel");
-        let _ = failed.send(Event::Started(Box::new(Err(FailureReason::Other))));
     }
     starting
 }
@@ -811,17 +853,17 @@ fn spawn_wsl_cancellable(
         .and_then(|agent| start_agent(&setup.launcher, &target, &agent, setup.timeouts, cancel));
     match started {
         Ok(agent) => {
-            // Until the kernel runs, a cancel ends the agent (and so its wait).
+            // Until the kernel runs, a cancel ends the agent (and so its wait). A kernel that
+            // runs is handed over even when a cancel came meanwhile: `Starting` kills it, and
+            // its exit is reported like any kernel's.
             cancel.arm(&agent);
             let kernel = agent_kernel(agent, launch, size, context, distro);
             cancel.disarm();
-            if cancel.is_cancelled() {
-                // Dropping the kernel ends it.
-                return Err(FailureReason::Other);
-            }
             kernel
         }
         Err(LaunchError::Cancelled) => Err(FailureReason::Other),
+        // Cancelled before the fallback: none is started.
+        Err(LaunchError::Fallback(_)) if cancel.is_cancelled() => Err(FailureReason::Other),
         Err(LaunchError::Fallback(reason)) => {
             fallback_kernel(reason, launch, size, context, setup, &target)
         }
