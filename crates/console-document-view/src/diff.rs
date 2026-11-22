@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(found.ops.len(), 3);
         assert_eq!(found.compared, (3, 3));
         assert!(!found.cut && !found.too_different);
-        assert!(diff::<&str>(&[], &[]).is_same());
+        assert!(diff(&[], &[]).is_same());
     }
 
     /// Scenario B: `cargo test` failed, `cargo test parser` passed.
