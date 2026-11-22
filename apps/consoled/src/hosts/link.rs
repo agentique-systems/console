@@ -403,14 +403,14 @@ impl Link {
         Ok(())
     }
 
-    /// Whether the host speaks host protocol 1.2 and reports OSC 52 writes
-    /// ([`host::supports_clipboard`]).
     /// Whether the connection carries CROP items and assets (host 1.3, `host::supports_crop`).
     #[must_use]
     pub fn takes_crop(&self) -> bool {
         self.negotiated().is_some_and(host::supports_crop)
     }
 
+    /// Whether the host speaks host protocol 1.2 and reports OSC 52 writes
+    /// ([`host::supports_clipboard`]).
     #[must_use]
     pub fn takes_clipboard(&self) -> bool {
         self.negotiated().is_some_and(host::supports_clipboard)

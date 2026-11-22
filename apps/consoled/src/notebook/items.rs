@@ -72,6 +72,9 @@ impl Default for AssetQuotas {
     }
 }
 
+/// Which assets a quota counts.
+type Scope = Box<dyn Fn(&Asset) -> bool>;
+
 /// One asset the daemon holds or receives.
 #[derive(Debug, Clone)]
 struct Asset {
@@ -211,6 +214,16 @@ impl Notebook {
         now: Now,
     ) {
         let Some(document) = self.document_of_kernel(id) else { return };
+        // A part of an asset already recorded: resent after a restart, before its
+        // acknowledgement. Nothing to do.
+        if self
+            .assets
+            .assets
+            .get(&part.asset)
+            .is_some_and(|held| held.kernel_session == id && held.stored)
+        {
+            return;
+        }
         let continues = match self.assets.assets.get(&part.asset) {
             None => part.offset == 0,
             Some(asset) => {
@@ -284,7 +297,7 @@ impl Notebook {
             return;
         };
         let limits = self.tunables.asset_quotas;
-        let quotas: [(Box<dyn Fn(&Asset) -> bool>, u64); 3] = [
+        let quotas: [(Scope, u64); 3] = [
             (Box::new(move |held: &Asset| held.kernel_session == session), limits.per_session),
             (Box::new(move |held: &Asset| held.document == document), limits.per_document),
             (Box::new(|_: &Asset| true), limits.total),
