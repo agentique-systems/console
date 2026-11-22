@@ -404,6 +404,13 @@ pub const LINUX_DESKTOP_PACKAGES: &[&str] = &[
     "fonts-noto-color-emoji",
 ];
 
+/// The Linux image's checks of the desktop runs' tools, as the runs use them (bash, as root, with
+/// the user `runner`): an X server in memory that xdotool and ImageMagick reach, lavapipe as a
+/// Vulkan device on it, a headless sway as `runner` that grim captures, and the programs' answers.
+/// Every check says which check failed and why. The bake runs it; on a builder with the packages
+/// it runs on its own (`bash xtask/src/remote/scripts/linux_desktop_check.sh`).
+pub const LINUX_DESKTOP_CHECK: &str = include_str!("scripts/linux_desktop_check.sh");
+
 /// The programs of the acceptance scenarios on Linux (spec §18: Neovim for D, Python for E),
 /// and the library PowerShell (installed from its pinned release, not a package) needs.
 pub const LINUX_SCENARIO_PACKAGES: &[&str] = &["neovim", "python3", "libicu74"];
@@ -1220,6 +1227,7 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>, wsl: bool) -> St
                 ("CROSS_TARGET", cross_target.to_string()),
                 ("GPUI_PACKAGES", GPUI_LINUX_PACKAGES.join(" ")),
                 ("DESKTOP_PACKAGES", LINUX_DESKTOP_PACKAGES.join(" ")),
+                ("DESKTOP_CHECK", LINUX_DESKTOP_CHECK.to_string()),
                 ("SCENARIO_PACKAGES", LINUX_SCENARIO_PACKAGES.join(" ")),
                 ("PWSH_VERSION", pwsh.version.to_string()),
                 ("PWSH_URL", pwsh.url.to_string()),
@@ -2507,9 +2515,11 @@ Write-VolumeCache -DriveLetter C
 Write-Output '== image ready'
 "##;
 
-const LINUX_BAKE: &str = r##"set -euo pipefail
+const LINUX_BAKE: &str = r##"set -Eeuo pipefail
 # One output stream: SSM logs stdout and stderr separately, which would reorder lines.
 exec 2>&1
+# A failing command ends the bake, and says which one it was.
+trap 'echo "bake failed: line $LINENO: $BASH_COMMAND (exit $?)"' ERR
 # SSM can be online before cloud-init has run the user data (the guard) and released apt.
 cloud-init status --wait > /dev/null || echo "warning: cloud-init reported errors"
 export DEBIAN_FRONTEND=noninteractive
@@ -2584,21 +2594,19 @@ zsh --version
 fish --version
 @CROSS_GCC@ --version
 rustup target list --installed
-pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
-nvim --version | sed -n 1p
-python3 --version
-sway --version
-Xvfb -version 2>&1 | sed -n '/X.Org X Server/p'
-# GPUI's renderer on the desktop runs: Mesa's software Vulkan must be a device.
-devices=$(vulkaninfo --summary 2> /dev/null | grep deviceName || true)
-echo "$devices"
-echo "$devices" | grep -q 'deviceName *= *llvmpipe' || { echo "no lavapipe (llvmpipe) Vulkan device"; exit 1; }
 echo "== guard (installed by the user data; enabled, so it runs on every boot)"
 systemctl is-enabled console-guard.timer
 systemctl list-timers console-guard.timer --no-pager
 echo "== user runner (no sudo rights)"
 id runner > /dev/null 2>&1 || useradd --create-home --shell /bin/bash runner
 id runner
+echo "== the desktop runs' tools, checked as the runs use them (every check says why it failed)"
+# A subshell: the checks' own exit ends only it. runner's processes of the sway check are gone
+# before the build below (stop_runner).
+(
+@DESKTOP_CHECK@
+) || { echo "bake failed: the desktop runs' tools (see the checks above)"; exit 1; }
+stop_runner || { echo "processes of runner are left after the desktop checks"; exit 1; }
 echo "== the toolchain: root's, read-only for runner, except the cargo caches"
 # What every run executes (/opt/rustup, /opt/cargo/bin) and the cargo configuration every run
 # reads (/opt/cargo/config.toml, and /opt/cargo/config, a hard link to it so that runner cannot
@@ -4071,8 +4079,38 @@ mod tests {
         assert!(
             linux.contains(&format!("fetch '{}' '{}' \"$dl/pwsh.tar.gz\"", pwsh.url, pwsh.sha256))
         );
-        // The bake fails without lavapipe, which GPUI renders through on the desktop runs.
-        assert!(linux.contains("|| { echo \"no lavapipe (llvmpipe) Vulkan device\"; exit 1; }"));
+        // The bake checks the desktop tools as the runs use them (lavapipe, which GPUI renders
+        // through, among them) and fails, saying which check, unless every check passes; any
+        // other failing command says which one it was.
+        assert!(linux.contains(&format!("(\n{LINUX_DESKTOP_CHECK}\n) || {{ echo \"bake failed:")));
+        assert!(linux.starts_with("mkdir -p /var/console\n"));
+        assert!(unwrapped(&linux).starts_with("set -Eeuo pipefail\n"));
+        assert!(
+            linux
+                .contains("trap 'echo \"bake failed: line $LINENO: $BASH_COMMAND (exit $?)\"' ERR")
+        );
+        for check in [
+            "check \"Xvfb serves $display (xdotool reaches it)\"",
+            "check \"ImageMagick captures the display\"",
+            "check \"lavapipe is a Vulkan device with the display (as GPUI's renderer sees it)\"",
+            "grep -q \"deviceName *= *llvmpipe\"",
+            "check \"a headless sway starts as runner, answers swaymsg, and grim captures it\" sudo -u runner",
+            "echo \"check failed: $what (exit $status)\"",
+            "trap - ERR",
+        ] {
+            assert!(LINUX_DESKTOP_CHECK.contains(check), "{check}");
+        }
+        // Root never deletes what runner could write: runner empties its directory itself.
+        assert!(
+            LINUX_DESKTOP_CHECK.contains("sudo -u runner find \"$runtime\" -mindepth 1 -delete")
+        );
+        assert!(!LINUX_DESKTOP_CHECK.contains("rm -rf"));
+        // The checks come after runner exists, and no process of runner outlives them.
+        let checks = linux.find(LINUX_DESKTOP_CHECK).unwrap();
+        assert!(linux.find("useradd --create-home --shell /bin/bash runner").unwrap() < checks);
+        assert!(linux[checks..].contains(
+            "stop_runner || { echo \"processes of runner are left after the desktop checks\"; exit 1; }"
+        ));
         let x64 = bake(Os::LinuxX64, &toolchain(), &source(), false);
         assert!(x64.contains(pins::for_os(Os::LinuxX64).linux_pwsh.unwrap().url));
     }
@@ -4274,6 +4312,7 @@ mod tests {
                 ("x11-job.sh", unwrapped(&x11).to_string()),
                 ("sway-manager-job.sh", unwrapped(&sway).to_string()),
                 ("desktop-session.sh", session),
+                ("desktop-check.sh", LINUX_DESKTOP_CHECK.to_string()),
                 ("bake.sh", unwrapped(&linux_bake).to_string()),
             ];
             for (name, text) in scripts {
