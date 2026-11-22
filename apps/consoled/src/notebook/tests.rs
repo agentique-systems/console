@@ -947,6 +947,12 @@ fn the_first_run_creates_a_workspace_and_starts_the_default_profile() {
     assert_eq!(notebook.default_profile(), Some(surface.profile));
     let default_at = writes.iter().position(|w| matches!(w, Write::DefaultProfile(Some(_))));
     assert!(default_at.is_some_and(|at| at > profile_at), "{default_at:?}");
+    // Each profile keeps the ID its detection gave it, by which detection finds it again.
+    let ids = |id: &str| {
+        writes.iter().any(|w| matches!(w, Write::ProfileDetected(_, detected) if detected == id))
+    };
+    assert!(ids("host:pwsh") && ids("host:sh"));
+    assert_eq!(notebook.detected.get(&surface.profile).map(String::as_str), Some("host:pwsh"));
     // A second call does nothing.
     assert!(notebook.first_run(&detection, at(2)).is_empty());
 }

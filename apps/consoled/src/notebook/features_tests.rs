@@ -444,10 +444,16 @@ fn workspace_settings_change_at_their_revision_and_the_strictest_applies() {
     // Shown nowhere: the daemon's own setting.
     notebook.clipboard_default = ClipboardPolicy::Deny;
     assert_eq!(notebook.clipboard_policy(SurfaceId::new()), ClipboardPolicy::Deny);
+    // The daemon's Deny is a floor: workspaces set to Allow do not loosen it.
+    serve(&mut notebook, set(first, 2, ClipboardPolicy::Allow)).unwrap();
+    assert_eq!(notebook.clipboard_policy(surface), ClipboardPolicy::Deny, "--clipboard deny");
+    notebook.clipboard_default = ClipboardPolicy::Ask;
+    assert_eq!(notebook.clipboard_policy(surface), ClipboardPolicy::Allow);
 }
 
 /// Spec §10.6: any profile can be made the default; detection on demand adds and updates
-/// profiles by name and deletes none; with no default yet, the detected default becomes it.
+/// profiles by their detection ID (a profile stored without one by its name, once) and deletes
+/// none; with no default yet, the detected default becomes it.
 #[test]
 fn the_default_profile_and_profiles_detected_on_demand() {
     use console_platform::profiles::{DetectedProfile, Detection, ProfileSource, ShellFamily};
@@ -485,6 +491,23 @@ fn the_default_profile_and_profiles_detected_on_demand() {
     );
     let (again, plan) = notebook.profiles_detected(&detection);
     assert!(again.added.is_empty() && again.changed.is_empty() && plan.is_empty());
+    assert_eq!(notebook.detected.get(&known.id).map(String::as_str), Some("host:Shell"));
+
+    // Found again by its detection ID, not by its name: a shell whose display name changed keeps
+    // its profile, and another shell with that old name is a profile of its own.
+    let renamed = Detection {
+        profiles: vec![
+            DetectedProfile { id: "host:Shell".into(), ..detected("Shell 2", "/bin/other") },
+            DetectedProfile { id: "host:other".into(), ..detected("Shell", "/bin/third") },
+        ],
+        default_id: None,
+        warnings: Vec::new(),
+    };
+    let (found, _) = notebook.profiles_detected(&renamed);
+    assert!(found.changed.is_empty(), "same launch: {found:?}");
+    assert_eq!(found.added.len(), 1);
+    assert_ne!(found.added[0], known.id);
+    assert_eq!(notebook.profiles[&known.id].launch.program, "/bin/other");
 
     let set = |profile: ProfileId| {
         Request::SetDefaultProfile(pb::SetDefaultProfile { profile: profile.to_wire() })
@@ -499,7 +522,7 @@ fn the_default_profile_and_profiles_detected_on_demand() {
         panic!("profiles")
     };
     assert_eq!(profiles.default_profile, known.id.to_wire());
-    assert_eq!(profiles.profiles.len(), 2, "nothing is deleted");
+    assert_eq!(profiles.profiles.len(), 3, "nothing is deleted");
 }
 
 /// Spec §13.4, §12.2 "Links": host to host is the path itself; a WSL2 distribution has no

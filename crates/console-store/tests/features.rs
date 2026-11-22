@@ -53,6 +53,9 @@ fn a_finished_run_takes_marks_and_a_clear_records_its_reason() -> Result<()> {
     let conn = connection(&root);
     let body = conn.execute("UPDATE runs SET body = x'00' WHERE id = ?1", [run.to_bytes()]);
     assert!(body.is_err(), "a finished run's body never changes");
+    let other = RunId::new().to_bytes();
+    let id = conn.execute("UPDATE runs SET id = ?2 WHERE id = ?1", [run.to_bytes(), other]);
+    assert!(id.is_err(), "nor its ID");
     conn.execute("UPDATE runs SET bookmarked = 1 WHERE id = ?1", [run.to_bytes()])?;
     conn.execute("UPDATE runs SET bookmarked = 0 WHERE id = ?1", [run.to_bytes()])?;
     drop(conn);
@@ -148,6 +151,15 @@ fn workspace_settings_and_the_default_profile_are_kept() -> Result<()> {
     txn.commit()?;
     assert_eq!(store.workspace_settings()?, [settings]);
     assert_eq!(store.default_profile()?, Some(spare.id), "the last one set");
+
+    // A detected profile keeps the ID detection gave its shell, one profile per ID.
+    let mut txn = store.begin()?;
+    txn.set_profile_detected(spare.id, "host:pwsh")?;
+    assert!(txn.set_profile_detected(nb.profile.id, "host:pwsh").is_err(), "one per ID");
+    assert!(txn.set_profile_detected(nb.profile.id, "").is_err());
+    txn.put_profile(&spare)?;
+    txn.commit()?;
+    assert_eq!(store.profile_detections()?, [(spare.id, "host:pwsh".to_owned())], "kept");
 
     // A stale revision is refused; the next one is taken.
     let mut txn = store.begin()?;

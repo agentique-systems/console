@@ -403,6 +403,9 @@ pub struct Notebook {
     pub(crate) clipboard_default: ClipboardPolicy,
     /// The profile that opens by default (spec §10.6).
     pub(crate) default_profile: Option<ProfileId>,
+    /// The detection ID of each detected profile's shell (`host:pwsh`), by which detection on
+    /// demand finds it again (`first_run`).
+    pub(crate) detected: BTreeMap<ProfileId, String>,
     /// The run batches with a run queued or running, by their first run (`requests`).
     pub(crate) batches: BTreeMap<RunId, Batch>,
     /// Changes not yet taken by the hub.
@@ -428,6 +431,7 @@ impl Notebook {
             settings: BTreeMap::new(),
             clipboard_default: ClipboardPolicy::default(),
             default_profile: None,
+            detected: BTreeMap::new(),
             batches: BTreeMap::new(),
             changes: Changes::default(),
         }
@@ -444,9 +448,14 @@ impl Notebook {
     }
 
     /// The clipboard setting for `surface` (spec §12.2): the strictest of the settings of the
-    /// workspaces whose open views show it; the daemon's own when none shows it.
+    /// workspaces whose open views show it; the daemon's own when none shows it. The daemon's
+    /// Deny (`--clipboard deny`) is a floor: then every write is dropped, whatever a workspace
+    /// says.
     #[must_use]
     pub fn clipboard_policy(&self, surface: SurfaceId) -> ClipboardPolicy {
+        if self.clipboard_default == ClipboardPolicy::Deny {
+            return ClipboardPolicy::Deny;
+        }
         let placed = placements(self.views.values());
         let Some(places) = placed.get(&surface) else { return self.clipboard_default };
         let workspaces: BTreeSet<WorkspaceId> = places
@@ -496,6 +505,7 @@ impl Notebook {
             notebook.settings.insert(settings.workspace, settings);
         }
         notebook.default_profile = store.default_profile()?;
+        notebook.detected = store.profile_detections()?.into_iter().collect();
         // A batch keeps its rule across a restart (client 2.3 "Run batches"); one with no run
         // left to stop is done.
         for stored in store.run_batches()? {

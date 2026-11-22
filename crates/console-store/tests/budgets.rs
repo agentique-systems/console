@@ -509,6 +509,8 @@ fn a_store_from_before_the_budgets_counts_its_output_when_it_migrates() -> Resul
              DROP TABLE run_batches;
              DROP TABLE workspace_settings;
              DROP TABLE default_profile;
+             DROP INDEX profiles_by_detected;
+             ALTER TABLE profiles DROP COLUMN detected;
              DROP TRIGGER output_streams_removed;
              ALTER TABLE output_streams DROP COLUMN removed;
              ALTER TABLE runs DROP COLUMN pinned;

@@ -398,6 +398,12 @@ impl Store {
         read::workspace_settings(&self.conn)
     }
 
+    /// The detection IDs of the detected profiles (`host:pwsh`), by profile, in profile ID order
+    /// ([`Txn::set_profile_detected`](crate::Txn::set_profile_detected)).
+    pub fn profile_detections(&self) -> Result<Vec<(ProfileId, String)>, StoreError> {
+        read::profile_detections(&self.conn)
+    }
+
     /// The default profile, if one is set (spec §10.6).
     pub fn default_profile(&self) -> Result<Option<ProfileId>, StoreError> {
         read::default_profile(&self.conn)

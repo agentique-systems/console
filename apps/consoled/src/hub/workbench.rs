@@ -16,16 +16,20 @@
 //! plan is where its event comes from: [`Hub::submit`] puts one effect after each commit that
 //! holds such writes ([`workbench_changes`]), and that effect numbers the events and queues them
 //! for the subscribers once the commit is durable ("one change, after it is committed"). The
-//! events of a commit therefore come in the order of the commits, and a reply to the request
-//! that made a change comes after its events. The last [`client::WORKBENCH_EVENTS_KEPT`] events
-//! are kept for subscribers that resume; a subscriber is sent events in order as its queue has
-//! room (`Hub::pump`), and one that fell behind the events kept gets `unsubscribed` (`OVERRUN`)
-//! and subscribes again. Numbers count from 1 per daemon instance.
+//! events of a commit therefore come in the order of the commits. A subscriber is sent events in
+//! order as its queue has room (`Hub::pump`), so the reply to the request that made a change
+//! usually follows its events but can come before them while the stream is held back: a client
+//! applies records by their revisions, never by the order of events and replies. The last
+//! [`client::WORKBENCH_EVENTS_KEPT`] events are kept for subscribers that resume, at most
+//! [`WORKBENCH_EVENT_BYTES_KEPT`] of them *(tunable)*; a subscriber that fell behind the events
+//! kept gets `unsubscribed` (`OVERRUN`) and subscribes again. Numbers count from 1 per daemon
+//! instance.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use console_protocol::client::{self, WorkbenchChange, WorkbenchEvent, pb};
+use prost::Message as _;
 use tokio::time::Instant;
 
 use super::{ConnId, Hub, Order};
@@ -74,18 +78,51 @@ pub(super) fn changes_placement(commit: &Commit) -> bool {
     })
 }
 
+/// The most bytes of encoded events the workbench stream keeps for subscribers that resume, as
+/// well as at most [`client::WORKBENCH_EVENTS_KEPT`] events *(tunable)*: a record may be large
+/// (a workspace of 16 roots of 32 KiB), and 4,096 of them would hold gigabytes.
+pub const WORKBENCH_EVENT_BYTES_KEPT: usize = 16 * 1024 * 1024;
+
 /// The workbench stream's events and subscribers (see the module documentation).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WorkbenchStream {
-    /// The last events, oldest first: at most [`client::WORKBENCH_EVENTS_KEPT`].
+    /// The last events, oldest first: at most `max_events`, and at most `max_bytes` encoded.
     events: VecDeque<pb::WorkbenchEvent>,
+    /// The encoded bytes of `events`.
+    bytes: usize,
     /// The number of the last event; 0 before the first.
     last: u64,
     /// Per subscriber, the number of the next event to send it.
     subscribers: BTreeMap<ConnId, u64>,
+    max_events: usize,
+    max_bytes: usize,
+}
+
+impl Default for WorkbenchStream {
+    fn default() -> Self {
+        Self::with_limits(client::WORKBENCH_EVENTS_KEPT, WORKBENCH_EVENT_BYTES_KEPT)
+    }
 }
 
 impl WorkbenchStream {
+    /// A stream that keeps at most `max_events` events of at most `max_bytes` encoded.
+    pub(super) fn with_limits(max_events: usize, max_bytes: usize) -> Self {
+        Self {
+            events: VecDeque::new(),
+            bytes: 0,
+            last: 0,
+            subscribers: BTreeMap::new(),
+            max_events,
+            max_bytes,
+        }
+    }
+
+    /// The encoded bytes of the events kept (tests).
+    #[cfg(test)]
+    pub(super) fn kept_bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The number of the oldest event kept (`last + 1` while none is kept).
     pub(super) fn oldest(&self) -> u64 {
         self.last + 1 - self.events.len() as u64
@@ -98,9 +135,16 @@ impl WorkbenchStream {
         match pb::WorkbenchEvent::try_from(&event) {
             Ok(wire) => {
                 self.last = event.seq;
-                if self.events.len() == client::WORKBENCH_EVENTS_KEPT {
-                    self.events.pop_front();
+                let len = wire.encoded_len();
+                while !self.events.is_empty()
+                    && (self.events.len() >= self.max_events
+                        || self.bytes.saturating_add(len) > self.max_bytes)
+                {
+                    if let Some(old) = self.events.pop_front() {
+                        self.bytes = self.bytes.saturating_sub(old.encoded_len());
+                    }
                 }
+                self.bytes = self.bytes.saturating_add(len);
                 self.events.push_back(wire);
             }
             Err(error) => tracing::error!(%error, "a workbench change cannot be sent"),

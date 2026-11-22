@@ -806,6 +806,8 @@ fn output_stored_before_the_index_is_indexed_after_the_migration_pruned_streams_
              DROP TABLE run_batches;
              DROP TABLE workspace_settings;
              DROP TABLE default_profile;
+             DROP INDEX profiles_by_detected;
+             ALTER TABLE profiles DROP COLUMN detected;
              DROP TRIGGER output_streams_removed;
              ALTER TABLE output_streams DROP COLUMN removed;
              ALTER TABLE runs DROP COLUMN pinned;

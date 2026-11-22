@@ -259,6 +259,29 @@ impl<'s> Txn<'s> {
         Ok(deleted > 0)
     }
 
+    /// Records the ID detection gave a stored profile's shell (`host:pwsh`; spec §10.6 "detected
+    /// on demand"), by which a later detection finds the profile again: 1 to 256 bytes, and one
+    /// profile per ID ([`StoreError::Constraint`] otherwise).
+    pub fn set_profile_detected(
+        &mut self,
+        profile: ProfileId,
+        detected: &str,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| {
+            if detected.is_empty() || detected.len() > 256 {
+                return Err(StoreError::invalid("profile", "a detection ID of 1 to 256 bytes"));
+            }
+            let updated = txn
+                .tx
+                .prepare_cached("UPDATE profiles SET detected = ?2 WHERE id = ?1")?
+                .execute(params![profile.to_bytes(), detected])?;
+            if updated == 0 {
+                return Err(StoreError::not_found("profile", profile));
+            }
+            Ok(())
+        })
+    }
+
     /// Makes `profile` the default (spec §10.6 "any profile can be made the default"), or
     /// leaves none. The profile must be stored; a default profile cannot be deleted
     /// ([`StoreError::Constraint`]).

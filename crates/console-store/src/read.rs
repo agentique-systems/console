@@ -53,6 +53,23 @@ pub(crate) fn workspace_settings(conn: &Connection) -> Result<Vec<WorkspaceSetti
     Ok(settings)
 }
 
+/// The detection IDs of the profiles that have one, in profile ID order.
+pub(crate) fn profile_detections(
+    conn: &Connection,
+) -> Result<Vec<(ProfileId, String)>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, detected FROM profiles WHERE detected IS NOT NULL ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, [u8; 16]>(0)?, row.get::<_, String>(1)?)))?;
+    let mut detections = Vec::new();
+    for row in rows {
+        let (profile, detected) = row?;
+        detections.push((id("profile", &profile)?, detected));
+    }
+    Ok(detections)
+}
+
 /// The default profile, if one is set.
 pub(crate) fn default_profile(conn: &Connection) -> Result<Option<ProfileId>, StoreError> {
     let profile: Option<[u8; 16]> = conn

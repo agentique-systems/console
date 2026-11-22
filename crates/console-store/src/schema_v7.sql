@@ -16,6 +16,7 @@
 -- * `workspace_settings`: a workspace's settings once they differ from the defaults (revision 0,
 --   no row), with their own revision; they go with the workspace.
 -- * `default_profile`: the profile that opens by default, at most one row.
+-- * `profiles.detected`: the detection ID of a detected profile.
 
 ALTER TABLE runs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
 ALTER TABLE runs ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0 CHECK (bookmarked IN (0, 1));
@@ -23,8 +24,8 @@ ALTER TABLE runs ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0 CHECK (bookmar
 -- A run keeps its cell, kernel session, and execution number, its status only moves forward,
 -- and a finished run never changes (spec P-06, §3.6), apart from its marks.
 DROP TRIGGER runs_update;
-CREATE TRIGGER runs_update BEFORE UPDATE OF cell, kernel_session, execution_number, status, body
-ON runs
+CREATE TRIGGER runs_update
+BEFORE UPDATE OF id, cell, kernel_session, execution_number, status, body ON runs
 WHEN OLD.status >= 3
   OR NEW.status < OLD.status
   OR NEW.cell IS NOT OLD.cell
@@ -66,6 +67,13 @@ CREATE TABLE workspace_settings (
 CREATE TRIGGER workspace_settings_revision BEFORE UPDATE OF revision ON workspace_settings
 WHEN NEW.revision <= OLD.revision
 BEGIN SELECT RAISE(ABORT, 'revision must increase'); END;
+
+-- The ID detection gives a profile's shell (`host:pwsh`, `wsl:Ubuntu`), by which detection on
+-- demand finds the profile again; NULL for a profile stored before this version, which the daemon
+-- matches by its name once and then gives its ID.
+ALTER TABLE profiles ADD COLUMN detected TEXT
+    CHECK (detected IS NULL OR length(detected) BETWEEN 1 AND 256);
+CREATE UNIQUE INDEX profiles_by_detected ON profiles (detected) WHERE detected IS NOT NULL;
 
 CREATE TABLE default_profile (
     one     INTEGER NOT NULL PRIMARY KEY CHECK (one = 1),
