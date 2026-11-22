@@ -17,12 +17,13 @@ checks, the daemon's copy of R's five loops whole; W 43/43, the daemon's copy of
 workbench S, C, R, M, C2, L, P, K 93/95; Spike I first pass),
 **D2** 20261122-150506-ed6e at 33467f2 (window: workbench 95/95; Spike I 37/37, one KNOWN;
 H in a debug build 16/17: typing during the flood failed, see F-020),
-RUN_SWAY_LINE
+**H1** 20261122-152811-5a24 at 3967838 (H in the `bench` profile, 16/17, the same check failed),
+**S1** 20261122-154753-f93c at d1d6579 (Scenario A on a headless sway, Wayland: 6/6 checks),
 RUN_GATES_LINE
 
 | ID | Requirement | Linux evidence | Missing for parity |
 |---|---|---|---|
-| F-001 | Notebook surface with a kernel from a profile | Window A (D1: the default view's bash notebook at Full level, editor focused; shot `a-1-open`); headless `scenario_a_first_notebook_runs_git_status` | Scenario A on sway: SWAY_RESULT |
+| F-001 | Notebook surface with a kernel from a profile | Window A (D1: the default view's bash notebook at Full level, editor focused; shot `a-1-open`); headless `scenario_a_first_notebook_runs_git_status` | — (on sway, Scenario A 6/6: S1) |
 | F-002 | Input editor, multi-line, history | Window A, K walk (D1); Spike I: the editor is an AT-SPI editable text with caret and selection; dead keys, AltGr (de, pl, sv) in the editor; CLIPBOARD and PRIMARY (D1, D2) | History and completion keys not driven in the Linux window (headless `serving::history_*` covers the daemon side) |
 | F-003 | Full-level bash (and pwsh) | Headless kernel contract suites (`console-host::full`, `full_kernels`) on Linux arm64; window: bash and PowerShell 7 notebooks (S, K) | — |
 | F-004 | Full-level zsh, fish | zsh: contract suite (M0-04, M2 run 20261121-122958-14e9) | fish at Full level: M3-05 |

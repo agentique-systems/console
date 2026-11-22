@@ -206,7 +206,7 @@ xtask remote run --os linux-arm64 --desktop --direct-nextest --prepare "build -p
 
 | Run | Commit | Cases |
 |---|---|---|
-| 20261122-143228-46a0 | 054c9a2 | all; 6 failed: dead keys in the live cell (a stray character), IBus not reached (the window started before IBus's XIM server was registered), and Mozc's own start in direct input |
+| 20261122-143228-46a0 | 054c9a2 | all; 6 failed: dead keys in the live cell (a stray character, gap L3), and the Japanese case: IBus was not reached (the window started before IBus's XIM server was registered, and GPUI looks for it once, at start). The next run waits for the XIM server, starts the window for this case only, and sets Mozc's `active_on_launch` (Mozc otherwise starts in direct input) |
 | 20261122-150506-ed6e | 33467f2 | all, **35/35 checks pass** (one KNOWN: no live region) |
 
 Evidence of each run: `target/remote/<run>/` (job log with the `CHECK` lines, the window's and
