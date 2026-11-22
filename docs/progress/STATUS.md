@@ -36,7 +36,8 @@ Plan: `docs/progress/m3-plan.md` (18 WPs in two EC2 lanes, five phases, trial bu
 | M3-08 daemon serves C-2.3 (schema v7) | **merged** (lead-int9 → 276a682). Review MERGE AFTER FIXES, all fixed (F1 Settle reaches every live session; F2 workbench events also capped at 16 MiB; F5 `--clipboard deny` is a floor; F6 profiles matched by detection ID; F8 trigger guards `id`; F4/F7 wording). F3 (the client starts the newest daemon build after a hand-over) → M3-10. Gates: linux 2640/2640; windows 2846/2848, the 2 = `console-host::full pwsh` start tests on a cold builder (known; robustness fix → M3-05) |
 | M3-11 CROP engine and `console show` (schema v8) | started |
 | M3-09 iterate and notes in the window | **merged** (76516fc; Windows GUI gate 548/548 at 6e02330) |
-| M3-13 WSL agent (Spike E part 2) | half 1 started (agent, protocol A-1, host backend, fallback; tested natively on Linux and against a Windows stand-in); half 2 waits for the WSL builders |
+| M3-13 WSL agent (Spike E part 2) | **half 1 done** (branch `worktree-agent-a3b62450fb2d83a67`, bc69732): A-1, the musl agent (both targets with `rust-lld`), host backend, `spawn_wsl` with checksum before every start, Raw fallback, ADR-116 proposed; Linux WSL tests 97/97, gates linux 2614, windows 2814. Security review running. Contract requests for M3-14: host `kernel_lost {reason}` and a fallback field in `kernel_hello` (a lost WSL kernel reads as `Ended(Unknown)` until then). Half 2 waits for the WSL builders |
+| M3-03 the window on Linux | started (driver through AT-SPI/XTEST on the farm's Linux desktop builders, scenarios, Spike I on Linux, P0 checklist draft) |
 
 ## M2 complete (2026-11-21): met with one named shortfall
 
