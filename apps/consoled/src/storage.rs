@@ -2079,6 +2079,315 @@ mod tests {
         assert!(most.1 > 0, "nothing was ever stored, so nothing was tested");
     }
 
+    // --- credit and acknowledgements under random timings ----------------------------------
+
+    /// What happens next in [`credit_and_acknowledgements_hold_under_random_timings`].
+    #[derive(Debug, Clone)]
+    enum Op {
+        /// The host sends an `output` message that took `bytes` of credit and carries `lines`
+        /// lines, if its window has room for it.
+        Send { bytes: u64, lines: u64 },
+        /// The flush thread finishes the commit whose chunk files it flushes, if any.
+        Flush,
+        /// The daemon carries out what the store thread reported: credit and acknowledgements
+        /// reach the host.
+        Deliver,
+        /// A second passes: output that waited is flushed (spec §10.2).
+        Tick,
+    }
+
+    fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => (1u64..=64 * 1024, 1u64..=24).prop_map(|(bytes, lines)| Op::Send { bytes, lines }),
+            2 => Just(Op::Flush),
+            2 => Just(Op::Deliver),
+            1 => Just(Op::Tick),
+        ]
+    }
+
+    /// The daemon's notebook planning a Raw kernel session's output, the store thread carrying
+    /// out its plans with a flush thread the test drives, and a host that sends only within
+    /// the credit window (spec §10.3: 1 MB) and gets credit and acknowledgements when the
+    /// daemon carries them out.
+    struct CreditModel<'d> {
+        thread: StoreThread<'d>,
+        flush_jobs: std::sync::mpsc::Receiver<FlushJob>,
+        reports: mpsc::UnboundedReceiver<Done>,
+        notebook: crate::notebook::Notebook,
+        kernel: KernelSessionId,
+        source: OutputSource,
+        now: crate::notebook::Now,
+        /// The credit the host may still spend.
+        credit: u64,
+        /// The host's messages so far: sequence number, credit, and the lines up to its last.
+        sent: Vec<(u64, u64, u64)>,
+        seq: u64,
+        lines: u64,
+        /// The credit the store thread reported returned.
+        returned: u64,
+        /// The highest sequence number reported acknowledged.
+        acked: u64,
+        /// Effects reported and not carried out yet.
+        pending: Vec<Effect>,
+    }
+
+    impl CreditModel<'_> {
+        /// The lines of the messages whose credit adds up to `credit`, from the first: credit
+        /// comes back for whole messages, in order.
+        fn lines_returned(&self, credit: u64) -> u64 {
+            let (mut total, mut through) = (0, 0);
+            for (_, bytes, lines) in &self.sent {
+                if total == credit {
+                    return through;
+                }
+                total += bytes;
+                through = *lines;
+            }
+            assert_eq!(total, credit, "credit returned for whole messages only");
+            through
+        }
+
+        /// Lines handed to the session's writers and not written to their chunk files yet:
+        /// what the daemon holds of its output in memory.
+        fn in_memory(&self) -> u64 {
+            self.thread
+                .writers
+                .values()
+                .filter(|(owner, _)| *owner == self.kernel)
+                .map(|(_, writer)| writer.pending_lines())
+                .sum()
+        }
+
+        /// Takes a plan to the store thread, and checks what it reports.
+        fn take(&mut self, plan: crate::notebook::Plan) {
+            self.thread.take(plan.into_job()).expect("the store takes the job");
+            self.check_reports();
+        }
+
+        /// Checks every report at the moment the store thread makes it: credit comes back only
+        /// for lines that are out of the daemon's memory, never more than the host spent, and an
+        /// acknowledgement only for messages whose lines and sequence number are durable.
+        fn check_reports(&mut self) {
+            while let Ok(done) = self.reports.try_recv() {
+                let Done::Effects(effects) = done else { panic!("unexpected {done:?}") };
+                for effect in effects {
+                    if let Effect::Host { request, .. } = &effect {
+                        match request {
+                            HostRequest::Credit { credit }
+                            | HostRequest::Durable { credit, .. } => {
+                                self.returned += credit;
+                                let spent: u64 = self.sent.iter().map(|(_, bytes, _)| bytes).sum();
+                                assert!(
+                                    self.returned <= spent,
+                                    "never more credit back than spent"
+                                );
+                                let returned_lines = self.lines_returned(self.returned);
+                                assert!(
+                                    self.in_memory() <= self.lines - returned_lines,
+                                    "credit returned for lines still in memory: {} in memory, \
+                                     {} lines of messages without their credit",
+                                    self.in_memory(),
+                                    self.lines - returned_lines
+                                );
+                            }
+                            _ => {}
+                        }
+                        if let HostRequest::Durable { seq, .. } = request {
+                            let stored = self.thread.store.acked_seq(self.kernel).unwrap();
+                            assert!(stored >= *seq, "acknowledged {seq} before it is stored");
+                            let lines = self.thread.store.output_size(self.source).unwrap().lines;
+                            let through = self
+                                .sent
+                                .iter()
+                                .take_while(|(sent_seq, _, _)| sent_seq <= seq)
+                                .last()
+                                .map_or(0, |(_, _, through)| *through);
+                            assert!(lines >= through, "acknowledged lines that are not durable");
+                            assert!(*seq >= self.acked, "acknowledgements in order");
+                            self.acked = *seq;
+                        }
+                    }
+                    self.pending.push(effect);
+                }
+            }
+        }
+
+        /// Carries out what was reported, then plans a flush that became due.
+        fn deliver(&mut self) {
+            for effect in std::mem::take(&mut self.pending) {
+                match effect {
+                    Effect::Host { request: HostRequest::Credit { credit }, .. } => {
+                        self.credit += credit;
+                    }
+                    Effect::Host { request: HostRequest::Durable { credit, .. }, .. } => {
+                        self.credit += credit;
+                        self.notebook.durable_carried_out(self.kernel);
+                    }
+                    _ => {}
+                }
+                assert!(
+                    self.credit <= console_protocol::host::DAEMON_UNFLUSHED_BUDGET,
+                    "the host's credit never exceeds the window"
+                );
+            }
+            self.tick_if_due();
+        }
+
+        fn tick_if_due(&mut self) {
+            if self.notebook.deadline(self.kernel).is_some_and(|due| due <= self.now.mono) {
+                let plan = self.notebook.tick(self.kernel, self.now);
+                self.take(plan);
+            }
+        }
+
+        fn flush(&mut self) {
+            if self.thread.flushing.is_some() {
+                release_driven(&mut self.thread, &self.flush_jobs);
+                self.check_reports();
+            }
+        }
+
+        fn apply(&mut self, op: &Op) {
+            match *op {
+                Op::Send { bytes, lines } => {
+                    if bytes > self.credit {
+                        return;
+                    }
+                    self.credit -= bytes;
+                    self.seq += 1;
+                    let first_line = self.lines;
+                    self.lines += lines;
+                    self.sent.push((self.seq, bytes, self.lines));
+                    let OutputSource::Run(run) = self.source else { unreachable!("a run") };
+                    let event = console_protocol::host::HostEvent::Output {
+                        stream: console_protocol::host::OutputStream::Run(run),
+                        first_line,
+                        lines: (first_line..self.lines)
+                            .map(|i| line(&format!("line {i}")))
+                            .collect(),
+                        at: Timestamp(5),
+                    };
+                    let plan =
+                        self.notebook.host_event(self.kernel, self.seq, event, bytes, self.now);
+                    self.take(plan);
+                }
+                Op::Flush => self.flush(),
+                Op::Deliver => self.deliver(),
+                Op::Tick => {
+                    self.now.mono += Duration::from_secs(1);
+                    self.tick_if_due();
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        /// ADR-114 and its addendum: whatever the order in which the host sends, the store
+        /// thread writes and commits, the flush thread finishes, and the daemon carries out what
+        /// was reported, the host's credit never exceeds the window (credit returns only for
+        /// what it spent, once), credit returns only for lines out of the daemon's memory, and
+        /// an acknowledgement never precedes the commit that holds its lines and sequence
+        /// number.
+        #[test]
+        fn credit_and_acknowledgements_hold_under_random_timings(
+            ops in proptest::collection::vec(op(), 1..160),
+        ) {
+            credit_case(&ops);
+        }
+    }
+
+    fn credit_case(ops: &[Op]) {
+        use console_domain::kernel::Profile;
+        use console_protocol::host::{HostEvent, HostStatus};
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+        let launch = LaunchSpec {
+            env: ExecEnv::Host,
+            program: "kernel".into(),
+            args: Vec::new(),
+            cwd: None,
+            env_overrides: Vec::new(),
+            level: KernelLevel::Raw,
+        };
+        let profile = Profile { id: ProfileId::new(), name: "Shell".into(), launch };
+        let surface = Surface::new(SurfaceId::new(), "Shell".into(), DocumentId::new(), profile.id)
+            .expect("a valid surface");
+        let mut txn = store.begin().unwrap();
+        txn.put_profile(&profile).unwrap();
+        txn.insert_surface(&surface).unwrap();
+        txn.commit().unwrap();
+        let mut notebook = crate::notebook::Notebook::new(crate::notebook::Tunables::default());
+        notebook.profiles.insert(profile.id, profile);
+        let (surface_id, document) = (surface.id, surface.document);
+        notebook.documents.insert(document, Document::new(document, surface_id));
+        notebook.surfaces.insert(surface_id, surface);
+
+        let (done, reports) = mpsc::unbounded_channel();
+        let (flushes, flush_jobs) = std::sync::mpsc::channel();
+        let thread = StoreThread::new(store, &done, flushes);
+        let now = crate::notebook::Now::current();
+        let size = TerminalSize::new(80, 24).unwrap();
+        let (info, plan) = notebook.start_kernel(surface_id, size, None, now).unwrap();
+        let kernel = info.id;
+        let run = notebook.live(kernel).raw_run().expect("the run of a Raw kernel");
+        let mut model = CreditModel {
+            thread,
+            flush_jobs,
+            reports,
+            notebook,
+            kernel,
+            source: OutputSource::Run(run),
+            now,
+            credit: console_protocol::host::DAEMON_UNFLUSHED_BUDGET,
+            sent: Vec::new(),
+            seq: 1,
+            lines: 0,
+            returned: 0,
+            acked: 0,
+            pending: Vec::new(),
+        };
+        model.take(plan);
+        let status = HostStatus {
+            kernel_session: kernel,
+            launched: false,
+            next_seq: 1,
+            size,
+            run: None,
+            last_input_seq: 0,
+        };
+        let plan =
+            model.notebook.host_connected(kernel, &status, console_protocol::host::V1_2, now);
+        model.take(plan);
+        let started =
+            HostEvent::RunStarted { run, at: Timestamp(4), cwd: None, type_ahead_discarded: 0 };
+        let plan = model.notebook.host_event(kernel, 1, started, 0, now);
+        model.take(plan);
+        model.flush();
+        model.deliver();
+
+        for op in ops {
+            model.apply(op);
+        }
+        // Everything settles: every message is durable, acknowledged, and its credit is back.
+        for _ in 0..16 {
+            model.flush();
+            model.deliver();
+            model.apply(&Op::Tick);
+        }
+        model.flush();
+        model.deliver();
+        let spent: u64 = model.sent.iter().map(|(_, bytes, _)| bytes).sum();
+        assert_eq!(model.returned, spent, "all credit back");
+        assert_eq!(model.credit, console_protocol::host::DAEMON_UNFLUSHED_BUDGET);
+        assert_eq!(model.acked, model.seq, "everything acknowledged");
+        assert_eq!(model.thread.store.output_size(model.source).unwrap().lines, model.lines);
+        assert_eq!(model.in_memory(), 0);
+    }
+
     /// Kills and reaps the child when dropped, so a failing assertion leaves nothing running.
     struct KillOnDrop(std::process::Child);
 
