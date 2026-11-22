@@ -822,24 +822,48 @@ fn the_start_refuses_a_copy_that_another_user_could_write() -> Result<()> {
     }
 
     // An ACL that grants nothing writable (its mask stays read-only): still refused.
-    match setfacl("u:65534:r", &path) {
+    match add_acl(&path, 0o4, 0o700) {
         Some(()) => refused("an ACL")?,
-        None => println!("SKIP (one case): no setfacl, or no ACLs on this file system"),
+        None => println!("SKIP (one case): no ACLs can be set here"),
     }
     Ok(())
 }
 
-/// Sets an ACL entry on `path` with `setfacl -m`; `None` where that is not possible here.
+/// Gives `path` (of `mode`) an ACL entry for user 65534 with `perm` (`rwx` bits), and the mask
+/// that needs: with `setfacl -m`, or where that tool is missing, the same ACL written as the
+/// `system.posix_acl_access` attribute through Python. `None` where neither can.
 #[cfg(target_os = "linux")]
-fn setfacl(entry: &str, path: &Path) -> Option<()> {
-    let status = Command::new("setfacl")
-        .args(["-m", entry])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    status.success().then_some(())
+fn add_acl(path: &Path, perm: u16, mode: u32) -> Option<()> {
+    let quiet = |command: &mut Command| {
+        command.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    };
+    let rwx: String = [(4, 'r'), (2, 'w'), (1, 'x')]
+        .iter()
+        .map(|&(bit, letter)| if perm & bit == 0 { '-' } else { letter })
+        .collect();
+    let entry = format!("u:65534:{rwx}");
+    if quiet(Command::new("setfacl").args(["-m", &entry]).arg(path)) {
+        return Some(());
+    }
+    // `posix_acl_xattr`: version 2, then (tag, perm, id) entries in tag order.
+    let bits = |shift: u32| u16::try_from((mode >> shift) & 0o7).expect("three bits");
+    let (owner, group, other) = (bits(6), bits(3), bits(0));
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, owner, u32::MAX),
+        (0x02, perm, 65534),
+        (0x04, group, u32::MAX),
+        (0x10, perm | group, u32::MAX),
+        (0x20, other, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let hex: String = acl.iter().map(|byte| format!("{byte:02x}")).collect();
+    let script = "import os, sys; \
+                  os.setxattr(sys.argv[1], 'system.posix_acl_access', bytes.fromhex(sys.argv[2]))";
+    quiet(Command::new("python3").args(["-c", script]).arg(path).arg(hex)).then_some(())
 }
 
 /// Whether the install may accept a directory above the install directory that the user's
@@ -934,12 +958,12 @@ fn a_parent_writable_only_by_the_users_private_group_is_accepted() -> Result<()>
     }
 
     // Writable by the private group, with an ACL: refused.
-    match setfacl("u:65534:rwx", &local) {
+    match add_acl(&local, 0o7, 0o770) {
         Some(()) => {
             assert_eq!(sandbox.install(&agent)?.code, Some(EXIT_NOT_PRIVATE), "an ACL");
             assert!(!sandbox.install_dir().exists());
         }
-        None => println!("SKIP (one case): no setfacl, or no ACLs on this file system"),
+        None => println!("SKIP (one case): no ACLs can be set here"),
     }
     Ok(())
 }
