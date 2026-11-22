@@ -267,11 +267,11 @@ fn flood() -> anyhow::Result<()> {
     let (larger, breakdown, _) =
         stage_store(STAGE_BYTES / 2, 1024 * 1024, false).context("stage store, 1 MiB commits")?;
     println!("MEASURE stage.store with 1 MiB commits {larger:.1} MB/s; per commit {breakdown}");
-    let (threaded, commits, sent) =
+    let (threaded, commits, sent, credit) =
         stage_store_thread(STAGE_BYTES / 2).context("stage store thread")?;
     println!(
         "MEASURE stage.store through the store thread {threaded:.1} MB/s ({:.0} MB, {commits} \
-         commits, {:.0} KB each)",
+         commits, {:.0} KB each); a write's credit back after {credit}",
         sent as f64 / MB,
         sent as f64 / 1e3 / commits.max(1) as f64
     );
@@ -1233,8 +1233,10 @@ fn stage_flush_handle() -> anyhow::Result<String> {
 /// are flushed on the store's flush thread while later lines are written. The host sends only
 /// within its credit window (1 MB, spec §10.3) and is otherwise instant. Without the document's
 /// size delta (one row per commit; the store stage has it). MB/s of the kernel's bytes, the
-/// commits it took, and the bytes sent.
-fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64)> {
+/// commits it took, the bytes sent, and how long the credit of a write took to come back from
+/// the moment its job was queued (p50, p99, slowest): the store thread's part of the credit
+/// round trip, writes waiting behind commits included.
+fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64, String)> {
     use consoled::notebook::{Effect, HostRequest};
     use consoled::storage::{Commit, Done, Job, Step};
     use tokio::sync::oneshot;
@@ -1260,6 +1262,9 @@ fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64)> {
     let per_message = 64 * 1024 / LINE_BYTES;
     let flush_bytes = console_store::output::FLUSH_BYTES;
     let measured = runtime.block_on(async {
+        // When each write's job was queued, in order; and how long each credit took.
+        let mut queued: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
+        let mut round_trips: Vec<Duration> = Vec::new();
         let mut credit = console_protocol::host::DAEMON_UNFLUSHED_BUDGET;
         let mut counted = console_store::StreamSize::default();
         let (mut unwritten, mut unflushed, mut seq, mut commits) = (0u64, 0u64, 0u64, 0u64);
@@ -1318,7 +1323,10 @@ fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64)> {
                 durable = Some(commit(&mut steps, &mut unwritten, &mut unflushed, &counted, seq));
             }
             if !steps.is_empty() {
-                handle.reserve().await?.send(Job { steps });
+                let writes = steps.iter().filter(|step| matches!(step, Step::Write { .. })).count();
+                let permit = handle.reserve().await?;
+                queued.extend(std::iter::repeat_n(Instant::now(), writes));
+                permit.send(Job { steps });
             }
             if next == total && unflushed == 0 && durable.is_none() {
                 break;
@@ -1331,6 +1339,9 @@ fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64)> {
                                 request: HostRequest::Credit { credit: back }, ..
                             } => {
                                 credit += back;
+                                if let Some(at) = queued.pop_front() {
+                                    round_trips.push(at.elapsed());
+                                }
                             }
                             Effect::Notify(done) => {
                                 let _ = done.send(());
@@ -1353,7 +1364,8 @@ fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64)> {
         let all = total == bytes / LINE_BYTES;
         ensure!(!all || size.first_line > 0, "the stage removed no output");
         let sent = total * LINE_BYTES;
-        anyhow::Ok((sent as f64 / MB / elapsed.as_secs_f64(), commits, sent))
+        let credit = step_times(&mut round_trips);
+        anyhow::Ok((sent as f64 / MB / elapsed.as_secs_f64(), commits, sent, credit))
     });
     drop(handle);
     let _ = thread.join();
