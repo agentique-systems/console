@@ -165,9 +165,12 @@ mod systemd {
             }
         };
         let pid = child.id();
+        // Removed only once seen: the shell may create it between a look and a removal.
         let started = |marker: &Path| {
             let ran = marker.exists();
-            let _ = std::fs::remove_file(marker);
+            if ran {
+                let _ = std::fs::remove_file(marker);
+            }
             ran
         };
         let deadline = Instant::now() + SCOPE_TIMEOUT;
