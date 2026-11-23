@@ -654,9 +654,11 @@ mod tests {
         for name in &stable {
             set_scratch(&writer, name, "kept");
         }
+        drop(writer);
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
+                let writer = create_scratch(&path);
                 let mut round = 0u32;
                 while !stop.load(Ordering::Relaxed) {
                     // Names sort among the stable ones, so indices shift under the reader.
@@ -680,7 +682,6 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
         });
 
-        drop(writer);
         let path_z = nul_terminated(&path);
         let parent_z = nul_terminated(r"Software\ConsoleTest");
         // SAFETY: both are NUL-terminated and outlive the calls. The parent delete fails
