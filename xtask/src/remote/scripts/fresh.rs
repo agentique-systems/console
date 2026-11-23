@@ -362,7 +362,8 @@ disk_used() { df --output=used -B1 / | tail -1 | tr -d ' '; }
 received() { awk 'NR > 2 { sum += $2 } END { print sum + 0 }' /proc/net/dev; }
 # One step: name, who (root or user), fetch the bundle (1), screenshots (1), script.
 run_step() {
-  local name=$1 who=$2 wants_bundle=$3 wants_screen=$4 text=$5 script extra=() started
+  local name=$1 who=$2 wants_bundle=$3 wants_screen=$4 text=$5 script started
+  local -a extra=()
   # After a failing step nothing more runs.
   [ "$code" = 0 ] || return 0
   say "== step $name"

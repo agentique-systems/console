@@ -736,14 +736,18 @@ fn fish_marks_its_prompt() {
         .expect("C after the accepted line");
     assert!(!visible(&between[executes..]).contains("ck-bg"), "the run ends at once");
     let bg = session.wait_text(background.input, "ck-bg", TIMEOUT);
+    // fish draws its prompt again after the job's output (its markers again, with the nonce).
+    quiet(&session, Duration::from_millis(500));
     evidence("fish background", &session.bytes()[background.input..bg + 5]);
+    let execute = |from: usize| session.wait_text(from, "\x1b]7711;C;", TIMEOUT);
 
     let started = session.bytes().len();
     session.type_bytes(&paste("sleep 60"));
+    let running = execute(started);
     std::thread::sleep(Duration::from_millis(1500));
     let sent = Instant::now();
     session.type_bytes(b"\x03");
-    let interrupted = session.prompt(started, TIMEOUT);
+    let interrupted = session.prompt(running, TIMEOUT);
     eprintln!(
         "MEASURE fish_interrupt_to_prompt_ms {} exit {:?}",
         sent.elapsed().as_millis(),
@@ -752,10 +756,13 @@ fn fish_marks_its_prompt() {
     assert!(sent.elapsed() < Duration::from_secs(15), "Ctrl-C ended the program");
 
     // Type-ahead: a line typed into `sleep`, which reads nothing, is dropped at the prompt.
+    quiet(&session, Duration::from_millis(300));
+    let started = session.bytes().len();
     session.type_bytes(&paste("sleep 2"));
+    let running = execute(started);
     std::thread::sleep(Duration::from_millis(500));
     session.type_bytes(b"echo ck-typed-ahead\r");
-    let after = session.prompt(interrupted.input, TIMEOUT);
+    let after = session.prompt(running, TIMEOUT);
     eprintln!("MEASURE fish_type_ahead_discarded {} (typed 20)", after.discarded);
     std::thread::sleep(Duration::from_millis(1000));
     let later = session.bytes();

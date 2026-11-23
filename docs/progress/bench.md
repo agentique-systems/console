@@ -30,13 +30,15 @@ Optimised (`cargo bench` profile, never `--release`).
 | `M-04.host.{console_share,input_to_pty_written,pty_read_to_screen}` | Console's share of a keystroke through a session host (Spike H method), ns |
 | `M-05.pwsh`, `M-05.bash` (Linux only) | submit to running (Spike K method), ns |
 | `vt.throughput.{plain,sgr,tui}` | emulator throughput through the adapter, MiB/s |
-| `M-05.e2e.{pwsh,winps,gitbash}` (Windows only) | submit to running end to end: `submit_command` → the delta that starts the run, through a real daemon and session host; trivial command, program time excluded; PowerShell 7, Windows PowerShell 5.1, Git Bash (Prompt level), ns |
+| `M-05.e2e.{pwsh,winps,gitbash}` (Windows), `M-05.e2e.{bash,zsh,fish,pwsh}` (Linux) | submit to running end to end: `submit_command` → the delta that starts the run, through a real daemon and session host; trivial command, program time excluded; PowerShell 7, Windows PowerShell 5.1, Git Bash (Prompt level); bash, zsh, fish (Prompt level, measured once its profile runs at that level), PowerShell 7, ns |
 
 The end-to-end M-05 is the test target `benchmarks/tests/m05e2e.rs`, not a `cargo bench` target:
 session hosts start detached from the daemon's job (spec §6.3), which `cargo bench`'s job object
-forbids on Windows. `cargo xtask bench` therefore runs a second remote command on the Windows
-reference builder (`remote run --direct-nextest ... --cargo-profile bench --no-capture -E
-'binary(m05e2e)'`), whose driver arguments travel in `CONSOLE_BENCH_ARGS` (`;`-separated); its
+forbids on Windows. `cargo xtask bench` therefore runs a second remote command on the reference
+builder of the platform, Windows and Linux alike (`remote run --direct-nextest ...
+--cargo-profile bench --no-capture -E 'binary(m05e2e)'`), whose driver arguments travel in
+`CONSOLE_BENCH_ARGS` (`;`-separated); a shell the machine does not have at the level expected
+prints `SKIP`; its
 results and baselines join those of the `cargo bench` command. The test installs the pinned
 ConPTY pair beside the programs, as an installation does (optimised builds load it only from
 there). Each sample waits for the kernel to be idle and then 250 ms more, because a PowerShell
