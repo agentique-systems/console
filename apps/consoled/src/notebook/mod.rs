@@ -214,7 +214,7 @@ pub enum Effect {
         /// The client's queue.
         outlet: Arc<Outlet>,
         /// The answer.
-        frame: pb::ServerMessage,
+        frame: Box<pb::ServerMessage>,
     },
     /// A request for the host task of a kernel session.
     Host {

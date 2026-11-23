@@ -374,11 +374,12 @@ if ($null -ne $explorer) {
   [void][M314.Native]::MoveWindow([System.IntPtr]$script:win.Current.NativeWindowHandle, $screen.X + $third, $screen.Y, $screen.Width - $third, $screen.Height, $true)
   Start-Sleep -Seconds 1
 }
-$nameIs = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'file.txt')
+# Explorer shows "file" when it hides known extensions (its default), "file.txt" otherwise.
+$listItem = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
 
 # Drags file.txt from Explorer onto the pane's body, as a person does with the mouse.
 function DragOnto([string] $pane) {
-  $item = WaitFor { $explorer.FindFirst($Scope::Descendants, $nameIs) } 15
+  $item = WaitFor { $explorer.FindAll($Scope::Descendants, $listItem) | Where-Object { $_.Current.Name -match '^file(.txt)?$' } | Select-Object -First 1 } 15
   if ($null -eq $item) { Log 'file.txt is not in Explorer'; return }
   [void][M314.Native]::SetForegroundWindow([System.IntPtr]$explorer.Current.NativeWindowHandle)
   Start-Sleep -Milliseconds 300
