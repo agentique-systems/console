@@ -735,12 +735,6 @@ impl NotebookModel {
         self.view.running_runs().clone()
     }
 
-    /// Whether `run` is running now.
-    #[must_use]
-    pub fn is_running(&self, run: RunId) -> bool {
-        self.view.running_runs().contains(&run)
-    }
-
     fn size_of(&self, source: OutputSource) -> Option<OutputSize> {
         let document = self.view.document()?;
         match source {

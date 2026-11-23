@@ -146,8 +146,11 @@ idle p50 22.9, p95 23.8 ms):
   from the workbench's focused pane until a frame has run the focus-in listener that tells the
   workbench, so the root moves the focus back first. M3-03's H3 (no glyph within 3 s) clicked;
   L-D2's first phase happened to win the race (p95 43.6 ms, 1.82 × idle) and its second did not.
-  The driver now moves the keyboard with Alt+Right, as a person can, and reports the click as a
-  KNOWN check.
+  The drivers now move the keyboard with Alt+Right, as a person can, and try the click first
+  thing in each flood (the flood runs for tens of seconds, so it is sure to be running): a
+  `KNOWN` result in `results.json` on both platforms when the glyph does not show, `ok` when it
+  does, and `KNOWN` with "not run: …" and the reason when it could not be tried. Package M3-19
+  makes it a check.
 * Memory: the daemon 9 → 99 MiB, the window 159 → 175 MiB (spec §10.3).
 
 ### M-10: twenty surfaces of 250 MB, pruning, IPC volume (Linux reference builder)
@@ -287,14 +290,22 @@ baseline M3-07 left for the follow-up package: Linux 4.6–5.5 ×, Windows 1.8�
 * **A pass over every run, several times a frame and on every daemon event** (`running()`,
   behind the running run, the full-screen run, the screens to subscribe). The document view
   keeps the running runs as a set, in step with the deltas.
-* **Streamed output drawn as fast as it arrives** (`notebook/pane.rs`). A pane is drawn again at
-  most every 33 ms for output that streams in (lines, a run's growth, a live screen that is not
-  echoing a key); anything else, a key's echo among it, by the next frame. While the window's
-  root still redraws the window for every daemon message (below), this changes nothing
-  measurable: 33 frames a second under the flood on lavapipe (its limit), 62 on the GPU.
-* **The window's frame timer** (`console-ui` feature `profile`), the frame log reader of the
-  desktop drivers, and the drivers' fixes (pointer moves that waited 15 s; H moves the keyboard
-  by Alt+Right and reports the click).
+* **Streamed output drawn as fast as it arrives** (`notebook/pacing.rs`, used by
+  `notebook/pane.rs`). A pane is drawn again at most every 33 ms for output that streams in (a
+  running run's lines, a run's growth and items, a live screen that is not echoing a key), by
+  one timer when the last frame was sooner; anything else by the next frame: a key's echo, and
+  lines fetched for a finished run or an output cell (a scroll, "go to the start", a find), so
+  history is never held back. The decision has no GPUI in it and is unit-tested (the trailing
+  redraw and its one timer, a frame drawn for another reason taking the timer's place, fetched
+  history at once, the echo exempt, an idle pane starting no timer); the pane reads the
+  executor's clock, so GPUI tests drive it. While the window's root still redraws the window for
+  every daemon message (below), this changes nothing measurable: 33 frames a second under the
+  flood on lavapipe (its limit), 62 on the GPU.
+* **The window's frame timer** (`console-ui` feature `profile`, linted by `xtask ci --gui` with
+  that feature), the frame log reader of the desktop drivers, and the drivers' fixes (pointer
+  moves that waited 15 s; H moves the keyboard by Alt+Right and reports the click).
+* **The index guards itself:** a lookup whose indexed position holds another cell trips a debug
+  assertion before the fallback search (the property test of random deltas runs with it).
 
 The frame never shapes history: rows are shaped once, by content, and only the visible ones
 (17.6 a frame under the flood, 3.6 while scrolling).
