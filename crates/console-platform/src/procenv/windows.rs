@@ -6,7 +6,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::{
     LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
@@ -15,7 +16,8 @@ use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+    REG_VALUE_TYPE, RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+    RegQueryValueExW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -145,6 +147,9 @@ fn optional_values(path: &str) -> Vec<RegValue> {
     })
 }
 
+/// How many times [`Key::values`] repeats a pass that raced with a writer.
+const ENUM_ATTEMPTS: u32 = 5;
+
 /// An open registry key, closed on drop.
 struct Key(HKEY);
 
@@ -166,7 +171,64 @@ impl Key {
     }
 
     /// Every `REG_SZ` and `REG_EXPAND_SZ` value of the key, in enumeration order.
+    ///
+    /// Enumeration is by index, so a concurrent writer could make a value be skipped or read
+    /// twice. The key's last-write time and value count are read before and after each pass,
+    /// and a pass that saw either change, or the same name twice, is repeated, up to
+    /// [`ENUM_ATTEMPTS`] times; the last pass is then used with a warning.
     fn values(&self) -> Result<Vec<RegValue>, u32> {
+        let mut last = Vec::new();
+        for attempt in 1..=ENUM_ATTEMPTS {
+            let before = self.stamp()?;
+            let (values, unique) = self.enumerate()?;
+            if unique && self.stamp()? == before {
+                return Ok(values);
+            }
+            if attempt == ENUM_ATTEMPTS {
+                tracing::warn!(
+                    attempts = ENUM_ATTEMPTS,
+                    "registry key kept changing during enumeration; using the last pass"
+                );
+            }
+            last = values;
+        }
+        Ok(last)
+    }
+
+    /// The key's last-write time and value count, which change when a value is added,
+    /// changed, or deleted.
+    fn stamp(&self) -> Result<(u64, u32), u32> {
+        let mut time = FILETIME::default();
+        let mut count = 0u32;
+        // SAFETY: `time` and `count` are valid out-pointers that live for the call; the
+        // other optional pointers are None; `self.0` is an open key.
+        let status = unsafe {
+            RegQueryInfoKeyW(
+                self.0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut count),
+                None,
+                None,
+                None,
+                Some(&mut time),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(status.0);
+        }
+        Ok(((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime), count))
+    }
+
+    /// One enumeration pass. The flag is false when a value name appeared twice, which only a
+    /// concurrent change can cause.
+    fn enumerate(&self) -> Result<(Vec<RegValue>, bool), u32> {
+        let mut seen = std::collections::HashSet::new();
+        let mut unique = true;
         let mut values = Vec::new();
         let mut name = vec![0u16; MAX_VALUE_NAME];
         let mut data = vec![0u8; 2048];
@@ -194,6 +256,7 @@ impl Key {
                 ERROR_SUCCESS => {
                     let value_name = &name[..(name_len as usize).min(name.len())];
                     let bytes = &data[..(data_len as usize).min(data.len())];
+                    unique &= seen.insert(value_name.to_vec());
                     if let Some(kind) = string_kind(REG_VALUE_TYPE(kind)) {
                         values.push(RegValue {
                             name: value_name.to_vec(),
@@ -211,7 +274,7 @@ impl Key {
                         data.resize(data_len as usize, 0);
                     }
                 }
-                ERROR_NO_MORE_ITEMS => return Ok(values),
+                ERROR_NO_MORE_ITEMS => return Ok((values, unique)),
                 other => return Err(other.0),
             }
         }
@@ -534,5 +597,96 @@ mod tests {
             .expect("machine Path");
         assert!(!path.data.is_empty());
         assert!(!path.data.contains(&0));
+    }
+
+    /// Creates (or opens) `path` under HKCU for writing values; the handle is closed by the
+    /// returned `Key`.
+    fn create_scratch(path: &str) -> Key {
+        use windows::Win32::System::Registry::{KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, RegCreateKeyExW};
+        let path = nul_terminated(path);
+        let mut handle = HKEY::default();
+        // SAFETY: `path` is NUL-terminated and outlives the call; `handle` is a valid
+        // out-pointer; the remaining optional pointers are None.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                None,
+                &mut handle,
+                None,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS, "create scratch key");
+        Key(handle)
+    }
+
+    fn set_scratch(key: &Key, name: &str, text: &str) {
+        use windows::Win32::System::Registry::RegSetValueExW;
+        let name = nul_terminated(name);
+        let bytes: Vec<u8> =
+            nul_terminated(text).iter().flat_map(|unit| unit.to_le_bytes()).collect();
+        // SAFETY: `name` is NUL-terminated and `bytes` is a live slice; `key` is open.
+        let status =
+            unsafe { RegSetValueExW(key.0, PCWSTR(name.as_ptr()), None, REG_SZ, Some(&bytes)) };
+        assert_eq!(status, ERROR_SUCCESS);
+    }
+
+    fn delete_scratch(key: &Key, name: &str) {
+        use windows::Win32::System::Registry::RegDeleteValueW;
+        let name = nul_terminated(name);
+        // SAFETY: `name` is NUL-terminated and outlives the call; `key` is open.
+        let _ = unsafe { RegDeleteValueW(key.0, PCWSTR(name.as_ptr())) };
+    }
+
+    #[test]
+    fn enumeration_never_misses_a_stable_value_while_another_thread_adds_and_deletes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows::Win32::System::Registry::RegDeleteKeyW;
+
+        let path = format!(r"Software\ConsoleTest\{}", std::process::id());
+        let writer = create_scratch(&path);
+        let stable: Vec<String> = (0..20).map(|n| format!("STABLE_{n:02}")).collect();
+        for name in &stable {
+            set_scratch(&writer, name, "kept");
+        }
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut round = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    // Names sort among the stable ones, so indices shift under the reader.
+                    let name = format!("STABLE_{:02}_churn_{}", round % 20, round % 7);
+                    set_scratch(&writer, &name, "x");
+                    delete_scratch(&writer, &name);
+                    round += 1;
+                }
+            });
+            let key = Key::open(HKEY_CURRENT_USER, &path).expect("open").expect("scratch exists");
+            for pass in 0..300 {
+                let values = key.values().expect("enumerate");
+                for name in &stable {
+                    let wanted = wide(name);
+                    assert!(
+                        values.iter().any(|value| value.name == wanted),
+                        "pass {pass}: {name} is missing"
+                    );
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+
+        drop(writer);
+        let path_z = nul_terminated(&path);
+        let parent_z = nul_terminated(r"Software\ConsoleTest");
+        // SAFETY: both are NUL-terminated and outlive the calls. The parent delete fails
+        // harmlessly while another test process still has a scratch key under it.
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(path_z.as_ptr()));
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(parent_z.as_ptr()));
+        }
     }
 }
