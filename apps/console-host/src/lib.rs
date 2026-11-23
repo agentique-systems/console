@@ -8,6 +8,13 @@
 //! within the daemon's credit and the 8 MB budget, then the kernel blocks until a daemon
 //! reconnects and resumes (spec §6.8, §10.3).
 //!
+//! **Output read ahead.** Besides those 8 MB of unacknowledged messages, the host holds at most
+//! 2 MiB and 64 KiB of the terminal's raw output that the emulator has not taken: up to
+//! [`output::OUTPUT_QUEUE_BYTES`] (1 MiB) in the reader's queue, up to as much again in the
+//! piece the loop took from it, of which at most `FEED_BYTES` (64 KiB, one turn's part) are
+//! scanned into the engine and wait for the emulator. Then the reader stops, and the program's
+//! writes block in the OS (spec §6.5).
+//!
 //! **Start.** The daemon starts the host detached, outside any job object or process group it
 //! could be killed with (`consoled::hosts::spawn_host`, spec §6.3, §6.8). The launch spec
 //! arrives in `launch`, never on the command line. `--foreground` keeps the host attached to
@@ -44,12 +51,15 @@
 //! plan runs at Raw level; a kernel whose integration does not start in time continues at
 //! Prompt level where its shell marks its prompt without it (PowerShell), else at Raw level.
 //!
-//! The loop is a [`console_session::Engine`] driven by one Tokio task on a current-thread
-//! runtime, plus the kernel's reader, writer, waiter, and interrupter threads and, for a
-//! Full-level kernel, its channel's writer and readers ([`kernel`]), one reader and one writer
-//! task for the daemon connection, and one task for a new connection until it has answered
-//! `hello`. Nothing polls: with an idle kernel and no daemon traffic every thread sleeps (spec
-//! §1.5 M-09). Timers run on a monotonic clock; the wall clock only stamps events (spec §5.3).
+//! The loop is a [`console_session::Engine`] driven by one Tokio task on the thread that calls
+//! [`run`], plus the kernel's reader, writer, waiter, and interrupter threads and, for a
+//! Full-level kernel, its channel's writer and readers ([`kernel`]). The daemon connection's
+//! reader and writer tasks, and the task of a new connection until it has answered `hello`, run
+//! on one I/O thread of their own (the runtime's one worker): frames go on to the daemon, and
+//! its credit comes in, while the loop feeds the emulator, which under a flood takes the loop's
+//! whole time (spec §1.5 M-08). Nothing polls: with an idle kernel and no daemon traffic every
+//! thread sleeps (spec §1.5 M-09). Timers run on a monotonic clock; the wall clock only stamps
+//! events (spec §5.3).
 //!
 //! **CROP.** The kernel session's CROP endpoint ([`crop`], spec §9.1, ADR-115) runs on a thread
 //! of its own, apart from the pseudoterminal path; the loop hands what it accepted to the engine
@@ -74,12 +84,13 @@ use tokio::task::JoinHandle;
 
 pub mod crop;
 pub mod kernel;
+pub mod output;
 mod profile;
 
 use kernel::{
-    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, Spawned,
-    StartResult, Starting,
+    CHANNEL_LINES, ChannelEvent, Event, Kernel, SpawnContext, Spawned, StartResult, Starting,
 };
+use output::{Output, OutputSender};
 use profile::Counter;
 
 /// The emulator library of this build (spec §5.7): libghostty-vt (ADR-103).
@@ -94,6 +105,12 @@ const INCOMING_MESSAGES: usize = 16;
 
 /// Messages for the daemon that may wait for the connection's writer.
 const OUTGOING_MESSAGES: usize = 16;
+
+/// The most pseudoterminal output one turn of the loop hands the engine *(tunable)*: one of the
+/// reader's largest reads. The rest of a larger piece taken from the queue waits for the next
+/// turn, after any other branch that is ready, so a flood holds Ctrl-C, input, the daemon's
+/// credit and acknowledgements, and a due screen update behind at most this much output.
+const FEED_BYTES: usize = kernel::READ_CHUNK;
 
 /// How long the output of an exited kernel may take to end, counted while the host takes
 /// output (see [`ExitGrace`]; spec §6.7: each escalation step waits 5 s *(tunable)*).
@@ -441,10 +458,13 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-/// Runs the host on a current-thread runtime until its session is over, or until `shutdown`
-/// receives a message (the kernel is killed first). Logging is the caller's.
+/// Runs the host until its session is over, or until `shutdown` receives a message (the
+/// kernel is killed first). Logging is the caller's. The loop runs on the calling thread, the
+/// connections' tasks on one I/O thread (see the crate documentation).
 pub fn run(options: &HostOptions, shutdown: mpsc::UnboundedReceiver<()>) -> Result<(), HostError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("host-io")
         .enable_all()
         .build()
         .map_err(HostError::Runtime)?;
@@ -453,7 +473,7 @@ pub fn run(options: &HostOptions, shutdown: mpsc::UnboundedReceiver<()>) -> Resu
 
 /// Where the kernel's threads hand over what they read.
 struct Senders {
-    output: mpsc::Sender<Output>,
+    output: OutputSender,
     events: mpsc::UnboundedSender<Event>,
     lines: mpsc::Sender<ChannelEvent>,
 }
@@ -590,7 +610,7 @@ pub async fn serve(
         }
     };
     let crop_variables = crop_endpoint.as_ref().map(|endpoint| endpoint.variables().clone());
-    let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
+    let (output_tx, output_rx) = output::output_queue();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
     let senders = Senders { output: output_tx, events: event_tx, lines: lines_tx };
@@ -615,18 +635,24 @@ pub async fn serve(
         profile::add(wake, 1);
     };
 
+    // A turn's work, from what woke the loop to its next wait (`profile`: the longest turn).
+    let mut work = 0;
     loop {
         profile::add(Counter::Turns, 1);
-        // Output taken now may produce replies and lines; actions run right after it.
+        // Output taken now may produce replies and lines; actions run right after it. At most
+        // `FEED_BYTES` per turn.
+        let mut fed = false;
         if let Some((bytes, offset)) = pending.as_mut() {
-            while *offset < bytes.len() && engine.wants_pty_output() {
-                *offset += engine.pty_output(&bytes[*offset..], now());
+            if *offset < bytes.len() && engine.wants_pty_output() {
+                let end = bytes.len().min(*offset + FEED_BYTES);
+                *offset += engine.pty_output(&bytes[*offset..end], now());
+                fed = true;
             }
             if *offset == bytes.len() {
                 pending = None;
             }
         }
-        timer.lap(Counter::FeedNs);
+        work += timer.lap(Counter::FeedNs);
         let crop_env = crop_variables.as_ref();
         act(
             &mut engine,
@@ -648,7 +674,7 @@ pub async fn serve(
             &senders,
             crop_env,
         );
-        timer.lap(Counter::ActNs);
+        work += timer.lap(Counter::ActNs);
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
                 let Ok(permit) = outgoing.sender.try_reserve() else { break };
@@ -657,7 +683,11 @@ pub async fn serve(
                 }
             }
         }
-        timer.lap(Counter::QueueNs);
+        work += timer.lap(Counter::QueueNs);
+        profile::max(Counter::TurnMaxNs, work);
+        if fed {
+            profile::max(Counter::FeedTurnMaxNs, work);
+        }
         if engine.is_done() || (stopping && (exited || (kernel.is_none() && starting.is_none()))) {
             break;
         }
@@ -668,6 +698,7 @@ pub async fn serve(
         let crop_takes = engine.crop_gate() != CropGate::Wait;
         let screen_due = engine.next_deadline().map(|after| origin + after);
         let take_output = pending.is_none() && engine.wants_pty_output();
+        let feed_more = pending.is_some() && engine.wants_pty_output();
         let output_cut = grace.deadline(Instant::now(), engine.wants_pty_output());
         let can_send = outgoing.is_some() && engine.has_message();
         tokio::select! {
@@ -744,15 +775,17 @@ pub async fn serve(
             },
             // A kernel that is starting is not the loop's yet: its output, lines, and events
             // wait until its start has finished, so that none comes ahead of it.
-            chunk = output_rx.recv(), if take_output && starting.is_none() => {
+            // Every byte that waits is taken at once: consecutive reads become one piece.
+            () = output_rx.ready(), if take_output && starting.is_none() => {
                 woke(&mut timer, Counter::WakeChunk, Counter::WaitChunkNs);
-                match chunk {
+                match output_rx.try_take() {
                     Some(Output::TransportStart(bytes)) => engine.transport_start(&bytes),
                     Some(Output::Bytes(bytes)) => pending = Some((bytes, 0)),
-                    Some(Output::End) | None => {
+                    Some(Output::End) => {
                         grace.stop();
                         engine.pty_closed(now());
                     }
+                    None => {}
                 }
             },
             Some(line) = lines_rx.recv(), if starting.is_none() => {
@@ -804,6 +837,11 @@ pub async fn serve(
                 let taken = engine.crop(submission.message, now());
                 let _ = submission.reply.send(taken);
             },
+            // The rest of the piece taken, a part per turn: `yield_now` is not ready when it is
+            // first polled, so a branch that is ready already goes first.
+            () = tokio::task::yield_now(), if feed_more => {
+                woke(&mut timer, Counter::WakeChunk, Counter::WaitChunkNs);
+            },
             () = sleep_until(screen_due) => woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs),
             () = sleep_until(output_cut) => {
                 woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
@@ -831,7 +869,7 @@ pub async fn serve(
                 }
             },
         }
-        timer.lap(Counter::BranchNs);
+        work = timer.lap(Counter::BranchNs);
     }
     profile::log();
     tracing::info!(done = engine.is_done(), "session host exiting");

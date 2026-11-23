@@ -342,6 +342,10 @@ async fn serve(
                 Ok(Some(FromHost::Event { seq, event, credit })) => {
                     let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
                     lock(hub).host_event(kernel, seq, event, credit, permit);
+                    // One message at a time: a flooding host's next message waits behind the
+                    // daemon's other work (another session's keystroke and its echo, spec §1.5
+                    // M-08), instead of up to a runtime budget of its messages running first.
+                    tokio::task::yield_now().await;
                 }
                 Ok(Some(FromHost::Screen(update))) => lock(hub).host_screen(kernel, update),
                 Ok(Some(FromHost::InputCredit(_))) => {

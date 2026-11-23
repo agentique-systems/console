@@ -36,9 +36,9 @@ use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, LaunchSpec, LostReason, TerminalSize,
 };
 use console_host::kernel::{
-    CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, WslSetup,
-    offer_wsl_crop, spawn_wsl,
+    CHANNEL_LINES, ChannelEvent, Event, Kernel, SpawnContext, WslSetup, offer_wsl_crop, spawn_wsl,
 };
+use console_host::output::{Output, output_queue};
 use console_kernel::{HostMessage, Marker, ShellMessage, Token};
 use console_pty::wsl::launch::{LaunchError, Timeouts, WslLauncher, start_agent};
 use console_pty::wsl::protocol::{Direction, Spawn, Translation};
@@ -311,7 +311,7 @@ impl Running {
 /// Starts `launch` through `setup` like the session host, collecting what the kernel's threads
 /// hand over.
 fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<(Running, Duration)> {
-    let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
+    let (output_tx, output_rx) = output_queue();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
     let context = SpawnContext {
@@ -330,15 +330,24 @@ fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<(Running, Duration)> {
     let terminal = Terminal(Arc::new((Mutex::new((Vec::new(), false)), Condvar::new())));
     let shared = terminal.clone();
     std::thread::spawn(move || {
-        while let Some(chunk) = output_rx.blocking_recv() {
-            let (lock, changed) = &*shared.0;
-            let mut output = lock.lock().unwrap();
-            match chunk {
-                Output::Bytes(bytes) | Output::TransportStart(bytes) => output.0.extend(bytes),
-                Output::End => output.1 = true,
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            loop {
+                output_rx.ready().await;
+                let Some(chunk) = output_rx.try_take() else { continue };
+                let (lock, changed) = &*shared.0;
+                let mut output = lock.lock().unwrap();
+                let end = matches!(chunk, Output::End);
+                match chunk {
+                    Output::Bytes(bytes) | Output::TransportStart(bytes) => output.0.extend(bytes),
+                    Output::End => output.1 = true,
+                }
+                changed.notify_all();
+                if end {
+                    return;
+                }
             }
-            changed.notify_all();
-        }
+        });
     });
     let (events_tx, events) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

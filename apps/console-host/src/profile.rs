@@ -19,8 +19,16 @@ pub(crate) enum Counter {
     FullReads,
     /// Time in those reads (waiting for the program and the pseudoterminal).
     ReadNs,
-    /// Time the reader waited to hand a chunk to the loop.
+    /// Time the reader took to append what it read to the loop's queue, waiting while it was full.
     HandNs,
+    /// Appends that waited for room in the loop's queue (the loop was behind).
+    QueueFull,
+    /// The longest work of one turn of the loop, from what woke it to its next wait (handling
+    /// the branch, then the feed, actions, timers, and queueing): how long anything that arrives
+    /// waits for the loop at most. A maximum, not a sum; it includes the kernel's start.
+    TurnMaxNs,
+    /// The longest of the turns that handed the engine output (at most `FEED_BYTES`).
+    FeedTurnMaxNs,
     /// Turns of the loop.
     Turns,
     /// Time feeding the engine the pseudoterminal's bytes (scanner, emulator, logical lines,
@@ -32,7 +40,7 @@ pub(crate) enum Counter {
     QueueNs,
     /// Time in what woke the loop (taking a chunk, a daemon message, …).
     BranchNs,
-    /// Turns woken by a chunk of the pseudoterminal.
+    /// Turns woken by output in the queue from the pseudoterminal.
     WakeChunk,
     /// The time those turns waited.
     WaitChunkNs,
@@ -85,6 +93,10 @@ mod counting {
         VALUES[counter as usize].fetch_add(value, Ordering::Relaxed);
     }
 
+    pub(crate) fn max(counter: Counter, value: u64) {
+        VALUES[counter as usize].fetch_max(value, Ordering::Relaxed);
+    }
+
     pub(crate) fn read_ended() {
         let at = nanos(origin());
         FIRST_READ.fetch_min(at, Ordering::Relaxed);
@@ -100,11 +112,13 @@ mod counting {
             Timer(Instant::now())
         }
 
-        /// Adds the time since the start or the last lap to `counter`.
-        pub(crate) fn lap(&mut self, counter: Counter) {
+        /// Adds the time since the start or the last lap to `counter`, and returns it (ns).
+        pub(crate) fn lap(&mut self, counter: Counter) -> u64 {
             let now = Instant::now();
-            add(counter, u64::try_from((now - self.0).as_nanos()).unwrap_or(u64::MAX));
+            let lap = u64::try_from((now - self.0).as_nanos()).unwrap_or(u64::MAX);
+            add(counter, lap);
             self.0 = now;
+            lap
         }
     }
 
@@ -117,8 +131,9 @@ mod counting {
         let span = if last > first { (last - first) as f64 / 1e6 } else { 0.0 };
         format!(
             "span {span:.1} ms from the first read to the last; reader: {} reads, {:.1} MB, mean \
-             {:.1} KiB, {} full, reading {:.1} ms, handing over {:.1} ms; loop: {} turns, feeding \
-             {:.1} ms, actions and timers {:.1} ms, queueing frames {:.1} ms, woken {:.1} ms; \
+             {:.1} KiB, {} full, reading {:.1} ms, handing over {:.1} ms ({} waits for room); \
+             loop: {} turns, feeding {:.1} ms, actions and timers {:.1} ms, queueing frames {:.1} \
+             ms, woken {:.1} ms, longest turn {:.2} ms, longest feeding turn {:.2} ms; \
              waited for chunks {} times {:.1} ms, for the daemon {} times {:.1} ms, for the \
              writer's room {} times {:.1} ms, for other things {} times {:.1} ms; writer: {} \
              frames, {:.1} MB, mean {:.1} KiB, writing {:.1} ms",
@@ -128,11 +143,14 @@ mod counting {
             get(Counter::FullReads),
             ms(Counter::ReadNs),
             ms(Counter::HandNs),
+            get(Counter::QueueFull),
             get(Counter::Turns),
             ms(Counter::FeedNs),
             ms(Counter::ActNs),
             ms(Counter::QueueNs),
             ms(Counter::BranchNs),
+            ms(Counter::TurnMaxNs),
+            ms(Counter::FeedTurnMaxNs),
             get(Counter::WakeChunk),
             ms(Counter::WaitChunkNs),
             get(Counter::WakeDaemon),
@@ -155,6 +173,8 @@ mod counting {
 
     pub(crate) fn add(_counter: Counter, _value: u64) {}
 
+    pub(crate) fn max(_counter: Counter, _value: u64) {}
+
     pub(crate) fn read_ended() {}
 
     /// Counts nothing without the feature `profile`.
@@ -165,11 +185,13 @@ mod counting {
             Timer
         }
 
-        pub(crate) fn lap(&mut self, _counter: Counter) {}
+        pub(crate) fn lap(&mut self, _counter: Counter) -> u64 {
+            0
+        }
     }
 }
 
-pub(crate) use counting::{Timer, add, read_ended};
+pub(crate) use counting::{Timer, add, max, read_ended};
 
 /// Logs the counters (feature `profile` only).
 pub(crate) fn log() {
