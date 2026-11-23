@@ -40,12 +40,183 @@ Status: see "Results" and "What fails, and why".
   first time (the daemon's chunk cache cold, the system's file cache warm from the fixture) and
   again; and the first kept line of a run that retention cut, against its end.
 
+
 ## Results
 
-(Filled in from the runs below.)
+### Runs
+
+| Run | Commit | Where | What |
+|---|---|---|---|
+| L-D2 `20261123-104925-fc44` | 48eb80dc | Linux desktop builder (c6g.4xlarge, Xvfb, lavapipe), `bench` + `profile` | H with the frame log (the scale fixture failed: fixture bug) |
+| L-D3 `20261123-110453-5c75` | 8f0f95f9 | same | M-06 scroll; H (the prompt clicked twice: both failed, see "the click") |
+| L-D5 `20261123-120012-9ced` | ff710314 | same | M-06 scroll; H with the keyboard moved by Alt+Right |
+| L-R4 `20261123-113924-52c5` | c082648a | Linux reference builder (c7g.4xlarge, exclusive, scratch volume), `bench` | history: model frame, snapshot, fetch by distance (the twenty floods: see "what fails") |
+| L-R6 `20261123-121257-12e1` | 390a6a7d | same | history again (same figures within noise); the twenty floods ran, their tracking failed |
+| L-R7 `20261123-123451-a320` | f21c052e | same | history again; the twenty floods (M-10, pruning, IPC): **passed** |
+
+### M-06: scrolling 1,000 and 10,000 cells in the window (Linux, indicative)
+
+CPU frame time of the window's thread (`span`), the wheel turned 200 notches one every 25 ms
+(L-D5; L-D3 within 0.9 ms of it):
+
+| Notebook, part | Frames | p50 | p95 | max | render / layout / prepaint / paint p95 | Rows shaped a frame |
+|---|---:|---:|---:|---:|---|---:|
+| 1,000 cells, up from the end | 158 in 5.1 s | 3.23 ms | 4.54 ms | 5.09 ms | 2.17 / 1.04 / 0.93 / 0.85 | 3.6 |
+| 1,000 cells, down from the start | 158 in 5.1 s | 3.34 ms | 5.12 ms | 6.61 ms | 2.85 / 1.03 / 1.02 / 0.83 | 3.7 |
+| 10,000 cells, up from the end | 159 in 5.1 s | 3.23 ms | 3.61 ms | 3.71 ms | 1.03 / 1.05 / 0.95 / 0.84 | 3.6 |
+| 10,000 cells, down from the start | 159 in 5.1 s | 3.27 ms | 3.69 ms | 3.78 ms | 1.06 / 1.10 / 0.99 / 0.85 | 3.6 |
+
+* **M-06 on the CPU frame time: met** (p95 ≤ 16.7 ms, no frame over 50 ms), and **flat from
+  1,000 to 10,000 cells** (the 10,000-cell p95 is within the 1,000-cell one).
+* "Go to the start of the notebook" (distant history) showed the first cell's output 1.45 s
+  (1,000 cells) and 1.50 s (10,000 cells) after the command, AT-SPI polling of the whole tree
+  included; its frames p95 4.84 and 4.14 ms.
+* GPUI's own draw-and-present duration (`ZED_MEASUREMENTS`) over the run: p50 17.3 ms, p95
+  19.1 ms: on lavapipe the software rasterizer's share is about 14 ms a frame, which caps the
+  window at one frame every two refresh intervals (31 frames a second while scrolling). The
+  frame's own CPU time is a fifth of it.
+* The window's resident memory: 175 MiB at the start, 177 MiB after the 1,000-cell notebook,
+  187 MiB after the 10,000-cell one (the fetched-lines cache is bounded, spec §10.3).
+* The screen probe (a wheel notch to the pane's pixels changing): not usable in these runs.
+  GPUI takes the wheel from XInput 2's scroll valuators; a single XTEST notch after a pause
+  scrolled in 4 of 20 samples (103 ms each). It now sends a flick of three notches.
+
+### The document model's frame, headless (M-06's per-frame work, both notebook sizes)
+
+`DocumentView::frame` and the visible cells' rows, a row down and up 2,000 times (L-R4; L-R6
+within 5 %):
+
+| Place | 1,000 cells p50 / p95 / max | 10,000 cells p50 / p95 / max |
+|---|---|---|
+| end | 0.041 / 0.044 / 0.055 ms | 0.044 / 0.051 / 0.064 ms |
+| middle | 0.072 / 0.076 / 0.091 ms | 0.078 / 0.086 / 0.183 ms |
+| start | 0.038 / 0.040 / 0.048 ms | 0.043 / 0.050 / 0.060 ms |
+
+The snapshot installs in 0.5 ms (1,000 cells) and 6.5 ms (10,000 cells). A cell found by ID:
+0.02 µs through the view's index at both sizes; `Document::cell` (a search of the cells in
+order) 0.90 µs at 1,000 cells and **12.1 µs at 10,000**, which every frame paid dozens of times
+before this package (see "What was fixed").
+
+### Fetch latency of distant history (Linux reference builder)
+
+The daemon's snapshot of the 10,000 cells: 28 pages, 1.7 MB, 26 ms. A viewport (64 lines) of
+the run N runs back from the newest, the first time (the daemon's chunk cache cold) and again,
+p95 (L-R4):
+
+| Runs back | 0 | 10 | 100 | 1,000 | 5,000 | 9,980 |
+|---|---:|---:|---:|---:|---:|---:|
+| first | 0.316 ms | 0.204 ms | 0.211 ms | 0.212 ms | 0.213 ms | 0.216 ms |
+| again | 0.195 ms | 0.185 ms | 0.185 ms | 0.189 ms | 0.189 ms | 0.185 ms |
+
+Flat with distance: a run's lines are found by its stream and chunk, not by walking history
+(D-08). L-R6: 0.219 ms newest, 0.213 ms 9,980 back.
+
+### Scenario H in the Linux window (the window under a flood)
+
+Two 1 GB floods in one notebook, typing into a Python prompt in the other (screen probe; L-D5;
+idle p50 22.9, p95 23.8 ms):
+
+| Phase | Flood | Window CPU (main thread) | Frames | Frame CPU p95 | GPUI draw+present p50 | Events | Typing during the flood |
+|---|---|---|---|---:|---:|---|---|
+| assistive technology off | 39.0 s, 25.7 MB/s | 192 s (6.1 s) | 33.6/s | 3.24 ms | 18.8 ms | 315/s, 7.2 ms/s | p50 39.4, p95 59.5, max 68.9 ms, 0 lost (2.50 × idle) |
+| AT-SPI on | 39.5 s, 25.3 MB/s | 197 s (7.1 s) | 33.6/s | 3.54 ms | 19.3 ms | 312/s, 8.6 ms/s | p50 40.0, p95 67.4, max 72.1 ms, 0 lost (2.83 × idle) |
+
+* **Typed glyphs show promptly during the flood** (0 of 80 lost, p95 under 70 ms), where M3-03
+  saw none within 3 s.
+* **The window's own work under the flood is small:** 3.1–3.5 ms of CPU a frame (17.6 rows
+  shaped a frame: only the rows that are new; no history is shaped), 0.02 ms per daemon event
+  (315 a second), the main thread 16–18 % busy. The 5 cores the window uses are lavapipe's
+  rasterizer threads (192 s of 197 s).
+* **Not met: "within twice the idle p95"** (2.5 and 2.8 times). Each frame takes 19 ms of the
+  main thread's wall time on lavapipe (12 ms idle), frames follow the 16 ms refresh ticks two at
+  a time, and a key's echo waits for the frame in progress, the next tick, and its own frame.
+* **The click (KNOWN).** A click on the other notebook during the flood does not give it the
+  keyboard (both phases, both runs that tried it). `Root::receive` runs `after_change` →
+  `sync_focus` on every daemon message (315 a second): the pane holding GPUI's focus differs
+  from the workbench's focused pane until a frame has run the focus-in listener that tells the
+  workbench, so the root moves the focus back first. M3-03's H3 (no glyph within 3 s) clicked;
+  L-D2's first phase happened to win the race (p95 43.6 ms, 1.82 × idle) and its second did not.
+  The driver now moves the keyboard with Alt+Right, as a person can, and reports the click as a
+  KNOWN check.
+* Memory: the daemon 9 → 99 MiB, the window 159 → 175 MiB (spec §10.3).
+
+### M-10: twenty surfaces of 250 MB, pruning, IPC volume (Linux reference builder)
+
+L-R7 `20261123-123451-a320` at f21c052e (c7g.4xlarge, exclusive, scratch volume, `bench`): 20
+Raw-level floods of 250 MB at once, a client following every document and, as a window with four
+panes, watching four screens and fetching their last 64 lines every 16.7 ms.
+
+| Time | Ingested | Chunk files | Daemon | Session hosts, all (largest) | IPC |
+|---:|---:|---:|---:|---:|---:|
+| 4 s | 0 MB | 167 MB | 41 MiB | 313 MiB (16) | — |
+| 14 s | 431 MB | 487 MB | 108 MiB | 322 MiB (17) | 196 KB/s |
+| 50 s | 1,420 MB | 1,612 MB | 128 MiB | 328 MiB (17) | 192 KB/s |
+| 100 s | 2,819 MB | 3,204 MB | 143 MiB | 331 MiB (17) | 191 KB/s |
+| 125 s | 3,505 MB | 3,984 MB (total budget reached) | 151 MiB | 334 MiB (17) | 213 KB/s |
+| 150 s | 4,179 MB | 3,948 MB | 152 MiB | 334 MiB (17) | 195 KB/s |
+| 176 s | 4,855 MB | 3,939 MB | 155 MiB | 280 MiB (17; floods ending) | 55 KB/s |
+
+* **Within §10.3:** the daemon 8 → peak 155 MiB (growth 146 MiB against the bound the test
+  states up front: 128 MiB for one session's tail and the 64 MB chunk cache, as the flood test
+  allows, plus 2 MiB for each further session's tail and credit window); every session host
+  16–18 MiB, at most 8 MiB above its start (emulator state plus unacknowledged lines, 8 MB).
+* **Flat once the budgets are reached:** the hosts are flat throughout; the daemon is 151 MiB
+  when the total budget is reached (125 s) and 155 MiB at the end, after climbing about
+  0.25 MiB/s before that. Reported as met (second half's peak within 10 % + 8 MiB of the
+  first's); the slow climb before the budget is reached is worth a look by the daemon's owner.
+* **Pruning under budget:** the chunk files never pass the 4 GB total (peak 3,993 MB); after the
+  floods 3,982 MB in all, each surface at most 284 MB (budget 500 MB), the oldest surfaces'
+  output removed first (6 of 20 runs lost their oldest lines, some surfaces down to nothing).
+  Every flood's 3,125,000 lines were counted.
+* **IPC volume does not grow with history:** 194.6, 194.4, 186.0, 163.8 KB/s per quarter of
+  the output ingested (the last quarter as floods end).
+* **Fetch latency for distant history in a run that retention cut:** 64 lines at a flood's first
+  kept line p95 0.096 ms, at its end 0.069 ms (after the floods).
+* **What the twenty floods cost:** 5,000 MB in 180 s, 27.8 MB/s together (one flood: 50–55 MB/s,
+  M3-07). **During them the window stand-in's fetches waited p50 220 ms, p95 243 ms** (0.2 ms
+  idle): every client request queues behind twenty sessions' host messages on the daemon's one
+  thread. A window would show the panes' tails a fifth of a second late. A key into a live cell
+  under twenty floods was not measured; it passes the same thread (measure, don't change: the
+  follow-up package takes host-message decoding off the daemon's thread).
+
+### Windows
+
+(pending)
 
 ## What was fixed
 
+* **A search of every cell, dozens of times a frame** (`console-document-view`, `console-ui`
+  `notebook/model.rs` and `notebook/pane.rs`). `Document::cell` finds a cell by searching the
+  document's cells in order: 12.1 µs for the newest cell of 10,000 (0.9 µs at 1,000), and the
+  frame looked cells up through it for every visible cell many times over (the cell's shape, its
+  output, whether its output is hidden — itself a lookup inside every other —, its chrome, its
+  header's commands). The document view now keeps every cell's position, in step with each
+  delta (cells appended cost their own number; a move or a deletion finds every position again)
+  and each snapshot, and every lookup of the frame goes through it: 0.02 µs at any size.
+* **A pass over every run, several times a frame and on every daemon event** (`running()`,
+  behind the running run, the full-screen run, the screens to subscribe). The document view
+  keeps the running runs as a set, in step with the deltas.
+* **Streamed output drawn as fast as it arrives** (`notebook/pane.rs`). A pane is drawn again at
+  most every 33 ms for output that streams in (lines, a run's growth, a live screen that is not
+  echoing a key); anything else, a key's echo among it, by the next frame. While the window's
+  root still redraws the window for every daemon message (below), this changes nothing
+  measurable.
+* **The window's frame timer** (`console-ui` feature `profile`), the frame log reader of the
+  desktop drivers, and the drivers' fixes (pointer moves that waited 15 s; H moves the keyboard
+  by Alt+Right and reports the click).
+
+The frame never shapes history: rows are shaped once, by content, and only the visible ones
+(17.6 a frame under the flood, 3.6 while scrolling).
+
 ## What fails, and why
 
+| Item | Result | Cause | Where it is fixed |
+|---|---|---|---|
+| A click on another notebook during a flood | The keyboard stays in the flooding notebook (KNOWN in H, both phases, Linux) | `Root::receive` runs `after_change` → `sync_focus` on every daemon message; until a frame has run the focus-in listener that updates the workbench's focused pane, the pane holding GPUI's focus is not the workbench's, so the root moves the focus back | `crates/console-ui/src/root.rs` (multiple-windows agent): in `sync_focus`, adopt the pane that holds the focus (the user moved it) instead of moving it back; or update the workbench on mouse-down |
+| H on Linux: typing within twice its idle p95 | 2.50 and 2.83 × idle (p95 59.5 and 67.4 ms; 0 lost) | lavapipe: a frame takes 19 ms of the main thread (12 ms idle); the window redraws for every daemon message (`Root::receive` ends with `cx.notify()`), so it draws at the most the refresh allows (one frame per two ticks) and a key's echo waits for the frame in progress, a tick, and its own frame | `root.rs`: notify only when the root's own state changed (panes redraw themselves, streamed output at most every 33 ms); measure again; a GPU Linux desktop does not exist on the farm (`remote run --gpu` is Windows only) |
+| Client requests during twenty floods | A window's fetch waits p50 220 ms (0.2 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
+| Linux GPU desktop (M-06 "real frame time", H "on a GPU Linux desktop") | Not run | The farm's GPU builders are Windows only | Farm (`xtask/src/remote`), not this package |
+
 ## Proposed decision
+
+(pending)
