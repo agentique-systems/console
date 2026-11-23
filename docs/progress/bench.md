@@ -540,6 +540,15 @@ has no kernel channel: its run starts when the host has typed the text at a prom
 quiet for 150 ms (`engine_prompt::PROMPT_QUIET`), which the sample's wait for an idle kernel and
 250 ms more covers.
 
+Not part of M-05, but what the scenario's own time is made of: a fish run at Prompt level takes
+about a second from submit to an idle kernel (debug build, run 20261123-042933-a11e: 73 samples
+in 92 s, each started within 5 ms), where bash's takes about 12 ms (its 130 samples took 34 s,
+250 ms of each the pause after it). So a Prompt-level shell's
+130 samples outlast nextest's default 120 s, and `xtask bench` runs the scenarios in the `ci`
+profile (180 s). The scenario prints both medians (`submit to the run's end`, `to an idle
+kernel`); why the end of a fish run comes that late is open (engine or daemon; reported by
+M3-05).
+
 ## M-02 and M-03 on an EC2 desktop (indicative)
 
 `integration-tests/tests/scenarios_desktop.rs` (`the_latency_on_a_desktop`, ignored unless
