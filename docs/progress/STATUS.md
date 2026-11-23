@@ -97,7 +97,21 @@ or a second restart during a restart stopped the daemon) and M2-13's Git Bash fi
 building. The PC ran short of memory (the human was using it): at most two local watchers, no
 local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
-## Trial build (current): 7 (2026-11-23)
+## Trial build (current): 8 (2026-11-23)
+
+`%LOCALAPPDATA%\console-dev\try\20261123-220222-76be\` (main 5832d76c, release build on its own builder, 9 files
+verified, now with the WSL2 agent and the Linux `console` in `wsl-agent\x86_64\`). Start it with
+`console.exe`. New since trial 7:
+- **WSL2 notebooks** (a PC with WSL and a distribution): Ctrl+Shift+N → "Ubuntu (WSL)" runs
+  bash or zsh at Full level; `console show some.csv` works inside the distribution; close and
+  reopen the window and the shell is still there; `wsl --shutdown` from a PowerShell notebook
+  shows "Session ended — WSL stopped" with *Restart kernel* (⋯ menu).
+- **Drag a file** onto a notebook: the path arrives quoted for that shell (`/mnt/c/…` in WSL);
+  Ctrl+click a WSL `file:` link opens it through `\\wsl.localhost`.
+- **Several windows:** Ctrl+Shift+P → *New window*; the terminal size follows the window that
+  typed last; ⋯ → *Move to new window*; Ctrl+Shift+Q quits, and the windows come back on start.
+
+## Trial build 7 (2026-11-23)
 
 `%LOCALAPPDATA%\console-dev\try\20261123-080001-b7b3\` (main ed51216b, release build on its own builder, 7 files
 verified; start and stop lines in its README.txt). Start it with `console.exe` (it opens
