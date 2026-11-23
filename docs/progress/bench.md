@@ -524,7 +524,15 @@ must come from the same commit as the others, from one `cargo xtask bench --os l
 `prompt.fish`), PowerShell 7.6.9; each started from its detected profile (`first_run::profile_of`)
 with the image user's own (empty) configuration.
 
-LINUX_E2E_TABLE
+| Metric | p50 | p95 | Target | n |
+|---|---:|---:|---:|---:|
+| M-05.e2e.bash | 5.70 ms | 8.01 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.zsh | 4.30 ms | 7.33 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.pwsh (PowerShell 7) | 4.23 ms | 7.35 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.fish (Prompt level) | FISH_P50 | FISH_P95 | p95 ≤ 15 ms | FISH_N |
+
+Each row is the repeat the driver selects (the median of three by p95). The three repeats' p95
+lay within 7.9–8.7 ms (bash), 7.0–7.5 ms (zsh), and 6.7–7.7 ms (PowerShell 7).
 
 Machine: Ubuntu 24.04, Graviton3 (c7g.4xlarge), 16 vCPUs, 32 GiB; the `bench` profile. The
 kernel-level `M-05.bash` (above, about 1.7 ms) is the part inside the shell; fish at Prompt level
