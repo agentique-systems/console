@@ -75,7 +75,7 @@ use console_document_view::DiffLimits;
 use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
 use console_domain::document::{CellKind, CommandCell, Document, NewCell, SystemNotice};
-use console_domain::env::ExecEnv;
+use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::HistoryQuery;
 use console_domain::ids::{CellId, DocumentId, ItemId, KernelSessionId, PaneId, RunId, SurfaceId};
 use console_domain::kernel::TerminalSize;
@@ -85,12 +85,20 @@ use console_domain::run::{Run, RunMarks, RunStatus};
 use console_domain::screen::ScreenModes;
 use console_domain::search::{SearchMatch, SearchPage, SearchQuery, SearchScope};
 use console_domain::time::Timestamp;
+use console_protocol::client::ResolvedLink;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, Font, FontWeight, IntoElement, KeyDownEvent, Pixels, PromptLevel, Render,
-    RenderImage, Role, ScrollEvent, SharedString, Size, Stateful, Subscription, Task, WeakEntity,
-    Window, canvas, div, point, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, Font, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, PromptLevel, Render, RenderImage, Role, ScrollEvent,
+    SharedString, Size, Stateful, Subscription, Task, WeakEntity, Window, canvas, div, point,
+    prelude::*, px, rgb, size,
 };
+
+use super::drop::{self as file_drop, DropPlan, PendingDrop};
+use super::links::{self, LinkClick};
+
+/// Which part of which logical line an output row shows.
+type RowText = (Arc<console_text::Line>, console_text::RowSpan);
 
 use super::commands::{
     BookmarkRun, COPY_MAX_BYTES, CancelCellRun, ClearCellOutput, CloseComparison, CompareRuns,
@@ -550,6 +558,14 @@ pub struct NotebookPane {
     item_find: Option<(u32, ItemSearch)>,
     /// The find's current match when it is in an item's fallback text.
     item_stop: Option<Stop>,
+    /// A drop on a WSL2 surface whose paths are being translated (`super::drop`); a newer
+    /// drop replaces it.
+    dropping: Option<PendingDrop>,
+    /// The `resolve_link` of the last Ctrl+click on a WSL2 kernel's file link, while it is out:
+    /// only that answer opens anything.
+    resolving: Option<u64>,
+    /// The number of the last path or link request of this pane.
+    path_requests: u32,
     /// This pane, for the handlers of its elements.
     this: WeakEntity<Self>,
     _subscriptions: Vec<Subscription>,
@@ -673,6 +689,9 @@ impl NotebookPane {
             recognition: None,
             item_find: None,
             item_stop: None,
+            dropping: None,
+            resolving: None,
+            path_requests: 0,
             this: cx.weak_entity(),
             _subscriptions: subscriptions,
         }
@@ -943,6 +962,10 @@ impl NotebookPane {
                     editor.supply_completions(own(id), completions, window, cx);
                 });
             }
+            DaemonEvent::PathTranslated { id, result } => {
+                self.path_translated(id, result, window, cx);
+            }
+            DaemonEvent::LinkResolved { id, result } => self.link_resolved(id, result, cx),
             DaemonEvent::History { id, entries, more } => {
                 self.editor.update(cx, |editor, cx| {
                     editor.supply_history(own(id), HistoryPage { entries, more }, window, cx);
@@ -1695,6 +1718,122 @@ impl NotebookPane {
         }
     }
 
+    // ---- dropped files and clicked links (spec §13.4, Scenario Q; `super::drop`, `links`) --
+
+    /// The id of the next path or link request of this pane ([`editor_request_id`]: the window
+    /// hands the answer to the pane that asked).
+    fn next_path_request(&mut self) -> u64 {
+        self.path_requests = self.path_requests.wrapping_add(1);
+        editor_request_id(self.tag, u64::from(self.path_requests))
+    }
+
+    /// Files dropped on the pane: their paths in the syntax of the surface's kernel, quoted for
+    /// its shell, go into the input editor, or into the live cell while it has the keyboard; a
+    /// WSL2 kernel's are translated inside its distribution first (`super::drop`).
+    fn on_file_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let notice = |cx: &mut Context<Self>, text: String| cx.emit(PaneEvent::Notice(text));
+        let Some(kernel) = self.model.kernel().cloned() else {
+            notice(cx, "No kernel takes the dropped files.".to_owned());
+            return;
+        };
+        if paths.paths().len() > file_drop::MAX_DROPPED_PATHS {
+            let max = file_drop::MAX_DROPPED_PATHS;
+            notice(cx, format!("Only the first {max} dropped files are inserted."));
+        }
+        let quoting = file_drop::quoting_of(&kernel);
+        match file_drop::plan(paths.paths(), &kernel.launch.env) {
+            None => notice(cx, "The dropped files have no names a shell can take.".to_owned()),
+            Some(DropPlan::Insert(paths)) => match file_drop::quoted_words(&paths, quoting) {
+                Ok(text) => self.insert_dropped(&text, window, cx),
+                Err(error) => notice(cx, format!("The dropped file cannot be inserted: {error}.")),
+            },
+            Some(DropPlan::Translate(paths)) => {
+                let to = kernel.launch.env.clone();
+                let mut ids = Vec::new();
+                let mut requests = Vec::new();
+                for path in paths {
+                    let id = self.next_path_request();
+                    ids.push(id);
+                    requests.push(DaemonRequest::TranslatePath { id, path, to: to.clone() });
+                }
+                self.dropping = Some(PendingDrop::new(ids, quoting));
+                self.send(requests);
+            }
+        }
+    }
+
+    /// An answer to a dropped file's translation; once every path of the drop is answered, the
+    /// words are inserted, or the pane says why none are.
+    fn path_translated(
+        &mut self,
+        id: u64,
+        result: Result<EnvPath, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.dropping.as_mut().filter(|pending| pending.wants(id)) else {
+            return;
+        };
+        let Some(done) = pending.answered(id, result) else { return };
+        self.dropping = None;
+        match done {
+            Ok(text) => self.insert_dropped(&text, window, cx),
+            Err(why) => {
+                let why = display_line(&why, 160);
+                cx.emit(PaneEvent::Notice(format!("The dropped file has no path there: {why}")));
+            }
+        }
+    }
+
+    /// The live cell while it has the keyboard, else the input editor, which then takes it
+    /// (spec §13.4).
+    fn insert_dropped(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.focus_handle(cx).is_focused(window) {
+            self.live.update(cx, |live, cx| live.paste(text, cx));
+        } else {
+            self.editor.update(cx, |editor, cx| editor.insert_text(text, window, cx));
+            window.focus(&self.editor.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    /// A Ctrl+click on `target`, a link in the output (`super::links`): a WSL2 kernel's `file:`
+    /// link is resolved inside its distribution first and opens at its `\\wsl.localhost\…`
+    /// location; any other opens as an output link does.
+    fn click_link(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
+        match links::link_click(target, &self.model.exec_env()) {
+            LinkClick::Open(target) => self.open_output_link(&target, window, cx),
+            LinkClick::Resolve(uri) => {
+                let Some(kernel) = self.model.kernel().map(|info| info.id) else { return };
+                let id = self.next_path_request();
+                self.resolving = Some(id);
+                self.send(vec![DaemonRequest::ResolveLink { id, kernel, uri }]);
+            }
+        }
+    }
+
+    /// The answer to the last link resolution: the file opens with the system's application
+    /// for it (spec §12.2: on the user's click; the client checked it is a local file).
+    fn link_resolved(
+        &mut self,
+        id: u64,
+        result: Result<ResolvedLink, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resolving != Some(id) {
+            return;
+        }
+        self.resolving = None;
+        match result {
+            Ok(ResolvedLink { host_path: EnvPath::Host(path), .. }) => cx.open_with_system(&path),
+            Ok(_) => {}
+            Err(why) => {
+                let why = display_line(&why, 160);
+                cx.emit(PaneEvent::Notice(format!("The link does not open: {why}")));
+            }
+        }
+    }
+
     fn focus_table(&mut self, key: TableKey, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.table_focus.entry(key).or_insert_with(|| cx.focus_handle()).clone();
         window.focus(&handle, cx);
@@ -2334,6 +2473,7 @@ impl Render for NotebookPane {
             .on_scroll(
                 cx.listener(|pane, event: &ScrollEvent, _window, cx| pane.on_scroll(event, cx)),
             )
+            .on_drop(cx.listener(Self::on_file_drop))
             .child(measure)
             .child(body)
             .children(anchor)
@@ -4146,6 +4286,9 @@ impl Painter<'_> {
     {
         let mut parts = Vec::new();
         let mut stretch: Vec<GridRow> = Vec::new();
+        // Which part of which logical line each row of the stretch shows: where a Ctrl+click
+        // finds its link (`super::links`).
+        let mut texts: Vec<Option<RowText>> = Vec::new();
         let mut stretch_start = frame.output_rows.start;
         // The number of the next stretch of rows: its element id.
         let mut part = 0;
@@ -4179,13 +4322,24 @@ impl Painter<'_> {
                         }
                     }
                     stretch.push(row);
+                    texts.push(Some((line, span)));
                 }
-                OutputRow::Pending => stretch.push(GridRow::default()),
-                OutputRow::Removed => stretch.push(removed_row()),
-                OutputRow::Cleared => stretch.push(cleared_row()),
+                OutputRow::Pending => {
+                    stretch.push(GridRow::default());
+                    texts.push(None);
+                }
+                OutputRow::Removed => {
+                    stretch.push(removed_row());
+                    texts.push(None);
+                }
+                OutputRow::Cleared => {
+                    stretch.push(cleared_row());
+                    texts.push(None);
+                }
                 OutputRow::Hidden { lines } => {
                     let rows = std::mem::take(&mut stretch);
-                    if let Some(element) = self.stretch(frame, stretch_start, rows, part) {
+                    let shown = std::mem::take(&mut texts);
+                    if let Some(element) = self.stretch(frame, stretch_start, rows, shown, part) {
                         parts.push(element);
                         part += 1;
                     }
@@ -4206,7 +4360,7 @@ impl Painter<'_> {
                 }
             }
         }
-        parts.extend(self.stretch(frame, stretch_start, stretch, part));
+        parts.extend(self.stretch(frame, stretch_start, stretch, texts, part));
         parts
     }
 
@@ -4215,12 +4369,15 @@ impl Painter<'_> {
         px_of(i64::try_from(frame.chrome).unwrap_or(i64::MAX)) + self.row_px * index as f32
     }
 
-    /// One stretch of output rows on the grid, at its first row; `None` when it is empty.
+    /// One stretch of output rows on the grid, at its first row; `None` when it is empty. A
+    /// Ctrl+click (Cmd+click on macOS) on a link in it opens the link (`super::links`); `texts`
+    /// says which part of which line each row shows.
     fn stretch(
         &mut self,
         frame: &FrameCell,
         start: u64,
         rows: Vec<GridRow>,
+        texts: Vec<Option<RowText>>,
         part: usize,
     ) -> Option<AnyElement> {
         if rows.is_empty() {
@@ -4242,6 +4399,30 @@ impl Painter<'_> {
             revision: text.finish(),
         };
         let grid = self.grid(output_id(frame.id, part), "Output", Arc::new(snapshot));
+        // Where the stretch was painted, for the click's row and column.
+        let bounds: Rc<StdCell<Option<Bounds<Pixels>>>> = Rc::new(StdCell::new(None));
+        let painted = Rc::clone(&bounds);
+        let measure =
+            canvas(move |at, _, _| painted.set(Some(at)), |_, _, _, _| {}).absolute().size_full();
+        let this = self.this.clone();
+        let (row_px, cell_px) = (self.row_px, f32::from(self.metrics.cell_width));
+        let on_click = move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            if !event.modifiers.secondary(cx) {
+                return;
+            }
+            let Some(at) = bounds.get() else { return };
+            let x = f32::from(event.position.x - at.origin.x);
+            let y = f32::from(event.position.y - at.origin.y);
+            if x < 0.0 || y < 0.0 || row_px <= 0.0 || cell_px <= 0.0 {
+                return;
+            }
+            // Whole rows and cells: the pixel offsets are small and non-negative here.
+            let (row, col) = ((y / row_px) as usize, (x / cell_px) as u32);
+            let Some(Some((line, span))) = texts.get(row) else { return };
+            let Some(target) = links::link_at(line, span, col) else { return };
+            cx.stop_propagation();
+            this.update(cx, |pane, cx| pane.click_link(target, window, cx)).ok();
+        };
         Some(
             div()
                 .absolute()
@@ -4249,6 +4430,8 @@ impl Painter<'_> {
                 .left_0()
                 .right_0()
                 .child(grid)
+                .child(measure)
+                .on_mouse_down(MouseButton::Left, on_click)
                 .into_any_element(),
         )
     }

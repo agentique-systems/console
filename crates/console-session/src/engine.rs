@@ -362,6 +362,21 @@ fn unsequenced(body: HostBody) -> Frame {
     frame(&host_message(body)).0
 }
 
+/// A directory `text` a kernel in `env` reported, as a path of that execution environment
+/// (spec §13.4): a path of the host for a kernel on the host, a path of its distribution for a
+/// WSL2 kernel. `None` when it is not a valid absolute path there, so it becomes unknown
+/// (host.md "Program-controlled text").
+pub(crate) fn kernel_path(env: &ExecEnv, text: &str) -> Option<EnvPath> {
+    let path = match env {
+        ExecEnv::Host => EnvPath::Host(std::path::PathBuf::from(text)),
+        ExecEnv::Wsl { distro } if text.starts_with('/') => {
+            EnvPath::Wsl { distro: distro.clone(), path: text.to_owned() }
+        }
+        ExecEnv::Wsl { .. } => return None,
+    };
+    path.validate().ok().map(|()| path)
+}
+
 impl Conn {
     fn new(epoch: u64, clipboard: bool) -> Self {
         Self {
@@ -1654,7 +1669,7 @@ impl<S: VtScreen> Engine<S> {
             tracing::debug!(%error, "a path answer could not be encoded");
             pb::PathTranslated { req, resolution: pb::Resolution::Unavailable as i32, path: None }
         });
-        self.answer(epoch, HostBody::PathTranslated(body));
+        self.path_reply(epoch, HostBody::PathTranslated(body));
     }
 
     /// The answer to the [`Action::Resolve`] of `epoch`; as [`Engine::path_answered`]. A
@@ -1671,10 +1686,10 @@ impl<S: VtScreen> Engine<S> {
                 host_path: None,
             }
         });
-        self.answer(epoch, HostBody::LinkResolved(body));
+        self.path_reply(epoch, HostBody::LinkResolved(body));
     }
 
-    fn answer(&mut self, epoch: u64, body: HostBody) {
+    fn path_reply(&mut self, epoch: u64, body: HostBody) {
         match self.conn.as_mut() {
             Some(conn) if conn.epoch == epoch => conn.control.push_back(unsequenced(body)),
             _ => tracing::debug!("an answer for an earlier daemon connection was dropped"),
@@ -1835,20 +1850,6 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// The kernel's directory `text` as a path of its execution environment (spec §13.4): a
-    /// path of the host for a kernel on the host, a path of its distribution for a WSL2 kernel.
-    /// `None` when it is not a valid absolute path there.
-    pub(crate) fn kernel_path(&self, text: &str) -> Option<EnvPath> {
-        let path = match &self.env {
-            ExecEnv::Host => EnvPath::Host(std::path::PathBuf::from(text)),
-            ExecEnv::Wsl { distro } if text.starts_with('/') => {
-                EnvPath::Wsl { distro: distro.clone(), path: text.to_owned() }
-            }
-            ExecEnv::Wsl { .. } => return None,
-        };
-        path.validate().ok().map(|()| path)
-    }
-
     /// Ends the session once the kernel exited, its output ended, and every piece of it was
     /// taken: the rows on the screen are the last lines of the current stream, a run without its
     /// end marker ends Interrupted (spec §4.5 rule 3), then `kernel_exited`.
@@ -1952,7 +1953,7 @@ impl<S: VtScreen> Engine<S> {
                 let cwd = match self.env {
                     ExecEnv::Host => osc::osc7_cwd(&uri),
                     ExecEnv::Wsl { .. } => {
-                        osc::osc7_text(&uri).and_then(|text| self.kernel_path(&text))
+                        osc::osc7_text(&uri).and_then(|text| kernel_path(&self.env, &text))
                     }
                 };
                 if let Some(cwd) = cwd {

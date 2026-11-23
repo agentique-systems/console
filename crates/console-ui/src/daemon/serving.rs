@@ -547,6 +547,14 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
             let text = fetch_text(client, source, first_line, end, &cancel);
             Some(DaemonEvent::Text { source, text })
         }
+        DaemonRequest::TranslatePath { id, path, to } => {
+            let result = client.translate_path(&path, &to).map_err(|error| error.to_string());
+            Some(DaemonEvent::PathTranslated { id, result })
+        }
+        DaemonRequest::ResolveLink { id, kernel, uri } => {
+            let result = client.resolve_link(kernel, &uri).map_err(|error| error.to_string());
+            Some(DaemonEvent::LinkResolved { id, result })
+        }
     }
 }
 

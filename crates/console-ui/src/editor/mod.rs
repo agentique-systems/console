@@ -397,6 +397,18 @@ impl InputEditor {
         }
     }
 
+    /// Inserts `text` at the caret, over the selection, as a paste does (a dropped file's path,
+    /// spec §13.4): one undo step, carriage returns as line feeds, other control characters
+    /// but tab removed.
+    pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = clean_paste(text);
+        if text.is_empty() {
+            return;
+        }
+        self.model.insert(&text, EditKind::Other);
+        self.changed(window, cx);
+    }
+
     /// Replaces the text, with the caret at its end (a restored draft, a text the owner could
     /// not run). Emits no [`EditorEvent::DraftChanged`].
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {

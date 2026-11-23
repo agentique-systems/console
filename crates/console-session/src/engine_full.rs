@@ -93,7 +93,7 @@ use console_terminal::VtScreen;
 
 use super::{
     Action, Countdown, CtrlC, Engine, HostBody, KernelPhase, Mode, ProtocolError, Sink,
-    WriteCredit, unsequenced,
+    WriteCredit, kernel_path, unsequenced,
 };
 
 /// How long a Full-level kernel has to become ready before the session falls back to Raw
@@ -614,7 +614,7 @@ impl<S: VtScreen> Engine<S> {
         if let Mode::Full(full) = &mut self.mode {
             full.idle = Some(since);
         }
-        self.cwd = self.kernel_path(cwd);
+        self.cwd = kernel_path(&self.env, cwd);
         let cwd = self.cwd.clone();
         tracing::info!("the kernel is ready at Full level");
         let wsl = self.wsl.clone();
@@ -831,7 +831,7 @@ impl<S: VtScreen> Engine<S> {
                     self.check_ready();
                     return;
                 }
-                self.cwd = self.kernel_path(&cwd);
+                self.cwd = kernel_path(&self.env, &cwd);
                 if !full.is_ready() {
                     return;
                 }
@@ -1033,7 +1033,7 @@ impl<S: VtScreen> Engine<S> {
             }
         };
         if let Some(cwd) = &run.finished {
-            self.cwd = self.kernel_path(cwd);
+            self.cwd = kernel_path(&self.env, cwd);
         }
         self.handed.finished(run.id);
         let cwd = self.cwd.clone();

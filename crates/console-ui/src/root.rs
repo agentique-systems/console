@@ -646,7 +646,9 @@ impl RootView {
             event @ (DaemonEvent::Completions { id, .. }
             | DaemonEvent::History { id, .. }
             | DaemonEvent::SearchResults { id, .. }
-            | DaemonEvent::SearchBusy { id }) => {
+            | DaemonEvent::SearchBusy { id }
+            | DaemonEvent::PathTranslated { id, .. }
+            | DaemonEvent::LinkResolved { id, .. }) => {
                 let tag = editor_request_tag(id);
                 self.hand_to_panes(|pane| pane.tag() == tag, &event, window, cx);
             }

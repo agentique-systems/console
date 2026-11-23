@@ -1129,6 +1129,7 @@ dependencies = [
  "console-pty",
  "console-session",
  "console-terminal",
+ "console-wsl",
  "consoled",
  "getrandom 0.4.3",
  "serde_json",
