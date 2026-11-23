@@ -418,11 +418,17 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let results = root.join("benchmarks").join("results").join(os.name());
     let baselines = root.join("benchmarks").join("baselines").join(os.name());
     let mut failed = 0;
-    for (index, command) in commands.iter().enumerate() {
+    // Every command runs before any baseline is written: `remote run` refuses a checkout with
+    // uncommitted changes, and saved baselines are changes.
+    let mut runs = Vec::new();
+    for command in &commands {
         let (code, remote_run) = stream_remote(&exe, &root, command)?;
         let Some(remote_run) = remote_run else {
             bail!("`xtask remote run` printed no run ID (exit status {code})");
         };
+        runs.push((code, remote_run));
+    }
+    for (index, (code, remote_run)) in runs.into_iter().enumerate() {
         let run_dir = root.join("target").join("remote").join(&remote_run);
         // The first command's results replace the last invocation's; the second adds to them.
         let saved = args.save_baseline && code == 0;
