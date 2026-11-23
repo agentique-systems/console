@@ -1741,7 +1741,16 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         let (flood_from, flood_bytes) = (frames::now_ms(), stdio_len(d));
         d.desktop.keys("Return");
         pause(1000);
+        // The prompt takes the keyboard (the flood's run took it when it started): clicked
+        // twice, half a second apart, in case the run's start came after the first click.
         d.desktop.click(prompt_screen.0, prompt_screen.1);
+        pause(500);
+        d.desktop.click(prompt_screen.0, prompt_screen.1);
+        if a11y {
+            // One reading of the tree: where the keyboard is now (assistive technology is on).
+            d.log(format!("{phase}: the focus after the clicks: {:?}", d.focused_id()));
+        }
+        d.shot(&format!("h-1-{}", if a11y { "at-on" } else { "at-off" }));
         let (cpu_gui, cpu_daemon) = (cpu(gui_pid), cpu(daemon_pid));
         let main_thread = |pid: Option<u32>| pid.map_or(0, |pid| procs::thread_cpu_ticks(pid, pid));
         let cpu_gui_main = main_thread(gui_pid);
