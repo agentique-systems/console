@@ -1308,6 +1308,7 @@ dependencies = [
  "console-domain",
  "console-protocol",
  "console-text",
+ "console-wsl",
  "gpui",
  "gpui_linux",
  "gpui_platform",

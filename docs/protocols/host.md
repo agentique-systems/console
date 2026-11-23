@@ -503,14 +503,15 @@ the run ends with stands.
   kills the kernel's containment and treats the terminal as closed (a process outside the
   kernel's process group, such as a background job of an interactive shell, can hold a POSIX
   terminal open forever). Then `kernel_exited` follows the last `output`.
-- **Exit.** The host exits once the session has ended (`kernel_exited`, `kernel_lost`, or `spawn_failed`, or
-  the daemon ended an unlaunched session) and the daemon has acknowledged everything; frames
-  already queued for the daemon are written first, each whole, for at most 5 s.
-- **The daemon's view.** `kernel_exited`, `kernel_lost`, and `spawn_failed` are the last reliable messages. Once
-  a daemon has acknowledged one of them, the end of the connection is the normal end, even
-  inside a frame: on Windows a named-pipe write still in flight when the host exits is
-  cancelled, so the host's last frame (nothing reliable follows the end) may be cut off or
-  lost. Before that acknowledgement a connection that ends inside a frame is an error
+- **Exit.** The host exits once the session has ended (`kernel_exited`, `kernel_lost`, or
+  `spawn_failed`, or the daemon ended an unlaunched session) and the daemon has acknowledged
+  everything; frames already queued for the daemon are written first, each whole, for at most
+  5 s.
+- **The daemon's view.** `kernel_exited`, `kernel_lost`, and `spawn_failed` are the last
+  reliable messages. Once a daemon has acknowledged one of them, the end of the connection is
+  the normal end, even inside a frame: on Windows a named-pipe write still in flight when the
+  host exits is cancelled, so the host's last frame (nothing reliable follows the end) may be
+  cut off or lost. Before that acknowledgement a connection that ends inside a frame is an error
   (`consoled::hosts::Link::session_acknowledged`).
 
 ## Program-controlled text

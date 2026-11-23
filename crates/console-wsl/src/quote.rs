@@ -384,6 +384,24 @@ mod tests {
             prop_assert_eq!(powershell_unquote(&quoted), Some(path));
         }
 
+        /// Very long paths (Windows long paths reach 32,767 UTF-16 units; Linux `PATH_MAX` is
+        /// 4096 bytes) of spaces, quotes, `$`, backticks, and non-ASCII text: every shell reads
+        /// back exactly the path.
+        #[test]
+        fn long_paths_round_trip_in_every_shell(
+            parts in prop::collection::vec("[ a-z'$`\"\\\\\u{e9}\u{4e2d}\u{1f600}\u{2019}]{16,64}", 60..160)
+        ) {
+            let path = format!("/{}", parts.join("/"));
+            prop_assert!(path.len() > 1000);
+            prop_assert_eq!(posix_unquote(&quote(&path, ShellQuoting::Posix)), Some(path.clone()));
+            prop_assert_eq!(fish_unquote(&quote(&path, ShellQuoting::Fish)), Some(path.clone()));
+            let windows = path.replace(['"', '/'], "\\");
+            prop_assert_eq!(
+                powershell_unquote(&quote(&windows, ShellQuoting::PowerShell)),
+                Some(windows.clone())
+            );
+        }
+
         /// A quoted cmd word has exactly two `"`, no `%`, and no control character, so cmd
         /// neither splits nor expands it.
         #[test]
