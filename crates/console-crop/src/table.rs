@@ -99,9 +99,9 @@ impl Serialize for Cell {
     }
 }
 
+/// A number as JSON: the shortest of its plain and its exponent form (`1e15`, not
 /// `1000000000000000`; `12`, not `12.0`), so that a number takes at most one byte more than the
 /// producer wrote (`11e3` has no shorter form than `11000`).
-/// numbers a producer wrote, whatever form they wrote them in.
 pub(crate) fn serialize_number<S: Serializer>(
     value: f64,
     serializer: S,
