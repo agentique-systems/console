@@ -48,7 +48,12 @@ for native and WSL2 kernels.
    task or thread), so a producer never delays output. At most 8 connections may be presenting
    their token at a time, each within 2 s, and at most 16 producer connections are accepted
    *(all tunable)*; a further one is answered `busy` and closed (`console show` reports "busy").
-   A refused token closes the connection before a rate-limit pause of at most 1 s. An accepted
+   A refused token closes the connection before a rate-limit pause of at most 1 s. A
+   connection that finds all 8 places taken closes those that have presented for over 1 s (a
+   producer that holds the token sends it at once) and waits up to 100 ms for their places, so
+   that a same-user program that keeps 8 silent connections open does not keep real producers
+   out; it can still hold the places for under a second at a time, which the 100 ms wait and the
+   `busy` answer bound. An accepted
    connection that sends nothing for 10 s *(tunable)* (between parts, inside a message) is
    closed. A submission is
    read within its bounds (1 MB of JSON, parts of an asset of at most 100 MB) and never buffered

@@ -46,6 +46,16 @@ pub async fn run(
                         lock(&hub).output_pruned(&pruned, permit);
                     });
                 }
+                Some(Done::AssetsLost(lost)) => {
+                    // As for pruned output: a place in the store's queue first.
+                    let hub = hub.clone();
+                    tokio::spawn(async move {
+                        let store = lock(&hub).store();
+                        let Some(store) = store else { return };
+                        let Ok(permit) = store.reserve().await else { return };
+                        lock(&hub).assets_lost(&lost, permit);
+                    });
+                }
                 Some(Done::Failed(why)) => lock(&hub).store_failed(&why),
                 None => {
                     done_open = false;

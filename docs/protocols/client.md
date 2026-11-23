@@ -417,7 +417,10 @@ events). Deleting a cell removes its items; a clear removes the output's items w
   `NOT_FOUND`.
 - *Asset quotas* (spec §9.5, §10.1 "Quota + LRU"; *tunable*). The daemon keeps at most 256 MB
   of assets per kernel session (spec §9.5's per-session number), 512 MB per document, and 1 GB in
-  all. An upload counts its whole declared size from its first part on, and each item's content
+  all. An upload reserves its whole declared size from its first part on (it evicts nothing then:
+  the least recently used assets make room for it once it is complete, so an upload that never
+  finishes costs no other asset), and unfinished uploads hold at most half of a session's quota
+  and half of the total, so a producer that trickles an upload cannot pin more. Each item's content
   (its payload and its whole fallback text) counts against its document's quota and the total.
   Assets and item contents are not output and do not count against the output budgets of spec
   §10.3. When a quota is full the least recently used assets go first, those of pinned or
@@ -425,8 +428,11 @@ events). Deleting a cell removes its items; a clear removes the output's items w
   then is not stored, and its item becomes an ERROR item ("over its quota"); an item whose
   content would exceed one keeps only the start of its fallback text, as an ERROR item. A kernel
   session has at most 16 uploads unfinished at a time, and an upload that receives nothing for
-  60 s is given up; an item naming such an asset becomes an ERROR item too. An upload goes on
-  across a daemon restart from the parts the daemon had acknowledged.
+  60 s is given up; an item naming such an asset becomes an ERROR item too. An asset the
+  daemon's store fails to keep (a failed write or flush) ends the same way: an item that names it
+  is an ERROR item, also one already added (replaced in place by a delta). An upload goes on
+  across a daemon restart from the parts the daemon had acknowledged; its 60 s count from its
+  host's reconnection.
 - `fetch_item(item)` answers `item_content`: the payload (for a kind the daemon knows, the
   canonical JSON it validated for that kind; empty for an error item) and the whole fallback
   text, together at most 1 MB, so one frame. Immutable: cache it by item ID. `NOT_FOUND` once

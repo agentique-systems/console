@@ -29,7 +29,11 @@
 //! * at most [`MAX_UNAUTHENTICATED`] connections may be presenting their token at a time, and at
 //!   most [`MAX_CONNECTIONS`] whose token was accepted (native or relayed) may be open; a further
 //!   one is answered busy (`console_crop::wire::Answer::Busy`) and closed, so that silent
-//!   connections never take the places of producers that hold the token;
+//!   connections never take the places of producers that hold the token. A connection that
+//!   finds every place among those still to present a token taken closes the ones that have
+//!   presented for [`CROWDED_AFTER`] (a producer sends its token at once) and waits briefly for
+//!   their places ([`serve_when_crowded`]), so that eight silent connections do not keep every
+//!   producer out for as long as they keep reconnecting;
 //! * a connection that sends nothing for [`IDLE_TIMEOUT`] (between parts, inside a message) is
 //!   closed;
 //! * reads are bounded: a JSON message of at most 1 MB, data frames of at most 768 KiB, an asset
@@ -60,7 +64,7 @@ use console_protocol::host::{CropAssetPart, CropItem, CropMessage};
 use console_session::CropTaken;
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 /// Most producer connections whose token was accepted, open at a time *(tunable)*: the
@@ -79,6 +83,14 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Longest pause after a refused token *(tunable)*.
 pub const MAX_REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+
+/// How long a connection may have been presenting its token before a new connection that finds
+/// every place taken closes it (a producer that holds the token presents it at once).
+const CROWDED_AFTER: Duration = Duration::from_secs(1);
+
+/// How long a connection that finds every place taken waits for the places it freed by closing
+/// the connections that were silent.
+const CROWDED_WAIT: Duration = Duration::from_millis(100);
 
 /// Connections being answered busy at a time; beyond them one is closed without an answer.
 const MAX_TURNED_AWAY: usize = 8;
@@ -203,6 +215,9 @@ pub struct Context {
     connections: Arc<Semaphore>,
     /// Places of connections still to present their token ([`MAX_UNAUTHENTICATED`]).
     unauthenticated: Arc<Semaphore>,
+    /// Told when a connection found every one of those places taken: those that have been
+    /// presenting for [`CROWDED_AFTER`] close.
+    crowded: Arc<Notify>,
 }
 
 /// The running endpoint. Dropping it closes the endpoint and every connection (the session
@@ -251,6 +266,7 @@ impl Endpoint {
             refusals: Arc::new(Mutex::new(Refusals::new())),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             unauthenticated: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED)),
+            crowded: Arc::new(Notify::new()),
         };
         let kept = context.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), StartError>>();
@@ -323,8 +339,9 @@ async fn serve(mut listener: Listener, context: Context, mut stop: oneshot::Rece
                         }
                         Err(_) => match Arc::clone(&turned_away).try_acquire_owned() {
                             Ok(slot) => {
+                                let context = context.clone();
                                 connections.spawn(async move {
-                                    turn_away(connection).await;
+                                    serve_when_crowded(connection, peer_pid, context).await;
                                     drop(slot);
                                 });
                             }
@@ -377,7 +394,36 @@ where
 {
     match Arc::clone(&context.unauthenticated).try_acquire_owned() {
         Ok(slot) => serve_native(stream, peer_pid, context, slot).await,
-        Err(_) => turn_away(stream).await,
+        Err(_) => serve_when_crowded(stream, peer_pid, context).await,
+    }
+}
+
+/// A connection that found every place among those still to present a token taken: the
+/// connections that have presented for [`CROWDED_AFTER`] without a token (a producer that holds
+/// one sends it at once) are closed, and this one waits up to [`CROWDED_WAIT`] for a place they
+/// free; otherwise it is answered busy. Silent connections so cannot keep real producers out.
+async fn serve_when_crowded<S>(stream: S, peer_pid: Option<u32>, context: Context)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    context.crowded.notify_waiters();
+    let freed =
+        tokio::time::timeout(CROWDED_WAIT, Arc::clone(&context.unauthenticated).acquire_owned())
+            .await;
+    match freed {
+        Ok(Ok(slot)) => serve_native(stream, peer_pid, context, slot).await,
+        _ => turn_away(stream).await,
+    }
+}
+
+/// Returns once a connection that began presenting its token at `started` has been told that
+/// others found no place, and has presented for [`CROWDED_AFTER`].
+async fn crowded_out(crowded: &Notify, started: Instant) {
+    loop {
+        crowded.notified().await;
+        if started.elapsed() >= CROWDED_AFTER {
+            return;
+        }
     }
 }
 
@@ -393,7 +439,15 @@ async fn serve_native<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let token = read_token_line(&mut stream).await;
+    let started = Instant::now();
+    let token = tokio::select! {
+        token = read_token_line(&mut stream) => token,
+        () = crowded_out(&context.crowded, started) => {
+            // Closed for room, not refused: no pause, the place is free at once.
+            tracing::debug!(?peer_pid, "a CROP connection that sent no token made room");
+            return;
+        }
+    };
     if token.as_deref().is_some_and(|token| context.token.matches(token)) {
         drop(slot);
         serve_submissions(stream, peer_pid, context).await;
@@ -747,6 +801,67 @@ mod tests {
         assert!(!a.matches(""));
         let variables = CropVariables { endpoint: "e".into(), token: a.0.clone() };
         assert!(!format!("{variables:?}").contains(&a.0), "Debug never shows the token");
+    }
+
+    /// ADR-115 item 3: connections that stay silent take all the places of those still to
+    /// present a token, but only until a producer arrives that finds them taken after they
+    /// have been silent for [`CROWDED_AFTER`]: they are closed, and it is served.
+    #[tokio::test]
+    async fn silent_connections_cannot_keep_producers_out() {
+        use console_crop::wire::token_line;
+        use tokio::io::duplex;
+
+        let token = Token::generate().unwrap();
+        let line = token_line(&token.0);
+        let (submissions, _loop) = mpsc::channel(1);
+        let context = Context {
+            token: Arc::new(token),
+            submissions,
+            refusals: Arc::new(Mutex::new(Refusals::new())),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            unauthenticated: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED)),
+            crowded: Arc::new(Notify::new()),
+        };
+        let mut silent = Vec::new();
+        for _ in 0..MAX_UNAUTHENTICATED {
+            let (client, server) = duplex(1024);
+            tokio::spawn(serve_connection(server, None, context.clone()));
+            silent.push(client);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // While they are young, a further connection is answered busy and none is closed.
+        let busy = frame(FrameKind::Json, &Answer::Busy.to_json());
+        let (mut ninth, server) = duplex(1024);
+        tokio::spawn(serve_connection(server, None, context.clone()));
+        let mut answer = vec![0u8; busy.len()];
+        let read = tokio::io::AsyncReadExt::read_exact(&mut ninth, &mut answer);
+        tokio::time::timeout(Duration::from_secs(5), read).await.unwrap().unwrap();
+        assert_eq!(answer, busy);
+
+        // Silent for over a second: a producer that finds the places taken closes them and is
+        // served, well before their own two seconds are over.
+        tokio::time::sleep(CROWDED_AFTER + Duration::from_millis(100)).await;
+        let started = Instant::now();
+        let (mut producer, server) = duplex(1024);
+        tokio::spawn(serve_connection(server, None, context.clone()));
+        tokio::io::AsyncWriteExt::write_all(&mut producer, &line).await.unwrap();
+        let ready = frame(FrameKind::Json, &Answer::Ready.to_json());
+        let mut answer = vec![0u8; ready.len()];
+        let read = tokio::io::AsyncReadExt::read_exact(&mut producer, &mut answer);
+        tokio::time::timeout(Duration::from_secs(5), read).await.unwrap().unwrap();
+        assert_eq!(answer, ready);
+        assert!(started.elapsed() < TOKEN_TIMEOUT / 2, "{:?}", started.elapsed());
+        // The silent ones were closed without an answer and without a pause.
+        for client in &mut silent {
+            let mut byte = [0u8; 1];
+            let read = tokio::io::AsyncReadExt::read(client, &mut byte);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), read).await.unwrap().unwrap(),
+                0
+            );
+        }
+        assert_eq!(context.unauthenticated.available_permits(), MAX_UNAUTHENTICATED);
     }
 
     #[test]

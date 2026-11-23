@@ -417,6 +417,34 @@ mod tests {
         assert!(shown.asset.is_none());
     }
 
+    /// Numbers in exponent form do not grow: what `console show` sends and what the daemon
+    /// stores (the same `console_crop::message::check`) are both as short as the file wrote them.
+    #[test]
+    fn numbers_in_exponent_form_are_as_short_on_the_wire_and_in_the_daemons_form() {
+        let rows = vec![r#"{"n":1e15,"m":2.5e-7}"#; 2000].join(",");
+        let file = format!("[{rows}]");
+        let (_dir, path) = temp_file("exponents.json", file.as_bytes());
+        let shown = prepare(&path, None).unwrap();
+        assert_eq!(shown.item.kind, KIND_TABLE);
+        let wire = String::from_utf8(shown.item.to_json()).unwrap();
+        let canonical = checks(&shown).unwrap();
+        for text in [&wire, &canonical] {
+            assert!(text.contains("1e15") && text.contains("2.5e-7"), "{}", &text[..200]);
+            assert!(!text.contains("1000000000000000"), "{}", &text[..200]);
+        }
+        // The payload the daemon stores is what the producer measured, and the message is that
+        // payload and a little more.
+        assert!(canonical.len() <= file.len(), "{} > {}", canonical.len(), file.len());
+        assert!(wire.len() < canonical.len() + 1_000, "{} vs {}", wire.len(), canonical.len());
+        // A second pass changes nothing: the daemon's form is a fixed point.
+        let again = ItemMessage {
+            payload: serde_json::from_str(&canonical).unwrap(),
+            ..shown.item.clone()
+        };
+        let second = Shown { item: again, asset: None };
+        assert_eq!(checks(&second).unwrap(), canonical);
+    }
+
     #[test]
     fn formats_come_from_the_option_the_name_or_the_bytes() {
         let (_dir, path) = temp_file("data", br#"[{"a": 1}, {"a": 2}]"#);

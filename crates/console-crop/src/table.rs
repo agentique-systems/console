@@ -42,10 +42,6 @@ pub const MAX_JSON_VALUES: usize = 2_000_000;
 /// more than its own size.
 pub const MAX_CELLS: usize = 1_000_000;
 
-/// Largest integer a number cell is written as without a fraction: every integer up to it is a
-/// double exactly.
-const EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
-
 /// A column's type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -103,15 +99,33 @@ impl Serialize for Cell {
     }
 }
 
-/// A number as JSON: a whole one without a fraction (`12`, not `12.0`), so that the canonical
-/// payload is never larger than the numbers a producer wrote.
-#[allow(clippy::cast_possible_truncation, reason = "whole and within the exact range")]
-fn serialize_number<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, S::Error> {
-    if value.fract() == 0.0 && value.abs() < EXACT_INTEGER {
-        serializer.serialize_i64(value as i64)
-    } else {
-        serializer.serialize_f64(value)
+/// A number as JSON: the shortest of its plain and its exponent form (`1e15`, not
+/// `1000000000000000`; `12`, not `12.0`), so that the canonical payload is never larger than the
+/// numbers a producer wrote, whatever form they wrote them in.
+pub(crate) fn serialize_number<S: Serializer>(
+    value: f64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if value.fract() == 0.0 && value.abs() < SMALL_WHOLE {
+        // The common case, whose plain form is the shortest, without an allocation.
+        #[allow(clippy::cast_possible_truncation, reason = "whole and below a thousand")]
+        return serializer.serialize_i64(value as i64);
     }
+    let raw = serde_json::value::RawValue::from_string(json_number_text(value))
+        .map_err(<S::Error as serde::ser::Error>::custom)?;
+    raw.serialize(serializer)
+}
+
+/// Whole numbers below this are plain in JSON (`999` is no longer than `9.99e2`).
+const SMALL_WHOLE: f64 = 1000.0;
+
+/// The text of a finite number in JSON: the shorter of its plain form and its exponent form
+/// (the plain one when they are as long), each the shortest digits that read back as the same
+/// double.
+fn json_number_text(value: f64) -> String {
+    let plain = value.to_string();
+    let exponent = format!("{value:e}");
+    if exponent.len() < plain.len() { exponent } else { plain }
 }
 
 impl Cell {
@@ -675,27 +689,52 @@ impl<'de> Visitor<'de> for JsonSeed<'_> {
         while let Some(item) = seq.next_element_seed(self)? {
             items.push(item);
         }
+        // A container is held as long as the document is: no unused room.
+        items.shrink_to_fit();
         Ok(Json::Array(items))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
         self.take()?;
         let mut entries: Vec<(String, Json)> = Vec::new();
-        let mut places: HashMap<String, usize> = HashMap::new();
+        // The places of the keys, kept only for an object of more than [`SCANNED_KEYS`] of
+        // them: a small object is searched, so that a document of millions of them holds no
+        // table per object.
+        let mut places: Option<HashMap<String, usize>> = None;
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value_seed(self)?;
             // A repeated key keeps its first place and its last value, as JSON readers do.
-            match places.get(&key).and_then(|place| entries.get_mut(*place)) {
+            let place = match &places {
+                Some(places) => places.get(&key).copied(),
+                None => entries.iter().position(|(held, _)| *held == key),
+            };
+            match place.and_then(|place| entries.get_mut(place)) {
                 Some(entry) => entry.1 = value,
                 None => {
-                    places.insert(key.clone(), entries.len());
+                    if let Some(places) = places.as_mut() {
+                        places.insert(key.clone(), entries.len());
+                    }
                     entries.push((key, value));
+                    if places.is_none() && entries.len() > SCANNED_KEYS {
+                        places = Some(
+                            entries
+                                .iter()
+                                .enumerate()
+                                .map(|(n, (key, _))| (key.clone(), n))
+                                .collect(),
+                        );
+                    }
                 }
             }
         }
+        entries.shrink_to_fit();
         Ok(Json::Object(entries))
     }
 }
+
+/// Most keys of an object that are found by searching them in order, before the object gets a
+/// table of their places.
+const SCANNED_KEYS: usize = 16;
 
 impl Serialize for Json {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -896,6 +935,44 @@ mod tests {
         assert_eq!(Table::from_payload(&value).unwrap().payload_json(), text);
     }
 
+    /// The canonical text of the one number cell `submitted` (JSON number text).
+    fn canonical_number(submitted: &str) -> String {
+        let text =
+            format!(r#"{{"columns":[{{"name":"n","type":"number"}}],"rows":[[{submitted}]]}}"#);
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let payload = Table::from_payload(&value).unwrap().payload_json();
+        let cell = payload.strip_prefix(r#"{"columns":[{"name":"n","type":"number"}],"rows":[["#);
+        cell.and_then(|cell| cell.strip_suffix("]]}")).unwrap().to_owned()
+    }
+
+    #[test]
+    fn numbers_in_exponent_form_do_not_grow() {
+        for (submitted, canonical) in [
+            ("1e15", "1e15"),
+            ("1E+15", "1e15"),
+            ("1e300", "1e300"),
+            ("1.5e300", "1.5e300"),
+            ("1e-7", "1e-7"),
+            ("-2e15", "-2e15"),
+            ("1e3", "1e3"),
+            ("1000", "1e3"),
+            ("100", "100"),
+            ("12.4", "12.4"),
+            ("0.25", "0.25"),
+            ("1e0", "1"),
+            ("123456789012345678", "123456789012345680"),
+        ] {
+            assert_eq!(canonical_number(submitted), canonical, "{submitted}");
+        }
+        // A table of 1e15s is not larger in its canonical form than as submitted.
+        let text = format!(
+            r#"{{"columns":[{{"name":"n","type":"number"}}],"rows":[{}]}}"#,
+            vec!["[1e15]"; 1000].join(",")
+        );
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(Table::from_payload(&value).unwrap().payload_json(), text);
+    }
+
     #[test]
     fn json_of_too_many_values_is_refused_and_objects_are_read_in_linear_time() {
         let many = format!("[{}]", vec!["[]"; MAX_JSON_VALUES].join(","));
@@ -1039,6 +1116,25 @@ mod tests {
                 prop_assert!(Table::from_payload(&payload).is_ok());
             }
             let _ = pretty_json(&text);
+        }
+
+        /// A number never takes more bytes in the canonical payload than the producer wrote,
+        /// and keeps its value.
+        #[test]
+        fn a_number_is_never_longer_canonical_than_submitted(
+            text in "-?[0-9]{1,18}(\\.[0-9]{1,17})?([eE][+-]?[0-9]{1,3})?"
+        ) {
+            let Some(value) = serde_json::from_str::<f64>(&text).ok().filter(|n| n.is_finite())
+            else {
+                return Ok(());
+            };
+            // A leading zero is no JSON.
+            prop_assume!(serde_json::from_str::<Value>(&text).is_ok());
+            let canonical = canonical_number(&text);
+            prop_assert!(canonical.len() <= text.len(), "{} -> {}", text, canonical);
+            prop_assert_eq!(serde_json::from_str::<f64>(&canonical).unwrap(), value);
+            // A second pass changes nothing.
+            prop_assert_eq!(canonical_number(&canonical), canonical);
         }
 
         #[test]
