@@ -49,6 +49,8 @@ public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIn
 public static extern bool MoveWindow(System.IntPtr hWnd, int x, int y, int width, int height, bool repaint);
 [DllImport("user32.dll")]
 public static extern bool ShowWindow(System.IntPtr hWnd, int command);
+[DllImport("user32.dll")]
+public static extern System.IntPtr GetForegroundWindow();
 '@
 
 $AE = [System.Windows.Automation.AutomationElement]
@@ -396,30 +398,102 @@ function DragOnto([string] $pane) {
   $to = (PaneById $pane).Rect
   $x0 = [int]($from.X + [Math]::Min($from.Width / 2, 40)); $y0 = [int]($from.Y + $from.Height / 2)
   $x1 = [int]($to.X + $to.Width / 2); $y1 = [int]($to.Y + $to.Height / 3)
-  Log "drag from ($x0, $y0) to ($x1, $y1)"
+  Log "drag from Explorer at ($x0, $y0) to ($x1, $y1)"
   [void][M314.Native]::SetCursorPos($x0, $y0)
   Start-Sleep -Milliseconds 200
   [M314.Native]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
-  for ($step = 1; $step -le 30; $step++) {
-    [void][M314.Native]::SetCursorPos([int]($x0 + ($x1 - $x0) * $step / 30), [int]($y0 + ($y1 - $y0) * $step / 30))
+  Start-Sleep -Milliseconds 100
+  for ($step = 1; $step -le 40; $step++) {
+    [void][M314.Native]::SetCursorPos([int]($x0 + ($x1 - $x0) * $step / 40), [int]($y0 + ($y1 - $y0) * $step / 40))
     [M314.Native]::mouse_event(0x0001, 0, 0, 0, [System.UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 40
+    Start-Sleep -Milliseconds 50
   }
-  Start-Sleep -Milliseconds 300
+  # Hover a little, as a hand does, so that the target answers a few times before the drop.
+  for ($wiggle = 0; $wiggle -lt 6; $wiggle++) {
+    [void][M314.Native]::SetCursorPos($x1 + ($wiggle % 2), $y1)
+    [M314.Native]::mouse_event(0x0001, 0, 0, 0, [System.UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 100
+  }
   [M314.Native]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
   Start-Sleep -Milliseconds 500
 }
 
-[void](FocusEditor $pwsh)
-Keys '^a{DEL}'
-DragOnto $pwsh
-$pwshText = WaitFor { $v = ValueOf (EditorIn $pwsh); if ($v) { $v } } 15
-Check 'Q' "a drop on PowerShell gives 'C:\src\app\file.txt'" ($pwshText -eq "'C:\src\app\file.txt'") "$pwshText"
-[void](FocusEditor $wsl)
-Keys '^a{DEL}'
-DragOnto $wsl
-$wslText = WaitFor { $v = ValueOf (EditorIn $wsl); if ($v) { $v } } 15
-Check 'Q' "a drop on WSL gives '/mnt/c/src/app/file.txt'" ($wslText -eq "'/mnt/c/src/app/file.txt'") "$wslText"
+# The same drop from a small window of this script: an OLE drag whose data is the file list
+# (CF_HDROP), what Explorer offers. `DoDragDrop` answers how the target took it, which tells a
+# target that refuses the drop from a source that synthetic input does not drive.
+function FormDragOnto([string] $pane) {
+  $path = Join-Path $root 'file.txt'
+  $to = (PaneById $pane).Rect
+  $x1 = [int]($to.X + $to.Width / 2); $y1 = [int]($to.Y + $to.Height / 3)
+  $form = New-Object System.Windows.Forms.Form
+  $form.Text = 'drag source'
+  $form.StartPosition = 'Manual'
+  $form.Location = New-Object System.Drawing.Point(20, 300)
+  $form.Size = New-Object System.Drawing.Size(220, 120)
+  $form.TopMost = $true
+  $label = New-Object System.Windows.Forms.Label
+  $label.Text = 'file.txt'
+  $label.Dock = 'Fill'
+  $form.Controls.Add($label)
+  $state = @{ Step = 0; X0 = 0; Y0 = 0; Effect = 'not started' }
+  $timer = New-Object System.Windows.Forms.Timer
+  $timer.Interval = 50
+  $timer.Add_Tick({
+    $state.Step += 1
+    if ($state.Step -le 30) {
+      [void][M314.Native]::SetCursorPos([int]($state.X0 + ($x1 - $state.X0) * $state.Step / 30), [int]($state.Y0 + ($y1 - $state.Y0) * $state.Step / 30))
+      [M314.Native]::mouse_event(0x0001, 0, 0, 0, [System.UIntPtr]::Zero)
+    } elseif ($state.Step -le 36) {
+      [void][M314.Native]::SetCursorPos($x1 + ($state.Step % 2), $y1)
+      [M314.Native]::mouse_event(0x0001, 0, 0, 0, [System.UIntPtr]::Zero)
+    } elseif ($state.Step -eq 37) {
+      [M314.Native]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+    } elseif ($state.Step -ge 60) {
+      $timer.Stop()
+      $form.Close()
+    }
+  })
+  $label.Add_MouseDown({
+    $data = New-Object System.Windows.Forms.DataObject
+    $files = New-Object System.Collections.Specialized.StringCollection
+    [void]$files.Add($path)
+    $data.SetFileDropList($files)
+    $timer.Start()
+    $state.Effect = [string]$label.DoDragDrop($data, [System.Windows.Forms.DragDropEffects]::Copy)
+  })
+  $form.Add_Shown({
+    $at = $label.PointToScreen((New-Object System.Drawing.Point(40, 30)))
+    $state.X0 = $at.X; $state.Y0 = $at.Y
+    [void][M314.Native]::SetCursorPos($at.X, $at.Y)
+    Start-Sleep -Milliseconds 200
+    [M314.Native]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+  })
+  Log "drag from this script's window to ($x1, $y1)"
+  [void]$form.ShowDialog()
+  $timer.Dispose(); $form.Dispose()
+  Log "the drag from this script's window ended: $($state.Effect)"
+  Start-Sleep -Milliseconds 500
+}
+
+# A drop on `$pane`: from Explorer, and when nothing arrives from this script's own window.
+function DropOn([string] $pane) {
+  [void](FocusEditor $pane)
+  Keys '^a{DEL}'
+  DragOnto $pane
+  $text = WaitFor { $v = ValueOf (EditorIn $pane); if ($v) { $v } } 10
+  if ($text) { return "Explorer: $text" }
+  Log 'nothing arrived from Explorer'
+  [void](FocusEditor $pane)
+  FormDragOnto $pane
+  $text = WaitFor { $v = ValueOf (EditorIn $pane); if ($v) { $v } } 10
+  if ($text) { return "this script's window: $text" }
+  return ''
+}
+
+$pwshText = DropOn $pwsh
+Check 'Q' "a drop on PowerShell gives 'C:\src\app\file.txt'" ($pwshText -match ": 'C:\\src\\app\\file\.txt'$") "$pwshText"
+$wslText = DropOn $wsl
+Check 'Q' "a drop on WSL gives '/mnt/c/src/app/file.txt'" ($wslText -match ": '/mnt/c/src/app/file\.txt'$") "$wslText"
 Shot 'q-1-drop'
 [void](FocusEditor $wsl)
 Keys '^a{DEL}'
@@ -432,7 +506,13 @@ $linkOutput = if ($linkRun) { OutputElement $wsl $linkRun.Cell }
 $before = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
 if ($linkOutput) {
   $r = $linkOutput.Current.BoundingRectangle
+  # The window takes the keyboard first (a click on its status bar): it reads Ctrl from its own
+  # keyboard state when the click arrives.
   Front
+  $bar = ById 'console.status-bar'
+  if ($bar) { ClickCenter $bar }
+  $foreground = [M314.Native]::GetForegroundWindow()
+  Log "the foreground window is the window: $($foreground -eq [System.IntPtr]$script:win.Current.NativeWindowHandle)"
   $x = [int]($r.X + 30); $y = [int]($r.Y + 8)
   Log "Ctrl+click at ($x, $y) on the output at $r"
   [M314.Native]::keybd_event(0x11, 0, 0, [System.UIntPtr]::Zero)
