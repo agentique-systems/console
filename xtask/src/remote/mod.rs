@@ -229,7 +229,7 @@ pub struct Ctx {
 
 /// The git checkout that contains the current directory, so that a copy of this binary run from
 /// any worktree sends that worktree's `HEAD`; `None` outside a checkout.
-fn checkout_root() -> Option<PathBuf> {
+pub(crate) fn checkout_root() -> Option<PathBuf> {
     let out =
         std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).output().ok()?;
     if !out.status.success() {
