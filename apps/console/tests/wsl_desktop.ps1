@@ -47,6 +47,8 @@ public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, S
 public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
 [DllImport("user32.dll")]
 public static extern bool MoveWindow(System.IntPtr hWnd, int x, int y, int width, int height, bool repaint);
+[DllImport("user32.dll")]
+public static extern bool ShowWindow(System.IntPtr hWnd, int command);
 '@
 
 $AE = [System.Windows.Automation.AutomationElement]
@@ -359,7 +361,8 @@ Check 'Q' 'the WSL kernel restarts' ($null -ne $again) "$((PaneById $wsl).Header
 $root = 'C:\src\app'
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 [IO.File]::WriteAllText((Join-Path $root 'file.txt'), "dropped`n")
-# Explorer on the left third of the screen, the window on the rest.
+# Explorer on the left of the screen, the window on the rest, side by side: both are restored
+# first (a maximized window ignores a move; Explorer opens maximized on a small desktop).
 $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 Start-Process -FilePath explorer.exe -ArgumentList $root
 $explorer = WaitFor {
@@ -369,10 +372,16 @@ $explorer = WaitFor {
 } 30
 Check 'Q' 'Explorer shows the root' ($null -ne $explorer)
 if ($null -ne $explorer) {
-  $third = [int]($screen.Width / 3)
-  [void][M314.Native]::MoveWindow([System.IntPtr]$explorer.Current.NativeWindowHandle, $screen.X, $screen.Y, $third, $screen.Height, $true)
-  [void][M314.Native]::MoveWindow([System.IntPtr]$script:win.Current.NativeWindowHandle, $screen.X + $third, $screen.Y, $screen.Width - $third, $screen.Height, $true)
+  $left = [int]($screen.Width * 2 / 5)
+  $explorerHandle = [System.IntPtr]$explorer.Current.NativeWindowHandle
+  $consoleHandle = [System.IntPtr]$script:win.Current.NativeWindowHandle
+  [void][M314.Native]::ShowWindow($explorerHandle, 9)
+  [void][M314.Native]::ShowWindow($consoleHandle, 9)
+  Start-Sleep -Milliseconds 500
+  [void][M314.Native]::MoveWindow($explorerHandle, $screen.X, $screen.Y, $left, $screen.Height, $true)
+  [void][M314.Native]::MoveWindow($consoleHandle, $screen.X + $left, $screen.Y, $screen.Width - $left, $screen.Height, $true)
   Start-Sleep -Seconds 1
+  Log "screen $($screen.Width)x$($screen.Height); Explorer at $($explorer.Current.BoundingRectangle); the window at $($script:win.Current.BoundingRectangle)"
 }
 # Explorer shows "file" when it hides known extensions (its default), "file.txt" otherwise.
 $listItem = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
@@ -387,6 +396,7 @@ function DragOnto([string] $pane) {
   $to = (PaneById $pane).Rect
   $x0 = [int]($from.X + [Math]::Min($from.Width / 2, 40)); $y0 = [int]($from.Y + $from.Height / 2)
   $x1 = [int]($to.X + $to.Width / 2); $y1 = [int]($to.Y + $to.Height / 3)
+  Log "drag from ($x0, $y0) to ($x1, $y1)"
   [void][M314.Native]::SetCursorPos($x0, $y0)
   Start-Sleep -Milliseconds 200
   [M314.Native]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
@@ -419,20 +429,24 @@ Keys '^a{DEL}'
 # Ctrl+click on a file:// link printed in the WSL notebook.
 $linkRun = RunIn $wsl 'echo hello > ~/notes.txt; echo file://$HOME/notes.txt'
 $linkOutput = if ($linkRun) { OutputElement $wsl $linkRun.Cell }
-$before = @(Get-Process -Name notepad -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$before = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
 if ($linkOutput) {
   $r = $linkOutput.Current.BoundingRectangle
   Front
+  $x = [int]($r.X + 30); $y = [int]($r.Y + 8)
+  Log "Ctrl+click at ($x, $y) on the output at $r"
   [M314.Native]::keybd_event(0x11, 0, 0, [System.UIntPtr]::Zero)
-  ClickAt ([int]($r.X + 30)) ([int]($r.Y + 8))
+  Start-Sleep -Milliseconds 200
+  ClickAt $x $y
   [M314.Native]::keybd_event(0x11, 0, 2, [System.UIntPtr]::Zero)
 }
+# Whatever opens the file (Notepad, for `.txt` on the builders) names it on its command line.
 $opened = WaitFor {
-  Get-CimInstance Win32_Process -Filter "Name='notepad.exe'" -ErrorAction SilentlyContinue |
+  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
     Where-Object { $before -notcontains $_.ProcessId -and $_.CommandLine -match '\\\\wsl(\.localhost|\$)\\' } |
     Select-Object -First 1
 } 20
-$how = if ($opened) { $opened.CommandLine } else { 'no new Notepad' }
+$how = if ($opened) { "$($opened.Name): $($opened.CommandLine)" } else { 'nothing opened it' }
 Check 'Q' 'Ctrl+click opens the file at its \\wsl.localhost\ location' ($null -ne $opened -and $how -match [regex]::Escape("\\wsl.localhost\$Distro\")) $how
 Shot 'q-2-link'
 Finish 0

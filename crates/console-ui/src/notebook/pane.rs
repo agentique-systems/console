@@ -1731,6 +1731,7 @@ impl NotebookPane {
     /// its shell, go into the input editor, or into the live cell while it has the keyboard; a
     /// WSL2 kernel's are translated inside its distribution first (`super::drop`).
     fn on_file_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::info!(files = paths.paths().len(), "files dropped on a pane");
         let notice = |cx: &mut Context<Self>, text: String| cx.emit(PaneEvent::Notice(text));
         let Some(kernel) = self.model.kernel().cloned() else {
             notice(cx, "No kernel takes the dropped files.".to_owned());
@@ -1801,7 +1802,9 @@ impl NotebookPane {
     /// link is resolved inside its distribution first and opens at its `\\wsl.localhost\…`
     /// location; any other opens as an output link does.
     fn click_link(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
-        match links::link_click(target, &self.model.exec_env()) {
+        let click = links::link_click(target, &self.model.exec_env());
+        tracing::info!(resolve = matches!(click, LinkClick::Resolve(_)), "an output link clicked");
+        match click {
             LinkClick::Open(target) => self.open_output_link(&target, window, cx),
             LinkClick::Resolve(uri) => {
                 let Some(kernel) = self.model.kernel().map(|info| info.id) else { return };
@@ -1824,10 +1827,12 @@ impl NotebookPane {
             return;
         }
         self.resolving = None;
+        tracing::info!(resolved = result.is_ok(), "a link resolution answered");
         match result {
             Ok(ResolvedLink { host_path: EnvPath::Host(path), .. }) => cx.open_with_system(&path),
             Ok(_) => {}
             Err(why) => {
+                tracing::info!(why = why.as_str(), "the link does not open");
                 let why = display_line(&why, 160);
                 cx.emit(PaneEvent::Notice(format!("The link does not open: {why}")));
             }
@@ -4410,7 +4415,10 @@ impl Painter<'_> {
             if !event.modifiers.secondary(cx) {
                 return;
             }
-            let Some(at) = bounds.get() else { return };
+            let Some(at) = bounds.get() else {
+                tracing::info!("a Ctrl+click on output not painted yet");
+                return;
+            };
             let x = f32::from(event.position.x - at.origin.x);
             let y = f32::from(event.position.y - at.origin.y);
             if x < 0.0 || y < 0.0 || row_px <= 0.0 || cell_px <= 0.0 {
@@ -4418,8 +4426,14 @@ impl Painter<'_> {
             }
             // Whole rows and cells: the pixel offsets are small and non-negative here.
             let (row, col) = ((y / row_px) as usize, (x / cell_px) as u32);
-            let Some(Some((line, span))) = texts.get(row) else { return };
-            let Some(target) = links::link_at(line, span, col) else { return };
+            let Some(Some((line, span))) = texts.get(row) else {
+                tracing::info!(row, col, "a Ctrl+click on output beyond its rows");
+                return;
+            };
+            let Some(target) = links::link_at(line, span, col) else {
+                tracing::info!(row, col, "a Ctrl+click on output without a link there");
+                return;
+            };
             cx.stop_propagation();
             this.update(cx, |pane, cx| pane.click_link(target, window, cx)).ok();
         };

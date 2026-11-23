@@ -622,6 +622,10 @@ fn act(
                         let answers = senders.answers.clone();
                         tokio::task::spawn_blocking(move || {
                             let answer = translator.translate(&query);
+                            tracing::info!(
+                                outcome = outcome(&answer.resolution),
+                                "a path question answered through the agent"
+                            );
                             let _ = answers.send(PathReply::Path(epoch, answer));
                         });
                     }
@@ -638,6 +642,10 @@ fn act(
                         let answers = senders.answers.clone();
                         tokio::task::spawn_blocking(move || {
                             let answer = translator.resolve(&query);
+                            tracing::info!(
+                                outcome = outcome(&answer.resolution),
+                                "a link question answered through the agent"
+                            );
                             let _ = answers.send(PathReply::Link(epoch, answer));
                         });
                     }
@@ -649,6 +657,16 @@ fn act(
                 }
             }
         }
+    }
+}
+
+/// How a path or link question was answered, for the log (never the path itself: it is terminal
+/// output or the user's file names).
+fn outcome<T>(resolution: &Resolution<T>) -> &'static str {
+    match resolution {
+        Resolution::Found(_) => "found",
+        Resolution::None => "no form there",
+        Resolution::Unavailable => "unavailable",
     }
 }
 
