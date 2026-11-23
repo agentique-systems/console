@@ -6,7 +6,9 @@
 //!
 //! For each notebook: the wheel up from its end (200 notches, one every 25 ms), "Go to the start
 //! of the notebook" (distant history: the time until its first cell's output shows), the wheel
-//! down from its start, and the screen probe: one notch, and the time until the pane's pixels
+//! down from its start, and the screen probe: a flick of three notches 10 ms apart (GPUI takes
+//! the wheel from XInput 2's scroll valuators, whose first change after a pause can set its
+//! reference without scrolling), and the time until the pane's pixels
 //! change. M-06's targets (p95 ≤ 16.7 ms, no frame over 50 ms) and "flat from 1,000 to 10,000
 //! cells" are reported on the frames inside each part, not checked: on a desktop builder the
 //! frame is CPU time beside a software rasterizer (indicative, decision 12).
@@ -29,7 +31,7 @@ const LINES_PER_CELL: u64 = 100;
 /// Wheel notches of each scroll, and the pause between them.
 const NOTCHES: u32 = 200;
 const NOTCH_EVERY_MS: u32 = 25;
-/// Screen-probe samples of one notch each.
+/// Screen-probe samples of one flick each.
 const PROBES: usize = 20;
 
 /// Runs the scale scenario; returns the failed checks.
@@ -133,7 +135,7 @@ pub(crate) fn run(d: &mut Driver) -> usize {
 
         let probe = probe_scroll(&x, cx, cy, &d.desktop);
         d.log(format!(
-            "{name}: screen probe, one notch to the pane's pixels changing: {}; {} lost",
+            "{name}: screen probe, a flick of the wheel to the pane's pixels changing: {}; {} lost",
             frames::spread(&probe.0),
             probe.1
         ));
@@ -195,7 +197,8 @@ fn palette_command(d: &Driver, query: &str) -> bool {
     wait_until(10, || d.by_id("console.palette").is_none())
 }
 
-/// One wheel notch down at a time over the pane at (`x`, `y`), and the time until a box of
+/// A flick of the wheel down (three notches) at a time over the pane at (`x`, `y`), and the time
+/// until a box of
 /// the pane around that point shows other pixels (at most 2 s each); returns the times and the
 /// notches whose change did not show.
 fn probe_scroll(x: &X11, cx: i32, cy: i32, desktop: &super::desktop::Desktop) -> (Vec<f64>, usize) {
@@ -206,7 +209,7 @@ fn probe_scroll(x: &X11, cx: i32, cy: i32, desktop: &super::desktop::Desktop) ->
     for _ in 0..PROBES {
         let Ok(before) = x.grab(bx, by, w, h) else { continue };
         let started = Instant::now();
-        desktop.wheel_here(true);
+        desktop.wheel_burst(cx, cy, true, 3, 10);
         let mut seen = None;
         while started.elapsed() < Duration::from_secs(2) {
             if x.grab(bx, by, w, h).is_ok_and(|now| differing(&now, &before) > 0) {
