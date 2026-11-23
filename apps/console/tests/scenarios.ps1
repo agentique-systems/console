@@ -516,7 +516,10 @@ function ScenarioI {
   Check 'I' 'the window says where it stopped' ($null -ne $toast) "$toast"
   Shot 'i-3-stopped'
 
-  # Exported (by the CLI in the runbook's own kernel), it holds the same three blocks.
+  # Exported (by the CLI in the runbook's own kernel), it holds the same three blocks. The
+  # keyboard is on the cell where the batch stopped: back to the input editor.
+  $editor = ById 'console.input-editor'
+  if ($editor) { ClickCenter $editor }
   $exported = Join-Path $work 'exported.md'
   $export = RunCommand ("& '" + $Exe + "' --channel " + $Channel + " runbook export Deploy '" + $exported + "'") 90
   $text = if (Test-Path -LiteralPath $exported) { [IO.File]::ReadAllText($exported) } else { '' }
