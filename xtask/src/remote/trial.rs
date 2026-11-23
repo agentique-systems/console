@@ -600,7 +600,9 @@ pub fn verify(dir: &Path, entries: &[Entry], allowed: &Allowed) -> anyhow::Resul
         bail!("the files do not match the list: missing {missing:?}, not listed {extra:?}");
     }
     for entry in entries {
-        let pinned = if package::PROGRAMS.contains(&entry.path.as_str()) {
+        let built = package::PROGRAMS.contains(&entry.path.as_str())
+            || package::WSL_FILES.iter().any(|f| f.replace('\\', "/") == entry.path);
+        let pinned = if built {
             None
         } else if let Some((_, sha)) = allowed.conpty.iter().find(|(path, _)| *path == entry.path) {
             Some(sha)
@@ -627,6 +629,7 @@ pub fn verify(dir: &Path, entries: &[Entry], allowed: &Allowed) -> anyhow::Resul
     let required = package::PROGRAMS
         .iter()
         .map(|p| p.to_string())
+        .chain(package::WSL_FILES.iter().map(|f| f.replace('\\', "/")))
         .chain(allowed.conpty.iter().map(|(path, _)| path.clone()));
     for path in required {
         if !entries.iter().any(|e| e.path == path) {
@@ -982,6 +985,9 @@ mod tests {
         let conpty = package::conpty_dir().replace('\\', "/");
         let mut files: Vec<(String, Vec<u8>)> =
             package::PROGRAMS.iter().map(|p| (p.to_string(), p.as_bytes().to_vec())).collect();
+        for wsl in package::WSL_FILES {
+            files.push((wsl.replace('\\', "/"), b"elf".to_vec()));
+        }
         files.push((format!("{conpty}/conpty.dll"), b"dll".to_vec()));
         files.push((format!("{conpty}/OpenConsole.exe"), b"host".to_vec()));
         files.push(("vcruntime140.dll".to_string(), b"runtime".to_vec()));

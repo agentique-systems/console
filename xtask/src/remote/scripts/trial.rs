@@ -26,6 +26,33 @@ use super::*;
 pub const PROGRAMS: [&str; 4] =
     ["console.exe", "console-gui.exe", "consoled.exe", "console-host.exe"];
 
+/// The WSL2 agent and the Linux command line a trial build ships (ADR-116): built for
+/// `x86_64-unknown-linux-musl` by `xtask wsl-agent`, beside the programs where the session host
+/// looks for what it installs (`wsl-agent\<arch>\`). Without them a WSL2 notebook runs in the
+/// fallback mode.
+pub const WSL_FILES: [&str; 2] =
+    [r"wsl-agent\x86_64\console-wsl-agent", r"wsl-agent\x86_64\console"];
+
+/// The cargo command that builds [`WSL_FILES`] (`--out` is added in the job: the release
+/// directory).
+pub fn wsl_args() -> Vec<String> {
+    [
+        "run",
+        "--release",
+        "--locked",
+        "-p",
+        "xtask",
+        "--",
+        "wsl-agent",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-musl",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
 /// The name of the package's list of SHA-256 values on the developer's PC (`<sha256>  <path>`
 /// per line, as `sha256sum` writes it, paths with `/`).
 pub const MANIFEST: &str = "SHA256SUMS";
@@ -166,6 +193,8 @@ pub fn job(job: &TrialJob<'_>) -> String {
         ("DEV_CACHE", ps_quote(WINDOWS_DEV_CACHE)),
         ("BUILD_ARGS", ps_array(&build_args())),
         ("PROGRAMS", ps_array(&programs)),
+        ("WSL_ARGS", ps_array(&wsl_args())),
+        ("WSL_FILES", ps_array(&WSL_FILES.iter().map(|f| f.to_string()).collect::<Vec<_>>())),
         ("CONPTY_DIR", ps_quote(&conpty_dir())),
         ("CONPTY_FILES", ps_array(&[pin::DLL_NAME.to_string(), pin::HOST_NAME.to_string()])),
         ("WINDOWS_DLLS", ps_array(&windows)),
@@ -269,6 +298,13 @@ try {
   $release = Join-Path $env:CARGO_TARGET_DIR 'release'
   $programs = @PROGRAMS@
   foreach ($program in $programs) { Add-PackageFile (Join-Path $release $program) $program }
+  # The WSL2 agent and the Linux command line, beside the programs (ADR-116).
+  $wslArgs = @WSL_ARGS@ + @('--out', $release)
+  $log.WriteLine("== cargo $($wslArgs -join ' ')")
+  $code = Invoke-Logged $cargo $wslArgs
+  if ($code -ne 0) { throw "the WSL2 agent build exited with $code" }
+  $code = 1
+  foreach ($file in @WSL_FILES@) { Add-PackageFile (Join-Path $release $file) $file }
   # The pinned ConPTY pair, where the release programs look for it: beside them.
   $conpty = @CONPTY_DIR@
   foreach ($name in @CONPTY_FILES@) { Add-PackageFile (Join-Path (Join-Path $env:CONSOLE_DEV_CACHE $conpty) $name) (Join-Path $conpty $name) }
@@ -390,6 +426,14 @@ mod tests {
         let script = rendered();
         assert!(script.contains(
             "$programs = @('console.exe', 'console-gui.exe', 'consoled.exe', 'console-host.exe')"
+        ));
+        // The WSL2 agent and the Linux command line, built by `xtask wsl-agent` into the
+        // release directory and packaged beside the programs.
+        assert!(script.contains(
+            "$wslArgs = @('run', '--release', '--locked', '-p', 'xtask', '--', 'wsl-agent', '--release', '--target', 'x86_64-unknown-linux-musl') + @('--out', $release)"
+        ));
+        assert!(script.contains(
+            r"foreach ($file in @('wsl-agent\x86_64\console-wsl-agent', 'wsl-agent\x86_64\console')) { Add-PackageFile (Join-Path $release $file) $file }"
         ));
         assert_eq!(conpty_dir(), format!(r"conpty\{}\x64", pin::VERSION));
         // Beside the programs, where the release build looks (console_pty::pin::dir_under).
