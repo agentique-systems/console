@@ -570,8 +570,14 @@ without that explicit choice.
   daemon and starts one must start the newest daemon build installed for its channel (builds
   ordered by (installed, name)), never its own build's when a newer one is installed, so a client
   of the old build cannot bring the old daemon back during a hand-over: whoever starts first, the
-  newer build runs, and the channel's lock keeps it to one (ADR-115 "Hand-over"). Not
-  implemented yet: `console-client` starts its own build's daemon.
+  newer build runs, and the channel's lock keeps it to one (ADR-115 "Hand-over").
+  `console-client` does so (`start::newest_daemon_program`): a client that runs from a build
+  directory starts the daemon of the newest build of its channel in the same install root,
+  provided the root is the user's own (`builds::is_trusted_root`: on Linux and macOS owned by
+  the user and writable by no one else; on Windows the per-user root under `%LOCALAPPDATA%`,
+  which only the user, SYSTEM, and the Administrators may write, each of whom could already
+  replace the client's own build). A client outside a build directory (a cargo target
+  directory) starts the daemon beside it.
 
 **Paste.** A paste larger than one frame is sent as several `paste` parts in order, the first
 with `first`, the last with `last` (a paste that fits is one part with both). The daemon keeps

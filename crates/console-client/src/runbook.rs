@@ -89,30 +89,54 @@ pub enum RunbookError {
     TooManyCells,
 }
 
-/// One part of a runbook, in file order.
+/// A part of the runbook's text, as byte offsets. A runbook is at most [`MAX_RUNBOOK_BYTES`], so
+/// they fit in 32 bits: a file of many small blocks stays a small multiple of its size in
+/// memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    /// The bytes `start..end` of a runbook's text.
+    fn new(start: usize, end: usize) -> Self {
+        debug_assert!(start <= end && end <= MAX_RUNBOOK_BYTES, "{start}..{end}");
+        Self { start: start as u32, end: end as u32 }
+    }
+
+    /// Its text in `text`.
+    fn of(self, text: &str) -> &str {
+        &text[self.start as usize..self.end as usize]
+    }
+}
+
+/// One part of a runbook, in file order: whole lines of its text, without the last one's end.
+/// Every line belongs to exactly one block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Block {
     /// Lines of prose (headings, text, lists, HTML), as written.
-    Prose(Vec<String>),
+    Prose(Span),
     /// [`CELL_BREAK`]: the Markdown cells on either side stay apart.
     Break,
     /// A fenced code block.
     Fence {
-        /// The first word of its info string, in lower case; `None` without one.
-        language: Option<String>,
-        /// Its content: the lines between the fences, joined by `\n`.
-        text: String,
         /// The block as written, fences included.
-        source: Vec<String>,
+        source: Span,
+        /// Its content: the lines between the fences, still indented.
+        content: Span,
+        /// The opening fence's indentation, which the content loses.
+        indent: u32,
     },
     /// An export's output block ([`OUTPUT_OPEN`] … [`OUTPUT_CLOSE`]) right after a fenced
     /// block, as written.
-    Output(Vec<String>),
+    Output(Span),
 }
 
-/// A parsed runbook (see [`parse`]).
+/// A parsed runbook (see [`parse`]): its text, with `\n` line ends, and where its blocks are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Runbook {
+    text: String,
     blocks: Vec<Block>,
 }
 
@@ -206,40 +230,57 @@ fn is_blank(line: &str) -> bool {
     line.trim().is_empty()
 }
 
-/// The end of the fenced block that opens at `lines[start]`: the index of its closing line,
-/// and whether there is one (an unclosed block runs to the last line).
-fn fence_end(lines: &[&str], start: usize, fence: Fence) -> (usize, bool) {
-    for (offset, line) in lines[start + 1..].iter().enumerate() {
-        if closes(line, fence) {
-            return (start + 1 + offset, true);
-        }
-    }
-    (lines.len() - 1, false)
+/// The line of `text` that starts at `at`, and where the next one starts (`text.len() + 1`
+/// after the last line); `None` past the last line. So `text`, without its last line end, has
+/// as many lines as `text.split('\n')` gives: an empty text has one, empty.
+fn line_at(text: &str, at: usize) -> Option<(&str, usize)> {
+    let rest = text.get(at..)?;
+    Some(match rest.find('\n') {
+        Some(end) => (&rest[..end], at + end + 1),
+        None => (rest, text.len() + 1),
+    })
 }
 
-/// The output block of an export that starts after line `after`, if one does: the index of
-/// its last line ([`OUTPUT_CLOSE`]). Blank lines, [`OUTPUT_OPEN`], blank lines, one closed
-/// fenced block, blank lines, [`OUTPUT_CLOSE`]; anything else is no output block.
-fn output_end(lines: &[&str], after: usize) -> Option<usize> {
-    let mut at = after + 1;
-    let skip_blank = |mut at: usize| {
-        while at < lines.len() && is_blank(lines[at]) {
-            at += 1;
+/// The closing line of the fenced block whose content starts at `at`: where it starts, where
+/// it ends, and where the line after it starts; `None` when the block is never closed (it runs
+/// to the end of the text).
+fn fence_end(text: &str, mut at: usize, fence: Fence) -> Option<(usize, usize, usize)> {
+    while let Some((line, next)) = line_at(text, at) {
+        if closes(line, fence) {
+            return Some((at, at + line.len(), next));
         }
-        at
-    };
-    at = skip_blank(at);
-    if lines.get(at)?.trim() != OUTPUT_OPEN {
+        at = next;
+    }
+    None
+}
+
+/// The first line from `at` on that is not blank.
+fn skip_blank(text: &str, mut at: usize) -> usize {
+    loop {
+        match line_at(text, at) {
+            Some((line, next)) if is_blank(line) => at = next,
+            _ => return at,
+        }
+    }
+}
+
+/// The output block of an export that starts at `at`, right after a closed fenced block, if
+/// one does: where its last line ([`OUTPUT_CLOSE`]) ends, and where the line after it starts.
+/// Blank lines, [`OUTPUT_OPEN`], blank lines, one closed fenced block, blank lines,
+/// [`OUTPUT_CLOSE`]; anything else is no output block.
+fn output_end(text: &str, at: usize) -> Option<(usize, usize)> {
+    let at = skip_blank(text, at);
+    let (line, next) = line_at(text, at)?;
+    if line.trim() != OUTPUT_OPEN {
         return None;
     }
-    at = skip_blank(at + 1);
-    let (fence, _) = fence_open(lines.get(at)?)?;
-    let (end, closed) = fence_end(lines, at, fence);
-    if !closed {
-        return None;
-    }
-    at = skip_blank(end + 1);
-    (lines.get(at)?.trim() == OUTPUT_CLOSE).then_some(at)
+    let at = skip_blank(text, next);
+    let (line, next) = line_at(text, at)?;
+    let (fence, _) = fence_open(line)?;
+    let (_, _, after) = fence_end(text, next, fence)?;
+    let at = skip_blank(text, after);
+    let (line, next) = line_at(text, at)?;
+    (line.trim() == OUTPUT_CLOSE).then_some((at + line.len(), next))
 }
 
 /// Parses a runbook file (see the module documentation). Only size and NUL are refused here;
@@ -257,7 +298,8 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Runbook, RunbookError> {
 }
 
 /// Parses a runbook's text (see [`parse_bytes`]). Line ends may be `\n` or `\r\n`; a leading
-/// byte-order mark is ignored.
+/// byte-order mark is ignored. One pass over the lines; the runbook keeps one copy of the
+/// text and the offsets of its blocks, so its size stays a small multiple of the file's.
 ///
 /// # Errors
 ///
@@ -269,53 +311,69 @@ pub fn parse(text: &str) -> Result<Runbook, RunbookError> {
     if text.contains('\0') {
         return Err(RunbookError::Nul);
     }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");
-    let text = text.strip_suffix('\n').unwrap_or(&text);
-    let lines: Vec<&str> = text.split('\n').collect();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut text = if text.contains('\r') { text.replace("\r\n", "\n") } else { text.to_owned() };
+    if text.ends_with('\n') {
+        text.pop();
+    }
     let mut blocks = Vec::new();
-    let mut prose: Vec<String> = Vec::new();
+    // The prose lines read since the last block: where they start and end.
+    let mut prose: Option<(usize, usize)> = None;
+    let end_prose = |prose: &mut Option<(usize, usize)>, blocks: &mut Vec<Block>| {
+        if let Some((start, end)) = prose.take() {
+            blocks.push(Block::Prose(Span::new(start, end)));
+        }
+    };
     let mut at = 0;
-    while at < lines.len() {
-        let line = lines[at];
+    while let Some((line, next)) = line_at(&text, at) {
         if line.trim() == CELL_BREAK {
-            if !prose.is_empty() {
-                blocks.push(Block::Prose(std::mem::take(&mut prose)));
-            }
+            end_prose(&mut prose, &mut blocks);
             blocks.push(Block::Break);
-            at += 1;
+            at = next;
             continue;
         }
-        let Some((fence, info)) = fence_open(line) else {
-            prose.push(line.to_owned());
-            at += 1;
+        let Some((fence, _)) = fence_open(line) else {
+            prose = Some((prose.map_or(at, |(start, _)| start), at + line.len()));
+            at = next;
             continue;
         };
-        if !prose.is_empty() {
-            blocks.push(Block::Prose(std::mem::take(&mut prose)));
-        }
-        let (end, closed) = fence_end(&lines, at, fence);
-        let content_end = if closed { end } else { end + 1 };
-        let content: Vec<&str> = lines[at + 1..content_end]
-            .iter()
-            .map(|line| strip_indent(line, fence.indent))
-            .collect();
-        blocks.push(Block::Fence {
-            language: language_of(info),
-            text: content.join("\n"),
-            source: lines[at..=end].iter().map(|line| (*line).to_owned()).collect(),
-        });
-        at = end + 1;
-        if closed && let Some(output) = output_end(&lines, end) {
-            blocks.push(Block::Output(
-                lines[at..=output].iter().map(|line| (*line).to_owned()).collect(),
-            ));
-            at = output + 1;
+        end_prose(&mut prose, &mut blocks);
+        let first = next.min(text.len());
+        let indent = fence.indent as u32;
+        let Some((close, close_end, after)) = fence_end(&text, next, fence) else {
+            // Never closed: the block runs to the end of the text.
+            let content = Span::new(first, text.len());
+            blocks.push(Block::Fence { source: Span::new(at, text.len()), content, indent });
+            break;
+        };
+        // The lines between the fences, without the line end before the closing one.
+        let content = Span::new(first, close.saturating_sub(1).max(first));
+        blocks.push(Block::Fence { source: Span::new(at, close_end), content, indent });
+        at = after;
+        if let Some((end, next)) = output_end(&text, at) {
+            blocks.push(Block::Output(Span::new(at, end)));
+            at = next;
         }
     }
-    if !prose.is_empty() {
-        blocks.push(Block::Prose(prose));
+    end_prose(&mut prose, &mut blocks);
+    Ok(Runbook { text, blocks })
+}
+
+/// The content of a fenced block, each line without the opening fence's indentation, joined by
+/// `\n`.
+fn content_text(text: &str, content: Span, indent: u32) -> String {
+    let content = content.of(text);
+    if indent == 0 {
+        return content.to_owned();
     }
-    Ok(Runbook { blocks })
+    let mut out = String::with_capacity(content.len());
+    for (index, line) in content.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(strip_indent(line, indent as usize));
+    }
+    out
 }
 
 /// The heading of an ATX heading line (`# Title`), if the line is one.
@@ -380,7 +438,7 @@ impl Runbook {
     #[must_use]
     pub fn title(&self) -> Option<String> {
         let first = self.blocks.iter().find_map(|block| match block {
-            Block::Prose(lines) => lines.iter().find_map(|line| heading(line)),
+            Block::Prose(span) => span.of(&self.text).split('\n').find_map(heading),
             _ => None,
         })?;
         let title: String = first.chars().filter(|c| !c.is_control()).take(200).collect();
@@ -400,8 +458,10 @@ impl Runbook {
         let (tag, also) = languages(launch);
         let mut found = Match::default();
         for block in &self.blocks {
-            if let Block::Fence { language: Some(language), .. } = block {
-                if *language == tag {
+            if let Block::Fence { source, .. } = block
+                && let Some(language) = self.language(*source)
+            {
+                if language == tag {
                     found.blocks += 1;
                     found.exact += 1;
                 } else if also.contains(&language.as_str()) {
@@ -460,46 +520,60 @@ impl Runbook {
             language.as_deref().is_some_and(|l| l == tag || also.contains(&l))
         };
         let mut imported = Imported { cells: Vec::new(), other_kernels: BTreeMap::new() };
-        let mut markdown: Vec<&str> = Vec::new();
+        // The Markdown read since the last cell: whole lines, one stretch of the text (a block
+        // left out, a break, or a command cell ends it).
+        let mut markdown: Option<(usize, usize)> = None;
+        let extend = |markdown: &mut Option<(usize, usize)>, span: Span| {
+            let start = markdown.map_or(span.start as usize, |(start, _)| start);
+            *markdown = Some((start, span.end as usize));
+        };
         let mut after_command = false;
         for block in &self.blocks {
             match block {
-                Block::Prose(lines) => {
-                    markdown.extend(lines.iter().map(String::as_str));
+                Block::Prose(span) => {
+                    extend(&mut markdown, *span);
                     after_command = false;
                 }
                 Block::Break => {
-                    flush(&mut markdown, &mut imported.cells)?;
+                    flush(&self.text, markdown.take(), &mut imported.cells)?;
                     after_command = false;
                 }
-                Block::Fence { language, text, source } => {
-                    if runs(language) {
-                        flush(&mut markdown, &mut imported.cells)?;
+                Block::Fence { source, content, indent } => {
+                    let language = self.language(*source);
+                    if runs(&language) {
+                        flush(&self.text, markdown.take(), &mut imported.cells)?;
+                        let text = content_text(&self.text, *content, *indent);
                         if text.len() > MAX_CELL_TEXT_BYTES {
                             return Err(RunbookError::BlockTooLarge);
                         }
-                        push(&mut imported.cells, NewCell::Command(text.clone()))?;
+                        push(&mut imported.cells, NewCell::Command(text))?;
                         after_command = true;
                         continue;
                     }
                     if let Some(language) = language
                         && KERNEL_LANGUAGES.contains(&language.as_str())
                     {
-                        *imported.other_kernels.entry(language.clone()).or_default() += 1;
+                        *imported.other_kernels.entry(language).or_default() += 1;
                     }
-                    markdown.extend(source.iter().map(String::as_str));
+                    extend(&mut markdown, *source);
                     after_command = false;
                 }
-                Block::Output(lines) => {
+                Block::Output(span) => {
                     if !after_command {
-                        markdown.extend(lines.iter().map(String::as_str));
+                        extend(&mut markdown, *span);
                     }
                     after_command = false;
                 }
             }
         }
-        flush(&mut markdown, &mut imported.cells)?;
+        flush(&self.text, markdown, &mut imported.cells)?;
         Ok(imported)
+    }
+
+    /// The language of the fenced block written as `source` (see [`language_of`]).
+    fn language(&self, source: Span) -> Option<String> {
+        let opening = source.of(&self.text).split('\n').next()?;
+        language_of(fence_open(opening)?.1)
     }
 }
 
@@ -512,14 +586,34 @@ fn push(cells: &mut Vec<NewCell>, cell: NewCell) -> Result<(), RunbookError> {
     Ok(())
 }
 
-/// Turns the prose collected so far into Markdown cells (none when it is blank).
-fn flush(markdown: &mut Vec<&str>, cells: &mut Vec<NewCell>) -> Result<(), RunbookError> {
-    let lines = std::mem::take(markdown);
-    let first = lines.iter().position(|line| !is_blank(line));
-    let last = lines.iter().rposition(|line| !is_blank(line));
-    let (Some(first), Some(last)) = (first, last) else { return Ok(()) };
+/// Turns the Markdown `run` of `text` (whole lines) into Markdown cells, without its leading
+/// and trailing blank lines (none when it is blank).
+fn flush(
+    text: &str,
+    run: Option<(usize, usize)>,
+    cells: &mut Vec<NewCell>,
+) -> Result<(), RunbookError> {
+    let Some((start, end)) = run else { return Ok(()) };
+    let run = &text[start..end];
+    let mut first = None;
+    let mut offset = 0;
+    for line in run.split('\n') {
+        if !is_blank(line) {
+            first = Some(offset);
+            break;
+        }
+        offset += line.len() + 1;
+    }
+    let Some(first) = first else { return Ok(()) };
+    let mut last = run.len();
+    for line in run.rsplit('\n') {
+        if !is_blank(line) {
+            break;
+        }
+        last -= line.len() + 1;
+    }
     let mut chunk = String::new();
-    for line in &lines[first..=last] {
+    for line in run[first..last].split('\n') {
         // A line longer than a cell holds is cut at a character boundary.
         let mut line: &str = line;
         while line.len() > MAX_CELL_TEXT_BYTES {

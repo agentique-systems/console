@@ -4,16 +4,22 @@
 //! `stop` asks the daemon to stop (`stop_daemon`); it never kills it. While kernel sessions run
 //! the daemon refuses, because it never ends a kernel without an explicit choice (spec §3.10);
 //! `stop --force` is that choice, and lists the kernel sessions that end. The command returns
-//! once the daemon's endpoint is gone.
+//! once that daemon is gone: its endpoint answers no more, or another daemon process answers
+//! there (an open window starts one when its daemon ends; the instance ID tells them apart).
 
 use std::time::{Duration, Instant};
 
 use console_protocol::common::ErrorCode;
 
-use super::{Failure, Global, connect, plain};
+use super::{Failure, Global, NOT_RUNNING, connect, connect_within, plain};
 
-/// How long `stop` waits for the daemon to be gone.
-const STOP_WAIT: Duration = Duration::from_secs(15);
+/// How long `stop` waits for the daemon to be gone: longer than a daemon takes to close its
+/// connections and end its kernel sessions.
+const STOP_WAIT: Duration = Duration::from_secs(45);
+
+/// How long one look at the endpoint waits while `stop` waits: a closing daemon may accept a
+/// connection and answer late, or not at all.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A `console daemon` command.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
@@ -85,6 +91,7 @@ fn status(global: &Global) -> Result<(), Failure> {
 
 fn stop(global: &Global, force: bool) -> Result<(), Failure> {
     let client = connect(global)?;
+    let instance = client.daemon().instance;
     let stopping = match client.stop_daemon(force) {
         Ok(stopping) => stopping,
         Err(error) if error.code() == Some(ErrorCode::Busy) => {
@@ -102,8 +109,15 @@ fn stop(global: &Global, force: bool) -> Result<(), Failure> {
     }
     let deadline = Instant::now() + STOP_WAIT;
     loop {
-        match connect(global) {
-            Err(failure) if failure.code == super::NOT_RUNNING => break,
+        match connect_within(global, LOOK_TIMEOUT) {
+            Err(failure) if failure.code == NOT_RUNNING => break,
+            Ok(other) if other.daemon().instance != instance => {
+                println!("Daemon stopped (channel {}).", global.channel);
+                println!(
+                    "Another daemon runs now: an open window started it (console daemon status)."
+                );
+                return Ok(());
+            }
             // A daemon that is closing may still answer, or refuse the connection.
             Ok(_) | Err(_) => {}
         }

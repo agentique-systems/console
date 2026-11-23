@@ -530,6 +530,7 @@ impl NotebookModel {
             | DaemonEvent::SearchBusy { .. }
             | DaemonEvent::Workbench(_)
             | DaemonEvent::WorkbenchChanged(_)
+            | DaemonEvent::WorkbenchEnded(_)
             | DaemonEvent::Answered { .. }
             | DaemonEvent::PaneDraft { .. }
             | DaemonEvent::Clipboard(_)

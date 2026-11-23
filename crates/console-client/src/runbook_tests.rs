@@ -148,7 +148,7 @@ fn info_strings_give_the_language_in_lower_case() {
         let text = format!("```{info}\nx\n```\n");
         let runbook = parse(&text).unwrap();
         let found = match &runbook.blocks[0] {
-            Block::Fence { language, .. } => language.clone().unwrap_or_default(),
+            Block::Fence { source, .. } => runbook.language(*source).unwrap_or_default(),
             other => panic!("{other:?}"),
         };
         assert_eq!(found, language, "{info:?}");
@@ -207,6 +207,18 @@ fn the_limits_hold() {
 
 /// A file of prose at the size limit, and one line longer than a cell: prose is split at line
 /// ends (a too long line at a character boundary) into cells a request takes.
+/// A file of blank lines is one block and no cell: the parser keeps offsets, not lines, so a
+/// file of many lines or many small blocks stays a small multiple of its size in memory.
+#[test]
+fn a_file_of_blank_lines_is_one_block_and_no_cell() {
+    let runbook = parse(&"\n".repeat(MAX_RUNBOOK_BYTES)).unwrap();
+    assert_eq!(runbook.blocks.len(), 1);
+    assert!(runbook.cells_for(&launch("bash")).unwrap().cells.is_empty());
+    assert!(std::mem::size_of::<Block>() <= 32, "{}", std::mem::size_of::<Block>());
+    let fences = parse(&"```\n```\n".repeat(MAX_RUNBOOK_BYTES / 8)).unwrap();
+    assert_eq!(fences.blocks(), MAX_RUNBOOK_BYTES / 8);
+}
+
 #[test]
 fn a_huge_file_of_prose_is_split_into_cells() {
     let line = "é".repeat(50);

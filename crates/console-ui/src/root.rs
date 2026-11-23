@@ -619,12 +619,15 @@ impl RootView {
                 let event = DaemonEvent::Text { source, text };
                 self.hand_to_panes(|pane| pane.model().has_source(source), &event, window, cx);
             }
-            // A fetch the link had no room for: to the panes that may have asked.
             // What the daemon's workbench stream says changed (client protocol 2.3).
             DaemonEvent::WorkbenchChanged(change) => {
                 let requests = self.workbench.changed(*change);
                 self.send(requests);
             }
+            DaemonEvent::WorkbenchEnded(resume_after) => {
+                self.send(vec![DaemonRequest::SubscribeWorkbench { resume_after }]);
+            }
+            // A fetch the link had no room for: to the panes that may have asked.
             DaemonEvent::NoRoom(request) => {
                 let (item, source) = match &*request {
                     DaemonRequest::FetchItem(item) | DaemonRequest::FetchImage { item, .. } => {
@@ -739,6 +742,18 @@ impl RootView {
         }
         if let Some(settings) = self.workbench.take_settings() {
             self.clipboard_dialog(settings, window, cx);
+        }
+        for (document, runs) in self.workbench.take_batch_answers() {
+            let watching: Vec<Entity<NotebookPane>> = self
+                .panes
+                .values()
+                .filter(|slot| slot.entity.read(cx).document_id() == Some(document))
+                .map(|slot| slot.entity.clone())
+                .collect();
+            for entity in watching {
+                let runs = runs.clone();
+                entity.update(cx, |notebook, cx| notebook.batch_answered(runs, window, cx));
+            }
         }
         self.schedule_cache(cx);
     }

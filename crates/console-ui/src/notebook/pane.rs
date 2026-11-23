@@ -108,7 +108,7 @@ use super::model::{
     CellView, FrameCell, Geometry, LiveScreen, MatchPlace, NotebookModel, RecognitionStep, px_of,
     units,
 };
-use super::runbook::{BatchOutcome, BatchWatch, RunBatch, any_imported, batch_cells};
+use super::runbook::{BATCH_GRACE, BatchOutcome, BatchWatch, RunBatch, any_imported, batch_cells};
 use super::runs::{
     Comparison, RunText, compare, compare_pair, history_rows, run_title, summary, unified_rows,
 };
@@ -3135,11 +3135,43 @@ impl NotebookPane {
         cx.notify();
     }
 
+    /// The daemon answered this pane's batch: the runs it queued (the pane follows them), or
+    /// `None` when it refused the batch, which ends the watch (the window's notice says why).
+    pub fn batch_answered(
+        &mut self,
+        runs: Option<Vec<RunId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (runs, self.batch.as_mut()) {
+            (Some(runs), Some(watch)) => {
+                watch.queued(runs);
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(BATCH_GRACE).await;
+                    this.update_in(cx, |pane, window, cx| {
+                        if let Some(watch) = pane.batch.as_mut() {
+                            watch.stop_waiting();
+                            pane.check_batch(window, cx);
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            (None, _) => self.batch = None,
+            (Some(_), None) => {}
+        }
+        self.check_batch(window, cx);
+        cx.notify();
+    }
+
     /// Says how the watched batch ended, once it has: where it stopped (that cell is shown and
-    /// becomes current; the keyboard goes there when it is in this pane), or that every command
-    /// ran.
+    /// becomes current; the keyboard goes there when it is in this pane), that every command
+    /// ran, or that some were withdrawn.
     fn check_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(watch), Some(document)) = (&self.batch, self.model.document()) else { return };
+        let (Some(watch), Some(document)) = (&mut self.batch, self.model.document()) else {
+            return;
+        };
         let Some(outcome) = watch.outcome(document) else { return };
         let text = outcome.text(watch.kind, watch.len());
         self.batch = None;

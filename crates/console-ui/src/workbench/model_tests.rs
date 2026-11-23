@@ -574,3 +574,95 @@ fn a_notebook_shown_in_another_view_is_shared_and_its_kernel_untouched() {
     assert_eq!(workbench.show_in_view(main, pane, busy, (500., 800.), MIN), Vec::new());
     assert_eq!(workbench.take_notices().len(), 1);
 }
+
+/// The workbench stream: a new view whose one pane shows a notebook that was new just before
+/// (a runbook another program opened) is shown once listed; any other new view only appears.
+#[test]
+fn a_runbook_opened_elsewhere_is_shown_and_other_new_views_are_not() {
+    let mut daemon = Daemon::new();
+    let mut workbench = connected(&daemon);
+    let shown = workbench.active_view();
+    let workspace = daemon.state.workspaces[0].id;
+
+    // Another client makes an empty view: listed, not shown.
+    let other = daemon.view(workspace, "Elsewhere", &[]);
+    let view = daemon.state.views.iter().find(|v| v.id == other).unwrap().clone();
+    assert_eq!(workbench.changed(WorkbenchChange::View(view)), [DaemonRequest::Refresh]);
+    workbench.apply_listing(daemon.state.clone());
+    assert_eq!(workbench.active_view(), shown);
+
+    // A view of an existing notebook: not shown either.
+    let existing = daemon.state.surfaces[0].id;
+    let again = daemon.view(workspace, "Again", &[existing]);
+    let view = daemon.state.views.iter().find(|v| v.id == again).unwrap().clone();
+    workbench.changed(WorkbenchChange::View(view));
+    workbench.apply_listing(daemon.state.clone());
+    assert_eq!(workbench.active_view(), shown);
+
+    // `console runbook open`: a new notebook, then a view of its own: shown once listed.
+    let runbook = daemon.surface("Deploy", false);
+    let surface = daemon.state.surfaces.iter().find(|s| s.id == runbook).unwrap().clone();
+    assert!(workbench.changed(WorkbenchChange::Surface(surface)).is_empty());
+    let opened = daemon.view(workspace, "Deploy", &[runbook]);
+    let view = daemon.state.views.iter().find(|v| v.id == opened).unwrap().clone();
+    assert_eq!(workbench.changed(WorkbenchChange::View(view)), [DaemonRequest::Refresh]);
+    assert_eq!(workbench.active_view(), shown, "not before the listing has it");
+    workbench.apply_listing(daemon.state.clone());
+    assert_eq!(workbench.active_view(), Some(opened));
+}
+
+/// A view the window knows is brought up to date in place; one with a layout transaction of
+/// the window's own on its way waits for that answer.
+#[test]
+fn a_known_view_is_updated_in_place_unless_a_transaction_is_on_its_way() {
+    let mut daemon = Daemon::new();
+    let mut workbench = connected(&daemon);
+    let view = workbench.active_view().unwrap();
+    daemon.view_mut(view).rename(1, "Renamed".to_owned()).unwrap();
+    let renamed = daemon.view_mut(view).clone();
+    assert!(workbench.changed(WorkbenchChange::View(renamed)).is_empty());
+    assert_eq!(workbench.view(view).unwrap().name, "Renamed");
+}
+
+/// The view a window was started to show (`--show-view`) is shown once listed.
+#[test]
+fn the_view_to_show_is_shown_once_listed() {
+    let mut daemon = Daemon::new();
+    let mut workbench = Workbench::new();
+    let workspace = daemon.state.workspaces[0].id;
+    let surface = daemon.state.surfaces[0].id;
+    let wanted = daemon.view(workspace, "Deploy", &[surface]);
+    workbench.follow(wanted);
+    assert_eq!(workbench.active_view(), None, "nothing listed yet");
+    workbench.connected();
+    workbench.apply_listing(daemon.state.clone());
+    assert_eq!(workbench.active_view(), Some(wanted));
+    // Shown once: the user may go elsewhere afterwards.
+    let first = daemon.state.views[0].id;
+    workbench.activate(first);
+    workbench.apply_listing(daemon.state.clone());
+    assert_eq!(workbench.active_view(), Some(first));
+}
+
+/// A batch's answer reaches the pane that watches it: its runs, or its refusal with a notice.
+#[test]
+fn a_batch_is_answered_with_its_runs_or_refused_with_a_notice() {
+    let daemon = Daemon::new();
+    let mut workbench = connected(&daemon);
+    let surface = daemon.state.surfaces[0].id;
+    let document = daemon.state.surfaces[0].document;
+    let cell = CellId::new();
+    let requests = workbench.run_cells(surface, document, vec![(cell, 1)]);
+    assert_eq!(requests.len(), 1, "the kernel is live: no start");
+    let DaemonRequest::Workbench { id, .. } = &requests[0] else { panic!("{requests:?}") };
+    let runs = vec![RunId::new()];
+    workbench.answered(*id, Ok(WorkbenchReply::Runs(runs.clone())));
+    assert_eq!(workbench.take_batch_answers(), [(document, Some(runs))]);
+
+    let requests = workbench.run_cells(surface, document, vec![(cell, 1)]);
+    let DaemonRequest::Workbench { id, .. } = &requests[0] else { panic!("{requests:?}") };
+    workbench.answered(*id, Err(stale()));
+    assert_eq!(workbench.take_batch_answers(), [(document, None)]);
+    let notices = workbench.take_notices();
+    assert!(notices[0].starts_with("The commands did not run: stale revision"), "{notices:?}");
+}

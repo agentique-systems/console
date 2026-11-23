@@ -8,17 +8,20 @@
 //!   batches": another revision is refused). A cell whose run is in progress, or without text,
 //!   is left out. Nothing runs until the user confirms.
 //! * **Where it stopped** ([`BatchWatch`]): the daemon withdraws the rest of a batch when a run
-//!   of it fails or is interrupted; the pane watches the batch's runs and says where it
-//!   stopped, or that every command ran.
+//!   of it fails or is interrupted; the pane watches the batch's runs (the daemon's answer names
+//!   them) and says where it stopped, that every command ran, or that runs were withdrawn before
+//!   they started (cancelled, or the kernel ended). A batch the daemon refused ends the watch at
+//!   once; the window's notice says why. No watch waits for ever.
 //! * **Export** ([`export_cells`]): Markdown cells as written and command cells by their text
 //!   (`console_client::runbook::export` writes them).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::time::Duration;
 
 use console_client::runbook::ExportCell;
 use console_domain::document::{CellKind, Document};
 use console_domain::ids::{CellId, RunId, SurfaceId};
-use console_domain::run::{Run, RunStatus};
+use console_domain::run::RunStatus;
 
 use crate::workbench::BatchKind;
 
@@ -87,6 +90,14 @@ pub enum BatchOutcome {
         /// How many ran.
         ran: usize,
     },
+    /// Every run of the batch ended, and some were withdrawn before they started (cancelled,
+    /// or the kernel ended): none failed.
+    Withdrawn {
+        /// How many ran.
+        ran: usize,
+        /// How many were withdrawn.
+        withdrawn: usize,
+    },
     /// The batch stopped at a run that failed or was interrupted.
     Stopped {
         /// The cell of that run.
@@ -109,6 +120,15 @@ impl BatchOutcome {
                 let noun = if *ran == 1 { "command" } else { "commands" };
                 format!("{}: {ran} {noun} ran.", kind.name())
             }
+            Self::Withdrawn { ran, withdrawn } => {
+                let (noun, verb) =
+                    if *withdrawn == 1 { ("command was", "it") } else { ("commands were", "they") };
+                format!(
+                    "{} ended: {ran} of {total} ran; {withdrawn} {noun} withdrawn before {verb} \
+                     started (cancelled, or the kernel ended).",
+                    kind.name()
+                )
+            }
             Self::Stopped { place, status, left, .. } => {
                 let why = match status {
                     RunStatus::Failed(code) => format!("it failed with exit code {code}"),
@@ -126,6 +146,12 @@ impl BatchOutcome {
     }
 }
 
+/// How long after the daemon's answer a run of the batch may still be missing from the pane's
+/// document before the watch takes it as withdrawn *(tunable)*. The daemon commits the runs
+/// before it answers, so they arrive within moments; a run that came and went while the pane
+/// was not looking (it subscribed again meanwhile) would otherwise be waited for for ever.
+pub const BATCH_GRACE: Duration = Duration::from_secs(10);
+
 /// A confirmed batch the pane watches until it ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchWatch {
@@ -133,6 +159,13 @@ pub struct BatchWatch {
     pub kind: BatchKind,
     /// Each cell of the batch and the latest run it had before the batch.
     cells: Vec<(CellId, Option<RunId>)>,
+    /// The batch's runs, in the order of its cells, once the daemon answered.
+    runs: Option<Vec<RunId>>,
+    /// The batch's runs seen in the document so far: one that is gone afterwards was
+    /// withdrawn (a run the document has not had yet is still to come).
+    seen: HashSet<RunId>,
+    /// Whether a missing run that was never seen is still waited for ([`BATCH_GRACE`]).
+    patient: bool,
 }
 
 impl BatchWatch {
@@ -144,7 +177,17 @@ impl BatchWatch {
             _ => None,
         };
         let cells = batch.cells.iter().map(|(cell, _, _)| (*cell, before(*cell))).collect();
-        Self { kind: batch.kind, cells }
+        Self { kind: batch.kind, cells, runs: None, seen: HashSet::new(), patient: true }
+    }
+
+    /// The daemon queued the batch as `runs`, in the order of its cells.
+    pub fn queued(&mut self, runs: Vec<RunId>) {
+        self.runs = Some(runs);
+    }
+
+    /// [`BATCH_GRACE`] passed since the answer: a run still missing was withdrawn.
+    pub fn stop_waiting(&mut self) {
+        self.patient = false;
     }
 
     /// How many commands the batch has.
@@ -159,36 +202,49 @@ impl BatchWatch {
         self.cells.is_empty()
     }
 
-    /// The batch's run of `cell`: its latest run, when it is not the one it had before.
-    fn run_of(document: &Document, cell: CellId, before: Option<RunId>) -> Option<&Run> {
-        let CellKind::Command(command) = &document.cell(cell)?.kind else { return None };
-        let latest = *command.runs.last()?;
-        (Some(latest) != before).then(|| document.run(latest)).flatten()
-    }
-
-    /// How the batch ended, once it has: `None` while a run of it is queued or running, or
-    /// before the daemon queued it.
-    #[must_use]
-    pub fn outcome(&self, document: &Document) -> Option<BatchOutcome> {
-        let mut ran = 0;
-        for (index, (cell, before)) in self.cells.iter().enumerate() {
-            let run = Self::run_of(document, *cell, *before)?;
-            if !run.is_finished() {
+    /// How the batch ended, once it has: `None` before the daemon answered, or while a run of
+    /// it is still to come, queued, or running. Each call notes the batch's runs the document
+    /// has now.
+    pub fn outcome(&mut self, document: &Document) -> Option<BatchOutcome> {
+        for (cell, before) in &self.cells {
+            if let Some(CellKind::Command(command)) = document.cell(*cell).map(|c| &c.kind)
+                && let Some(latest) = command.runs.last().copied()
+                && Some(latest) != *before
+            {
+                self.seen.insert(latest);
+            }
+        }
+        let runs = self.runs.as_ref()?;
+        let (mut ran, mut withdrawn) = (0, 0);
+        for (index, run) in runs.iter().enumerate() {
+            let Some(found) = document.run(*run) else {
+                if self.patient && !self.seen.contains(run) {
+                    return None;
+                }
+                withdrawn += 1;
+                continue;
+            };
+            self.seen.insert(*run);
+            if !found.is_finished() {
                 return None;
             }
-            match run.status {
+            match found.status {
                 RunStatus::Failed(_) | RunStatus::Interrupted => {
                     return Some(BatchOutcome::Stopped {
-                        cell: *cell,
+                        cell: found.cell,
                         place: index + 1,
-                        status: run.status,
-                        left: self.cells.len() - index - 1,
+                        status: found.status,
+                        left: runs.len() - index - 1,
                     });
                 }
                 _ => ran += 1,
             }
         }
-        Some(BatchOutcome::Done { ran })
+        Some(if withdrawn == 0 {
+            BatchOutcome::Done { ran }
+        } else {
+            BatchOutcome::Withdrawn { ran, withdrawn }
+        })
     }
 }
 
@@ -291,7 +347,7 @@ mod tests {
             cells: cells.clone(),
             imported: true,
         };
-        let watch = BatchWatch::new(&batch, &document);
+        let mut watch = BatchWatch::new(&batch, &document);
         assert_eq!(watch.len(), 3);
         assert_eq!(watch.outcome(&document), None, "nothing queued yet");
         let kernel = KernelSessionId::new();
@@ -301,6 +357,8 @@ mod tests {
             document.run_cell(*cell, *revision, run, kernel, RunOrigin::Runbook).unwrap();
             runs.push(run);
         }
+        assert_eq!(watch.outcome(&document), None, "queued, not answered yet");
+        watch.queued(runs.clone());
         assert_eq!(watch.outcome(&document), None, "queued");
         document.start_run(runs[0], 1, Timestamp(1), None, true, 0).unwrap();
         document.finish_run(runs[0], RunStatus::Succeeded, Timestamp(2), None, false).unwrap();
@@ -326,6 +384,51 @@ mod tests {
             BatchOutcome::Done { ran: 3 }.text(BatchKind::All, 3),
             "Run all: 3 commands ran."
         );
+    }
+
+    /// A run withdrawn before it started (a cancel, or the kernel's end) ends the watch; a run
+    /// the document does not have yet is waited for.
+    #[test]
+    fn a_withdrawn_batch_ends_the_watch() {
+        let mut document = imported();
+        let cells = batch_cells(&document, BatchKind::All, None, &BTreeSet::new());
+        let batch = RunBatch {
+            kind: BatchKind::All,
+            surface: document.surface(),
+            document: document.id(),
+            cells: cells.clone(),
+            imported: true,
+        };
+        let mut watch = BatchWatch::new(&batch, &document);
+        let runs: Vec<RunId> = cells.iter().map(|_| RunId::new()).collect();
+        // The answer came before the runs: they are still to come.
+        watch.queued(runs.clone());
+        assert_eq!(watch.outcome(&document), None);
+        let kernel = KernelSessionId::new();
+        for ((cell, revision, _), run) in cells.iter().zip(&runs) {
+            document.run_cell(*cell, *revision, *run, kernel, RunOrigin::Runbook).unwrap();
+        }
+        document.start_run(runs[0], 1, Timestamp(1), None, true, 0).unwrap();
+        document.finish_run(runs[0], RunStatus::Succeeded, Timestamp(2), None, false).unwrap();
+        assert_eq!(watch.outcome(&document), None, "two are queued");
+        // The kernel ended: the queued runs are withdrawn.
+        document.remove_run(runs[1]).unwrap();
+        document.remove_run(runs[2]).unwrap();
+        let outcome = watch.outcome(&document).unwrap();
+        assert_eq!(outcome, BatchOutcome::Withdrawn { ran: 1, withdrawn: 2 });
+        assert_eq!(
+            outcome.text(BatchKind::All, 3),
+            "Run all ended: 1 of 3 ran; 2 commands were withdrawn before they started \
+             (cancelled, or the kernel ended)."
+        );
+
+        // Runs that came and went unseen: waited for until the grace is over.
+        let mut unseen = BatchWatch::new(&batch, &imported());
+        unseen.queued(runs);
+        let empty = imported();
+        assert_eq!(unseen.outcome(&empty), None);
+        unseen.stop_waiting();
+        assert_eq!(unseen.outcome(&empty), Some(BatchOutcome::Withdrawn { ran: 0, withdrawn: 3 }));
     }
 
     #[test]

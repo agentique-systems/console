@@ -37,8 +37,11 @@
 //! Kernel session status is subscribed when the connection opens; if the daemon ever ends that
 //! subscription, the link ends the connection and the window connects again, which subscribes
 //! everything afresh. The workbench stream (client protocol 2.3) is subscribed too, where the
-//! daemon has it: what other clients change reaches the window as
-//! [`DaemonEvent::WorkbenchChanged`].
+//! daemon has it, before the workbench is listed, so that no change falls between the two: what
+//! other clients change reaches the window as [`DaemonEvent::WorkbenchChanged`]. When the daemon
+//! ends that stream (this window fell behind), the window subscribes again from the last event
+//! it applied ([`DaemonEvent::WorkbenchEnded`], [`DaemonRequest::SubscribeWorkbench`]), and lists
+//! the workbench again when the daemon no longer keeps the events after it.
 
 use std::sync::{Arc, mpsc};
 
@@ -51,7 +54,7 @@ use console_domain::ids::{AssetId, CellId, DocumentId, RunId};
 use console_domain::input::InputEvent;
 use console_domain::limits::MAX_ASSET_BYTES;
 use console_domain::output::OutputSource;
-use console_protocol::client::{Reply, SnapshotAssembler, pb};
+use console_protocol::client::{Reply, SnapshotAssembler, WorkbenchChange, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::{ErrorCode, WireId, pb as common_pb};
 
@@ -116,15 +119,17 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
         DaemonIdentity { version: info.version.clone(), instance: info.instance.to_bytes() };
     // The receiver exists before any subscription: nothing that follows one is missed.
     let source = client.events();
+    // Subscribed before the listing: a change made meanwhile arrives after the listing, and
+    // applies to it or changes nothing. A daemon of 2.2 or earlier has no workbench stream: the
+    // client refuses the request without sending it, and the window lists the workbench after
+    // its own operations only.
+    if let Err(error) = client.subscribe_workbench(None) {
+        tracing::debug!(%error, "the workbench stream is not available");
+    }
     let workbench = list(&client).map_err(|error| format!("cannot list the workbench: {error}"))?;
     client
         .subscribe_kernel_sessions()
         .map_err(|error| format!("cannot subscribe to kernel status: {error}"))?;
-    // A daemon of 2.2 or earlier has no workbench stream: the client refuses the request
-    // without sending it, and the window lists the workbench after its own operations only.
-    if let Err(error) = client.subscribe_workbench(None) {
-        tracing::debug!(%error, "the workbench stream is not available");
-    }
 
     let (sink, events) = async_channel::bounded(EVENT_QUEUE);
     // The first event of every connection; the queue is empty.
@@ -191,7 +196,9 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
                     DaemonRequest::Input { .. } | DaemonRequest::Resize { .. } => {
                         input.send(request).map_err(drop)
                     }
-                    DaemonRequest::Refresh | DaemonRequest::Workbench { .. } => {
+                    DaemonRequest::Refresh
+                    | DaemonRequest::Workbench { .. }
+                    | DaemonRequest::SubscribeWorkbench { .. } => {
                         workbench_ops.send(request).map_err(drop)
                     }
                     // Never waits for the rich thread: a fetch it has no room for is handed
@@ -238,6 +245,17 @@ fn perform_workbench(
     let mut events = Vec::new();
     let refresh = match request {
         DaemonRequest::Refresh => true,
+        // Client.md "The workbench stream": the events after `resume_after` when the daemon
+        // still keeps them, otherwise the whole workbench again.
+        DaemonRequest::SubscribeWorkbench { resume_after } => {
+            match client.subscribe_workbench(resume_after) {
+                Ok(reply) => !reply.resumed,
+                Err(error) => {
+                    tracing::debug!(%error, "the workbench stream could not be subscribed again");
+                    true
+                }
+            }
+        }
         DaemonRequest::Workbench { id, op } => {
             let result = workbench_op(client, &op).map_err(|error| request_error(&error));
             let refresh = op.refreshes_after(result.is_ok());
@@ -326,7 +344,9 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
     };
     match request {
         // Carried by the workbench thread.
-        DaemonRequest::Refresh | DaemonRequest::Workbench { .. } => None,
+        DaemonRequest::Refresh
+        | DaemonRequest::Workbench { .. }
+        | DaemonRequest::SubscribeWorkbench { .. } => None,
         DaemonRequest::GetPaneDraft { view, pane } => match client.get_pane_draft(view, pane) {
             Ok(draft) => Some(DaemonEvent::PaneDraft { view, pane, draft }),
             Err(error) => failed(RequestKind::PaneDraft(pane), error),
@@ -644,6 +664,8 @@ fn input(client: &Client, run: RunId, event: &InputEvent) -> Result<(), ClientEr
 /// [`DaemonEvent`]s, and says why it ended. Blocks in the receiver: no polling.
 fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
     let mut snapshot = SnapshotAssembler::new();
+    // The last workbench event passed on, of this connection's daemon.
+    let mut workbench_seq: Option<u64> = None;
     let reason = loop {
         let answer = match source.recv() {
             Ok(ClientEvent::Stream(answer)) => answer,
@@ -659,6 +681,11 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
         };
         let event = match translate(*answer, &mut snapshot) {
             Translated::Event(event) => *event,
+            Translated::Workbench { seq, change } => {
+                workbench_seq = Some(seq);
+                DaemonEvent::WorkbenchChanged(change)
+            }
+            Translated::WorkbenchEnded => DaemonEvent::WorkbenchEnded(workbench_seq),
             Translated::Nothing => continue,
             Translated::End(reason) => break reason,
         };
@@ -675,6 +702,13 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
 #[derive(Debug, PartialEq)]
 enum Translated {
     Event(Box<DaemonEvent>),
+    /// A workbench change and its place in the stream.
+    Workbench {
+        seq: u64,
+        change: Box<WorkbenchChange>,
+    },
+    /// The daemon ended the workbench stream.
+    WorkbenchEnded,
     Nothing,
     /// The connection must end (and the window connect again).
     End(String),
@@ -716,7 +750,7 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
             Translated::Event(Box::new(DaemonEvent::Kernel(change.info)))
         }
         StreamMessage::Workbench(event) => {
-            Translated::Event(Box::new(DaemonEvent::WorkbenchChanged(Box::new(event.change))))
+            Translated::Workbench { seq: event.seq, change: Box::new(event.change) }
         }
         // A client protocol 2.3 message the window does not subscribe to.
         StreamMessage::KernelSessionRemoved(_) => Translated::Nothing,
@@ -730,7 +764,8 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
             Subscription::KernelSessions => {
                 Translated::End("the daemon ended the kernel status subscription".to_owned())
             }
-            Subscription::Workbench => Translated::Nothing,
+            // Fell behind: the window subscribes again from the last event it applied.
+            Subscription::Workbench => Translated::WorkbenchEnded,
         },
         // OSC 52 writes (spec §12.2): the window writes them or asks (`crate::clipboard`).
         StreamMessage::Clipboard(request) => {

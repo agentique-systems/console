@@ -233,6 +233,11 @@ fn scenario_i() -> anyhow::Result<()> {
                 && view.panes().iter().any(|pane| pane.surface == surface.id)),
             "a view of its own shows it: {views:?}"
         );
+        // A workspace that is not there: refused before anything is imported.
+        let notebooks = client.list_surfaces()?.len();
+        let typo = ["runbook", "open", path.as_str(), "--workspace", "No such", "--no-window"];
+        refuses(&cli(&channel, &typo)?, 1, "no workspace is called")?;
+        ensure!(client.list_surfaces()?.len() == notebooks, "no notebook is left behind");
         let mut follower = Follower::new(harness.client(ClientKind::Gui)?);
         follower.subscribe(surface.document)?;
         follower.until("the document", STEP, |f| f.document().is_ok())?;
@@ -333,7 +338,7 @@ fn scenario_i() -> anyhow::Result<()> {
             (format!("runbook export Deploy {inside_path}"), "Exported".to_owned()),
             (
                 format!("runbook open {} --profile {}", quoted(&path), quoted("Test kernel")),
-                "The running window shows it.".to_owned(),
+                "No window is open".to_owned(),
             ),
         ] {
             let text = call_cli(&args);

@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use console_platform::builds::Build;
+use console_platform::builds::{self, Build};
 use console_platform::dirs::Dirs;
 use console_platform::ipc::{IpcError, blocking};
 use console_platform::spawn::{DetachedCommand, Spawned, spawn_detached};
@@ -49,9 +49,9 @@ const RESTART_AFTER: Duration = Duration::from_secs(3);
 /// The daemon program to start for `channel` instead of `daemon_program` (see the module
 /// documentation): when `daemon_program` is in a build directory, the program of the same name
 /// in the newest build of `channel` installed in the same root, ordered by (installed, name);
-/// otherwise (a cargo target directory, a test's program), or when the root holds no build of
-/// `channel` with that program, `daemon_program` itself. Directories that cannot be read are
-/// passed over.
+/// otherwise (a cargo target directory, a test's program), when the root is not the user's
+/// own ([`builds::is_trusted_root`]), or when the root holds no build of `channel` with that
+/// program, `daemon_program` itself. Directories that cannot be read are passed over.
 #[must_use]
 pub fn newest_daemon_program(daemon_program: &Path, channel: &Channel) -> PathBuf {
     let own = || daemon_program.to_path_buf();
@@ -59,6 +59,13 @@ pub fn newest_daemon_program(daemon_program: &Path, channel: &Channel) -> PathBu
         return own();
     };
     let Ok(Some(build)) = Build::at(dir) else { return own() };
+    if !builds::is_trusted_root(build.root()) {
+        tracing::warn!(
+            root = %build.root().display(),
+            "the install root is not the user's own: only this build's daemon is started"
+        );
+        return own();
+    }
     let Ok(entries) = std::fs::read_dir(build.root()) else { return own() };
     let mut newest: Option<Build> = None;
     for entry in entries.flatten() {

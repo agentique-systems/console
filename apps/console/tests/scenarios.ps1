@@ -470,7 +470,8 @@ function ScenarioI {
   New-Item -ItemType Directory -Force -Path $work | Out-Null
   $file = Join-Path $work 'deploy.md'
   $fence = ([string][char]96) * 3
-  $cmds = @('Write-Output first-step', 'cmd /c exit 3', 'Write-Output never-runs')
+  # The first command is padded: the confirmation must show what follows the padding.
+  $cmds = @(('Write-Output first-step' + (' ' * 20) + '; Write-Output padded-tail'), 'cmd /c exit 3', 'Write-Output never-runs')
   $lines = @('# Deploy', '', 'Three steps; the second fails.', '', '## Check', '',
     ($fence + 'pwsh'), $cmds[0], $fence, '', 'Then:', '',
     ($fence + 'pwsh'), $cmds[1], $fence, '', ($fence + 'pwsh'), $cmds[2], $fence, '')
@@ -499,7 +500,8 @@ function ScenarioI {
   $title = WaitFor { $t = ById 'console.dialog.title'; if ($t -and $t.Current.Name -match 'Run all') { $t.Current.Name } } 20
   Check 'I' 'Run all asks first' ($title -eq 'Run all: 3 commands?') "$title"
   $listed = @(0..2 | ForEach-Object { NameOf (ById "console.dialog.commands.$_") }) -join '|'
-  Check 'I' 'the dialog lists the three commands, in order' ($listed -eq ('1. ' + $cmds[0] + '|2. ' + $cmds[1] + '|3. ' + $cmds[2])) "$listed"
+  $padded = 'Write-Output first-step' + [char]0x27E8 + '20 spaces' + [char]0x27E9 + '; Write-Output padded-tail'
+  Check 'I' 'the dialog lists the three commands, in order, the padded one whole with its padding counted' ($listed -eq ('1. ' + $padded + '|2. ' + $cmds[1] + '|3. ' + $cmds[2])) "$listed"
   $ran = @($cmds | Where-Object { $h = HeaderOf $_; $h -and $h.Label -notmatch '^not run' }).Count
   Check 'I' 'nothing runs before the confirmation' ($ran -eq 0) "$ran ran"
   Shot 'i-2-confirm'

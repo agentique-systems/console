@@ -11,7 +11,7 @@
 //!   cells as fenced blocks tagged with the kernel, with `--output` each command's latest output
 //!   as a collapsed block. It needs a running daemon.
 
-use std::io::{Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use console_domain::run::Run;
 use console_domain::workspace::{LayoutNode, Pane, Surface, Workspace};
 use console_protocol::client::SnapshotAssembler;
 
-use super::{Failure, Global, USAGE, connect, connect_or_start, plain, window};
+use super::{Failure, Global, USAGE, connect, connect_or_start, plain, plain_lines, window};
 
 /// The most output `--output` writes per command *(tunable)*; longer output is cut at a line,
 /// and the export says so.
@@ -169,9 +169,10 @@ fn open(global: &Global, args: &OpenArgs) -> Result<(), Failure> {
         .map_err(|error| Failure::new(format!("{}: {error}", args.file.display())))?;
     let commands = imported.commands();
     let title = title_of(&runbook, &args.file);
+    // Before the import: a workspace that is not there leaves no notebook behind.
+    let workspace = workspace_for(&client, args.workspace.as_deref(), global)?;
     let surface =
         client.import_runbook(&title, profile.id, imported.cells.clone()).map_err(failed)?;
-    let workspace = workspace_for(&client, args.workspace.as_deref(), global)?;
     let layout = LayoutNode::single(Pane::new(surface.id));
     let view = client.create_view(workspace.id, &title, Some(&layout)).map_err(failed)?;
     let in_a_kernel = in_a_kernel_of(&client);
@@ -190,8 +191,13 @@ fn open(global: &Global, args: &OpenArgs) -> Result<(), Failure> {
     if args.no_window {
         return Ok(());
     }
-    if in_a_kernel || window::is_open(global) {
+    if window::is_open(global) {
         println!("The running window shows it.");
+        return Ok(());
+    }
+    // A kernel's environment may be anywhere (WSL, a container): no window is started from it.
+    if in_a_kernel {
+        println!("No window is open; the new view is in the sidebar of the next one.");
         return Ok(());
     }
     window::start(global, &window::WindowArgs::default(), Some(view.id))
@@ -199,8 +205,8 @@ fn open(global: &Global, args: &OpenArgs) -> Result<(), Failure> {
 }
 
 /// Whether this program runs in a live kernel session of the daemon `client` reaches (its
-/// environment names the session, spec §6.7): a client shows that session's notebook, so the
-/// new view is shown there and no window is started.
+/// environment names the session, spec §6.7): then no window is started; an open one shows the
+/// new view.
 fn in_a_kernel_of(client: &Client) -> bool {
     let Some(id) = std::env::var(console_platform::procenv::KERNEL_SESSION_VARIABLE)
         .ok()
@@ -331,7 +337,11 @@ fn export(global: &Global, args: &ExportArgs) -> Result<(), Failure> {
     drop(client);
     let text = runbook::export(&cells, &language);
     if args.file.as_os_str() == "-" {
-        std::io::stdout()
+        let mut stdout = std::io::stdout();
+        // On a terminal, a control character in a command or its output would be carried out by
+        // the terminal: it is shown as `?`. Into a pipe or a file the text goes as it is.
+        let text = if stdout.is_terminal() { plain_lines(&text) } else { text };
+        stdout
             .write_all(text.as_bytes())
             .map_err(|error| Failure::new(format!("cannot write the runbook: {error}")))?;
         return Ok(());

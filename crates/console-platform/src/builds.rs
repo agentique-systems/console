@@ -388,6 +388,38 @@ pub fn hold_current() -> Result<Option<InUse>, BuildError> {
     }
 }
 
+/// Whether the builds in `root` can be trusted as much as the program that looks at them, so
+/// that it may start another build's program from there (the newest daemon, spec §6.8).
+///
+/// On Linux and macOS: `root` is owned by this user, and no other user may write to it (not
+/// writable by others; writable by its group only when that is this user's own group, as a
+/// umask of 002 makes it). Who can write the root could also replace this program's own
+/// build, but this check keeps a shared or carelessly opened directory from becoming a way in.
+///
+/// On Windows: always true. The root is in the user's profile (`%LOCALAPPDATA%`), whose
+/// access list lets only the user, SYSTEM, and the Administrators write; each of them can
+/// already replace the user's own programs there, so a sibling build adds no one who could
+/// not.
+#[must_use]
+pub fn is_trusted_root(root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(root).is_ok_and(|meta| {
+            let others_write = meta.mode() & 0o002 != 0;
+            let group_write = meta.mode() & 0o020 != 0;
+            meta.uid() == rustix::process::geteuid().as_raw()
+                && !others_write
+                && (!group_write || meta.gid() == rustix::process::getegid().as_raw())
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        true
+    }
+}
+
 /// Whether a Console program runs from `build` (holds its lock).
 pub fn in_use(build: &Build) -> Result<bool, BuildError> {
     let lock = build.open_lock()?;
@@ -521,6 +553,21 @@ fn remove_retrying(dir: &Path) -> Result<(), BuildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A root others may write to is not trusted; the user's own is.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_others_may_write_is_not_trusted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_trusted_root(root.path()));
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_trusted_root(root.path()));
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_trusted_root(root.path()));
+        assert!(!is_trusted_root(&root.path().join("missing")));
+    }
 
     /// A source file with `text` in `dir`.
     fn source(dir: &Path, name: &str, text: &str) -> PathBuf {

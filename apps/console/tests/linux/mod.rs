@@ -50,7 +50,8 @@ pub(crate) fn run(
         let path = console.with_file_name(program);
         assert!(
             path.is_file(),
-            "{} is missing: build it in the same command              (`-p console-gui -p consoled -p console-host`)",
+            "{} is missing: build it in the same command \
+             (`-p console-gui -p consoled -p console-host`)",
             path.display()
         );
     }

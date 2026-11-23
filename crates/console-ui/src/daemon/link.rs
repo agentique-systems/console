@@ -490,6 +490,9 @@ pub enum DaemonEvent {
     /// A workspace, view, surface, profile, or setting changed (client protocol 2.3's
     /// workbench stream): by another client, or by this window.
     WorkbenchChanged(Box<WorkbenchChange>),
+    /// The daemon ended the workbench stream (this window fell behind): the window subscribes
+    /// again after the last event it was given, if any ([`DaemonRequest::SubscribeWorkbench`]).
+    WorkbenchEnded(Option<u64>),
 }
 
 /// What the window asks of the daemon (spec §7.3). Every request names its target by ID.
@@ -497,6 +500,13 @@ pub enum DaemonEvent {
 pub enum DaemonRequest {
     /// List the workbench again: answered with [`DaemonEvent::Workbench`].
     Refresh,
+    /// Subscribe to the workbench stream again after the event `resume_after` (client.md "The
+    /// workbench stream"); answered with [`DaemonEvent::Workbench`] when the daemon no longer
+    /// keeps the events after it.
+    SubscribeWorkbench {
+        /// The last event applied, from this connection's daemon.
+        resume_after: Option<u64>,
+    },
     /// A workspace, view, layout, surface, or kernel operation: answered with
     /// [`DaemonEvent::Answered`] carrying `id`, then (see [`WorkbenchOp::refreshes_after`]) with
     /// [`DaemonEvent::Workbench`].

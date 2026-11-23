@@ -166,8 +166,17 @@ pub fn run(cli: Cli) -> ExitCode {
 ///
 /// A [`Failure`] that says why there is no connection.
 pub fn connect(global: &Global) -> Result<Client, Failure> {
+    connect_within(global, CONNECT_TIMEOUT)
+}
+
+/// [`connect`], waiting at most `timeout` for the daemon's answer.
+///
+/// # Errors
+///
+/// A [`Failure`] with [`NOT_RUNNING`] when no daemon runs.
+pub fn connect_within(global: &Global, timeout: Duration) -> Result<Client, Failure> {
     let mut options = ClientOptions::new(global.channel.clone(), ClientKind::Cli);
-    options.connect_timeout = CONNECT_TIMEOUT;
+    options.connect_timeout = timeout;
     Client::connect(&options)
         .map_err(|error| Failure::client("cannot reach the daemon", &error, &global.channel))
 }
@@ -192,9 +201,10 @@ pub fn connect_or_start(global: &Global) -> Result<Client, Failure> {
         .map_err(|error| Failure::client("cannot reach the daemon", &error, &global.channel))
 }
 
-/// `text` as it is safe to print: control characters (C0, DEL, C1) and other format characters
-/// that move or hide text become `?`, and at most `max` characters are kept (`…` marks a cut).
-/// Names come from the daemon's store and may have been set by anyone with access to it.
+/// `text` as it is safe to print: control characters (C0, DEL, C1) and the format characters
+/// that move or hide text ([`is_hidden`]) become `?`, and at most `max` characters are kept (`…`
+/// marks a cut). Names come from the daemon's store and may have been set by anyone with access
+/// to it.
 #[must_use]
 pub fn plain(text: &str, max: usize) -> String {
     let mut out = String::new();
@@ -203,11 +213,39 @@ pub fn plain(text: &str, max: usize) -> String {
             out.push('…');
             break;
         }
-        let hidden = c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        out.push(if hidden { '?' } else { c });
+        out.push(if c.is_control() || is_hidden(c) { '?' } else { c });
     }
     out
+}
+
+/// True for a format character that a terminal does not show where it stands but that moves,
+/// hides, or breaks the text around it: the Arabic letter mark, the zero-width characters and
+/// directional marks, the line and paragraph separators, the bidirectional embeddings,
+/// overrides, and isolates, the word joiner and the invisible operators, and the byte order mark.
+#[must_use]
+pub fn is_hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// `text` as it is safe to show on a terminal whole: like [`plain`], but lines and tabs stay,
+/// and nothing is cut.
+#[must_use]
+pub fn plain_lines(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() || is_hidden(c) => '?',
+            c => c,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -299,6 +337,10 @@ mod tests {
         assert_eq!(plain("Tests", 40), "Tests");
         assert_eq!(plain("a\u{1b}[2Jb\u{7f}c\u{9b}d", 40), "a?[2Jb?c?d");
         assert_eq!(plain("x\u{202e}y\u{200b}", 40), "x?y?");
+        for hidden in ['\u{061c}', '\u{2028}', '\u{2029}', '\u{feff}', '\u{2060}', '\u{2064}'] {
+            assert_eq!(plain(&format!("a{hidden}b"), 40), "a?b", "{hidden:?}");
+        }
+        assert_eq!(plain_lines("a\u{1b}[2J\tb\r\nc\u{202e}"), "a?[2J\tb?\nc?");
         assert_eq!(plain("abcdef", 3), "abc…");
         assert_eq!(plain("abc", 3), "abc");
     }

@@ -36,7 +36,7 @@ mod header;
 mod model;
 mod notice;
 mod status;
-mod text;
+pub(crate) mod text;
 mod theme;
 
 pub use collapse::{collapsed_notice, collapsed_notice_id, collapsed_notice_text};
