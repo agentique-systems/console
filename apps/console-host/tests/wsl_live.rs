@@ -688,7 +688,7 @@ const FIDELITY: [(&str, &[u8]); 5] = [
 /// `bytes` through the terminal), and the fidelity cases, for `mode`.
 fn measure(mode: &str, running: &Running, distro: &str, flood_bytes: usize) -> Result<()> {
     let terminal = &running.terminal;
-    terminal.wait_for(b"$ ", 0, TIMEOUT)?;
+    terminal.wait_for(b"$", 0, TIMEOUT)?;
     std::thread::sleep(Duration::from_millis(500));
     // M-03, indicative: 30 keystrokes, each erased again.
     let mut samples = Vec::new();
@@ -814,7 +814,7 @@ fn live_6_fallback_measurements() -> Result<()> {
     ensure!(bash.kernel.wsl_fallback() == Some(FallbackReason::NotShipped));
     ensure!(bash.integration.is_none());
     let prompt = Instant::now();
-    bash.terminal.wait_for(b"$ ", 0, TIMEOUT)?;
+    bash.terminal.wait_for(b"$", 0, TIMEOUT)?;
     println!(
         "MEASURE start.fallback_to_prompt_ms {:.0}",
         (took + prompt.elapsed()).as_secs_f64() * 1000.0
@@ -870,7 +870,7 @@ fn live_8_wsl_shutdown_loses_the_session() -> Result<()> {
     let Some(distro) = distro("live_8_wsl_shutdown_loses_the_session") else { return Ok(()) };
     let setup = setup(agent_path()?)?;
     let (bash, _) = start(&launch(&distro, "/bin/bash", KernelLevel::Raw), &setup)?;
-    bash.terminal.wait_for(b"$ ", 0, TIMEOUT)?;
+    bash.terminal.wait_for(b"$", 0, TIMEOUT)?;
     let stopped = Instant::now();
     let shutdown = Command::new(launcher()?.program).arg("--shutdown").status()?;
     ensure!(shutdown.success(), "wsl --shutdown: {shutdown:?}");
