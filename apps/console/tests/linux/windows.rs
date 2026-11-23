@@ -163,6 +163,17 @@ fn scenario_k(d: &mut Driver) {
     type_into(d, FIRST, "a1", true);
     let a1 = wait_for(20, || got(d, "a1"));
     type_into(d, SECOND, "b1", true);
+    // Spec §4.6: the window that did not type says another one did (for 10 s).
+    d.use_window(FIRST, 10);
+    let typing = wait_for(5, || d.by_id("console.pane.typing").map(|node| node.name));
+    d.use_window(SECOND, 10);
+    let quiet = d.by_id("console.pane.typing").is_none();
+    d.check(
+        "K",
+        "the other window says another window is typing",
+        typing.as_deref() == Some("Another window is typing") && quiet,
+        format!("A: {typing:?}; B shows it too: {}", !quiet),
+    );
     let b1 = wait_for(20, || got(d, "b1"));
     let (cols_a, cols_b) = (cols(a1.as_deref()), cols(b1.as_deref()));
     d.check(
@@ -179,16 +190,6 @@ fn scenario_k(d: &mut Driver) {
         "the wider window letterboxes the narrower terminal",
         box_a.is_some(),
         format!("A: screen and cells {:?}", screen_and_cells(d)),
-    );
-    // Spec §4.6: the window that did not type says another one did.
-    let typing = wait_for(5, || d.by_id("console.pane.typing").map(|node| node.name));
-    d.use_window(SECOND, 10);
-    let quiet = d.by_id("console.pane.typing").is_none();
-    d.check(
-        "K",
-        "the other window says another window is typing",
-        typing.as_deref() == Some("Another window is typing") && quiet,
-        format!("A: {typing:?}; B shows it too: {}", !quiet),
     );
     d.desktop.shot("k-2-size-follows", None);
 

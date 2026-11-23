@@ -613,17 +613,18 @@ function ScenarioK {
   TypeInto $a 'a1' -Enter
   $a1 = WaitFor { GotLine $a 'a1' } 20
   TypeInto $b 'b1' -Enter
-  $b1 = WaitFor { GotLine $b 'b1' } 20
-  $colsA = ColsOf "$a1"; $colsB = ColsOf "$b1"
-  Check 'K' 'the terminal width follows the window that typed' (($colsA -gt 0) -and ($colsB -gt 0) -and ($colsA -gt $colsB)) "after A typed: $a1; after B typed: $b1"
-  $boxA = ScreenAndCells $a
-  Check 'K' 'the wider window letterboxes the narrower terminal' (($boxA[0] -gt 0) -and ($boxA[0] -lt $boxA[1] - 20)) "A: screen $($boxA[0]) px in cells $($boxA[1]) px"
-  # Spec §4.6: the window that did not type says another one did.
+  # Spec §4.6: the window that did not type says another one did (for 10 s).
   $script:win = $a
   $typing = WaitFor { $t = ById 'console.pane.typing'; if ($t) { $t.Current.Name } } 5
   $script:win = $b
   $quiet = $null -eq (ById 'console.pane.typing')
   Check 'K' 'the other window says another window is typing' (($typing -eq 'Another window is typing') -and $quiet) "A: $typing; B shows it too: $(-not $quiet)"
+  $b1 = WaitFor { GotLine $b 'b1' } 20
+  $colsA = ColsOf "$a1"; $colsB = ColsOf "$b1"
+  Check 'K' 'the terminal width follows the window that typed' (($colsA -gt 0) -and ($colsB -gt 0) -and ($colsA -gt $colsB)) "after A typed: $a1; after B typed: $b1"
+  $boxA = WaitFor { $box = ScreenAndCells $a; if (($box[0] -gt 0) -and ($box[0] -lt $box[1] - 20)) { $box } } 10
+  if ($null -eq $boxA) { $boxA = ScreenAndCells $a }
+  Check 'K' 'the wider window letterboxes the narrower terminal' (($boxA[0] -gt 0) -and ($boxA[0] -lt $boxA[1] - 20)) "A: screen $($boxA[0]) px in cells $($boxA[1]) px"
   ShotBoth 'k-2-size-follows' $a $b
 
   # Interleaved keys from both windows: one line, each key once, in order.
@@ -639,7 +640,8 @@ function ScenarioK {
   TypeInto $a 'a2' -Enter
   $a2 = WaitFor { GotLine $a 'a2' } 20
   Check 'K' 'the width follows A again when A types' ((ColsOf "$a2") -eq $colsA) "$a2"
-  $boxB = ScreenAndCells $b
+  $boxB = WaitFor { $box = ScreenAndCells $b; if (($box[0] -gt 0) -and ($box[0] -gt $box[1])) { $box } } 10
+  if ($null -eq $boxB) { $boxB = ScreenAndCells $b }
   Check 'K' 'the narrower window clips the wider terminal' (($boxB[0] -gt 0) -and ($boxB[0] -gt $boxB[1])) "B: screen $($boxB[0]) px in cells $($boxB[1]) px"
   TypeInto $a 'end' -Enter
   $done = WaitFor { $h = HeaderOf 'kloop'; if ($h -and $h.Label -notmatch 'running') { $h } } 30
