@@ -160,7 +160,7 @@ impl BatchWatch {
     }
 
     /// The batch's run of `cell`: its latest run, when it is not the one it had before.
-    fn run_of<'a>(document: &'a Document, cell: CellId, before: Option<RunId>) -> Option<&'a Run> {
+    fn run_of(document: &Document, cell: CellId, before: Option<RunId>) -> Option<&Run> {
         let CellKind::Command(command) = &document.cell(cell)?.kind else { return None };
         let latest = *command.runs.last()?;
         (Some(latest) != before).then(|| document.run(latest)).flatten()

@@ -2904,7 +2904,7 @@ fn read_runbook(path: &std::path::Path) -> Result<(Runbook, String), String> {
 fn home_dir() -> PathBuf {
     ["USERPROFILE", "HOME"]
         .iter()
-        .filter_map(|name| std::env::var_os(name))
+        .filter_map(std::env::var_os)
         .map(PathBuf::from)
         .find(|path| path.is_absolute())
         .unwrap_or_else(|| PathBuf::from("."))
