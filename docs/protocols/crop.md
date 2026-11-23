@@ -48,7 +48,7 @@ The kinds of schema version 1 and their payloads:
 
 | Kind | Payload |
 |---|---|
-| `console.table` | `{"columns": [{"name": "...", "type": "string" \| "number" \| "boolean"}], "rows": [[...]]}`: 1 to 1,024 columns, one cell per column, each `null` or a value of its column's type; the canonical payload writes a number in the shorter of its plain and exponent form (`1e15`, `12`), never longer than the producer wrote it |
+| `console.table` | `{"columns": [{"name": "...", "type": "string" \| "number" \| "boolean"}], "rows": [[...]]}`: 1 to 1,024 columns, one cell per column, each `null` or a value of its column's type; the canonical payload writes a number in the shorter of its plain and exponent form (`1e15`, `12`), at most one byte longer than the producer wrote it (a number written as `11e3` becomes `11000`) |
 | `console.image` | `{"asset": 0, "width": 640, "height": 480, "alt": "..."}`: exactly one asset, PNG, JPEG, GIF, or WebP, at most 50 megapixels; size and text optional |
 | `console.markdown` | `{"markdown": "..."}`; without it, the fallback text is the Markdown |
 | `console.text` | `{"text": "..."}`; without it, the fallback text is the text |

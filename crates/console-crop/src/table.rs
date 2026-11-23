@@ -99,8 +99,8 @@ impl Serialize for Cell {
     }
 }
 
-/// A number as JSON: the shortest of its plain and its exponent form (`1e15`, not
-/// `1000000000000000`; `12`, not `12.0`), so that the canonical payload is never larger than the
+/// `1000000000000000`; `12`, not `12.0`), so that a number takes at most one byte more than the
+/// producer wrote (`11e3` has no shorter form than `11000`).
 /// numbers a producer wrote, whatever form they wrote them in.
 pub(crate) fn serialize_number<S: Serializer>(
     value: f64,
@@ -1131,7 +1131,8 @@ mod tests {
             // A leading zero is no JSON.
             prop_assume!(serde_json::from_str::<Value>(&text).is_ok());
             let canonical = canonical_number(&text);
-            prop_assert!(canonical.len() <= text.len(), "{} -> {}", text, canonical);
+            // A producer's own `11e3` has no shorter form than `11000`: one byte at most.
+            prop_assert!(canonical.len() <= text.len() + 1, "{} -> {}", text, canonical);
             prop_assert_eq!(serde_json::from_str::<f64>(&canonical).unwrap(), value);
             // A second pass changes nothing.
             prop_assert_eq!(canonical_number(&canonical), canonical);

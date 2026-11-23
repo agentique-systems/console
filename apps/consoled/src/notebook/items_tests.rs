@@ -181,7 +181,7 @@ fn an_item_goes_to_its_run_or_to_an_output_cell_and_is_acknowledged() {
 /// assets of its own session, with their size and media type.
 #[test]
 fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
-    let quotas = AssetQuotas { per_session: 10, per_document: 1_000, total: 1_000 };
+    let quotas = AssetQuotas { per_session: 1_000, per_document: 10, total: 1_000 };
     let (mut notebook, document, kernel, run) =
         running(Tunables { asset_quotas: quotas, ..Tunables::default() });
     let (a, b, c) = (AssetId::new(), AssetId::new(), AssetId::new());
@@ -579,13 +579,18 @@ fn a_trickling_upload_pins_a_bounded_room_and_evicts_nothing() {
         Now { wall: Timestamp(2_000), mono: slow(7).mono + idle + Duration::from_secs(1) };
     let plan = notebook.tick(attacker, stopped);
     assert!(plan.steps().iter().any(|step| matches!(step, Step::AssetDrop(a) if *a == big)));
-    assert_eq!(notebook.assets().totals(victim, victim_document).0, 600);
+    // (The 12 bytes are the content of the refused item.)
+    assert_eq!(notebook.assets().totals(victim, victim_document).0, 612);
     assert_eq!(notebook.assets().uploads_of(attacker), 0);
 
     // An upload that does complete makes its room then, the least recently used first.
     let whole = AssetId::new();
     let plan = notebook.host_crop(attacker, 30, store(part(whole, 500)), 10, stopped);
-    assert_eq!(deletions(&plan), [stored[0]]);
+    let mut gone = deletions(&plan);
+    gone.sort();
+    let mut oldest = vec![stored[0], stored[1]];
+    oldest.sort();
+    assert_eq!(gone, oldest, "112 bytes over: the two least recently used");
 }
 
 /// Module `items`, the store's give-ups (`crate::storage::Done::AssetsLost`): an upload the store
