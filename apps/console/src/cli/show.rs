@@ -427,15 +427,18 @@ mod tests {
         let shown = prepare(&path, None).unwrap();
         assert_eq!(shown.item.kind, KIND_TABLE);
         let wire = String::from_utf8(shown.item.to_json()).unwrap();
+        // The payload as sent; the fallback text beside it writes numbers below 1e16 out in
+        // full for people to read (`table::Cell::text`), so it is not checked here.
+        let sent = serde_json::from_str::<serde_json::Value>(&wire).unwrap()["payload"].to_string();
         let canonical = checks(&shown).unwrap();
-        for text in [&wire, &canonical] {
+        for text in [&sent, &canonical] {
             assert!(text.contains("1e15") && text.contains("2.5e-7"), "{}", &text[..200]);
             assert!(!text.contains("1000000000000000"), "{}", &text[..200]);
         }
-        // The payload the daemon stores is what the producer measured, and the message is that
-        // payload and a little more.
+        // The payload the daemon stores is what the producer measured, and the payload sent is
+        // that payload and a little more.
         assert!(canonical.len() <= file.len(), "{} > {}", canonical.len(), file.len());
-        assert!(wire.len() < canonical.len() + 1_000, "{} vs {}", wire.len(), canonical.len());
+        assert!(sent.len() < canonical.len() + 1_000, "{} vs {}", sent.len(), canonical.len());
         // A second pass changes nothing: the daemon's form is a fixed point.
         let again = ItemMessage {
             payload: serde_json::from_str(&canonical).unwrap(),
