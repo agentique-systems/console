@@ -415,6 +415,7 @@ fn an_unchanged_kernel_status_is_passed_on_once() {
         size: TerminalSize::new(80, 24).expect("a valid size"),
         cwd: None,
         fallback_run: None,
+        wsl: None,
     };
     let mut statuses = Statuses::default();
     assert!(statuses.changes(&live), "the first status");
