@@ -11,11 +11,12 @@
 //!
 //! # The workbench (spec §3.9, §3.10)
 //!
-//! The daemon sends no stream of workspace and view changes (contract C-2.1): clients list
-//! them. The link lists the whole workbench ([`WorkbenchState`]) when a connection opens, when
-//! the window asks ([`DaemonRequest::Refresh`]), and after every workbench operation
-//! ([`DaemonRequest::Workbench`]) except a layout transaction or a rename that succeeded, whose
-//! answer carries the one view or workspace that changed.
+//! The link lists the whole workbench ([`WorkbenchState`]) when a connection opens, when the
+//! window asks ([`DaemonRequest::Refresh`]), and after every workbench operation
+//! ([`DaemonRequest::Workbench`]) except a layout transaction, a rename, a run batch, or a
+//! settings request that succeeded, whose answer carries what changed. A daemon of client
+//! protocol 2.3 also streams what other clients change ([`DaemonEvent::WorkbenchChanged`]): a
+//! view `console runbook open` made, for example.
 //!
 //! Nothing ends a kernel unless the user chose it: the only requests here that end one are
 //! [`WorkbenchOp::EndKernel`], [`WorkbenchOp::RestartKernel`], and the kernels a user named in a
@@ -27,7 +28,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use console_domain::clipboard::ClipboardRequest;
+use console_domain::clipboard::{ClipboardPolicy, ClipboardRequest};
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, NewCell, Snapshot};
 use console_domain::history::{HistoryEntry, HistoryQuery};
@@ -38,10 +39,13 @@ use console_domain::ids::{
 use console_domain::input::InputEvent;
 use console_domain::kernel::{KernelSessionInfo, Profile, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
+use console_domain::run::RunMarks;
 use console_domain::screen::ScreenUpdate;
 use console_domain::search::{SearchPage, SearchRequest};
-use console_domain::workspace::{LayoutNode, ScrollAnchor, Surface, View, Workspace};
-use console_protocol::client::{ClipboardSettled, ItemContent};
+use console_domain::workspace::{
+    LayoutNode, ScrollAnchor, Surface, View, Workspace, WorkspaceSettings,
+};
+use console_protocol::client::{ClipboardSettled, ItemContent, WorkbenchChange};
 use console_protocol::common::ErrorCode;
 
 use crate::rich::image::ImageRefusal;
@@ -245,18 +249,57 @@ pub enum WorkbenchOp {
         /// The kernel session.
         kernel: KernelSessionId,
     },
+    /// Open a runbook the window parsed (`import_runbook`, spec §3.7): a new notebook surface
+    /// whose command cells are imported and have no runs. Starts no kernel; runs nothing.
+    ImportRunbook {
+        /// The surface's title.
+        title: String,
+        /// The profile its kernel will start from.
+        profile: ProfileId,
+        /// The cells, in order.
+        cells: Vec<NewCell>,
+    },
+    /// Run all, from here, or a selection (`run_cells`, spec §3.6): one run of each cell, in
+    /// order, each at the revision the user confirmed; the rest is withdrawn at the first
+    /// failure. Carried in order after a [`WorkbenchOp::StartKernel`] sent before it.
+    RunCells {
+        /// The document.
+        document: DocumentId,
+        /// Each cell with the revision the confirmation showed.
+        cells: Vec<(CellId, u64)>,
+    },
+    /// Read a workspace's settings (`get_workspace_settings`, spec §10.6).
+    GetWorkspaceSettings {
+        /// The workspace.
+        workspace: WorkspaceId,
+    },
+    /// Replace a workspace's clipboard setting at the settings' revision
+    /// (`set_workspace_settings`, spec §12.2).
+    SetWorkspaceSettings {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// The settings' own revision.
+        revision: u64,
+        /// The new clipboard setting.
+        clipboard: ClipboardPolicy,
+    },
 }
 
 impl WorkbenchOp {
     /// Whether the window lists the workbench again after the operation's answer (see the
-    /// module documentation): every operation except a layout transaction or a rename that
-    /// succeeded.
+    /// module documentation): every operation except a layout transaction, a rename, a run
+    /// batch, or a settings request that succeeded.
     #[must_use]
     pub fn refreshes_after(&self, succeeded: bool) -> bool {
         !(succeeded
             && matches!(
                 self,
-                Self::ApplyLayout { .. } | Self::RenameView { .. } | Self::RenameWorkspace { .. }
+                Self::ApplyLayout { .. }
+                    | Self::RenameView { .. }
+                    | Self::RenameWorkspace { .. }
+                    | Self::RunCells { .. }
+                    | Self::GetWorkspaceSettings { .. }
+                    | Self::SetWorkspaceSettings { .. }
             ))
     }
 }
@@ -272,6 +315,10 @@ pub enum WorkbenchReply {
     Surface(Surface),
     /// The kernel session that was started.
     Kernel(Box<KernelSessionInfo>),
+    /// A workspace's settings.
+    Settings(WorkspaceSettings),
+    /// The runs a batch queued, in the order of its cells.
+    Runs(Vec<RunId>),
     /// Done; nothing to return.
     Done,
 }
@@ -440,6 +487,9 @@ pub enum DaemonEvent {
     /// [`DaemonRequest::FetchText`] the link had no room for (too many wait): not a failure;
     /// the pane asks again after its retry delay.
     NoRoom(Box<DaemonRequest>),
+    /// A workspace, view, surface, profile, or setting changed (client protocol 2.3's
+    /// workbench stream): by another client, or by this window.
+    WorkbenchChanged(Box<WorkbenchChange>),
 }
 
 /// What the window asks of the daemon (spec §7.3). Every request names its target by ID.
@@ -565,6 +615,15 @@ pub enum DaemonRequest {
     },
     /// Delete the output of one finished run (`clear_output`, spec §3.10 "Clear output").
     ClearRunOutput(RunId),
+    /// Pin or bookmark a run, or take the marks off (`set_run_marks`, spec §3.4, §10.3).
+    SetRunMarks {
+        /// The document.
+        document: DocumentId,
+        /// The run.
+        run: RunId,
+        /// Its marks from now on.
+        marks: RunMarks,
+    },
     /// Append a command cell with this text and run it; the daemon queues it while another
     /// run is in progress (`submit_command`, spec §3.3, §3.6).
     Submit {

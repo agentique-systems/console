@@ -83,9 +83,10 @@ pub const MAX_NAME_LEN: usize = 64;
 /// The largest marker or record file read, in bytes.
 const MAX_MARKER_BYTES: u64 = 256;
 
-/// The programs that do not hold their build in use yet: the GUI. On Linux and macOS a build
-/// with one of them is not marked (see the module documentation).
-pub const UNHELD_PROGRAMS: &[&str] = &["console"];
+/// The programs that do not hold their build in use yet: the window, `console-gui` (the command
+/// line, `console`, holds it; ADR-117). On Linux and macOS a build with one of them is not
+/// marked (see the module documentation).
+pub const UNHELD_PROGRAMS: &[&str] = &["console-gui"];
 
 /// Why a build could not be read, installed, held, or collected.
 #[derive(Debug, thiserror::Error)]
@@ -632,7 +633,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("builds");
         let gui = source(temp.path(), "gui", "gui");
-        let gui_name = format!("console{}", std::env::consts::EXE_SUFFIX);
+        let gui_name = format!("console-gui{}", std::env::consts::EXE_SUFFIX);
         let files = [(gui.clone(), PathBuf::from(&gui_name))];
         let installed = install(&root, "g", &channel(), 1, &files);
         if cfg!(windows) {

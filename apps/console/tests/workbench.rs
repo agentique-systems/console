@@ -39,8 +39,8 @@
 //! ```text
 //! xtask remote run --os windows --desktop --direct-nextest --prepare "xtask conpty" --wp M2-04 -- \
 //!     nextest run \
-//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled \
-//!     -p console-host --run-ignored only --no-capture --no-fail-fast the_workbench_on_a_desktop
+//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p console-gui \
+//!     -p consoled -p console-host --run-ignored only --no-capture --no-fail-fast the_workbench_on_a_desktop
 //! ```
 
 /// Ignored unless asked for; see the top of this file.
@@ -157,11 +157,12 @@ mod real {
              input; they run only as {DESKTOP_USER} on an EC2 desktop builder"
         );
         let console = PathBuf::from(env!("CARGO_BIN_EXE_console"));
-        for program in ["consoled.exe", "console-host.exe"] {
+        for program in ["console-gui.exe", "consoled.exe", "console-host.exe"] {
             let path = console.with_file_name(program);
             assert!(
                 path.is_file(),
-                "{} is missing: build it in the same command (`-p consoled -p console-host`)",
+                "{} is missing: build it in the same command \
+                 (`-p console-gui -p consoled -p console-host`)",
                 path.display()
             );
         }

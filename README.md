@@ -66,10 +66,10 @@ machine without those two tools it compiles them: about 12 minutes and 900 MB of
 an 8-core machine (the pinned toolchain is also downloaded on the first `cargo` command).
 `cargo xtask bootstrap --check` only reports what is missing.
 
-The GUI crates (`console-ui`, `console`) are not built by default because GPUI is heavy:
+The GUI crates (`console-ui`, `console-gui`) are not built by default because GPUI is heavy:
 
 ```sh
-cargo build -p console          # the desktop application
+cargo build -p console -p console-gui   # the command line and the window it starts
 cargo xtask ci --gui            # the gate for the GUI crates
 ```
 
@@ -81,11 +81,11 @@ Both programs run in the foreground, so a debugger can attach.
 
 ```sh
 cargo run -p consoled -- --foreground --channel dev    # the daemon
-cargo run -p console -- --channel dev                  # the application
+cargo run -p console-gui -- --channel dev              # the window
 ```
 
-The window shows the empty workspace list and, at the bottom, "Daemon: connected". (`console
-daemon status` does not exist yet, spec F-044.)
+The window shows the empty workspace list and, at the bottom, "Daemon: connected".
+`console --channel dev daemon status` says the same from a terminal (spec F-044).
 
 ## Try a build
 
@@ -148,7 +148,8 @@ it does, the Linux and macOS results are pending.
 ## Repository layout
 
 ```text
-apps/console        GPUI application and CLI
+apps/console        the command line (no GPUI); without a command it starts the window
+apps/console-gui    the window: the GPUI application (Windows-subsystem on Windows, ADR-117)
 apps/consoled       per-user daemon that owns sessions
 crates/             console-domain, console-protocol, console-platform, console-pty, ...
 xtask/              cargo xtask: bootstrap, ci, hygiene, conpty, vt, remote (Rust only)

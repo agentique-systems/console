@@ -193,6 +193,9 @@ function Shot([string] $name) {
 # inside a job object that forbids breakaway, and a daemon started from inside it would be
 # refused (spec §6.8). The shell opens a launcher file; the window is found by its process.
 $script:launches = 0
+# The window is console-gui.exe beside console.exe (ADR-117): console.exe, started without a
+# command, starts it detached and returns. The window's process is the one to find.
+$Gui = Join-Path (Split-Path -Parent $Exe) 'console-gui.exe'
 function StartConsole {
   $script:launches += 1
   $launcher = Join-Path $Out "launch-$($script:launches).cmd"
@@ -201,13 +204,13 @@ function StartConsole {
   # carries it (spec §5.3): the session host finds it through the same cache variable.
   $cache = if ($env:CONSOLE_DEV_CACHE) { 'set "CONSOLE_DEV_CACHE=' + $env:CONSOLE_DEV_CACHE + '"' + "`r`n" } else { '' }
   [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$line`r`n")
-  $before = @(Get-Process -Name console -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+  $before = @(Get-Process -Name console-gui -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
   Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
   $script:proc = WaitFor {
-    Get-Process -Name console -ErrorAction SilentlyContinue |
-      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Exe } | Select-Object -First 1
+    Get-Process -Name console-gui -ErrorAction SilentlyContinue |
+      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Gui } | Select-Object -First 1
   } 60
-  if ($null -eq $script:proc) { Log 'console.exe did not start'; return $false }
+  if ($null -eq $script:proc) { Log 'the window (console-gui.exe) did not start'; return $false }
   $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
   # The process may own small helper windows: look the window up again, and take its largest.
   $script:win = WaitFor {

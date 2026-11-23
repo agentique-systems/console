@@ -84,11 +84,15 @@ pub enum CellAction {
     Compare,
     /// Show or hide the cell's run history (spec §3.6). Drawn as the "earlier runs" fact.
     ShowHistory,
+    /// Pin the run the cell shows, or unpin it (spec §3.4 "pin run", §10.3: pruned last).
+    Pin,
+    /// Bookmark the run the cell shows, or remove the bookmark (spec §3.4).
+    Bookmark,
 }
 
 impl CellAction {
     /// Every action, in the order the header offers them and the keyboard focus visits them.
-    pub const ALL: [CellAction; 8] = [
+    pub const ALL: [CellAction; 10] = [
         CellAction::ToggleCollapse,
         CellAction::CopyCommand,
         CellAction::RunAgain,
@@ -97,6 +101,8 @@ impl CellAction {
         CellAction::Edit,
         CellAction::Compare,
         CellAction::ShowHistory,
+        CellAction::Pin,
+        CellAction::Bookmark,
     ];
 
     /// Stable identifier of the action; the last part of [`action_id`].
@@ -111,6 +117,8 @@ impl CellAction {
             Self::Edit => "edit",
             Self::Compare => "compare",
             Self::ShowHistory => "history",
+            Self::Pin => "pin",
+            Self::Bookmark => "bookmark",
         }
     }
 
@@ -128,6 +136,19 @@ impl CellAction {
             Self::Edit => "Edit",
             Self::Compare => "Compare",
             Self::ShowHistory => "Run history",
+            Self::Pin => "Pin run",
+            Self::Bookmark => "Bookmark run",
+        }
+    }
+
+    /// The name of the action as `content`'s header offers it: a mark that is set offers to
+    /// take it off ("Unpin run", "Remove bookmark").
+    #[must_use]
+    pub fn label_in(self, content: &HeaderContent) -> &'static str {
+        match self {
+            Self::Pin if content.pinned => "Unpin run",
+            Self::Bookmark if content.bookmarked => "Remove bookmark",
+            other => other.label(content.collapsed),
         }
     }
 }
@@ -149,6 +170,11 @@ pub struct HeaderExtras {
     pub earlier: Option<(usize, usize)>,
     /// The cell is the one the pane's cell commands act on: its frame is marked.
     pub current: bool,
+    /// The cell came from an imported runbook and has neither run nor been edited (spec §3.7
+    /// "imported" marker, §12.2).
+    pub imported: bool,
+    /// The cell is in the pane's selection, for *Run the selection* (spec §3.6).
+    pub selected: bool,
 }
 
 /// The parts of a command header that a test can find by [`part_id`].
@@ -182,6 +208,12 @@ pub enum HeaderPart {
     Showing,
     /// The cell's draft.
     Draft,
+    /// The "imported" marker of a cell from a runbook that has not run (spec §3.7).
+    Imported,
+    /// The marks of the run shown: pinned, bookmarked (spec §3.4).
+    Marks,
+    /// The "selected" marker of a cell in the pane's selection (spec §3.6).
+    Selected,
 }
 
 /// The id of the header of `cell`: its GPUI element id, its external accessibility id (UI
@@ -216,6 +248,9 @@ pub fn part_id(cell: CellId, part: HeaderPart) -> String {
         HeaderPart::Lines => "lines",
         HeaderPart::Showing => "showing",
         HeaderPart::Draft => "draft",
+        HeaderPart::Imported => "imported",
+        HeaderPart::Marks => "marks",
+        HeaderPart::Selected => "selected",
     };
     format!("console.cell.{cell}.header.{part}")
 }
@@ -234,6 +269,9 @@ pub struct RunningClock {
 /// The text of the marker on a run a runbook asked for (spec §3.4 "a visible marker if it came
 /// from a runbook").
 pub const RUNBOOK_MARKER: &str = "runbook";
+
+/// The text of the marker on a cell imported from a runbook that has not run (spec §3.7).
+pub const IMPORTED_MARKER: &str = "imported";
 
 /// What the facts row says about a cell that has no run yet.
 pub const NOT_RUN: &str = "not run";
@@ -278,6 +316,14 @@ pub struct HeaderContent {
     pub history_open: bool,
     /// The cell is the one the pane's cell commands act on.
     pub current: bool,
+    /// The cell is imported from a runbook and has not run (spec §3.7).
+    pub imported: bool,
+    /// The run shown is pinned (spec §3.4).
+    pub pinned: bool,
+    /// The run shown is bookmarked (spec §3.4).
+    pub bookmarked: bool,
+    /// The cell is in the pane's selection (spec §3.6).
+    pub selected: bool,
 }
 
 /// Decides what the header of `model` shows (spec §3.4).
@@ -363,8 +409,11 @@ pub fn header_content_with(model: &CommandHeaderModel, extras: &HeaderExtras) ->
             CellAction::Edit => notebook,
             CellAction::Compare => notebook && finished && model.earlier_runs > 0,
             CellAction::ShowHistory => notebook && model.earlier_runs > 0,
+            CellAction::Pin | CellAction::Bookmark => notebook && run.is_some(),
         })
         .collect();
+    let pinned = run.is_some_and(|run| run.marks.pinned);
+    let bookmarked = run.is_some_and(|run| run.marks.bookmarked);
     let draft = extras.draft.as_deref().map(|draft| single_line(draft, HEADER_COMMAND_MAX_COLS));
     let showing = extras.earlier.map(|(place, of)| format!("run {place} of {of}"));
 
@@ -384,6 +433,18 @@ pub fn header_content_with(model: &CommandHeaderModel, extras: &HeaderExtras) ->
         label.push("unverified".to_owned());
     }
     label.extend(origin.map(|_| "from a runbook".to_owned()));
+    if extras.imported {
+        label.push("imported from a runbook".to_owned());
+    }
+    if pinned {
+        label.push("pinned".to_owned());
+    }
+    if bookmarked {
+        label.push("bookmarked".to_owned());
+    }
+    if extras.selected {
+        label.push("selected".to_owned());
+    }
     label.extend(earlier_runs.clone());
     label.extend(showing.as_ref().map(|showing| format!("showing {showing}")));
     if let Some(lines) = &lines {
@@ -424,6 +485,10 @@ pub fn header_content_with(model: &CommandHeaderModel, extras: &HeaderExtras) ->
         showing,
         history_open: extras.history_open,
         current: extras.current,
+        imported: extras.imported,
+        pinned,
+        bookmarked,
+        selected: extras.selected,
     }
 }
 
@@ -975,6 +1040,8 @@ mod tests {
             history_open: true,
             earlier: Some((1, 2)),
             current: true,
+            imported: false,
+            selected: false,
         };
         let content = header_content_with(&model, &extras);
         assert_eq!(
@@ -986,6 +1053,8 @@ mod tests {
                 CellAction::Edit,
                 CellAction::Compare,
                 CellAction::ShowHistory,
+                CellAction::Pin,
+                CellAction::Bookmark,
             ]
         );
         assert_eq!(content.draft.as_deref(), Some("cargo test parser"));
@@ -1008,5 +1077,33 @@ mod tests {
             CellAction::Edit | CellAction::Cancel | CellAction::Compare | CellAction::ShowHistory
         )));
         assert_eq!(plain.draft, None);
+    }
+
+    /// Spec §3.4, §3.7: an imported cell says so before its first run; a run's marks are shown
+    /// and announced, and its buttons offer to take a set mark off.
+    #[test]
+    fn imported_cells_and_marked_runs_say_so() {
+        let mut model = finished();
+        model.run = None;
+        let extras = HeaderExtras { notebook: true, imported: true, ..HeaderExtras::default() };
+        let content = header_content_with(&model, &extras);
+        assert!(content.imported);
+        assert!(content.label.starts_with("not run, imported from a runbook"), "{}", content.label);
+        assert!(!content.actions.contains(&CellAction::Pin), "no run to pin");
+
+        let mut marked = finished();
+        if let Some(run) = marked.run.as_mut() {
+            run.marks.pinned = true;
+            run.marks.bookmarked = true;
+        }
+        let extras = HeaderExtras { notebook: true, selected: true, ..HeaderExtras::default() };
+        let content = header_content_with(&marked, &extras);
+        assert!(content.pinned && content.bookmarked && content.selected);
+        assert!(content.label.contains("pinned, bookmarked, selected"), "{}", content.label);
+        assert_eq!(CellAction::Pin.label_in(&content), "Unpin run");
+        assert_eq!(CellAction::Bookmark.label_in(&content), "Remove bookmark");
+        let plain = header_content_with(&finished(), &HeaderExtras::default());
+        assert_eq!(CellAction::Pin.label_in(&plain), "Pin run");
+        assert_eq!(CellAction::Bookmark.label_in(&plain), "Bookmark run");
     }
 }

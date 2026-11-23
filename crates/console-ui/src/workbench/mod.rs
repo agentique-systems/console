@@ -37,7 +37,10 @@ mod model;
 use console_domain::ids::{KernelSessionId, ViewId};
 use gpui::{App, KeyBinding, actions};
 
-pub use dialog::{Answer, Dialog, DialogInput, Purpose, body_id, dialog_element, dialog_id};
+pub use dialog::{
+    Answer, BatchKind, Dialog, DialogInput, Purpose, body_id, command_face, command_id,
+    dialog_element, dialog_id,
+};
 pub use layout::{Direction, LayoutOp};
 pub use model::{
     ClosedPane, FIRST_VIEW_NAME, Impact, KernelRow, Selection, SidebarItem, Workbench,
@@ -127,6 +130,14 @@ actions!(
         ShowInView,
         /// Reads the keymap file again (spec §10.6).
         ReloadKeyBindings,
+        /// Opens a Markdown file as a runbook in a notebook of its own; nothing runs (spec §3.7).
+        OpenRunbook,
+        /// Writes the focused notebook as a runbook: its notes and commands (spec §3.7).
+        ExportRunbook,
+        /// Changes the clipboard setting of the shown view's workspace (spec §10.6, §12.2).
+        ClipboardSetting,
+        /// Lists the bookmarked runs of the focused notebook (spec §3.4).
+        ShowBookmarks,
     ]
 );
 

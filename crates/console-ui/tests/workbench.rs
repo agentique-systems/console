@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
-use console_domain::document::{Document, SystemNotice};
+use console_domain::document::{Document, NewCell, SystemNotice};
 use console_domain::env::ExecEnv;
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId,
@@ -358,6 +358,18 @@ fn apply(
             owner.views.push(view.id);
             Ok(WorkbenchReply::View(view))
         }
+        // As `consoled` imports a runbook: a surface whose command cells are imported, no runs.
+        WorkbenchOp::ImportRunbook { title, profile, cells } => {
+            let surface =
+                Surface::new(SurfaceId::new(), title.clone(), DocumentId::new(), *profile).unwrap();
+            let cells = cells.iter().cloned().map(|cell| (CellId::new(), cell)).collect();
+            let document = Document::import(surface.document, surface.id, cells).unwrap();
+            state.documents.insert(surface.document, document);
+            state.workbench.surfaces.push(surface.clone());
+            Ok(WorkbenchReply::Surface(surface))
+        }
+        // Recorded; the runs are the daemon's (tested in `consoled` and `apps/console`).
+        WorkbenchOp::RunCells { .. } => Ok(WorkbenchReply::Runs(Vec::new())),
         _ => Err(refused(ErrorCode::Unsupported)),
     };
     (result, changed)
@@ -506,6 +518,96 @@ fn the_window_shows_the_workbench_and_a_one_pane_view_has_no_split_ui(cx: &mut T
             .iter()
             .any(|r| matches!(r, DaemonRequest::GetPaneDraft { pane: p, .. } if *p == pane))
     );
+}
+
+/// Spec §18 Scenario I in the window, headless (spec §3.6, §3.7, §12.2): a Markdown file with
+/// headings, notes, and three `pwsh` blocks opens, after the profile is chosen, as a notebook in
+/// a view of its own; nothing runs and no kernel starts. *Run all* lists the three commands in
+/// order before anything runs; Cancel runs nothing; confirmed, the kernel is started and the
+/// three cells are sent as one batch, each at the revision the list showed.
+#[gpui::test]
+fn a_runbook_opens_without_running_and_run_all_lists_its_commands_first(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deploy.md");
+    std::fs::write(
+        &path,
+        "# Deploy\n\nThree steps.\n\n```pwsh\nGet-Date\n```\n\nThen:\n\n```pwsh\ncmd /c exit 3\n```\n\n\
+         ```bash\nls\n```\n\n```pwsh\nWrite-Output never\n```\n",
+    )
+    .unwrap();
+    window.update(&mut cx, |root, window, cx| root.open_runbook(path, window, cx)).unwrap();
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).dialog.as_deref(), Some("Open runbook \u{201c}Deploy\u{201d}"));
+    let pwsh = daemon.lock().workbench.profiles[0].id;
+    let dialog = window.read_with(&cx, |root, _| root.dialog().cloned()).unwrap().unwrap();
+    assert_eq!(dialog.buttons[0].label, "PowerShell 7 (runs 3 of 4 code blocks)");
+    // Nothing is imported before the profile is chosen.
+    assert!(
+        !daemon.workbench_ops().iter().any(|op| matches!(op, WorkbenchOp::ImportRunbook { .. }))
+    );
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+
+    let ops = daemon.workbench_ops();
+    let Some(WorkbenchOp::ImportRunbook { title, profile, cells }) =
+        ops.iter().find(|op| matches!(op, WorkbenchOp::ImportRunbook { .. }))
+    else {
+        panic!("the runbook was imported: {ops:?}")
+    };
+    assert_eq!((title.as_str(), *profile), ("Deploy", pwsh));
+    assert_eq!(cells.iter().filter(|cell| matches!(cell, NewCell::Command(_))).count(), 3);
+    // The bash block is a note, and a notice says so.
+    assert!(shown(window, &cx).toast.is_some_and(|toast| toast.contains("1 block for bash")));
+    // A view of its own, shown; no kernel was started.
+    let view = active_view(window, &cx);
+    assert_eq!(daemon.view_of(view).name, "Deploy");
+    assert!(!ops.iter().any(|op| matches!(op, WorkbenchOp::StartKernel { .. })), "{ops:?}");
+    let pane = shown(window, &cx).panes[0];
+    let labels = window
+        .read_with(&cx, |root, cx| root.pane_entity(pane).map(|e| e.read(cx).shown().cells.clone()))
+        .unwrap()
+        .expect("the runbook's pane");
+    let commands: Vec<&String> = labels.iter().filter(|label| label.contains("command")).collect();
+    assert_eq!(commands.len(), 3, "{labels:?}");
+    assert!(
+        commands.iter().all(|label| label.starts_with("not run, imported from a runbook")),
+        "{commands:?}"
+    );
+
+    // Run all: the list first; Cancel runs nothing.
+    cx.simulate_keystrokes("alt-shift-r");
+    settle(&mut cx, &daemon);
+    let dialog = window.read_with(&cx, |root, _| root.dialog().cloned()).unwrap().unwrap();
+    assert_eq!(dialog.title, "Run all: 3 commands?");
+    assert_eq!(dialog.commands, ["1. Get-Date", "2. cmd /c exit 3", "3. Write-Output never"]);
+    painted(&mut cx, console_ui::workbench::command_id(2));
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx, &daemon);
+    assert!(!daemon.workbench_ops().iter().any(|op| matches!(op, WorkbenchOp::RunCells { .. })));
+
+    // Confirmed: the kernel starts, then the batch, in that order, at the listed revisions.
+    cx.simulate_keystrokes("alt-shift-r");
+    settle(&mut cx, &daemon);
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    let ops = daemon.workbench_ops();
+    let start = ops.iter().position(|op| matches!(op, WorkbenchOp::StartKernel { .. }));
+    let batch = ops.iter().position(|op| matches!(op, WorkbenchOp::RunCells { .. }));
+    assert!(start.is_some() && start < batch, "{ops:?}");
+    let Some(WorkbenchOp::RunCells { document, cells }) = batch.map(|at| &ops[at]) else {
+        panic!("a batch: {ops:?}")
+    };
+    let state = daemon.lock();
+    let stored = state.documents.get(document).expect("the runbook's document");
+    let expected: Vec<(CellId, u64)> = stored
+        .cells()
+        .iter()
+        .filter(|cell| cell.imported())
+        .map(|cell| (cell.id, cell.revision))
+        .collect();
+    assert_eq!(*cells, expected);
 }
 
 /// Two notebooks side by side, PowerShell and Git Bash (spec §3.1 "New notebook", §3.9).

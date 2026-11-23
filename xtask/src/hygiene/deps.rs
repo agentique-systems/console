@@ -135,7 +135,22 @@ pub(crate) const RULES: &[DepRule] = &[
         why: "pure crates have no GPUI and no I/O runtime",
     },
     DepRule {
-        subjects: Subjects::Named(&["console-ui", "console-document-view", "console"]),
+        // The command-line program runs where no display libraries are: in any terminal and
+        // inside a WSL2 distribution (spec §9.2, §13.3; ADR-117). Its tests start the window as
+        // a program and link no GPUI either.
+        subjects: Subjects::Named(&["console"]),
+        reach: Reach::Transitive,
+        forbidden: &[GPUI, Forbid::Crate("console-ui")],
+        dev_deps: DevDeps::Count,
+        why: "the CLI has no GPUI on any platform, so it runs without display libraries, inside WSL2 too (spec §9.2, §13.3; ADR-117)",
+    },
+    DepRule {
+        subjects: Subjects::Named(&[
+            "console-ui",
+            "console-document-view",
+            "console-gui",
+            "console",
+        ]),
         reach: Reach::Transitive,
         forbidden: &[
             Forbid::Crate("console-pty"),
@@ -480,6 +495,7 @@ mod tests {
         "console-kernel",
         "console-session",
         "benchmarks",
+        "console-gui",
     ];
 
     /// The intended shape of the workspace (spec §12).
@@ -506,7 +522,7 @@ mod tests {
                 ],
             ),
             ("gpui", &["gpui_macros", "smol"]),
-            ("console", &["console-ui", "console-client", "gpui"]),
+            ("console", &["console-client"]),
             ("console-text", &["console-domain", "unicode-width"]),
             (
                 "console-document-view",
@@ -518,6 +534,7 @@ mod tests {
                 &["console-domain", "console-pty", "console-terminal", "console-kernel"],
             ),
             ("benchmarks", &["console-terminal", "console-document-view"]),
+            ("console-gui", &["console-ui", "console-client", "gpui"]),
         ]
     }
 
@@ -620,8 +637,8 @@ mod tests {
         for expected in [
             "console-ui must not depend on console-terminal (console-ui -> console-terminal)",
             "console-ui must not depend on libghostty-vt-sys (console-ui -> console-terminal -> libghostty-vt-sys)",
-            // The app depends on console-ui, so it is affected too.
-            "console must not depend on console-terminal (console -> console-ui -> console-terminal)",
+            // The window's program depends on console-ui, so it is affected too.
+            "console-gui must not depend on console-terminal (console-gui -> console-ui -> console-terminal)",
         ] {
             assert!(
                 found.iter().any(|v| v.contains(expected)),
@@ -630,11 +647,40 @@ mod tests {
         }
 
         let mut edges = healthy();
-        edges[11] = ("console", &["console-ui", "console-pty", "console-store"]);
+        edges[11] = ("console", &["console-client", "console-pty", "console-store"]);
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         assert_eq!(found.len(), 2, "{found:#?}");
         assert!(found[0].contains("console must not depend on console-pty"));
         assert!(found[1].contains("console must not depend on console-store"));
+    }
+
+    /// ADR-117: the CLI never reaches GPUI, through the GUI library or otherwise, tests included.
+    #[test]
+    fn the_cli_has_no_gpui() {
+        let mut edges = healthy();
+        edges[11] = ("console", &["console-client", "console-ui"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        for expected in [
+            "console must not depend on console-ui (console -> console-ui)",
+            "console must not depend on gpui (console -> console-ui -> gpui)",
+        ] {
+            assert!(
+                found.iter().any(|v| v.contains(expected) && v.contains("the CLI has no GPUI")),
+                "missing {expected:?} in {found:#?}"
+            );
+        }
+        let mut edges = healthy();
+        edges[11] = ("console", &["console-client", "dev:gpui"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        assert!(
+            found.iter().any(|v| v
+                .contains("console must not depend on gpui (console -> gpui, a dev-dependency)")),
+            "{found:#?}"
+        );
+        // The window's program may: it is the GPUI application.
+        assert!(
+            !run(&Graph::from_edges(MEMBERS, &healthy())).iter().any(|v| v.contains("console-gui"))
+        );
     }
 
     #[test]

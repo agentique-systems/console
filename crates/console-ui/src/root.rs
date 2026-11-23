@@ -25,6 +25,15 @@
 //! *Answer clipboard question* reaches it. The status bar counts the questions no shown pane
 //! displays, and the sidebar marks the views that show them.
 //! Closing a window ends nothing (spec §3.10 invariant).
+//!
+//! **Runbooks** (spec §3.6, §3.7): *Open runbook…* reads a Markdown file chosen in the
+//! platform's file dialog, asks which profile's kernel runs it (the one that matches the most
+//! code blocks first), and opens it in a view of its own; nothing runs and no kernel starts. A
+//! notebook's *Run all*, *Run from here* and *Run the selection* are listed in a dialog first,
+//! always; only what the user confirms runs. *Export as runbook…* writes the shown notebook to
+//! a file chosen in the platform's save dialog. *Clipboard setting…* changes the shown view's
+//! workspace's setting for programs' clipboard writes (spec §12.2), *Show bookmarks* lists the
+//! bookmarked runs of the focused notebook.
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -32,15 +41,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use console_client::runbook::{self as runbook_file, Runbook};
 use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
-use console_domain::ids::{KernelSessionId, PaneId, SurfaceId, ViewId, WorkspaceId};
+use console_domain::ids::{KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::KernelSessionInfo;
-use console_domain::workspace::{Axis, Edge, LayoutNode};
+use console_domain::workspace::{Axis, Edge, LayoutNode, WorkspaceSettings};
 use console_protocol::Channel;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Div, Entity, FocusHandle, Focusable, Font, FontWeight,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, SharedString, Size, Stateful,
-    Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
+    MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point, Role,
+    SharedString, Size, Stateful, Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::clipboard::bar::{ClipboardAnswer, ClipboardBar};
@@ -50,7 +60,10 @@ use crate::daemon::{
     display_line,
 };
 use crate::editor::{EditorEvent, HistoryPage, InputEditor, Prompt};
-use crate::notebook::{NotebookPane, PaneAction, PaneChrome, PaneEvent, editor_request_tag};
+use crate::notebook::{
+    NotebookPane, PaneAction, PaneChrome, PaneEvent, RunBatch, bookmarked_runs, editor_request_tag,
+    export_cells,
+};
 use crate::palette::{self, Palette, palette_element};
 use crate::terminal::{CellMetrics, default_terminal_font};
 use crate::workbench::{
@@ -301,6 +314,12 @@ pub struct RootView {
     listed: bool,
     cache_task: Option<Task<()>>,
     shown: ShellText,
+    /// A runbook read from a file and its title, while its dialog asks which profile opens it.
+    runbook: Option<(Runbook, String)>,
+    /// A run batch while its confirmation is open: the pane that asked, and the batch.
+    batch: Option<(PaneId, RunBatch)>,
+    /// A workspace's settings while the clipboard setting's dialog is open.
+    settings: Option<WorkspaceSettings>,
     renders: u64,
     /// Shows the cached workbench once the window is up, then hands on what the daemon says.
     _messages: Option<Task<()>>,
@@ -396,6 +415,9 @@ impl RootView {
             listed: false,
             cache_task: None,
             shown: ShellText::default(),
+            runbook: None,
+            batch: None,
+            settings: None,
             renders: 0,
             _messages: listener,
             _subscriptions: subscriptions,
@@ -598,6 +620,11 @@ impl RootView {
                 self.hand_to_panes(|pane| pane.model().has_source(source), &event, window, cx);
             }
             // A fetch the link had no room for: to the panes that may have asked.
+            // What the daemon's workbench stream says changed (client protocol 2.3).
+            DaemonEvent::WorkbenchChanged(change) => {
+                let requests = self.workbench.changed(*change);
+                self.send(requests);
+            }
             DaemonEvent::NoRoom(request) => {
                 let (item, source) = match &*request {
                     DaemonRequest::FetchItem(item) | DaemonRequest::FetchImage { item, .. } => {
@@ -709,6 +736,9 @@ impl RootView {
         self.sync_clipboard_bars(window, cx);
         for notice in self.workbench.take_notices() {
             self.show_toast(Toast { text: notice, undo: None, end_kernel: None }, cx);
+        }
+        if let Some(settings) = self.workbench.take_settings() {
+            self.clipboard_dialog(settings, window, cx);
         }
         self.schedule_cache(cx);
     }
@@ -1088,6 +1118,7 @@ impl RootView {
                 let toast = Toast { text: text.clone(), undo: None, end_kernel: None };
                 self.show_toast(toast, cx);
             }
+            PaneEvent::RunBatch(batch) => self.confirm_batch(pane, batch.clone(), window, cx),
         }
     }
 
@@ -1407,7 +1438,35 @@ impl RootView {
             None => self.return_focus(open.returns_to, window, cx),
         }
         let requests = match (answer, dialog.purpose) {
-            (Answer::Cancel, _) => Vec::new(),
+            (Answer::Cancel, _) => {
+                self.runbook = None;
+                self.batch = None;
+                self.settings = None;
+                Vec::new()
+            }
+            (Answer::Profile(profile), Purpose::OpenRunbook) => self.import_runbook(profile, cx),
+            (Answer::Confirm, Purpose::RunCells(pane)) => match self.batch.take() {
+                Some((at, batch)) if at == pane => {
+                    let cells =
+                        batch.cells.iter().map(|(cell, revision, _)| (*cell, *revision)).collect();
+                    let requests = self.workbench.run_cells(batch.surface, batch.document, cells);
+                    if let Some(slot) = self.panes.get(&pane) {
+                        slot.entity.update(cx, |notebook, cx| notebook.watch_batch(&batch, cx));
+                    }
+                    requests
+                }
+                _ => Vec::new(),
+            },
+            (Answer::Policy(policy), Purpose::ClipboardSetting(_)) => match self.settings.take() {
+                Some(settings) => self.workbench.set_clipboard(settings, policy),
+                None => Vec::new(),
+            },
+            (Answer::Run(run), Purpose::Bookmarks(pane)) => {
+                if let Some(slot) = self.panes.get(&pane) {
+                    slot.entity.update(cx, |notebook, cx| notebook.go_to_run(run, window, cx));
+                }
+                Vec::new()
+            }
             (Answer::Profile(profile), Purpose::NewNotebook { view, edge }) => {
                 let (area, min) = self.area_and_min();
                 self.workbench.new_notebook(view, profile, edge, area, min)
@@ -1430,10 +1489,22 @@ impl RootView {
                 }
                 requests
             }
-            (Answer::Profile(_) | Answer::Pane(_) | Answer::View(_), _)
+            (
+                Answer::Profile(_)
+                | Answer::Pane(_)
+                | Answer::View(_)
+                | Answer::Policy(_)
+                | Answer::Run(_),
+                _,
+            )
             | (
                 Answer::Confirm,
-                Purpose::NewNotebook { .. } | Purpose::PaneMenu(_) | Purpose::ShowInView { .. },
+                Purpose::NewNotebook { .. }
+                | Purpose::PaneMenu(_)
+                | Purpose::ShowInView { .. }
+                | Purpose::OpenRunbook
+                | Purpose::ClipboardSetting(_)
+                | Purpose::Bookmarks(_),
             ) => Vec::new(),
             (Answer::Confirm, Purpose::CloseView(view)) => {
                 self.workbench.close_view(view, dialog.ended())
@@ -1470,7 +1541,10 @@ impl RootView {
     /// shows its notebook. `None` for a dialog about a view or a workspace.
     fn dialog_pane(&self, purpose: &Purpose) -> Option<PaneId> {
         let surface = match purpose {
-            Purpose::PaneMenu(pane) | Purpose::ShowInView { pane, .. } => {
+            Purpose::PaneMenu(pane)
+            | Purpose::ShowInView { pane, .. }
+            | Purpose::RunCells(pane)
+            | Purpose::Bookmarks(pane) => {
                 return self.panes.contains_key(pane).then_some(*pane);
             }
             Purpose::RestartKernel(surface) | Purpose::DeleteSurface(surface) => *surface,
@@ -1508,6 +1582,191 @@ impl RootView {
             (None, Some(view)) => self.focus_pane(view, window, cx),
             (None, None) => window.focus(&self.focus, cx),
         }
+    }
+
+    // ---- runbooks, bookmarks, and the clipboard setting (spec §3.4, §3.6, §3.7, §12.2) -------
+
+    /// Shows `view` once the daemon lists it: the view this window was started to show
+    /// (`console runbook open`).
+    pub fn show_view(&mut self, view: ViewId) {
+        self.workbench.follow(view);
+    }
+
+    /// Lists a notebook's run batch and asks before anything runs (spec §3.6, §21 decision 6).
+    fn confirm_batch(
+        &mut self,
+        pane: PaneId,
+        batch: RunBatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let commands: Vec<String> = batch.cells.iter().map(|(_, _, text)| text.clone()).collect();
+        let start_kernel = self.workbench.live_kernel(batch.surface).is_none();
+        let dialog = Dialog::run_cells(pane, batch.kind, &commands, batch.imported, start_kernel);
+        self.batch = Some((pane, batch));
+        self.open_dialog(dialog, window, cx);
+    }
+
+    /// *Open runbook…*: the platform's file dialog, then [`RootView::open_runbook`].
+    fn open_runbook_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workbench.is_connected() {
+            let text = "A runbook opens once the window is connected to the daemon.".to_owned();
+            self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open runbook".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update_in(cx, |root, window, cx| root.open_runbook(path, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Reads the runbook at `path` (a Markdown file, spec §3.7) off the window's thread, then
+    /// asks which profile's kernel runs it. Nothing is imported before the user chooses, and
+    /// nothing runs then either.
+    pub fn open_runbook(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let read = cx.background_executor().spawn(async move { read_runbook(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            this.update_in(cx, |root, window, cx| root.runbook_read(read, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn runbook_read(
+        &mut self,
+        read: Result<(Runbook, String), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (runbook, title) = match read {
+            Ok(read) => read,
+            Err(why) => {
+                self.show_toast(Toast { text: why, undo: None, end_kernel: None }, cx);
+                return;
+            }
+        };
+        let default = self.workbench.default_profile(self.workbench.active_view());
+        let choices: Vec<(ProfileId, String, usize)> = runbook
+            .rank(self.workbench.profiles(), default)
+            .into_iter()
+            .map(|profile| {
+                (profile.id, profile.name.clone(), runbook.matches(&profile.launch).blocks)
+            })
+            .collect();
+        let dialog = Dialog::open_runbook(&title, runbook.blocks(), &choices);
+        self.runbook = Some((runbook, title));
+        self.open_dialog(dialog, window, cx);
+    }
+
+    /// Opens the runbook read with `profile`: its cells for that kernel (blocks for another
+    /// kernel stay notes, and a notice says so), in a new notebook and view of their own.
+    fn import_runbook(&mut self, profile: ProfileId, cx: &mut Context<Self>) -> Vec<DaemonRequest> {
+        let Some((runbook, title)) = self.runbook.take() else { return Vec::new() };
+        let Some(profile) = self.workbench.profiles().iter().find(|p| p.id == profile).cloned()
+        else {
+            return Vec::new();
+        };
+        match runbook.cells_for(&profile.launch) {
+            Ok(imported) => {
+                if let Some(text) = imported.notice(&display_line(&profile.name, 60)) {
+                    self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+                }
+                self.workbench.open_runbook(title, profile.id, imported.cells)
+            }
+            Err(error) => {
+                let text = format!("The runbook cannot be opened: {error}");
+                self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+                Vec::new()
+            }
+        }
+    }
+
+    /// *Export as runbook…* (spec §3.7): the focused notebook's Markdown cells and commands,
+    /// written to a file chosen in the platform's save dialog.
+    fn export_runbook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let exported = self.pane().and_then(|entity| {
+            let notebook = entity.read(cx);
+            let document = notebook.model().document()?;
+            let surface = self.workbench.surface(notebook.surface_id()?)?;
+            let language = self
+                .workbench
+                .profiles()
+                .iter()
+                .find(|profile| profile.id == surface.profile)
+                .map_or_else(|| "shell".to_owned(), |p| runbook_file::kernel_language(&p.launch));
+            let text = runbook_file::export(&export_cells(document), &language);
+            Some((surface.title.clone(), text))
+        });
+        let Some((title, text)) = exported else {
+            let text = "No notebook is shown to export.".to_owned();
+            self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+            return;
+        };
+        let path = cx.prompt_for_new_path(&home_dir(), Some(&file_name_for(&title)));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else { return };
+            let target = path.clone();
+            let written =
+                cx.background_executor().spawn(async move { std::fs::write(&target, text) }).await;
+            let text = match written {
+                Ok(()) => format!(
+                    "Exported \u{201c}{}\u{201d} to {}.",
+                    display_line(&title, 60),
+                    display_line(&path.display().to_string(), 120)
+                ),
+                Err(error) => format!("The runbook could not be written: {error}"),
+            };
+            this.update_in(cx, |root, _, cx| {
+                root.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// *Show bookmarks*: the bookmarked runs of the focused notebook (spec §3.4).
+    fn show_bookmarks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.workbench.active_view() else { return };
+        let Some(pane) = self.workbench.focused_pane(view) else { return };
+        let Some(entity) = self.panes.get(&pane).map(|slot| slot.entity.clone()) else { return };
+        let runs = entity.read(cx).model().document().map(bookmarked_runs).unwrap_or_default();
+        self.open_dialog(Dialog::bookmarks(pane, &runs), window, cx);
+    }
+
+    /// *Clipboard setting…*: asks the daemon for the shown view's workspace's settings; their
+    /// dialog opens when they arrive ([`RootView::clipboard_dialog`]).
+    fn ask_clipboard_setting(&mut self, cx: &mut Context<Self>) {
+        let requests = self.workbench.ask_settings();
+        if requests.is_empty() {
+            let text = "No workspace is shown.".to_owned();
+            self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+        }
+        self.send(requests);
+    }
+
+    fn clipboard_dialog(
+        &mut self,
+        settings: WorkspaceSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .workbench
+            .workspaces()
+            .iter()
+            .find(|workspace| workspace.id == settings.workspace)
+            .map_or_else(String::new, |workspace| workspace.name.clone());
+        let dialog = Dialog::clipboard_setting(settings.workspace, &name, settings.clipboard);
+        self.settings = Some(settings);
+        self.open_dialog(dialog, window, cx);
     }
 
     // ---- clipboard writes (spec §12.2) -------------------------------------------------------
@@ -2091,10 +2350,24 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         use workbench::{
-            DeleteWorkspace, NewView, NewWorkspace, ReloadKeyBindings, RenameView, RenameWorkspace,
-            ShowInView,
+            ClipboardSetting, DeleteWorkspace, ExportRunbook, NewView, NewWorkspace, OpenRunbook,
+            ReloadKeyBindings, RenameView, RenameWorkspace, ShowBookmarks, ShowInView,
         };
         element
+            .on_action(
+                cx.listener(|root, _: &OpenRunbook, window, cx| {
+                    root.open_runbook_dialog(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|root, _: &ExportRunbook, window, cx| root.export_runbook(window, cx)),
+            )
+            .on_action(
+                cx.listener(|root, _: &ClipboardSetting, _, cx| root.ask_clipboard_setting(cx)),
+            )
+            .on_action(
+                cx.listener(|root, _: &ShowBookmarks, window, cx| root.show_bookmarks(window, cx)),
+            )
             .on_action(
                 cx.listener(|root, _: &palette::Toggle, window, cx| {
                     root.toggle_palette(window, cx)
@@ -2603,6 +2876,49 @@ impl RootView {
         )));
         row.into_any_element()
     }
+}
+
+/// Reads a runbook file (at most `console_client::runbook::MAX_RUNBOOK_BYTES`) and parses it:
+/// the runbook and its title (its first heading, else the file's name), or what to tell the
+/// user.
+fn read_runbook(path: &std::path::Path) -> Result<(Runbook, String), String> {
+    use std::io::Read as _;
+    let name = display_line(&path.display().to_string(), 120);
+    let unreadable = |error: std::io::Error| format!("{name} cannot be read: {error}");
+    let file = std::fs::File::open(path).map_err(unreadable)?;
+    let mut bytes = Vec::new();
+    file.take(runbook_file::MAX_RUNBOOK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    let runbook = runbook_file::parse_bytes(&bytes)
+        .map_err(|error| format!("{name} is no runbook: {error}"))?;
+    let title = runbook.title().unwrap_or_else(|| {
+        let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned());
+        let stem: String = stem.unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
+        if stem.trim().is_empty() { "Runbook".to_owned() } else { stem }
+    });
+    Ok((runbook, title.chars().take(200).collect()))
+}
+
+/// Where the save dialog of an export starts: the user's home directory, else the current one.
+fn home_dir() -> PathBuf {
+    ["USERPROFILE", "HOME"]
+        .iter()
+        .filter_map(|name| std::env::var_os(name))
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The file name an export suggests for a notebook titled `title`.
+fn file_name_for(title: &str) -> String {
+    let stem: String = title
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' })
+        .take(60)
+        .collect();
+    let stem = stem.trim();
+    format!("{}.md", if stem.is_empty() { "runbook" } else { stem })
 }
 
 impl Render for RootView {

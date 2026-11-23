@@ -14,7 +14,7 @@ use super::x11::X11;
 
 /// What a run of the driver works with: the programs, the channel, the directories.
 pub(crate) struct Setup {
-    /// The `console` executable.
+    /// The window's executable, `console-gui` (beside `console`, ADR-117).
     pub(crate) exe: PathBuf,
     /// The channel of this run's daemon.
     pub(crate) channel: String,

@@ -1,5 +1,5 @@
 //! The trial build's job (`remote try`; see "Trial builds" in `docs/infra/remote.md`): a
-//! release build of the three programs a developer runs, packaged with what they need on the
+//! release build of the four programs a developer runs, packaged with what they need on the
 //! developer's PC.
 //!
 //! The job is the ordinary Windows job (see [`super::job`]: run files, the user's task,
@@ -7,7 +7,8 @@
 //! `console-runner` on a builder of its own, compiles without the shared compiler cache (no
 //! `sccache`, no wrapper of any kind) into a new target directory, and packages:
 //!
-//! - `console.exe`, `consoled.exe`, `console-host.exe` (release, from the commit that travels);
+//! - `console.exe` (the command line, which starts the window), `console-gui.exe` (the window),
+//!   `consoled.exe`, `console-host.exe` (release, from the commit that travels; ADR-117);
 //! - the pinned ConPTY pair from the image's developer cache, at the place the release programs
 //!   look for it (`conpty\<version>\<arch>\` beside them; spec §5.8 MUST 1);
 //! - each pinned Visual C++ runtime library ([`pins::VC_RUNTIME`]) a shipped file imports, from
@@ -20,8 +21,10 @@
 
 use super::*;
 
-/// The programs a trial build ships (the binaries of the packages it builds, spec §6.1).
-pub const PROGRAMS: [&str; 3] = ["console.exe", "consoled.exe", "console-host.exe"];
+/// The programs a trial build ships (the binaries of the packages it builds, spec §6.1): the
+/// command line, the window it starts (ADR-117), the daemon, and the session host.
+pub const PROGRAMS: [&str; 4] =
+    ["console.exe", "console-gui.exe", "consoled.exe", "console-host.exe"];
 
 /// The name of the package's list of SHA-256 values on the developer's PC (`<sha256>  <path>`
 /// per line, as `sha256sum` writes it, paths with `/`).
@@ -108,13 +111,25 @@ pub const WINDOWS_DLLS: &[&str] = &[
     "api-ms-win-shcore-scaling-l1-1-1.dll",
 ];
 
-/// The cargo command of a trial build: the three programs, in release mode, from the locked
+/// The cargo command of a trial build: the four programs, in release mode, from the locked
 /// dependencies.
 pub fn build_args() -> Vec<String> {
-    ["build", "--release", "--locked", "-p", "console", "-p", "consoled", "-p", "console-host"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    [
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "console",
+        "-p",
+        "console-gui",
+        "-p",
+        "consoled",
+        "-p",
+        "console-host",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 /// The directory of the pinned ConPTY pair below the programs' directory (and below the
@@ -365,7 +380,7 @@ mod tests {
         assert!(body.contains("$env:CARGO_TARGET_DIR = Join-Path $runDir 'target'"));
         assert!(body.contains("throw \"$($env:CARGO_TARGET_DIR) exists before the build\""));
         assert!(body.contains(
-            "$buildArgs = @('build', '--release', '--locked', '-p', 'console', '-p', 'consoled', '-p', 'console-host')"
+            "$buildArgs = @('build', '--release', '--locked', '-p', 'console', '-p', 'console-gui', '-p', 'consoled', '-p', 'console-host')"
         ));
     }
 
@@ -373,9 +388,9 @@ mod tests {
     fn the_package_holds_the_programs_the_pinned_conpty_pair_and_the_runtime() {
         use console_pty::pin;
         let script = rendered();
-        assert!(
-            script.contains("$programs = @('console.exe', 'consoled.exe', 'console-host.exe')")
-        );
+        assert!(script.contains(
+            "$programs = @('console.exe', 'console-gui.exe', 'consoled.exe', 'console-host.exe')"
+        ));
         assert_eq!(conpty_dir(), format!(r"conpty\{}\x64", pin::VERSION));
         // Beside the programs, where the release build looks (console_pty::pin::dir_under).
         let under = pin::dir_under(std::path::Path::new(""), &pin::X64);

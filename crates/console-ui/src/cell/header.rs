@@ -17,8 +17,8 @@ use gpui::{
 };
 
 use super::model::{
-    CellAction, CommandHeaderModel, HeaderContent, HeaderPart, NOT_RUN, RunningClock, action_id,
-    header_content, header_id, part_id,
+    CellAction, CommandHeaderModel, HeaderContent, HeaderPart, IMPORTED_MARKER, NOT_RUN,
+    RunningClock, action_id, header_content, header_id, part_id,
 };
 use super::status::running_glyph;
 use super::text::DisplayCommand;
@@ -173,19 +173,16 @@ fn header_element(
             .text_color(theme.muted_text)
             .child(number.clone())
     });
-    let top =
-        div()
-            .flex()
-            .items_start()
-            .gap_2()
-            .children(toggle)
-            .children(number)
-            .child(command_part(cell, &content.command, theme))
-            .child(div().flex_none().flex().gap_1().children(
-                other_actions.map(|action| {
-                    action_button(cell, *action, content.collapsed, theme, on_action)
-                }),
-            ));
+    let top = div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .children(toggle)
+        .children(number)
+        .child(command_part(cell, &content.command, theme))
+        .child(div().flex_none().flex().gap_1().children(other_actions.map(|action| {
+            labelled_button(cell, *action, action.label_in(content), theme, on_action)
+        })));
 
     div()
         .id(element_id(&id))
@@ -326,6 +323,32 @@ fn facts_row(
                 .text_color(theme.tag_text),
         );
     }
+    if content.imported {
+        row = row.child(
+            tag(cell, HeaderPart::Imported, IMPORTED_MARKER)
+                .bg(theme.tag_background)
+                .text_color(theme.tag_text),
+        );
+    }
+    let marks: Vec<&str> = [(content.pinned, "pinned"), (content.bookmarked, "bookmarked")]
+        .into_iter()
+        .filter_map(|(set, mark)| set.then_some(mark))
+        .collect();
+    if !marks.is_empty() {
+        row = row.child(
+            tag(cell, HeaderPart::Marks, marks.join(" · "))
+                .bg(theme.tag_background)
+                .text_color(theme.tag_text),
+        );
+    }
+    if content.selected {
+        row = row.child(
+            tag(cell, HeaderPart::Selected, "selected")
+                .border_1()
+                .border_color(theme.focus_ring)
+                .text_color(theme.tag_text),
+        );
+    }
     if let Some(earlier) = &content.earlier_runs {
         let fact = part(cell, HeaderPart::EarlierRuns).flex_none().text_color(theme.muted_text);
         if content.actions.contains(&CellAction::ShowHistory) {
@@ -404,14 +427,30 @@ fn action_button(
     theme: &CellTheme,
     on_action: &ActionHandler,
 ) -> Stateful<Div> {
+    let button = labelled_button(cell, action, action.label(collapsed), theme, on_action);
+    match action {
+        CellAction::ToggleCollapse => {
+            button.aria_expanded(!collapsed).child(if collapsed { "▸" } else { "▾" })
+        }
+        _ => button,
+    }
+}
+
+/// [`action_button`] with the name `label`: a mark's button names what it does now ("Pin run",
+/// "Unpin run"). The collapse toggle's face is its triangle ([`action_button`] adds it).
+fn labelled_button(
+    cell: CellId,
+    action: CellAction,
+    label: &'static str,
+    theme: &CellTheme,
+    on_action: &ActionHandler,
+) -> Stateful<Div> {
     let id = action_id(cell, action);
-    let label = action.label(collapsed);
     // The collapse toggle is a disclosure triangle; its name and its expanded state are in
     // the accessibility node, and its shape, not a colour, shows the state.
     let face = match action {
-        CellAction::ToggleCollapse if collapsed => "▸",
-        CellAction::ToggleCollapse => "▾",
-        _ => label,
+        CellAction::ToggleCollapse => None,
+        _ => Some(label),
     };
     let focus_ring = theme.focus_ring;
     let on_action = Rc::clone(on_action);
@@ -432,9 +471,15 @@ fn action_button(
         .text_xs()
         .text_color(theme.action_text)
         .on_click(move |_, window, cx| on_action(cell, action, window, cx))
-        .child(face);
+        .children(face);
     match action {
-        CellAction::ToggleCollapse => button.aria_expanded(!collapsed),
+        CellAction::ToggleCollapse => button,
+        CellAction::Pin => button.aria_description(
+            "Pinned and bookmarked runs keep their output longest when space runs out.",
+        ),
+        CellAction::Bookmark => {
+            button.aria_description("Bookmarked runs are listed by Show bookmarks.")
+        }
         CellAction::RunAgain => {
             button.aria_description("Runs the command again in the kernel's current state.")
         }

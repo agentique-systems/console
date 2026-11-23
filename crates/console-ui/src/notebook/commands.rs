@@ -92,6 +92,19 @@ actions!(
         MoveCellDown,
         /// Deletes the current cell; asks first when it has runs (spec §3.4).
         DeleteCell,
+        /// Runs every command cell, in order, after the window listed them and the user
+        /// confirmed; stops at the first failure (spec §3.6, F-026).
+        RunAll,
+        /// Runs the current cell and every command cell after it, after confirming.
+        RunFromHere,
+        /// Runs the selected command cells, in document order, after confirming.
+        RunSelection,
+        /// Adds the current cell to the selection, or takes it out (spec §3.6).
+        SelectCell,
+        /// Pins the run the current cell shows, or unpins it (spec §3.4, §10.3).
+        PinRun,
+        /// Bookmarks the run the current cell shows, or removes the bookmark (spec §3.4).
+        BookmarkRun,
     ]
 );
 

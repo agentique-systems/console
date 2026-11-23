@@ -18,15 +18,16 @@
 //! ```text
 //! xtask remote run --os windows --desktop --direct-nextest --prepare "xtask conpty" --wp M1-08 -- \
 //!     nextest run \
-//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled \
-//!     -p console-host --run-ignored only --no-capture the_notebook_window
+//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p console-gui \
+//!     -p consoled -p console-host --run-ignored only --no-capture the_notebook_window
 //! xtask remote run --os linux-arm64 --desktop [--sway] --direct-nextest \
-//!     --prepare "build -p consoled -p console-host" -- \
+//!     --prepare "build -p console-gui -p consoled -p console-host" -- \
 //!     nextest run --config-file apps/console/tests/scenarios.nextest.toml -p console \
 //!     --run-ignored only --no-capture the_notebook_window
 //! ```
 //!
-//! (`-p consoled -p console-host` builds the daemon and the session host next to `console`,
+//! (`-p console-gui -p consoled -p console-host` builds the window, the daemon and the session
+//! host next to `console`,
 //! where the window starts them from; the config file lets the run take minutes; `xtask conpty`
 //! installs the pinned ConPTY that a release package carries, spec §5.3.) On Windows, Scenario G
 //! needs a bash kernel and runs in `crates/console-ui/examples/m1_scenarios`.
@@ -43,8 +44,8 @@
 //! ```text
 //! xtask remote run --os windows --gpui --desktop --direct-nextest --prepare "xtask conpty" \
 //!     --wp M3-12 -- nextest run \
-//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled \
-//!     -p console-host --run-ignored only --no-capture the_rich_output_on_a_desktop
+//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p console-gui \
+//!     -p consoled -p console-host --run-ignored only --no-capture the_rich_output_on_a_desktop
 //! ```
 //!
 //! The run uses a channel and a data directory of its own: a fresh install for Scenario A. On
@@ -156,11 +157,12 @@ mod real {
              input; they run only as {DESKTOP_USER} on an EC2 desktop builder"
         );
         let console = PathBuf::from(env!("CARGO_BIN_EXE_console"));
-        for program in ["consoled.exe", "console-host.exe"] {
+        for program in ["console-gui.exe", "consoled.exe", "console-host.exe"] {
             let path = console.with_file_name(program);
             assert!(
                 path.is_file(),
-                "{} is missing: build it in the same command (`-p consoled -p console-host`)",
+                "{} is missing: build it in the same command \
+                 (`-p console-gui -p consoled -p console-host`)",
                 path.display()
             );
         }

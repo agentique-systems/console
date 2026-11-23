@@ -1,6 +1,6 @@
 [package]
 name = "console"
-description = "The Console GPUI application and CLI (spec §6.1)."
+description = "The Console command-line program: show, runbook, daemon, ls; without a command it starts the window, console-gui (spec §6.1, §13.3, ADR-117). No GPUI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,18 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 clap.workspace = true
 console-protocol.workspace = true
-# The per-user data directory of the channel, where the window keeps its cache of the
-# workbench, created private to the user (spec §10.1, §10.4, §10.5).
+# The channel's per-user directories, the window's detached start, the build this program holds
+# in use (spec §6.8, §10.1).
 console-platform.workspace = true
-# The window's log, when `CONSOLE_GUI_LOG` names a file (diagnostics on the build farm's
-# desktops); it also takes GPUI's `log` records.
-tracing-subscriber.workspace = true
-# All GPUI code lives in console-ui (spec §8.1); this binary does not depend on GPUI itself. The
-# daemon is reached through console-ui's connection to it.
-console-ui.workspace = true
+# `console runbook`, `console daemon`, `console ls`: the daemon's client and the runbook format
+# (spec §3.7, §6.1).
+console-client.workspace = true
 # `console show` (spec §9.2): the reference CROP producer, also inside a WSL2 distribution.
 console-crop.workspace = true
 console-domain.workspace = true
@@ -27,13 +23,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-# `tests/show.rs`, Scenario J without a window: a real daemon, session host, and kernel.
+anyhow.workspace = true
+# `tests/show.rs`, `tests/cli.rs`: Scenario J and Scenario I without a window, and the commands:
+# a real daemon, session host, and kernel.
 console-integration-tests = { path = "../../integration-tests" }
 # `tests/show.rs`: the default profile as the daemon's first run makes it.
 consoled.workspace = true
-# `tests/e2e.rs`, the one real end-to-end run: it talks to the daemon as a second client (to
-# ask it to stop, and to see that it is alive) and gives the daemons a directory of their own.
-console-client.workspace = true
 # `tests/workbench.rs` puts the pinned ConPTY pair beside an optimised session host
 # (`console_pty::pin`: paths only).
 console-pty.workspace = true
@@ -44,10 +39,15 @@ tempfile.workspace = true
 name = "show"
 harness = false
 
+# Scenario I without a window and the commands inside a kernel and outside (its own `main`).
+[[test]]
+name = "cli"
+harness = false
+
 # The Linux desktop driver (`tests/linux`): the window's accessibility tree read over AT-SPI
 # (D-Bus, zbus's blocking API), and the X server asked directly (a window's close request, the
-# CLIPBOARD and PRIMARY selections, screen copies). Neither adds a package to the build: GPUI's
-# Linux backend depends on both already (`accesskit_unix`, `gpui_linux`).
+# CLIPBOARD and PRIMARY selections, screen copies). Test code only; neither adds a package to the
+# workspace: GPUI's Linux backend depends on both already (`accesskit_unix`, `gpui_linux`).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 x11rb = { version = "0.13", default-features = false, features = ["xtest"] }

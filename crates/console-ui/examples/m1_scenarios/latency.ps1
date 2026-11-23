@@ -131,16 +131,19 @@ function Keys([string] $keys) {
 }
 
 # console.exe is started through the desktop's shell (see apps/console/tests/scenarios.ps1).
+# The window is console-gui.exe beside console.exe (ADR-117): console.exe, started without a
+# command, starts it detached and returns. The window's process is the one to find.
+$Gui = Join-Path (Split-Path -Parent $Exe) 'console-gui.exe'
 function StartConsole {
   $launcher = Join-Path $Out 'launch.cmd'
   $line = 'start "" "' + $Exe + '" --channel ' + $Channel + ' --data-dir "' + $DataDir + '"'
   $cache = if ($env:CONSOLE_DEV_CACHE) { 'set "CONSOLE_DEV_CACHE=' + $env:CONSOLE_DEV_CACHE + '"' + "`r`n" } else { '' }
   [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$line`r`n")
-  $before = @(Get-Process -Name console -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+  $before = @(Get-Process -Name console-gui -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
   Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
   $script:proc = WaitFor {
-    Get-Process -Name console -ErrorAction SilentlyContinue |
-      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Exe } | Select-Object -First 1
+    Get-Process -Name console-gui -ErrorAction SilentlyContinue |
+      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Gui } | Select-Object -First 1
   } 60
   if ($null -eq $script:proc) { return $false }
   $pid_ = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)

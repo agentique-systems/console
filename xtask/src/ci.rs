@@ -21,9 +21,14 @@ use std::time::{Duration, Instant};
 
 use crate::hygiene;
 
-/// The GPUI crates. They are not workspace default members (they are heavy to build), so the
-/// gate checks them only with `--gui` or an explicit `-p`.
-const GUI_PACKAGES: &[&str] = &["console-ui", "console"];
+/// The GPUI crates: the window's library and its program (ADR-117). They build GPUI and its C
+/// libraries.
+const GPUI_CRATES: &[&str] = &["console-ui", "console-gui"];
+
+/// The packages `--gui` adds: the GPUI crates, and `console` (the CLI, without GPUI), whose
+/// end-to-end tests start the window beside it. None is a workspace default member (GPUI is
+/// heavy to build), so the gate checks them only with `--gui` or an explicit `-p`.
+const GUI_PACKAGES: &[&str] = &["console-ui", "console-gui", "console"];
 
 /// The programs the GUI crates' end-to-end tests start beside `console` (`tests/show.rs`,
 /// `tests/e2e.rs`: the daemon and the session host). With `--gui` the test step builds them too
@@ -70,7 +75,7 @@ const APPLE_NEEDS_APPLE_TOOLCHAIN: &[&str] = &[
     "consoled",
     "console-integration-tests",
     "console-ui",
-    "console",
+    "console-gui",
 ];
 
 /// Why [`APPLE_NEEDS_APPLE_TOOLCHAIN`] are left out of an Apple compile check on a non-Apple
@@ -88,7 +93,7 @@ pub struct Args {
     #[arg(short = 'p', long = "package", value_name = "CRATE")]
     packages: Vec<String>,
 
-    /// Add the GPUI crates: `-p console-ui -p console`. The test step also builds the daemon
+    /// Add the GUI crates: `-p console-ui -p console-gui -p console`. The test step also builds the daemon
     /// and the session host, which the GUI crates' end-to-end tests start beside `console`, and
     /// runs only the tests of the packages in scope (on Windows those tests skip inside cargo's
     /// job object; `remote run --direct-nextest` runs them for real).
@@ -345,10 +350,10 @@ fn plan(args: &Args, toolchain: &Toolchain) -> Vec<Planned> {
                     }
                     let packages = scope_packages(args);
                     if linux_cross_architecture(&toolchain.host, target)
-                        && packages.iter().any(|p| GUI_PACKAGES.contains(p))
+                        && packages.iter().any(|p| GPUI_CRATES.contains(p))
                     {
                         let left: Vec<&str> =
-                            packages.into_iter().filter(|p| !GUI_PACKAGES.contains(p)).collect();
+                            packages.into_iter().filter(|p| !GPUI_CRATES.contains(p)).collect();
                         if left.is_empty() {
                             return skip(LINUX_CROSS_GUI_SKIP.to_string());
                         }
@@ -747,15 +752,17 @@ mod tests {
     #[test]
     fn gui_adds_the_gpui_crates_once() {
         let args = parse(&["--gui"]).expect("valid arguments");
-        assert_eq!(scope(&args), ["-p", "console-ui", "-p", "console"]);
+        assert_eq!(scope(&args), ["-p", "console-ui", "-p", "console-gui", "-p", "console"]);
 
         let args =
             parse(&["-p", "console", "-p", "console-client", "--gui"]).expect("valid arguments");
-        assert_eq!(scope(&args), ["-p", "console", "-p", "console-client", "-p", "console-ui"]);
-        assert!(
-            lines(&args, &linux_arm64())[2]
-                .starts_with("clippy: cargo clippy -p console -p console-client -p console-ui ")
+        assert_eq!(
+            scope(&args),
+            ["-p", "console", "-p", "console-client", "-p", "console-ui", "-p", "console-gui"]
         );
+        assert!(lines(&args, &linux_arm64())[2].starts_with(
+            "clippy: cargo clippy -p console -p console-client -p console-ui -p console-gui "
+        ));
     }
 
     /// `ci --gui` builds the daemon and the session host the GUI crates' end-to-end tests start
@@ -767,8 +774,9 @@ mod tests {
         let nextest = all.iter().find(|l| l.starts_with("nextest: ")).unwrap();
         assert_eq!(
             nextest,
-            "nextest: cargo nextest run -p console-ui -p console -p consoled -p console-host \
-             -E package(console-ui) | package(console) --profile ci --no-tests=warn"
+            "nextest: cargo nextest run -p console-ui -p console-gui -p console -p consoled \
+             -p console-host -E package(console-ui) | package(console-gui) | package(console) \
+             --profile ci --no-tests=warn"
         );
         // Clippy keeps to the scope: the default gate covers the daemon and the host.
         let clippy = all.iter().find(|l| l.starts_with("clippy: ")).unwrap();
@@ -781,16 +789,18 @@ mod tests {
         let nextest =
             lines(&named, &linux_arm64()).into_iter().find(|l| l.starts_with("nextest: ")).unwrap();
         assert_eq!(nextest.matches("-p consoled").count(), 1, "{nextest}");
-        assert!(nextest.contains("package(consoled) | package(console-ui) | package(console)"));
+        assert!(nextest.contains(
+            "package(consoled) | package(console-ui) | package(console-gui) | package(console)"
+        ));
     }
 
-    /// On a Linux builder the GUI crates' C libraries are the builder's architecture only, and
+    /// On a Linux builder the GPUI crates' C libraries are the builder's architecture only, and
     /// an Apple check of crates that all need Apple's toolchain would check the default members
-    /// instead: both are left out with their reasons.
+    /// instead: both are left out with their reasons. The CLI (no GPUI) is checked for both.
     #[test]
     fn gui_cross_checks_leave_out_what_the_host_cannot_build() {
-        let gui = parse(&["--gui"]).unwrap();
-        let all = lines(&gui, &linux_arm64());
+        let gpui = parse(&["-p", "console-ui", "-p", "console-gui"]).unwrap();
+        let all = lines(&gpui, &linux_arm64());
         let x64 = all.iter().find(|l| l.starts_with("check x86_64-unknown-linux-gnu: ")).unwrap();
         assert_eq!(
             x64,
@@ -801,19 +811,27 @@ mod tests {
             apple,
             &format!("check aarch64-apple-darwin: skipped: {APPLE_ALL_EXCLUDED_SKIP}")
         );
-        // With other packages named, those are checked and the GUI crates left out, noted.
+        // The GUI scope: the CLI is checked for the other Linux and for Apple, noted.
+        let gui = parse(&["--gui"]).unwrap();
+        let planned = plan(&gui, &linux_arm64());
+        let x64 = planned.iter().find(|p| p.label == "check x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(x64.command_line(), "cargo check -p console --target x86_64-unknown-linux-gnu");
+        assert_eq!(x64.note, Some(LINUX_CROSS_GUI_NOTE));
+        let apple = planned.iter().find(|p| p.label == "check aarch64-apple-darwin").unwrap();
+        assert_eq!(apple.command_line(), "cargo check -p console --target aarch64-apple-darwin");
+        // With other packages named, those are checked and the GPUI crates left out, noted.
         let mixed = parse(&["-p", "console-domain", "--gui"]).unwrap();
         let planned = plan(&mixed, &linux_arm64());
         let x64 = planned.iter().find(|p| p.label == "check x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(
             x64.command_line(),
-            "cargo check -p console-domain --target x86_64-unknown-linux-gnu"
+            "cargo check -p console-domain -p console --target x86_64-unknown-linux-gnu"
         );
         assert_eq!(x64.note, Some(LINUX_CROSS_GUI_NOTE));
         let apple = planned.iter().find(|p| p.label == "check aarch64-apple-darwin").unwrap();
         assert_eq!(
             apple.command_line(),
-            "cargo check -p console-domain --target aarch64-apple-darwin"
+            "cargo check -p console-domain -p console --target aarch64-apple-darwin"
         );
         // Without the GUI crates nothing changes: the default members are cross-checked.
         let plain = lines(&parse(&[]).unwrap(), &linux_arm64());
@@ -823,7 +841,7 @@ mod tests {
         // A Windows host checks the GUI crates for ARM64 Windows as before (no C libraries).
         let windows = lines(&gui, &windows_x64());
         assert!(windows.contains(
-            &"check aarch64-pc-windows-msvc: cargo check -p console-ui -p console --target aarch64-pc-windows-msvc"
+            &"check aarch64-pc-windows-msvc: cargo check -p console-ui -p console-gui -p console --target aarch64-pc-windows-msvc"
                 .into()
         ));
     }

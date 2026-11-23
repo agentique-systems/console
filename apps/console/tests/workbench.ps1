@@ -259,6 +259,9 @@ function Shot([string] $name) {
 # console.exe is started through the desktop's shell, as a person starts it (see
 # tests/scenarios.ps1: a daemon started from inside this script's job would be refused).
 $script:launches = 0
+# The window is console-gui.exe beside console.exe (ADR-117): console.exe, started without a
+# command, starts it detached and returns. The window's process is the one to find.
+$Gui = Join-Path (Split-Path -Parent $Exe) 'console-gui.exe'
 function StartConsole {
   $script:launches += 1
   $launcher = Join-Path $Out "launch-$($script:launches).cmd"
@@ -269,13 +272,13 @@ function StartConsole {
   $guiLog = Join-Path (Join-Path $Out 'logs') "console-gui-$($script:launches).log"
   $log = 'set "CONSOLE_GUI_LOG=' + $guiLog + '"' + "`r`n"
   [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$log$line`r`n")
-  $before = @(Get-Process -Name console -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+  $before = @(Get-Process -Name console-gui -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
   Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
   $script:proc = WaitFor {
-    Get-Process -Name console -ErrorAction SilentlyContinue |
-      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Exe } | Select-Object -First 1
+    Get-Process -Name console-gui -ErrorAction SilentlyContinue |
+      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Gui } | Select-Object -First 1
   } 60
-  if ($null -eq $script:proc) { Log 'console.exe did not start'; return $false }
+  if ($null -eq $script:proc) { Log 'the window (console-gui.exe) did not start'; return $false }
   $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
   $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pidCondition) } 60
   if ($null -eq $script:win) { return $false }

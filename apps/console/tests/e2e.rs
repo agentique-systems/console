@@ -1,7 +1,8 @@
 //! The one real end-to-end run of the GUI against the daemon (spec §3.1, §3.10, §6.1, §6.8,
 //! §7.2, §8.5).
 //!
-//! Real `consoled.exe`, real `console.exe`, a real window, read from outside through UI
+//! Real `consoled.exe`, the real window `console-gui.exe` (the program `console.exe` starts,
+//! ADR-117; started here directly, as a child this test holds), read from outside through UI
 //! Automation:
 //!
 //! 1. a daemon is running; the window connects and shows its version;
@@ -16,10 +17,11 @@
 //!
 //! ```text
 //! $env:CONSOLE_E2E = '1'
-//! pwsh scripts/cargo-slot.ps1 nextest run -p console-ui -p console -p consoled -E 'binary(e2e)' --no-capture
+//! pwsh scripts/cargo-slot.ps1 nextest run -p console-ui -p console -p console-gui -p consoled -E 'binary(e2e)' --no-capture
 //! ```
 //!
-//! (`-p consoled` in the same command builds the daemon next to the GUI from this checkout.)
+//! (`-p console-gui -p consoled` in the same command builds the window and the daemon next to
+//! `console` from this checkout.)
 //!
 //! * It runs only when a **second display** exists; the window opens there
 //!   (`console --avoid-primary-display`, which opens no window at all otherwise), **without
@@ -409,14 +411,17 @@ mod real {
 
     pub(super) fn run() {
         let started = Instant::now();
-        let console_exe = PathBuf::from(env!("CARGO_BIN_EXE_console"));
-        let daemon_exe = console_exe.with_file_name("consoled.exe");
-        if !daemon_exe.is_file() {
-            eprintln!(
-                "SKIP: {} is missing; add `-p consoled` to the command",
-                daemon_exe.display()
-            );
-            return;
+        let cli_exe = PathBuf::from(env!("CARGO_BIN_EXE_console"));
+        let console_exe = cli_exe.with_file_name("console-gui.exe");
+        let daemon_exe = cli_exe.with_file_name("consoled.exe");
+        for program in [&console_exe, &daemon_exe] {
+            if !program.is_file() {
+                eprintln!(
+                    "SKIP: {} is missing; add `-p console-gui -p consoled` to the command",
+                    program.display()
+                );
+                return;
+            }
         }
         let probe_script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../crates/console-ui/tests/uia_probe.ps1");
@@ -459,7 +464,7 @@ mod real {
             .arg("--data-dir")
             .arg(&data_path)
             .spawn()
-            .expect("console starts");
+            .expect("console-gui starts");
         let console_pid = console.id();
         let console_started = unix_ms();
         run.console = Some(console);

@@ -44,11 +44,13 @@ pub(crate) fn run(
 ) {
     let Some(desktop) = desktop::Desktop::from_env() else { return };
     let console = PathBuf::from(env!("CARGO_BIN_EXE_console"));
-    for program in ["consoled", "console-host"] {
+    // The window is its own program beside the CLI (ADR-117); the driver starts it directly, as
+    // the child it watches.
+    for program in ["console-gui", "consoled", "console-host"] {
         let path = console.with_file_name(program);
         assert!(
             path.is_file(),
-            "{} is missing: build it in the same command (`-p consoled -p console-host`)",
+            "{} is missing: build it in the same command              (`-p console-gui -p consoled -p console-host`)",
             path.display()
         );
     }
@@ -57,7 +59,7 @@ pub(crate) fn run(
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let out = results_dir(&console, results);
     let setup = Setup {
-        exe: console,
+        exe: console.with_file_name("console-gui"),
         channel: channel.as_str().to_owned(),
         data_dir: scratch.path().join("data"),
         repo: scratch.path().join("repo"),

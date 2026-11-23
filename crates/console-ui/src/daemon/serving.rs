@@ -36,7 +36,9 @@
 //!
 //! Kernel session status is subscribed when the connection opens; if the daemon ever ends that
 //! subscription, the link ends the connection and the window connects again, which subscribes
-//! everything afresh.
+//! everything afresh. The workbench stream (client protocol 2.3) is subscribed too, where the
+//! daemon has it: what other clients change reaches the window as
+//! [`DaemonEvent::WorkbenchChanged`].
 
 use std::sync::{Arc, mpsc};
 
@@ -118,6 +120,11 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
     client
         .subscribe_kernel_sessions()
         .map_err(|error| format!("cannot subscribe to kernel status: {error}"))?;
+    // A daemon of 2.2 or earlier has no workbench stream: the client refuses the request
+    // without sending it, and the window lists the workbench after its own operations only.
+    if let Err(error) = client.subscribe_workbench(None) {
+        tracing::debug!(%error, "the workbench stream is not available");
+    }
 
     let (sink, events) = async_channel::bounded(EVENT_QUEUE);
     // The first event of every connection; the queue is empty.
@@ -295,6 +302,20 @@ fn workbench_op(client: &Client, op: &WorkbenchOp) -> Result<WorkbenchReply, Cli
             client.end_kernel(*kernel)?;
             WorkbenchReply::Done
         }
+        WorkbenchOp::ImportRunbook { title, profile, cells } => {
+            WorkbenchReply::Surface(client.import_runbook(title, *profile, cells.clone())?)
+        }
+        WorkbenchOp::RunCells { document, cells } => {
+            WorkbenchReply::Runs(client.run_cells(*document, cells, false)?)
+        }
+        WorkbenchOp::GetWorkspaceSettings { workspace } => {
+            WorkbenchReply::Settings(client.get_workspace_settings(*workspace)?)
+        }
+        WorkbenchOp::SetWorkspaceSettings { workspace, revision, clipboard } => {
+            WorkbenchReply::Settings(
+                client.set_workspace_settings(*workspace, *revision, *clipboard)?,
+            )
+        }
     })
 }
 
@@ -421,6 +442,10 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
                 .err()
                 .and_then(|error| failed(RequestKind::Document, error))
         }
+        DaemonRequest::SetRunMarks { document, run, marks } => client
+            .set_run_marks(document, run, marks)
+            .err()
+            .and_then(|error| failed(RequestKind::Document, error)),
         DaemonRequest::ClearRunOutput(run) => {
             let clear =
                 pb::ClearOutput { scope: Some(pb::clear_output::Scope::Run(run.to_wire())) };
@@ -690,8 +715,11 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
         StreamMessage::KernelSession(change) => {
             Translated::Event(Box::new(DaemonEvent::Kernel(change.info)))
         }
-        // Client protocol 2.3 messages the window does not subscribe to yet.
-        StreamMessage::KernelSessionRemoved(_) | StreamMessage::Workbench(_) => Translated::Nothing,
+        StreamMessage::Workbench(event) => {
+            Translated::Event(Box::new(DaemonEvent::WorkbenchChanged(Box::new(event.change))))
+        }
+        // A client protocol 2.3 message the window does not subscribe to.
+        StreamMessage::KernelSessionRemoved(_) => Translated::Nothing,
         StreamMessage::Unsubscribed(ended) => match ended.subscription {
             // Fell behind or deleted: the window subscribes again, resuming (M1-07).
             Subscription::Document(document) => {
