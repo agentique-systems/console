@@ -241,4 +241,25 @@ The frame never shapes history: rows are shaped once, by content, and only the v
 
 ## Proposed decision
 
-(pending)
+**D-06 and D-08 hold at Spike S's scale.** Finished output as immutable logical lines fetched by
+range and wrapped by each client, a height index over the cells, and chunk files per run keep
+every frame's work and every fetch independent of history: the window's CPU frame time and the
+document model's frame are the same with 1,000 and with 10,000 cells; a viewport of a run 9,980
+runs back comes as fast as the newest; IPC volume does not grow with the output behind it; the
+budgets hold with twenty sessions of 250 MB. Decisions for the ADR:
+
+1. **Nothing on the frame path searches the document.** The GUI's document view indexes the
+   cells' positions and keeps the running runs (`DocumentView::cell`, `running_runs`); new
+   per-frame code uses them. `Document::cell` stays a search of the cells in order (12 µs at
+   10,000 cells) and is for off-frame use; indexing it in `console-domain` too would also take
+   it off every delta the daemon and the window apply (a request, below).
+2. **Streamed output is drawn at most every 33 ms per pane; a key's echo by the next frame.**
+   The window's root must not redraw the window for messages that only concern panes, and must
+   not move the keyboard back from a pane the user clicked (both in `root.rs`, requested).
+3. **M-06 on the farm's desktops is the CPU frame time** (decision 12), measured by `console-ui`'s
+   frame timer (feature `profile`); GPU frame times on Windows only, until the farm has a Linux
+   GPU desktop.
+4. **The daemon's one thread is the limit under many sessions**, not memory: with twenty floods
+   a client's request waits about 220 ms. The follow-up package (host messages decoded off the
+   daemon's thread) should measure itself against `benchmarks/tests/scale.rs`'s fetch figure as
+   well as M-08's live cell.
