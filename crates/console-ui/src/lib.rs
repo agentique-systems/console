@@ -94,7 +94,7 @@ use gpui::{
 
 use crate::daemon::{ClientConnector, Connector, DaemonConnection, DaemonStart, WorkbenchState};
 use crate::workbench::windows::{
-    MAX_WINDOWS, SavedBounds, SavedWindow, WindowSet, WindowState, to_restore,
+    DisplayArea, MAX_WINDOWS, SavedBounds, SavedWindow, WindowSet, WindowState, to_restore,
 };
 use crate::workbench::{Selection, cache};
 
@@ -108,9 +108,9 @@ pub use root::{
 /// Title of the main window (spec §3.1). It also labels the root of the accessibility tree.
 pub const WINDOW_TITLE: &str = "Console";
 
-/// The title of the window that opens as the `number`-th open one (from 1): [`WINDOW_TITLE`]
-/// for the first, `Console (2)` for the second, and so on, so that a person, the taskbar and
-/// assistive technology tell the windows apart (F-032, spec §8.5).
+/// The title of the window numbered `number` (from 1; the smallest number no open window has,
+/// `WindowSet::next_number`): [`WINDOW_TITLE`] for 1, `Console (2)` for 2, and so on, so that a
+/// person, the taskbar and assistive technology tell the windows apart (F-032, spec §8.5).
 #[must_use]
 pub fn window_title(number: usize) -> String {
     if number <= 1 { WINDOW_TITLE.to_owned() } else { format!("{WINDOW_TITLE} ({number})") }
@@ -372,11 +372,10 @@ pub(crate) fn open_window(
     let app = cx.default_global::<AppWindows>();
     let options = app.options.clone();
     let connector = app.connector.as_ref().and_then(|make| make());
-    let title = window_title(app.set.open_count() + 1);
+    let title = window_title(app.set.next_number());
     let mut window_options = main_window_options(cx, &options)?;
-    if let Some(bounds) = saved
-        .bounds
-        .filter(|bounds| options.placement == WindowPlacement::Default && on_a_display(cx, bounds))
+    if options.placement == WindowPlacement::Default
+        && let Some(bounds) = saved.bounds.and_then(|bounds| on_a_display(cx, &bounds))
     {
         window_options.window_bounds = Some(window_bounds(bounds));
     }
@@ -433,14 +432,25 @@ pub(crate) fn saved_bounds(bounds: WindowBounds) -> SavedBounds {
     }
 }
 
-/// Whether a window at `saved` would be on a display that is there now: a display that was
-/// unplugged since does not take a window off the screen.
-fn on_a_display(cx: &App, saved: &SavedBounds) -> bool {
-    let bounds = Bounds {
-        origin: point(px(saved.x), px(saved.y)),
-        size: size(px(saved.width), px(saved.height)),
-    };
-    saved.is_sane() && cx.displays().iter().any(|display| display.bounds().intersects(&bounds))
+/// Where a window the cache kept at `saved` opens on the displays that are there now
+/// ([`workbench::windows::placed`]): wholly on the display it overlaps most; `None` when it is
+/// on none (a display unplugged since does not take a window off the screen).
+fn on_a_display(cx: &App, saved: &SavedBounds) -> Option<SavedBounds> {
+    let displays: Vec<DisplayArea> = cx
+        .displays()
+        .iter()
+        .map(|display| {
+            let bounds = display.bounds();
+            let (origin, size) = (bounds.origin, bounds.size);
+            (
+                f32::from(origin.x),
+                f32::from(origin.y),
+                f32::from(size.width),
+                f32::from(size.height),
+            )
+        })
+        .collect();
+    workbench::windows::placed(*saved, &displays)
 }
 
 /// The IPC connector [`AppOptions::daemon`] asks for; `None` for an offline application.
@@ -653,5 +663,38 @@ mod tests {
         let window_options = function(&code, "pub fn main_window_options(");
         assert_eq!(window_options.matches("options.activate").count(), 1);
         assert_eq!(window_options.matches("options.placement").count(), 1);
+    }
+
+    /// Spec §10.4: a window comes back wholly on a display that is there, never larger than
+    /// it; a window on no display opens where a new one does.
+    #[gpui::test]
+    fn a_restored_window_comes_back_on_a_display(cx: &mut gpui::TestAppContext) {
+        let display = cx.update(|cx| cx.displays().first().map(|display| display.bounds()));
+        let display = display.expect("the test platform has a display");
+        let (left, top) = (f32::from(display.origin.x), f32::from(display.origin.y));
+        let (width, height) = (f32::from(display.size.width), f32::from(display.size.height));
+        let at = |x: f32, y: f32, w: f32, h: f32| SavedBounds {
+            x,
+            y,
+            width: w,
+            height: h,
+            state: WindowState::Windowed,
+        };
+        fn placed(cx: &mut gpui::TestAppContext, saved: SavedBounds) -> Option<SavedBounds> {
+            cx.update(|cx| on_a_display(cx, &saved))
+        }
+
+        let inside = at(left + 10., top + 20., 400., 300.);
+        assert_eq!(placed(cx, inside), Some(inside), "where it was");
+        // Mostly off the right edge: moved wholly onto the display.
+        let off = placed(cx, at(left + width - 50., top, 400., 300.)).unwrap();
+        assert_eq!((off.x, off.y, off.width), (left + width - 400., top, 400.));
+        // Larger than the display: no larger than it, at its corner.
+        let big = placed(cx, at(left - 100., top - 100., width * 2., height * 2.)).unwrap();
+        assert_eq!((big.x, big.y, big.width, big.height), (left, top, width, height));
+        // On no display (one unplugged since), or not sane: where a new window opens.
+        assert_eq!(placed(cx, at(left + width + 5_000., top, 400., 300.)), None);
+        assert_eq!(placed(cx, at(left, top, f32::NAN, 300.)), None);
+        assert_eq!(placed(cx, at(left, top, 10., 300.)), None, "too small to be a window");
     }
 }

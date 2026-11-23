@@ -438,11 +438,22 @@ impl<C: Copy + Ord> SyncService<C> {
     /// `client` typed into the live kernel session `kernel` at `at_ms` (milliseconds since the
     /// Unix epoch; spec §4.6, client.md "Typing indicator"). Every kernel session status sent
     /// from now on carries it. Returns whether the subscribers are to learn it now, through
-    /// [`Self::kernel_session_changed`] with the session's status: when the client that typed
+    /// [`Self::kernel_input_changed`] with the session's status: when the client that typed
     /// changed, or input was last reported two seconds ago or longer, so that steady typing
     /// never floods them.
     pub fn kernel_input(&mut self, kernel: KernelSessionId, client: C, at_ms: u64) -> bool {
         self.kernels.input(kernel, client, at_ms)
+    }
+
+    /// The last input of the kernel session `info` changed, its status did not: it is sent,
+    /// unchanged, to the subscribers that `reads` the last input (client protocol 2.3) only,
+    /// for whom it is news. Returns them.
+    pub fn kernel_input_changed(
+        &mut self,
+        info: &KernelSessionInfo,
+        reads: impl Fn(&C) -> bool,
+    ) -> Result<Vec<C>, SyncError> {
+        self.kernels.changed_for(info, reads)
     }
 
     // --- clients ------------------------------------------------------------------------------

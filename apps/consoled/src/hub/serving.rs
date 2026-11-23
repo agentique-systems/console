@@ -56,7 +56,9 @@ use console_domain::limits::MAX_COMPLETION_ITEMS;
 use console_domain::output::{OutputSize, OutputSource};
 use console_protocol::client::{self, pb, take_page};
 use console_protocol::common::convert::{id, optional_id};
-use console_protocol::common::{ErrorCode, RemoteError, STREAM_TARGET_LEN, pb as common_pb};
+use console_protocol::common::{
+    ErrorCode, ErrorReason, RemoteError, STREAM_TARGET_LEN, pb as common_pb,
+};
 use console_protocol::host::HostCommand;
 use console_store::history::{HistoryPageQuery, MAX_HISTORY_PAGE};
 use console_store::{
@@ -552,6 +554,10 @@ impl Hub {
         if let Err(error) = event.validate() {
             return refuse(malformed(error));
         }
+        // Since 2.3 a refusal for an open paste says so, and typing is reported (client.md
+        // "Errors", "Typing indicator"); never to a client of an earlier minor.
+        let versions = &self.versions;
+        let speaks_2_3 = |conn: &ConnId| versions.get(conn).is_some_and(|v| *v >= client::V2_3);
         let Some(core) = self.core.as_mut() else { return refuse(busy("no kernel")) };
         let Some(kernel) = core.notebook.executing(run) else {
             return refuse(busy("the run is not running"));
@@ -608,7 +614,13 @@ impl Hub {
         match order.admit(conn, run, &event, now.wall) {
             Ok(()) => {}
             Err(PasteRefusal::PasteOpen) => {
-                return refused(busy("a paste is in progress on this kernel session"), plan);
+                // The client may send the same input again once the paste ended (client.md
+                // "Paste"): it got no number in the session's input order.
+                let mut error = busy("a paste is in progress on this kernel session");
+                if speaks_2_3(&conn) {
+                    error = error.with_reason(ErrorReason::PasteOpen);
+                }
+                return refused(error, plan);
             }
             Err(PasteRefusal::OutOfOrder) => {
                 let error = RemoteError::new(
@@ -651,7 +663,8 @@ impl Hub {
             && serving.sync.kernel_input(kernel, conn, now.wall.0)
             && let Some(info) = core.notebook.kernel(kernel).map(|k| k.session().info())
         {
-            match core.serving.sync.kernel_session_changed(&info) {
+            // An unchanged status, for the last input: only to the clients that read it.
+            match core.serving.sync.kernel_input_changed(&info, speaks_2_3) {
                 Ok(clients) => told.extend(clients),
                 Err(error) => tracing::error!(%error, "a kernel session could not be published"),
             }

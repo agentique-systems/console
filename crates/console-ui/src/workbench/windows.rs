@@ -16,12 +16,14 @@
 //!   alone (spec §7.6 "the most recently focused client that sent keyboard input").
 //! * [`Typing`]: the indicator "another window is typing" of a pane (spec §4.6): shown while
 //!   the last typing the daemon accepted for the pane's kernel session came from another client
-//!   and is less than [`TYPING_INDICATOR`] old, and announced once each time it appears.
+//!   and is less than 10 s old (plus 2 s: the daemon reports steady typing that often;
+//!   [`LastInput::indicator_ends`]), and announced when it appears, at most once in
+//!   [`TYPING_ANNOUNCE_GAP`].
 
-use console_domain::ids::{PaneId, ViewId, WorkspaceId};
+use console_domain::ids::{KernelSessionId, PaneId, ViewId, WorkspaceId};
 use console_domain::input::{InputEvent, KeyAction};
 use console_domain::time::Timestamp;
-use console_protocol::client::{LastInput, TYPING_INDICATOR};
+use console_protocol::client::LastInput;
 
 use super::model::Selection;
 use crate::daemon::WorkbenchState;
@@ -75,6 +77,40 @@ impl SavedBounds {
     }
 }
 
+/// A display's bounds in logical pixels: left, top, width, height.
+pub type DisplayArea = (f32, f32, f32, f32);
+
+/// Where a window the cache kept at `saved` opens on the displays there are now (spec §10.4):
+/// on the display it overlaps most, no larger than that display and moved wholly onto it, so
+/// that a window never comes back off the screen or larger than it. `None` when the bounds are
+/// not sane or overlap no display (one unplugged since): the window opens where a new one does.
+#[must_use]
+pub fn placed(saved: SavedBounds, displays: &[DisplayArea]) -> Option<SavedBounds> {
+    if !saved.is_sane() {
+        return None;
+    }
+    let overlap = |&(x, y, width, height): &DisplayArea| {
+        let across = (saved.x + saved.width).min(x + width) - saved.x.max(x);
+        let down = (saved.y + saved.height).min(y + height) - saved.y.max(y);
+        across.max(0.) * down.max(0.)
+    };
+    let (x, y, width, height) = displays
+        .iter()
+        .copied()
+        .filter(|display| display.2 > 0. && display.3 > 0. && overlap(display) > 0.)
+        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))?;
+    let fit_width = saved.width.min(width);
+    let fit_height = saved.height.min(height);
+    // Within the display: never past its far edge, then never before its near one.
+    Some(SavedBounds {
+        x: saved.x.min(x + width - fit_width).max(x),
+        y: saved.y.min(y + height - fit_height).max(y),
+        width: fit_width,
+        height: fit_height,
+        state: saved.state,
+    })
+}
+
 /// One window as the set keeps it: what it shows, and where it is.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SavedWindow {
@@ -91,6 +127,8 @@ pub type WindowKey = u64;
 #[derive(Debug, Clone)]
 struct Entry {
     key: WindowKey,
+    /// Its number among the open windows, from 1: its title says it (`Console (2)`).
+    number: usize,
     window: SavedWindow,
     /// Still open. A window that closed stays in the set (`false`) only while the application
     /// quits or when it was the last one.
@@ -126,16 +164,32 @@ impl WindowSet {
         self.entries.iter().filter(|entry| entry.open).count()
     }
 
-    /// A window opens with `window`; its key. When no window is open, what the set kept of the
-    /// windows before (the last one, or those of a quit) is a past start's and is dropped.
+    /// The number the next window that opens gets: the smallest no open window has, from 1.
+    #[must_use]
+    pub fn next_number(&self) -> usize {
+        (1..)
+            .find(|number| !self.entries.iter().any(|e| e.open && e.number == *number))
+            .unwrap_or(1)
+    }
+
+    /// The number of the open window `key` ([`Self::next_number`] when it opened).
+    #[must_use]
+    pub fn number(&self, key: WindowKey) -> Option<usize> {
+        self.entries.iter().find(|entry| entry.key == key && entry.open).map(|entry| entry.number)
+    }
+
+    /// A window opens with `window`; its key. It gets [`Self::next_number`]. When no window is
+    /// open, what the set kept of the windows before (the last one, or those of a quit) is a
+    /// past start's and is dropped.
     pub fn opened(&mut self, window: SavedWindow) -> WindowKey {
         if self.open_count() == 0 {
             self.entries.clear();
             self.quitting = false;
         }
+        let number = self.next_number();
         self.next += 1;
         let key = self.next;
-        self.entries.push(Entry { key, window, open: true });
+        self.entries.push(Entry { key, number, window, open: true });
         if self.last_active.is_none_or(|active| !self.is_open(active)) {
             self.last_active = Some(key);
         }
@@ -391,19 +445,37 @@ pub fn is_typing(event: &InputEvent) -> bool {
     }
 }
 
+/// The least time between two announcements of a pane's "another window is typing"
+/// indicator *(tunable)*: windows that take turns typing do not make it speak at every turn.
+pub const TYPING_ANNOUNCE_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The pane's "another window is typing" indicator (spec §4.6); see the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Typing {
-    /// When another client last typed into the pane's kernel session, as the daemon said.
-    other: Option<Timestamp>,
-    /// The indicator was announced since it last appeared.
-    announced: bool,
+    /// The kernel session the indicator is about.
+    kernel: Option<KernelSessionId>,
+    /// The last input to it, when it was another client's, as the daemon said.
+    other: Option<LastInput>,
+    /// The indicator showed in the last frame.
+    seen: bool,
+    /// When it was last announced.
+    announced_at: Option<Timestamp>,
 }
 
 impl Typing {
-    /// The daemon said who typed last into the pane's kernel session.
-    pub fn reported(&mut self, input: LastInput) {
-        self.other = (!input.here).then_some(input.at);
+    /// The pane shows kernel session `kernel` (or none): when that is another one than before
+    /// (a restarted kernel is a new session), what was said about the last one is void.
+    pub fn follow(&mut self, kernel: Option<KernelSessionId>) {
+        if self.kernel != kernel {
+            self.reset();
+            self.kernel = kernel;
+        }
+    }
+
+    /// The daemon said who typed last into kernel session `kernel`, the pane's.
+    pub fn reported(&mut self, kernel: KernelSessionId, input: LastInput) {
+        self.follow(Some(kernel));
+        self.other = (!input.here).then_some(input);
     }
 
     /// This window typed into the pane's kernel session: the indicator goes at once.
@@ -411,7 +483,7 @@ impl Typing {
         self.other = None;
     }
 
-    /// The pane shows another kernel session: what was said about the last one is void.
+    /// Forgets everything: no kernel session, nothing shown or announced.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -419,25 +491,30 @@ impl Typing {
     /// Whether the indicator shows at `now`.
     #[must_use]
     pub fn shown(&self, now: Timestamp) -> bool {
-        self.other.is_some_and(|at| LastInput { at, here: false }.another_client_typed(now))
+        self.other.is_some_and(|input| input.another_client_typed(now))
     }
 
-    /// How long after `now` the indicator goes, while it shows.
+    /// How long after `now` the indicator goes, while it shows
+    /// ([`LastInput::indicator_ends`]).
     #[must_use]
     pub fn hides_in(&self, now: Timestamp) -> Option<std::time::Duration> {
-        let at = self.other.filter(|_| self.shown(now))?;
-        let window = u64::try_from(TYPING_INDICATOR.as_millis()).unwrap_or(u64::MAX);
-        let ends = at.0.saturating_add(window);
-        Some(std::time::Duration::from_millis(ends.saturating_sub(now.0)))
+        let ends = self.other.filter(|_| self.shown(now))?.indicator_ends();
+        Some(std::time::Duration::from_millis(ends.0.saturating_sub(now.0)))
     }
 
-    /// Whether the frame at `now` announces the indicator to assistive technology: once each
-    /// time it appears, politely.
+    /// Whether the frame at `now` announces the indicator to assistive technology, politely:
+    /// when it appears, unless it was announced less than [`TYPING_ANNOUNCE_GAP`] before.
     pub fn announce(&mut self, now: Timestamp) -> bool {
         let shown = self.shown(now);
-        let first = shown && !self.announced;
-        self.announced = shown;
-        first
+        let appears = shown && !self.seen;
+        self.seen = shown;
+        let gap = u64::try_from(TYPING_ANNOUNCE_GAP.as_millis()).unwrap_or(u64::MAX);
+        let recent = self.announced_at.is_some_and(|at| now.0.saturating_sub(at.0) < gap);
+        if appears && !recent {
+            self.announced_at = Some(now);
+            return true;
+        }
+        false
     }
 }
 

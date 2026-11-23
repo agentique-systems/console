@@ -84,6 +84,17 @@ impl<C: Copy + Ord> KernelSessions<C> {
 
     /// A kernel session was added or changed. Returns the subscribers.
     pub(crate) fn changed(&mut self, info: &KernelSessionInfo) -> Result<Vec<C>, SyncError> {
+        self.changed_for(info, |_| true)
+    }
+
+    /// Kernel session `info` is to be sent again, to the subscribers that `wanted` only (the
+    /// others may still get it, when they have a change of it pending anyway). Returns those it
+    /// was queued for.
+    pub(crate) fn changed_for(
+        &mut self,
+        info: &KernelSessionInfo,
+        wanted: impl Fn(&C) -> bool,
+    ) -> Result<Vec<C>, SyncError> {
         if info.state.is_final() {
             self.inputs.remove(&info.id);
         }
@@ -91,12 +102,17 @@ impl<C: Copy + Ord> KernelSessions<C> {
             return Ok(Vec::new());
         }
         self.latest.insert(info.id, common_pb::KernelSessionInfo::try_from(info)?);
-        for ids in self.pending.values_mut() {
-            if !ids.contains(&info.id) {
-                ids.push_back(info.id);
+        let mut told = Vec::new();
+        for (client, ids) in &mut self.pending {
+            if wanted(client) {
+                if !ids.contains(&info.id) {
+                    ids.push_back(info.id);
+                }
+                told.push(*client);
             }
         }
-        Ok(self.pending.keys().copied().collect())
+        self.collect();
+        Ok(told)
     }
 
     /// `client` typed into the live kernel session `kernel` at `at_ms` (milliseconds since the
@@ -289,6 +305,13 @@ mod tests {
         // A late subscriber learns it with the session.
         sessions.subscribe(3, [&live]).unwrap();
         assert_eq!(last_input(&mut sessions, 3), Some((Some(12_100), false)));
+        // An unchanged status for the last input goes to those that read it only (2.3).
+        assert!(sessions.input(live.id, 1, 12_200));
+        assert_eq!(sessions.changed_for(&live, |client| *client != 3).unwrap(), [1, 2]);
+        assert!(sessions.pull(3).is_none(), "not to a client of 2.2");
+        assert_eq!(last_input(&mut sessions, 2), Some((Some(12_200), false)));
+        assert_eq!(last_input(&mut sessions, 1), Some((Some(12_200), true)));
+        assert_eq!(sessions.held(), 0, "nothing is held for nobody");
 
         // The session ends: its last input goes with it.
         let ended = KernelSessionInfo { state: ended(), ..live.clone() };

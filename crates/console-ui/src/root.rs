@@ -574,7 +574,15 @@ impl RootView {
                 // Client.md "Clipboard": questions end with the connection.
                 self.clipboard.disconnected();
             }
-            ConnectionMessage::Event(event) => self.route(*event, window, cx),
+            ConnectionMessage::Event(event) => {
+                // Who typed last changes only the indicator of the panes of that kernel session
+                // (spec §4.6): they draw again themselves, nothing else changed.
+                let only_panes = matches!(*event, DaemonEvent::LastInput { .. });
+                self.route(*event, window, cx);
+                if only_panes {
+                    return;
+                }
+            }
         }
         self.after_change(window, cx);
         cx.notify();
@@ -607,13 +615,9 @@ impl RootView {
             // Who typed last: to the panes of that kernel session, for their indicator (spec
             // §4.6).
             DaemonEvent::LastInput { kernel, input } => {
-                let event = DaemonEvent::LastInput { kernel, input };
-                self.hand_to_panes(
-                    |pane| pane.model().kernel().is_some_and(|info| info.id == kernel),
-                    &event,
-                    window,
-                    cx,
-                );
+                for slot in self.panes.values() {
+                    slot.entity.update(cx, |pane, cx| pane.typing_reported(kernel, input, cx));
+                }
             }
             // The bar follows in `after_change`.
             DaemonEvent::Clipboard(request) => {
@@ -1111,22 +1115,23 @@ impl RootView {
         self.open_dialog(Dialog::show_in_window(view, pane, &others), window, cx);
     }
 
-    /// The other open windows, by their place in the set and what they show.
+    /// The other open windows, by their titles and what they show.
     fn other_windows(&self, cx: &App) -> Vec<(WindowKey, String)> {
         let Some(app) = cx.try_global::<AppWindows>() else { return Vec::new() };
         app.set
             .open_keys()
             .into_iter()
-            .enumerate()
-            .filter(|(_, key)| *key != self.key)
-            .map(|(index, key)| {
+            .filter(|key| *key != self.key)
+            .map(|key| {
                 let shows = app
                     .set
                     .get(key)
                     .and_then(|saved| saved.selection.active)
                     .and_then(|view| self.workbench.view(view))
                     .map_or_else(|| "no view".to_owned(), |view| display_line(&view.name, 40));
-                (key, format!("Window {} \u{b7} {shows}", index + 1))
+                // Named as its title names it.
+                let title = crate::window_title(app.set.number(key).unwrap_or(1));
+                (key, format!("{title} \u{b7} {shows}"))
             })
             .collect()
     }

@@ -632,3 +632,96 @@ async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed()
     assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "still b's size");
     fx.close();
 }
+
+/// Client.md "Paste", "Errors", "Typing indicator" (2.3): while one client's paste is open on a
+/// kernel session, another client's input is `BUSY` with the reason `PASTE_OPEN` (none to a
+/// client of 2.2), gets no number, and is taken when sent again after the paste ended; the
+/// typing reports go to the clients of 2.3 only.
+#[tokio::test]
+async fn input_during_another_clients_paste_is_busy_with_its_reason() {
+    use console_domain::input::{InputEvent, PastePart};
+    use console_domain::kernel::KernelState;
+
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let mut running = shown_and_running(&mut fx, profile).await;
+    let kernel = running.kernel;
+    let state = fx.hub.core().unwrap().notebook().kernel(kernel).expect("live").session().state();
+    let KernelState::Busy(run) = state else { panic!("the Raw-level kernel is {state:?}") };
+    let a = fx.conn;
+    let b = fx.hub.connection_opened().unwrap();
+    let old = fx.hub.connection_opened().unwrap();
+    let mut b_link = fx.hub.client_joined(b, client::CURRENT);
+    let mut old_link = fx.hub.client_joined(old, client::V2_2);
+    for (conn, request_id) in [(a, 900), (b, 901), (old, 902)] {
+        let subscribe = pb::ClientMessage {
+            request_id,
+            operation_id: Vec::new(),
+            body: Some(Request::SubscribeKernelSessions(pb::SubscribeKernelSessions {})),
+        };
+        assert_eq!(fx.hub.handle(conn, subscribe, None), Next::Continue);
+    }
+    frames(&mut fx.link);
+    frames(&mut b_link);
+    frames(&mut old_link);
+
+    let streams = [StreamId::new(), StreamId::new(), StreamId::new()];
+    let mut counters = [0u64; 3];
+    let mut send = |hub: &mut Hub, who: usize, request_id: u64, event: InputEvent| {
+        counters[who] += 1;
+        let key =
+            OperationKey::Sequenced(SequencedId { stream: streams[who], counter: counters[who] });
+        let input = pb::Input { run: run.to_wire(), event: Some((&event).into()) };
+        let frame = pb::ClientMessage {
+            request_id,
+            operation_id: key.to_wire(),
+            body: Some(Request::Input(input)),
+        };
+        assert_eq!(hub.handle([a, b, old][who], frame, None), Next::Continue);
+    };
+    let refusal = |frames: &[(u64, Answer)], request_id: u64| {
+        frames.iter().find_map(|(id, body)| match body {
+            Answer::Error(error) if *id == request_id => Some((error.code, error.reason)),
+            _ => None,
+        })
+    };
+    let busy = common_pb::ErrorCode::Busy as i32;
+    let paste_open = common_pb::ErrorReason::PasteOpen as i32;
+
+    // a pastes in two parts (as a paste of more than 256 KiB is sent); b and the client of 2.2
+    // type meanwhile.
+    let part = |text: &str, first, last| PastePart { text: text.to_owned(), first, last };
+    send(&mut fx.hub, 0, 1, InputEvent::Paste(part("p1", true, false)));
+    send(&mut fx.hub, 1, 2, InputEvent::Text("l".into()));
+    send(&mut fx.hub, 2, 3, InputEvent::Text("x".into()));
+    assert_eq!(refusal(&frames(&mut b_link), 2), Some((busy, paste_open)), "with its reason");
+    let old_frames = frames(&mut old_link);
+    assert_eq!(refusal(&old_frames, 3), Some((busy, 0)), "no reason before 2.3");
+    assert!(told_here(&old_frames, kernel).is_empty(), "no typing report before 2.3");
+    send(&mut fx.hub, 0, 4, InputEvent::Paste(part("p2", false, true)));
+    // b sends the refused key again: taken now, after the paste.
+    send(&mut fx.hub, 1, 5, InputEvent::Text("l".into()));
+    assert!(refusal(&frames(&mut b_link), 5).is_none());
+
+    let mut inputs = Vec::new();
+    while let Ok(request) = running.requests.try_recv() {
+        if let HostRequest::Input { seq, event, .. } = request {
+            inputs.push((seq, event));
+        }
+    }
+    let events: Vec<&InputEvent> = inputs.iter().map(|(_, event)| event).collect();
+    assert_eq!(
+        events,
+        [
+            &InputEvent::Paste(part("p1", true, false)),
+            &InputEvent::Paste(part("p2", false, true)),
+            &InputEvent::Text("l".into()),
+        ],
+        "the refused inputs got no number; the one sent again comes once, after the paste"
+    );
+    let seqs: Vec<u64> = inputs.iter().map(|(seq, _)| *seq).collect();
+    assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "no gap: {seqs:?}");
+    assert!(told_here(&frames(&mut fx.link), kernel).contains(&true), "a is told it typed");
+    assert!(told_here(&frames(&mut old_link), kernel).is_empty());
+    fx.close();
+}

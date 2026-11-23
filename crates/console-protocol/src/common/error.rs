@@ -68,6 +68,32 @@ impl ErrorCode {
     }
 }
 
+/// Why a request was refused, where the code alone does not let a client act on it (client
+/// protocol 2.3; client.md "Errors").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorReason {
+    /// With [`ErrorCode::Busy`] for an `input`: another client's paste is open on the kernel
+    /// session (client.md "Paste"). Nothing was carried out; the same input is taken once the
+    /// paste ends, within a few seconds.
+    PasteOpen,
+}
+
+impl ErrorReason {
+    fn to_wire(self) -> pb::ErrorReason {
+        match self {
+            ErrorReason::PasteOpen => pb::ErrorReason::PasteOpen,
+        }
+    }
+
+    /// An unknown value reads as none: a reason only decides whether to try again.
+    fn from_wire(reason: i32) -> Option<Self> {
+        match pb::ErrorReason::try_from(reason) {
+            Ok(pb::ErrorReason::PasteOpen) => Some(ErrorReason::PasteOpen),
+            Ok(pb::ErrorReason::Unspecified) | Err(_) => None,
+        }
+    }
+}
+
 /// What a daemon speaks, carried by an `IncompatibleVersion` error so that a client can say
 /// which side is older (spec §6.8 "Version skew").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,12 +117,20 @@ pub struct RemoteError {
     pub message: String,
     /// Only with [`ErrorCode::IncompatibleVersion`]: what the daemon speaks.
     pub daemon: Option<Box<DaemonVersions>>,
+    /// A machine-readable reason, for the refusals that have one (since 2.3).
+    pub reason: Option<ErrorReason>,
 }
 
 impl RemoteError {
     /// An error with a code and a message.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), daemon: None }
+        Self { code, message: message.into(), daemon: None, reason: None }
+    }
+
+    /// This error with `reason`. A sender gives it only on a connection of 2.3 or later.
+    #[must_use]
+    pub fn with_reason(self, reason: ErrorReason) -> Self {
+        Self { reason: Some(reason), ..self }
     }
 
     /// The refusal of a `Hello` with no protocol major in common, carrying what the daemon
@@ -113,6 +147,7 @@ impl RemoteError {
                 supported: daemon_supported.to_vec(),
                 version: daemon_version.to_owned(),
             })),
+            reason: None,
         }
     }
 }
@@ -128,6 +163,7 @@ impl From<RemoteError> for pb::Error {
             message: e.message,
             daemon_supported,
             daemon_version,
+            reason: e.reason.map_or(pb::ErrorReason::Unspecified, ErrorReason::to_wire) as i32,
         }
     }
 }
@@ -154,7 +190,7 @@ impl From<pb::Error> for RemoteError {
                 .collect();
             Box::new(DaemonVersions { supported, version })
         });
-        Self { code, message: e.message, daemon }
+        Self { code, message: e.message, daemon, reason: ErrorReason::from_wire(e.reason) }
     }
 }
 

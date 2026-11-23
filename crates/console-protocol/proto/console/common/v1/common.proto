@@ -9,8 +9,9 @@
 //     receiver must act on makes the message invalid (it is never silently defaulted), except
 //     where an enum says how an unknown value reads: `LineKind` (a marker without text),
 //     `CompletionKind` and `OutputRemoval` (UNSPECIFIED), which only choose how something is
-//     shown, and `NamedKey` (a key that produces nothing where it is not known), whose events
-//     are passed on as they are.
+//     shown, `ErrorReason` (UNSPECIFIED), which only chooses whether to try again, and
+//     `NamedKey` (a key that produces nothing where it is not known), whose events are passed
+//     on as they are.
 //   * Every new field and message of a minor names it ("since 2.3"); a sender of a later minor
 //     never sends a request, stream message, or enum value of its minor on a connection that
 //     negotiated an earlier one.
@@ -97,6 +98,17 @@ enum ErrorCode {
   ERROR_CODE_BUSY = 9;
 }
 
+// Why a request was refused, where the code alone does not let a client act on it (since 2.3).
+// An unknown value reads as UNSPECIFIED: it only decides whether to try again.
+enum ErrorReason {
+  // None given (and what every sender before it, or of another refusal, sends).
+  ERROR_REASON_UNSPECIFIED = 0;
+  // With ERROR_CODE_BUSY for an `input`: another client's paste is open on the kernel session
+  // (client.md "Paste"). Nothing was carried out; the same input is taken once the paste ends,
+  // within a few seconds.
+  ERROR_REASON_PASTE_OPEN = 1;
+}
+
 message Error {
   ErrorCode code = 1;
   // Human-readable detail. Never contains terminal output, command text, or secrets.
@@ -104,6 +116,9 @@ message Error {
   // Only with ERROR_CODE_INCOMPATIBLE_VERSION: what the daemon speaks (spec §6.8).
   repeated ProtocolVersion daemon_supported = 3;
   string daemon_version = 4;
+  // Since 2.3: a machine-readable reason, for the refusals that have one. Never sent on a
+  // connection of an earlier minor.
+  ErrorReason reason = 5;
 }
 
 // ---------------------------------------------------------------------------

@@ -1025,12 +1025,7 @@ impl NotebookPane {
             }
             DaemonEvent::Text { source, text } => self.recognition_text(source, text),
             // Who typed last into this pane's kernel session: the indicator (spec §4.6).
-            DaemonEvent::LastInput { kernel, input } => {
-                if self.model.kernel().is_some_and(|info| info.id == kernel) {
-                    self.typing.reported(input);
-                    self.watch_typing(cx);
-                }
-            }
+            DaemonEvent::LastInput { kernel, input } => self.typing_reported(kernel, input, cx),
             // A fetch the link had no room for: asked again after the retry delay.
             DaemonEvent::NoRoom(request) => {
                 if let DaemonRequest::FetchText { source, .. } = &*request {
@@ -1289,6 +1284,27 @@ impl NotebookPane {
         self.send(vec![request]);
         self.draft.dirty = false;
         self.draft.scroll_dirty = false;
+    }
+
+    /// The daemon said who typed last into kernel session `kernel` (spec §4.6): this pane's
+    /// indicator, when the pane shows that session. Only this pane draws again, and only when
+    /// the indicator comes or goes.
+    pub fn typing_reported(
+        &mut self,
+        kernel: KernelSessionId,
+        input: console_protocol::client::LastInput,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.kernel().is_none_or(|info| info.id != kernel) {
+            return;
+        }
+        let now = now_timestamp();
+        let was = self.typing.shown(now);
+        self.typing.reported(kernel, input);
+        self.watch_typing(cx);
+        if self.typing.shown(now) != was {
+            cx.notify();
+        }
     }
 
     /// Draws the pane again when the "another window is typing" indicator's time is up: one
@@ -2303,7 +2319,9 @@ impl Render for NotebookPane {
         let editing =
             self.editing.as_ref().map(|edit| (edit.cell, edit.field.clone(), edit.markdown));
 
-        // Spec §4.6: another window typed into this pane's kernel session in the last 10 s.
+        // Spec §4.6: another window typed into this pane's kernel session in the last 10 s; a
+        // restarted kernel is another session, of which nothing was said yet.
+        self.typing.follow(self.model.kernel().map(|info| info.id));
         let typing = self.typing.shown(now).then_some(TYPING_TEXT);
         let announce_typing = self.typing.announce(now);
         let mut shown = PaneText {

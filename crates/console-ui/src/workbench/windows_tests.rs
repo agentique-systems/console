@@ -1,7 +1,7 @@
 //! The window set, the size claim, and the typing indicator without a window (spec §4.6, §7.6,
 //! §10.4, F-032).
 
-use console_domain::ids::{DocumentId, ProfileId, SurfaceId};
+use console_domain::ids::{DocumentId, KernelSessionId, ProfileId, SurfaceId};
 use console_domain::input::{
     Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent, PastePart,
 };
@@ -69,6 +69,49 @@ fn a_window_updates_only_its_own_entry_and_the_last_active_follows_the_open_ones
     assert!(!set.is_open(b));
     set.activated(b);
     assert_eq!(set.last_active(), Some(a), "a closed window is never the active one");
+}
+
+/// F-032, spec §8.5: each open window has a number of its own (its title says it); the number
+/// of a closed window is the next one's, so titles never repeat among open windows.
+#[test]
+fn each_open_window_has_a_number_of_its_own() {
+    let mut set = WindowSet::new();
+    let a = set.opened(SavedWindow::default());
+    let b = set.opened(SavedWindow::default());
+    let c = set.opened(SavedWindow::default());
+    assert_eq!([a, b, c].map(|key| set.number(key)), [Some(1), Some(2), Some(3)]);
+    set.closed(b);
+    assert_eq!(set.next_number(), 2, "the smallest number no open window has");
+    let d = set.opened(SavedWindow::default());
+    assert_eq!(set.number(d), Some(2));
+    assert_eq!(set.next_number(), 4);
+    set.closed(a);
+    assert_eq!(set.number(a), None);
+    assert_eq!(set.next_number(), 1);
+    assert_eq!(set.number(c), Some(3), "the others keep theirs");
+}
+
+/// Spec §10.4: a window comes back wholly on the display it overlaps most, no larger than it.
+#[test]
+fn a_restored_window_is_placed_wholly_on_a_display() {
+    let at = |x: f32, y: f32, width: f32, height: f32| SavedBounds {
+        x,
+        y,
+        width,
+        height,
+        state: WindowState::Maximized,
+    };
+    let displays = [(0., 0., 1920., 1080.), (1920., 0., 1280., 1024.)];
+    // Mostly on the second display, partly past its bottom: moved up onto it.
+    let moved = placed(at(2000., 900., 800., 600.), &displays).unwrap();
+    assert_eq!(moved, at(2000., 424., 800., 600.), "the state is kept");
+    // Across both, mostly the first: onto the first.
+    assert_eq!(placed(at(1500., 0., 600., 400.), &displays).unwrap().x, 1320.);
+    // Larger than the display it is on: its size, at its corner.
+    assert_eq!(placed(at(1930., 10., 4000., 4000.), &displays), Some(at(1920., 0., 1280., 1024.)));
+    // On no display, or no displays known: none.
+    assert_eq!(placed(at(-5000., 0., 800., 600.), &displays), None);
+    assert_eq!(placed(at(0., 0., 800., 600.), &[]), None);
 }
 
 #[test]
@@ -217,36 +260,55 @@ fn the_size_authority_is_claimed_on_the_first_keystroke_after_the_focus() {
     assert!(is_typing(&InputEvent::Key(repeat)));
 }
 
-/// Spec §4.6: the indicator shows while another client's input is under 10 s old, goes when
-/// this window types or the daemon says it typed, and is announced once each time it appears.
+/// Spec §4.6: the indicator shows while another client's typing is under 10 s old (plus the
+/// 2 s the daemon reports steady typing in), goes when this window types or the daemon says it
+/// typed, and is announced when it appears, at most once in 5 s; a restarted kernel (another
+/// session) starts afresh.
 #[test]
 fn the_typing_indicator_shows_for_ten_seconds_after_another_window_typed() {
+    let kernel = KernelSessionId::new();
     let mut typing = Typing::default();
     let at = Timestamp(100_000);
     assert!(!typing.shown(at));
-    typing.reported(LastInput { at, here: false });
+    typing.reported(kernel, LastInput { at, here: false });
     assert!(typing.shown(Timestamp(100_001)));
-    assert!(typing.shown(Timestamp(109_999)));
-    assert!(!typing.shown(Timestamp(110_000)), "10 s later");
-    assert_eq!(typing.hides_in(Timestamp(104_000)), Some(std::time::Duration::from_secs(6)));
-    assert_eq!(typing.hides_in(Timestamp(110_000)), None);
+    assert!(typing.shown(Timestamp(111_999)));
+    assert!(!typing.shown(Timestamp(112_000)), "10 s and the report interval later");
+    assert_eq!(typing.hides_in(Timestamp(104_000)), Some(std::time::Duration::from_secs(8)));
+    assert_eq!(typing.hides_in(Timestamp(112_000)), None);
 
-    // Announced once while it shows; again after it went and came back.
+    // Announced when it appears; not again in the same appearance.
     assert!(typing.announce(Timestamp(100_010)));
     assert!(!typing.announce(Timestamp(100_020)));
-    typing.reported(LastInput { at: Timestamp(101_000), here: false });
+    typing.reported(kernel, LastInput { at: Timestamp(101_000), here: false });
     assert!(!typing.announce(Timestamp(101_010)), "still the same appearance");
+    // Windows taking turns: it goes and comes back within 5 s of the last announcement, quietly.
+    typing.typed_here();
+    assert!(!typing.announce(Timestamp(102_000)), "gone");
+    typing.reported(kernel, LastInput { at: Timestamp(103_000), here: false });
+    assert!(!typing.announce(Timestamp(103_010)), "back within 5 s: not announced again");
+    assert!(!typing.announce(Timestamp(108_000)), "the same appearance, still shown");
     assert!(!typing.announce(Timestamp(120_000)), "gone");
-    typing.reported(LastInput { at: Timestamp(130_000), here: false });
-    assert!(typing.announce(Timestamp(130_010)), "it came back");
+    typing.reported(kernel, LastInput { at: Timestamp(130_000), here: false });
+    assert!(typing.announce(Timestamp(130_010)), "it came back, 5 s or more later");
 
     // This window typed: gone at once; the daemon says so too.
     typing.typed_here();
     assert!(!typing.shown(Timestamp(130_020)));
-    typing.reported(LastInput { at: Timestamp(131_000), here: false });
-    typing.reported(LastInput { at: Timestamp(131_500), here: true });
+    typing.reported(kernel, LastInput { at: Timestamp(131_000), here: false });
+    typing.reported(kernel, LastInput { at: Timestamp(131_500), here: true });
     assert!(!typing.shown(Timestamp(131_600)));
-    typing.reported(LastInput { at: Timestamp(132_000), here: false });
+
+    // The kernel restarted: another session, of which nothing was said yet.
+    typing.reported(kernel, LastInput { at: Timestamp(132_000), here: false });
+    typing.follow(Some(kernel));
+    assert!(typing.shown(Timestamp(132_100)), "the same session: kept");
+    let restarted = KernelSessionId::new();
+    typing.follow(Some(restarted));
+    assert!(!typing.shown(Timestamp(132_200)));
+    typing.reported(kernel, LastInput { at: Timestamp(132_300), here: false });
+    typing.follow(Some(restarted));
+    assert!(!typing.shown(Timestamp(132_400)), "a late report of the old session is void");
     typing.reset();
     assert_eq!(typing, Typing::default());
 }
