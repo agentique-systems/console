@@ -753,6 +753,56 @@ fn live_5_measurements_through_the_agent() -> Result<()> {
     Ok(())
 }
 
+/// The transport's own limits, for M-08: 64 MiB through `wsl.exe`'s standard output with no
+/// pseudoterminal and no agent, and the same flood into a pseudoterminal inside the
+/// distribution (`script`), read there.
+#[test]
+fn live_5b_transport_baselines() -> Result<()> {
+    let Some(distro) = distro("live_5b_transport_baselines") else { return Ok(()) };
+    const BYTES: usize = 64 * 1024 * 1024;
+    let mut child = Command::new(launcher()?.program)
+        .args(["--distribution", &distro, "--exec", "head", "-c", &BYTES.to_string()])
+        .arg("/dev/zero")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().context("stdout")?;
+    let started = Instant::now();
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut total = 0;
+    loop {
+        match stdout.read(&mut buffer)? {
+            0 => break,
+            read => total += read,
+        }
+    }
+    let took = started.elapsed();
+    drop(child.wait());
+    ensure!(total == BYTES, "{total} bytes");
+    println!(
+        "MEASURE M-08.baseline.wsl_exe_pipe 64 MiB in {:.2} s: {:.1} MiB/s",
+        took.as_secs_f64(),
+        64.0 / took.as_secs_f64()
+    );
+    let flood = "yes 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abc \
+                 | head -c 67108864";
+    let script = format!(
+        "command -v script >/dev/null || exit 3; s=$(date +%s%N); \
+         script -qfec '{flood}' /dev/null > /dev/null; e=$(date +%s%N); echo $(( (e - s) / 1000000 ))"
+    );
+    let inside = sh(&distro, None, &script)?;
+    match (inside.code, inside.stdout.trim().parse::<f64>()) {
+        (Some(0), Ok(ms)) if ms > 0.0 => println!(
+            "MEASURE M-08.baseline.pty_inside_the_distribution 64 MiB in {:.2} s: {:.1} MiB/s",
+            ms / 1000.0,
+            64.0 / (ms / 1000.0)
+        ),
+        _ => println!("SKIP (one case): no `script` in the distribution: {}", inside.stderr),
+    }
+    Ok(())
+}
+
 /// The fallback (spec §6.10): no agent ships, so `wsl.exe` runs under ConPTY at Raw level; its
 /// start-up, M-03, M-08, and fidelity, for comparison.
 #[test]
