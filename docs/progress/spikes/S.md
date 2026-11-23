@@ -62,6 +62,7 @@ Windows was below its target on a slow builder. See "What fails, and why".
 | M-08 `20261123-152858-468f` (Linux), `20261123-163329-1acc` (Windows) | 6219e46f | reference builders, exclusive, scratch volume | M-08 at the final code commit; baselines (`bench.md`, "M3-17") |
 | W-G12 `20261123-135340-f722` | f2aa44b0 | Windows GPU desktop (g4dn.2xlarge, NVIDIA T4, on demand), `bench` + `profile` | M-06 scroll and H: **both passed** |
 | W-D11 `20261123-131505-95ff` | f21c052e | Windows desktop builder (m7i.2xlarge spot, Basic Render Driver), `bench` + `profile` | M-06 scroll (complete); H lost to a spot interruption |
+| W-D15 `20261123-184419-8c6c` | b8f609b6 (the review's fixes) | same | H: **passed**, the click reported as `KNOWN` in `results.json` |
 | `20261123-124229-a36e`, `-125218-539f`, `-125908-5732` | f21c052e | Windows (desktop twice, reference once) | lost to spot interruptions before or during the test |
 
 ### M-06: scrolling 1,000 and 10,000 cells in the window (Linux, indicative)
@@ -242,6 +243,15 @@ frame, 250 daemon events a second taking 11–12 ms/s): the root redraws for eve
 panes' 33 ms coalescing of streamed output does not show. The click on the other notebook
 during the flood did not give it the keyboard here either (KNOWN).
 
+**Scenario H in the Windows window without a GPU** (W-D15 at b8f609b6, the review's fixes;
+m7i.2xlarge, the Basic Render Driver): the flood 39 s (25.6 MB/s through the window); typing
+into the other notebook's Python prompt during it p50 78.1, p95 109.4, max 110.8 ms, 0 of 40
+lost, **1.41 × the idle p95** (77.8 ms; the composition's floor, as above): **met**. The daemon
+16 → 91 MiB, the window 64 → 81 MiB; find "1 of 1" 0.6 s after typing; every check of H passed.
+The window drew 53–62 frames a second during the flood (CPU p95 2.6–2.8 ms, 8.3 rows shaped a
+frame, 210–270 daemon events a second taking 7–9 ms/s). The click, tried first thing in the
+flood, did not give the other notebook the keyboard: `KNOWN` in `results.json`.
+
 **M-10, pruning, IPC volume and history on the Windows reference builder** (W-R14
 `20261123-173358-7d65` at c76f053f: c7i.2xlarge, exclusive, scratch volume, `bench`; **passed**):
 
@@ -319,7 +329,6 @@ The frame never shapes history: rows are shaped once, by content, and only the v
 | Client requests during twenty floods | A window's fetch waits p50 220 ms on Linux, 348 ms on Windows (0.2–0.5 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
 | Linux GPU desktop (M-06 "real frame time", H "on a GPU Linux desktop") | Not run | The farm's GPU builders are Windows only | Farm (`xtask/src/remote`), not this package |
 | M-08 on Windows at 6219e46f | 49.2 MB/s in one run (target 50; M3-07's median 62.9) | That builder: every stage slower, the pinned ConPTY alone 136 against 162–172 MB/s; this package changes nothing on the path | A second run on another builder |
-| H on the Windows desktop without a GPU | Not measured at this package's commits | W-D11's H was lost to a spot interruption; H passed on the Windows GPU builder | — |
 
 ## Proposed decision
 
