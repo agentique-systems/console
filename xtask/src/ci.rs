@@ -13,7 +13,7 @@
 //! tests inside `xtask/src`; an `xtask/tests/` directory would break `cargo xtask ci` on
 //! Windows whenever the binary is stale.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -140,6 +140,9 @@ impl Step {
 struct Toolchain {
     host: String,
     installed: Vec<String>,
+    /// The other-architecture Linux targets whose C compiler this host has (see
+    /// [`cross_c_compiler`]).
+    c_compilers: Vec<String>,
 }
 
 impl Toolchain {
@@ -165,7 +168,13 @@ impl Toolchain {
             })
             .map(|target| (*target).to_string())
             .collect();
-        Toolchain { host, installed }
+        let c_compilers = TARGETS
+            .iter()
+            .filter(|target| linux_cross_architecture(&host, target))
+            .filter(|target| cross_c_compiler(target, &env_var, &on_path).is_some())
+            .map(|target| (*target).to_string())
+            .collect();
+        Toolchain { host, installed, c_compilers }
     }
 
     /// Why this host cannot compile-check `target`, or `None` when it can. The product's C
@@ -185,10 +194,65 @@ impl Toolchain {
             Some("its C dependencies need that platform's own toolchain and SDK".to_string())
         } else if !self.installed.iter().any(|installed| installed == target) {
             Some(format!("no standard library installed (rustup target add {target})"))
+        } else if linux_cross_architecture(&self.host, target)
+            && !self.c_compilers.iter().any(|found| found == target)
+        {
+            Some(format!(
+                "no C compiler for it ({} on PATH, or CC_{}), which its C dependencies (bundled \
+                 SQLite) need; a developer machine needs none, the builders have one",
+                default_cross_gcc(target),
+                target.replace('-', "_")
+            ))
         } else {
             None
         }
     }
+}
+
+/// The C compiler the `cc` crate takes for `target` by default on another architecture:
+/// `x86_64-linux-gnu-gcc` for `x86_64-unknown-linux-gnu`.
+fn default_cross_gcc(target: &str) -> String {
+    let arch = target.split('-').next().unwrap_or(target);
+    format!("{arch}-linux-gnu-gcc")
+}
+
+/// The C compiler a build script's `cc` would use for `target`, if this host has it: the one
+/// `CC_<target>` (either spelling) or `TARGET_CC` names, as `cc` looks them up, else
+/// [`default_cross_gcc`]. `None` when the program named is not there: then a compile check of
+/// `target` fails at the first C dependency, so `xtask ci` skips it (a fresh machine set up as
+/// the README says has none; the builders install `gcc-x86-64-linux-gnu`).
+fn cross_c_compiler(
+    target: &str,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    exists: &dyn Fn(&OsStr) -> bool,
+) -> Option<OsString> {
+    let named = [format!("CC_{target}"), format!("CC_{}", target.replace('-', "_"))]
+        .into_iter()
+        .chain(["TARGET_CC".to_string()])
+        .find_map(|name| env(&name).filter(|value| !value.is_empty()));
+    // A value may carry arguments (`ccache gcc`): the program is its first word.
+    let program = match named {
+        Some(value) => {
+            OsString::from(value.to_string_lossy().split_whitespace().next().unwrap_or_default())
+        }
+        None => OsString::from(default_cross_gcc(target)),
+    };
+    (!program.is_empty() && exists(&program)).then_some(program)
+}
+
+/// This process's environment variable `name`.
+fn env_var(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+/// Whether `program` is a file: as a path when it has a separator, else in a `PATH` directory.
+fn on_path(program: &OsStr) -> bool {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| dir.join(program).is_file()))
 }
 
 /// What a step does.
@@ -562,11 +626,52 @@ mod tests {
         Cli::try_parse_from(["ci"].into_iter().chain(argv.iter().copied())).map(|cli| cli.args)
     }
 
+    /// A host with these targets' standard libraries and, as on the builders, a C compiler for
+    /// each.
     fn toolchain(host: &str, installed: &[&str]) -> Toolchain {
-        Toolchain {
-            host: host.to_string(),
-            installed: installed.iter().map(|target| (*target).to_string()).collect(),
-        }
+        let installed: Vec<String> = installed.iter().map(|target| (*target).to_string()).collect();
+        Toolchain { host: host.to_string(), c_compilers: installed.clone(), installed }
+    }
+
+    /// A fresh Linux arm64 machine set up as the README says: the toolchain file's targets, no
+    /// C cross compiler. The x86_64 check is skipped with its reason; the builders, which have
+    /// the compiler, run it.
+    #[test]
+    fn a_linux_host_without_a_c_cross_compiler_skips_the_other_architecture() {
+        let fresh = Toolchain { c_compilers: Vec::new(), ..linux_arm64() };
+        let reason = fresh.skip_reason("x86_64-unknown-linux-gnu").expect("skipped");
+        assert!(
+            reason.contains("x86_64-linux-gnu-gcc")
+                && reason.contains("CC_x86_64_unknown_linux_gnu"),
+            "{reason}"
+        );
+        let line = lines(&Args::default(), &fresh)
+            .into_iter()
+            .find(|l| l.starts_with("check x86_64-unknown-linux-gnu: "))
+            .unwrap();
+        assert!(line.contains("skipped: no C compiler"), "{line}");
+        // The Apple check does not depend on it.
+        assert_eq!(fresh.skip_reason("aarch64-apple-darwin"), None);
+        assert_eq!(linux_arm64().skip_reason("x86_64-unknown-linux-gnu"), None);
+
+        let os = |text: &str| Some(OsString::from(text));
+        let none = |_: &str| -> Option<OsString> { None };
+        let gcc_only = |program: &OsStr| program == "x86_64-linux-gnu-gcc";
+        let target = "x86_64-unknown-linux-gnu";
+        assert_eq!(cross_c_compiler(target, &none, &gcc_only), os("x86_64-linux-gnu-gcc"));
+        assert_eq!(cross_c_compiler(target, &none, &|_| false), None);
+        assert_eq!(default_cross_gcc("aarch64-unknown-linux-gnu"), "aarch64-linux-gnu-gcc");
+        // `CC_<target>` and `TARGET_CC` name the compiler, with its arguments.
+        let env = |name: &str| -> Option<OsString> {
+            (name == "CC_x86_64_unknown_linux_gnu").then(|| "ccache clang --target=x86_64".into())
+        };
+        let ccache = |program: &OsStr| program == "ccache";
+        assert_eq!(cross_c_compiler(target, &env, &ccache), os("ccache"));
+        assert_eq!(cross_c_compiler(target, &env, &gcc_only), None, "the named one only");
+        let target_cc =
+            |name: &str| -> Option<OsString> { (name == "TARGET_CC").then(|| "/opt/cc".into()) };
+        let opt = |program: &OsStr| program == "/opt/cc";
+        assert_eq!(cross_c_compiler(target, &target_cc, &opt), os("/opt/cc"));
     }
 
     /// A Linux arm64 builder: both Linux targets and one Apple target installed.
