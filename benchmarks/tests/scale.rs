@@ -34,7 +34,7 @@
 //!     -p console-benchmarks --features console-benchmarks/flood --test scale --no-capture
 //! ```
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,7 @@ use console_client::{
     Client, ClientEvent, EventReceiver, StreamMessage, Subscription, Unsubscribed,
 };
 use console_document_view::{DocumentView, Layout, ScrollAnchor, ViewConfig};
+use console_domain::document::DocumentChange;
 use console_domain::env::ExecEnv;
 use console_domain::ids::{DocumentId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::{KernelLevel, KernelState, LaunchSpec, Profile};
@@ -531,15 +532,17 @@ fn twenty_with_daemon(
         client.subscribe_document(*document, None)?;
     }
     let documents: BTreeSet<DocumentId> = floods.documents.iter().copied().collect();
-    let db = store_root(harness).join("db").join("console.db");
+    let output_dir = store_root(harness).join("output");
     let registry = registry_dir(harness);
     let ipc = AtomicU64::new(0);
-    // Each flood run's lines so far, as the daemon serves them.
-    let mut runs: BTreeMap<RunId, u64> = BTreeMap::new();
+    // Each flood run's lines and whether it finished, as the documents' deltas say. The
+    // sampling asks the daemon nothing: under twenty floods its answers can wait (the
+    // window's fetches below measure how long).
+    let progress: RefCell<BTreeMap<RunId, (u64, bool)>> = RefCell::new(BTreeMap::new());
     let ipc_received = Cell::new(0u64);
     let resubscribed = Cell::new(0u32);
     let receive = |wait: Duration| -> anyhow::Result<()> {
-        let (bytes, ended) = pump(&events, wait, &documents)?;
+        let (bytes, ended) = pump(&events, wait, &documents, &mut progress.borrow_mut())?;
         ipc_received.set(ipc_received.get() + bytes);
         if let Some(document) = ended {
             // The daemon ended a subscription this client fell behind on: as a window does.
@@ -610,6 +613,7 @@ fn twenty_with_daemon(
             Ok(times)
         });
         let mut sampled = Instant::now() - SAMPLE_EVERY;
+        let mut no_hosts = 0u32;
         let outcome = (|| -> anyhow::Result<()> {
             loop {
                 receive(Duration::from_millis(10))?;
@@ -620,15 +624,17 @@ fn twenty_with_daemon(
                         let peak = host_peaks.entry(*pid).or_default();
                         *peak = (*peak).max(*rss);
                     }
-                    for run in &flood_runs {
-                        let size = client.fetch_output(OutputSource::Run(*run), 0, 1)?.size;
-                        runs.insert(*run, size.lines);
-                    }
-                    let ingested = runs.values().map(|lines| lines * LINE_BYTES).sum::<u64>();
+                    // A Raw-level kernel ends with its program, and its host with it.
+                    no_hosts = if hosts.is_empty() { no_hosts + 1 } else { 0 };
+                    let ingested = progress
+                        .borrow()
+                        .values()
+                        .map(|(lines, _)| lines * LINE_BYTES)
+                        .sum::<u64>();
                     samples.push(Sample {
                         at: started.elapsed(),
                         ingested,
-                        disk: chunk_bytes(&db).unwrap_or(0),
+                        disk: dir_bytes(&output_dir),
                         daemon: harness.stats().and_then(|s| s.working_set).unwrap_or(0),
                         hosts_sum: hosts.values().sum(),
                         hosts_max: hosts.values().copied().max().unwrap_or(0),
@@ -649,19 +655,12 @@ fn twenty_with_daemon(
                         );
                     }
                 }
-                // Every flood kernel ended (a Raw-level kernel ends with its program).
-                if sampled.elapsed() < Duration::from_millis(20) {
-                    let ended = console_integration_tests::notebook::kernel_sessions(&client)?
-                        .iter()
-                        .filter(|info| kernels.contains(&info.id))
-                        .all(|info| info.state.is_final());
-                    if ended {
-                        for run in &flood_runs {
-                            let size = client.fetch_output(OutputSource::Run(*run), 0, 1)?.size;
-                            runs.insert(*run, size.lines);
-                        }
-                        return Ok(());
-                    }
+                let finished = {
+                    let progress = progress.borrow();
+                    flood_runs.iter().all(|run| progress.get(run).is_some_and(|(_, done)| *done))
+                };
+                if finished || no_hosts >= 4 {
+                    return Ok(());
                 }
                 ensure!(started.elapsed() < FLOODS_LIMIT, "the floods took over {FLOODS_LIMIT:?}");
             }
@@ -675,6 +674,11 @@ fn twenty_with_daemon(
         outcome
     })?;
     let seconds = started.elapsed().as_secs_f64();
+    // The runs' sizes as the daemon serves them now.
+    let mut runs: BTreeMap<RunId, u64> = BTreeMap::new();
+    for run in &flood_runs {
+        runs.insert(*run, client.fetch_output(OutputSource::Run(*run), 0, 1)?.size.lines);
+    }
     let total: u64 = runs.values().map(|lines| lines * LINE_BYTES).sum();
     println!(
         "MEASURE {SURFACES} floods of {} MB: {:.0} MB in {seconds:.1} s ({:.1} MB/s together); \
@@ -771,6 +775,7 @@ fn pump(
     events: &EventReceiver,
     wait: Duration,
     documents: &BTreeSet<DocumentId>,
+    progress: &mut BTreeMap<RunId, (u64, bool)>,
 ) -> anyhow::Result<(u64, Option<DocumentId>)> {
     match events.recv_timeout(wait) {
         Ok(ClientEvent::Stream(body)) => {
@@ -780,6 +785,16 @@ fn pump(
                     subscription: Subscription::Document(document),
                     ..
                 }) if documents.contains(&document) => Some(document),
+                StreamMessage::Delta(delta) if documents.contains(&delta.document) => {
+                    for change in &delta.changes {
+                        if let DocumentChange::RunUpdated(run) = change {
+                            let entry = progress.entry(run.id).or_default();
+                            entry.0 = entry.0.max(run.output.lines);
+                            entry.1 |= run.status.is_finished();
+                        }
+                    }
+                    None
+                }
                 _ => None,
             };
             Ok((bytes, ended))
@@ -888,17 +903,17 @@ fn report_samples(
     );
 }
 
-/// The bytes of chunk files the store records (read-only; the daemon writes on).
-fn chunk_bytes(db: &Path) -> anyhow::Result<u64> {
-    let conn = console_store::rusqlite::Connection::open_with_flags(
-        db,
-        console_store::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    let bytes: i64 =
-        conn.query_row("SELECT coalesce(sum(file_len), 0) FROM output_chunks", [], |row| {
-            row.get(0)
-        })?;
-    Ok(u64::try_from(bytes).unwrap_or(0))
+/// The bytes of the files below `dir`: the store's chunk files, as the disk holds them.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dir_bytes(&entry.path()),
+            Ok(_) => entry.metadata().map_or(0, |meta| meta.len()),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 /// The resident memory of every session host registered in `registry`, by process ID.

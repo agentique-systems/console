@@ -198,9 +198,8 @@ fn palette_command(d: &Driver, query: &str) -> bool {
 }
 
 /// A flick of the wheel down (three notches) at a time over the pane at (`x`, `y`), and the time
-/// until a box of
-/// the pane around that point shows other pixels (at most 2 s each); returns the times and the
-/// notches whose change did not show.
+/// until a box of the pane around that point shows other pixels (at most 2 s each); returns the
+/// times and the flicks whose change did not show.
 fn probe_scroll(x: &X11, cx: i32, cy: i32, desktop: &super::desktop::Desktop) -> (Vec<f64>, usize) {
     let (bx, by, w, h) = ((cx - 200) as i16, (cy - 60) as i16, 400u16, 120u16);
     let mut times = Vec::new();
