@@ -151,8 +151,8 @@ pub fn link_action(target: &str) -> LinkAction {
 /// What a click on a link in a program's output (a Markdown item or recognized Markdown output,
 /// spec §9.1, §9.3) to `target` does: as [`link_action`], except that a `file` link opens only
 /// when the output came from a kernel on this machine (`local`) and the link names a path on
-/// it, never a UNC path or another host's (spec §12.2 "file (local kernels)"). A refusal says
-/// why.
+/// it, never a UNC path, another host's, or one on a network drive, and never a shortcut,
+/// which may lead anywhere (spec §12.2 "file (local kernels)"). A refusal says why.
 pub fn output_link_action(target: &str, local: bool) -> Result<LinkAction, &'static str> {
     let action = link_action(target);
     let is_file =
@@ -163,31 +163,124 @@ pub fn output_link_action(target: &str, local: bool) -> Result<LinkAction, &'sta
     if !local {
         return Err("A file link opens only from a kernel on this machine.");
     }
-    if !local_file(target) {
-        return Err("A file link to another computer does not open.");
+    match file_refusal(target, network_drive) {
+        Some(why) => Err(why),
+        None => Ok(LinkAction::Open),
     }
-    Ok(LinkAction::Open)
 }
 
-/// Whether a `file:` target names a path on this machine: no host but `localhost`, and no
-/// path that starts with two separators (a UNC path), written plainly or percent-encoded.
-fn local_file(target: &str) -> bool {
+/// Why a `file:` target does not open, if it does not: a host but `localhost`, a path that
+/// starts with two separators (a UNC path), a drive that `network` says is another computer's,
+/// or a shortcut (`.lnk`, `.url`); written plainly or percent-encoded.
+fn file_refusal(target: &str, network: impl Fn(char) -> bool) -> Option<&'static str> {
+    const ANOTHER_COMPUTER: &str = "A file link to another computer does not open.";
+    const SHORTCUT: &str = "A file link to a shortcut does not open.";
     let rest = &target[target.find(':').map_or(0, |at| at + 1)..];
     let path = match rest.strip_prefix("//") {
         Some(after) => {
             let end = after.find('/').unwrap_or(after.len());
             let host = &after[..end];
             if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-                return false;
+                return Some(ANOTHER_COMPUTER);
             }
             &after[end..]
         }
         None => rest,
     };
-    let path =
-        path.replace("%5c", "\\").replace("%5C", "\\").replace("%2f", "/").replace("%2F", "/");
+    let path = percent_decoded(path);
     let path = path.strip_prefix('/').unwrap_or(&path);
-    !path.starts_with(['/', '\\'])
+    if path.starts_with(['/', '\\']) {
+        return Some(ANOTHER_COMPUTER);
+    }
+    let mut chars = path.chars();
+    if let (Some(drive), Some(':' | '|')) = (chars.next(), chars.next())
+        && drive.is_ascii_alphabetic()
+        && network(drive)
+    {
+        return Some(ANOTHER_COMPUTER);
+    }
+    // A shortcut's name, however it ends (Windows drops trailing dots and spaces; a stream
+    // name or a query may follow).
+    let lower = path.to_ascii_lowercase();
+    for extension in [".lnk", ".url"] {
+        let ends_a_name = lower.match_indices(extension).any(|(at, _)| {
+            lower[at + extension.len()..]
+                .chars()
+                .next()
+                .is_none_or(|next| matches!(next, '.' | ' ' | ':' | '?' | '#' | '/' | '\\'))
+        });
+        if ends_a_name {
+            return Some(SHORTCUT);
+        }
+    }
+    None
+}
+
+/// `text` with its `%XX` escapes decoded (an invalid byte sequence is replaced).
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether drive `letter` is a network drive, or a `subst` of a network path or of one.
+#[cfg(windows)]
+fn network_drive(letter: char) -> bool {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, QueryDosDeviceW};
+    use windows::core::PCWSTR;
+    /// `GetDriveTypeW`'s answer for a network drive (`Win32_System_WindowsProgramming`).
+    const DRIVE_REMOTE: u32 = 4;
+    let wide = |text: String| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let remote = |letter: char| {
+        let root = wide(format!("{letter}:\\"));
+        // SAFETY: a NUL-terminated path that lives through the call.
+        unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+    };
+    if remote(letter) {
+        return true;
+    }
+    // A `subst` drive's target: `\??\UNC\server\share\…` or `\??\Z:\…`.
+    let device = wide(format!("{letter}:"));
+    let mut target = [0u16; 1024];
+    // SAFETY: a NUL-terminated name, and a buffer whose length the call is given.
+    let written = unsafe { QueryDosDeviceW(PCWSTR(device.as_ptr()), Some(&mut target[..])) };
+    let written = usize::try_from(written).unwrap_or(0).min(target.len());
+    let target = String::from_utf16_lossy(&target[..written]);
+    let Some(path) = target.strip_prefix(r"\??\") else { return false };
+    if path.get(..4).is_some_and(|unc| unc.eq_ignore_ascii_case(r"UNC\")) {
+        return true;
+    }
+    let mut chars = path.chars();
+    match (chars.next(), chars.next()) {
+        (Some(other), Some(':')) if other.is_ascii_alphabetic() => {
+            !other.eq_ignore_ascii_case(&letter) && remote(other)
+        }
+        _ => false,
+    }
+}
+
+/// Elsewhere a drive letter names no drive.
+#[cfg(not(windows))]
+fn network_drive(_letter: char) -> bool {
+    false
 }
 
 /// `text` with characters that are invisible or reorder text shown as `⟨U+XXXX⟩`, and tabs as
@@ -744,6 +837,38 @@ mod tests {
         }
         assert_eq!(output_link_action("https://e.com", false), Ok(LinkAction::Open));
         assert_eq!(output_link_action("javascript:x", true), Ok(LinkAction::Refuse));
+    }
+
+    /// Review: a file link on a network drive, or to a shortcut, does not open.
+    #[test]
+    fn file_links_to_network_drives_and_shortcuts_do_not_open() {
+        let network = |drive: char| drive.eq_ignore_ascii_case(&'z');
+        assert_eq!(file_refusal("file:///C:/notes.txt", network), None);
+        for remote in ["file:///Z:/share/x", "file:///z|/x", "file:///Z%3A/x", "file:Z:/x"] {
+            assert_eq!(
+                file_refusal(remote, network),
+                Some("A file link to another computer does not open."),
+                "{remote}"
+            );
+        }
+        for shortcut in [
+            "file:///C:/Users/me/Desktop/app.lnk",
+            "file:///C:/x/Site.URL",
+            "file:///C:/x/app.lnk.",
+            "file:///C:/x/app.lnk%20",
+            "file:///C:/x/app%2Elnk",
+            "file:///C:/x/app.lnk::$DATA",
+            "file:///C:/x/app.url?x",
+        ] {
+            assert_eq!(
+                file_refusal(shortcut, network),
+                Some("A file link to a shortcut does not open."),
+                "{shortcut}"
+            );
+        }
+        assert_eq!(file_refusal("file:///C:/x/links.lnkfile", network), None);
+        assert_eq!(file_refusal("file:///C:/x/curly.txt", network), None);
+        assert_eq!(percent_decoded("a%2Fb%zz%4"), "a/b%zz%4");
     }
 
     #[test]

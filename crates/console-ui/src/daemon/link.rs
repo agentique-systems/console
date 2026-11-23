@@ -436,6 +436,10 @@ pub enum DaemonEvent {
         /// Its text (untrusted output).
         text: Option<String>,
     },
+    /// A [`DaemonRequest::FetchItem`], [`DaemonRequest::FetchImage`], or
+    /// [`DaemonRequest::FetchText`] the link had no room for (too many wait): not a failure;
+    /// the pane asks again after its retry delay.
+    NoRoom(Box<DaemonRequest>),
 }
 
 /// What the window asks of the daemon (spec §7.3). Every request names its target by ID.

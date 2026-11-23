@@ -1014,6 +1014,13 @@ fn items_take_rows_below_the_output_and_are_fetched_in_view() {
     assert_eq!(shown.item_rows, 0..4);
     assert_eq!(model.blocks(cell), vec![(Block::Item { item: item.id }, 4)]);
     assert!(!model.frame(0).requests.contains(&DaemonRequest::FetchItem(item.id)), "once");
+    // Review: the link had no room for the fetch: it is asked again after the retry delay,
+    // not shown as failed.
+    assert!(!model.fetch_retry_pending());
+    model.apply(DaemonEvent::NoRoom(Box::new(DaemonRequest::FetchItem(item.id))));
+    assert!(model.fetch_retry_pending());
+    assert!(model.retry_fetches());
+    assert!(model.frame(0).requests.contains(&DaemonRequest::FetchItem(item.id)), "again");
 
     let content = ItemContent {
         item: item.id,

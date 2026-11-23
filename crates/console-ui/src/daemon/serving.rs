@@ -187,16 +187,15 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
                     DaemonRequest::Refresh | DaemonRequest::Workbench { .. } => {
                         workbench_ops.send(request).map_err(drop)
                     }
-                    // Never waits for the rich thread: a fetch it has no room for is answered
-                    // as not available now, and a later frame asks again.
+                    // Never waits for the rich thread: a fetch it has no room for is handed
+                    // back (not a failure), and the pane asks again after its retry delay.
                     DaemonRequest::FetchItem(_)
                     | DaemonRequest::FetchImage { .. }
                     | DaemonRequest::FetchText { .. } => match rich.try_send(request) {
                         Ok(()) => Ok(()),
-                        Err(mpsc::TrySendError::Full(request)) => match no_room(request) {
-                            Some(event) => sink.send_blocking(Ok(event)).map_err(drop),
-                            None => Ok(()),
-                        },
+                        Err(mpsc::TrySendError::Full(request)) => sink
+                            .send_blocking(Ok(DaemonEvent::NoRoom(Box::new(request))))
+                            .map_err(drop),
                         Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
                     },
                     request => {
@@ -503,22 +502,6 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
             let text = fetch_text(client, source, first_line, end, &cancel);
             Some(DaemonEvent::Text { source, text })
         }
-    }
-}
-
-/// What the window hears about a fetch the rich thread had no room for: the same as for one
-/// that failed, so that a later frame asks again.
-fn no_room(request: DaemonRequest) -> Option<DaemonEvent> {
-    match request {
-        DaemonRequest::FetchItem(item) => Some(DaemonEvent::Failed {
-            request: RequestKind::Item(item),
-            error: "too many fetches are waiting".to_owned(),
-        }),
-        DaemonRequest::FetchImage { item, .. } => {
-            Some(DaemonEvent::Image { item, bytes: Err(ImageRefusal::Unavailable) })
-        }
-        DaemonRequest::FetchText { source, .. } => Some(DaemonEvent::Text { source, text: None }),
-        _ => None,
     }
 }
 

@@ -597,6 +597,22 @@ impl RootView {
                 let event = DaemonEvent::Text { source, text };
                 self.hand_to_panes(|pane| pane.model().has_source(source), &event, window, cx);
             }
+            // A fetch the link had no room for: to the panes that may have asked.
+            DaemonEvent::NoRoom(request) => {
+                let (item, source) = match &*request {
+                    DaemonRequest::FetchItem(item) | DaemonRequest::FetchImage { item, .. } => {
+                        (Some(*item), None)
+                    }
+                    DaemonRequest::FetchText { source, .. } => (None, Some(*source)),
+                    _ => (None, None),
+                };
+                let event = DaemonEvent::NoRoom(request);
+                let wanted = |pane: &NotebookPane| {
+                    item.is_some_and(|item| pane.model().has_item(item))
+                        || source.is_some_and(|source| pane.model().has_source(source))
+                };
+                self.hand_to_panes(wanted, &event, window, cx);
+            }
             event @ (DaemonEvent::Completions { id, .. }
             | DaemonEvent::History { id, .. }
             | DaemonEvent::SearchResults { id, .. }

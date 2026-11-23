@@ -92,10 +92,12 @@ gpui_platform = { workspace = true, features = ["font-kit"] }
 # the key message GPUI is dispatching (physical key, keypad, extended flag).
 gpui_windows = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false }
 # Modifier sides, AltGr, and lock states (`GetKeyState`), the layout's base characters, and the
-# hidden system caret (`CreateCaret`, `SetCaretPos`).
+# hidden system caret (`CreateCaret`, `SetCaretPos`); whether a file link's drive is a network
+# drive (`GetDriveTypeW`, `QueryDosDeviceW`).
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

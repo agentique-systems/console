@@ -603,6 +603,13 @@ impl NotebookPane {
                     cx.drop_image(image, None);
                 }
             }));
+            // Another pane evicted images of this one for its room (`rich::store`).
+            subscriptions.push(cx.observe_global::<RichGlobal>(|pane: &mut Self, cx| {
+                pane.model.rich_mut().forget_evicted();
+                if pane.drop_images(None, cx) {
+                    cx.notify();
+                }
+            }));
             subscriptions
         };
         // Image budgets and the bound of read contents are the process's, per kernel session.
@@ -938,6 +945,14 @@ impl NotebookPane {
                 });
             }
             DaemonEvent::Text { source, text } => self.recognition_text(source, text),
+            // A fetch the link had no room for: asked again after the retry delay.
+            DaemonEvent::NoRoom(request) => {
+                if let DaemonRequest::FetchText { source, .. } = &*request {
+                    self.recognition_no_room(*source);
+                }
+                let requests = self.model.apply(DaemonEvent::NoRoom(request));
+                self.send(requests);
+            }
             DaemonEvent::SearchResults { id, page } if own(id) & ITEM_SEARCH != 0 => {
                 self.item_find_answered(own(id) & !ITEM_SEARCH, Ok(page), cx);
             }
@@ -1473,11 +1488,7 @@ impl NotebookPane {
     /// store let go, and fetches the next output to recognize. Called after every change and
     /// frame; does nothing when there is nothing to do.
     fn rich_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for item in self.model.rich_mut().take_dropped_images() {
-            if let Some(image) = self.images.remove(&item) {
-                cx.drop_image(image, Some(window));
-            }
-        }
+        self.drop_images(Some(window), cx);
         for Work { job, slot } in self.model.rich_mut().take_jobs() {
             let work = cx.background_executor().spawn(async move { job.run() });
             cx.spawn(async move |this, cx| {
@@ -1488,6 +1499,7 @@ impl NotebookPane {
                     if let Some(outcome) = pane.model.rich_mut().job_done(done) {
                         pane.rich_outcome(outcome, cx);
                     }
+                    pane.tell_evictions(cx);
                     cx.notify();
                 })
                 .ok();
@@ -1495,6 +1507,26 @@ impl NotebookPane {
             .detach();
         }
         self.start_recognition();
+        self.tell_evictions(cx);
+    }
+
+    /// Drops the pixels of the images the store let go. Returns whether there were any.
+    fn drop_images(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
+        let dropped = self.model.rich_mut().take_dropped_images();
+        for item in &dropped {
+            if let Some(image) = self.images.remove(item) {
+                cx.drop_image(image, window.as_deref_mut());
+            }
+        }
+        !dropped.is_empty()
+    }
+
+    /// The image budget is the process's: when this pane's image evicted another pane's, that
+    /// pane is told (it observes [`RichGlobal`]) and drops their pixels.
+    fn tell_evictions(&self, cx: &mut Context<Self>) {
+        if self.model.rich().evicted_elsewhere() {
+            cx.update_global::<RichGlobal, _>(|_, _| {});
+        }
     }
 
     /// What a finished job gives the pane: a decoded image's pixels, or a table's copy.
@@ -1602,6 +1634,16 @@ impl NotebookPane {
         match text {
             Some(text) => self.model.rich_mut().recognize_output(run, text),
             None => self.model.rich_mut().recognition_failed(run),
+        }
+    }
+
+    /// The link had no room for the whole output of the run being recognized: the run is
+    /// recognized later (the retry delay draws the pane again).
+    fn recognition_no_room(&mut self, source: OutputSource) {
+        let Some((run, asked, None)) = self.recognition else { return };
+        if asked == source {
+            self.recognition = None;
+            self.model.rich_mut().recognize_later(run);
         }
     }
 
