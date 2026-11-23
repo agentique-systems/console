@@ -81,6 +81,8 @@ The starting point is `lead-int6`: main plus M2-15 and M2-16, about to merge.
 - Windows desktop builders exist; Linux builders run one job each and have no display.
 - Candidate instance families are c6i, c7i, m6i, m7i and r6i (`xtask/src/remote/prices.rs`). The cheapest-first choice usually lands on a 6i type, and 6i does not support nested virtualization.
 
+**[added 2026-11-23] Human decision: macOS is deferred entirely** (no macOS work, tests, builders or exit rows; M4 targets Windows, Linux and WSL2; everything else stays). The spec text is unchanged and this overrides its macOS parts.
+
 ## Lead decisions for M3
 
 Items marked **[added]** are my proposals. Everything else comes from the lead's brief.
