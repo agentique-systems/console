@@ -533,11 +533,23 @@ if ($linkOutput) {
   [M314.Native]::keybd_event(0x11, 0, 2, [System.UIntPtr]::Zero)
 }
 # Whatever opens the file (Notepad, for `.txt` on the builders) names it on its command line.
-$opened = WaitFor {
+$openedIt = {
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
     Where-Object { $before -notcontains $_.ProcessId -and $_.CommandLine -match '\\\\wsl(\.localhost|\$)\\' } |
     Select-Object -First 1
-} 20
+}
+$opened = WaitFor $openedIt 15
+if ($null -eq $opened -and $linkOutput) {
+  # Once more after a plain click on the output itself (the pane then has the mouse and the
+  # keyboard), with the left Ctrl key.
+  Log 'nothing opened; a plain click on the output, then Ctrl+click again'
+  ClickAt $x $y
+  [M314.Native]::keybd_event(0xA2, 0x1D, 0, [System.UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 200
+  ClickAt $x $y
+  [M314.Native]::keybd_event(0xA2, 0x1D, 2, [System.UIntPtr]::Zero)
+  $opened = WaitFor $openedIt 15
+}
 $how = if ($opened) { "$($opened.Name): $($opened.CommandLine)" } else { 'nothing opened it' }
 Check 'Q' 'Ctrl+click opens the file at its \\wsl.localhost\ location' ($null -ne $opened -and $how -match [regex]::Escape("\\wsl.localhost\$Distro\")) $how
 Shot 'q-2-link'

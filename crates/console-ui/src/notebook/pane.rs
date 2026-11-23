@@ -4413,8 +4413,10 @@ impl Painter<'_> {
         let (row_px, cell_px) = (self.row_px, f32::from(self.metrics.cell_width));
         let on_click = move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
             if !event.modifiers.secondary(cx) {
+                tracing::info!(control = event.modifiers.control, "a click on output without Ctrl");
                 return;
             }
+            tracing::info!("a Ctrl+click on output");
             let Some(at) = bounds.get() else {
                 tracing::info!("a Ctrl+click on output not painted yet");
                 return;
