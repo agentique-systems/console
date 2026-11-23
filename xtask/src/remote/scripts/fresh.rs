@@ -16,8 +16,9 @@
 //! **Linux** (`--os linux-arm64`, M3-05: F-047 on Ubuntu 24.04): the machine boots from
 //! Canonical's Ubuntu Server 24.04 image with the builder guard only. The farm's preparation
 //! (root) adds the AWS CLI, the standard user `runner` (no sudo rights), and what the `dev`
-//! step's screen needs (an X server in memory, Mesa's software Vulkan, `xwininfo`, ImageMagick):
-//! none of it is a README prerequisite. Then the README's Linux steps run from
+//! step's screen needs (an X server in memory, Mesa's software Vulkan, `xwininfo`, ImageMagick;
+//! the step runs with a runtime directory and a D-Bus session, as at a desktop login): none of it
+//! is a README prerequisite. Then the README's Linux steps run from
 //! `scripts/fresh/linux/` ([`LINUX_STEPS`]): the `apt-get` installs as root (the README's
 //! `sudo`), everything after them as `runner`, each step in a new login shell (as after "open a
 //! new terminal") with `set -eo pipefail` first. Root runs every root step before the first
@@ -366,8 +367,8 @@ disk_used() { df --output=used -B1 / | tail -1 | tr -d ' '; }
 received() { awk 'NR > 2 { sum += $2 } END { print sum + 0 }' /proc/net/dev; }
 # One step: name, who (root or user), fetch the bundle (1), screenshots (1), script.
 run_step() {
-  local name=$1 who=$2 wants_bundle=$3 wants_screen=$4 text=$5 script started
-  local -a extra=()
+  local name=$1 who=$2 wants_bundle=$3 wants_screen=$4 text=$5 script started runtime=
+  local -a extra=() session=()
   # After a failing step nothing more runs.
   [ "$code" = 0 ] || return 0
   say "== step $name"
@@ -396,6 +397,11 @@ run_step() {
       done' "$shots" &
     shooter=$!
     extra+=("DISPLAY=@DISPLAY@" "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2>/dev/null | head -1)")
+    # What a desktop login gives the user's programs, as a farm desktop run has it: a runtime
+    # directory of their own and a D-Bus session.
+    runtime=$(sudo -u runner mktemp -d /tmp/runner-runtime.XXXXXX)
+    extra+=("XDG_RUNTIME_DIR=$runtime")
+    if command -v dbus-run-session >/dev/null 2>&1; then session=(dbus-run-session --); fi
   fi
   local before_disk before_net
   before_disk=$(disk_used)
@@ -406,13 +412,15 @@ run_step() {
     code=$?
   else
     (cd /home/runner && sudo -u runner -H env -i "PATH=$user_path" HOME=/home/runner USER=runner \
-      LOGNAME=runner SHELL=/bin/bash TERM=dumb "${extra[@]}" bash -l "$script") >> "$log" 2>&1
+      LOGNAME=runner SHELL=/bin/bash TERM=dumb "${extra[@]}" "${session[@]}" bash -l "$script") \
+      >> "$log" 2>&1
     code=$?
   fi
   if [ -n "$xserver" ]; then
     kill "$shooter" 2>/dev/null
     pkill -u runner -x Xvfb 2>/dev/null
     xserver=
+    [ -n "$runtime" ] && rm -rf "$runtime"
     sudo -u runner -H env -i "PATH=$user_path" HOME=/home/runner aws s3 cp --region "$region" \
       "$shots" "s3://$bucket/results/$run/screenshots-$name/" --recursive --only-show-errors \
       || say "warning: uploading the screenshots failed"
