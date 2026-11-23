@@ -57,7 +57,7 @@ use crate::clipboard::bar::{ClipboardAnswer, ClipboardBar};
 use crate::clipboard::{self, ClipboardPrompts};
 use crate::daemon::{
     ConnectionMessage, DaemonConnection, DaemonEvent, DaemonRequest, DaemonStatus, RequestKind,
-    display_line,
+    WorkbenchState, display_line,
 };
 use crate::editor::{EditorEvent, HistoryPage, InputEditor, Prompt};
 use crate::notebook::{
@@ -66,11 +66,12 @@ use crate::notebook::{
 };
 use crate::palette::{self, Palette, palette_element};
 use crate::terminal::{CellMetrics, default_terminal_font};
+use crate::workbench::windows::{SavedWindow, WindowKey};
 use crate::workbench::{
-    self, Answer, Dialog, DialogInput, Direction, Purpose, SidebarItem, Toast, Workbench, cache,
-    dialog_element, layout, toast_id,
+    self, Answer, Dialog, DialogInput, Direction, Purpose, Selection, SidebarItem, Toast,
+    WindowAction, Workbench, cache, dialog_element, layout, toast_id,
 };
-use crate::{commands, keymap};
+use crate::{AppWindows, commands, keymap};
 
 /// Writes a clipboard write the daemon let through to the selections it names (spec §12.2,
 /// §8.4: the clipboard, and on Linux the primary selection; elsewhere a write of the primary
@@ -261,13 +262,38 @@ struct OpenPalette {
     _subscription: Subscription,
 }
 
-/// Root view of the main window: sidebar, content region and status bar (spec §3.1).
+/// What a window starts with (`crate::open_window`).
+pub(crate) struct WindowStart {
+    /// The release channel whose daemon the window belongs to.
+    pub(crate) channel: Channel,
+    /// Where the window cache is (spec §10.4); `None`: no cache.
+    pub(crate) cache_dir: Option<PathBuf>,
+    /// How long a clipboard question takes no answer after it appeared.
+    pub(crate) clipboard_grace: Duration,
+    /// The window in the window set.
+    pub(crate) key: WindowKey,
+    /// The workbench to show until the daemon lists it, with the window's selection: from the
+    /// cache, or from the window that opened this one.
+    pub(crate) restore: Option<(WorkbenchState, Selection)>,
+}
+
+/// How far a new window opens from the one that opened it, in logical pixels.
+const NEW_WINDOW_OFFSET: f32 = 32.;
+
+/// Root view of a window: sidebar, content region and status bar (spec §3.1).
 ///
 /// The view is a projection of daemon state (spec §2.2). It owns no process and nothing of the
 /// daemon's, so dropping it or closing its window ends nothing (spec §3.10): the connection
 /// worker stops, the connection closes, and the daemon carries on.
+///
+/// **Several windows** (F-032): every window has its own root view, workbench, and connection;
+/// the application's windows are in its window set (`crate::AppWindows`), which the window
+/// cache keeps (spec §10.4). *New window*, *Move pane to new window*, and *Show in another
+/// window* open more.
 pub struct RootView {
     channel: Channel,
+    /// This window in the window set.
+    key: WindowKey,
     /// `None`: the window was started without a daemon connection.
     connection: Option<Entity<DaemonConnection>>,
     workbench: Workbench,
@@ -308,8 +334,10 @@ pub struct RootView {
     /// The terminal font's cell size in the last frame (width, height).
     cell: (f32, f32),
     cache_dir: Option<PathBuf>,
-    /// The workbench revision last written to the cache.
-    cached: u64,
+    /// The workbench revision and the count of window changes last written to the cache.
+    cached: (u64, u64),
+    /// Counts the changes of the window's place on the screen.
+    window_changes: u64,
     /// A daemon listed the workbench on this window: only then is the cache written.
     listed: bool,
     cache_task: Option<Task<()>>,
@@ -327,50 +355,56 @@ pub struct RootView {
 }
 
 impl RootView {
-    /// Creates the root view for the daemon of `channel`.
+    /// Creates the root view of window `start.key` for the daemon of `start.channel`.
     ///
     /// With a `connection` the view shows what that entity knows and is redrawn when it
-    /// changes, and only then (spec §1.5 M-09). Without one the window is offline. With a
-    /// `cache_dir` the window first shows the workbench it cached there when it last ran (spec
-    /// §10.4), and keeps the cache up to date.
+    /// changes, and only then (spec §1.5 M-09). Without one the window is offline. With
+    /// `start.restore` the window first shows that workbench, the one it cached when it last
+    /// ran or the one of the window that opened it (spec §10.4); with `start.cache_dir` it keeps
+    /// the cache up to date.
     #[must_use]
-    pub fn new(
-        channel: Channel,
+    pub(crate) fn new(
+        start: WindowStart,
         connection: Option<Entity<DaemonConnection>>,
-        cache_dir: Option<PathBuf>,
-        clipboard_grace: Duration,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let WindowStart { channel, cache_dir, clipboard_grace, key, restore } = start;
         let mut subscriptions = Vec::new();
         if let Some(connection) = &connection {
             subscriptions.push(cx.observe(connection, |_, _, cx| cx.notify()));
         }
-        subscriptions.push(cx.on_release(|root, _| root.write_cache_now()));
+        subscriptions.push(cx.on_release(|root, cx| root.window_closed(cx)));
+        // Where the window is, and which window was active last, are the window set's.
+        subscriptions.push(cx.observe_window_bounds(window, |root, window, cx| {
+            root.bounds_changed(window, cx);
+        }));
+        subscriptions.push(cx.observe_window_activation(window, |root, window, cx| {
+            if window.is_window_active() {
+                cx.default_global::<AppWindows>().set.activated(root.key);
+            }
+        }));
+        let bounds = crate::saved_bounds(window.window_bounds());
+        cx.default_global::<AppWindows>().set.update(key, |saved| saved.bounds = Some(bounds));
         let messages = connection
             .as_ref()
             .and_then(|connection| connection.update(cx, |c, _| c.take_messages()));
-        // The cache is read and shown right after the window is up, not while it opens: a
+        // The cached workbench is shown right after the window is up, not while it opens: a
         // window is visible but answers no message while it is being built, and UI Automation
         // gives up on a window that does not answer (spec §8.5). What the daemon says waits
         // until then, so that its workbench reconciles the cached one (spec §10.4) and the
         // cached view, focused panes, and maximized panes stay where they still fit.
-        let restore_from = cache_dir.clone();
-        let listener = (messages.is_some() || restore_from.is_some()).then(|| {
+        let listener = (messages.is_some() || restore.is_some()).then(|| {
             cx.spawn_in(window, async move |this, cx| {
-                if let Some(dir) = restore_from {
-                    let cached =
-                        cx.background_executor().spawn(async move { cache::load(&dir) }).await;
-                    if let Some((state, selection)) = cached {
-                        let shown = this.update_in(cx, |root, window, cx| {
-                            root.workbench.restore_cached(state, selection);
-                            root.cached = root.workbench.revision();
-                            root.after_change(window, cx);
-                            cx.notify();
-                        });
-                        if shown.is_err() {
-                            return;
-                        }
+                if let Some((state, selection)) = restore {
+                    let shown = this.update_in(cx, |root, window, cx| {
+                        root.workbench.restore_cached(state, selection);
+                        root.cached = (root.workbench.revision(), root.window_changes);
+                        root.after_change(window, cx);
+                        cx.notify();
+                    });
+                    if shown.is_err() {
+                        return;
                     }
                 }
                 let Some(messages) = messages else { return };
@@ -385,9 +419,10 @@ impl RootView {
             })
         });
         let workbench = Workbench::new();
-        let cached = workbench.revision();
+        let cached = (workbench.revision(), 0);
         let mut root = Self {
             channel,
+            key,
             connection,
             workbench,
             requests: None,
@@ -412,6 +447,7 @@ impl RootView {
             cell: (8., 16.),
             cache_dir,
             cached,
+            window_changes: 0,
             listed: false,
             cache_task: None,
             shown: ShellText::default(),
@@ -568,6 +604,17 @@ impl RootView {
                 self.workbench.kernel_changed(info.clone());
                 self.hand_to_panes(|_| true, &DaemonEvent::Kernel(info), window, cx);
             }
+            // Who typed last: to the panes of that kernel session, for their indicator (spec
+            // §4.6).
+            DaemonEvent::LastInput { kernel, input } => {
+                let event = DaemonEvent::LastInput { kernel, input };
+                self.hand_to_panes(
+                    |pane| pane.model().kernel().is_some_and(|info| info.id == kernel),
+                    &event,
+                    window,
+                    cx,
+                );
+            }
             // The bar follows in `after_change`.
             DaemonEvent::Clipboard(request) => {
                 if let Some(write) = self.clipboard.request(request) {
@@ -619,9 +666,16 @@ impl RootView {
                 let event = DaemonEvent::Text { source, text };
                 self.hand_to_panes(|pane| pane.model().has_source(source), &event, window, cx);
             }
-            // What the daemon's workbench stream says changed (client protocol 2.3).
+            // What the daemon's workbench stream says changed (client protocol 2.3). A runbook
+            // another program opened is shown in the window that was active last, and never
+            // in place of what a window showed because another window of this GUI made it.
             DaemonEvent::WorkbenchChanged(change) => {
-                let requests = self.workbench.changed(*change);
+                let app = cx.try_global::<AppWindows>();
+                let follows_new =
+                    app.and_then(|app| app.set.last_active()).is_none_or(|key| key == self.key);
+                let requests = self.workbench.changed_with(*change, |surface| {
+                    follows_new && !app.is_some_and(|app| app.was_made_here(surface))
+                });
                 self.send(requests);
             }
             DaemonEvent::WorkbenchEnded(resume_after) => {
@@ -754,6 +808,17 @@ impl RootView {
                 let runs = runs.clone();
                 entity.update(cx, |notebook, cx| notebook.batch_answered(runs, window, cx));
             }
+        }
+        // The notebooks this window made: another window of the GUI does not switch to a view
+        // made for one of them (it did not ask for it).
+        let created = self.workbench.take_created();
+        if !created.is_empty() {
+            cx.default_global::<AppWindows>().made(created);
+        }
+        // A notebook moved to a new window, or shown in one: its view exists now.
+        for view in self.workbench.take_windows_to_open() {
+            let selection = Selection { active: Some(view), ..Selection::default() };
+            self.open_window_with(selection, window, cx);
         }
         self.schedule_cache(cx);
     }
@@ -919,17 +984,28 @@ impl RootView {
         cx.notify();
     }
 
-    /// Writes the cache [`CACHE_DELAY`] after the workbench last changed, once a daemon has
-    /// listed it on this window.
+    /// What the window cache would write now: the workbench revision and the window changes.
+    fn cache_revision(&self) -> (u64, u64) {
+        (self.workbench.revision(), self.window_changes)
+    }
+
+    /// Keeps this window's selection in the window set, and writes the cache [`CACHE_DELAY`]
+    /// after the workbench or the window last changed, once a daemon has listed it on this
+    /// window.
     fn schedule_cache(&mut self, cx: &mut Context<Self>) {
-        if self.cache_dir.is_none() || !self.listed || self.workbench.revision() == self.cached {
+        let revision = self.cache_revision();
+        if revision == self.cached {
             return;
         }
-        let revision = self.workbench.revision();
+        let selection = self.workbench.selection();
+        cx.default_global::<AppWindows>().set.update(self.key, |saved| saved.selection = selection);
+        if self.cache_dir.is_none() || !self.listed {
+            return;
+        }
         self.cache_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CACHE_DELAY).await;
             this.update(cx, |root, cx| {
-                if root.workbench.revision() == revision {
+                if root.cache_revision() == revision {
                     root.write_cache(cx);
                 }
             })
@@ -937,29 +1013,173 @@ impl RootView {
         }));
     }
 
+    /// The workbench and the window set as the cache keeps them (spec §10.4): this window's
+    /// listing of the workbench, and every window of the set, this one with its selection now.
+    fn cache_contents(&self, cx: &mut App) -> (WorkbenchState, Vec<SavedWindow>) {
+        let (state, selection) = self.workbench.snapshot();
+        let set = &mut cx.default_global::<AppWindows>().set;
+        set.update(self.key, |saved| saved.selection = selection);
+        (state, set.saved())
+    }
+
     /// Writes the cache on a background thread.
     fn write_cache(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.cache_dir.clone() else { return };
-        self.cached = self.workbench.revision();
-        let (state, selection) = self.workbench.snapshot();
+        self.cached = self.cache_revision();
+        let (state, windows) = self.cache_contents(cx);
+        let write = cache::next_write();
         cx.background_spawn(async move {
-            if let Err(error) = cache::save(&dir, &state, &selection) {
+            if let Err(error) = cache::save(&dir, &state, &windows, write) {
                 tracing::debug!(%error, "the workbench cache could not be written");
             }
         })
         .detach();
     }
 
-    /// Writes the cache now (the window closes).
-    fn write_cache_now(&mut self) {
-        let Some(dir) = self.cache_dir.as_deref() else { return };
-        if !self.listed || self.workbench.revision() == self.cached {
+    /// The window closes: it leaves the window set (unless it is the last window or the
+    /// application quits, spec §10.4), and the cache is written now.
+    fn window_closed(&mut self, cx: &mut App) {
+        let selection = self.workbench.selection();
+        let set = &mut cx.default_global::<AppWindows>().set;
+        set.update(self.key, |saved| saved.selection = selection);
+        set.closed(self.key);
+        let Some(dir) = self.cache_dir.clone() else { return };
+        if !self.listed {
             return;
         }
-        let (state, selection) = self.workbench.snapshot();
-        if let Err(error) = cache::save(dir, &state, &selection) {
+        let (state, windows) =
+            (self.workbench.snapshot().0, cx.default_global::<AppWindows>().set.saved());
+        if let Err(error) = cache::save(&dir, &state, &windows, cache::next_write()) {
             tracing::debug!(%error, "the workbench cache could not be written");
         }
+    }
+
+    /// The window moved or was resized: the window set keeps where it is.
+    fn bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = crate::saved_bounds(window.window_bounds());
+        cx.default_global::<AppWindows>().set.update(self.key, |saved| saved.bounds = Some(bounds));
+        self.window_changes += 1;
+        self.schedule_cache(cx);
+    }
+
+    // ---- other windows (F-032) ---------------------------------------------------------------
+
+    /// Opens another window showing `selection`, with this window's workbench until its own
+    /// connection lists it, a little below and right of this one (spec §2.2, F-032).
+    fn open_window_with(&mut self, selection: Selection, window: &Window, cx: &mut Context<Self>) {
+        if !cx.default_global::<AppWindows>().set.can_open() {
+            let text = format!(
+                "No more windows: at most {} are open at once.",
+                workbench::windows::MAX_WINDOWS
+            );
+            self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+            return;
+        }
+        let mut bounds = crate::saved_bounds(window.window_bounds());
+        bounds.x += NEW_WINDOW_OFFSET;
+        bounds.y += NEW_WINDOW_OFFSET;
+        bounds.state = workbench::windows::WindowState::Windowed;
+        let (state, _) = self.workbench.snapshot();
+        let saved = SavedWindow { selection: selection.clone(), bounds: Some(bounds) };
+        // Opened after this update: a window is not opened from inside another one's.
+        cx.defer(move |cx| {
+            if let Err(error) = crate::open_window(cx, Some((state, selection)), saved, None) {
+                tracing::warn!(%error, "a new window did not open");
+            }
+        });
+    }
+
+    /// *New window*: another window with the whole workbench, showing what this one shows.
+    fn new_window(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let selection = self.workbench.selection();
+        self.open_window_with(selection, window, cx);
+    }
+
+    /// *Move pane to new window* for `pane` of the shown view.
+    fn move_to_new_window(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.workbench.active_view() else { return };
+        let requests = self.workbench.move_to_new_window(view, pane);
+        self.send(requests);
+        self.after_change(window, cx);
+        cx.notify();
+    }
+
+    /// *Show in another window* for `pane` of the shown view: asks which window, or a new one.
+    fn show_in_window_dialog(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.workbench.active_view() else { return };
+        let others = self.other_windows(cx);
+        self.open_dialog(Dialog::show_in_window(view, pane, &others), window, cx);
+    }
+
+    /// The other open windows, by their place in the set and what they show.
+    fn other_windows(&self, cx: &App) -> Vec<(WindowKey, String)> {
+        let Some(app) = cx.try_global::<AppWindows>() else { return Vec::new() };
+        app.set
+            .open_keys()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, key)| *key != self.key)
+            .map(|(index, key)| {
+                let shows = app
+                    .set
+                    .get(key)
+                    .and_then(|saved| saved.selection.active)
+                    .and_then(|view| self.workbench.view(view))
+                    .map_or_else(|| "no view".to_owned(), |view| display_line(&view.name, 40));
+                (key, format!("Window {} \u{b7} {shows}", index + 1))
+            })
+            .collect()
+    }
+
+    /// Shows the notebook of `pane` of `view` in the view window `target` shows as well.
+    fn show_in_other_window(
+        &mut self,
+        view: ViewId,
+        pane: PaneId,
+        target: WindowKey,
+        cx: &mut Context<Self>,
+    ) -> Vec<DaemonRequest> {
+        let shown = cx
+            .try_global::<AppWindows>()
+            .and_then(|app| app.set.get(target))
+            .and_then(|saved| saved.selection.active);
+        let text = match shown {
+            None => "That window shows no view: open one there first.".to_owned(),
+            Some(shown) if shown == view => {
+                "That window shows this view: the notebook is there already.".to_owned()
+            }
+            Some(shown) => {
+                let (area, min) = self.area_and_min();
+                let requests = self.workbench.show_in_view(view, pane, shown, area, min);
+                if requests.is_empty() {
+                    return requests;
+                }
+                let name = self
+                    .workbench
+                    .view(shown)
+                    .map(|v| display_line(&v.name, 60))
+                    .unwrap_or_default();
+                let text = format!("Also shown in the other window, in \u{201c}{name}\u{201d}.");
+                self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+                return requests;
+            }
+        };
+        self.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
+        Vec::new()
+    }
+
+    /// *Quit*: every window closes and the window set is kept for the next start (spec §10.4).
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        cx.default_global::<AppWindows>().set.quit();
+        if let Some(dir) = self.cache_dir.clone()
+            && self.listed
+        {
+            let (state, windows) = self.cache_contents(cx);
+            if let Err(error) = cache::save(&dir, &state, &windows, cache::next_write()) {
+                tracing::debug!(%error, "the workbench cache could not be written");
+            }
+        }
+        cx.quit();
     }
 
     // ---- what the user does ------------------------------------------------------------------
@@ -1110,7 +1330,8 @@ impl RootView {
                     actions.push(PaneAction::EndKernel);
                 }
                 actions.extend([PaneAction::ShowInView, PaneAction::Delete]);
-                self.open_dialog(Dialog::pane_menu(pane, &title, &actions), window, cx);
+                let windows = [WindowAction::MoveToNewWindow, WindowAction::ShowInWindow];
+                self.open_dialog(Dialog::pane_menu(pane, &title, &actions, &windows), window, cx);
             }
         }
     }
@@ -1490,6 +1711,19 @@ impl RootView {
                 self.pane_action(pane, action, window, cx);
                 Vec::new()
             }
+            (Answer::WindowAction(action), Purpose::PaneMenu(pane)) => {
+                match action {
+                    WindowAction::MoveToNewWindow => self.move_to_new_window(pane, window, cx),
+                    WindowAction::ShowInWindow => self.show_in_window_dialog(pane, window, cx),
+                }
+                Vec::new()
+            }
+            (Answer::Window(target), Purpose::ShowInWindow { view, pane }) => {
+                self.show_in_other_window(view, pane, target, cx)
+            }
+            (Answer::NewWindow, Purpose::ShowInWindow { view, pane }) => {
+                self.workbench.show_in_new_window(view, pane)
+            }
             (Answer::View(target), Purpose::ShowInView { view, pane }) => {
                 let (area, min) = self.area_and_min();
                 let requests = self.workbench.show_in_view(view, pane, target, area, min);
@@ -1509,7 +1743,10 @@ impl RootView {
                 | Answer::Pane(_)
                 | Answer::View(_)
                 | Answer::Policy(_)
-                | Answer::Run(_),
+                | Answer::Run(_)
+                | Answer::WindowAction(_)
+                | Answer::Window(_)
+                | Answer::NewWindow,
                 _,
             )
             | (
@@ -1517,6 +1754,7 @@ impl RootView {
                 Purpose::NewNotebook { .. }
                 | Purpose::PaneMenu(_)
                 | Purpose::ShowInView { .. }
+                | Purpose::ShowInWindow { .. }
                 | Purpose::OpenRunbook
                 | Purpose::ClipboardSetting(_)
                 | Purpose::Bookmarks(_),
@@ -1558,6 +1796,7 @@ impl RootView {
         let surface = match purpose {
             Purpose::PaneMenu(pane)
             | Purpose::ShowInView { pane, .. }
+            | Purpose::ShowInWindow { pane, .. }
             | Purpose::RunCells(pane)
             | Purpose::Bookmarks(pane) => {
                 return self.panes.contains_key(pane).then_some(*pane);
@@ -2441,6 +2680,23 @@ impl RootView {
                 let text = keymap::reload(cx);
                 root.show_toast(Toast { text, undo: None, end_kernel: None }, cx);
             }))
+            // Windows (F-032).
+            .on_action(cx.listener(|root, _: &workbench::NewWindow, window, cx| {
+                root.new_window(window, cx);
+            }))
+            .on_action(cx.listener(|root, _: &workbench::MovePaneToNewWindow, window, cx| {
+                let view = root.workbench.active_view();
+                if let Some(pane) = view.and_then(|view| root.workbench.focused_pane(view)) {
+                    root.move_to_new_window(pane, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|root, _: &workbench::ShowInWindow, window, cx| {
+                let view = root.workbench.active_view();
+                if let Some(pane) = view.and_then(|view| root.workbench.focused_pane(view)) {
+                    root.show_in_window_dialog(pane, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|root, _: &workbench::Quit, _, cx| root.quit(cx)))
     }
 
     // ---- rendering ---------------------------------------------------------------------------

@@ -266,6 +266,56 @@ fn a_connection_carries_the_notebook_both_ways() {
     );
 }
 
+/// Spec §4.6, §7.6, Scenario K: two windows are two connections. Their keys to one live cell
+/// reach the daemon in the order they were typed, each once; each window learns from the
+/// kernel session's status who typed last, `here` only for its own keys (client 2.3).
+#[test]
+fn two_windows_type_into_one_live_cell_and_each_learns_who_typed() {
+    let daemon = NotebookDaemon::start("ui-two");
+    let (Connected { link: mut first, requests: to_first, .. }, _) = open(&daemon);
+    let (Connected { link: mut second, requests: to_second, .. }, _) = open(&daemon);
+    let (first, second) = (first.as_mut(), second.as_mut());
+    daemon.kernel_session_changed(kernel(&daemon));
+    until(first, |e| matches!(e, DaemonEvent::Kernel(_)));
+    until(second, |e| matches!(e, DaemonEvent::Kernel(_)));
+
+    // A command runs in a live cell both windows show.
+    let document = daemon.document().id();
+    send(&to_first, DaemonRequest::Submit { document, text: "cat".to_owned() });
+    eventually(|| daemon.document().runs().next().is_some());
+    let run = daemon.document().runs().next().map(|run| run.id).expect("the submitted run");
+    daemon
+        .change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0))
+        .expect("the run starts");
+
+    // Interleaved, a key at a time from each window.
+    let typed = [(true, "a1"), (false, "b1"), (true, "a2"), (false, "b2"), (false, "b3")];
+    for (count, (from_first, text)) in typed.iter().enumerate() {
+        let to = if *from_first { &to_first } else { &to_second };
+        send(to, DaemonRequest::Input { run, event: InputEvent::Text((*text).to_owned()) });
+        eventually(|| daemon.inputs().len() > count);
+    }
+    let texts: Vec<String> = daemon
+        .inputs()
+        .into_iter()
+        .map(|(_, event)| match event {
+            InputEvent::Text(text) => text,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(texts, ["a1", "b1", "a2", "b2", "b3"], "in order, each once");
+
+    // The second window typed last: it is told so with `here`, the first without.
+    let last_input = |link: &mut dyn Link, here: bool| {
+        until(link, |e| matches!(e, DaemonEvent::LastInput { input, .. } if input.here == here))
+    };
+    let DaemonEvent::LastInput { kernel: told, .. } = last_input(&mut *first, false) else {
+        unreachable!()
+    };
+    assert_eq!(told, daemon.kernel_session());
+    last_input(&mut *second, true);
+}
+
 #[test]
 fn a_refused_request_comes_back_as_a_failure_and_a_lost_connection_ends_the_link() {
     let daemon = NotebookDaemon::start("ui-fail");

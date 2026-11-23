@@ -26,7 +26,12 @@
 //! * **A live screen** is painted at the terminal's size (spec §7.6): in a narrower pane it is
 //!   clipped, in a wider one it is letterboxed, and its box shows how large the terminal is.
 //! * **The terminal size this pane wants** follows from the pane's size and the terminal font
-//!   ([`NotebookPane::terminal_size`]).
+//!   ([`NotebookPane::terminal_size`]). The pane claims the size authority on the first
+//!   keystroke into its live cell after the cell or its window got the focus, never on the
+//!   focus alone (spec §7.6, `crate::workbench::windows::SizeClaim`).
+//! * **Another window typing** (spec §4.6): while another window (another client) typed into
+//!   the pane's kernel session in the last 10 s, the pane header says so ([`TYPING_TEXT`]),
+//!   announced politely once each time it appears.
 //! * **Rich output** (spec §9.1–§9.5; [`crate::rich`]): below a cell's output and live screen
 //!   are the typed output items of the run it shows (tables, images, Markdown, text, error
 //!   items) and, for a finished run whose whole output is JSON, CSV/TSV, or Markdown, a switch to
@@ -78,6 +83,7 @@ use console_domain::document::{CellKind, CommandCell, Document, NewCell, SystemN
 use console_domain::env::ExecEnv;
 use console_domain::history::HistoryQuery;
 use console_domain::ids::{CellId, DocumentId, ItemId, KernelSessionId, PaneId, RunId, SurfaceId};
+use console_domain::input::InputEvent;
 use console_domain::kernel::TerminalSize;
 use console_domain::limits::MAX_BATCH_CELLS;
 use console_domain::output::{LogicalLine, OutputSource};
@@ -133,6 +139,7 @@ use crate::terminal::{
     default_terminal_font, grid_size_for, screen_snapshot, terminal_grid, wrapped_row,
 };
 use crate::workbench::BatchKind;
+use crate::workbench::windows::{SizeClaim, Typing};
 
 /// Stable identifiers of the pane's elements: GPUI element id, external accessibility id (UI
 /// Automation `AutomationId`, spec §8.5) and debug selector for headless tests.
@@ -172,6 +179,49 @@ pub mod pane_id {
     pub const COMPARE_CLOSE: &str = "console.pane.compare.close";
     /// The region of the input editor, below the cells.
     pub const EDITOR: &str = "console.pane.editor";
+    /// The "another window is typing" indicator in the pane header (spec §4.6).
+    pub const TYPING: &str = "console.pane.typing";
+}
+
+/// What the pane header says while another window types into its kernel session (spec §4.6);
+/// also its accessible name.
+pub const TYPING_TEXT: &str = "Another window is typing";
+
+/// The "another window is typing" indicator: a status, announced politely in the frame it
+/// appears (spec §4.6, §8.5).
+fn typing_element(text: &'static str, announce: bool) -> AnyElement {
+    let element = div()
+        .id(pane_id::TYPING)
+        .accessibility_id(pane_id::TYPING)
+        .debug_selector(|| pane_id::TYPING.to_owned())
+        .role(Role::Status)
+        .aria_label(text)
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(color::TYPING))
+        .text_xs()
+        .text_color(rgb(color::TYPING))
+        .child(text);
+    if announce {
+        element
+            .a11y_synthetic_children(|subtree| {
+                subtree.parent_node().set_live(gpui::accesskit::Live::Polite);
+            })
+            .into_any_element()
+    } else {
+        element.into_any_element()
+    }
+}
+
+/// The wall clock as the daemon's times count it (one machine, one clock).
+fn now_timestamp() -> Timestamp {
+    Timestamp(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX)),
+    )
 }
 
 /// The shortest time between two announcements of error items *(tunable)*: a flood of errors
@@ -420,6 +470,8 @@ mod color {
     pub const SHOWN_RUN: u32 = 0x313244;
     /// Behind the focused row of a run history.
     pub const FOCUSED_ROW: u32 = 0x45475a;
+    /// The "another window is typing" indicator (it says so in words too).
+    pub const TYPING: u32 = 0xf9e2af;
 }
 
 /// What the last frame of the pane showed, for tests and diagnostics: the same strings a
@@ -435,6 +487,8 @@ pub struct PaneText {
     pub full_screen: Option<RunId>,
     /// The text shown instead of cells, if any.
     pub empty: Option<String>,
+    /// The "another window is typing" indicator, while it shows (spec §4.6).
+    pub typing: Option<String>,
 }
 
 /// What the live cell's capture was last told about the screen it wraps.
@@ -485,6 +539,13 @@ pub struct NotebookPane {
     last_submission: Option<String>,
     /// The terminal size last sent for a kernel session on this connection (spec §7.6).
     reported_size: Option<(KernelSessionId, TerminalSize)>,
+    /// When this window claims the size authority: on the first keystroke after the focus
+    /// (spec §7.6).
+    claim: SizeClaim,
+    /// "Another window is typing" (spec §4.6).
+    typing: Typing,
+    /// Hides the indicator when its time is up.
+    typing_timer: Option<Task<()>>,
     theme: CellTheme,
     terminal_theme: Arc<TerminalTheme>,
     font: Font,
@@ -595,11 +656,18 @@ impl NotebookPane {
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor),
             cx.subscribe_in(&live, window, Self::on_live),
-            // The live cell with the keyboard makes this window the size authority (spec §7.6).
-            // It, like the input editor, ends the current cell.
+            // The live cell with the keyboard: its next keystroke makes this window the size
+            // authority, the focus alone does not (spec §7.6). It, like the input editor, ends
+            // the current cell.
             cx.on_focus_in(&live_focus, window, |pane, _, _| {
                 pane.current = None;
-                pane.report_size(true);
+                pane.claim.focused();
+            }),
+            // So does the window getting the focus back: another window may have typed since.
+            cx.observe_window_activation(window, |pane, window, _| {
+                if window.is_window_active() {
+                    pane.claim.focused();
+                }
             }),
             cx.on_focus_in(&editor_focus, window, |pane, _, cx| {
                 pane.current = None;
@@ -639,6 +707,9 @@ impl NotebookPane {
             draft: Draft::default(),
             last_submission: None,
             reported_size: None,
+            claim: SizeClaim::default(),
+            typing: Typing::default(),
+            typing_timer: None,
             theme: CellTheme::dark(),
             terminal_theme: Arc::new(TerminalTheme::dark()),
             font: default_terminal_font(cx),
@@ -959,6 +1030,13 @@ impl NotebookPane {
                 });
             }
             DaemonEvent::Text { source, text } => self.recognition_text(source, text),
+            // Who typed last into this pane's kernel session: the indicator (spec §4.6).
+            DaemonEvent::LastInput { kernel, input } => {
+                if self.model.kernel().is_some_and(|info| info.id == kernel) {
+                    self.typing.reported(input);
+                    self.watch_typing(cx);
+                }
+            }
             // A fetch the link had no room for: asked again after the retry delay.
             DaemonEvent::NoRoom(request) => {
                 if let DaemonRequest::FetchText { source, .. } = &*request {
@@ -1139,6 +1217,19 @@ impl NotebookPane {
         match event {
             LiveInputEvent::Input(input) => {
                 if let Some(run) = self.attached {
+                    // Spec §7.6: the first keystroke after the focus claims the size authority,
+                    // with this pane's size, before the key goes (in order, on one connection).
+                    if self.claim.claims(input) {
+                        self.report_size(true);
+                    }
+                    if matches!(
+                        input,
+                        InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::Paste(_)
+                    ) && self.typing.shown(now_timestamp())
+                    {
+                        self.typing.typed_here();
+                        cx.notify();
+                    }
                     self.send(vec![DaemonRequest::Input { run, event: input.clone() }]);
                 }
             }
@@ -1208,6 +1299,24 @@ impl NotebookPane {
         self.send(vec![request]);
         self.draft.dirty = false;
         self.draft.scroll_dirty = false;
+    }
+
+    /// Draws the pane again when the "another window is typing" indicator's time is up: one
+    /// timer while it shows, none otherwise (spec §1.5 M-09).
+    fn watch_typing(&mut self, cx: &mut Context<Self>) {
+        let Some(wait) = self.typing.hides_in(now_timestamp()) else {
+            self.typing_timer = None;
+            return;
+        };
+        self.typing_timer = Some(cx.spawn(async move |this, cx| {
+            // A little after the end, so that the frame finds it over.
+            cx.background_executor().timer(wait + Duration::from_millis(50)).await;
+            this.update(cx, |pane, cx| {
+                pane.typing_timer = None;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Tells the daemon the terminal size that fits this pane for its kernel (spec §7.6): when
@@ -2204,7 +2313,14 @@ impl Render for NotebookPane {
         let editing =
             self.editing.as_ref().map(|edit| (edit.cell, edit.field.clone(), edit.markdown));
 
-        let mut shown = PaneText { header: header.clone(), ..PaneText::default() };
+        // Spec §4.6: another window typed into this pane's kernel session in the last 10 s.
+        let typing = self.typing.shown(now).then_some(TYPING_TEXT);
+        let announce_typing = self.typing.announce(now);
+        let mut shown = PaneText {
+            header: header.clone(),
+            typing: typing.map(str::to_owned),
+            ..PaneText::default()
+        };
         let current = self.current_place();
         let mut painter = Painter {
             model: &self.model,
@@ -2484,6 +2600,7 @@ impl Render for NotebookPane {
                     .border_color(rgb(color::BORDER))
                     .overflow_hidden()
                     .child(pane_header_element(&header))
+                    .children(typing.map(|text| typing_element(text, announce_typing)))
                     .children(buttons),
             )
             .children(find_bar)

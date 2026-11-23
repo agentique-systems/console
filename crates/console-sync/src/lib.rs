@@ -45,7 +45,7 @@ mod screen;
 use std::collections::{BTreeMap, VecDeque};
 
 use console_domain::document::{Delta, Document};
-use console_domain::ids::{DocumentId, RunId};
+use console_domain::ids::{DocumentId, KernelSessionId, RunId};
 use console_domain::kernel::KernelSessionInfo;
 use console_domain::screen::{Screen, ScreenError, ScreenUpdate};
 use console_protocol::client::pb;
@@ -433,6 +433,16 @@ impl<C: Copy + Ord> SyncService<C> {
         info: &KernelSessionInfo,
     ) -> Result<Vec<C>, SyncError> {
         self.kernels.changed(info)
+    }
+
+    /// `client` sent input to the live kernel session `kernel` at `at_ms` (milliseconds since the
+    /// Unix epoch; spec §4.6, client.md "Typing indicator"). Every kernel session status sent
+    /// from now on carries it. Returns whether the subscribers are to learn it now, through
+    /// [`Self::kernel_session_changed`] with the session's status: when the client that typed
+    /// changed, or input was last reported two seconds ago or longer, so that steady typing
+    /// never floods them.
+    pub fn kernel_input(&mut self, kernel: KernelSessionId, client: C, at_ms: u64) -> bool {
+        self.kernels.input(kernel, client, at_ms)
     }
 
     // --- clients ------------------------------------------------------------------------------

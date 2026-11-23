@@ -9,15 +9,33 @@
 //! session's end always comes before its restart's start). What is held per subscriber is the
 //! queue of the sessions it has still to receive, one entry per session, and the latest record
 //! is kept only while a subscriber still has to receive it.
+//!
+//! **The last input** (spec §4.6 "a pane shows an indicator when another client typed into the
+//! session in the last 10 s", client.md "Typing indicator"): each status carries when the
+//! daemon last accepted input for the session and whether the subscriber sent it. Input is
+//! reported to the subscribers only when the client that typed changed or its last report is
+//! [`INPUT_REPORT_INTERVAL`] old, so steady typing never floods them. One record per kernel
+//! session, dropped with the session's final status.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use console_domain::ids::KernelSessionId;
 use console_domain::kernel::KernelSessionInfo;
-use console_protocol::client::pb;
+use console_protocol::client::{INPUT_REPORT_INTERVAL, pb};
 use console_protocol::common::pb as common_pb;
 
 use crate::SyncError;
+
+/// The last input the daemon accepted for one kernel session.
+#[derive(Debug, Clone, Copy)]
+struct LastInput<C> {
+    /// The client that sent it.
+    client: C,
+    /// When it was accepted (the daemon's clock, milliseconds since the Unix epoch).
+    at_ms: u64,
+    /// When input of the session was last reported to the subscribers.
+    reported_ms: u64,
+}
 
 /// The kernel session publisher. See the module documentation.
 #[derive(Debug)]
@@ -27,11 +45,13 @@ pub(crate) struct KernelSessions<C> {
     /// Per subscriber, the kernel sessions it has still to receive, in the order of their
     /// first change it has not received; each at most once.
     pending: BTreeMap<C, VecDeque<KernelSessionId>>,
+    /// The last input of each kernel session that is not final.
+    inputs: BTreeMap<KernelSessionId, LastInput<C>>,
 }
 
 impl<C> Default for KernelSessions<C> {
     fn default() -> Self {
-        Self { latest: BTreeMap::new(), pending: BTreeMap::new() }
+        Self { latest: BTreeMap::new(), pending: BTreeMap::new(), inputs: BTreeMap::new() }
     }
 }
 
@@ -63,6 +83,9 @@ impl<C: Copy + Ord> KernelSessions<C> {
 
     /// A kernel session was added or changed. Returns the subscribers.
     pub(crate) fn changed(&mut self, info: &KernelSessionInfo) -> Result<Vec<C>, SyncError> {
+        if info.state.is_final() {
+            self.inputs.remove(&info.id);
+        }
         if self.pending.is_empty() {
             return Ok(Vec::new());
         }
@@ -75,19 +98,40 @@ impl<C: Copy + Ord> KernelSessions<C> {
         Ok(self.pending.keys().copied().collect())
     }
 
-    /// The next status message for `client`, if any.
+    /// `client` sent input to the live kernel session `kernel` at `at_ms` (milliseconds since the
+    /// Unix epoch). Whether to tell the subscribers now ([`Self::changed`] with the session's
+    /// status): the client that typed changed, or input was last reported
+    /// [`INPUT_REPORT_INTERVAL`] or longer ago.
+    pub(crate) fn input(&mut self, kernel: KernelSessionId, client: C, at_ms: u64) -> bool {
+        let interval = u64::try_from(INPUT_REPORT_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let last = self.inputs.get(&kernel).copied();
+        let report = last.is_none_or(|last| {
+            last.client != client || at_ms.saturating_sub(last.reported_ms) >= interval
+        });
+        let reported_ms = match last {
+            Some(last) if !report => last.reported_ms,
+            _ => at_ms,
+        };
+        self.inputs.insert(kernel, LastInput { client, at_ms, reported_ms });
+        report
+    }
+
+    /// The next status message for `client`, if any: the session's latest record, with its last
+    /// input as this client is told it.
     pub(crate) fn pull(&mut self, client: C) -> Option<pb::server_message::Body> {
         let id = self.pending.get_mut(&client)?.pop_front()?;
         let info = self.latest.get(&id).cloned();
         if !self.pending.values().any(|ids| ids.contains(&id)) {
             self.latest.remove(&id);
         }
+        let input = self.inputs.get(&id);
+        let (last_input_at_ms, last_input_here) =
+            (input.map(|input| input.at_ms), input.is_some_and(|input| input.client == client));
         info.map(|info| {
             pb::server_message::Body::KernelSessionChanged(pb::KernelSessionChanged {
                 kernel_session: Some(info),
-                // The last input is not reported yet (client 2.3): absent means none.
-                last_input_at_ms: None,
-                last_input_here: false,
+                last_input_at_ms,
+                last_input_here,
             })
         })
     }
@@ -195,6 +239,61 @@ mod tests {
             })
             .collect();
         assert_eq!(received, [ended, new_idle], "the old end first; the new one coalesced");
+    }
+
+    /// The last input as each subscriber is told it: when, and whether it sent it.
+    fn last_input(sessions: &mut KernelSessions<u32>, client: u32) -> Option<(Option<u64>, bool)> {
+        match sessions.pull(client)? {
+            pb::server_message::Body::KernelSessionChanged(changed) => {
+                Some((changed.last_input_at_ms, changed.last_input_here))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Spec §4.6, client.md "Typing indicator": every subscriber learns who typed last, each
+    /// with `here` for itself; steady typing of one client is reported every 2 s only, a change
+    /// of the client at once.
+    #[test]
+    fn input_is_reported_to_every_subscriber_when_the_typist_changes_or_every_two_seconds() {
+        let mut sessions = KernelSessions::default();
+        let live = info(KernelState::Idle);
+        sessions.subscribe(1, [&live]).unwrap();
+        sessions.subscribe(2, [&live]).unwrap();
+        assert_eq!(last_input(&mut sessions, 1), Some((None, false)), "no input yet");
+        assert_eq!(last_input(&mut sessions, 2), Some((None, false)));
+
+        // Client 1 types: both are told, each with `here` for itself.
+        let typed = |sessions: &mut KernelSessions<u32>, client: u32, at: u64| {
+            if sessions.input(live.id, client, at) {
+                sessions.changed(&live).unwrap()
+            } else {
+                Vec::new()
+            }
+        };
+        assert_eq!(typed(&mut sessions, 1, 10_000), [1, 2]);
+        assert_eq!(last_input(&mut sessions, 1), Some((Some(10_000), true)));
+        assert_eq!(last_input(&mut sessions, 2), Some((Some(10_000), false)));
+        // Steady typing of the same client: not again within 2 s.
+        assert!(typed(&mut sessions, 1, 10_500).is_empty());
+        assert!(typed(&mut sessions, 1, 11_999).is_empty());
+        assert!(sessions.pull(2).is_none());
+        // 2 s after the last report: told again, with the latest time.
+        assert_eq!(typed(&mut sessions, 1, 12_000), [1, 2]);
+        assert_eq!(last_input(&mut sessions, 2), Some((Some(12_000), false)));
+        // Another client types: at once.
+        assert_eq!(typed(&mut sessions, 2, 12_100), [1, 2]);
+        assert_eq!(last_input(&mut sessions, 1), Some((Some(12_100), false)));
+        assert_eq!(last_input(&mut sessions, 2), Some((Some(12_100), true)));
+        // A late subscriber learns it with the session.
+        sessions.subscribe(3, [&live]).unwrap();
+        assert_eq!(last_input(&mut sessions, 3), Some((Some(12_100), false)));
+
+        // The session ends: its last input goes with it.
+        let ended = KernelSessionInfo { state: ended(), ..live.clone() };
+        sessions.changed(&ended).unwrap();
+        assert_eq!(last_input(&mut sessions, 1), Some((None, false)));
+        assert!(sessions.inputs.is_empty(), "nothing is held for an ended session");
     }
 
     #[test]

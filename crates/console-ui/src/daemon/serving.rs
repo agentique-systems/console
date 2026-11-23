@@ -54,7 +54,9 @@ use console_domain::ids::{AssetId, CellId, DocumentId, RunId};
 use console_domain::input::InputEvent;
 use console_domain::limits::MAX_ASSET_BYTES;
 use console_domain::output::OutputSource;
-use console_protocol::client::{Reply, SnapshotAssembler, WorkbenchChange, pb};
+use console_protocol::client::{
+    KernelSessionChange, Reply, SnapshotAssembler, WorkbenchChange, pb,
+};
 use console_protocol::common::convert::id;
 use console_protocol::common::{ErrorCode, WireId, pb as common_pb};
 
@@ -681,6 +683,18 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
         };
         let event = match translate(*answer, &mut snapshot) {
             Translated::Event(event) => *event,
+            // The session's status, then its last input (client 2.3, spec §4.6).
+            Translated::Kernel(change) => {
+                let KernelSessionChange { info, last_input } = *change;
+                let kernel = info.id;
+                if sink.send_blocking(Ok(DaemonEvent::Kernel(info))).is_err() {
+                    return;
+                }
+                match last_input {
+                    Some(input) => DaemonEvent::LastInput { kernel, input },
+                    None => continue,
+                }
+            }
             Translated::Workbench { seq, change } => {
                 workbench_seq = Some(seq);
                 DaemonEvent::WorkbenchChanged(change)
@@ -702,6 +716,8 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
 #[derive(Debug, PartialEq)]
 enum Translated {
     Event(Box<DaemonEvent>),
+    /// A kernel session's status, with its last input when the daemon reports one.
+    Kernel(Box<KernelSessionChange>),
     /// A workbench change and its place in the stream.
     Workbench {
         seq: u64,
@@ -746,9 +762,7 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
         }
         StreamMessage::Delta(delta) => Translated::Event(Box::new(DaemonEvent::Delta(delta))),
         StreamMessage::Screen(update) => Translated::Event(Box::new(DaemonEvent::Screen(update))),
-        StreamMessage::KernelSession(change) => {
-            Translated::Event(Box::new(DaemonEvent::Kernel(change.info)))
-        }
+        StreamMessage::KernelSession(change) => Translated::Kernel(change),
         StreamMessage::Workbench(event) => {
             Translated::Workbench { seq: event.seq, change: Box::new(event.change) }
         }

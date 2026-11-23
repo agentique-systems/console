@@ -8,10 +8,16 @@
 //! GPUI is pinned to one upstream Zed revision (ADR-016, spec §8.1) and all GPUI-specific code
 //! stays in this crate: the window's program, `apps/console-gui`, only calls [`run`] (ADR-117).
 //!
-//! # The window
+//! # The windows
 //!
 //! One window is a workbench ([`workbench`], spec §3.1, §3.9, §3.10): a sidebar of workspaces
 //! and views, and the shown view as a split layout of notebook panes ([`notebook`], spec §3.2).
+//! The application has one or several windows (spec §2.2 "one process, many windows", F-032),
+//! each with the whole workbench and its own connection to the daemon, so that each is a client
+//! of its own: the daemon serializes their input and keeps the terminal size of the window that
+//! typed last (spec §4.6, §7.6). Which windows show which views, and where they are, is the
+//! GUI's own cache state (spec §10.4): the windows come back on the next start
+//! ([`open_windows`], [`workbench::windows`]).
 //! Each pane shows a notebook surface: its cells with their chrome ([`cell`]), finished output
 //! and live screens on the terminal grid ([`terminal`]), the input editor below them ([`editor`],
 //! spec §3.3), and the key capture of the live cell ([`keys`], spec §3.5, §8.3). Markdown cells are
@@ -37,10 +43,11 @@
 //! * [`AppOptions::default`] is offline. The product binary asks for
 //!   [`DaemonLaunch::Autostart`] explicitly.
 //! * The IPC connector is built in exactly one place, inside [`run`], which starts the real
-//!   platform and so cannot be called from a headless test. [`open_main_window`], which tests
-//!   do call, takes its connector as an argument and has no way to make one: a test gets a
-//!   connection only by passing a connector, and a real one only by writing
-//!   `ClientConnector::new` itself. A test in this file checks that this stays so.
+//!   platform and so cannot be called from a headless test; each window gets a clone of it.
+//!   [`open_main_window`] and [`open_windows`], which tests do call, take their connectors as an
+//!   argument and have no way to make one: a test gets a connection only by passing a connector,
+//!   and a real one only by writing `ClientConnector::new` itself. A test in this file checks
+//!   that this stays so.
 //!
 //! # Accessibility (spec §8.5)
 //!
@@ -73,20 +80,26 @@ pub mod terminal;
 pub mod workbench;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use console_domain::ids::ViewId;
+use console_domain::ids::{SurfaceId, ViewId};
 use console_protocol::Channel;
 use gpui::{
-    App, AppContext as _, Bounds, DisplayId, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowOptions, px, size,
+    App, AppContext as _, Bounds, DisplayId, Global, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowOptions, point, px, size,
 };
 
-use crate::daemon::{ClientConnector, Connector, DaemonConnection, DaemonStart};
+use crate::daemon::{ClientConnector, Connector, DaemonConnection, DaemonStart, WorkbenchState};
+use crate::workbench::windows::{
+    MAX_WINDOWS, SavedBounds, SavedWindow, WindowSet, WindowState, to_restore,
+};
+use crate::workbench::{Selection, cache};
 
 pub use daemon::DaemonStatus;
+use root::WindowStart;
 pub use root::{
     CACHE_DELAY, RootView, ShellText, TOAST_TIME, a11y_id, divider_id, sidebar_button_id,
     sidebar_item_id,
@@ -190,30 +203,40 @@ pub enum RunError {
     NoOtherDisplay,
 }
 
-/// Runs the GUI application: starts GPUI on the current platform, opens the main window and
-/// blocks until the application quits (spec §8.1).
+/// Runs the GUI application: starts GPUI on the current platform, opens its windows
+/// ([`open_windows`]) and blocks until the application quits (spec §8.1).
 ///
-/// This is the only function that connects to a real daemon, as [`AppOptions::daemon`] says.
+/// This is the only function that connects to a real daemon, as [`AppOptions::daemon`] says;
+/// every window has a connection of its own (spec §7.6).
 ///
 /// The application quits when its last window is closed on Windows and Linux, and on an
-/// explicit quit on macOS (GPUI's default `QuitMode`). Quitting ends no kernel session and no
-/// process (spec §3.10); the GUI owns none. A daemon this application started keeps running.
+/// explicit quit (*Quit*, and on macOS GPUI's default `QuitMode`). Quitting ends no kernel
+/// session and no process (spec §3.10); the GUI owns none. A daemon this application started
+/// keeps running. Whatever ends it, the window cache keeps the windows that were open.
 ///
 /// The application comes to the foreground only with [`AppOptions::activate`].
 ///
 /// # Errors
 ///
-/// Returns [`RunError`] if the main window cannot be opened. On macOS the event loop ends by
+/// Returns [`RunError`] if the first window cannot be opened. On macOS the event loop ends by
 /// terminating the process, so this function does not return there once the application has
 /// started.
 pub fn run(options: AppOptions) -> Result<(), RunError> {
     let failure = Rc::new(RefCell::new(None));
     let failure_in_app = Rc::clone(&failure);
-    let connector =
-        client_connector(&options).map(|connector| Box::new(connector) as Box<dyn Connector>);
+    let connector = client_connector(&options).map(|connector| {
+        Rc::new(move || Some(Box::new(connector.clone()) as Box<dyn Connector>)) as ConnectorFactory
+    });
 
     gpui_platform::application().run(move |cx: &mut App| {
-        match open_main_window(cx, &options, connector) {
+        // Spec §10.4: the windows open when the application quits come back on the next start,
+        // whatever ends it: the windows close after this.
+        cx.on_app_quit(|cx| {
+            cx.default_global::<AppWindows>().set.quit();
+            async {}
+        })
+        .detach();
+        match open_windows(cx, &options, connector) {
             Ok(_) => {
                 if options.activate {
                     cx.activate(true);
@@ -230,6 +253,183 @@ pub fn run(options: AppOptions) -> Result<(), RunError> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// Makes the connection of a window to the daemon: every window is a client of its own (spec
+/// §7.6). `None` when there is no connector to give: the window is offline.
+pub type ConnectorFactory = Rc<dyn Fn() -> Option<Box<dyn Connector>>>;
+
+/// How many notebooks the windows of this GUI made are remembered *(tunable)*: enough for the
+/// views being made at any one time.
+const MADE_HERE: usize = 64;
+
+/// What the windows of the application share (a GPUI global): the window set, how another
+/// window is opened (the options and the connector it was started with), and the notebooks its
+/// windows made.
+#[derive(Default)]
+pub(crate) struct AppWindows {
+    /// The open windows, and what the window cache keeps of them (spec §10.4).
+    pub(crate) set: WindowSet,
+    options: AppOptions,
+    connector: Option<ConnectorFactory>,
+    /// Notebooks the windows of this GUI made, newest last: a view another window of the GUI
+    /// makes for one of them does not switch a window that did not ask (spec §2.2).
+    made_here: VecDeque<SurfaceId>,
+}
+
+impl Global for AppWindows {}
+
+impl AppWindows {
+    /// A window of this GUI made `surfaces`.
+    pub(crate) fn made(&mut self, surfaces: impl IntoIterator<Item = SurfaceId>) {
+        for surface in surfaces {
+            if self.made_here.len() == MADE_HERE {
+                self.made_here.pop_front();
+            }
+            self.made_here.push_back(surface);
+        }
+    }
+
+    /// Whether a window of this GUI made `surface`.
+    pub(crate) fn was_made_here(&self, surface: SurfaceId) -> bool {
+        self.made_here.contains(&surface)
+    }
+}
+
+/// Opens the application's windows for the channel in `options` (spec §3.1, §10.4, F-032):
+/// those the window cache kept ([`AppOptions::cache_dir`]) whose view still exists, each where
+/// it was and showing what it showed, else one window. Every window gets a connection of its own
+/// from `connector`, and a window opened later (*New window*) too; with `None` they are
+/// offline. The first window shows [`AppOptions::show_view`].
+///
+/// Like [`open_main_window`], this function cannot make a connector.
+///
+/// # Errors
+///
+/// Returns [`RunError`] if the first window cannot be opened where the options say; one that
+/// follows and cannot be opened is left out.
+pub fn open_windows(
+    cx: &mut App,
+    options: &AppOptions,
+    connector: Option<ConnectorFactory>,
+) -> Result<Vec<WindowHandle<RootView>>, RunError> {
+    open_set(cx, options, connector, MAX_WINDOWS)
+}
+
+/// [`open_windows`], at most `at_most` of them.
+fn open_set(
+    cx: &mut App,
+    options: &AppOptions,
+    connector: Option<ConnectorFactory>,
+    at_most: usize,
+) -> Result<Vec<WindowHandle<RootView>>, RunError> {
+    // The cache is read before any window is up: an open window answers every message at once
+    // (spec §8.5), and the windows to open are in it.
+    let cached = options.cache_dir.as_deref().and_then(cache::load);
+    let (state, windows) = match cached {
+        Some((state, windows)) => {
+            let windows = to_restore(&state, windows);
+            (Some(state), windows)
+        }
+        None => (None, vec![SavedWindow::default()]),
+    };
+    // The window shows the keymap file's notice, if it has one (spec §10.6).
+    keymap::install(cx, options.keymap.as_deref());
+    let app = cx.default_global::<AppWindows>();
+    app.options = options.clone();
+    app.connector = connector;
+    let mut opened = Vec::new();
+    for (index, saved) in windows.into_iter().take(at_most).enumerate() {
+        let restore = state.clone().map(|state| (state, saved.selection.clone()));
+        let show_view = if index == 0 { options.show_view } else { None };
+        match open_window(cx, restore, saved, show_view) {
+            Ok(window) => opened.push(window),
+            Err(error) if opened.is_empty() => return Err(error),
+            Err(error) => tracing::warn!(%error, "a window of the window set did not open"),
+        }
+    }
+    Ok(opened)
+}
+
+/// Opens one window of the application (spec §3.1, F-032): with the options and a connection
+/// from the connector the application was started with, where `saved` says (when that is on a
+/// display, and the options ask for no other place), showing the workbench `restore` holds with
+/// its selection until the daemon lists its own, and `show_view` once listed.
+pub(crate) fn open_window(
+    cx: &mut App,
+    restore: Option<(WorkbenchState, Selection)>,
+    saved: SavedWindow,
+    show_view: Option<ViewId>,
+) -> Result<WindowHandle<RootView>, RunError> {
+    let app = cx.default_global::<AppWindows>();
+    let options = app.options.clone();
+    let connector = app.connector.as_ref().and_then(|make| make());
+    let mut window_options = main_window_options(cx, &options)?;
+    if let Some(bounds) = saved
+        .bounds
+        .filter(|bounds| options.placement == WindowPlacement::Default && on_a_display(cx, bounds))
+    {
+        window_options.window_bounds = Some(window_bounds(bounds));
+    }
+    let channel = options.channel.clone();
+    let cache_dir = options.cache_dir.clone();
+    let clipboard_grace = options.clipboard_grace;
+    cx.open_window(window_options, move |window, cx| {
+        // The platform has the title from the window options already. Setting it here as well
+        // gives it to the accessibility tree, and to the test platform, which keeps no other.
+        window.set_window_title(WINDOW_TITLE);
+        let key = cx.default_global::<AppWindows>().set.opened(saved);
+        let connection =
+            connector.map(|connector| cx.new(|cx| DaemonConnection::new(connector, cx)));
+        let start = WindowStart { channel, cache_dir, clipboard_grace, key, restore };
+        cx.new(|cx| {
+            let mut root = RootView::new(start, connection, window, cx);
+            if let Some(view) = show_view {
+                root.show_view(view);
+            }
+            root
+        })
+    })
+    .map_err(|error| RunError::OpenWindow(error.into()))
+}
+
+/// The bounds a window opens at, from what the cache kept.
+fn window_bounds(saved: SavedBounds) -> WindowBounds {
+    let bounds = Bounds {
+        origin: point(px(saved.x), px(saved.y)),
+        size: size(px(saved.width), px(saved.height)),
+    };
+    match saved.state {
+        WindowState::Windowed => WindowBounds::Windowed(bounds),
+        WindowState::Maximized => WindowBounds::Maximized(bounds),
+        WindowState::Fullscreen => WindowBounds::Fullscreen(bounds),
+    }
+}
+
+/// What the cache keeps of a window's bounds.
+pub(crate) fn saved_bounds(bounds: WindowBounds) -> SavedBounds {
+    let (inner, state) = match bounds {
+        WindowBounds::Windowed(bounds) => (bounds, WindowState::Windowed),
+        WindowBounds::Maximized(bounds) => (bounds, WindowState::Maximized),
+        WindowBounds::Fullscreen(bounds) => (bounds, WindowState::Fullscreen),
+    };
+    SavedBounds {
+        x: f32::from(inner.origin.x),
+        y: f32::from(inner.origin.y),
+        width: f32::from(inner.size.width),
+        height: f32::from(inner.size.height),
+        state,
+    }
+}
+
+/// Whether a window at `saved` would be on a display that is there now: a display that was
+/// unplugged since does not take a window off the screen.
+fn on_a_display(cx: &App, saved: &SavedBounds) -> bool {
+    let bounds = Bounds {
+        origin: point(px(saved.x), px(saved.y)),
+        size: size(px(saved.width), px(saved.height)),
+    };
+    saved.is_sane() && cx.displays().iter().any(|display| display.bounds().intersects(&bounds))
 }
 
 /// The IPC connector [`AppOptions::daemon`] asks for; `None` for an offline application.
@@ -293,7 +493,9 @@ pub fn init(cx: &mut App) {
 }
 
 /// Opens the main window with a [`RootView`] for the channel in `options` (spec §3.1), with
-/// the daemon reached through `connector`; `None` opens it offline.
+/// the daemon reached through `connector`; `None` opens it offline. It shows the first window
+/// the window cache kept, if any ([`open_windows`] opens them all); a window it opens later is
+/// offline, the one connector being this window's.
 ///
 /// [`AppOptions::daemon`] is not looked at here, and this function cannot make a connector:
 /// see the crate documentation. [`run`] passes the IPC connector; headless tests pass a
@@ -308,29 +510,10 @@ pub fn open_main_window(
     options: &AppOptions,
     connector: Option<Box<dyn Connector>>,
 ) -> Result<WindowHandle<RootView>, RunError> {
-    let channel = options.channel.clone();
-    let cache_dir = options.cache_dir.clone();
-    let clipboard_grace = options.clipboard_grace;
-    let show_view = options.show_view;
-    let window_options = main_window_options(cx, options)?;
-    // The window shows the keymap file's notice, if it has one (spec §10.6).
-    keymap::install(cx, options.keymap.as_deref());
-    cx.open_window(window_options, |window, cx| {
-        // The platform has the title from the window options already. Setting it here as well
-        // gives it to the accessibility tree, and to the test platform, which keeps no other.
-        window.set_window_title(WINDOW_TITLE);
-        let connection =
-            connector.map(|connector| cx.new(|cx| DaemonConnection::new(connector, cx)));
-        cx.new(|cx| {
-            let mut root =
-                RootView::new(channel, connection, cache_dir, clipboard_grace, window, cx);
-            if let Some(view) = show_view {
-                root.show_view(view);
-            }
-            root
-        })
-    })
-    .map_err(|error| RunError::OpenWindow(error.into()))
+    let once = RefCell::new(connector);
+    let connector: ConnectorFactory = Rc::new(move || once.borrow_mut().take());
+    let opened = open_set(cx, options, Some(connector), 1)?;
+    opened.into_iter().next().ok_or_else(|| RunError::OpenWindow("no window opened".into()))
 }
 
 #[cfg(test)]
@@ -413,6 +596,19 @@ mod tests {
             assert!(!open.contains(forbidden), "`open_main_window` mentions {forbidden}");
         }
         assert!(open.contains("connector: Option<Box<dyn Connector>>"));
+        // Nor do the functions that open the windows: every window's connector is passed in.
+        for signature in [
+            ["pub fn open_", "windows("].concat(),
+            ["fn open_", "set("].concat(),
+            ["pub(crate) fn open_", "window("].concat(),
+        ] {
+            let body = function(library, &signature);
+            for forbidden in
+                ["ClientConnector", factory.as_str(), "DaemonStart", ".daemon", "DaemonLaunch"]
+            {
+                assert!(!body.contains(forbidden), "`{signature}` mentions {forbidden}");
+            }
+        }
     }
 
     #[test]

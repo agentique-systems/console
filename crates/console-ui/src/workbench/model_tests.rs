@@ -666,3 +666,111 @@ fn a_batch_is_answered_with_its_runs_or_refused_with_a_notice() {
     let notices = workbench.take_notices();
     assert!(notices[0].starts_with("The commands did not run: stale revision"), "{notices:?}");
 }
+
+/// F-032, spec §3.9 "move a surface to another … window": the notebook gets a view of its own,
+/// named after it, in the same workspace; once that exists, a new window is to show it and the
+/// pane leaves the view it was in. Shown in a new window as well, the pane stays.
+#[test]
+fn a_notebook_moved_or_shown_in_a_new_window_gets_a_view_of_its_own() {
+    let daemon = Daemon::new();
+    let mut workbench = connected(&daemon);
+    let main = workbench.active_view().unwrap();
+    let pane = workbench.focused_pane(main).unwrap();
+    let surface = workbench.layout(main).unwrap().panes()[0].surface;
+    let workspace = daemon.state.workspaces[0].id;
+
+    let requests = workbench.move_to_new_window(main, pane);
+    let [
+        DaemonRequest::Workbench { id, op: WorkbenchOp::CreateView { workspace: w, name, layout } },
+    ] = requests.as_slice()
+    else {
+        panic!("{requests:?}")
+    };
+    assert_eq!((*w, name.as_str()), (workspace, "API server"));
+    let layout = layout.clone().expect("the notebook alone");
+    assert_eq!(layout.panes().iter().map(|p| p.surface).collect::<Vec<_>>(), [surface]);
+    assert!(workbench.take_windows_to_open().is_empty(), "not before the view exists");
+
+    let view = View::new(ViewId::new(), workspace, name.clone(), Some(layout)).unwrap();
+    let next = workbench.answered(*id, Ok(WorkbenchReply::View(view.clone())));
+    assert_eq!(workbench.take_windows_to_open(), [view.id]);
+    assert_eq!(workbench.active_view(), Some(main), "this window keeps what it shows");
+    assert_eq!(layouts(&next).len(), 1, "the pane leaves its view");
+    assert!(workbench.layout(main).is_none_or(|l| l.pane(pane).is_none()));
+    assert!(
+        !next.iter().any(|r| matches!(
+            r,
+            DaemonRequest::Workbench { op: WorkbenchOp::EndKernel { .. }, .. }
+        )),
+        "nothing ends"
+    );
+
+    // Shown in a new window as well: the pane stays.
+    let daemon = Daemon::new();
+    let mut workbench = connected(&daemon);
+    let main = workbench.active_view().unwrap();
+    let pane = workbench.focused_pane(main).unwrap();
+    let requests = workbench.show_in_new_window(main, pane);
+    let [DaemonRequest::Workbench { id, op: WorkbenchOp::CreateView { workspace, name, layout } }] =
+        requests.as_slice()
+    else {
+        panic!("{requests:?}")
+    };
+    let view = View::new(ViewId::new(), *workspace, name.clone(), layout.clone()).unwrap();
+    let next = workbench.answered(*id, Ok(WorkbenchReply::View(view.clone())));
+    assert!(next.is_empty(), "no layout change here");
+    assert_eq!(workbench.take_windows_to_open(), [view.id]);
+    assert!(workbench.layout(main).is_some_and(|l| l.pane(pane).is_some()));
+
+    // A refusal is a notice, and no window opens.
+    let requests = workbench.show_in_new_window(main, pane);
+    let [DaemonRequest::Workbench { id, .. }] = requests.as_slice() else { panic!("{requests:?}") };
+    workbench.answered(*id, Err(stale()));
+    assert!(workbench.take_windows_to_open().is_empty());
+    let notices = workbench.take_notices();
+    assert!(
+        notices[0].starts_with("The notebook could not be shown in a new window"),
+        "{notices:?}"
+    );
+}
+
+/// The M3-10 review's M9 (spec §2.2, F-032): a view made for a notebook another window of this
+/// GUI made never switches a window that did not ask for it; one another program made switches
+/// only the window that follows new runbooks (the one active last).
+#[test]
+fn a_new_view_switches_only_a_window_that_asked_or_follows_runbooks() {
+    let mut daemon = Daemon::new();
+    let workspace = daemon.state.workspaces[0].id;
+    let mut workbench = connected(&daemon);
+    let shown = workbench.active_view();
+
+    // Another window of this GUI opened a runbook: a new notebook, then its view.
+    let runbook = daemon.surface("Deploy", false);
+    let surface = daemon.state.surfaces.iter().find(|s| s.id == runbook).unwrap().clone();
+    workbench.changed(WorkbenchChange::Surface(surface));
+    let opened = daemon.view(workspace, "Deploy", &[runbook]);
+    let view = daemon.state.views.iter().find(|v| v.id == opened).unwrap().clone();
+    workbench.changed_with(WorkbenchChange::View(view), |surface| surface != runbook);
+    workbench.apply_listing(daemon.state.clone());
+    assert_eq!(workbench.active_view(), shown, "made by another window of the GUI: not shown");
+
+    // Another program opened one, but this window is not the one that follows: not shown.
+    let other = daemon.surface("Release", false);
+    let surface = daemon.state.surfaces.iter().find(|s| s.id == other).unwrap().clone();
+    workbench.changed(WorkbenchChange::Surface(surface));
+    let opened = daemon.view(workspace, "Release", &[other]);
+    let view = daemon.state.views.iter().find(|v| v.id == opened).unwrap().clone();
+    workbench.changed_with(WorkbenchChange::View(view), |_| false);
+    workbench.apply_listing(daemon.state.clone());
+    assert_eq!(workbench.active_view(), shown);
+
+    // The window that follows: shown once listed.
+    let third = daemon.surface("Rollback", false);
+    let surface = daemon.state.surfaces.iter().find(|s| s.id == third).unwrap().clone();
+    workbench.changed(WorkbenchChange::Surface(surface));
+    let opened = daemon.view(workspace, "Rollback", &[third]);
+    let view = daemon.state.views.iter().find(|v| v.id == opened).unwrap().clone();
+    workbench.changed_with(WorkbenchChange::View(view), |surface| surface != runbook);
+    workbench.apply_listing(daemon.state.clone());
+    assert_eq!(workbench.active_view(), Some(opened));
+}

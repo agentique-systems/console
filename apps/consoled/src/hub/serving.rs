@@ -638,8 +638,20 @@ impl Hub {
             }
         }
         let seq = serving.orders.entry(kernel).or_default().assign();
+        // Spec §4.6: the kernel session's subscribers learn which client typed last (the typing
+        // indicator); while the same client types, every two seconds only.
+        let mut told = BTreeSet::new();
+        if serving.sync.kernel_input(kernel, conn, now.wall.0)
+            && let Some(info) = core.notebook.kernel(kernel).map(|k| k.session().info())
+        {
+            match core.serving.sync.kernel_session_changed(&info) {
+                Ok(clients) => told.extend(clients),
+                Err(error) => tracing::error!(%error, "a kernel session could not be published"),
+            }
+        }
         let request = HostRequest::Input { run, seq, event, ticket: Some(ticket) };
         plan.effect(Effect::Host { kernel, request });
+        self.pump_all(told);
         Outcome::Planned(Answer::InputAccepted(pb::InputAccepted { seq }), plan)
     }
 

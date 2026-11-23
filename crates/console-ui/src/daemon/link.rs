@@ -45,7 +45,7 @@ use console_domain::search::{SearchPage, SearchRequest};
 use console_domain::workspace::{
     LayoutNode, ScrollAnchor, Surface, View, Workspace, WorkspaceSettings,
 };
-use console_protocol::client::{ClipboardSettled, ItemContent, WorkbenchChange};
+use console_protocol::client::{ClipboardSettled, ItemContent, LastInput, WorkbenchChange};
 use console_protocol::common::ErrorCode;
 
 use crate::rich::image::ImageRefusal;
@@ -406,6 +406,16 @@ pub enum DaemonEvent {
     },
     /// A kernel session the daemon holds, or a change of one (spec §6.6).
     Kernel(KernelSessionInfo),
+    /// The last input the daemon accepted for a kernel session, and whether it came on this
+    /// window's connection (client protocol 2.3, spec §4.6 "a pane shows an indicator when
+    /// another client typed into the session in the last 10 s"). It follows the session's
+    /// [`DaemonEvent::Kernel`].
+    LastInput {
+        /// The kernel session.
+        kernel: KernelSessionId,
+        /// When, and whether this window sent it.
+        input: LastInput,
+    },
     /// A whole document: after subscribing, or when the deltas since `resume_after` were not
     /// kept (spec §7.4 kind 1).
     Snapshot(Snapshot),

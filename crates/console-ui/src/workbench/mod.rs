@@ -7,6 +7,7 @@
 //! | [`layout`] | layout operations ([`LayoutOp`]) and geometry: neighbours, keyboard resize, divider drags, minimum pane size |
 //! | [`Dialog`] | the lifecycle and naming dialogs and their element |
 //! | [`cache`] | the window's own cache of the workbench, shown before the daemon answers (spec §10.4) |
+//! | [`windows`] | several windows: the window set the cache keeps, when a window claims the terminal size, the "another window is typing" indicator (spec §4.6, §7.6, F-032) |
 //! | actions | every workbench command as a named GPUI action, so the command palette can list it |
 //!
 //! The root view ([`crate::RootView`]) puts them together: it renders the sidebar and the
@@ -33,13 +34,14 @@ pub mod cache;
 pub mod dialog;
 pub mod layout;
 mod model;
+pub mod windows;
 
 use console_domain::ids::{KernelSessionId, ViewId};
 use gpui::{App, KeyBinding, actions};
 
 pub use dialog::{
-    Answer, BatchKind, Dialog, DialogInput, Purpose, body_id, command_face, command_id,
-    dialog_element, dialog_id,
+    Answer, BatchKind, Dialog, DialogInput, Purpose, WindowAction, body_id, command_face,
+    command_id, dialog_element, dialog_id,
 };
 pub use layout::{Direction, LayoutOp};
 pub use model::{
@@ -138,6 +140,17 @@ actions!(
         ClipboardSetting,
         /// Lists the bookmarked runs of the focused notebook (spec §3.4).
         ShowBookmarks,
+        /// Opens another window with the whole workbench, showing the view this one shows
+        /// (spec §2.2 "one process, many windows", F-032).
+        NewWindow,
+        /// Moves the focused notebook to a view of its own in a new window (spec §3.9 "move a
+        /// surface to another … window"); its kernel keeps running.
+        MovePaneToNewWindow,
+        /// Shows the focused notebook in another window as well, or in a new one (F-032).
+        ShowInWindow,
+        /// Closes every window and quits; the windows come back on the next start (spec
+        /// §10.4).
+        Quit,
     ]
 );
 

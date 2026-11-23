@@ -467,3 +467,137 @@ async fn profiles_are_detected_on_demand_and_the_build_is_reported() {
     assert_eq!((status.build.as_str(), status.build_installed_ms), ("b-7", 1234));
     fx.close();
 }
+
+/// What two clients' frames say about the last input of `kernel`: per kernel session status
+/// that carries one, whether it came from that client.
+fn told_here(frames: &[(u64, Answer)], kernel: KernelSessionId) -> Vec<bool> {
+    frames
+        .iter()
+        .filter_map(|(_, body)| match body {
+            Answer::KernelSessionChanged(changed)
+                if changed.kernel_session.as_ref().is_some_and(|k| k.id == kernel.to_wire())
+                    && changed.last_input_at_ms.is_some() =>
+            {
+                Some(changed.last_input_here)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Spec §4.6, §7.6, Scenario K (client 2.3 "Typing indicator"): two clients (two windows) type
+/// into one live cell. Their input is numbered in one order, the order it arrived in, each event
+/// once; every subscriber learns which client typed last, `here` only for that one; the size
+/// follows the client that typed last, not the one that asked for a size last.
+#[tokio::test]
+async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed() {
+    use console_domain::input::InputEvent;
+    use console_domain::kernel::KernelState;
+
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let mut running = shown_and_running(&mut fx, profile).await;
+    let kernel = running.kernel;
+    let state = fx.hub.core().unwrap().notebook().kernel(kernel).expect("live").session().state();
+    let KernelState::Busy(run) = state else { panic!("the Raw-level kernel is {state:?}") };
+    let (a, b) = (fx.conn, fx.hub.connection_opened().unwrap());
+    let mut b_link = fx.hub.client_joined(b, client::CURRENT);
+    for (conn, request_id) in [(a, 900), (b, 901)] {
+        let subscribe = pb::ClientMessage {
+            request_id,
+            operation_id: Vec::new(),
+            body: Some(Request::SubscribeKernelSessions(pb::SubscribeKernelSessions {})),
+        };
+        assert_eq!(fx.hub.handle(conn, subscribe, None), Next::Continue);
+    }
+    // Each window asks for the size of its own pane; the first is the authority at first.
+    for (conn, cols, rows) in [(a, 100, 30), (b, 60, 20)] {
+        let resize = pb::ClientMessage {
+            request_id: 902,
+            operation_id: OperationId::new().to_bytes().to_vec(),
+            body: Some(Request::Resize(pb::Resize {
+                kernel_session: kernel.to_wire(),
+                size: Some(common_pb::TerminalSize { cols, rows }),
+                claim_authority: false,
+            })),
+        };
+        assert_eq!(fx.hub.handle(conn, resize, None), Next::Continue);
+    }
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    frames(&mut fx.link);
+    frames(&mut b_link);
+    let resized = |requests: &mut mpsc::UnboundedReceiver<HostRequest>| {
+        commands(requests)
+            .into_iter()
+            .filter_map(|command| match command {
+                HostCommand::Resize(size) => Some((size.cols(), size.rows())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(resized(&mut running.requests), [(100, 30)], "the first to ask");
+
+    let streams = [StreamId::new(), StreamId::new()];
+    let mut counters = [0u64; 2];
+    let mut request_id = 1_000;
+    let mut typed = Vec::new();
+    for (who, text) in [(0, "a1"), (1, "b1"), (0, "a2"), (1, "b2"), (1, "b3"), (0, "a3")] {
+        counters[who] += 1;
+        request_id += 1;
+        let key =
+            OperationKey::Sequenced(SequencedId { stream: streams[who], counter: counters[who] });
+        let event = common_pb::InputEvent::from(&InputEvent::Text(text.into()));
+        let input = pb::Input { run: run.to_wire(), event: Some(event) };
+        let frame = pb::ClientMessage {
+            request_id,
+            operation_id: key.to_wire(),
+            body: Some(Request::Input(input)),
+        };
+        assert!(!fx.hub.needs_store_slot(&frame), "nothing is queued for the session");
+        assert_eq!(fx.hub.handle([a, b][who], frame, None), Next::Continue);
+        typed.push(text);
+    }
+
+    // One order across both clients, as they arrived, each event once.
+    let mut inputs = Vec::new();
+    let mut resizes = Vec::new();
+    while let Ok(request) = running.requests.try_recv() {
+        match request {
+            HostRequest::Input { seq, event: InputEvent::Text(text), .. } => {
+                inputs.push((seq, text))
+            }
+            HostRequest::Command(HostCommand::Resize(size)) => resizes.push(size),
+            _ => {}
+        }
+    }
+    let texts: Vec<&str> = inputs.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, typed, "each event once, in the order it arrived");
+    let seqs: Vec<u64> = inputs.iter().map(|(seq, _)| *seq).collect();
+    assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "one sequence: {seqs:?}");
+    assert!(resizes.is_empty(), "debounced");
+
+    // Every subscriber is told whenever the client that typed changed (a, b, a, b, a), each
+    // with `here` for itself; b's second key in a row is not reported again.
+    assert_eq!(told_here(&frames(&mut fx.link), kernel), [true, false, true, false, true]);
+    assert_eq!(told_here(&frames(&mut b_link), kernel), [false, true, false, true, false]);
+
+    // The size follows the client that typed last: a.
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "a's size is in effect");
+    // b types once more: its size.
+    let key = OperationKey::Sequenced(SequencedId { stream: streams[1], counter: counters[1] + 1 });
+    let event = common_pb::InputEvent::from(&InputEvent::Text("b4".into()));
+    let input = pb::Input { run: run.to_wire(), event: Some(event) };
+    let frame = pb::ClientMessage {
+        request_id: 2_000,
+        operation_id: key.to_wire(),
+        body: Some(Request::Input(input)),
+    };
+    assert_eq!(fx.hub.handle(b, frame, None), Next::Continue);
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(resized(&mut running.requests), [(60, 20)], "b typed last");
+    fx.close();
+}
