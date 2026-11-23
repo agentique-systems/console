@@ -4,6 +4,15 @@
 # software Vulkan starts slowly), and ends both with their children; the job saves screenshots
 # of the screen while it runs. CONSOLE_GUI_LOG only gives the window a log file, shown when no
 # window comes.
+# What a desktop login gives the user's programs, and the job's bare environment lacks: a runtime
+# directory of their own and a D-Bus session (as a farm desktop run has them).
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+  XDG_RUNTIME_DIR=$(mktemp -d)
+  export XDG_RUNTIME_DIR
+fi
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+  exec dbus-run-session -- bash "$0" "$@"
+fi
 cd console
 cargo build -p consoled -p console
 setsid cargo run -p consoled -- --foreground --channel dev &
