@@ -403,6 +403,26 @@ fn installed_path(distro: &str, agent: &AgentBinary) -> Result<String> {
 
 // --- end to end -------------------------------------------------------------------------------
 
+/// Spec §10.5: the distribution is detected as a profile, "<distribution> (WSL)", Full level, the
+/// user's default shell, through `wsl.exe --list --verbose` (not the `Lxss` fallback).
+#[test]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
+fn live_0_the_distribution_is_detected() -> Result<()> {
+    let Some(distro) = distro("live_0_the_distribution_is_detected") else { return Ok(()) };
+    let started = Instant::now();
+    let detection = console_platform::profiles::detect();
+    println!("MEASURE profiles.detect_ms {:.0}", started.elapsed().as_secs_f64() * 1000.0);
+    println!("warnings: {:?}", detection.warnings);
+    let id = format!("wsl:{distro}");
+    let profile = detection.profiles.iter().find(|p| p.id == id).context("no WSL profile")?;
+    println!("detected: {} {:?}", profile.name, profile.launch);
+    ensure!(profile.name == format!("{distro} (WSL)"), "{}", profile.name);
+    ensure!(profile.launch.env == ExecEnv::Wsl { distro: distro.clone() });
+    ensure!(profile.launch.program.is_empty() && profile.launch.level == KernelLevel::Full);
+    ensure!(detection.warnings.iter().all(|w| !w.contains("Lxss")), "{:?}", detection.warnings);
+    Ok(())
+}
+
 /// Install and checksum on a fresh distribution, then Full-level bash through the agent: hello,
 /// runs and their status, M-05, interrupt, terminate, kill; the start-up cost, cold and warm.
 #[test]
