@@ -922,7 +922,7 @@ public static class Probe {
 
   # The flood.
   $baselineDaemon = ProcStat 'consoled'
-  $baselineGui = ProcStat 'console'
+  $baselineGui = ProcStat 'console-gui'
   [void](FocusEditor $floodPane)
   TypeText "python flood.py $FloodMb"
   $floodStart = Get-Date
@@ -931,10 +931,25 @@ public static class Probe {
   Check 'H' "the flood ($FloodMb MB, $lineCount lines) runs in a cell" ($null -ne $running)
   $peakDaemon = $baselineDaemon; $peakGui = $baselineGui
   # First the screen probe alone (no UI Automation call while it samples), then the polling.
-  # The keyboard goes back to the Python prompt (it went to the flood's notebook to start it).
-  $typeScreen = LiveOf $typePane
-  if ($typeScreen) { ClickCenter $typeScreen; Front }
+  # The keyboard goes back to the Python prompt (it went to the flood's notebook to start it):
+  # Alt+Right, the pane to the right (spec §3.1). A click is tried after the samples: during a
+  # flood the window takes it back (reported below, not counted).
+  Front
+  Keys '%{RIGHT}'
+  Start-Sleep -Milliseconds 300
   $busyProbe = if ($probe) { ProbeSamples $probe 40 } else { $null }
+  $typeScreen = LiveOf $typePane
+  $stillRunning = HeaderIn $floodPane "python flood.py $FloodMb"
+  if ($probe -and $typeScreen -and $stillRunning -and $stillRunning.Label -match '(^|, )running(,|$)') {
+    Keys '%{LEFT}'
+    Start-Sleep -Milliseconds 300
+    ClickCenter $typeScreen
+    $clicked = ProbeSamples $probe 1
+    Log "KNOWN: a click on the other notebook during the flood gives it the keyboard: $(if ($clicked.ms.Count -gt 0) { 'yes' } else { 'no, the glyph did not show within 2 s' }) (the window's root moves the focus back to the pane its workbench says is focused on every daemon message, before the frame that tells the workbench of the click: root.rs sync_focus)"
+    Front
+    Keys '%{RIGHT}'
+    Start-Sleep -Milliseconds 300
+  }
   $probeSeconds = ((Get-Date) - $floodStart).TotalSeconds
   $during = @()
   $shotTaken = $false
@@ -943,7 +958,7 @@ public static class Probe {
     $h = HeaderIn $floodPane "python flood.py $FloodMb"
     if ($h -and -not ($h.Label -match '(^|, )(running|queued)(,|$)')) { break }
     $peakDaemon = [Math]::Max($peakDaemon, (ProcStat 'consoled'))
-    $peakGui = [Math]::Max($peakGui, (ProcStat 'console'))
+    $peakGui = [Math]::Max($peakGui, (ProcStat 'console-gui'))
     if ($during.Count -lt 20) {
       $during += TypeSamples 1 0
       if (-not $shotTaken -and $during.Count -ge 5) { Shot 'h-1-flood-running'; $shotTaken = $true }
@@ -954,7 +969,7 @@ public static class Probe {
   $done = HeaderIn $floodPane "python flood.py $FloodMb"
   Check 'H' 'the flood finishes and its cell succeeded' ($done -and $done.Label -match 'succeeded') "$(if ($done) { $done.Label }); $([Math]::Round($floodSeconds, 1)) s, $([Math]::Round($FloodMb / [Math]::Max($floodSeconds, 0.1), 1)) MB/s through the window"
   $peakDaemon = [Math]::Max($peakDaemon, (ProcStat 'consoled'))
-  $peakGui = [Math]::Max($peakGui, (ProcStat 'console'))
+  $peakGui = [Math]::Max($peakGui, (ProcStat 'console-gui'))
   Log "probe samples during the flood: $(if ($busyProbe) { $busyProbe.ms.Count }) in the first $([Math]::Round($probeSeconds, 1)) s; UI Automation samples: $($during.Count)"
   if ($busyProbe -and $idleProbe -and $busyProbe.ms.Count -ge 10 -and $idleProbe.ms.Count -ge 10) {
     $idleP95Probe = Percentile $idleProbe.ms 0.95
