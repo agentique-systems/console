@@ -11,10 +11,12 @@
 //!   (M-05 per shell), and `console-terminal` (emulator throughput). Every target gets the same
 //!   `--run-id`, judges its own metrics on the builder, and writes its results below
 //!   `target/criterion/`, which `remote run` brings back.
-//! * **M-05 end to end (Windows).** `console-benchmarks`' test target `m05e2e` needs session
-//!   hosts started detached, which `cargo bench`'s job object forbids, so a second remote command
-//!   on a second reference builder runs it with `--direct-nextest` ([`e2e_remote_args`]); its
-//!   results and baselines join those of the first.
+//! * **M-05 end to end (Windows and Linux).** `console-benchmarks`' test target `m05e2e` needs
+//!   session hosts started detached, which `cargo bench`'s job object forbids on Windows, so a
+//!   second remote command on a second reference builder runs it with `--direct-nextest`
+//!   ([`e2e_remote_args`]), on Linux the same way; its results and baselines join those of the
+//!   first. It measures the shells the platform has: PowerShell 7, Windows PowerShell and Git
+//!   Bash on Windows; bash, zsh, fish and PowerShell 7 on Linux.
 //! * **The reference builder.** One fixed instance type per OS ([`reference_type`]), never
 //!   shared with another run while it measures (`remote run --instance-type <type>
 //!   --exclusive`). The type is part of every result through the machine facts the results
@@ -265,8 +267,10 @@ fn e2e_remote_args(args: &Args, run_id: &str) -> Vec<String> {
     for package in ["console-benchmarks", "consoled", "console-host"] {
         push(&["-p", package]);
     }
-    // Optimised like the `cargo bench` targets, one scenario at a time (`--no-capture`).
-    push(&["--cargo-profile", "bench", "--no-capture", "-E", "binary(m05e2e)", "--no-fail-fast"]);
+    // Optimised like the `cargo bench` targets, one scenario at a time (`--no-capture`), in the
+    // `ci` profile: a Prompt-level shell's 130 samples take longer than the default 120 s.
+    push(&["--cargo-profile", "bench", "--profile", "ci", "--no-capture"]);
+    push(&["-E", "binary(m05e2e)", "--no-fail-fast"]);
     let mut bench = format!("--bench;--run-id;{run_id}");
     for metric in &args.metrics {
         bench.push_str(&format!(";--metric;{metric}"));
@@ -281,15 +285,14 @@ fn e2e_remote_args(args: &Args, run_id: &str) -> Vec<String> {
     out
 }
 
-/// Whether this invocation also runs the end-to-end M-05 scenarios: on Windows, when no metric
-/// is chosen or one at or below `M-05` is.
+/// Whether this invocation also runs the end-to-end M-05 scenarios: when no metric is chosen or
+/// one at or below `M-05` is (every platform with a reference builder).
 fn runs_e2e(args: &Args) -> bool {
-    args.os() == Os::Windows
-        && (args.metrics.is_empty()
-            || args
-                .metrics
-                .iter()
-                .any(|m| "M-05.e2e".starts_with(m.as_str()) || m.starts_with("M-05.e2e")))
+    args.metrics.is_empty()
+        || args
+            .metrics
+            .iter()
+            .any(|m| "M-05.e2e".starts_with(m.as_str()) || m.starts_with("M-05.e2e"))
 }
 
 /// A run ID for the bench targets of one invocation.
@@ -560,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn the_end_to_end_m05_runs_under_nextest_on_windows_only() {
+    fn the_end_to_end_m05_runs_under_nextest_on_every_reference_platform() {
         let all = args(&["--os", "windows"]);
         assert!(runs_e2e(&all) && runs_cargo_bench(&all));
         let line = e2e_remote_args(&all, "bench-3").join(" ");
@@ -571,7 +574,10 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.contains("--cargo-profile bench --no-capture -E binary(m05e2e)"), "{line}");
+        assert!(
+            line.contains("--cargo-profile bench --profile ci --no-capture -E binary(m05e2e)"),
+            "{line}"
+        );
         assert!(line.contains("--config env.CONSOLE_BENCH_ARGS='--bench;--run-id;bench-3'"));
         assert!(!line.contains("--release"));
         let only = args(&["--os", "windows", "--metric", "M-05.e2e.pwsh", "--save-baseline"]);
@@ -580,7 +586,20 @@ mod tests {
         assert!(line.contains("'--bench;--run-id;r;--metric;M-05.e2e.pwsh;--save-baseline;quiet'"));
         let other = args(&["--os", "windows", "--metric", "M-04"]);
         assert!(!runs_e2e(&other) && runs_cargo_bench(&other));
-        assert!(!runs_e2e(&args(&["--os", "linux-arm64"])));
+        // Linux: bash, zsh, fish and PowerShell 7 on the Linux reference builder.
+        let linux = args(&["--os", "linux-arm64"]);
+        assert!(runs_e2e(&linux) && runs_cargo_bench(&linux));
+        let line = e2e_remote_args(&linux, "bench-4").join(" ");
+        assert!(
+            line.starts_with(
+                "remote run --os linux-arm64 --wp bench --exclusive --instance-type c7g.4xlarge \
+                 --direct-nextest -- nextest run -p console-benchmarks -p consoled -p console-host"
+            ),
+            "{line}"
+        );
+        let fish = args(&["--os", "linux-arm64", "--metric", "M-05.e2e.fish"]);
+        assert!(runs_e2e(&fish) && !runs_cargo_bench(&fish));
+        assert!(!runs_e2e(&args(&["--os", "linux-arm64", "--metric", "M-08"])));
     }
 
     #[test]

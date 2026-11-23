@@ -13,7 +13,12 @@
 //! | PowerShell 7, Windows PowerShell 5.1 | `… -NoLogo -NoExit -Command <kernel.ps1 as inline text>` | none (an inline text runs under every execution policy, a script file does not) |
 //! | bash (not on a Windows host) | `bash --rcfile <dir>/kernel.bash -i` | `kernel.bash` |
 //! | zsh (not on a Windows host) | `zsh -i`, with `ZDOTDIR=<dir>/zsh` | `zsh/.zshenv`, `zsh/.zprofile`, `zsh/.zshrc`, `zsh/.zlogin` |
-//! | fish (not on a Windows host) | `fish -i`, with `<dir>/fish-data` first on `XDG_DATA_DIRS` | `fish-data/fish/vendor_conf.d/console-kernel.fish` |
+//! | fish (not on a Windows host; not adopted, see below) | `fish -i`, with `<dir>/fish-data` first on `XDG_DATA_DIRS` | `fish-data/fish/vendor_conf.d/console-kernel.fish` |
+//!
+//! fish's Full-level kernel is planned only for a launch that asks for Full level, which no
+//! profile does (`first_run::level_of`): it cannot keep the channel from every program fish
+//! starts (command substitutions and the handlers fish calls itself inherit its descriptors;
+//! K.md "M3-05", spec §13.6). fish's integration is the Prompt-level one below.
 //!
 //! Every Full-level shell also gets `CONSOLE_KERNEL_CHANNEL=<from host>,<to host>`: the
 //! numbers of the two inherited pipe ends (spec §4.3: "Its handle number may appear in the
@@ -28,6 +33,10 @@
 //! | cmd.exe | `cmd.exe [kept switches] /k <SystemRoot>\System32\chcp.com 65001` (the UTF-8 code page, spec §5.8 item 4: Console's own text, no file), with `PROMPT` = the markers around the user's `PROMPT` (default `$P$G`) | none |
 //! | bash on a Windows host (Git Bash, MSYS2, Cygwin) | `bash --rcfile <dir>/prompt.bash -i` | `prompt.bash` |
 //! | PowerShell 7, Windows PowerShell 5.1 | as at Full level, without the channel: `kernel.ps1` finds none and marks the user's prompt instead | none |
+//! | fish (not on a Windows host) | `fish -i`, with `<dir>/fish-prompt-data` first on `XDG_DATA_DIRS` | `fish-prompt-data/fish/vendor_conf.d/console-prompt.fish` |
+//!
+//! The two fish plans use two data directories: fish loads every file of a `vendor_conf.d`, and
+//! one integration directory serves every session of a build.
 //!
 //! A launch that asks for Full level gets a Prompt-level plan where the shell has no Full-level
 //! kernel on this host but has a Prompt-level integration (cmd, Git Bash); the plan's
@@ -67,6 +76,7 @@ const ZSH_RC: &str = include_str!("scripts/zsh/zshrc.zsh");
 const ZSH_LOGIN: &str = include_str!("scripts/zsh/zlogin.zsh");
 const FISH: &str = include_str!("scripts/kernel.fish");
 const BASH_PROMPT: &str = include_str!("scripts/prompt.bash");
+const FISH_PROMPT: &str = include_str!("scripts/prompt.fish");
 
 /// How the shell names the two inherited pipe ends of the channel: what
 /// `console_pty::InheritedPipe::child_name` returns for each.
@@ -135,6 +145,11 @@ const BASH_MARKERS: PromptMarkers =
 const POWERSHELL_MARKERS: PromptMarkers =
     PromptMarkers { execute: false, nonce: true, continuation: Some(">> ") };
 
+/// fish's markers (`prompt.fish`): status, nonce, and `C` at `fish_preexec`; fish takes
+/// multi-line text as one bracketed paste.
+const FISH_MARKERS: PromptMarkers =
+    PromptMarkers { execute: true, nonce: true, continuation: None };
+
 /// How to start one shell with its integration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapPlan {
@@ -162,6 +177,7 @@ fn prompt_markers(shell: ShellKind, windows: bool) -> Option<PromptMarkers> {
         ShellKind::Pwsh | ShellKind::WindowsPowerShell => Some(POWERSHELL_MARKERS),
         ShellKind::Cmd => Some(CMD_MARKERS),
         ShellKind::Bash if windows => Some(BASH_MARKERS),
+        ShellKind::Fish if !windows => Some(FISH_MARKERS),
         ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => None,
     }
 }
@@ -294,7 +310,12 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
         }
         ShellKind::Fish => {
             let login = posix_login_args(&request.spec.args)?;
-            let data = dir.join("fish-data").display().to_string();
+            let (data_dir, file, contents) = if level == KernelLevel::Full {
+                ("fish-data", "console-kernel.fish", FISH)
+            } else {
+                ("fish-prompt-data", "console-prompt.fish", FISH_PROMPT)
+            };
+            let data = dir.join(data_dir).display().to_string();
             let existing = match env.iter().position(|(name, _)| name == "XDG_DATA_DIRS") {
                 Some(at) => {
                     let (_, value) = env.remove(at);
@@ -306,8 +327,8 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
             };
             env.push(("XDG_DATA_DIRS".into(), format!("{data}:{existing}")));
             files.push(PlanFile {
-                relative_path: "fish-data/fish/vendor_conf.d/console-kernel.fish".into(),
-                contents: FISH.into(),
+                relative_path: format!("{data_dir}/fish/vendor_conf.d/{file}"),
+                contents: contents.into(),
             });
             let mut args = vec!["-i".to_owned()];
             if login {
@@ -364,7 +385,9 @@ fn cmd_user_args(args: &[String]) -> Result<Vec<String>, KernelError> {
 #[must_use]
 pub fn integration_version() -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for script in [POWERSHELL, BASH, ZSH_ENV, ZSH_PROFILE, ZSH_RC, ZSH_LOGIN, FISH, BASH_PROMPT] {
+    for script in
+        [POWERSHELL, BASH, ZSH_ENV, ZSH_PROFILE, ZSH_RC, ZSH_LOGIN, FISH, BASH_PROMPT, FISH_PROMPT]
+    {
         // A zero byte after each script keeps the boundaries between them in the digest.
         for byte in script.bytes().chain([0]) {
             hash ^= u64::from(byte);
@@ -729,13 +752,43 @@ mod tests {
             windows: true,
         };
         assert!(matches!(plan(&request), Err(KernelError::NoChannel)));
-        // POSIX shells on a POSIX host: Full, with no Prompt level of their own.
+        // bash and zsh on a POSIX host: Full, with no Prompt level of their own.
         let bash = plan_for(&spec("/bin/bash", &[]), &[], false).expect("plan");
         assert_eq!((bash.level, bash.prompt), (KernelLevel::Full, None));
         assert!(matches!(
-            plan_for(&at(KernelLevel::Prompt, spec("/usr/bin/fish", &[])), &[], false),
+            plan_for(&at(KernelLevel::Prompt, spec("/usr/bin/zsh", &[])), &[], false),
             Err(KernelError::UnsupportedShell)
         ));
+    }
+
+    /// fish: Prompt level from `prompt.fish` in a data directory of its own, so that a
+    /// Full-level fish of the same build, whose kernel lives in the same integration directory,
+    /// never loads it (fish loads every file of a `vendor_conf.d`); no channel, not even an
+    /// inherited one. The Full-level kernel is planned only for a launch that asks for it.
+    #[test]
+    fn fish_runs_at_prompt_level_from_a_data_directory_of_its_own() {
+        let base = vec![
+            ("CONSOLE_KERNEL_CHANNEL".to_owned(), "1,2".to_owned()),
+            ("XDG_DATA_DIRS".to_owned(), "/usr/share".to_owned()),
+        ];
+        let prompt =
+            plan_for(&at(KernelLevel::Prompt, spec("/usr/bin/fish", &["-l"])), &base, false)
+                .expect("plan");
+        assert_eq!((prompt.level, prompt.prompt), (KernelLevel::Prompt, Some(FISH_MARKERS)));
+        assert_eq!(prompt.args, ["-i", "-l"]);
+        assert_eq!(value(&prompt, CHANNEL_VARIABLE), None);
+        let dirs = value(&prompt, "XDG_DATA_DIRS").expect("set");
+        assert!(dirs.ends_with("fish-prompt-data:/usr/share"), "{dirs}");
+        assert_eq!(value(&prompt, "CONSOLE_KERNEL_XDG_DATA_DIRS"), Some("/usr/share"));
+        assert_eq!(
+            prompt.files.iter().map(|f| f.relative_path.as_str()).collect::<Vec<_>>(),
+            ["fish-prompt-data/fish/vendor_conf.d/console-prompt.fish"]
+        );
+        assert_eq!(prompt.files[0].contents, FISH_PROMPT);
+        let full = plan_for(&spec("/usr/bin/fish", &[]), &base, false).expect("plan");
+        assert_eq!((full.level, full.prompt), (KernelLevel::Full, Some(FISH_MARKERS)));
+        assert_eq!(full.files[0].relative_path, "fish-data/fish/vendor_conf.d/console-kernel.fish");
+        assert_eq!(value(&full, CHANNEL_VARIABLE), Some("612,616"));
     }
 
     #[test]
@@ -877,6 +930,7 @@ mod tests {
             ("zlogin", ZSH_LOGIN),
             ("kernel.fish", FISH),
             ("prompt.bash", BASH_PROMPT),
+            ("prompt.fish", FISH_PROMPT),
         ] {
             assert!(script.is_ascii(), "{name}");
             assert!(!script.contains('\r'), "{name}");

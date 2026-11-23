@@ -21,8 +21,8 @@ this PC's; rows and sections marked "pending" there are answered in the Linux se
 | Windows PowerShell 5.1.19041 (PSReadLine 2.0.0) | **Full** | same text | same as PowerShell 7 | p50 0.73–0.97 ms, p95 0.85–1.21 ms (three runs, round 2) |
 | Git Bash 5.2.15 (MSYS2) | **Prompt** | none: MSYS2 cannot open the channel (below) | Full-level suite skipped; `kernel.bash` exercised through a test-only relay: 26 of 27 pass (below) | p50 21.8 ms, p95 23.0 ms through the test relay (two extra MSYS2 pipe crossings; not representative of bash) |
 | bash 5.2.21, Linux arm64 (EC2) | **Full** | `--rcfile` loop in `PROMPT_COMMAND` | see "Linux round results" | p50 1.74 ms, p95 1.91 ms |
-| zsh 5.9, Linux arm64 (EC2) | **Full** | `ZDOTDIR` chain + `zle-line-init`; output marker | see "Linux round results" | p50 0.28 ms, p95 0.33 ms |
-| fish 3.7.0, Linux arm64 (EC2) | **not adopted** (Prompt level until the descriptor gap closes) | `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker | see "Linux round results" | p50 2.6 ms, p95 2.8 ms |
+| zsh 5.9, Linux arm64 (EC2) | **Full**, completion through compsys (M3-05) | `ZDOTDIR` chain + `zle-line-init`; output marker | see "Linux round results", "M3-05" | p50 0.28 ms, p95 0.33 ms |
+| fish 3.7.0, Linux arm64 (EC2) | **Prompt** (M3-05): the Full kernel is not adopted, its gap cannot be closed with fish 3.7 | Full: `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker. Prompt: `prompt.fish` | see "Linux round results", "M3-05" | Full kernel: p50 2.6 ms, p95 2.8 ms; Prompt level end to end: `bench.md` |
 | PowerShell 7.6.9, Linux arm64 (EC2) | **Full**, with the profile-program gap | same text as Windows; channel reopened close-on-exec | see "Linux round results" | p50 0.57 ms, p95 3.7 ms |
 | PowerShell 7 and 5.1, Windows Server 2025 (EC2, in-box ConPTY) | Full; the in-box ConPTY cannot place the output | same | 21 of 66 fail, all on output placement | p50 0.52 ms / 1.2 ms |
 | cmd.exe | Prompt (by spec; out of scope) | — | — | — |
@@ -1115,3 +1115,93 @@ with Prompt level to continue at gets the hello timeout also without a fallback 
   run is live (only its finished output drops it).
 * A Raw-level session that fell back from Prompt level keeps the shell's prompt markers; they
   are removed from its output and make no boundary.
+
+## M3-05: zsh's completion, fish's channel, fish at Prompt level
+
+### zsh: `complete` through compsys
+
+The gap of round 3 (item 11) is closed: the zsh kernel announces `complete` and answers it with
+zsh's own completion system, inside ZLE, without a second pseudoterminal (`zshrc.zsh`,
+`__ck_complete`). Between runs the kernel sits in its `zle-line-init` widget, from which it can
+call widgets: it puts the text into `BUFFER` (cursor at the end of the text before it), calls a
+completion widget of its own (`zle -C __ck_complete_widget complete-word __ck_completer`), and
+empties the buffer again. `__ck_completer` runs `_main_complete` with `compadd` replaced by a
+function that asks the builtin for the matches a call would add (`compadd -O`), records each as
+zsh would insert it in place of the current word (`$IPREFIX`, the `-i`, `-P` and `-p` prefixes,
+the match quoted with `${(q)…}` unless `-Q`), and then adds them as usual, so that compsys sees
+matches (no fallback completers, no "no matches" message). Then `compstate[insert]` and
+`compstate[list]` are emptied: nothing is inserted, listed, or drawn, and `nobeep nolistbeep`
+keep the bell silent. What each item replaces is the current word up to the cursor
+(`$IPREFIX$PREFIX`). A shell whose startup files did not run `compinit` gets it at the first
+request (`compinit -D -i`: no dump file, insecure directories left out silently, never a
+question). Completion functions run with the channel closed to their programs (the kernel's
+descriptors are close-on-exec, as before).
+
+Evidence (Linux arm64): run `20261123-031845-1766` (`nextest run -p console-kernel`, 246/246):
+`ech` → `echo` in three requests (35, 17, 17 ms; the first loads compsys), a file name with a
+space → `ck-file\ one.txt`, a completion defined by a run (`compdef`) → `ck-alpha ck-beta`,
+nothing visible between the runs around the requests; run `20261123-032912-bb7c` with the
+builder's tools (`CK_REMOTE_BUILDER=1`): with oh-my-zsh (its own `compinit`, the git plugin)
+`ech` in 28 ms and `git chec` → `checkout checkout-index check-attr check-ignore check-mailmap
+check-ref-format` in 33 ms (`replaced` = `chec`).
+
+Known differences: matches that compsys adds with a suffix (`-S`, a directory's `/`) come without
+it; a word in quotes (`'my fi`) is completed without its opening quote in `replaced`.
+
+### fish: the channel and `begin … end N<&- M>&-`
+
+Round 5 left fish at "not adopted" with one way to try: wrap each run in a block that closes the
+inherited descriptors for everything the block starts. Measured on EC2 (run
+`20261123-031845-1766`, `fishprobe::fish_channel_and_block_redirections`, fish 3.7.0): the probe
+(`probe.rs`) reports `absent` or `live` for both descriptors; each run's text was wrapped as the
+kernel would wrap it.
+
+| Where the program starts | Both descriptors |
+|---|---|
+| a run, unwrapped (today's kernel) | live |
+| a run's command in the block | absent |
+| a function the run calls, a pipeline, a background job (`&`), `eval`, `fish -c` | absent |
+| a **command substitution** in the run (`echo (prog)`) | **live** |
+| a command substitution with its own `N<&- M>&-` | absent |
+| an `--on-variable` handler the run triggers (`set -g v 1` in the block) | **live** |
+| `fish_preexec`, `fish_postexec`, `fish_prompt` handlers | **live** |
+| `fish_command_not_found` (an unknown command in the block) | **live** |
+| a completion's `-a '(…)'` during `complete -C` | **live** |
+
+fish runs command substitutions and event handlers with an I/O chain of their own, not the
+block's, so the block's redirections do not reach them. fish 3.7 has no other means: no
+close-on-exec, no `exec` with only redirections, and the descriptors must stay open in fish for
+the kernel's own reads. **The gap cannot be closed with fish 3.7**: programs started by runs (a
+command substitution is one) and by the handlers fish calls around a run keep reaching the
+channel, which the K-0 principle forbids. fish's Full-level kernel stays not adopted, with its
+tests; `plan` still gives it to a launch that asks for Full level, which no profile does. §13.6
+keeps fish's row.
+
+### fish at Prompt level
+
+Spec §4.2 runs a shell that fails Spike K at Prompt level. `prompt.fish` (a `vendor_conf.d` file
+in a data directory of its own, `fish-prompt-data`, so that a Full-level fish of the same build
+never loads it) marks fish's prompts the way `prompt.bash` marks Git Bash's: `A;STATUS;DISCARDED;
+NONCE` and the directory as OSC 7 before the user's prompt, `B;NONCE` after it, `C;NONCE` at
+`fish_preexec`. The nonce is 128 bits from `/dev/urandom`, in a global variable that is never
+exported; type-ahead is dropped and counted with GNU `dd`, as in the Full kernel; the right and
+mode prompts are emptied (fish draws them after `B`). Evidence: run `20261123-033757-2d14`,
+`prompt::fish_marks_its_prompt`: first prompt in 381 ms, `A`/`B` with one nonce, the user's
+prompt between them, no right prompt after `B`, `C` once per accepted two-line paste, status 0,
+1 and 3, the nonce in no program's environment, a run's own `fish_prompt` wrapped at the next
+prompt.
+
+**The prompt fish draws is the markers alone.** After a visible prompt fish moves its cursor
+back over the line: `ESC [K`, `CR`, `ESC [11C` follow `B` (the same run's evidence, a prompt 11
+columns wide). The session host's Prompt-level engine takes the `CR` for text shown after the
+prompt, so fish's first prompt (which must settle before the host trusts the nonce) was
+cancelled and no prompt ever counted: no `kernel_hello` (the end-to-end M-05 of fish timed out
+waiting for the kernel to be idle, same run). Console's editor shows no prompt of fish's anyway,
+so `prompt.fish` now draws only the markers: the user's `fish_prompt` still runs (a theme's
+state, a hook), its output discarded. Then fish writes nothing after `B` (run
+`20261123-040244-d118`: `fish_carriage_returns_after_the_first_prompt 0`; Ctrl-C ends a run with
+130 in 4 ms; 20 bytes of type-ahead dropped and counted), and the host takes the first prompt:
+`kernel_hello` at Prompt level and a run through the real host (same run). `level_of` runs fish
+on POSIX hosts at Prompt level; `console-host::prompt`
+`fish_runs_at_prompt_level_through_the_host` checks runs, statuses, `cd`, two lines and `exit`
+through the host, and the end-to-end M-05 measures it (`bench.md`).

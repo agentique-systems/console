@@ -30,13 +30,15 @@ Optimised (`cargo bench` profile, never `--release`).
 | `M-04.host.{console_share,input_to_pty_written,pty_read_to_screen}` | Console's share of a keystroke through a session host (Spike H method), ns |
 | `M-05.pwsh`, `M-05.bash` (Linux only) | submit to running (Spike K method), ns |
 | `vt.throughput.{plain,sgr,tui}` | emulator throughput through the adapter, MiB/s |
-| `M-05.e2e.{pwsh,winps,gitbash}` (Windows only) | submit to running end to end: `submit_command` → the delta that starts the run, through a real daemon and session host; trivial command, program time excluded; PowerShell 7, Windows PowerShell 5.1, Git Bash (Prompt level), ns |
+| `M-05.e2e.{pwsh,winps,gitbash}` (Windows), `M-05.e2e.{bash,zsh,fish,pwsh}` (Linux) | submit to running end to end: `submit_command` → the delta that starts the run, through a real daemon and session host; trivial command, program time excluded; PowerShell 7, Windows PowerShell 5.1, Git Bash (Prompt level); bash, zsh, fish (Prompt level, measured once its profile runs at that level), PowerShell 7, ns |
 
 The end-to-end M-05 is the test target `benchmarks/tests/m05e2e.rs`, not a `cargo bench` target:
 session hosts start detached from the daemon's job (spec §6.3), which `cargo bench`'s job object
-forbids on Windows. `cargo xtask bench` therefore runs a second remote command on the Windows
-reference builder (`remote run --direct-nextest ... --cargo-profile bench --no-capture -E
-'binary(m05e2e)'`), whose driver arguments travel in `CONSOLE_BENCH_ARGS` (`;`-separated); its
+forbids on Windows. `cargo xtask bench` therefore runs a second remote command on the reference
+builder of the platform, Windows and Linux alike (`remote run --direct-nextest ...
+--cargo-profile bench --no-capture -E 'binary(m05e2e)'`), whose driver arguments travel in
+`CONSOLE_BENCH_ARGS` (`;`-separated); a shell the machine does not have at the level expected
+prints `SKIP`; its
 results and baselines join those of the `cargo bench` command. The test installs the pinned
 ConPTY pair beside the programs, as an installation does (optimised builds load it only from
 there). Each sample waits for the kernel to be idle and then 250 ms more, because a PowerShell
@@ -510,6 +512,43 @@ Machine: Windows Server 2025 (10.0.26100), Intel Xeon Platinum 8375C, 8 logical 
 the `bench` profile. The kernel-level `M-05.pwsh` (above, 0.6 ms) is the part inside the shell;
 the rest is the client's request, the daemon's store thread and kernel manager, the host hop, and
 the delta back.
+
+## M-05 end to end (Linux, c7g.4xlarge, optimised build)
+
+Measured on the reference builder (M3-05: bash, zsh and PowerShell 7 in run 20261123-041757-6287 at 4484b8d, fish in run 20261123-043808-6daf at 1be9e59, `remote run --exclusive
+--instance-type c7g.4xlarge --direct-nextest ... -E 'binary(m05e2e)'`, the command `xtask bench
+--os linux-arm64` now runs as its second command), with `--save-baseline quiet` so that the
+driver stores instead of judging. **No baseline is committed**: as for Windows, the e2e baselines
+must come from the same commit as the others, from one `cargo xtask bench --os linux-arm64
+--save-baseline`. The shells are the image's: bash 5.2.21, zsh 5.9, fish 3.7.0 (Prompt level,
+`prompt.fish`), PowerShell 7.6.9; each started from its detected profile (`first_run::profile_of`)
+with the image user's own (empty) configuration.
+
+| Metric | p50 | p95 | Target | n |
+|---|---:|---:|---:|---:|
+| M-05.e2e.bash | 5.70 ms | 8.01 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.zsh | 4.30 ms | 7.33 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.pwsh (PowerShell 7) | 4.23 ms | 7.35 ms | p95 ≤ 15 ms | 3 × 40 |
+| M-05.e2e.fish (Prompt level) | 4.03 ms | 4.23 ms | p95 ≤ 15 ms | 3 × 40 |
+
+Each row is the repeat the driver selects (the median of three by p95). The three repeats' p95
+lay within 7.9–8.7 ms (bash), 7.0–7.5 ms (zsh), 6.7–7.7 ms (PowerShell 7), and 4.2–5.1 ms (fish).
+
+Machine: Ubuntu 24.04, Graviton3 (c7g.4xlarge), 16 vCPUs, 32 GiB; the `bench` profile. The
+kernel-level `M-05.bash` (above, about 1.7 ms) is the part inside the shell; fish at Prompt level
+has no kernel channel: its run starts when the host has typed the text at a prompt that has been
+quiet for 150 ms (`engine_prompt::PROMPT_QUIET`), which the sample's wait for an idle kernel and
+250 ms more covers.
+
+Not part of M-05, but what the scenario's own time is made of: a fish run at Prompt level takes
+about a second from submit to an idle kernel (debug build, run 20261123-042933-a11e: 73 samples
+in 92 s, each started within 5 ms), where bash's takes about 12 ms (its 130 samples took 34 s,
+250 ms of each the pause after it). So a Prompt-level shell's
+130 samples outlast nextest's default 120 s, and `xtask bench` runs the scenarios in the `ci`
+profile (180 s). The scenario prints both medians: for fish on the reference builder 1.013 s to
+the run's end and 1.013 s to an idle kernel, the same every time, a timer's worth; why the end of
+a fish run comes that late is open (the session host's Prompt-level engine or the daemon; the host
+test `fish_runs_at_prompt_level_through_the_host` runs five commands in about a second).
 
 ## M-02 and M-03 on an EC2 desktop (indicative)
 

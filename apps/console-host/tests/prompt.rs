@@ -54,9 +54,123 @@ tests!(
 );
 
 fn main() {
-    common::main(TESTS, |_| None);
+    let mut tests = TESTS.to_vec();
+    tests.push((
+        "fish_runs_at_prompt_level_through_the_host",
+        fish_runs_at_prompt_level_through_the_host,
+    ));
+    common::main(&tests, |_| None);
 }
 
+/// fish from its Prompt-level plan through the real host (spec §4.2, K.md "M3-05"): the first
+/// prompt counts (`kernel_hello` at Prompt level with the directory), runs are typed at the
+/// prompt and end at the next one with exactly their output (no prompt, no echo of the typed
+/// line), the status of `$status` (0, 1, a program's 3), `cd` reported, two lines as one paste,
+/// and `exit` ends the session. The prompt fish draws is the markers alone: a visible prompt
+/// makes fish move its cursor back over the line after the input marker (a carriage return),
+/// which the host would take for text after the prompt. POSIX, where fish is installed; else
+/// `SKIP`.
+fn fish_runs_at_prompt_level_through_the_host() {
+    if std::env::consts::OS == "windows" {
+        println!("SKIP: fish runs at Prompt level on POSIX hosts");
+        return;
+    }
+    let Some(fish) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("fish"))
+        .find(|path| path.is_file())
+    else {
+        println!("SKIP: fish is not installed on this machine");
+        return;
+    };
+    let dir = private_dir();
+    let home = dir.path().join("home");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(home.join(".config/fish/functions")).expect("home");
+    std::fs::create_dir_all(work.join("ck-cd-target")).expect("work directory");
+    std::fs::write(home.join(".config/fish/config.fish"), "echo ck-startup-output\n")
+        .expect("config");
+    std::fs::write(
+        home.join(".config/fish/functions/fish_prompt.fish"),
+        "function fish_prompt\n    echo -n 'ck-prompt> '\nend\n",
+    )
+    .expect("prompt");
+    let channel = unique_channel("fish");
+    let kernel_session = KernelSessionId::new();
+    let more: Vec<OsString> = vec![
+        "--integration-dir".into(),
+        dir.path().join("integration").into_os_string(),
+        "--hello-timeout-ms".into(),
+        "10000".into(),
+    ];
+    let log = dir.path().join("host.log");
+    let _host =
+        start_host_child_with(&dir.path().join("hosts"), &channel, kernel_session, &log, &more);
+    let home_text = home.display().to_string();
+    let launch = LaunchSpec {
+        env: ExecEnv::Host,
+        program: fish.display().to_string(),
+        args: Vec::new(),
+        cwd: Some(EnvPath::Host(work.clone())),
+        env_overrides: vec![
+            ("HOME".into(), home_text.clone()),
+            ("XDG_CONFIG_HOME".into(), format!("{home_text}/.config")),
+            ("XDG_DATA_HOME".into(), format!("{home_text}/.local/share")),
+        ],
+        level: KernelLevel::Prompt,
+    };
+    let host_log = || std::fs::read_to_string(&log).unwrap_or_default();
+    runtime().block_on(async {
+        let identity = common::identity(&channel);
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new())
+            .await
+            .expect("the daemon connects");
+        daemon.launch_level(launch).await.expect("launch");
+        if let Err(error) = daemon.until(SLOW, |daemon| daemon.hello.is_some()).await {
+            panic!("no kernel_hello: {error:#}\nhost log:\n{}", host_log());
+        }
+        assert_eq!(daemon.hello, Some(KernelLevel::Prompt), "host log:\n{}", host_log());
+        let startup = daemon.stream(OutputStream::Startup);
+        assert!(startup.iter().any(|l| l.contains("ck-startup-output")), "{startup:?}");
+        let one = fish_run(&mut daemon, "echo ck-one", &log).await;
+        assert_eq!(status(&daemon, one), RunStatus::Succeeded);
+        assert_eq!(lines(&daemon, one), ["ck-one"]);
+        let failed = fish_run(&mut daemon, "false", &log).await;
+        assert_eq!(status(&daemon, failed), RunStatus::Failed(1));
+        let three = fish_run(&mut daemon, "sh -c 'exit 3'", &log).await;
+        assert_eq!(status(&daemon, three), RunStatus::Failed(3));
+        let cd = fish_run(&mut daemon, "cd ck-cd-target", &log).await;
+        let cwd = directory(&daemon, cd).expect("a directory");
+        assert!(cwd.ends_with("ck-cd-target"), "{}", cwd.display());
+        let two = fish_run(&mut daemon, "echo ck-a\necho ck-b", &log).await;
+        assert_eq!(lines(&daemon, two), ["ck-a", "ck-b"]);
+        assert_eq!(status(&daemon, two), RunStatus::Succeeded);
+        for line in everywhere(&daemon) {
+            assert!(
+                !line.contains("echo ck-one") && !line.contains("ck-prompt>"),
+                "no echo and no prompt: {line:?}"
+            );
+        }
+        let exit = RunId::new();
+        daemon.submit(exit, "exit 7").await.expect("submit");
+        if let Err(error) = daemon.until(SLOW, |daemon| daemon.exit.is_some()).await {
+            panic!("fish did not exit: {error:#}\nhost log:\n{}", host_log());
+        }
+        assert_eq!(daemon.exit, Some(KernelExit::Code(7)));
+    });
+}
+
+/// Submits `text` and waits for the run's end, failing with the host's log (`log`).
+async fn fish_run(daemon: &mut Daemon, text: &str, log: &Path) -> RunId {
+    let run = RunId::new();
+    daemon.submit(run, text).await.expect("submit");
+    if let Err(error) =
+        daemon.until(SLOW, |d| d.runs.get(&run).is_some_and(|r| r.finished.is_some())).await
+    {
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        panic!("the run {text:?} did not finish: {error:#}\nhost log:\n{log}");
+    }
+    run
+}
 /// Bound for a shell to start and for anything that waits for one.
 const SLOW: Duration = Duration::from_secs(100);
 

@@ -165,30 +165,37 @@ pub(crate) fn script_shell(shell: &Path) -> PathBuf {
     if known { shell.to_path_buf() } else { PathBuf::from(FALLBACK_SHELL) }
 }
 
-/// Captures the login environment of `shell` within `timeout`.
+/// Captures the login environment of `shell` within `timeout`. The shell starts with `base`
+/// as its whole environment, or with this process's when `None`.
 pub(crate) fn login_environment(
     shell: &Path,
     timeout: Duration,
+    base: Option<&EnvBlock>,
 ) -> Result<Vec<(OsString, OsString)>, EnvError> {
     let markers = Markers::new();
     let program = script_shell(shell);
     let arguments: [OsString; 3] = ["-l".into(), "-c".into(), markers.script().into()];
-    let mut vars = run(&program, &arguments, &markers, timeout)?;
+    let mut vars = run(&program, &arguments, &markers, timeout, base)?;
     vars.retain(|(name, _)| !SHELL_ARTIFACTS.iter().any(|artifact| name == artifact));
     Ok(vars)
 }
 
-/// Runs `program arguments…`, reads its standard output up to the end marker, and parses the
-/// environment between the markers. The process (on POSIX: its whole process group) is killed
-/// and reaped before this returns, whatever the outcome.
+/// Runs `program arguments…` (with `env` as its whole environment, or this process's), reads
+/// its standard output up to the end marker, and parses the environment between the markers.
+/// The process (on POSIX: its whole process group) is killed and reaped before this returns,
+/// whatever the outcome.
 pub(crate) fn run(
     program: &Path,
     arguments: &[OsString],
     markers: &Markers,
     timeout: Duration,
+    env: Option<&EnvBlock>,
 ) -> Result<Vec<(OsString, OsString)>, EnvError> {
     let mut command = Command::new(program);
     command.args(arguments).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(env) = env {
+        command.env_clear().envs(env.iter());
+    }
     own_process_group(&mut command);
     let spawn_error = |source| EnvError::ShellSpawn { shell: program.to_path_buf(), source };
     let mut child = command.spawn().map_err(spawn_error)?;
@@ -442,8 +449,8 @@ mod tests {
     #[test]
     fn a_shell_that_cannot_be_started_is_reported() {
         let missing = Path::new("no-such-dir-for-procenv").join("sh");
-        let error =
-            run(&missing, &[], &Markers::new(), Duration::from_secs(5)).expect_err("spawn fails");
+        let error = run(&missing, &[], &Markers::new(), Duration::from_secs(5), None)
+            .expect_err("spawn fails");
         assert!(matches!(error, EnvError::ShellSpawn { .. }), "{error}");
     }
 
@@ -480,7 +487,8 @@ mod tests {
             markers.script()
         );
         let arguments: [OsString; 2] = ["-c".into(), script.into()];
-        let vars = run(&shell, &arguments, &markers, Duration::from_secs(60)).expect("capture");
+        let vars =
+            run(&shell, &arguments, &markers, Duration::from_secs(60), None).expect("capture");
         let get = |name: &str| {
             vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.to_string_lossy().into_owned())
         };
@@ -490,10 +498,34 @@ mod tests {
         assert!(vars.iter().all(|(name, _)| !name.is_empty()));
     }
 
+    /// Linux's order (spec §6.7): the login shell starts from the session and user-manager
+    /// environment it is given, not from this process's.
+    #[test]
+    fn a_capture_starts_from_the_environment_it_is_given() {
+        if !cfg!(unix) {
+            eprintln!("SKIP: the base environment of a capture is a POSIX matter");
+            return;
+        }
+        let Some(shell) = test_shell() else { return };
+        let mut base = EnvBlock::new(NameCase::NATIVE);
+        base.set("PATH", "/usr/bin:/bin");
+        base.set("CONSOLE_CAPTURE_BASE", "from the user manager");
+        let markers = Markers::new();
+        let arguments: [OsString; 2] = ["-c".into(), markers.script().into()];
+        let vars = run(&shell, &arguments, &markers, Duration::from_secs(60), Some(&base))
+            .expect("capture");
+        let get = |name: &str| {
+            vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("CONSOLE_CAPTURE_BASE").as_deref(), Some("from the user manager"));
+        assert_eq!(get("PATH").as_deref(), Some("/usr/bin:/bin"));
+        assert_eq!(get("CARGO"), None, "nothing of this process's environment");
+    }
+
     #[test]
     fn login_capture_runs_the_profile_and_drops_shell_artifacts() {
         let Some(shell) = test_shell() else { return };
-        let vars = login_environment(&shell, Duration::from_secs(120)).expect("capture");
+        let vars = login_environment(&shell, Duration::from_secs(120), None).expect("capture");
         let has = |name: &str| vars.iter().any(|(n, _)| n == name);
         assert!(has("PATH"));
         for artifact in SHELL_ARTIFACTS {
@@ -510,7 +542,7 @@ mod tests {
         let arguments: [OsString; 2] = ["-c".into(), script.into()];
         let timeout = Duration::from_millis(500);
         let started = Instant::now();
-        let error = run(&shell, &arguments, &Markers::new(), timeout).expect_err("timeout");
+        let error = run(&shell, &arguments, &Markers::new(), timeout, None).expect_err("timeout");
         let elapsed = started.elapsed();
         assert!(
             matches!(&error, EnvError::Timeout { timeout: reported, .. } if *reported == timeout),
@@ -527,14 +559,16 @@ mod tests {
         let Some(shell) = test_shell() else { return };
         let markers = Markers::new();
         let quiet: [OsString; 2] = ["-c".into(), "echo nothing useful".into()];
-        let error = run(&shell, &quiet, &markers, Duration::from_secs(60)).expect_err("no marker");
+        let error =
+            run(&shell, &quiet, &markers, Duration::from_secs(60), None).expect_err("no marker");
         assert!(matches!(error, EnvError::MissingMarker(_)), "{error}");
 
         let Markers { prefix, unique } = &markers;
         let empty =
             format!("printf '%s%s%s%s' '{prefix}' '{unique}_BEGIN__' '{prefix}' '{unique}_END__'");
         let empty: [OsString; 2] = ["-c".into(), empty.into()];
-        let error = run(&shell, &empty, &markers, Duration::from_secs(60)).expect_err("empty");
+        let error =
+            run(&shell, &empty, &markers, Duration::from_secs(60), None).expect_err("empty");
         assert!(matches!(error, EnvError::EmptyCapture { .. }), "{error}");
     }
 }

@@ -1,17 +1,128 @@
-//! Evidence for the fish kernel: how can code running in a `fish_prompt` event handler make
-//! fish's line reader execute a given command line? (The kernel's handler must hand each Run's
-//! text to the reader, so that fish runs it as a typed line, at the top level.) Each strategy
-//! runs in a fish session of its own, without the kernel; the test prints whether the command
-//! ran and what the terminal showed. It asserts nothing: it measures (spec §19.2 Spike K).
-//! Runs where fish is installed (Linux builders); prints `SKIP` elsewhere.
+//! Evidence for the fish kernel (spec §19.2 Spike K). Both tests assert nothing: they measure.
+//! They run where fish is installed (Linux builders) and print `SKIP` elsewhere.
+//!
+//! * How can code running in a `fish_prompt` event handler make fish's line reader execute a
+//!   given command line? (The kernel's handler must hand each Run's text to the reader, so that
+//!   fish runs it as a typed line, at the top level.) Each strategy runs in a fish session of
+//!   its own, without the kernel; the test prints whether the command ran and what the terminal
+//!   showed.
+//! * Which programs that fish starts reach the kernel channel when a run's text is wrapped in
+//!   `begin … end N<&- M>&-` (K.md, "fish and the channel"): the probe (`probe.rs`) started
+//!   directly, from a command substitution, a function, a pipeline, a background job, `eval`,
+//!   a nested fish, and from the event handlers and the command-not-found handler that fish
+//!   itself calls around a run.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use console_kernel::{HostMessage, ShellKind};
 use console_pty::{Pty, PtySize, SpawnSpec};
 
-use crate::harness::{backend, visible, windows};
+use crate::harness::{Kernel, Options, Shell, backend, visible, windows};
+
+/// Every probe of [`fish_channel_and_block_redirections`] reports with this label prefix.
+const PROBE_LABELS: &[&str] = &[
+    "unwrapped",
+    "direct",
+    "cmdsub",
+    "cmdsub-closed",
+    "function",
+    "pipeline",
+    "background",
+    "eval",
+    "subfish",
+    "onvar",
+    "preexec",
+    "postexec",
+    "prompt",
+    "cnf",
+    "completion",
+];
+
+#[test]
+fn fish_channel_and_block_redirections() {
+    if windows() {
+        eprintln!("SKIP: fish runs on POSIX");
+        return;
+    }
+    let Some(shell) = Shell::find(ShellKind::Fish) else { return };
+    let Some(backend) = backend() else { return };
+    let exe = std::env::current_exe().expect("this test binary").display().to_string();
+    let args = "--exact probe::channel_probe --nocapture --test-threads 1";
+    let probe = |label: &str, names: &str| format!("env CK_PROBE='{label};{names}' '{exe}' {args}");
+    // Handlers fish calls itself; each probes once, when a run has set its flag.
+    let setup = |home: &Path| {
+        let config = home.join(".config/fish");
+        std::fs::create_dir_all(&config).expect("dir");
+        let handler = |name: &str, event: &str, flag: &str, label: &str| {
+            format!(
+                "function {name} {event}\n    if set -q {flag}\n        set -e {flag}\n        \
+                 env CK_PROBE=\"{label};$ck_names\" '{exe}' {args}\n    end\nend\n"
+            )
+        };
+        let mut text = String::new();
+        text.push_str(&handler("ck_pre", "--on-event fish_preexec", "ck_probe_pre", "preexec"));
+        text.push_str(&handler("ck_post", "--on-event fish_postexec", "ck_probe_post", "postexec"));
+        text.push_str(&handler("ck_prompt", "--on-event fish_prompt", "ck_probe_prompt", "prompt"));
+        text.push_str(&format!(
+            "function fish_command_not_found\n    env CK_PROBE=\"cnf;$ck_names\" '{exe}' {args}\nend\n"
+        ));
+        std::fs::write(config.join("config.fish"), text).expect("config");
+    };
+    let mut kernel =
+        Kernel::start(&shell, &backend, &Options { setup: &setup, ..Options::default() });
+    let names = kernel.channel_names.join(",");
+    let from = kernel.channel_names[0].clone();
+    let to = kernel.channel_names[1].clone();
+    let wrap = |text: &str| format!("begin\n{text}\nend {from}<&- {to}>&-");
+    let runs = [
+        format!("set -g ck_names {names}"),
+        probe("unwrapped", &names),
+        wrap(&probe("direct", &names)),
+        wrap(&format!("echo ({})", probe("cmdsub", &names))),
+        wrap(&format!("echo ({})", wrap(&probe("cmdsub-closed", &names)))),
+        format!("function ck_fn; {}; end", probe("function", &names)),
+        wrap("ck_fn"),
+        wrap(&format!("{} | cat", probe("pipeline", &names))),
+        wrap(&format!("{} &\nwait", probe("background", &names))),
+        wrap(&format!("eval \"{}\"", probe("eval", &names))),
+        wrap(&format!("fish --no-config -c \"{}\"", probe("subfish", &names))),
+        format!("function ck_onvar --on-variable ck_v; {}; end", probe("onvar", &names)),
+        wrap("set -g ck_v 1"),
+        "set -g ck_probe_pre 1; set -g ck_probe_post 1; set -g ck_probe_prompt 1".to_owned(),
+        wrap("true"),
+        wrap("ck-no-such-command"),
+        // Inside double quotes fish takes `(…)` literally; `complete` evaluates it later.
+        format!(
+            "complete -c ck-pc -f -a \"({} >/dev/tty 2>&1; echo ck-x)\"",
+            probe("completion", &names)
+        ),
+    ];
+    for text in &runs {
+        let run = kernel.run(text);
+        eprintln!("fish run {text:?}: exit {:?}", run.exit);
+    }
+    let (reply, _) = kernel.request(&HostMessage::Complete {
+        req: 3,
+        before: "ck-pc ".into(),
+        after: String::new(),
+    });
+    eprintln!("fish completion reply: {reply:?}");
+    let last = kernel.run("echo ck-probes-done");
+    assert_eq!(last.exit, Some(0));
+    std::thread::sleep(Duration::from_secs(3));
+    let text = visible(&kernel.bytes());
+    for label in PROBE_LABELS {
+        let line = text
+            .lines()
+            .filter_map(|line| line.find(&format!("CKPROBE {label} ")).map(|at| &line[at..]))
+            .next()
+            .unwrap_or("(no report)");
+        eprintln!("fish channel with block redirections: {label}: {line}");
+    }
+}
 
 /// The handler bodies tried. Each makes fish run `echo CKINJ-<name>` once.
 const STRATEGIES: &[(&str, &str)] = &[

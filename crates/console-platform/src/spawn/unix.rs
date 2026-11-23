@@ -6,10 +6,20 @@
 //! provided they are close-on-exec, which is what the standard library opens.
 //!
 //! On Linux with a systemd user manager the process is additionally moved into a transient
-//! scope unit of its own (`systemd-run --user --scope`). A scope, unlike a service, changes
-//! nothing but the control group: the process is still started by us with our environment and
-//! standard I/O, `systemd-run` replaces itself with the program so the process ID is known at
-//! once, and nothing is killed when the main process exits.
+//! scope unit of its own (`systemd-run --user --scope`), outside the unit of whoever started
+//! it: stopping the launcher's unit (the desktop's app scope of the GUI, a terminal's service)
+//! leaves it running. A scope, unlike a transient service, changes nothing but the control
+//! group: the process is still started by us with our environment and standard I/O,
+//! `systemd-run` replaces itself with the program so the process ID is known at once, and
+//! nothing is killed when the main process exits. A service would be started by the user
+//! manager instead, with the manager's environment and the journal as its output, and its
+//! process ID known only by asking the manager.
+//!
+//! Without a user manager (no systemd, no user instance, a session logind does not know), or
+//! when `systemd-run` cannot make the scope (a launcher outside the user manager's control
+//! groups, such as an SSH login), the process leads its own session only, and the log says so
+//! (info). Logging out may then still end it, as it ends a scope when logind's
+//! `KillUserProcesses` is set or the user manager stops (spec §6.9; `docs/platform/linux.md`).
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -88,7 +98,6 @@ mod systemd {
     //! kill it.
 
     use std::ffi::OsString;
-    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
@@ -98,15 +107,21 @@ mod systemd {
     const SCOPE_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Tries the systemd path. `Ok(None)` means "not available or failed before the program
-    /// ran": the caller then uses plain `setsid`.
+    /// ran": the caller then uses plain `setsid`; each such case is logged at info or above.
     pub(super) fn try_spawn(cmd: &DetachedCommand) -> Result<Option<Spawned>, SpawnError> {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-        // The user manager listens on this socket; without it there is nothing to talk to.
-        let has_user_manager = std::env::var_os("XDG_RUNTIME_DIR")
-            .is_some_and(|runtime| Path::new(&runtime).join("systemd/private").exists());
         // `systemd-run` reports a missing program only in the log. Let the plain path report it.
-        if !has_user_manager || !cmd.program.is_file() {
+        if !cmd.program.is_file() {
+            return Ok(None);
+        }
+        // The user manager listens on this socket; without it there is nothing to talk to.
+        if crate::procenv::systemd::user_manager_socket().is_none() {
+            tracing::info!(
+                program = %cmd.program.display(),
+                "no systemd user manager for this user: the process runs in its own session \
+                 only (setsid), without a unit of its own"
+            );
             return Ok(None);
         }
 
@@ -125,7 +140,7 @@ mod systemd {
         let mut child = match command("systemd-run".as_ref(), &args, cmd)?.spawn() {
             Ok(child) => child,
             Err(error) => {
-                tracing::debug!(%error, "systemd-run is not usable; using setsid only");
+                tracing::info!(%error, "systemd-run cannot be started: the process runs in its own session only (setsid)");
                 return Ok(None);
             }
         };
@@ -146,19 +161,21 @@ mod systemd {
                 }
                 // `systemd-run` failed before it reached the program.
                 Ok(Some(status)) => {
-                    tracing::warn!(%status, "systemd-run failed; using setsid only");
+                    tracing::warn!(%status, "systemd-run could not make the scope: the process runs in its own session only (setsid)");
                     return Ok(None);
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "cannot poll systemd-run; using setsid only");
+                    tracing::warn!(%error, "cannot poll systemd-run: the process runs in its own session only (setsid)");
                     let _ = child.kill();
                     let _ = child.wait();
                     return Ok(None);
                 }
             }
             if Instant::now() >= deadline {
-                tracing::warn!("systemd-run did not create the scope in time; using setsid only");
+                tracing::warn!(
+                    "systemd-run did not make the scope in time: the process runs in its own session only (setsid)"
+                );
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(None);

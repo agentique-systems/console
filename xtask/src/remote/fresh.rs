@@ -13,6 +13,11 @@
 //!
 //! Each step logs `== step <name>: exit, seconds, disk, downloaded`; the job logs and the
 //! screenshots of the `dev` step are downloaded to `target/remote/<run>/<job>/`.
+//!
+//! With `--os linux-arm64` (or `linux-x64`) the machine boots Canonical's Ubuntu Server 24.04
+//! image with the builder guard only, and the README's Linux steps run from
+//! `scripts/fresh/linux/` ([`scripts::fresh::linux_job`]): root's first, then the user
+//! `runner`'s (F-047 parity, M3-05).
 
 use std::ffi::OsStr;
 use std::fs;
@@ -32,14 +37,18 @@ use super::{Ctx, Os, ami, clock, run as remote_run, tags};
 /// Arguments for `cargo xtask remote fresh`.
 #[derive(clap::Args, Debug)]
 pub struct Args {
+    /// The fresh machine's OS: Windows Server 2025, or Ubuntu Server 24.04.
+    #[arg(long, value_enum, default_value = "windows")]
+    os: Os,
     /// Work-package ID for the `Purpose` tag (`fresh-<WP>`); default `check`.
     #[arg(long, value_name = "WP")]
     wp: Option<String>,
     /// Run although the checkout has uncommitted changes (only `HEAD` is sent).
     #[arg(long)]
     allow_dirty: bool,
-    /// First step to run (default: the first). The steps: farm, git, build-tools, rustup,
-    /// clone, bootstrap, conpty, vt, build, ci, dev, procenv.
+    /// First step to run (default: the first). The steps on Windows: farm, git, build-tools,
+    /// rustup, clone, bootstrap, conpty, vt, build, ci, dev, procenv; on Linux: farm, packages,
+    /// rustup, clone, bootstrap, vt, build, ci, dev.
     #[arg(long, value_name = "STEP")]
     from: Option<String>,
     /// Last step to run (default: the last).
@@ -54,25 +63,27 @@ pub struct Args {
     instance: Option<String>,
 }
 
-/// Whether `builder` is a machine this command left (`--keep`): running, tagged `fresh-…`,
-/// never shared, and booted from a base image, not from one of the project's own images (so
-/// that no builder of another command, whatever its `Purpose`, is ever used for `--instance`).
-fn resumable(builder: &Builder, project_images: &[ami::Image]) -> bool {
+/// Whether `builder` is a machine this command left (`--keep`) on `os`: running, tagged
+/// `fresh-…`, never shared, and booted from a base image, not from one of the project's own
+/// images (so that no builder of another command, whatever its `Purpose`, is ever used for
+/// `--instance`).
+fn resumable(builder: &Builder, project_images: &[ami::Image], os: Os) -> bool {
     builder.state == "running"
-        && builder.os == Some(Os::Windows)
+        && builder.os == Some(os)
         && !builder.reusable
         && builder.purpose.starts_with("fresh-")
         && !project_images.iter().any(|image| image.id == builder.image)
 }
 
-/// A machine that is continued (`--instance`) takes no SYSTEM step: code of the repository may
-/// already have run as the user there, and prepared folders the installers would use.
-fn check_resume(selected: &[Step], resuming: bool) -> Result<(), String> {
+/// A machine that is continued (`--instance`) takes no SYSTEM (root) step: code of the
+/// repository may already have run as the user there, and prepared folders the installers
+/// would use.
+fn check_resume(os: Os, selected: &[Step], resuming: bool) -> Result<(), String> {
     match selected.iter().find(|s| resuming && s.who == steps::Who::System) {
         Some(step) => Err(format!(
             "step {:?} runs as SYSTEM; a kept machine only continues with the steps of the user              (--from {})",
             step.name,
-            steps::first_user_step()
+            steps::first_user_step(os)
         )),
         None => Ok(()),
     }
@@ -91,10 +102,9 @@ fn committed_file(ctx: &Ctx, path: &str) -> anyhow::Result<Option<String>> {
     Ok(Some(String::from_utf8(output.stdout).with_context(|| format!("{path} is not UTF-8"))?))
 }
 
-/// The latest Windows Server base image.
-fn base_image(ctx: &Ctx) -> anyhow::Result<ami::Image> {
-    let parameter =
-        ctx.aws.json(["ssm", "get-parameter", "--name", Os::Windows.base_image_parameter()])?;
+/// The latest base image of `os` (Windows Server 2025, Ubuntu Server 24.04).
+fn base_image(ctx: &Ctx, os: Os) -> anyhow::Result<ami::Image> {
+    let parameter = ctx.aws.json(["ssm", "get-parameter", "--name", os.base_image_parameter()])?;
     let id = str_at(&parameter, "/Parameter/Value").context("base image parameter")?;
     ami::parse_images(&ctx.aws.json(["ec2", "describe-images", "--image-ids", id])?)
         .into_iter()
@@ -114,9 +124,10 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         eprintln!("warning: uncommitted changes are not sent; the machine gets HEAD only");
     }
-    let selected =
-        steps::select(args.from.as_deref(), args.until.as_deref()).map_err(anyhow::Error::msg)?;
-    check_resume(&selected, args.instance.is_some()).map_err(anyhow::Error::msg)?;
+    let os = args.os;
+    let selected = steps::select(os, args.from.as_deref(), args.until.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    check_resume(os, &selected, args.instance.is_some()).map_err(anyhow::Error::msg)?;
     let phases = steps::phases(&selected).map_err(anyhow::Error::msg)?;
     // Every script is read from the commit that travels, and filled with the pinned downloads.
     let mut jobs: Vec<Vec<(Step, String)>> = Vec::new();
@@ -130,7 +141,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 ),
                 None => None,
             };
-            job.push((*step, step.script(text.as_deref()).map_err(anyhow::Error::msg)?));
+            job.push((*step, step.script(os, text.as_deref()).map_err(anyhow::Error::msg)?));
         }
         jobs.push(job);
     }
@@ -140,7 +151,8 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let dir = ctx.root.join("target").join("remote").join(&run_id);
     fs::create_dir_all(&dir)?;
     println!(
-        "fresh {run_id}: Windows Server base image at {head}: {}",
+        "fresh {run_id}: {} base image at {head}: {}",
+        if os.is_windows() { "Windows Server" } else { "Ubuntu Server" },
         selected.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
     );
     let infra = Infra::lookup(ctx)?;
@@ -155,22 +167,24 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let found = builder::list(ctx, "running")?.into_iter().find(|b| &b.id == id);
             let images = ami::list_images(ctx)?;
             match found {
-                Some(found) if resumable(&found, &images) => (found, false),
+                Some(found) if resumable(&found, &images, os) => (found, false),
                 _ => bail!("{id} is not a running machine of `remote fresh --keep`"),
             }
         }
         None => {
-            let base = base_image(ctx)?;
+            let base = base_image(ctx, os)?;
             println!("fresh {run_id}: from {} ({})", base.id, base.name);
             let launch = Launch {
-                os: Os::Windows,
+                os,
                 gpui: true,
                 image: &base,
                 purpose: &purpose,
                 lifetime_minutes: MAX_LIFETIME_MINUTES,
                 // Never taken by another run, though its user has a desktop.
                 reusable: false,
-                desktop: true,
+                // Windows: the user's desktop session (auto-logon). Linux: the job makes the
+                // `dev` step's X server itself.
+                desktop: os.is_windows(),
                 // The check runs for about an hour and must not be cut short by a spot
                 // interruption (two checks were).
                 spot: false,
@@ -192,7 +206,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             bail!("no lease on {}: {other:?}", machine.id);
         }
     };
-    let outcome = check_on(ctx, &machine, &jobs, &run_id, &dir, requested);
+    let outcome = check_on(ctx, os, &machine, &jobs, &run_id, &dir, requested);
     let failed = outcome.as_ref().map_or(true, |(code, _)| *code != 0);
     if let Err(error) = lease::release(&store, &lease) {
         eprintln!("warning: releasing the lease on {} failed: {error:#}", machine.id);
@@ -236,10 +250,11 @@ fn terminate(ctx: &Ctx, id: &str) {
     }
 }
 
-/// Waits for the machine and its desktop, then runs the jobs in order until one fails; returns
-/// the exit code and the lines of the steps' results.
+/// Waits for the machine (and on Windows its desktop), then runs the jobs in order until one
+/// fails; returns the exit code and the lines of the steps' results.
 fn check_on(
     ctx: &Ctx,
+    os: Os,
     machine: &Builder,
     jobs: &[Vec<(Step, String)>],
     run_id: &str,
@@ -248,11 +263,13 @@ fn check_on(
 ) -> anyhow::Result<(i32, String)> {
     builder::wait_online(ctx, &machine.id, Duration::from_secs(20 * 60))?;
     println!("fresh {run_id}: SSM online {} s after the request", requested.elapsed().as_secs());
-    let waited = builder::wait_desktop(ctx, machine)?;
-    println!(
-        "fresh {run_id}: desktop session of console-runner ready after {} s",
-        waited.as_secs()
-    );
+    if os.is_windows() {
+        let waited = builder::wait_desktop(ctx, machine)?;
+        println!(
+            "fresh {run_id}: desktop session of console-runner ready after {} s",
+            waited.as_secs()
+        );
+    }
     let bucket = ctx.bucket();
     let bundle = format!("bundles/{run_id}.bundle");
     let mut log = fs::File::create(dir.join("log.txt"))?;
@@ -268,14 +285,18 @@ fn check_on(
             bundle: &bundle,
             steps: job_steps,
         };
-        let script = scripts::fresh::job(&job);
+        let script = if os.is_windows() {
+            scripts::fresh::job(&job)
+        } else {
+            scripts::fresh::linux_job(&job)
+        };
         let timeout_secs = u64::from(job.timeout_minutes()) * 60;
         let comment = format!("console remote fresh {job_id}");
         let started = Instant::now();
         let command = builder::send(
             ctx,
             machine,
-            Os::Windows,
+            os,
             &script,
             timeout_secs + scripts::SSM_GRACE_SECS,
             &comment,
@@ -358,19 +379,23 @@ mod tests {
 
     #[test]
     fn only_a_kept_fresh_machine_can_be_continued() {
-        assert!(resumable(&machine(), &[]));
+        assert!(resumable(&machine(), &[], Os::Windows));
         let mut other = machine();
         other.purpose = "M0-23".into();
-        assert!(!resumable(&other, &[]), "another work package's builder");
+        assert!(!resumable(&other, &[], Os::Windows), "another work package's builder");
         let mut shared = machine();
         shared.reusable = true;
-        assert!(!resumable(&shared, &[]), "a builder others may use");
+        assert!(!resumable(&shared, &[], Os::Windows), "a builder others may use");
         let mut linux = machine();
         linux.os = Some(Os::LinuxArm64);
-        assert!(!resumable(&linux, &[]));
+        assert!(!resumable(&linux, &[], Os::Windows));
+        assert!(
+            resumable(&linux, &[], Os::LinuxArm64),
+            "a kept Linux machine, for --os linux-arm64"
+        );
         let mut stopped = machine();
         stopped.state = "stopping".into();
-        assert!(!resumable(&stopped, &[]));
+        assert!(!resumable(&stopped, &[], Os::Windows));
         // A builder booted from one of the project's images is not a fresh machine, whatever
         // its Purpose says.
         let own = ami::Image {
@@ -383,18 +408,22 @@ mod tests {
             root_device: "/dev/sda1".into(),
             snapshots: vec![],
         };
-        assert!(!resumable(&machine(), &[own]));
+        assert!(!resumable(&machine(), &[own], Os::Windows));
     }
 
     #[test]
     fn a_continued_machine_takes_no_system_step() {
-        let all = steps::select(None, None).unwrap();
-        assert!(check_resume(&all, false).is_ok());
-        let error = check_resume(&all, true).unwrap_err();
+        let all = steps::select(Os::Windows, None, None).unwrap();
+        assert!(check_resume(Os::Windows, &all, false).is_ok());
+        let error = check_resume(Os::Windows, &all, true).unwrap_err();
         assert!(error.contains("runs as SYSTEM") && error.contains("--from rustup"), "{error}");
-        let user = steps::select(Some("clone"), None).unwrap();
-        assert!(check_resume(&user, true).is_ok());
-        assert!(check_resume(&steps::select(None, Some("git")).unwrap(), true).is_err());
+        let user = steps::select(Os::Windows, Some("clone"), None).unwrap();
+        assert!(check_resume(Os::Windows, &user, true).is_ok());
+        let git = steps::select(Os::Windows, None, Some("git")).unwrap();
+        assert!(check_resume(Os::Windows, &git, true).is_err());
+        let linux = steps::select(Os::LinuxArm64, None, None).unwrap();
+        let error = check_resume(Os::LinuxArm64, &linux, true).unwrap_err();
+        assert!(error.contains("--from rustup"), "{error}");
     }
 
     #[test]
@@ -405,6 +434,9 @@ mod tests {
         assert!(ok.args.keep && ok.args.instance.is_none());
         assert!(Cli::try_parse_from(["fresh", "--instance", "i-1"]).is_err());
         assert!(Cli::try_parse_from(["fresh", "--instance", "i-1", "--from", "vt"]).is_ok());
+        assert_eq!(ok.args.os, Os::Windows, "Windows by default");
+        let linux = Cli::try_parse_from(["fresh", "--os", "linux-arm64", "--wp", "M3-05"]).unwrap();
+        assert_eq!(linux.args.os, Os::LinuxArm64);
     }
 
     #[test]

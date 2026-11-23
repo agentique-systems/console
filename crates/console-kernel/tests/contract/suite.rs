@@ -237,27 +237,18 @@ pub fn exec_ends_the_session(shell: &Shell, backend: &PtyBackend) {
     assert_channel_ends_with_the_shell(shell, &kernel);
 }
 
-/// Spec §4.8, F-010: completion through the shell's own completion system, within the 150 ms
-/// deadline on an idle kernel (indicative on this machine).
+/// Spec §4.8, F-010: completion through the shell's own completion system (zsh: compsys, which
+/// the kernel initialises at the first request when the startup files did not), within the
+/// 150 ms deadline on an idle kernel (indicative on this machine). Nothing shows on the
+/// terminal between the runs around the requests (spec §4.4 item 2): no listing, no redrawn
+/// line, no bell.
 pub fn completion_through_the_shells_system(shell: &Shell, backend: &PtyBackend) {
     let dialect = Dialect(shell.kind);
     let mut kernel = hermetic(shell, backend);
     let (prefix, full) = dialect.command_prefix();
     let ShellMessage::Hello { capabilities, .. } = kernel.hello.clone() else { unreachable!() };
-    if !capabilities.iter().any(|c| c == "complete") {
-        // Known gap (zsh, K.md): the kernel does not offer completion and answers with none.
-        let (reply, _) = kernel.request(&HostMessage::Complete {
-            req: 1,
-            before: prefix.into(),
-            after: String::new(),
-        });
-        assert_eq!(
-            reply,
-            ShellMessage::Completions { req: 1, replaced: String::new(), items: Vec::new() }
-        );
-        eprintln!("{:?}: no `complete` capability (known gap)", shell.kind);
-        return;
-    }
+    assert!(capabilities.iter().any(|c| c == "complete"), "{capabilities:?}");
+    let before_requests = kernel.run(&dialect.echo("ck-before-completion"));
     let mut latencies = Vec::new();
     for req in 1..=3 {
         let (reply, took) = kernel.request(&HostMessage::Complete {
@@ -273,6 +264,19 @@ pub fn completion_through_the_shells_system(shell: &Shell, backend: &PtyBackend)
         assert_eq!(replaced, prefix);
         assert!(items.iter().any(|item| item == full), "{full} not in {items:?}");
     }
+    if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
+        // Evidence: a file name with a space, as each shell's system offers it.
+        std::fs::write(kernel.work.join("ck-file one.txt"), "").expect("file");
+        let (reply, took) = kernel.request(&HostMessage::Complete {
+            req: 5,
+            before: "cat ck-fi".into(),
+            after: String::new(),
+        });
+        eprintln!("{:?} file completion ({took:?}): {reply:?}", shell.kind);
+    }
+    let after_requests = kernel.run(&dialect.echo("ck-after-completion"));
+    let gap = between(&kernel, &before_requests, &after_requests);
+    assert!(gap.trim().is_empty(), "visible between runs: {gap:?}");
     if let Some(define) = dialect.define_completion() {
         assert_eq!(kernel.run(&define).exit, Some(0));
         let (reply, _) = kernel.request(&HostMessage::Complete {
@@ -628,9 +632,10 @@ pub fn programs_the_shell_starts_and_the_channel(shell: &Shell, backend: &PtyBac
 /// * **bash:** the inherited numbers and 62/63, where the kernel keeps the channel: none held
 ///   by either program (startup files and runs execute with the channel closed). **zsh:** the
 ///   inherited numbers (the kernel's own copies are close-on-exec at numbers the test does not
-///   know). **fish:** expected known gap until the `begin … end` wrapping is verified (K.md):
-///   fish cannot make the inherited descriptors close-on-exec, so both programs reach them.
-///   POSIX: pending (EC2).
+///   know). **fish:** the known gap that keeps fish's kernel from being adopted (K.md "M3-05":
+///   fish cannot make the inherited descriptors close-on-exec, and a `begin … end N<&- M>&-`
+///   block does not reach command substitutions or the handlers fish calls), so both programs
+///   reach them.
 pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
     if shell.relay.is_some() {
         eprintln!("SKIP: the test relay is not a product path");
@@ -1327,7 +1332,7 @@ pub fn prompt_frameworks(shell: &Shell, backend: &PtyBackend) {
         assert!(!visible(prompt.as_bytes()).trim().is_empty(), "empty prompt");
         assert!(prompt.contains(symbol), "{prompt:?}");
     }
-    if powershell || matches!(shell.kind, ShellKind::Bash | ShellKind::Fish) {
+    if powershell || matches!(shell.kind, ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish) {
         let (prefix, full) = dialect.command_prefix();
         let (reply, took) = kernel.request(&HostMessage::Complete {
             req: 61,
@@ -1337,6 +1342,18 @@ pub fn prompt_frameworks(shell: &Shell, backend: &PtyBackend) {
         let ShellMessage::Completions { items, .. } = reply else { panic!("{reply:?}") };
         eprintln!("{:?} completion with the framework: {took:?}", shell.kind);
         assert!(items.iter().any(|item| item == full), "{full} not in {items:?}");
+    }
+    if shell.kind == ShellKind::Zsh {
+        // A completion function of zsh's own distribution, loaded by the framework's compinit.
+        let (reply, took) = kernel.request(&HostMessage::Complete {
+            req: 62,
+            before: "git chec".into(),
+            after: String::new(),
+        });
+        let ShellMessage::Completions { replaced, items, .. } = reply else { panic!("{reply:?}") };
+        eprintln!("zsh `git chec` with oh-my-zsh ({took:?}): {replaced:?} {items:?}");
+        assert_eq!(replaced, "chec");
+        assert!(items.iter().any(|item| item == "checkout"), "{items:?}");
     }
 }
 

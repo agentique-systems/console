@@ -63,7 +63,52 @@ tests!(
 fn main() {
     let mut tests = TESTS.to_vec();
     tests.push(("defender_reported_no_detection", defender_reported_no_detection));
+    tests.push((
+        "a_variable_set_in_the_user_manager_reaches_a_new_kernel",
+        a_variable_set_in_the_user_manager_reaches_a_new_kernel,
+    ));
     common::main(&tests, |role| (role == REMOTE_ROLE).then(remote_role));
+}
+
+/// Spec §6.7 (Linux: "the session/systemd user environment"): a variable set in the systemd
+/// user manager after the test (the daemon's stand-in) started reaches a kernel started after
+/// that, and the programs it runs, without a restart of anything. Needs a user manager (`remote
+/// run --user-manager`); elsewhere `SKIP`.
+fn a_variable_set_in_the_user_manager_reaches_a_new_kernel() {
+    let has_manager = std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists());
+    if std::env::consts::OS != "linux" || !has_manager {
+        println!("SKIP: no systemd user manager for this user (remote run --user-manager)");
+        return;
+    }
+    let Some(shell) = shell(Kind::Bash) else { return };
+    let name = format!("CK_USER_MANAGER_{}", std::process::id());
+    let value = "set after the daemon started";
+    assert!(std::env::var_os(&name).is_none(), "not in this process's environment");
+    let systemctl = |args: &[&str]| {
+        let out = std::process::Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("systemctl runs");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    systemctl(&["set-environment", &format!("{name}={value}")]);
+    let session = Session::new(&shell, "", SLOW);
+    let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime().block_on(async {
+            let mut daemon = session.daemon().await;
+            wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
+            let text = format!("echo \"ck-kernel=${name}\"; sh -c 'echo \"ck-child=${name}\"'");
+            let run = run_text(&session, &mut daemon, &text).await;
+            lines(&daemon, run)
+        })
+    }));
+    systemctl(&["unset-environment", &name]);
+    let seen = seen.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert_eq!(seen, [format!("ck-kernel={value}"), format!("ck-child={value}")]);
+    note(Kind::Bash, "a variable of the user manager reached the kernel");
 }
 
 /// COMMON "security software": on a Windows builder (`CONSOLE_DEV_CACHE` set), Microsoft

@@ -80,7 +80,7 @@ if [[ -n $__ck_hello_token ]]; then
         unset ZDOTDIR
       fi
       __ck_enc "$ZSH_VERSION"
-      __ck_send "hello k0 zsh $REPLY full add-history,render-prompt $$"
+      __ck_send "hello k0 zsh $REPLY full complete,add-history,render-prompt $$"
       print -rn -- $'\e]7711;H;'"$__ck_hello_token"$'\e\\'
     fi
   }
@@ -158,8 +158,7 @@ if [[ -n $__ck_hello_token ]]; then
           __ck_send "prompt ${f[2]-0} $REPLY"
           ;;
         complete)
-          __ck_enc ''
-          __ck_send "completions ${f[2]-0} $REPLY"
+          __ck_complete "${f[2]-0}" "${f[3]-=}" "${f[4]-=}"
           ;;
         is-complete)
           __ck_send "completeness ${f[2]-0} unknown"
@@ -198,6 +197,78 @@ if [[ -n $__ck_hello_token ]]; then
   # What a widget the user did not have does once the kernel has let go: nothing.
   __ck_released_widget() {
     :
+  }
+
+  # Spec 4.8: answers `complete` with zsh's own completion system (compsys), as Tab on the
+  # same line would: the text goes into ZLE's buffer, the kernel's completion widget runs
+  # compsys with every match it adds captured (__ck_compadd), and the buffer is emptied again.
+  # Nothing is drawn between runs: the widget inserts nothing, lists nothing, and rings no
+  # bell. A shell whose startup files did not initialise compsys gets it at its first request
+  # (compinit without a dump file; insecure directories are left out silently, never asked
+  # about). Called from the zle-line-init widget, between runs; programs that completion
+  # functions start get no channel (its descriptors are close-on-exec).
+  __ck_complete() {
+    setopt localoptions nobeep nolistbeep noallexport
+    local req=$1 before after item reply
+    __ck_dec "$2"; before=$REPLY
+    __ck_dec "$3"; after=$REPLY
+    typeset -g __ck_replaced=
+    typeset -ga __ck_items
+    __ck_items=()
+    if (( ! ${+_comps} )); then
+      autoload -Uz compinit && compinit -D -i >/dev/null 2>&1
+    fi
+    if (( ${+_comps} )); then
+      BUFFER=$before$after
+      CURSOR=$#before
+      zle __ck_complete_widget >/dev/null 2>&1
+      BUFFER= CURSOR=0
+    fi
+    __ck_enc "$__ck_replaced"
+    reply="completions $req $REPLY"
+    for item in "${(@u)__ck_items}"; do
+      __ck_enc "$item"
+      reply+=" $REPLY"
+    done
+    __ck_items=()
+    __ck_send "$reply"
+  }
+
+  # The completion widget's function: compsys (_main_complete) with compadd captured, then
+  # no insertion and no list. What each match replaces is the current word up to the cursor.
+  __ck_completer() {
+    __ck_replaced=$IPREFIX$PREFIX
+    local had=${+functions[compadd]} saved=${functions[compadd]-}
+    functions[compadd]=${functions[__ck_compadd]}
+    {
+      _main_complete
+    } always {
+      if (( had )); then functions[compadd]=$saved; else unfunction compadd; fi
+    }
+    compstate[insert]=''
+    compstate[list]=''
+  }
+
+  # compadd while __ck_completer runs: the matches a call adds, as zsh would insert them in
+  # place of the current word (its ignored prefix, the -i, -P and -p prefixes, the match quoted
+  # unless -Q), go to __ck_items; then the call adds them as usual, so that compsys sees them as
+  # matches. Calls that only ask (-O, -A, -D) pass through.
+  __ck_compadd() {
+    local -A __ck_o
+    local -a __ck_hits
+    zparseopts -E -A __ck_o P: p: i: I: S: s: W: J: V: X: x: d: r: R: F: M: E: O: A: D: o:: \
+      a k f e q Q n U C l 1 2
+    if (( ${+__ck_o[-O]} + ${+__ck_o[-A]} + ${+__ck_o[-D]} )); then
+      builtin compadd "$@"
+      return
+    fi
+    builtin compadd -O __ck_hits "$@"
+    local w
+    for w in "${__ck_hits[@]}"; do
+      (( ${+__ck_o[-Q]} )) || w=${(q)w}
+      __ck_items+=("$IPREFIX${__ck_o[-i]-}${__ck_o[-P]-}${__ck_o[-p]-}$w")
+    done
+    builtin compadd "$@"
   }
 
   # The first precmd after __ck_release: the options the kernel changed, as the user had them.
@@ -253,6 +324,8 @@ if [[ -n $__ck_hello_token ]]; then
   }
 
   zmodload zsh/zleparameter 2>/dev/null
+  zmodload zsh/parameter 2>/dev/null
+  zle -C __ck_complete_widget complete-word __ck_completer
   precmd_functions=(__ck_histverify_back ${precmd_functions:#(__ck_precmd|__ck_histverify_back)} __ck_precmd)
   preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
   # What the kernel changes, as the user's files left it, for __ck_release.

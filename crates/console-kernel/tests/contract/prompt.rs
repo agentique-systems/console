@@ -1,8 +1,10 @@
 //! Prompt level (spec §4.2, §4.9, ADR-102): cmd.exe, Git Bash, and PowerShell started from their
-//! Prompt-level plans in the pinned ConPTY, without a session host: the prompt markers each
-//! prompt writes (`A` with the status, the directory as OSC 9;9, `B`; Git Bash also `C` after an
-//! accepted line), what the terminal shows of a typed line, interrupts, background output, and
-//! the UTF-8 code page. Windows only; a shell that is not installed prints `SKIP`.
+//! Prompt-level plans in the pinned ConPTY, and fish (POSIX) in a pseudoterminal, without a
+//! session host: the prompt markers each prompt writes (`A` with the status, the directory as
+//! OSC 9;9, or OSC 7 for fish, `B`; Git Bash and fish also `C` after an accepted line), what the
+//! terminal shows of a typed line, interrupts, background output, and the UTF-8 code page.
+//! cmd, Git Bash and PowerShell on Windows, fish elsewhere; a shell that is not installed prints
+//! `SKIP`.
 //!
 //! These tests drive the shell the way the session host does at Prompt level: they type only
 //! after the input marker `B`. The bytes between the markers are printed (`--no-capture`) as the
@@ -86,7 +88,7 @@ impl Session {
             base_env: &base,
             channel: None,
             integration_dir: integration.path(),
-            windows: true,
+            windows: windows(),
         })
         .expect("a Prompt-level plan");
         assert_eq!(plan.level, KernelLevel::Prompt);
@@ -604,4 +606,173 @@ fn git_bash_takes_a_paste_after_a_resize_once_woken() {
             assert_eq!(failed, 0, "a woken readline takes every paste whole");
         }
     }
+}
+
+/// The directory an OSC 7 between `A` and `B` of `prompt` reports (`file://HOST/PATH`, the path
+/// percent-encoded): fish's.
+fn osc7_directory(session: &Session, prompt: &Prompt) -> Option<String> {
+    let bytes = session.bytes();
+    let region = &bytes[prompt.at..prompt.input];
+    let start = find(region, b"\x1b]7;file://")? + 11;
+    let end = find(&region[start..], b"\x1b\\")?;
+    let uri = &region[start..start + end];
+    let path = &uri[uri.iter().position(|b| *b == b'/')?..];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < path.len() {
+        if path[at] == b'%' {
+            let hex = std::str::from_utf8(path.get(at + 1..at + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(path[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// fish at Prompt level (`prompt.fish`; its Full-level kernel is not adopted, K.md): `A` with
+/// `$status` and the type-ahead count, the directory as OSC 7, then `B`, nothing visible between
+/// them (the user's prompt runs with its output discarded) and no right prompt after them,
+/// bracketed paste on, `C` at `fish_preexec`; one nonce for the session, in no program's
+/// environment; multi-line text as one paste; a run that defines a prompt of its own, wrapped
+/// and called at the next prompt; background output after the prompt; Ctrl-C; type-ahead
+/// dropped and counted. POSIX; a machine without fish prints `SKIP`.
+#[test]
+fn fish_marks_its_prompt() {
+    if windows() {
+        eprintln!("SKIP: fish runs at Prompt level on POSIX hosts");
+        return;
+    }
+    let Some(fish) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("fish"))
+        .find(|path| path.is_file())
+    else {
+        eprintln!("SKIP: fish is not installed on this machine");
+        return;
+    };
+    // The user's prompt, autoloaded as most fish users have it, prints and has a side effect.
+    let setup = |home: &Path| {
+        let config = home.join(".config/fish");
+        std::fs::create_dir_all(config.join("functions")).expect("dir");
+        std::fs::write(
+            config.join("config.fish"),
+            "echo ck-startup-output\nfunction ck_greet; echo ck-greeting; end\n\
+             function fish_right_prompt; echo -n ck-right; end\n",
+        )
+        .expect("config");
+        std::fs::write(
+            config.join("functions/fish_prompt.fish"),
+            "function fish_prompt\n    set -g ck_user_prompt_ran 1\n    echo -n 'ck-prompt> '\nend\n",
+        )
+        .expect("prompt");
+    };
+    let Some((session, first)) = Session::start(&fish, &["-i"], &setup) else { return };
+    let start = session.bytes();
+    assert!(visible(&start[..first.at]).contains("ck-startup-output"));
+    evidence("fish first prompt", &start[first.at..first.input]);
+    assert!(
+        visible(&start[first.at..first.input]).trim().is_empty(),
+        "nothing visible between A and B"
+    );
+    assert!(!visible(&start).contains("ck-prompt>"), "the user's prompt is not shown");
+    let nonce = first.nonce.clone().expect("fish's prompt carries the session's nonce");
+    let dir = osc7_directory(&session, &first).expect("a directory");
+    assert_eq!(Path::new(&dir), session.work.as_path(), "OSC 7 names the directory");
+    quiet(&session, Duration::from_millis(300));
+    let drawn = session.bytes();
+    evidence("fish after its first prompt", &drawn[first.input..]);
+    eprintln!(
+        "MEASURE fish_carriage_returns_after_the_first_prompt {}",
+        drawn[first.input..].iter().filter(|&&byte| byte == b'\r').count()
+    );
+    assert!(find(&drawn, b"\x1b[?2004h").is_some(), "bracketed paste is on");
+    assert!(!visible(&drawn[first.input..]).contains("ck-right"), "no right prompt after B");
+
+    let (two, between) = session.run(&first, &paste("echo ck-a\necho ck-b; ck_greet"));
+    evidence("fish two lines", &between);
+    let execute: Vec<usize> = scan(&between, 0)
+        .into_iter()
+        .filter(|(_, _, m)| matches!(m, Some(Marker::Execute { .. })))
+        .map(|(_, end, _)| end)
+        .collect();
+    assert!(!execute.is_empty(), "C after the accepted line");
+    let output = visible(&between[execute[0]..]);
+    assert!(
+        output.contains("ck-a") && output.contains("ck-b") && output.contains("ck-greeting"),
+        "{output}"
+    );
+    assert_eq!(two.exit, Some(0));
+    assert_eq!(two.nonce.as_deref(), Some(nonce.as_str()), "one nonce for the session");
+    eprintln!("MEASURE fish_execute_markers_for_two_lines {}", execute.len());
+
+    let (shown, between) = session.run(
+        &two,
+        &paste(&format!("echo ck-env=(env | grep -c {nonce}) ck-user=$ck_user_prompt_ran")),
+    );
+    let text = visible(&between);
+    assert!(text.contains("ck-env=0"), "the nonce in no environment: {text}");
+    assert!(text.contains("ck-user=1"), "the user's prompt runs: {text}");
+    let (failed, _) = session.run(&shown, &paste("false"));
+    assert_eq!(failed.exit, Some(1));
+    let (three, _) = session.run(&failed, &paste("sh -c 'exit 3'"));
+    assert_eq!(three.exit, Some(3));
+
+    let (themed, _) = session.run(
+        &three,
+        &paste("function fish_prompt; set -g ck_prompt_ran 1; echo -n 'ck-theme> '; end"),
+    );
+    let (after_theme, between) = session.run(&themed, &paste("echo ck-ran=$ck_prompt_ran"));
+    assert!(visible(&between).contains("ck-ran=1"), "the run's prompt runs: {}", visible(&between));
+    let region = visible(&session.bytes()[themed.at..after_theme.input]);
+    assert!(!region.contains("ck-theme>"), "and wrapped, its output discarded: {region:?}");
+    assert_eq!(after_theme.nonce.as_deref(), Some(nonce.as_str()));
+
+    let (background, between) = session.run(&after_theme, &paste("sh -c 'sleep 2; echo ck-bg' &"));
+    let (_, executes, _) = scan(&between, 0)
+        .into_iter()
+        .find(|(_, _, m)| matches!(m, Some(Marker::Execute { .. })))
+        .expect("C after the accepted line");
+    assert!(!visible(&between[executes..]).contains("ck-bg"), "the run ends at once");
+    let bg = session.wait_text(background.input, "ck-bg", TIMEOUT);
+    // fish draws its prompt again after the job's output (its markers again, with the nonce).
+    quiet(&session, Duration::from_millis(500));
+    evidence("fish background", &session.bytes()[background.input..bg + 5]);
+    let execute = |from: usize| session.wait_text(from, "\x1b]7711;C;", TIMEOUT);
+
+    let started = session.bytes().len();
+    session.type_bytes(&paste("sleep 60"));
+    let running = execute(started);
+    std::thread::sleep(Duration::from_millis(1500));
+    let sent = Instant::now();
+    session.type_bytes(b"\x03");
+    let interrupted = session.prompt(running, TIMEOUT);
+    eprintln!(
+        "MEASURE fish_interrupt_to_prompt_ms {} exit {:?}",
+        sent.elapsed().as_millis(),
+        interrupted.exit
+    );
+    assert!(sent.elapsed() < Duration::from_secs(15), "Ctrl-C ended the program");
+
+    // Type-ahead: a line typed into `sleep`, which reads nothing, is dropped at the prompt.
+    quiet(&session, Duration::from_millis(300));
+    let started = session.bytes().len();
+    session.type_bytes(&paste("sleep 2"));
+    let running = execute(started);
+    std::thread::sleep(Duration::from_millis(500));
+    session.type_bytes(b"echo ck-typed-ahead\r");
+    let after = session.prompt(running, TIMEOUT);
+    eprintln!("MEASURE fish_type_ahead_discarded {} (typed 20)", after.discarded);
+    std::thread::sleep(Duration::from_millis(1000));
+    let later = session.bytes();
+    evidence("fish after type-ahead", &later[after.input..]);
+    let shown = visible(&later[after.input..]);
+    assert!(!shown.contains("ck-typed-ahead"), "the typed-ahead line never runs");
+    assert!(after.discarded >= 19, "all of it is counted: {}", after.discarded);
+
+    let (root, _) = session.run(&after, &paste("cd /tmp"));
+    assert_eq!(osc7_directory(&session, &root).as_deref(), Some("/tmp"));
+    session.type_bytes(&paste("exit 3"));
+    assert!(matches!(session.pty.wait(TIMEOUT), Ok(Some(ExitStatus::Code(3)))));
 }

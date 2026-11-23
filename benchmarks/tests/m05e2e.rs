@@ -1,12 +1,13 @@
 //! M-05 end to end (spec §1.5: cell submitted → the kernel reports the run started, p95 ≤ 15 ms,
-//! program time excluded), through a real daemon and a real session host, for each Windows shell
-//! that has a kernel: `M-05.e2e.pwsh` (PowerShell 7), `M-05.e2e.winps` (Windows PowerShell 5.1),
-//! `M-05.e2e.gitbash` (Git Bash, Prompt level).
+//! program time excluded), through a real daemon and a real session host, for each shell of the
+//! platform that has a kernel. Windows: `M-05.e2e.pwsh` (PowerShell 7), `M-05.e2e.winps`
+//! (Windows PowerShell 5.1), `M-05.e2e.gitbash` (Git Bash, Prompt level). Linux (and other POSIX
+//! hosts): `M-05.e2e.bash`, `M-05.e2e.zsh`, `M-05.e2e.fish` (Prompt level), `M-05.e2e.pwsh`.
 //!
-//! The method: a daemon of a unique channel starts the shell's session host (the default
+//! The method: a daemon of a unique channel starts the shell's session host (the detected
 //! profile's launch, as the first run makes it); a client subscribed to the document submits
-//! `Write-Output 'm05'` (`echo m05` for Git Bash) with `submit_command` and takes the time from
-//! just before the request to the delta that carries the run's start. Each sample waits until the
+//! `Write-Output 'm05'` (`echo m05` for the POSIX shells) with `submit_command` and takes the time
+//! from just before the request to the delta that carries the run's start. Each sample waits until the
 //! kernel is idle again. What is excluded: the program's own run time (the command is trivial and
 //! its end is not timed). What is included, unlike the kernel-level `M-05.pwsh` of
 //! `console-kernel`: the client's request, the daemon's store thread and kernel manager, the host
@@ -33,7 +34,7 @@ use console_domain::run::RunStatus;
 use console_integration_tests::follower::Follower;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
-    HostsGuard, Request, kernel_sessions, seed, start_kernel,
+    HostsGuard, Request, host_log, kernel_sessions, seed, start_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_protocol::client::pb;
@@ -45,49 +46,76 @@ const WARMUP: usize = 10;
 const SAMPLES: usize = 40;
 const REPEATS: usize = 3;
 
-/// Whether this build has a Prompt-level Git Bash kernel (it comes with the Prompt-level kernels).
-const GIT_BASH_KERNEL: bool = true;
+/// How long one shell's scenario may take in all before it stops and shows the host's log:
+/// `xtask bench` runs it in nextest's `ci` profile, which ends a test at 180 s without a word. A
+/// Prompt-level run takes about a second from submit to an idle kernel (fish, M3-05), so its
+/// 130 samples take longer than the default profile's 120 s.
+const SAMPLES_LIMIT: Duration = Duration::from_secs(170);
 
-/// A shell: the metric, its profile, its name, and the command that prints one word.
+/// A shell: the metric, its profile, its name, the command that prints one word, and the level
+/// its profile runs it at.
 struct Shell {
     metric: &'static str,
     profile: &'static str,
     name: &'static str,
     command: &'static str,
+    level: KernelLevel,
 }
 
-const SHELLS: [Shell; 3] = [
+/// Every shell measured on some platform; a machine measures those it detects with the level
+/// expected here (`host:pwsh` on Windows and on Linux).
+const SHELLS: [Shell; 6] = [
     Shell {
         metric: "M-05.e2e.pwsh",
         profile: "host:pwsh",
         name: "PowerShell 7",
         command: "Write-Output 'm05'",
+        level: KernelLevel::Full,
     },
     Shell {
         metric: "M-05.e2e.winps",
         profile: "host:powershell",
         name: "Windows PowerShell 5.1",
         command: "Write-Output 'm05'",
+        level: KernelLevel::Full,
     },
     Shell {
         metric: "M-05.e2e.gitbash",
         profile: "host:git-bash",
         name: "Git Bash (Prompt level)",
         command: "echo m05",
+        level: KernelLevel::Prompt,
+    },
+    Shell {
+        metric: "M-05.e2e.bash",
+        profile: "host:bash",
+        name: "bash",
+        command: "echo m05",
+        level: KernelLevel::Full,
+    },
+    Shell {
+        metric: "M-05.e2e.zsh",
+        profile: "host:zsh",
+        name: "zsh",
+        command: "echo m05",
+        level: KernelLevel::Full,
+    },
+    Shell {
+        metric: "M-05.e2e.fish",
+        profile: "host:fish",
+        name: "fish (Prompt level)",
+        command: "echo m05",
+        level: KernelLevel::Prompt,
     },
 ];
 
-/// The launch the first run gives the detected profile `id`, when this machine has it.
-fn launch_of(id: &str) -> Option<LaunchSpec> {
+/// The launch the first run gives the detected profile of `shell`, when this machine has it at
+/// the level expected (bash on Windows is WSL's launcher, at another level: not measured here).
+fn launch_of(shell: &Shell) -> Option<LaunchSpec> {
     let detection = console_platform::profiles::detect();
-    let detected = detection.profiles.iter().find(|p| p.id == id)?;
+    let detected = detection.profiles.iter().find(|p| p.id == shell.profile)?;
     let profile = consoled::notebook::first_run::profile_of(detected)?;
-    // Git Bash has a kernel only at Prompt level; before that its launch is not one that can run.
-    if id == "host:git-bash" && !GIT_BASH_KERNEL {
-        return None;
-    }
-    let usable = if id == "host:git-bash" { KernelLevel::Prompt } else { KernelLevel::Full };
-    (profile.launch.level == usable).then_some(profile.launch)
+    (profile.launch.level == shell.level).then_some(profile.launch)
 }
 
 fn idle(follower: &Follower, kernel: console_domain::ids::KernelSessionId) -> bool {
@@ -118,14 +146,14 @@ fn install_pinned_conpty() {
 }
 
 fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
-    let launch =
-        launch_of(shell.profile).ok_or_else(|| format!("{} is not available", shell.name))?;
+    let launch = launch_of(shell).ok_or_else(|| format!("{} is not available", shell.name))?;
     let level = launch.level;
     install_pinned_conpty();
     let slow = slowdown(shell.metric);
     let mut harness = DaemonHarness::without_daemon("m05e2e").map_err(|e| format!("{e:#}"))?;
     let hosts = HostsGuard::new(&harness);
     let outcome = (|| -> anyhow::Result<Vec<Summary>> {
+        let scenario_began = Instant::now();
         let seeded = seed(&harness, launch)?;
         let client = harness.restart()?;
         let info = start_kernel(&client, seeded.surface)?;
@@ -135,8 +163,22 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
                 all.iter().any(|k| k.id == info.id && k.state == KernelState::Idle)
             })
         });
-        ensure!(ready, "the kernel did not become idle");
+        if !ready {
+            let log = host_log(&harness, info.id);
+            let tail: String = log.chars().skip(log.chars().count().saturating_sub(4000)).collect();
+            anyhow::bail!("the kernel did not become idle; its host's log ends:\n{tail}");
+        }
         follower.subscribe(seeded.document)?;
+        let host_tail = || {
+            let log = host_log(&harness, info.id);
+            log.chars().skip(log.chars().count().saturating_sub(4000)).collect::<String>()
+        };
+        let ready_after = scenario_began.elapsed();
+        let mut taken = 0_usize;
+        // Not part of M-05 (an idle kernel): how long each run took to finish and the kernel to
+        // be idle again, which is what the scenario's own time is made of.
+        let mut finished_after = Vec::new();
+        let mut idle_after = Vec::new();
         let mut one = |timed: bool| -> anyhow::Result<f64> {
             let began = Instant::now();
             let run = follower.client().submit_command(seeded.document, shell.command)?.id;
@@ -145,7 +187,19 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             })?;
             let mut elapsed = began.elapsed();
             follower.finished(run, STEP)?;
+            finished_after.push(began.elapsed());
             ensure!(idle(&follower, info.id), "the kernel did not return to idle");
+            idle_after.push(began.elapsed());
+            taken += 1;
+            if scenario_began.elapsed() > SAMPLES_LIMIT {
+                anyhow::bail!(
+                    "idle after {ready_after:?}, then {taken} samples, {:?} in all, the last {:?} \
+                     (started after {elapsed:?}); the host's log ends:\n{}",
+                    scenario_began.elapsed(),
+                    began.elapsed(),
+                    host_tail()
+                );
+            }
             // A PowerShell kernel says "ready" 100 ms after a run ended (late Ctrl-C, kernel.ps1
             // `SettleMs`): a command submitted sooner waits for the rest. M-05 is for an idle
             // kernel, so the next sample starts after that.
@@ -167,6 +221,17 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             }
             repeats.push(Summary::from_values(&ns));
         }
+        let median = |all: &mut Vec<Duration>| {
+            all.sort();
+            all.get(all.len() / 2).copied().unwrap_or_default()
+        };
+        println!(
+            "{}: submit to the run's end, median {:?}; to an idle kernel, median {:?} (not \
+             part of M-05)",
+            shell.name,
+            median(&mut finished_after),
+            median(&mut idle_after)
+        );
         let end = pb::EndKernel { kernel_session: info.id.to_wire() };
         let _ = client.request(Request::EndKernel(end));
         Ok(repeats)
@@ -211,53 +276,42 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
     ))
 }
 
-/// A group for shell `N`: the metric is listed when this machine has the shell.
+/// The suite's group for shell `N` of [`SHELLS`], named `$name`: the metric is listed when this
+/// machine has the shell.
 macro_rules! group {
-    ($metrics:ident, $run:ident, $n:expr) => {
-        fn $metrics() -> Vec<&'static str> {
-            if launch_of(SHELLS[$n].profile).is_some() {
-                vec![SHELLS[$n].metric]
-            } else {
-                Vec::new()
+    ($group:ident, $n:expr, $name:expr) => {
+        fn $group() -> Group {
+            fn metrics() -> Vec<&'static str> {
+                if launch_of(&SHELLS[$n]).is_some() { vec![SHELLS[$n].metric] } else { Vec::new() }
             }
-        }
-        fn $run(ctx: &Ctx<'_>) -> Result<Vec<BenchResult>, String> {
-            Ok(vec![measure(ctx, &SHELLS[$n])?])
+            fn run(ctx: &Ctx<'_>) -> Result<Vec<BenchResult>, String> {
+                Ok(vec![measure(ctx, &SHELLS[$n])?])
+            }
+            Group { name: $name, metrics, run }
         }
     };
 }
-group!(metrics_pwsh, run_pwsh, 0);
-group!(metrics_winps, run_winps, 1);
-group!(metrics_gitbash, run_gitbash, 2);
+group!(group_pwsh, 0, "submit to running, end to end (PowerShell 7)");
+group!(group_winps, 1, "submit to running, end to end (Windows PowerShell)");
+group!(group_gitbash, 2, "submit to running, end to end (Git Bash)");
+group!(group_bash, 3, "submit to running, end to end (bash)");
+group!(group_zsh, 4, "submit to running, end to end (zsh)");
+group!(group_fish, 5, "submit to running, end to end (fish, Prompt level)");
 
 /// Runs the group of shell `n` under the suite's driver with the arguments of
-/// `CONSOLE_BENCH_ARGS`.
-fn scenario(n: usize) -> anyhow::Result<()> {
+/// `CONSOLE_BENCH_ARGS`. A shell this machine does not have (another platform's) prints `SKIP`.
+fn scenario(n: usize, group: fn() -> Group) -> anyhow::Result<()> {
     let Some(raw) = std::env::var_os("CONSOLE_BENCH_ARGS") else {
         println!("SKIP: M-05 end to end is measured by `cargo xtask bench`");
         return Ok(());
     };
-    ensure!(cfg!(windows), "the Windows shells are measured on Windows");
+    if launch_of(&SHELLS[n]).is_none() {
+        println!("SKIP: {} is not on this machine at {:?} level", SHELLS[n].name, SHELLS[n].level);
+        return Ok(());
+    }
     let raw = raw.to_str().context("CONSOLE_BENCH_ARGS is not text")?;
     let args: Vec<String> = raw.split(';').map(str::to_owned).collect();
-    let group = match n {
-        0 => Group {
-            name: "submit to running, end to end (PowerShell 7)",
-            metrics: metrics_pwsh,
-            run: run_pwsh,
-        },
-        1 => Group {
-            name: "submit to running, end to end (Windows PowerShell)",
-            metrics: metrics_winps,
-            run: run_winps,
-        },
-        _ => Group {
-            name: "submit to running, end to end (Git Bash)",
-            metrics: metrics_gitbash,
-            run: run_gitbash,
-        },
-    };
-    let code = suite::run("m05e2e", &[group], args);
+    let code = suite::run("m05e2e", &[group()], args);
     export_results();
     ensure!(format!("{code:?}") == format!("{:?}", ExitCode::SUCCESS), "the gate failed: {code:?}");
     Ok(())
@@ -285,17 +339,32 @@ fn export_results() {
 }
 
 fn pwsh() -> anyhow::Result<()> {
-    scenario(0)
+    scenario(0, group_pwsh)
 }
 fn winps() -> anyhow::Result<()> {
-    scenario(1)
+    scenario(1, group_winps)
 }
 fn gitbash() -> anyhow::Result<()> {
-    scenario(2)
+    scenario(2, group_gitbash)
+}
+fn bash() -> anyhow::Result<()> {
+    scenario(3, group_bash)
+}
+fn zsh() -> anyhow::Result<()> {
+    scenario(4, group_zsh)
+}
+fn fish() -> anyhow::Result<()> {
+    scenario(5, group_fish)
 }
 
 fn main() {
-    let scenarios: &[Scenario] =
-        &[("m05_e2e_pwsh", pwsh), ("m05_e2e_winps", winps), ("m05_e2e_gitbash", gitbash)];
+    let scenarios: &[Scenario] = &[
+        ("m05_e2e_pwsh", pwsh),
+        ("m05_e2e_winps", winps),
+        ("m05_e2e_gitbash", gitbash),
+        ("m05_e2e_bash", bash),
+        ("m05_e2e_zsh", zsh),
+        ("m05_e2e_fish", fish),
+    ];
     runner::main(scenarios)
 }
