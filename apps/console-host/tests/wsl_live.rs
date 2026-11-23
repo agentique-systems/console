@@ -381,7 +381,7 @@ fn installed_path(distro: &str, agent: &AgentBinary) -> Result<String> {
 /// Install and checksum on a fresh distribution, then Full-level bash through the agent: hello,
 /// runs and their status, M-05, interrupt, terminate, kill; the start-up cost, cold and warm.
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_1_install_and_full_bash_through_the_agent() -> Result<()> {
     let Some(distro) = distro("live_1_install_and_full_bash_through_the_agent") else {
         return Ok(());
@@ -460,7 +460,7 @@ fn live_1_install_and_full_bash_through_the_agent() -> Result<()> {
 /// zsh at Full level through the agent (installed into the fresh distribution as root first,
 /// when the builder can reach the archive).
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_1b_full_zsh_through_the_agent() -> Result<()> {
     let Some(distro) = distro("live_1b_full_zsh_through_the_agent") else { return Ok(()) };
     let installed = sh(
@@ -496,7 +496,7 @@ fn live_1b_full_zsh_through_the_agent() -> Result<()> {
 /// The security checks inside a real distribution: nothing as root, the copy and the session
 /// directory private, a copy that another user could write never read.
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_2_security_inside_the_distribution() -> Result<()> {
     let Some(distro) = distro("live_2_security_inside_the_distribution") else { return Ok(()) };
     let launcher = launcher()?;
@@ -586,7 +586,7 @@ print(got.decode("utf-8", "replace"))
 /// user with the token is served (`crop::serve_submissions`); a wrong token, and root's
 /// connection with the right token (peer UID), are not.
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_3_crop_through_the_agents_socket() -> Result<()> {
     use console_host::crop::Endpoint;
     use console_protocol::host::CropMessage;
@@ -669,7 +669,7 @@ fn live_3_crop_through_the_agents_socket() -> Result<()> {
 
 /// Paths through the distribution's own `wslpath`, both ways.
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_4_paths_through_wslpath() -> Result<()> {
     let Some(distro) = distro("live_4_paths_through_wslpath") else { return Ok(()) };
     let launcher = launcher()?;
@@ -768,7 +768,7 @@ fn measure(mode: &str, running: &Running, distro: &str, flood_bytes: usize) -> R
 
 /// M-03, M-08, and fidelity through the agent (Raw level: the shell's own prompt).
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_5_measurements_through_the_agent() -> Result<()> {
     let Some(distro) = distro("live_5_measurements_through_the_agent") else { return Ok(()) };
     let setup = setup(agent_path()?)?;
@@ -784,7 +784,7 @@ fn live_5_measurements_through_the_agent() -> Result<()> {
 /// pseudoterminal and no agent, and the same flood into a pseudoterminal inside the
 /// distribution (`script`), read there.
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_5b_transport_baselines() -> Result<()> {
     let Some(distro) = distro("live_5b_transport_baselines") else { return Ok(()) };
     const BYTES: usize = 64 * 1024 * 1024;
@@ -834,7 +834,7 @@ fn live_5b_transport_baselines() -> Result<()> {
 /// The fallback (spec §6.10): no agent ships, so `wsl.exe` runs under ConPTY at Raw level; its
 /// start-up, M-03, M-08, and fidelity, for comparison.
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_6_fallback_measurements() -> Result<()> {
     let Some(distro) = distro("live_6_fallback_measurements") else { return Ok(()) };
     let missing = profile_dir().join("no-wsl-agent-here");
@@ -873,7 +873,7 @@ fn agents_running(distro: &str) -> Result<usize> {
 /// A session that ends takes its agent and kernel with it: killing the kernel and letting go of
 /// it ends `wsl.exe`, and with it the agent inside the distribution.
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_7_an_ended_session_leaves_no_agent() -> Result<()> {
     let Some(distro) = distro("live_7_an_ended_session_leaves_no_agent") else { return Ok(()) };
     let setup = setup(agent_path()?)?;
@@ -896,7 +896,7 @@ fn live_7_an_ended_session_leaves_no_agent() -> Result<()> {
 /// `wsl --shutdown` while a kernel runs: the session is lost (`Lost(WslStopped)`), and the next
 /// start, the distribution's VM starting again, works.
 #[test]
-#[ignore = "a --wsl farm builder only (module documentation)"]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
 fn live_8_wsl_shutdown_loses_the_session() -> Result<()> {
     let Some(distro) = distro("live_8_wsl_shutdown_loses_the_session") else { return Ok(()) };
     let setup = setup(agent_path()?)?;
