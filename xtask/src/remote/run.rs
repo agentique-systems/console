@@ -584,7 +584,7 @@ fn staged_as_pinned(head: &serde_json::Value, pin: &pins::S3Object) -> bool {
 /// character that is not hex.
 fn hex_to_base64(hex: &str) -> Option<String> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let bytes: Option<Vec<u8>> = (0..hex.len())
