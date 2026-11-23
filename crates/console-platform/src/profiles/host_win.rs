@@ -268,7 +268,8 @@ fn run_listing(program: &Path, args: &[&str], timeout: Duration) -> WslListing {
         Ok(child) => child,
         Err(error) => return WslListing::Failed(format!("not started: {}", error.kind())),
     };
-    let reader = child.stdout.take().map(|mut stdout| {
+    let (output_tx, output_rx) = std::sync::mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut kept = Vec::new();
             let mut buffer = [0u8; 4096];
@@ -277,9 +278,9 @@ fn run_listing(program: &Path, args: &[&str], timeout: Duration) -> WslListing {
                 let room = MAX_WSL_LIST_BYTES.saturating_sub(kept.len());
                 kept.extend_from_slice(&buffer[..read.min(room)]);
             }
-            kept
-        })
-    });
+            let _ = output_tx.send(kept);
+        });
+    }
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -293,11 +294,15 @@ fn run_listing(program: &Path, args: &[&str], timeout: Duration) -> WslListing {
         let _ = child.wait();
         return WslListing::TimedOut;
     };
-    let output = reader.and_then(|reader| reader.join().ok()).unwrap_or_default();
-    if status.success() {
-        WslListing::Output(output)
-    } else {
-        WslListing::Failed(format!("exit status {:?}", status.code()))
+    if !status.success() {
+        return WslListing::Failed(format!("exit status {:?}", status.code()));
+    }
+    // The output ends with the program, unless something it started holds the pipe open: the
+    // deadline bounds that wait too.
+    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
+    match output_rx.recv_timeout(left) {
+        Ok(output) => WslListing::Output(output),
+        Err(_) => WslListing::TimedOut,
     }
 }
 

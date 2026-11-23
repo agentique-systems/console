@@ -1081,7 +1081,7 @@ fn the_listing_of_wsl_exe_decides_which_distributions_are_profiles() {
     let detection = windows(&fake);
     assert_eq!(
         ids(&detection),
-        ["host:powershell", "wsl:Ubuntu", "wsl:Alpine", "wsl:OldOne", "wsl:docker-desktop"]
+        ["host:powershell", "wsl:Ubuntu", "wsl:Alpine", "wsl:docker-desktop", "wsl:OldOne"]
     );
     no_warnings(&detection);
     assert_eq!(*fake.wsl_runs.borrow(), 1);
@@ -1471,18 +1471,14 @@ fn ids_do_not_depend_on_where_a_shell_is_installed() {
     assert_eq!(ids(&a), ["host:pwsh", "host:git-bash"]);
 }
 
-/// Brief, required test 5: detection starts no process "by design". The sources of the module
-/// contain nothing that could start one, and nothing that names the WSL command line.
+/// Brief, required test 5, with spec §6.10 "Discovery": detection starts one process,
+/// `wsl.exe --list --verbose` from the Windows system directory with a timeout, and no other.
+/// The rules and the Unix host contain nothing that could start one; the Windows host starts
+/// exactly one program, by its full path in the system directory (never a name looked up on
+/// `PATH`), and only through the listing.
 #[test]
-fn the_detection_sources_cannot_start_a_process() {
-    let sources = [
-        ("profiles.rs", include_str!("../src/profiles.rs")),
-        ("win_rules.rs", include_str!("../src/profiles/win_rules.rs")),
-        ("unix_rules.rs", include_str!("../src/profiles/unix_rules.rs")),
-        ("host_win.rs", include_str!("../src/profiles/host_win.rs")),
-        ("host_unix.rs", include_str!("../src/profiles/host_unix.rs")),
-    ];
-    let forbidden = [
+fn the_detection_sources_start_only_the_wsl_listing() {
+    let starts = [
         "std::process",
         "Command::",
         "CreateProcess",
@@ -1494,14 +1490,29 @@ fn the_detection_sources_cannot_start_a_process() {
         "execl",
         "system(",
         "popen(",
-        "\"wsl.exe",
         "\"wsl\"",
     ];
-    for (file, text) in sources {
-        for token in forbidden {
+    let rules = [
+        ("profiles.rs", include_str!("../src/profiles.rs")),
+        ("win_rules.rs", include_str!("../src/profiles/win_rules.rs")),
+        ("unix_rules.rs", include_str!("../src/profiles/unix_rules.rs")),
+        ("wsl_list.rs", include_str!("../src/profiles/wsl_list.rs")),
+        ("host_unix.rs", include_str!("../src/profiles/host_unix.rs")),
+    ];
+    for (file, text) in rules {
+        for token in starts {
             assert!(!text.contains(token), "{file} contains {token:?}");
         }
     }
+    let host = include_str!("../src/profiles/host_win.rs");
+    for token in ["CreateProcess", "ShellExecute", "WinExec", "\"wsl\"", "Command::new(\""] {
+        assert!(!host.contains(token), "host_win.rs contains {token:?}");
+    }
+    assert_eq!(host.matches("Command::new(").count(), 1, "one program is started");
+    assert_eq!(host.matches(".spawn()").count(), 1, "once");
+    assert!(host.contains("let program = dir.join(\"wsl.exe\");"));
+    assert!(host.contains("let Some(dir) = system_directory() else"));
+    assert!(host.contains("run_listing(&program, &[\"--list\", \"--verbose\"], timeout)"));
 }
 
 // --- Property: arbitrary views never panic and keep the invariants ------------------------
