@@ -71,9 +71,13 @@ flushes of 150–900 ms that way.
 | `M-08.idle.live_cell` | the same with nothing else running: the reference of the "× 2" rule |
 | `M-08.stage.pty` | the kernel through the pseudoterminal alone (pinned ConPTY on Windows), read and thrown away, MB/s |
 | `M-08.stage.host` | the kernel through a `console-host` binary to a stand-in daemon that acknowledges at once (pseudoterminal, scanner, emulator, line conversion, framing), MB/s |
-| `M-08.stage.store` | the store's work for the same lines: writer, the lines written to the chunk file every 256 KB (ADR-114), a transaction (chunk files flushed, rows, size delta, budget check, acknowledged sequence) every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, called in order on one thread, MB/s; a second line with 1 MiB commits; since M2-14 each stops after 12 s and reports the rate over what it did |
+| `M-08.stage.store` | the store's work for the same lines: writer, the lines written to the chunk file with every message (ADR-114; every 256 KB before M3-07), a transaction (chunk files flushed, rows, size delta, budget check, acknowledged sequence) every 256 KB (spec §10.2), a 64 MB surface budget so that output is removed as it goes, called in order on one thread, MB/s; a second line with 1 MiB commits; since M2-14 each stops after 12 s and reports the rate over what it did |
 
-Printed besides (M2-14, M2-16; not metrics): the session host's work without its I/O on the
+Printed besides (M2-14, M2-16, M3-07; not metrics): the pseudoterminal stage's reads, their
+mean size, and the kernel's CPU time (Linux: `/proc/<pid>/stat`), which shows when the terminal
+itself is the limit; how long a write's credit takes to come back through the store thread;
+whether the live cell's p95 during the flood is within twice its idle p95; the session host's
+work without its I/O on the
 first 32 MiB the pseudoterminal gave, one thread: the emulator alone, then with the lines in
 their wire form, then with their encoding, then with the engine's marker scanning and framing
 into messages, and the real engine (`console_session::Engine` with a daemon `Link` in memory)
@@ -415,6 +419,56 @@ profile, root volume (no scratch volume yet).
   the checkout it was built from unless `CARGO_MANIFEST_DIR` names one (`hygiene::workspace_root`),
   so these runs were sent from M2-16's worktree. Set `$env:CARGO_MANIFEST_DIR` to the checkout's
   `xtask` directory first.
+
+### M3-07: the margin on Windows and Linux
+
+**What sets Linux's ceiling: the pseudoterminal's output processing.** A probe of the Linux
+pseudoterminal alone (run 20261122-225846-48e4: a small C program on the reference builder,
+kernel 7.0.0-1018-aws, Neoverse-V1, 4 KiB pages; 256 MB of the flood's 80-byte lines written in
+64 KiB writes, read in eight ways):
+
+| Reader | MB/s | Reads | Mean read | The writer's CPU |
+|---|---:|---:|---:|---|
+| blocking 64 KiB reads (twice) | 56.1, 50.8 | 1.20, 1.35 M | 217, 192 B | system time = wall time |
+| blocking 4 KiB reads | 53.7 | 1.25 M | 207 B | system time = wall time |
+| blocking, then more while `FIONREAD` > 0 | 53.8 | 1.34 M | 193 B | system time = wall time |
+| non-blocking, spinning | 50.3 | 1.31 M | 199 B | system time = wall time |
+| `poll`, then read | 44.8 | 1.03 M | 252 B | system time = wall time |
+| sleep 20 µs after each read | 45.0 | 75 k | 3.4 KiB | system time = wall time |
+| sleep 100 µs after each read | 45.6 | 35 k | 7.4 KiB | system time = wall time |
+| the terminal's output processing off (`-OPOST`; the program writes CR LF itself) | **464.8** | 17 k | 15.0 KiB | 0.16 s of 0.55 s |
+
+* The program that writes is CPU-bound in the system for the whole run whatever its reader does.
+  Each line goes through the line discipline's output processing, which turns the newline into
+  CR LF with a write of its own into the pseudoterminal; without that processing the same bytes
+  move nine times as fast. Reading less often gives larger reads and a *slower* writer.
+* The output processing is part of the program's terminal (spec §5.3, §6.6: a real
+  pseudoterminal with the system's line discipline, its modes the program's to change), so
+  Console leaves it alone. **For this dataset the Linux reference builder's pseudoterminal moves
+  about 50–56 MB/s, and M-08 cannot be faster than that.** The best reader drains it
+  continuously. `stage.pty` now prints its reads and the kernel's CPU time
+  (`/proc/<pid>/stat`), so every Linux run shows this.
+
+**Steps** (Windows and Linux):
+
+1. **The reader drains the terminal into a queue the loop empties** (`console_host::output`).
+   The reader appends what each read returns to a queue of at most 128 KiB
+   (`OUTPUT_QUEUE_BYTES`), and the loop takes every byte that waits at once. The reader never
+   waits for the loop while the queue has room, consecutive reads reach the engine as one piece
+   (so the engine frames full messages from them), and bytes that arrive while the loop waits
+   wake it at once (no delay for interactive output). It replaces a channel of two 64 KiB
+   chunks, through which each read was a chunk and, on Linux, a message of its own.
+2. **Credit per written message** (ADR-114, "Addendum"). The daemon writes a session's lines,
+   and returns their credit, once half a full message (`WRITE_BYTES`, 32 KiB) waits in its
+   memory instead of 256 KB. Short interactive output still waits for its flush.
+3. **One host message at a time on the daemon's thread.** The daemon's host task yields after
+   each reliable message, so another session's keystroke waits for one flood message, not for a
+   runtime budget of them.
+4. **The host's connection on an I/O thread of its own.** The loop runs on the host's main
+   thread, the daemon connection's reader and writer tasks on the runtime's one worker. Before,
+   the writer wrote the next frame only between two feeds of the engine, which under a flood
+   take the loop's whole time: frames waited in the host's own queue holding credit, and the host
+   then waited for credit.
 
 ## Noise and gating
 
