@@ -321,14 +321,11 @@ fn scenario_i() -> anyhow::Result<()> {
         says(&status, "Kernel sessions: 1")?;
         says(&cli(&channel, &["ls"])?, "Deploy")?;
 
-        // And from inside the kernel.
+        // And from inside the kernel, without `--channel`: the kernel's `CONSOLE_CHANNEL` names
+        // its daemon's channel (spec §6.8).
         let program = quoted(&console().display().to_string());
         let call_cli = |args: &str| {
-            if powershell {
-                format!("& {program} --channel {channel} {args}")
-            } else {
-                format!("{program} --channel {channel} {args}")
-            }
+            if powershell { format!("& {program} {args}") } else { format!("{program} {args}") }
         };
         let inside = files.path().join("inside.md");
         let inside_path = quoted(&inside.display().to_string());

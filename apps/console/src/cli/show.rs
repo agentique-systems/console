@@ -32,6 +32,7 @@ use console_crop::table::{self, Table};
 use console_crop::wire::{AssetDeclaration, MAX_JSON_BYTES};
 use console_crop::{KIND_IMAGE, KIND_MARKDOWN, KIND_TABLE, KIND_TEXT, SCHEMA_VERSION};
 use console_domain::limits::{MAX_ASSET_BYTES, MAX_CROP_MESSAGE_BYTES};
+use console_platform::procenv::KERNEL_SESSION_VARIABLE;
 use serde_json::{Value, json};
 
 /// Most bytes of a table, Markdown, or text file that are read *(tunable)*: more never fits a
@@ -312,6 +313,10 @@ fn image_of_bytes(name: &str, bytes: Vec<u8>, more: bool) -> Result<Shown, ShowE
     })
 }
 
+/// What `console show` says inside a kernel session without a CROP endpoint.
+pub const NO_CROP: &str = "console show: CROP is not available in this kernel session (a WSL \
+                           kernel in fallback mode has none); shown as text";
+
 /// The session's CROP endpoint and token, when the environment names both.
 fn endpoint() -> Option<(String, String)> {
     let get = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
@@ -351,6 +356,11 @@ pub fn run(args: &ShowArgs) -> ExitCode {
         }
     };
     let Some((name, token)) = endpoint() else {
+        // Inside a kernel session that has no CROP endpoint (a WSL2 kernel in fallback mode,
+        // spec §6.10), say why no item appears.
+        if std::env::var_os(KERNEL_SESSION_VARIABLE).is_some_and(|id| !id.is_empty()) {
+            eprintln!("{NO_CROP}");
+        }
         print(&shown);
         return ExitCode::SUCCESS;
     };

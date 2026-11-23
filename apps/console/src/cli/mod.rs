@@ -67,8 +67,15 @@ pub struct Cli {
 /// The options of every command.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct Global {
-    /// Release channel whose daemon to use (spec §6.8).
-    #[arg(long, value_name = "NAME", default_value_t = Channel::stable(), global = true)]
+    /// Release channel whose daemon to use (spec §6.8). Inside a kernel session `CONSOLE_CHANNEL`
+    /// names the channel of its own daemon, so `console` reaches it without this option.
+    #[arg(
+        long,
+        value_name = "NAME",
+        env = "CONSOLE_CHANNEL",
+        default_value_t = Channel::stable(),
+        global = true
+    )]
     pub channel: Channel,
 
     /// Directory for everything a daemon started from here stores, instead of the per-user
@@ -268,6 +275,16 @@ mod tests {
         let cli = Cli::try_parse_from(["console", "--channel", "t-a", "--no-activate"]).unwrap();
         assert_eq!(cli.global.channel.as_str(), "t-a");
         assert_eq!(cli.window.given(), Some("--no-activate"));
+    }
+
+    /// Spec §6.8: inside a kernel session `CONSOLE_CHANNEL` names its daemon's channel, which
+    /// `--channel` defaults to (`tests/cli.rs` runs the commands in a kernel without it).
+    #[test]
+    fn the_channel_defaults_to_the_kernels_variable() {
+        let command = Cli::command();
+        let channel = command.get_arguments().find(|arg| arg.get_id() == "channel");
+        let env = channel.and_then(clap::Arg::get_env);
+        assert_eq!(env, Some(std::ffi::OsStr::new("CONSOLE_CHANNEL")));
     }
 
     #[test]
