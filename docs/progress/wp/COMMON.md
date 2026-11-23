@@ -113,6 +113,9 @@ The local Windows PC is the human's working machine. These rules come from four 
 4. Compile checks pass for the spec §13.5 targets your crates can build for (from the Linux
    builder: `check --target x86_64-unknown-linux-gnu`; `--target aarch64-apple-darwin` where no C
    dependency prevents it — quote the error line if one does).
+   If you change `apps/console*`, `crates/console-ui` or anything they depend on, also run
+   `remote run --os windows --gpui -- xtask ci --gui`: plain `xtask ci` builds only the default
+   members and never runs those crates' tests (the CLI's unit tests live in `apps/console`).
 5. Every MUST in your spec sections has a test, or the report says why not yet.
 6. No new `todo!()`, `unimplemented!()`, or `#[ignore]`; no weakened or deleted assertions; no
    values tuned to make a test or benchmark pass.
