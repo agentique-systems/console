@@ -20,8 +20,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::Notify;
 
 /// The most output that waits between a kernel's reader thread and the host's loop
-/// *(tunable)*: two of the reader's largest reads (`crate::kernel::READ_CHUNK`).
-pub const OUTPUT_QUEUE_BYTES: usize = 2 * crate::kernel::READ_CHUNK;
+/// *(tunable)*: 1 MiB, sixteen of the reader's largest reads (`crate::kernel::READ_CHUNK`), so
+/// that the reader goes on draining the terminal through a few milliseconds of the loop being
+/// behind (a Linux pseudoterminal's writer slows down while its buffer is full; spec §1.5
+/// M-08).
+pub const OUTPUT_QUEUE_BYTES: usize = 16 * crate::kernel::READ_CHUNK;
 
 /// What the loop takes from the queue, in this order.
 #[derive(Debug, PartialEq, Eq)]
@@ -132,10 +135,15 @@ impl OutputSender {
             return true;
         }
         let mut state = self.0.state();
-        while !state.closed
-            && !state.bytes.is_empty()
-            && state.bytes.len() + bytes.len() > OUTPUT_QUEUE_BYTES
-        {
+        let full = |state: &State| {
+            !state.closed
+                && !state.bytes.is_empty()
+                && state.bytes.len() + bytes.len() > OUTPUT_QUEUE_BYTES
+        };
+        if full(&*state) {
+            crate::profile::add(crate::profile::Counter::QueueFull, 1);
+        }
+        while full(&*state) {
             state = self.0.room.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         if state.closed {

@@ -21,6 +21,8 @@ pub(crate) enum Counter {
     ReadNs,
     /// Time the reader took to append what it read to the loop's queue, waiting while it was full.
     HandNs,
+    /// Appends that waited for room in the loop's queue (the loop was behind).
+    QueueFull,
     /// Turns of the loop.
     Turns,
     /// Time feeding the engine the pseudoterminal's bytes (scanner, emulator, logical lines,
@@ -117,7 +119,7 @@ mod counting {
         let span = if last > first { (last - first) as f64 / 1e6 } else { 0.0 };
         format!(
             "span {span:.1} ms from the first read to the last; reader: {} reads, {:.1} MB, mean \
-             {:.1} KiB, {} full, reading {:.1} ms, handing over {:.1} ms; loop: {} turns, feeding \
+             {:.1} KiB, {} full, reading {:.1} ms, handing over {:.1} ms ({} waits for room); loop: {} turns, feeding \
              {:.1} ms, actions and timers {:.1} ms, queueing frames {:.1} ms, woken {:.1} ms; \
              waited for chunks {} times {:.1} ms, for the daemon {} times {:.1} ms, for the \
              writer's room {} times {:.1} ms, for other things {} times {:.1} ms; writer: {} \
@@ -128,6 +130,7 @@ mod counting {
             get(Counter::FullReads),
             ms(Counter::ReadNs),
             ms(Counter::HandNs),
+            get(Counter::QueueFull),
             get(Counter::Turns),
             ms(Counter::FeedNs),
             ms(Counter::ActNs),
