@@ -10,6 +10,11 @@
 //! ends with `prune`, which deregisters older images and deletes their snapshots, except an
 //! image a live builder still runs from (a later `prune` or `sweep` removes it once that builder
 //! is gone). The checkout must be clean: an image is made from committed code only.
+//!
+//! An OS can have one more kind of image: `remote ami build --os windows --wsl` bakes the
+//! `windows-wsl` image ([`ImageKind::Wsl`], tag `ConsoleImage=wsl`) for `remote run --wsl`, on a
+//! builder with nested virtualization, in two parts with a restart between them (see `scripts`,
+//! "WSL builders"). Each kind has its own current image.
 
 use std::time::{Duration, Instant};
 
@@ -19,6 +24,7 @@ use serde_json::{Value, json};
 use super::aws::{ArgFile, array_at, str_at, tag};
 use super::builder::{self, Launch, Outcome};
 use super::lease::{self, S3Store};
+use super::prices::Hardware;
 use super::run as remote_run;
 use super::scripts::{self, Source, Toolchain};
 use super::setup::Infra;
@@ -27,6 +33,50 @@ use super::{Ctx, Os, clock};
 
 /// The bake may run this long.
 const BAKE_TIMEOUT_MINUTES: u64 = 150;
+
+/// The second part of the `windows-wsl` bake may run this long.
+const WSL_FINISH_TIMEOUT_MINUTES: u64 = 30;
+
+/// How long the `windows-wsl` bake waits for the instance to come back from its restart.
+const RESTART_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// The tag that names an image's kind; an image without it is the plain image of its OS.
+pub const KIND_KEY: &str = "ConsoleImage";
+
+/// What an image holds beyond its OS's builder image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    /// The builder image of its OS.
+    Plain,
+    /// `windows-wsl`: the Windows image plus WSL (its features, the pinned package, and the
+    /// pinned Ubuntu root file system), for `remote run --wsl` on builders with nested
+    /// virtualization (or bare metal).
+    Wsl,
+}
+
+impl ImageKind {
+    /// The `ConsoleImage` tag value (`None` for a plain image).
+    pub fn tag(self) -> Option<&'static str> {
+        match self {
+            ImageKind::Plain => None,
+            ImageKind::Wsl => Some("wsl"),
+        }
+    }
+
+    /// Parses the `ConsoleImage` tag.
+    pub fn from_tag(tag: Option<&str>) -> ImageKind {
+        if tag == Some("wsl") { ImageKind::Wsl } else { ImageKind::Plain }
+    }
+
+    /// The name of the image of `os` of this kind, as `remote ami list` and the image names
+    /// show it: `windows`, `windows-wsl`.
+    pub fn label(self, os: Os) -> String {
+        match self.tag() {
+            Some(kind) => format!("{}-{kind}", os.name()),
+            None => os.name().to_string(),
+        }
+    }
+}
 
 /// A machine image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +87,8 @@ pub struct Image {
     pub name: String,
     /// `ConsoleOs` tag (`None` for base images).
     pub os: Option<Os>,
+    /// `ConsoleImage` tag.
+    pub kind: ImageKind,
     /// Creation time.
     pub created_at: u64,
     /// State (`available`, `pending`, ...).
@@ -56,6 +108,7 @@ pub fn parse_images(value: &Value) -> Vec<Image> {
                 id: str_at(i, "/ImageId")?.to_string(),
                 name: str_at(i, "/Name").unwrap_or("").to_string(),
                 os: tag(i, tags::OS_KEY).and_then(Os::from_name),
+                kind: ImageKind::from_tag(tag(i, KIND_KEY)),
                 created_at: str_at(i, "/CreationDate").and_then(clock::parse_utc).unwrap_or(0),
                 state: str_at(i, "/State").unwrap_or("").to_string(),
                 root_device: str_at(i, "/RootDeviceName").unwrap_or("/dev/sda1").to_string(),
@@ -83,17 +136,17 @@ pub fn list_images(ctx: &Ctx) -> anyhow::Result<Vec<Image>> {
     Ok(images)
 }
 
-/// Splits images into the current one per OS (the newest available) and the rest.
+/// Splits images into the current one per OS and kind (the newest available) and the rest.
 pub fn split_current(images: &[Image]) -> (Vec<Image>, Vec<Image>) {
     let mut current: Vec<Image> = Vec::new();
     let mut older = Vec::new();
     let mut sorted = images.to_vec();
     sorted.sort_by_key(|i| std::cmp::Reverse(i.created_at));
     for image in sorted {
-        let first_for_os = image.state == "available"
+        let first_of_kind = image.state == "available"
             && image.os.is_some()
-            && !current.iter().any(|c| c.os == image.os);
-        if first_for_os {
+            && !current.iter().any(|c| c.os == image.os && c.kind == image.kind);
+        if first_of_kind {
             current.push(image);
         } else if image.state != "pending" {
             older.push(image);
@@ -102,10 +155,15 @@ pub fn split_current(images: &[Image]) -> (Vec<Image>, Vec<Image>) {
     (current, older)
 }
 
-/// The current image of `os`.
+/// The current plain image of `os`.
 pub fn current(ctx: &Ctx, os: Os) -> anyhow::Result<Option<Image>> {
+    current_of(ctx, os, ImageKind::Plain)
+}
+
+/// The current image of `os` of `kind`.
+pub fn current_of(ctx: &Ctx, os: Os, kind: ImageKind) -> anyhow::Result<Option<Image>> {
     let (current, _) = split_current(&list_images(ctx)?);
-    Ok(current.into_iter().find(|i| i.os == Some(os)))
+    Ok(current.into_iter().find(|i| i.os == Some(os) && i.kind == kind))
 }
 
 /// Arguments for `cargo xtask remote ami`.
@@ -122,6 +180,10 @@ enum Action {
         /// OS of the image.
         #[arg(long, value_enum)]
         os: Os,
+        /// The `windows-wsl` image (with `--os windows`): WSL and Ubuntu 24.04 for
+        /// `remote run --wsl`, baked on a builder with nested virtualization.
+        #[arg(long)]
+        wsl: bool,
     },
     /// List the project's images.
     List {
@@ -140,7 +202,13 @@ enum Action {
 /// Runs `cargo xtask remote ami ...`.
 pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<()> {
     match args.action {
-        Action::Build { os } => build(ctx, os),
+        Action::Build { os, wsl } => {
+            let kind = if wsl { ImageKind::Wsl } else { ImageKind::Plain };
+            if wsl && !os.is_windows() {
+                bail!("--wsl needs --os windows");
+            }
+            build(ctx, os, kind)
+        }
         Action::List { os } => {
             let (current, _) = split_current(&list_images(ctx)?);
             for image in list_images(ctx)? {
@@ -151,7 +219,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<()> {
                 println!(
                     "{}  {:<12} {:<9} {:<7} {}  {}",
                     image.id,
-                    image.os.map_or("?", Os::name),
+                    image.os.map_or_else(|| "?".to_string(), |os| image.kind.label(os)),
                     image.state,
                     mark,
                     clock::format_utc(image.created_at),
@@ -223,7 +291,7 @@ pub fn delete_snapshot(ctx: &Ctx, snapshot: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
+fn build(ctx: &Ctx, os: Os, kind: ImageKind) -> anyhow::Result<()> {
     let started = Instant::now();
     if remote_run::is_dirty(ctx)? {
         bail!("the checkout has uncommitted changes; an image is made from committed code only");
@@ -247,7 +315,13 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
         .into_iter()
         .next()
         .context("base image not found")?;
-    println!("bake: {} from {} ({}), Rust {}", os.name(), base.id, base.name, toolchain.channel);
+    println!(
+        "bake: {} from {} ({}), Rust {}",
+        kind.label(os),
+        base.id,
+        base.name,
+        toolchain.channel
+    );
 
     let launch = Launch {
         os,
@@ -261,6 +335,10 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
         spot: false,
         instance_type: None,
         scratch_gib: None,
+        // The windows-wsl image is made where its builders run: its restart turns the
+        // hypervisor on, which the bake checks.
+        hardware: if kind == ImageKind::Wsl { Hardware::Nested } else { Hardware::Standard },
+        gpu_driver: None,
     };
     let bake_instance = builder::launch(ctx, &infra, &launch)?;
     let store = S3Store::new(&ctx.aws, ctx.bucket());
@@ -270,7 +348,7 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
     // The lease tells `sweep` that the bake instance is busy; without it, do not bake at all.
     let held = lease::acquire(&store, &bake_instance.id, &run_id, clock::now(), ttl);
     let result = match &held {
-        Ok(Some(_)) => bake_on(ctx, os, &toolchain, &source, &bake_instance, &id, started),
+        Ok(Some(_)) => bake_on(ctx, os, kind, &toolchain, &source, &bake_instance, &id, started),
         Ok(None) => Err(anyhow::anyhow!("the new bake instance has no free lease")),
         Err(error) => Err(anyhow::anyhow!("cannot take the bake lease: {error:#}")),
     };
@@ -294,15 +372,77 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The name of the image a bake makes: `console-<os>-<bake ID>`. Image names are unique per
-/// account and region, so the name carries the bake ID's random part as well as its time.
-fn image_name(os: Os, bake_id: &str) -> String {
-    format!("console-{}-{bake_id}", os.name())
+/// The name of the image a bake makes: `console-<os>[-wsl]-<bake ID>`. Image names are unique
+/// per account and region, so the name carries the bake ID's random part as well as its time.
+fn image_name(os: Os, kind: ImageKind, bake_id: &str) -> String {
+    format!("console-{}-{bake_id}", kind.label(os))
 }
 
+/// The tags of a baked image and its snapshot.
+fn image_tags(os: Os, kind: ImageKind, toolchain: &str, commit: &str) -> Tags {
+    let tags = Tags::new("ami", None)
+        .with(tags::OS_KEY, os.name())
+        .with("ConsoleToolchain", toolchain)
+        .with("ConsoleCommit", commit);
+    match kind.tag() {
+        Some(value) => tags.with(KIND_KEY, value),
+        None => tags,
+    }
+}
+
+/// Sends one part of a bake and follows it to a successful end.
+fn bake_part(
+    ctx: &Ctx,
+    instance: &builder::Builder,
+    os: Os,
+    script: &str,
+    timeout_minutes: u64,
+    comment: &str,
+) -> anyhow::Result<()> {
+    let command = builder::send(ctx, instance, os, script, timeout_minutes * 60, comment)?;
+    let mut log = Vec::new();
+    match builder::follow(ctx, instance, &command, &mut log)? {
+        Outcome::Finished { status, code } if status == "Success" && code == 0 => Ok(()),
+        Outcome::Finished { status, code } => bail!("bake failed: {status}, exit code {code}"),
+        Outcome::Lost(reason) => bail!("bake instance lost: {reason}"),
+        Outcome::Abandoned(reason) => bail!("bake abandoned: {reason}"),
+    }
+}
+
+/// Waits until the bake instance has booted again after the restart the first part of the
+/// `windows-wsl` bake requested (a short probe through SSM, sent again until it says so).
+fn wait_restarted(ctx: &Ctx, instance: &builder::Builder) -> anyhow::Result<()> {
+    let started = Instant::now();
+    // The restart begins 30 seconds after the first part ended.
+    std::thread::sleep(Duration::from_secs(60));
+    let probe = scripts::bake_wsl_restarted();
+    loop {
+        let result = builder::wait_online(ctx, &instance.id, RESTART_WAIT).and_then(|_| {
+            builder::run_short(ctx, instance, Os::Windows, &probe, "console bake restart probe")
+        });
+        match result {
+            Ok(output) => {
+                println!("bake: {}", output.trim());
+                return Ok(());
+            }
+            Err(error) if started.elapsed() < RESTART_WAIT => {
+                println!("bake: not back yet ({error:#}); probing again");
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            Err(error) => bail!(
+                "{}: not back from its restart after {} minutes: {error:#}",
+                instance.id,
+                RESTART_WAIT.as_secs() / 60
+            ),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn bake_on(
     ctx: &Ctx,
     os: Os,
+    kind: ImageKind,
     toolchain: &Toolchain,
     source: &Source<'_>,
     instance: &builder::Builder,
@@ -311,29 +451,26 @@ fn bake_on(
 ) -> anyhow::Result<String> {
     builder::wait_online(ctx, &instance.id, Duration::from_secs(20 * 60))?;
     println!("bake: {} online after {} s", instance.id, started.elapsed().as_secs());
-    let script = scripts::bake(os, toolchain, source);
-    let comment = format!("console remote ami build {}", os.name());
-    let command = builder::send(ctx, instance, os, &script, BAKE_TIMEOUT_MINUTES * 60, &comment)?;
-    let mut log = Vec::new();
-    match builder::follow(ctx, instance, &command, &mut log)? {
-        Outcome::Finished { status, code } if status == "Success" && code == 0 => {}
-        Outcome::Finished { status, code } => bail!("bake failed: {status}, exit code {code}"),
-        Outcome::Lost(reason) => bail!("bake instance lost: {reason}"),
-        Outcome::Abandoned(reason) => bail!("bake abandoned: {reason}"),
-    }
+    let wsl = kind == ImageKind::Wsl;
+    let script = scripts::bake(os, toolchain, source, wsl);
+    let comment = format!("console remote ami build {}", kind.label(os));
+    bake_part(ctx, instance, os, &script, BAKE_TIMEOUT_MINUTES, &comment)?;
     println!("bake: tools installed after {} min", started.elapsed().as_secs() / 60);
+    if wsl {
+        wait_restarted(ctx, instance)?;
+        let finish = scripts::bake_wsl_finish();
+        bake_part(ctx, instance, os, &finish, WSL_FINISH_TIMEOUT_MINUTES, &comment)?;
+        println!("bake: WSL ready after {} min", started.elapsed().as_secs() / 60);
+    }
 
-    let name = image_name(os, id);
-    let tags = Tags::new("ami", None)
-        .with(tags::OS_KEY, os.name())
-        .with("ConsoleToolchain", &toolchain.channel)
-        .with("ConsoleCommit", source.commit);
+    let name = image_name(os, kind, id);
+    let tags = image_tags(os, kind, &toolchain.channel, source.commit);
     let request = json!({
         "InstanceId": instance.id,
         "Name": name,
         "Description": format!(
             "Console {} builder, Rust {}, libraries of {}",
-            os.name(),
+            kind.label(os),
             toolchain.channel,
             source.commit
         ),
@@ -368,9 +505,49 @@ mod tests {
     #[test]
     fn a_bake_names_its_image_after_its_id_with_the_random_part() {
         let id = clock::new_id();
-        let name = image_name(Os::Windows, &id);
+        let name = image_name(Os::Windows, ImageKind::Plain, &id);
         assert_eq!(name, format!("console-windows-{id}"));
         assert!(name.ends_with(&id[id.len() - 4..]), "{name}");
+        assert_eq!(
+            image_name(Os::Windows, ImageKind::Wsl, &id),
+            format!("console-windows-wsl-{id}")
+        );
+    }
+
+    #[test]
+    fn the_wsl_image_is_tagged_as_its_own_kind_and_the_plain_one_is_not() {
+        let plain = image_tags(Os::Windows, ImageKind::Plain, "1.97.1", "abc1234").list();
+        assert!(!plain.to_string().contains(KIND_KEY));
+        let wsl = image_tags(Os::Windows, ImageKind::Wsl, "1.97.1", "abc1234").list();
+        assert!(wsl.to_string().contains(r#"{"Key":"ConsoleImage","Value":"wsl"}"#));
+        assert!(wsl.to_string().contains(r#"{"Key":"ConsoleOs","Value":"windows"}"#));
+        assert!(wsl.to_string().contains(r#"{"Key":"Project","Value":"console"}"#));
+        for kind in [ImageKind::Plain, ImageKind::Wsl] {
+            assert_eq!(ImageKind::from_tag(kind.tag()), kind);
+        }
+        assert_eq!(ImageKind::Wsl.label(Os::Windows), "windows-wsl");
+        assert_eq!(ImageKind::Plain.label(Os::LinuxX64), "linux-x64");
+    }
+
+    #[test]
+    fn each_kind_of_image_has_its_own_current_one_and_prune_keeps_both() {
+        let wsl = |id: &str, created| Image {
+            kind: ImageKind::Wsl,
+            ..image(id, Some(Os::Windows), created, "available")
+        };
+        let images = vec![
+            image("w-plain-old", Some(Os::Windows), 1, "available"),
+            wsl("w-wsl-old", 2),
+            image("w-plain", Some(Os::Windows), 3, "available"),
+            wsl("w-wsl", 4),
+        ];
+        let (current, older) = split_current(&images);
+        let ids = |list: &[Image]| list.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&current), ["w-wsl", "w-plain"]);
+        assert_eq!(ids(&older), ["w-wsl-old", "w-plain-old"]);
+        let (remove, keep) = prunable(&older, Some(Os::Windows), &[]);
+        assert_eq!(remove.len(), 2);
+        assert!(keep.is_empty());
     }
 
     #[test]
@@ -401,6 +578,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             os,
+            kind: ImageKind::Plain,
             created_at: created,
             state: state.into(),
             root_device: "/dev/sda1".into(),

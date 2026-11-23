@@ -1,13 +1,20 @@
 //! Every tool a builder image downloads, pinned by version and SHA-256.
 //!
 //! Sources of the hashes: the SHA-256 digests GitHub records for release assets (nextest,
-//! cargo-deny, sccache, PowerShell, Git for Windows, Neovim), the SHA-256 python.org publishes
-//! for each release file (its downloads API), the `.sha256` files rustup publishes, the hash
-//! segment of Microsoft's fixed-version Build Tools download URL (verified by hashing the
-//! file), and, for the AWS CLI (which publishes no hashes), the hash of the file downloaded
-//! over TLS from `awscli.amazonaws.com`. A mismatch fails the image build.
+//! cargo-deny, sccache, PowerShell, Git for Windows, Neovim, WSL), the SHA-256 python.org
+//! publishes for each release file (its downloads API), the `.sha256` files rustup publishes,
+//! Canonical's `SHA256SUMS` beside the Ubuntu WSL image, the hash segment of Microsoft's
+//! fixed-version Build Tools download URL (verified by hashing the file), and, for the AWS CLI
+//! (which publishes no hashes), the hash of the file downloaded over TLS from
+//! `awscli.amazonaws.com`. A mismatch fails the image build.
 //!
 //! Operating-system packages (apt on Ubuntu) are verified by their archive signatures instead.
+//!
+//! The NVIDIA driver of the GPU builders ([`NVIDIA_GRID`]) is pinned by its S3 object version
+//! in AWS's driver bucket for EC2 (an object version never changes) and by its SHA-256 (read on
+//! a builder; AWS publishes none): the client uses the farm's copy only when S3 reports that
+//! SHA-256 for it, and the builder checks the SHA-256 and NVIDIA's Authenticode signature before
+//! it installs it.
 
 use super::Os;
 
@@ -37,9 +44,84 @@ pub struct Pins {
     pub deny: Download,
     /// `sccache` (tar.gz).
     pub sccache: Download,
+    /// Linux only: PowerShell 7 (tar.gz; Ubuntu's archive has no `pwsh`), for the scenarios
+    /// and the runbook of Scenario I on Linux.
+    pub linux_pwsh: Option<Download>,
     /// Windows only: the tools only the Windows image has.
     pub windows: Option<WindowsPins>,
 }
+
+/// What the `windows-wsl` image adds (`remote ami build --os windows --wsl`): WSL itself and the
+/// distribution each `--wsl` run imports for its standard user.
+#[derive(Clone, Copy, Debug)]
+pub struct WslPins {
+    /// The WSL package (MSI) from Microsoft's GitHub releases.
+    pub msi: Download,
+    /// Ubuntu 24.04 LTS for WSL, Canonical's root file system (tar.gz).
+    pub rootfs: Download,
+}
+
+/// The WSL package and distribution of the `windows-wsl` image.
+pub const WSL: WslPins = WslPins {
+    msi: Download {
+        name: "WSL",
+        version: "3.0.5.0",
+        url: "https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi",
+        sha256: "2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa",
+    },
+    rootfs: Download {
+        name: "Ubuntu 24.04 for WSL",
+        version: "20240423",
+        url: "https://cloud-images.ubuntu.com/wsl/releases/24.04/20240423/ubuntu-noble-wsl-amd64-24.04lts.rootfs.tar.gz",
+        sha256: "2a790896740b14d637dbdc583cce1ba081ac53b9e9cdb46dc09a2f73abbd9934",
+    },
+};
+
+/// One object version in an S3 bucket: what [`NVIDIA_GRID`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3Object {
+    /// Tool name, for logs.
+    pub name: &'static str,
+    /// The bucket.
+    pub bucket: &'static str,
+    /// The key.
+    pub key: &'static str,
+    /// The object version (the bucket keeps versions; a version's content never changes).
+    pub version_id: &'static str,
+    /// The size in bytes, which the builder checks.
+    pub size: u64,
+    /// The ETag S3 reports for the version (a multipart upload's: not a hash of the file).
+    pub etag: &'static str,
+    /// Lowercase hex SHA-256 of the file, checked on the farm's copy and on the builder.
+    pub sha256: &'static str,
+}
+
+impl S3Object {
+    /// The file name: the last part of the key.
+    pub fn file_name(&self) -> &'static str {
+        self.key.rsplit('/').next().unwrap_or(self.key)
+    }
+}
+
+/// The NVIDIA GRID driver of the GPU builders (`remote run --desktop --gpu`), for Windows Server
+/// 2025 on G4dn, G5, and G6, from AWS's driver bucket for EC2 instances (AWS licenses it for use
+/// on EC2; it is the driver AWS documents for graphics on these types). Its version and size
+/// as `list-object-versions` reports them (grid-20.2, driver 596.86, 2026-08-14). The bucket
+/// is readable by any AWS account, not by the builders' role: the run's client copies this
+/// version into the farm's bucket (`bundles/`, which builders may read and not write) and uses
+/// the copy only when S3 reports its SHA-256 as pinned, and the builder checks the SHA-256 and
+/// NVIDIA's Authenticode signature before it installs it.
+pub const NVIDIA_GRID: S3Object = S3Object {
+    name: "NVIDIA GRID driver",
+    bucket: "ec2-windows-nvidia-drivers",
+    key: "grid-20.2/596.86__grid_win10_win11_server2022_server2025_dch_64bit_international_aws_swl.exe",
+    version_id: "w1r6WqhUSf11po1LklM3nywhLykXeavP",
+    size: 748_151_912,
+    etag: "65dc23a5d3989f0ab34e3861fec1504e-90",
+    // Read on a builder from the farm's copy (made from this version only while it had the
+    // pinned ETag), run 20261122-234345-52e5.
+    sha256: "e847099942f9e17e859fc151e725aeab9d23639c54d976a651732691b5fca6a1",
+};
 
 /// The downloads only the Windows image has.
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +189,12 @@ pub fn for_os(os: Os) -> Pins {
                 url: "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-aarch64-unknown-linux-musl.tar.gz",
                 sha256: "3e47fc4a71b1ddd1b4294a0de9d34498922fdf41e3cd0bda5df3954e3d6deb9d",
             },
+            linux_pwsh: Some(Download {
+                name: "PowerShell",
+                version: "7.6.9",
+                url: "https://github.com/PowerShell/PowerShell/releases/download/v7.6.9/powershell-7.6.9-linux-arm64.tar.gz",
+                sha256: "02eb9991af447c7e7fe881acde195961afd397c40b8eb1c2b3856b84ec2d85f2",
+            }),
             windows: None,
         },
         Os::LinuxX64 => Pins {
@@ -140,6 +228,12 @@ pub fn for_os(os: Os) -> Pins {
                 url: "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-unknown-linux-musl.tar.gz",
                 sha256: "aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd",
             },
+            linux_pwsh: Some(Download {
+                name: "PowerShell",
+                version: "7.6.9",
+                url: "https://github.com/PowerShell/PowerShell/releases/download/v7.6.9/powershell-7.6.9-linux-x64.tar.gz",
+                sha256: "1da6d6d6035d651f20e70ddee7c4c15ac6ab8b9fb40ee92240d91263f28a884b",
+            }),
             windows: None,
         },
         Os::Windows => Pins {
@@ -173,6 +267,7 @@ pub fn for_os(os: Os) -> Pins {
                 url: "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-pc-windows-msvc.tar.gz",
                 sha256: "130e4f8eb672e76590e9993c2ab890c4763b88238577bb11d8062158c7698353",
             },
+            linux_pwsh: None,
             windows: Some(WindowsPins {
                 git: Download {
                     name: "Git for Windows",
@@ -255,8 +350,50 @@ mod tests {
     fn all(os: Os) -> Vec<Download> {
         let p = for_os(os);
         let mut list = vec![p.aws_cli, p.rustup_init, p.nextest, p.deny, p.sccache];
+        list.extend(p.linux_pwsh);
         list.extend(p.windows.iter().flat_map(WindowsPins::all));
+        if os == Os::Windows {
+            list.extend([WSL.msi, WSL.rootfs]);
+        }
         list
+    }
+
+    #[test]
+    fn linux_images_get_powershell_and_the_wsl_image_wsl_and_ubuntu_for_x64() {
+        assert!(for_os(Os::Windows).linux_pwsh.is_none());
+        for os in [Os::LinuxArm64, Os::LinuxX64] {
+            let pwsh = for_os(os).linux_pwsh.unwrap();
+            // The same PowerShell as on Windows.
+            assert_eq!(pwsh.version, for_os(Os::Windows).windows.unwrap().pwsh.version);
+            assert!(pwsh.url.ends_with(&format!(
+                "-linux-{}.tar.gz",
+                match os {
+                    Os::LinuxArm64 => "arm64",
+                    _ => "x64",
+                }
+            )));
+        }
+        assert!(WSL.msi.url.ends_with(&format!("/wsl.{}.x64.msi", WSL.msi.version)));
+        assert!(
+            WSL.rootfs.url.contains("/wsl/releases/24.04/") && WSL.rootfs.url.contains("amd64")
+        );
+        assert!(WSL.rootfs.url.ends_with(".tar.gz"), "wsl --import takes a tar");
+    }
+
+    #[test]
+    fn the_gpu_driver_is_one_fixed_object_version_of_aws_driver_bucket() {
+        assert_eq!(NVIDIA_GRID.bucket, "ec2-windows-nvidia-drivers");
+        assert!(!NVIDIA_GRID.key.starts_with("latest/"), "a versioned folder, not latest/");
+        assert!(NVIDIA_GRID.key.contains("server2025"));
+        assert_eq!(NVIDIA_GRID.version_id.len(), 32);
+        const { assert!(NVIDIA_GRID.size > 100 << 20) };
+        // Pinned by its SHA-256 too, as every download of the farm.
+        assert_eq!(NVIDIA_GRID.sha256.len(), 64);
+        assert!(NVIDIA_GRID.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(
+            NVIDIA_GRID.file_name(),
+            "596.86__grid_win10_win11_server2022_server2025_dch_64bit_international_aws_swl.exe"
+        );
     }
 
     #[test]
@@ -284,18 +421,23 @@ mod tests {
                 assert!(d.url.starts_with("https://"), "{}", d.url);
                 assert_eq!(d.sha256.len(), 64, "{}", d.name);
                 assert!(d.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-                assert!(d.url.contains(d.version) || d.name == "Visual Studio Build Tools");
+                assert!(
+                    d.url.contains(d.version) || d.name == "Visual Studio Build Tools",
+                    "{}",
+                    d.url
+                );
             }
         }
     }
 
     #[test]
     fn each_os_gets_binaries_for_its_own_architecture() {
+        // PowerShell names the architectures arm64 and x64.
         for d in all(Os::LinuxArm64) {
-            assert!(d.url.contains("aarch64"), "{}", d.url);
+            assert!(d.url.contains("aarch64") || d.url.contains("-linux-arm64."), "{}", d.url);
         }
         for d in all(Os::LinuxX64) {
-            assert!(d.url.contains("x86_64"), "{}", d.url);
+            assert!(d.url.contains("x86_64") || d.url.contains("-linux-x64."), "{}", d.url);
         }
         assert!(for_os(Os::Windows).windows.is_some());
         assert!(for_os(Os::LinuxArm64).windows.is_none());

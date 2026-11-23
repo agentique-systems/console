@@ -30,6 +30,10 @@ pub const MEMORY_KEY: &str = "ConsoleMemGiB";
 /// versions never take a `serial` or `desktop` builder.
 pub const REUSE_KEY: &str = "ConsoleReuse";
 
+/// The tag that names what a builder needs beyond its OS (`prices::Hardware`: `standard`,
+/// `nested`, `metal`, `gpu`); a run takes a warm builder only of its own hardware.
+pub const HARDWARE_KEY: &str = "ConsoleHardware";
+
 /// An ordered list of tags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tags(Vec<(String, String)>);

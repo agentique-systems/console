@@ -247,6 +247,8 @@ pub fn trial_launch<'a>(image: &'a ami::Image, purpose: &'a str) -> Launch<'a> {
         spot: false,
         instance_type: None,
         scratch_gib: None,
+        hardware: crate::remote::prices::Hardware::Standard,
+        gpu_driver: None,
     }
 }
 
@@ -821,6 +823,7 @@ mod tests {
             id: "ami-1".into(),
             name: "console-windows-x".into(),
             os: Some(Os::Windows),
+            kind: ami::ImageKind::Plain,
             created_at: 0,
             state: "available".into(),
             root_device: "/dev/sda1".into(),
