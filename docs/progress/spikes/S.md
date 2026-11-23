@@ -53,6 +53,8 @@ Status: see "Results" and "What fails, and why".
 | L-R4 `20261123-113924-52c5` | c082648a | Linux reference builder (c7g.4xlarge, exclusive, scratch volume), `bench` | history: model frame, snapshot, fetch by distance (the twenty floods: see "what fails") |
 | L-R6 `20261123-121257-12e1` | 390a6a7d | same | history again (same figures within noise); the twenty floods ran, their tracking failed |
 | L-R7 `20261123-123451-a320` | f21c052e | same | history again; the twenty floods (M-10, pruning, IPC): **passed** |
+| W-D11 `20261123-131505-95ff` | f21c052e | Windows desktop builder (m7i.2xlarge spot, Basic Render Driver), `bench` + `profile` | M-06 scroll (complete); H lost to a spot interruption |
+| `20261123-124229-a36e`, `-125218-539f`, `-125908-5732` | f21c052e | Windows (desktop twice, reference once) | lost to spot interruptions before or during the test |
 
 ### M-06: scrolling 1,000 and 10,000 cells in the window (Linux, indicative)
 
@@ -181,7 +183,27 @@ panes, watching four screens and fetching their last 64 lines every 16.7 ms.
 
 ### Windows
 
-(pending)
+**M-06 in the window** (W-D11 `20261123-131505-95ff` at f21c052e: Windows desktop builder,
+m6i/m7i.2xlarge, the Basic Render Driver, `bench` + `profile`; the same scripted scroll through
+`workbench.ps1 -Scenario S`, SendInput wheel notches):
+
+| Notebook, part | Frames | p50 | p95 | max | render / layout / prepaint / paint p95 | Rows shaped a frame |
+|---|---:|---:|---:|---:|---|---:|
+| 1,000 cells, up from the end | 233 in 5.0 s | 1.50 ms | 1.94 ms | 3.11 ms | 0.45 / 0.77 / 0.54 / 0.38 | 1.6 |
+| 1,000 cells, down from the start | 236 in 5.0 s | 1.46 ms | 1.75 ms | 2.51 ms | 0.36 / 0.67 / 0.43 / 0.35 | 1.3 |
+| 10,000 cells, up from the end | 223 in 5.0 s | 1.49 ms | 1.83 ms | 2.61 ms | 0.35 / 0.73 / 0.51 / 0.36 | 1.7 |
+| 10,000 cells, down from the start | 239 in 5.0 s | 1.41 ms | 1.67 ms | 2.35 ms | 0.33 / 0.66 / 0.39 / 0.35 | 1.2 |
+
+* **M-06 on the CPU frame time: met, and flat** from 1,000 to 10,000 cells (p95 1.83 against
+  1.94 ms, 1.67 against 1.75 ms). The window drew 45–48 frames a second while the wheel turned.
+* "Go to the start of the notebook": the first cell's output 2.78 s (1,000 cells) and 2.01 s
+  (10,000 cells) after the command, UI Automation polling included; its frames p95 2.7 ms.
+* The screen probe (one wheel notch to the pane's pixels changing on the composed desktop):
+  p50 46.8 ms, p95 62.5 and 62.9 ms, none lost. As M1-11 found for M-02/M-03, the Basic Display
+  Adapter's composition sets these figures (steps of about 16 ms from a floor of 46 ms); the idle
+  typing probe of the same builder is p50 46.9, p95 78.3 ms.
+* The window's working set: 62 MiB at the start, 64 MiB (peak 66) after the 1,000-cell notebook,
+  73 MiB (peak 87) after the 10,000-cell one.
 
 ## What was fixed
 
