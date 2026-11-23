@@ -515,7 +515,7 @@ the delta back.
 
 ## M-05 end to end (Linux, c7g.4xlarge, optimised build)
 
-Measured on the reference builder (M3-05, run RUN_ID at COMMIT, `remote run --exclusive
+Measured on the reference builder (M3-05: bash, zsh and PowerShell 7 in run 20261123-041757-6287 at 4484b8d, fish in run 20261123-043808-6daf at 1be9e59, `remote run --exclusive
 --instance-type c7g.4xlarge --direct-nextest ... -E 'binary(m05e2e)'`, the command `xtask bench
 --os linux-arm64` now runs as its second command), with `--save-baseline quiet` so that the
 driver stores instead of judging. **No baseline is committed**: as for Windows, the e2e baselines
@@ -529,10 +529,10 @@ with the image user's own (empty) configuration.
 | M-05.e2e.bash | 5.70 ms | 8.01 ms | p95 ≤ 15 ms | 3 × 40 |
 | M-05.e2e.zsh | 4.30 ms | 7.33 ms | p95 ≤ 15 ms | 3 × 40 |
 | M-05.e2e.pwsh (PowerShell 7) | 4.23 ms | 7.35 ms | p95 ≤ 15 ms | 3 × 40 |
-| M-05.e2e.fish (Prompt level) | FISH_P50 | FISH_P95 | p95 ≤ 15 ms | FISH_N |
+| M-05.e2e.fish (Prompt level) | 4.03 ms | 4.23 ms | p95 ≤ 15 ms | 3 × 40 |
 
 Each row is the repeat the driver selects (the median of three by p95). The three repeats' p95
-lay within 7.9–8.7 ms (bash), 7.0–7.5 ms (zsh), and 6.7–7.7 ms (PowerShell 7).
+lay within 7.9–8.7 ms (bash), 7.0–7.5 ms (zsh), 6.7–7.7 ms (PowerShell 7), and 4.2–5.1 ms (fish).
 
 Machine: Ubuntu 24.04, Graviton3 (c7g.4xlarge), 16 vCPUs, 32 GiB; the `bench` profile. The
 kernel-level `M-05.bash` (above, about 1.7 ms) is the part inside the shell; fish at Prompt level
@@ -545,9 +545,10 @@ about a second from submit to an idle kernel (debug build, run 20261123-042933-a
 in 92 s, each started within 5 ms), where bash's takes about 12 ms (its 130 samples took 34 s,
 250 ms of each the pause after it). So a Prompt-level shell's
 130 samples outlast nextest's default 120 s, and `xtask bench` runs the scenarios in the `ci`
-profile (180 s). The scenario prints both medians (`submit to the run's end`, `to an idle
-kernel`); why the end of a fish run comes that late is open (engine or daemon; reported by
-M3-05).
+profile (180 s). The scenario prints both medians: for fish on the reference builder 1.013 s to
+the run's end and 1.013 s to an idle kernel, the same every time, a timer's worth; why the end of
+a fish run comes that late is open (the session host's Prompt-level engine or the daemon; the host
+test `fish_runs_at_prompt_level_through_the_host` runs five commands in about a second).
 
 ## M-02 and M-03 on an EC2 desktop (indicative)
 
