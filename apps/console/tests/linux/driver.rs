@@ -776,9 +776,11 @@ fn find_x_window(pid: u32) -> Option<u32> {
 /// The visible top-level X window of process `pid` titled exactly `title`.
 fn find_x_window_titled(pid: u32, title: &str) -> Option<u32> {
     let pattern = format!("^{}$", regex_quoted(title));
+    // `--all`: of the process *and* so named (xdotool's default is either, which is any window
+    // of the process once it has two).
     let text = output(
         "xdotool",
-        &["search", "--onlyvisible", "--pid", &pid.to_string(), "--name", &pattern],
+        &["search", "--all", "--onlyvisible", "--pid", &pid.to_string(), "--name", &pattern],
     )
     .or_else(|| output("xdotool", &["search", "--onlyvisible", "--name", &pattern]))?;
     text.lines().filter_map(|line| line.trim().parse().ok()).next_back()
