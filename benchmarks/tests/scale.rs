@@ -839,10 +839,13 @@ fn report_samples(
         }
         from = *to;
     }
-    let (low, high) = rates.iter().fold((f64::MAX, 0f64), |(lo, hi), r| (lo.min(*r), hi.max(*r)));
-    let flat_ipc = !rates.is_empty() && high <= low * 1.5;
+    // No growth with the history behind it: no later quarter above the first by more than a
+    // quarter (the floods end at different times, so the last quarters may carry less).
+    let first = rates.first().copied().unwrap_or(0.0);
+    let flat_ipc = !rates.is_empty() && rates.iter().all(|rate| *rate <= first * 1.25 + 10.0);
     println!(
-        "TARGET {} IPC volume flat during the floods: KB/s per quarter of the output {:?}",
+        "TARGET {} IPC volume does not grow with history during the floods: KB/s per quarter \
+         of the output {:?}",
         if flat_ipc { "met" } else { "NOT met" },
         rates.iter().map(|r| format!("{r:.1}")).collect::<Vec<_>>()
     );

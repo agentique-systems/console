@@ -169,7 +169,7 @@ pub fn write_notebook(root: &Path, notebook: &Notebook, at: u64) -> Result<Writt
     let mut first = 0usize;
     while first < notebook.cells {
         let end = (first + BATCH).min(notebook.cells);
-        // The cells and their runs, started.
+        // The cells and their runs, queued (each run's output stream exists from here on).
         let mut batch = Vec::with_capacity(end - first);
         let mut txn = store.begin()?;
         for cell in first..end {
@@ -182,23 +182,14 @@ pub fn write_notebook(root: &Path, notebook: &Notebook, at: u64) -> Result<Writt
                 RunOrigin::User,
             )?;
             txn.apply_delta(&queued)?;
-            // The kernel session's own state goes through the run at once (one run at a time
-            // executes, spec §3.6); the document's runs finish after their output is published.
             kernel.submit(run)?;
-            let _ = kernel.dispatch();
-            let number = kernel.run_started(run)?;
-            kernel.run_finished(run)?;
-            let started =
-                document.start_run(run, number, Timestamp(at + cell as u64), None, true, 0)?;
-            txn.apply_delta(&started)?;
             batch.push((cell, run));
         }
         txn.update_kernel_session(&record(&kernel))?;
         txn.commit()?;
 
-        // Their output, written as the daemon writes a run's lines, then published and the
-        // runs finished.
-        let mut writers: Vec<(RunId, OutputWriter)> = Vec::with_capacity(batch.len());
+        // Their output, written to chunk files as the daemon writes a run's lines.
+        let mut writers: Vec<OutputWriter> = Vec::with_capacity(batch.len());
         for (cell, run) in &batch {
             let lines = (0..notebook.lines_per_cell)
                 .map(|line| {
@@ -210,20 +201,35 @@ pub fn write_notebook(root: &Path, notebook: &Notebook, at: u64) -> Result<Writt
             let mut writer = store.output_writer(OutputSource::Run(*run))?;
             writer.append(0, &lines)?;
             store.write_output(&mut writer)?;
-            writers.push((*run, writer));
+            writers.push(writer);
         }
+
+        // One run after the other (spec §3.6: one executes at a time): started, its output
+        // published, finished.
         let mut txn = store.begin()?;
-        for ((cell, _), (run, writer)) in batch.iter().zip(writers.iter_mut()) {
+        for ((cell, run), writer) in batch.iter().zip(writers.iter_mut()) {
+            let (cell, run) = (*cell as u64, *run);
+            let _ = kernel.dispatch();
+            let number = kernel.run_started(run)?;
+            txn.apply_delta(&document.start_run(
+                run,
+                number,
+                Timestamp(at + cell),
+                None,
+                true,
+                0,
+            )?)?;
             let size = txn.publish(writer)?;
-            txn.apply_delta(&document.grow_output(OutputSource::Run(*run), size)?)?;
-            let ended = Timestamp(at + *cell as u64 + 1);
+            txn.apply_delta(&document.grow_output(OutputSource::Run(run), size)?)?;
+            let ended = Timestamp(at + cell + 1);
             txn.apply_delta(&document.finish_run(
-                *run,
+                run,
                 RunStatus::Succeeded,
                 ended,
                 None,
                 false,
             )?)?;
+            kernel.run_finished(run)?;
         }
         txn.update_kernel_session(&record(&kernel))?;
         txn.commit()?;
