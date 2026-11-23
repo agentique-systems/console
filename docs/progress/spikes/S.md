@@ -9,8 +9,9 @@ Status: **mostly met.** M-06 (CPU frame time) met and flat from 1,000 to 10,000 
 platforms and on a Windows GPU; M-10, pruning, IPC volume and distant fetches met on both; H in
 the window passes on the Windows GPU builder and shows typed glyphs promptly on the Linux
 desktop, but not within twice its idle p95 there (software rendering); a click on another
-notebook during a flood is undone by the window's root (KNOWN); M-08 holds on Linux, and on
-Windows was below its target on a slow builder. See "What fails, and why".
+notebook during a flood is undone by the window's root (KNOWN); M-08 holds on both (58 MB/s at
+the final commit; one earlier Windows run was below its target on a slow builder). See "What
+fails, and why".
 
 ## Method
 
@@ -59,7 +60,8 @@ Windows was below its target on a slow builder. See "What fails, and why".
 | L-R6 `20261123-121257-12e1` | 390a6a7d | same | history again (same figures within noise); the twenty floods ran, their tracking failed |
 | L-R7 `20261123-123451-a320` | f21c052e | same | history again; the twenty floods (M-10, pruning, IPC): **passed** |
 | W-R14 `20261123-173358-7d65` | c76f053f | Windows reference builder (c7i.2xlarge, exclusive, scratch volume), `bench` | history and the twenty floods: **passed** (three earlier tries, `20261123-125908-5732` and `-142856-2e27` twice, lost to spot interruptions) |
-| M-08 `20261123-152858-468f` (Linux), `20261123-163329-1acc` (Windows) | 6219e46f | reference builders, exclusive, scratch volume | M-08 at the final code commit; baselines (`bench.md`, "M3-17") |
+| M-08 `20261123-152858-468f` (Linux), `20261123-163329-1acc` (Windows) | 6219e46f | reference builders, exclusive, scratch volume | M-08 before the review's fixes |
+| M-08 `20261123-192927-3d86` (Linux), `20261123-211931-20ea` (Windows) | 0a80869a | same | M-08 at the final code commit; baselines of both platforms from it (`bench.md`, "M3-17") |
 | W-G12 `20261123-135340-f722` | f2aa44b0 | Windows GPU desktop (g4dn.2xlarge, NVIDIA T4, on demand), `bench` + `profile` | M-06 scroll and H: **both passed** |
 | W-D11 `20261123-131505-95ff` | f21c052e | Windows desktop builder (m7i.2xlarge spot, Basic Render Driver), `bench` + `profile` | M-06 scroll (complete); H lost to a spot interruption |
 | W-D15 `20261123-184419-8c6c` | b8f609b6 (the review's fixes) | same | H: **passed**, the click reported as `KNOWN` in `results.json` |
@@ -269,23 +271,23 @@ flood, did not give the other notebook the keyboard: `KNOWN` in `results.json`.
   p95 472 ms (the daemon's one thread, as on Linux). After the floods, 64 lines at a flood's
   first kept line p95 0.367 ms.
 
-### M-08 at the final code commit (6219e46f)
+### M-08 at the final code commit (0a80869a)
 
 `cargo xtask bench --os <os> --metric M-08 --save-baseline` (exclusive reference builders,
 scratch volume, `bench`; details in `docs/progress/bench.md`, "M3-17"):
 
 | OS | Run | End to end (quarters) | Live cell p95 idle / flood |
 |---|---|---|---|
-| Linux c7g.4xlarge | 20261123-152858-468f | **56.9 MB/s** (56.3, 57.2, 57.2, 57.0) | 0.12 / 0.79 ms (6.4 ×) |
-| Windows c7i.2xlarge | 20261123-163329-1acc | **49.2 MB/s** (48.0, 50.0, 49.3, 49.6) | 0.63 / 1.16 ms (1.8 ×) |
+| Linux c7g.4xlarge | 20261123-192927-3d86 | **58.1 MB/s** (56.9, 58.7, 58.8, 58.1) | 0.13 / 0.72 ms (5.5 ×) |
+| Windows c7i.2xlarge | 20261123-211931-20ea | **58.3 MB/s** (57.9, 60.0, 57.9, 57.6) | 0.46 / 0.88 ms (1.9 ×) |
 
-**Linux holds** (M3-07's median 52.5 MB/s). **Windows is below its target in this run** (M3-07's
-median 62.9): every stage of the builder was slower, the pinned ConPTY alone too (136 against
-162–172 MB/s), so the builder, not this package's code (which is not on this path), set it; a
-second run on another builder is the way to confirm. The headless live cell during the
-flood stays within M-08's bound (23.3 ms) by far and **not within twice its idle p95** (the
-baseline M3-07 left for the follow-up package: Linux 4.6–5.5 ×, Windows 1.8–2.8 ×; now Linux
-6.4 ×, Windows 1.8 ×): measured, not changed, as the brief asks.
+**Both hold** (target 50 MB/s; M3-07's medians 52.5 and 62.9). The first runs, at 6219e46f, gave
+Linux 56.9 and Windows **49.2 MB/s** (20261123-163329-1acc): that builder was slower in every
+stage, the pinned ConPTY alone 136 against 154 MB/s here, so the builder set it, as the second
+run on a fresh builder shows. The headless live cell during the flood stays within M-08's bound
+(23.3 ms) by far, and within twice its idle p95 on Windows in this run (1.9 ×) but not on Linux
+(5.5 ×; M3-07 left Linux 4.6–5.5 ×, Windows 1.8–2.8 ×): measured, not changed, as the brief
+asks.
 
 ## What was fixed
 
@@ -327,8 +329,8 @@ The frame never shapes history: rows are shaped once, by content, and only the v
 | A click on another notebook during a flood | The keyboard stays in the flooding notebook (KNOWN in H: Linux both phases, Windows GPU) | `Root::receive` runs `after_change` → `sync_focus` on every daemon message; until a frame has run the focus-in listener that updates the workbench's focused pane, the pane holding GPUI's focus is not the workbench's, so the root moves the focus back | `crates/console-ui/src/root.rs` (multiple-windows agent): in `sync_focus`, adopt the pane that holds the focus (the user moved it) instead of moving it back; or update the workbench on mouse-down |
 | H on Linux: typing within twice its idle p95 | 2.50 and 2.83 × idle (p95 59.5 and 67.4 ms; 0 lost) | lavapipe: a frame takes 19 ms of the main thread (12 ms idle); the window redraws for every daemon message (`Root::receive` ends with `cx.notify()`), so it draws at the most the refresh allows (one frame per two ticks) and a key's echo waits for the frame in progress, a tick, and its own frame | `root.rs`: notify only when the root's own state changed (panes redraw themselves, streamed output at most every 33 ms); measure again; a GPU Linux desktop does not exist on the farm (`remote run --gpu` is Windows only) |
 | Client requests during twenty floods | A window's fetch waits p50 220 ms on Linux, 348 ms on Windows (0.2–0.5 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
+| Windows M-05 end to end, p95 (the baselines at 0a80869a) | PowerShell 7 15.7, Git Bash 22.6, Windows PowerShell 12.1 ms (bound 15 ms); p50 4.1–5.0 ms as first measured | Not established: two or three submits of 10–25 ms in 40 set the p95; M3-17 is not on the submit path, and Linux at the same commit is within (4.2–8.3 ms) | A package owning the submit path: bisect with `xtask bench --metric M-05.e2e` (`bench.md`, "M3-17") |
 | Linux GPU desktop (M-06 "real frame time", H "on a GPU Linux desktop") | Not run | The farm's GPU builders are Windows only | Farm (`xtask/src/remote`), not this package |
-| M-08 on Windows at 6219e46f | 49.2 MB/s in one run (target 50; M3-07's median 62.9) | That builder: every stage slower, the pinned ConPTY alone 136 against 162–172 MB/s; this package changes nothing on the path | A second run on another builder |
 
 ## Proposed decision
 

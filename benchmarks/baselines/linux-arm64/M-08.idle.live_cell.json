@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 100,
-    "min": 88204.0,
-    "p50": 103494.0,
-    "p95": 123460.0,
-    "p99": 159708.0,
-    "max": 4242194.0,
-    "mean": 148193.72
+    "min": 103471.0,
+    "p50": 113134.0,
+    "p95": 130881.0,
+    "p99": 187922.0,
+    "max": 4238909.0,
+    "mean": 156185.28
   },
   "repeats": [
     {
       "count": 100,
-      "min": 88204.0,
-      "p50": 103494.0,
-      "p95": 123460.0,
-      "p99": 159708.0,
-      "max": 4242194.0,
-      "mean": 148193.72
+      "min": 103471.0,
+      "p50": 113134.0,
+      "p95": 130881.0,
+      "p99": 187922.0,
+      "max": 4238909.0,
+      "mean": 156185.28
     }
   ],
   "conditions": {
     "complete": "true",
-    "daemon_working_set_before": "9375744",
-    "daemon_working_set_peak": "16330752",
+    "daemon_working_set_before": "9363456",
+    "daemon_working_set_peak": "16375808",
     "dataset": "1000000000 bytes of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel, 80x24 terminal; daemon budgets Budgets { surface: 500000000, total: 4000000000 }",
-    "disk_bytes_after": "490084706",
-    "first_kept_line_after": "7115445",
+    "disk_bytes_after": "495243721",
+    "first_kept_line_after": "7058904",
     "gating": "informational (spread not measured yet)",
     "keys": "100",
     "lines": "12500001",
     "measures": "the same with nothing else running: the reference for the 2x rule",
-    "overall_mb_per_s": "56.94",
+    "overall_mb_per_s": "58.12",
     "selection": "summary = the repeat with the median P95 (upper median if even)"
   },
   "machine_conditions": "quiet",
-  "run_id": "1795447971-7441",
+  "run_id": "1795462395-7501",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1018-aws",
@@ -53,12 +53,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "6219e46fbc4e244a90b981c6a47f11f00cbb7f3b",
+    "git_commit": "0a80869a1c562b8ee261d8620f9128290dfe8318",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 53,
+    "cpu_load_percent": 47,
     "codegen_units": "profile default"
   }
 }

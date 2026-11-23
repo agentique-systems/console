@@ -646,30 +646,57 @@ xtask remote run --os <os> --exclusive --instance-type <reference> --scratch-vol
 None of them is gated; the scale test fails only on its functional checks (every line, the
 budgets, a viewport of the oldest runs within 100 ms, memory within §10.3).
 
-**M-08 at M3-17's final code commit (6219e46f)**, `cargo xtask bench --os <os> --metric M-08
---save-baseline` (the shipped build, exclusive reference builders, scratch volume):
+**M-08 at M3-17's final code commit (0a80869a, after the review's fixes and main merged)**,
+`cargo xtask bench --os <os> --metric M-08 --save-baseline` (the shipped build, exclusive
+reference builders, scratch volume):
 
 | OS, builder | Run | End to end (quarters) | pty | host | store thread | live cell p95 idle / flood | Daemon |
 |---|---|---|---:|---:|---:|---|---|
-| Linux c7g.4xlarge | 20261123-152858-468f | 56.9 (56.3, 57.2, 57.2, 57.0) | 60.3 | 51.2 | 95.7 | 0.12 / 0.79 ms (6.4 ×) | 8 → 15 MiB |
-| Windows c7i.2xlarge | 20261123-163329-1acc | **49.2** (48.0, 50.0, 49.3, 49.6) | 136.1 | 54.0 | 68.3 | 0.63 / 1.16 ms (1.8 ×) | 15 → 24 MiB |
+| Linux c7g.4xlarge | 20261123-192927-3d86 | 58.1 (56.9, 58.7, 58.8, 58.1) | 55.3 | 54.5 | 96.8 | 0.13 / 0.72 ms (5.5 ×) | 8 → 15 MiB |
+| Windows c7i.2xlarge | 20261123-211931-20ea | 58.3 (57.9, 60.0, 57.9, 57.6) | 154.4 | 62.6 | 76.2 | 0.46 / 0.88 ms (1.9 ×) | 15 → 24 MiB |
 
-M3-17 changes nothing on this path (it changes the window's document view and frame). Linux is
-within M3-07's spread (50.5–54.9 at 546609f) and above it. **Windows is below the 50 MB/s target
-in this one run**, and below M3-07's 59.0–63.9: every stage of this builder was slower, the
-pinned ConPTY alone with no Console code in it too (136.1 against 161.9–171.7 MB/s in M3-07's
-runs), the host stage 54.0 against 66.4–72.8, the store thread 68.3 against 72.5–81.0: the
-builder's spread, which M3-07 measured at about 10 %, here about 20 %. One run per platform was
-asked for; a second Windows run on another builder would separate the builder from the build.
+Both meet M-08's 50 MB/s. The first runs, at 6219e46f, gave Linux 56.9 (20261123-152858-468f)
+and Windows **49.2** MB/s (20261123-163329-1acc): that Windows builder was slower in every
+stage, the pinned ConPTY alone 136.1 against 154.4 MB/s here and 162–172 in M3-07's runs, so
+the second Windows run on a fresh builder confirms it was the builder. M3-17 does not change
+this path (it changes the window's document view and frame). The live cell's flood p95 is
+within twice its idle p95 on Windows in this run (1.9 ×) and not on Linux (5.5 ×), as M3-07
+left it for the follow-up package.
 
 **Baselines from one commit.** Every committed baseline of both platforms was measured at
-6219e46f: `xtask bench --os <os> --save-baseline` (codec, endpoint, session host, M-05,
-emulator), its end-to-end M-05 part, and `--metric M-08`. `xtask bench --save-baseline` copies
-the first command's baselines into the checkout before it starts the second (the end-to-end
-M-05), which `remote run` then refuses as uncommitted changes; the second was run by hand with
-the same arguments and run ID (`remote run ... -E 'binary(m05e2e)' --config
-"env.CONSOLE_BENCH_ARGS='--bench;--run-id;<id>;--save-baseline;quiet'"`), and its baselines
-copied from its results. Runs: Linux `20261123-151412-8cd8` (17), `-151938-22c5` (end-to-end M-05, 4), `-152858-468f` (M-08, 6); Windows `20261123-153413-181e` (16), `-155552-1078` (end-to-end M-05, 3), `-163329-1acc` (M-08, 6). Run ID `bench-1795446851` (Linux) and `bench-1795448052` (Windows) for each suite and its end-to-end part.
+0a80869a: `xtask bench --os <os> --save-baseline` (codec, endpoint, session host, M-05,
+emulator, and its end-to-end M-05 part) and `--metric M-08`. Runs: Linux
+`20261123-193459-c04c` (17) and `-193829-7f39` (end-to-end M-05, 4), run ID `bench-1795462498`,
+and `-192927-3d86` (M-08, 6); Windows `20261123-194825-c634` (16) and `-201805-3e6e`
+(end-to-end M-05, 3: its first two builders were lost to spot interruptions and the local
+watcher was stopped for low memory, so its baselines were copied from the run's results in the
+farm's bucket), run ID `bench-1795463304`, and `-211931-20ea` (M-08, 6).
+
+**Windows M-05 end to end is over its bound at p95** (spec §1.5: p95 ≤ 15 ms; the regression
+gate lists these three as informational, `NOT_GATED`):
+
+| Metric | p50 | p95 (selected repeat) | p95 of the three repeats | First measurement p50 / p95 |
+|---|---:|---:|---|---|
+| `M-05.e2e.pwsh` | 4.55 ms | **15.74 ms** | 15.7, 21.7, 9.9 | 4.72 / 5.71 ms |
+| `M-05.e2e.winps` | 4.96 ms | 12.08 ms | 15.8, 12.1, 10.4 | 4.90 / 5.79 ms |
+| `M-05.e2e.gitbash` | 4.09 ms | **22.56 ms** | 121.4 (first repeat, p50 9.3), 16.8, 22.6 | 4.30 / 5.24 ms |
+
+The median is where the first measurement ("M-05 end to end (Windows)" below: 5c83bc1 and
+2e34b6f, a Xeon 8375C builder) put it, 4–5 ms; the p95 of 40 submits is set by two or three
+submits of 10–25 ms in each repeat (in Git Bash's first repeat also by a slow start). The
+6219e46f baselines showed the same tail (pwsh 17.8, winps 14.2, gitbash 10.3 ms p95). Linux at
+the same commit is well within (bash 8.30, zsh 7.35, pwsh 7.51, fish 4.24 ms p95). Why: not
+established. Nothing in M3-17 is on the submit path (client request, daemon, session host,
+kernel); the candidates are a change merged from main since the first measurement and the
+Windows builders' scheduling noise for single samples (both runs were on Xeon 8488C builders).
+A package that owns the submit path should bisect the tail with `--metric M-05.e2e` across
+main's commits since 5c83bc1.
+
+The Windows session host latencies (`M-04.host.*`, informational on Windows: 20 % spread)
+are 40–48 % above the 6219e46f baselines (console_share p95 260 against 179 µs); the
+emulator throughput (`vt.throughput.*`, informational) 5–9 % below. Linux's gated metrics
+are within 6 % of their 6219e46f baselines; of the informational ones `M-05.pwsh` is 23 %
+slower (its spread 20.6 %) and `M-04.ipc.ping.blocking` 11 %.
 
 ## Noise and gating
 

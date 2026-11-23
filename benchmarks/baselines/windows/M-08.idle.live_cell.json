@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 100,
-    "min": 258600.0,
-    "p50": 357900.0,
-    "p95": 632600.0,
-    "p99": 998000.0,
-    "max": 6542300.0,
-    "mean": 461456.0
+    "min": 229300.0,
+    "p50": 322800.0,
+    "p95": 461500.0,
+    "p99": 555900.0,
+    "max": 4417800.0,
+    "mean": 377547.0
   },
   "repeats": [
     {
       "count": 100,
-      "min": 258600.0,
-      "p50": 357900.0,
-      "p95": 632600.0,
-      "p99": 998000.0,
-      "max": 6542300.0,
-      "mean": 461456.0
+      "min": 229300.0,
+      "p50": 322800.0,
+      "p95": 461500.0,
+      "p99": 555900.0,
+      "max": 4417800.0,
+      "mean": 377547.0
     }
   ],
   "conditions": {
     "complete": "true",
-    "daemon_working_set_before": "16539648",
-    "daemon_working_set_peak": "25661440",
+    "daemon_working_set_before": "16588800",
+    "daemon_working_set_peak": "25911296",
     "dataset": "1000000000 bytes of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel, 80x24 terminal; daemon budgets Budgets { surface: 500000000, total: 4000000000 }",
-    "disk_bytes_after": "476235456",
-    "first_kept_line_after": "7267555",
+    "disk_bytes_after": "480548623",
+    "first_kept_line_after": "7220162",
     "gating": "informational (spread not measured yet)",
     "keys": "100",
     "lines": "12500001",
     "measures": "the same with nothing else running: the reference for the 2x rule",
-    "overall_mb_per_s": "49.22",
+    "overall_mb_per_s": "58.32",
     "selection": "summary = the repeat with the median P95 (upper median if even)"
   },
   "machine_conditions": "quiet",
-  "run_id": "1795452669-7716",
+  "run_id": "1795469568-2912",
   "machine": {
     "os": "Microsoft Windows Server 2025 Datacenter",
     "os_build": "10.0.26100.33822",
@@ -53,7 +53,7 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "6219e46fbc4e244a90b981c6a47f11f00cbb7f3b",
+    "git_commit": "0a80869a1c562b8ee261d8620f9128290dfe8318",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 1,
