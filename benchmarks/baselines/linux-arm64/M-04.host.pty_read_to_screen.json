@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 227,
-    "min": 23899.0,
-    "p50": 28340.0,
-    "p95": 36505.0,
-    "p99": 42182.0,
-    "max": 93626.0,
-    "mean": 29328.497797356828
+    "min": 16134.0,
+    "p50": 28220.0,
+    "p95": 38048.0,
+    "p99": 50327.0,
+    "max": 68584.0,
+    "mean": 29638.0
   },
   "repeats": [
     {
       "count": 227,
-      "min": 22513.0,
-      "p50": 26342.0,
-      "p95": 37217.0,
-      "p99": 51381.0,
-      "max": 77793.0,
-      "mean": 27961.585903083702
+      "min": 13638.0,
+      "p50": 27178.0,
+      "p95": 37886.0,
+      "p99": 47935.0,
+      "max": 79153.0,
+      "mean": 26696.73127753304
     },
     {
       "count": 227,
-      "min": 22550.0,
-      "p50": 27731.0,
-      "p95": 36433.0,
-      "p99": 46325.0,
-      "max": 58791.0,
-      "mean": 28813.321585903082
+      "min": 16134.0,
+      "p50": 28220.0,
+      "p95": 38048.0,
+      "p99": 50327.0,
+      "max": 68584.0,
+      "mean": 29638.0
     },
     {
       "count": 227,
-      "min": 23899.0,
-      "p50": 28340.0,
-      "p95": 36505.0,
-      "p99": 42182.0,
-      "max": 93626.0,
-      "mean": 29328.497797356828
+      "min": 23988.0,
+      "p50": 28523.0,
+      "p95": 39414.0,
+      "p99": 49664.0,
+      "max": 99600.0,
+      "mean": 30262.797356828192
     }
   ],
   "conditions": {
@@ -53,10 +53,10 @@
     "topology": "the session host's loop on a thread of this process, a test daemon on the main thread; one clock sees every hop"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795032739",
+  "run_id": "bench-1795446851",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
-    "os_build": "7.0.0-1017-aws",
+    "os_build": "7.0.0-1018-aws",
     "arch": "aarch64",
     "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
     "logical_cores": 16,
@@ -66,12 +66,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "0fec2b3db5faa22ce1eaec2094e7a25a4d891c09",
+    "git_commit": "6219e46fbc4e244a90b981c6a47f11f00cbb7f3b",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 49,
+    "cpu_load_percent": 43,
     "codegen_units": "profile default"
   }
 }

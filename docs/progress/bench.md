@@ -629,6 +629,48 @@ Linux (4.6–5.5 times): M-08's bound (23.3 ms) met 30 times over, "within twice
 not, which is left to the follow-up that takes host messages' decoding off the daemon's one
 thread.
 
+### M3-17: Spike S (scale), and M-08 at its final commit
+
+Spike S's measurements are in `docs/progress/spikes/S.md`: M-06 in the window (the frame timer of
+`console-ui` feature `profile`, `apps/console/tests/scale.rs`), the document model's frame, the
+snapshot and fetch latency by distance on 10,000 cells, and M-10, pruning and IPC volume with 20
+surfaces of 250 MB (`benchmarks/tests/scale.rs`, feature `flood`), run like M-08:
+
+```text
+xtask remote run --os <os> --exclusive --instance-type <reference> --scratch-volume 40 \
+    --direct-nextest --prepare "build --profile bench -p consoled -p console-host" -- \
+    nextest run --cargo-profile bench --config-file apps/console/tests/scenarios.nextest.toml \
+    -p console-benchmarks --features console-benchmarks/flood --test scale --no-capture
+```
+
+None of them is gated; the scale test fails only on its functional checks (every line, the
+budgets, a viewport of the oldest runs within 100 ms, memory within §10.3).
+
+**M-08 at M3-17's final code commit (6219e46f)**, `cargo xtask bench --os <os> --metric M-08
+--save-baseline` (the shipped build, exclusive reference builders, scratch volume):
+
+| OS, builder | Run | End to end (quarters) | pty | host | store thread | live cell p95 idle / flood | Daemon |
+|---|---|---|---:|---:|---:|---|---|
+| Linux c7g.4xlarge | 20261123-152858-468f | 56.9 (56.3, 57.2, 57.2, 57.0) | 60.3 | 51.2 | 95.7 | 0.12 / 0.79 ms (6.4 ×) | 8 → 15 MiB |
+| Windows c7i.2xlarge | 20261123-163329-1acc | **49.2** (48.0, 50.0, 49.3, 49.6) | 136.1 | 54.0 | 68.3 | 0.63 / 1.16 ms (1.8 ×) | 15 → 24 MiB |
+
+M3-17 changes nothing on this path (it changes the window's document view and frame). Linux is
+within M3-07's spread (50.5–54.9 at 546609f) and above it. **Windows is below the 50 MB/s target
+in this one run**, and below M3-07's 59.0–63.9: every stage of this builder was slower, the
+pinned ConPTY alone with no Console code in it too (136.1 against 161.9–171.7 MB/s in M3-07's
+runs), the host stage 54.0 against 66.4–72.8, the store thread 68.3 against 72.5–81.0: the
+builder's spread, which M3-07 measured at about 10 %, here about 20 %. One run per platform was
+asked for; a second Windows run on another builder would separate the builder from the build.
+
+**Baselines from one commit.** Every committed baseline of both platforms was measured at
+6219e46f: `xtask bench --os <os> --save-baseline` (codec, endpoint, session host, M-05,
+emulator), its end-to-end M-05 part, and `--metric M-08`. `xtask bench --save-baseline` copies
+the first command's baselines into the checkout before it starts the second (the end-to-end
+M-05), which `remote run` then refuses as uncommitted changes; the second was run by hand with
+the same arguments and run ID (`remote run ... -E 'binary(m05e2e)' --config
+"env.CONSOLE_BENCH_ARGS='--bench;--run-id;<id>;--save-baseline;quiet'"`), and its baselines
+copied from its results. Runs: Linux `20261123-151412-8cd8` (17), `-151938-22c5` (end-to-end M-05, 4), `-152858-468f` (M-08, 6); Windows `20261123-153413-181e` (16), `-155552-1078` (end-to-end M-05, 3), `-163329-1acc` (M-08, 6). Run ID `bench-1795446851` (Linux) and `bench-1795448052` (Windows) for each suite and its end-to-end part.
+
 ## Noise and gating
 
 Three runs of the unchanged build on fresh reference instances. Spread = (max - min) / median of

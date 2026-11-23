@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 100,
-    "min": 1519570.0,
-    "p50": 1561822.0,
-    "p95": 1597781.0,
-    "p99": 1625789.0,
-    "max": 1635319.0,
-    "mean": 1564392.35
+    "min": 1580872.0,
+    "p50": 1636520.0,
+    "p95": 1684616.0,
+    "p99": 1708824.0,
+    "max": 1724281.0,
+    "mean": 1638855.71
   },
   "repeats": [
     {
       "count": 100,
-      "min": 1521213.0,
-      "p50": 1562035.0,
-      "p95": 1597342.0,
-      "p99": 1611907.0,
-      "max": 1653068.0,
-      "mean": 1565931.75
+      "min": 1589402.0,
+      "p50": 1630699.0,
+      "p95": 1674296.0,
+      "p99": 1686964.0,
+      "max": 1697418.0,
+      "mean": 1635388.56
     },
     {
       "count": 100,
-      "min": 1509619.0,
-      "p50": 1562864.0,
-      "p95": 1602085.0,
-      "p99": 1610715.0,
-      "max": 1612573.0,
-      "mean": 1564332.08
+      "min": 1573841.0,
+      "p50": 1632999.0,
+      "p95": 1687113.0,
+      "p99": 1700892.0,
+      "max": 1704290.0,
+      "mean": 1637850.51
     },
     {
       "count": 100,
-      "min": 1519570.0,
-      "p50": 1561822.0,
-      "p95": 1597781.0,
-      "p99": 1625789.0,
-      "max": 1635319.0,
-      "mean": 1564392.35
+      "min": 1580872.0,
+      "p50": 1636520.0,
+      "p95": 1684616.0,
+      "p99": 1708824.0,
+      "max": 1724281.0,
+      "mean": 1638855.71
     }
   ],
   "conditions": {
@@ -56,10 +56,10 @@
     "timer": "std::time::Instant in the harness, write to the channel to start marker"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795032739",
+  "run_id": "bench-1795446851",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
-    "os_build": "7.0.0-1017-aws",
+    "os_build": "7.0.0-1018-aws",
     "arch": "aarch64",
     "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
     "logical_cores": 16,
@@ -69,12 +69,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "0fec2b3db5faa22ce1eaec2094e7a25a4d891c09",
+    "git_commit": "6219e46fbc4e244a90b981c6a47f11f00cbb7f3b",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 35,
+    "cpu_load_percent": 31,
     "codegen_units": "profile default"
   }
 }

@@ -1,0 +1,63 @@
+{
+  "schema_version": 2,
+  "metric": "M-08.flood.ingest",
+  "unit": "MB/s",
+  "direction": "higher_is_better",
+  "gate": "p50",
+  "batch": 1,
+  "summary": {
+    "count": 4,
+    "min": 48.012184933541626,
+    "p50": 49.294405946545446,
+    "p95": 49.97850724752257,
+    "p99": 49.97850724752257,
+    "max": 49.97850724752257,
+    "mean": 49.23031361748368
+  },
+  "repeats": [
+    {
+      "count": 4,
+      "min": 48.012184933541626,
+      "p50": 49.294405946545446,
+      "p95": 49.97850724752257,
+      "p99": 49.97850724752257,
+      "max": 49.97850724752257,
+      "mean": 49.23031361748368
+    }
+  ],
+  "conditions": {
+    "complete": "true",
+    "daemon_working_set_before": "16539648",
+    "daemon_working_set_peak": "25661440",
+    "dataset": "1000000000 bytes of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel, 80x24 terminal; daemon budgets Budgets { surface: 500000000, total: 4000000000 }",
+    "disk_bytes_after": "476235456",
+    "first_kept_line_after": "7267555",
+    "gating": "informational (spread not measured yet)",
+    "lines": "12500001",
+    "measures": "kernel bytes per second from the run's first growth to its end in the client's document deltas, per quarter of the flood; the daemon publishes a size delta when it plans the commit, at most one commit before it is durable, which over 1 GB leaves the rate unchanged",
+    "overall_mb_per_s": "49.22",
+    "selection": "summary = the repeat with the median P50 (upper median if even)"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "1795452669-7716",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "6219e46fbc4e244a90b981c6a47f11f00cbb7f3b",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}

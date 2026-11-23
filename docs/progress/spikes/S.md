@@ -53,6 +53,7 @@ Status: see "Results" and "What fails, and why".
 | L-R4 `20261123-113924-52c5` | c082648a | Linux reference builder (c7g.4xlarge, exclusive, scratch volume), `bench` | history: model frame, snapshot, fetch by distance (the twenty floods: see "what fails") |
 | L-R6 `20261123-121257-12e1` | 390a6a7d | same | history again (same figures within noise); the twenty floods ran, their tracking failed |
 | L-R7 `20261123-123451-a320` | f21c052e | same | history again; the twenty floods (M-10, pruning, IPC): **passed** |
+| M-08 `20261123-152858-468f` (Linux), `20261123-163329-1acc` (Windows) | 6219e46f | reference builders, exclusive, scratch volume | M-08 at the final code commit; baselines (`bench.md`, "M3-17") |
 | W-G12 `20261123-135340-f722` | f2aa44b0 | Windows GPU desktop (g4dn.2xlarge, NVIDIA T4, on demand), `bench` + `profile` | M-06 scroll and H: **both passed** |
 | W-D11 `20261123-131505-95ff` | f21c052e | Windows desktop builder (m7i.2xlarge spot, Basic Render Driver), `bench` + `profile` | M-06 scroll (complete); H lost to a spot interruption |
 | `20261123-124229-a36e`, `-125218-539f`, `-125908-5732` | f21c052e | Windows (desktop twice, reference once) | lost to spot interruptions before or during the test |
@@ -232,6 +233,24 @@ frame, 250 daemon events a second taking 11–12 ms/s): the root redraws for eve
 panes' 33 ms coalescing of streamed output does not show. The click on the other notebook
 during the flood did not give it the keyboard here either (KNOWN).
 
+### M-08 at the final code commit (6219e46f)
+
+`cargo xtask bench --os <os> --metric M-08 --save-baseline` (exclusive reference builders,
+scratch volume, `bench`; details in `docs/progress/bench.md`, "M3-17"):
+
+| OS | Run | End to end (quarters) | Live cell p95 idle / flood |
+|---|---|---|---|
+| Linux c7g.4xlarge | 20261123-152858-468f | **56.9 MB/s** (56.3, 57.2, 57.2, 57.0) | 0.12 / 0.79 ms (6.4 ×) |
+| Windows c7i.2xlarge | 20261123-163329-1acc | **49.2 MB/s** (48.0, 50.0, 49.3, 49.6) | 0.63 / 1.16 ms (1.8 ×) |
+
+**Linux holds** (M3-07's median 52.5 MB/s). **Windows is below its target in this run** (M3-07's
+median 62.9): every stage of the builder was slower, the pinned ConPTY alone too (136 against
+162–172 MB/s), so the builder, not this package's code (which is not on this path), set it; a
+second run on another builder is the way to confirm. The headless live cell during the
+flood stays within M-08's bound (23.3 ms) by far and **not within twice its idle p95** (the
+baseline M3-07 left for the follow-up package: Linux 4.6–5.5 ×, Windows 1.8–2.8 ×; now Linux
+6.4 ×, Windows 1.8 ×): measured, not changed, as the brief asks.
+
 ## What was fixed
 
 * **A search of every cell, dozens of times a frame** (`console-document-view`, `console-ui`
@@ -265,6 +284,8 @@ The frame never shapes history: rows are shaped once, by content, and only the v
 | H on Linux: typing within twice its idle p95 | 2.50 and 2.83 × idle (p95 59.5 and 67.4 ms; 0 lost) | lavapipe: a frame takes 19 ms of the main thread (12 ms idle); the window redraws for every daemon message (`Root::receive` ends with `cx.notify()`), so it draws at the most the refresh allows (one frame per two ticks) and a key's echo waits for the frame in progress, a tick, and its own frame | `root.rs`: notify only when the root's own state changed (panes redraw themselves, streamed output at most every 33 ms); measure again; a GPU Linux desktop does not exist on the farm (`remote run --gpu` is Windows only) |
 | Client requests during twenty floods | A window's fetch waits p50 220 ms (0.2 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
 | Linux GPU desktop (M-06 "real frame time", H "on a GPU Linux desktop") | Not run | The farm's GPU builders are Windows only | Farm (`xtask/src/remote`), not this package |
+| M-10, pruning, IPC volume on Windows | Not measured | `benchmarks/tests/scale.rs` on the Windows reference builder was lost to spot interruptions three times (`20261123-125908-5732`; `20261123-142856-2e27` twice), as were two Windows desktop runs; eu-north-1's Windows spot capacity failed seven times this day | Run it again (the command is in `bench.md`, "M3-17") |
+| H on the Windows desktop without a GPU | Not measured at this package's commits | W-D11's H was lost to a spot interruption; H passed on the Windows GPU builder | — |
 
 ## Proposed decision
 

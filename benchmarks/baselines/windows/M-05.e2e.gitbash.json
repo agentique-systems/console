@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 40,
-    "min": 3928200.0,
-    "p50": 4223000.0,
-    "p95": 5308800.0,
-    "p99": 9906400.0,
-    "max": 9906400.0,
-    "mean": 4638710.0
+    "min": 4755900.0,
+    "p50": 5695100.0,
+    "p95": 10281100.0,
+    "p99": 23894000.0,
+    "max": 23894000.0,
+    "mean": 6218257.5
   },
   "repeats": [
     {
       "count": 40,
-      "min": 2211200.0,
-      "p50": 4244700.0,
-      "p95": 5193300.0,
-      "p99": 16527100.0,
-      "max": 16527100.0,
-      "mean": 4629332.5
+      "min": 4275800.0,
+      "p50": 4986600.0,
+      "p95": 64077700.0,
+      "p99": 111244400.0,
+      "max": 111244400.0,
+      "mean": 17058165.0
     },
     {
       "count": 40,
-      "min": 3975200.0,
-      "p50": 4390000.0,
-      "p95": 5643600.0,
-      "p99": 10957900.0,
-      "max": 10957900.0,
-      "mean": 4911435.0
+      "min": 4615900.0,
+      "p50": 4964300.0,
+      "p95": 10189100.0,
+      "p99": 24351300.0,
+      "max": 24351300.0,
+      "mean": 5953017.5
     },
     {
       "count": 40,
-      "min": 3928200.0,
-      "p50": 4223000.0,
-      "p95": 5308800.0,
-      "p99": 9906400.0,
-      "max": 9906400.0,
-      "mean": 4638710.0
+      "min": 4755900.0,
+      "p50": 5695100.0,
+      "p95": 10281100.0,
+      "p99": 23894000.0,
+      "max": 23894000.0,
+      "mean": 6218257.5
     }
   ],
   "conditions": {
@@ -57,7 +57,7 @@
     "timer": "std::time::Instant in the client: before submit_command to the delta that starts the run"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795195627",
+  "run_id": "bench-1795448052",
   "machine": {
     "os": "Microsoft Windows Server 2025 Datacenter",
     "os_build": "10.0.26100.33822",
@@ -70,7 +70,7 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "e8a379f46ddd7ac5cc0bf0996fe56e693610f36c",
+    "git_commit": "6219e46fbc4e244a90b981c6a47f11f00cbb7f3b",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 1,
