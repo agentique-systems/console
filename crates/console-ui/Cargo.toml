@@ -30,9 +30,6 @@ console-domain.workspace = true
 # collapse (spec §8.2); and the cell widths shared with the emulator (spec §8.2). GPUI-free.
 console-document-view.workspace = true
 console-text.workspace = true
-# A dropped file's path quoted for the surface's shell (spec §13.4; `src/notebook/drop.rs`).
-# Pure: no I/O, no GPUI.
-console-wsl.workspace = true
 
 # The local wall-clock time of a background-output cell (spec §3.2 "background output
 # 21:04:12"), in the system's time zone on every platform. (`chrono` is unmaintained,

@@ -65,8 +65,8 @@ pub enum QuoteError {
 }
 
 /// Quotes `path` as a single word for `shell`, for insertion at its prompt (spec §11.3,
-/// Scenario O). The path must already be in the target session's syntax (see
-/// [`crate::path::translate`]); this function changes no separator and no letter.
+/// Scenario O). The path must already be in the target session's syntax (`console_wsl::path`
+/// translates it); this function changes no separator and no letter.
 pub fn quote_for_shell(path: &str, shell: ShellQuoting) -> Result<String, QuoteError> {
     let allowed_control = |ch: char| match shell {
         ShellQuoting::Posix | ShellQuoting::Fish | ShellQuoting::PowerShell => {
@@ -154,35 +154,6 @@ mod tests {
             quote("C:\\src\\app\\file.txt", ShellQuoting::Cmd),
             "\"C:\\src\\app\\file.txt\""
         );
-    }
-
-    #[test]
-    fn scenario_o_end_to_end_from_one_dropped_file() {
-        use std::path::PathBuf;
-
-        use console_domain::{EnvPath, ExecEnv};
-
-        use crate::path::{DistroMounts, translate};
-
-        // The workspace root is `C:\src\app`; Explorer hands over a Windows path.
-        let dropped = EnvPath::Host(PathBuf::from("C:\\src\\app\\file.txt"));
-        let mounts = DistroMounts::default();
-
-        let EnvPath::Host(for_powershell) = translate(&dropped, &ExecEnv::Host, &mounts).unwrap()
-        else {
-            panic!("a host path stays a host path");
-        };
-        assert_eq!(
-            quote(for_powershell.to_str().unwrap(), ShellQuoting::PowerShell),
-            "'C:\\src\\app\\file.txt'"
-        );
-
-        let bash = ExecEnv::Wsl { distro: "Ubuntu".into() };
-        let EnvPath::Wsl { path: for_bash, .. } = translate(&dropped, &bash, &mounts).unwrap()
-        else {
-            panic!("a WSL2 surface receives a WSL2 path");
-        };
-        assert_eq!(quote(&for_bash, ShellQuoting::Posix), "'/mnt/c/src/app/file.txt'");
     }
 
     #[test]

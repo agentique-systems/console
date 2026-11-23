@@ -40,6 +40,7 @@ pub mod item;
 pub mod kernel;
 pub mod limits;
 pub mod output;
+pub mod quote;
 pub mod run;
 pub mod screen;
 pub mod search;

@@ -9,7 +9,7 @@
 //!   never by rewriting the string here): `'/mnt/c/src/app/file.txt'` for bash. The pane asks
 //!   for every path of the drop and inserts the words once every answer is in
 //!   ([`PendingDrop`]).
-//! * Quoting follows the kernel's shell ([`quoting_of`], `console_wsl::quote`): PowerShell, cmd,
+//! * Quoting follows the kernel's shell ([`quoting_of`], `console_domain::quote`): PowerShell, cmd,
 //!   fish, or POSIX (bash, zsh, sh, and any other). A path that cannot be quoted for that
 //!   shell (a control character, `%` or `"` for cmd) inserts nothing: the pane says why. So does
 //!   a path the distribution has no form for.
@@ -18,7 +18,7 @@
 
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::kernel::KernelSessionInfo;
-use console_wsl::quote::{QuoteError, ShellQuoting, quote_for_shell};
+use console_domain::quote::{QuoteError, ShellQuoting, quote_for_shell};
 
 /// Most paths of one drop that are inserted *(tunable)*; the rest are left out, and the pane
 /// says so.

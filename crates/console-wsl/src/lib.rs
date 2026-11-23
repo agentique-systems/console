@@ -17,8 +17,11 @@ pub mod distro;
 pub mod install;
 pub mod path;
 pub mod protocol;
-pub mod quote;
 pub mod uri;
+
+/// Shell quoting (spec §11.3, §13.4), kept in `console-domain` so that the window, which reaches
+/// WSL2 only through the daemon, quotes with the same rules.
+pub use console_domain::quote;
 
 pub use distro::{DistroNameError, validate_distro_name};
 pub use install::{
