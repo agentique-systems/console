@@ -140,10 +140,10 @@ impl OutputSender {
                 && !state.bytes.is_empty()
                 && state.bytes.len() + bytes.len() > OUTPUT_QUEUE_BYTES
         };
-        if full(&*state) {
+        if full(&state) {
             crate::profile::add(crate::profile::Counter::QueueFull, 1);
         }
-        while full(&*state) {
+        while full(&state) {
             state = self.0.room.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         if state.closed {
