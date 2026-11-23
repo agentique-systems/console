@@ -106,7 +106,7 @@ pub const MAX_TRANSLATIONS: usize = 16;
 pub const MAX_CELLS: u16 = 32_767;
 
 /// Terminal output the agent may send before the host returns credit.
-pub const PTY_OUTPUT_WINDOW: u32 = 1024 * 1024;
+pub const PTY_OUTPUT_WINDOW: u32 = 256 * 1024;
 
 /// Terminal input the host may send before the agent returns credit.
 pub const PTY_INPUT_WINDOW: u32 = 64 * 1024;

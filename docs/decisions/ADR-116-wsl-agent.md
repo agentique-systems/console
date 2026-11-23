@@ -1,8 +1,8 @@
 # ADR-116: WSL2 kernels through `console-wsl-agent` and protocol A-1
 
 Status: Proposed 2026-11-22 (M3-13, Spike E part 2, half 1), revised after the security review
-of half 1 (`M3-13.review.md`, F1–F11). D-12 (spec §19.1). Half 2 (end to end on a WSL2
-builder, measurements) is pending; see Validation.
+of half 1 (`M3-13.review.md`, F1–F11); validated end to end in a real distribution 2026-11-23
+(half 2). D-12 (spec §19.1).
 Spec: §4.2, §4.4, §6.1, §6.3, §6.7, §6.8, §6.10, §7.1, §9.1, §12.1, §12.2, §13.4, §13.5, §14.2
 Code: `crates/console-wsl/src/protocol.rs` (A-1), `crates/console-wsl/src/install.rs` (start,
 install, cleanup, fallback arguments), `apps/console-wsl-agent/` (the agent), `crates/console-pty/
@@ -253,7 +253,7 @@ cross toolchain) and prints each SHA-256.
   integration scripts and of the plan logic in every distribution. The host computes it once;
   the agent writes what it is given.
 - **One agent per distribution serving several kernels** (§6.10 allows it if start-up is too
-  slow). Half 2 measures the start-up cost first.
+  slow). Not needed: half 2 measured about 160 ms per start.
 - **v1's daemon-side relay (`console-wsl-host`).** The daemon must not own pseudoterminals
   (§6.3, §14.2); replaced by this design.
 
@@ -266,16 +266,22 @@ cross toolchain) and prints each SHA-256.
   the kernel already has (`Kernel::wsl_identity`).
 - `LaunchSpec` has no WSL user; kernels run as the distribution's default user (`--user` is
   supported by `WslTarget` when the profile gets one).
-- Each WSL2 kernel costs one `wsl.exe` run before its agent runs; the first start of a version
-  adds an install, a second start, and a cleanup.
+- Each WSL2 kernel costs one `wsl.exe` run before its agent runs (about 160 ms to `ready`); the
+  first start of a version adds an install, a second start, and a cleanup (about 0.4 s in all),
+  and a stopped VM about 8 s.
 - A group-writable parent of the install directory is accepted only for a user private group
   as defined in §3; anything else makes the session fall back with `InstallDirNotPrivate`, by
-  design; half 2 shows how
-  common that is in practice.
+  design. The farm's fresh Ubuntu passed (its user has a private group); how common a refusal is
+  on users' machines is still unknown.
 - A killed agent leaves its small session directory behind; a later agent does not clean it up.
 - Prompt-level fallback for bash (rcfile through the automount path) is not implemented.
 
 ## Validation
 
-Half 1 (no WSL2): `docs/progress/spikes/E2.md` "Half 1" and "Review fixes". Half 2 (WSL2
-builder): end to end, `wsl --shutdown`, measurements — pending.
+Half 1 (no WSL2): `docs/progress/spikes/E2.md` "Half 1" and "Review fixes". Half 2: E2.md "Half
+2", `apps/console-host/tests/wsl_live.rs` on the farm's `--wsl` builders: install and checksum,
+Full bash and zsh, interrupt, terminate, kill, `wsl --shutdown` → `Lost(WslStopped)`, the
+fallback, the security checks as root and as another user, CROP through the agent's socket to
+the session's endpoint, `wslpath`; about 160 ms per start (one agent per kernel session stays);
+M-05 2.6 ms p50 (bash); M-08 24 MiB/s through the agent against 15–17 MiB/s through the fallback
+(the target, 50 MB/s, is not met; the agent's data path is to be profiled).
