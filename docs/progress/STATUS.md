@@ -26,6 +26,8 @@ p95 5.3–6.6 ms).
 
 ## M3 started (2026-11-21)
 
+**Human decision (2026-11-23): macOS is deferred entirely.** No macOS work, runtime tests, builders, installer or exit rows until the human reopens it; M4 (public beta) targets Windows, Linux and WSL2, and its other items and M5 (agents) stay in the plan. The spec text is unchanged; this decision overrides its macOS parts. The free `aarch64-apple-darwin` compile check in `xtask ci` stays while it costs nothing.
+
 **History rewrite (2026-11-22).** At the human's request every commit message lost its AI attribution lines (`Co-Authored-By: Claude …`, `Claude-Session: …`); trees are unchanged. All local branches were rewritten except the two agent branches still being worked on (rich output, the window on Linux), which are rewritten with the same filter before they merge. `origin/main` was force-pushed with the cleaned copy of what it held (old d401ec0 → 5eb5143). Commit IDs quoted in docs and benchmark baselines were updated. Backups: `refs/original/*` (local only) and a bundle of the old history. Commit messages carry no attribution from now on (COMMON.md; a local commit-msg hook strips such lines).
 
 Plan: `docs/progress/m3-plan.md` (18 WPs in two EC2 lanes, five phases, trial builds 5–8).
