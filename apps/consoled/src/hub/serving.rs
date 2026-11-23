@@ -628,9 +628,9 @@ impl Hub {
             }
         }
         // Keyboard input makes this client the size authority (spec §7.6).
-        if matches!(event, InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::Paste(_))
-            && let Some(applied) = applied
-        {
+        let typed =
+            matches!(event, InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::Paste(_));
+        if typed && let Some(applied) = applied {
             let sizes = serving.sizes.entry(kernel).or_default();
             sizes.typed(conn, applied, now.mono);
             if let Some(at) = sizes.deadline() {
@@ -639,9 +639,11 @@ impl Hub {
         }
         let seq = serving.orders.entry(kernel).or_default().assign();
         // Spec §4.6: the kernel session's subscribers learn which client typed last (the typing
-        // indicator); while the same client types, every two seconds only.
+        // indicator); while the same client types, every two seconds only. Typing is keyboard
+        // input, as for the size authority: a window's focus report or a click is not.
         let mut told = BTreeSet::new();
-        if serving.sync.kernel_input(kernel, conn, now.wall.0)
+        if typed
+            && serving.sync.kernel_input(kernel, conn, now.wall.0)
             && let Some(info) = core.notebook.kernel(kernel).map(|k| k.session().info())
         {
             match core.serving.sync.kernel_session_changed(&info) {

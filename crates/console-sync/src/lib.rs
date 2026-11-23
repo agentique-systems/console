@@ -435,7 +435,7 @@ impl<C: Copy + Ord> SyncService<C> {
         self.kernels.changed(info)
     }
 
-    /// `client` sent input to the live kernel session `kernel` at `at_ms` (milliseconds since the
+    /// `client` typed into the live kernel session `kernel` at `at_ms` (milliseconds since the
     /// Unix epoch; spec §4.6, client.md "Typing indicator"). Every kernel session status sent
     /// from now on carries it. Returns whether the subscribers are to learn it now, through
     /// [`Self::kernel_session_changed`] with the session's status: when the client that typed

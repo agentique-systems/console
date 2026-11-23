@@ -12,7 +12,8 @@
 //!
 //! **The last input** (spec §4.6 "a pane shows an indicator when another client typed into the
 //! session in the last 10 s", client.md "Typing indicator"): each status carries when the
-//! daemon last accepted input for the session and whether the subscriber sent it. Input is
+//! daemon last accepted keyboard input (keys, text, paste: typing, as for the size authority of
+//! spec §7.6) for the session and whether the subscriber sent it. Input is
 //! reported to the subscribers only when the client that typed changed or its last report is
 //! [`INPUT_REPORT_INTERVAL`] old, so steady typing never floods them. One record per kernel
 //! session, dropped with the session's final status.
@@ -98,7 +99,7 @@ impl<C: Copy + Ord> KernelSessions<C> {
         Ok(self.pending.keys().copied().collect())
     }
 
-    /// `client` sent input to the live kernel session `kernel` at `at_ms` (milliseconds since the
+    /// `client` typed into the live kernel session `kernel` at `at_ms` (milliseconds since the
     /// Unix epoch). Whether to tell the subscribers now ([`Self::changed`] with the session's
     /// status): the client that typed changed, or input was last reported
     /// [`INPUT_REPORT_INTERVAL`] or longer ago.

@@ -585,18 +585,30 @@ async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed()
     tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
     fx.tick().await;
     assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "a's size is in effect");
-    // b types once more: its size.
-    let key = OperationKey::Sequenced(SequencedId { stream: streams[1], counter: counters[1] + 1 });
-    let event = common_pb::InputEvent::from(&InputEvent::Text("b4".into()));
-    let input = pb::Input { run: run.to_wire(), event: Some(event) };
-    let frame = pb::ClientMessage {
-        request_id: 2_000,
-        operation_id: key.to_wire(),
-        body: Some(Request::Input(input)),
+    let send = |hub: &mut Hub, conn, counter, request_id, event: InputEvent| {
+        let key = OperationKey::Sequenced(SequencedId { stream: streams[1], counter });
+        let event = common_pb::InputEvent::from(&event);
+        let input = pb::Input { run: run.to_wire(), event: Some(event) };
+        let frame = pb::ClientMessage {
+            request_id,
+            operation_id: key.to_wire(),
+            body: Some(Request::Input(input)),
+        };
+        assert_eq!(hub.handle(conn, frame, None), Next::Continue);
     };
-    assert_eq!(fx.hub.handle(b, frame, None), Next::Continue);
+    // b's window gets the focus back: a focus report is no typing, neither for the indicator
+    // nor for the size.
+    send(&mut fx.hub, b, counters[1] + 1, 1_999, InputEvent::Focus(true));
+    assert!(told_here(&frames(&mut fx.link), kernel).is_empty());
+    assert!(told_here(&frames(&mut b_link), kernel).is_empty());
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "still a's size");
+    // b types once more: its size.
+    send(&mut fx.hub, b, counters[1] + 2, 2_000, InputEvent::Text("b4".into()));
     tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
     fx.tick().await;
     assert_eq!(resized(&mut running.requests), [(60, 20)], "b typed last");
+    assert_eq!(told_here(&frames(&mut b_link), kernel), [true]);
     fx.close();
 }
