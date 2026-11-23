@@ -210,7 +210,7 @@ impl SessionDir {
     pub fn link_cli(&self, install_dir: &Path, cli: &CliLink, uid: u32) -> io::Result<()> {
         let refused = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, why.to_owned());
         let installed = install_dir.join(std::ffi::OsStr::from_bytes(&cli.name));
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc_nofollow())
             .open(&installed)?;
@@ -226,7 +226,7 @@ impl SessionDir {
             return Err(refused("too large"));
         }
         let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-        file.by_ref().take(MAX_CLI_BYTES + 1).read_to_end(&mut bytes)?;
+        file.take(MAX_CLI_BYTES + 1).read_to_end(&mut bytes)?;
         if console_wsl::install::sha256(&bytes) != cli.sha256 {
             return Err(refused("not the command line the host ships"));
         }
@@ -252,4 +252,88 @@ impl Drop for SessionDir {
 /// `path` as bytes.
 pub fn bytes(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const CLI: &[u8] = b"\x7fELF the command line";
+
+    /// A session directory and an install directory below a fresh private directory.
+    fn dirs() -> (tempfile::TempDir, SessionDir, PathBuf) {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let path = root.path().join("session");
+        std::fs::DirBuilder::new().mode(0o700).create(&path).expect("the session directory");
+        let session = SessionDir { path };
+        std::fs::DirBuilder::new().mode(0o700).create(session.files_dir()).expect("files");
+        let install = root.path().join("install");
+        std::fs::DirBuilder::new().mode(0o700).create(&install).expect("the install directory");
+        (root, session, install)
+    }
+
+    /// Writes `bytes` as `name` in `dir` with `mode`; the link request names [`CLI`]'s SHA-256.
+    fn install(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> CliLink {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("the installed file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("its mode");
+        CliLink { name: name.as_bytes().to_vec(), sha256: console_wsl::install::sha256(CLI) }
+    }
+
+    fn uid() -> u32 {
+        rustix::process::getuid().as_raw()
+    }
+
+    fn link(session: &SessionDir) -> PathBuf {
+        session.files_dir().join("bin").join("console")
+    }
+
+    #[test]
+    fn the_checked_command_line_is_linked_on_the_kernels_path() {
+        let (_root, session, dir) = dirs();
+        let name = "console-cli-1-x86_64-0123456789abcdef";
+        let cli = install(&dir, name, CLI, 0o700);
+        session.link_cli(&dir, &cli, uid()).expect("linked");
+        assert_eq!(std::fs::read_link(link(&session)).expect("a link"), dir.join(name));
+        assert_eq!(std::fs::read(link(&session)).expect("readable through the link"), CLI);
+        let bin = std::fs::metadata(session.files_dir().join("bin")).expect("bin");
+        assert_eq!(bin.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_command_line_that_is_not_the_shipped_one_or_writable_by_others_is_not_linked() {
+        // Other bytes than the host's checksum names.
+        let (_root, session, dir) = dirs();
+        let cli = install(&dir, "console-cli-other", b"something else", 0o700);
+        assert!(session.link_cli(&dir, &cli, uid()).is_err());
+        assert!(std::fs::symlink_metadata(link(&session)).is_err());
+        // Writable by the group or by others.
+        for mode in [0o720, 0o702, 0o777] {
+            let (_root, session, dir) = dirs();
+            let cli = install(&dir, "console-cli-writable", CLI, mode);
+            assert!(session.link_cli(&dir, &cli, uid()).is_err(), "mode {mode:o}");
+            assert!(std::fs::symlink_metadata(link(&session)).is_err());
+        }
+        // Another user's file: the owner is not the user the agent runs for.
+        let (_root, session, dir) = dirs();
+        let cli = install(&dir, "console-cli-theirs", CLI, 0o700);
+        assert!(session.link_cli(&dir, &cli, uid().wrapping_add(1)).is_err());
+        assert!(std::fs::symlink_metadata(link(&session)).is_err());
+        // A symbolic link at the installed name, even to the right bytes: not followed.
+        let (_root, session, dir) = dirs();
+        let real = install(&dir, "console-cli-real", CLI, 0o700);
+        std::os::unix::fs::symlink(dir.join("console-cli-real"), dir.join("console-cli-link"))
+            .expect("a symbolic link");
+        let cli = CliLink { name: b"console-cli-link".to_vec(), sha256: real.sha256 };
+        assert!(session.link_cli(&dir, &cli, uid()).is_err());
+        assert!(std::fs::symlink_metadata(link(&session)).is_err());
+        // A directory at the installed name.
+        let (_root, session, dir) = dirs();
+        std::fs::create_dir(dir.join("console-cli-dir")).expect("a directory");
+        let cli = CliLink { name: b"console-cli-dir".to_vec(), sha256: real.sha256 };
+        assert!(session.link_cli(&dir, &cli, uid()).is_err());
+        assert!(std::fs::symlink_metadata(link(&session)).is_err());
+    }
 }
