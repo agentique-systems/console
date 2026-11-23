@@ -5,7 +5,12 @@ M3-17 · Plan: `docs/progress/m3-plan.md` decisions 3 and 12 · Suites: `benchma
 `benchmarks/tests/flood.rs`, `apps/console/tests/scale.rs` (`the_scale_on_a_desktop`),
 `apps/console/tests/workbench.rs` (`the_flood_on_a_desktop`).
 
-Status: see "Results" and "What fails, and why".
+Status: **mostly met.** M-06 (CPU frame time) met and flat from 1,000 to 10,000 cells on both
+platforms and on a Windows GPU; M-10, pruning, IPC volume and distant fetches met on both; H in
+the window passes on the Windows GPU builder and shows typed glyphs promptly on the Linux
+desktop, but not within twice its idle p95 there (software rendering); a click on another
+notebook during a flood is undone by the window's root (KNOWN); M-08 holds on Linux, and on
+Windows was below its target on a slow builder. See "What fails, and why".
 
 ## Method
 
@@ -302,6 +307,7 @@ The frame never shapes history: rows are shaped once, by content, and only the v
 | H on Linux: typing within twice its idle p95 | 2.50 and 2.83 × idle (p95 59.5 and 67.4 ms; 0 lost) | lavapipe: a frame takes 19 ms of the main thread (12 ms idle); the window redraws for every daemon message (`Root::receive` ends with `cx.notify()`), so it draws at the most the refresh allows (one frame per two ticks) and a key's echo waits for the frame in progress, a tick, and its own frame | `root.rs`: notify only when the root's own state changed (panes redraw themselves, streamed output at most every 33 ms); measure again; a GPU Linux desktop does not exist on the farm (`remote run --gpu` is Windows only) |
 | Client requests during twenty floods | A window's fetch waits p50 220 ms on Linux, 348 ms on Windows (0.2–0.5 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
 | Linux GPU desktop (M-06 "real frame time", H "on a GPU Linux desktop") | Not run | The farm's GPU builders are Windows only | Farm (`xtask/src/remote`), not this package |
+| M-08 on Windows at 6219e46f | 49.2 MB/s in one run (target 50; M3-07's median 62.9) | That builder: every stage slower, the pinned ConPTY alone 136 against 162–172 MB/s; this package changes nothing on the path | A second run on another builder |
 | H on the Windows desktop without a GPU | Not measured at this package's commits | W-D11's H was lost to a spot interruption; H passed on the Windows GPU builder | — |
 
 ## Proposed decision
