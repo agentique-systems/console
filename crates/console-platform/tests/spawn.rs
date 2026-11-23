@@ -430,6 +430,50 @@ fn the_daemon_gets_a_unit_of_its_own_and_outlives_the_launchers_unit() {
     assert!(proc::wait_until(Duration::from_secs(5), || !proc::is_alive(report.pid)));
 }
 
+/// A program that ends at once with a failure status inside its scope is started once: its end
+/// is not taken for a failure of `systemd-run`, which would start it again in its own session
+/// (the start marker tells the two apart). No marker is left behind. Needs a user manager
+/// (`remote run --user-manager`); elsewhere `SKIP`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_fails_at_once_in_its_scope_is_started_once() {
+    use console_platform::spawn::SpawnMethod;
+    if !user_manager() {
+        println!("SKIP: no systemd user manager for this user (remote run --user-manager)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let starts = dir.path().join("starts.txt");
+    for round in 0..5 {
+        let _ = std::fs::remove_file(&starts);
+        let spawned = spawn_detached(&DetachedCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo started >> \"$1\"; exit 3".into(),
+                "sh".into(),
+                starts.clone().into_os_string(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+            log_file: dir.path().join("program.log"),
+        })
+        .expect("spawn");
+        assert_eq!(spawned.method, SpawnMethod::SystemdRun, "round {round}");
+        // Time for a second start, had there been one, to write its line.
+        std::thread::sleep(Duration::from_millis(500));
+        let text = std::fs::read_to_string(&starts).unwrap_or_default();
+        assert_eq!(text.lines().count(), 1, "round {round}: {text:?}");
+    }
+    let left: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".started"))
+        .collect();
+    assert!(left.is_empty(), "start markers left: {left:?}");
+}
+
 /// Spec §6.8: without a systemd user manager the start falls back to the process's own session
 /// (`setsid`), cleanly, and the launcher's log says so.
 #[cfg(target_os = "linux")]

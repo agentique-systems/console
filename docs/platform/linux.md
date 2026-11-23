@@ -14,8 +14,12 @@ kernel session, both through `console_platform::spawn::spawn_detached`:
    to its log file.
 2. When this user has a systemd user manager (its socket `$XDG_RUNTIME_DIR/systemd/private`
    exists), the process is started through `systemd-run --user --scope --collect
-   --unit=console-detached-<launcher pid>-<n>.scope`, so it lands in a transient **scope** of
-   its own, outside the unit of whoever started it.
+   --unit=console-detached-<launcher pid>-<n>-<random>.scope`, so it lands in a transient
+   **scope** of its own, outside the unit of whoever started it. In the scope a shell creates a
+   start marker next to the log file and replaces itself with the program (same process ID);
+   `systemd-run --scope` runs it only once the scope exists. The marker tells "the program ran
+   in its scope and ended" from "`systemd-run` failed before it ran the program", so a program
+   is never started twice (`a_program_that_fails_at_once_in_its_scope_is_started_once`).
 
 **Why a scope and not a transient service.** A scope changes nothing but the control group: the
 process is still started by Console, with Console's environment and standard streams;
@@ -38,15 +42,18 @@ after `systemctl --user stop` of the launcher's unit). The same builders show th
 outside the user manager's control groups (the test process itself, started through SSM) also
 gets `SystemdRun`.
 
+**A launcher outside the user manager.** An SSH login's processes are in the session's scope,
+which the system manager owns; a system service's (SSM's agent) are in its service. Such a
+launcher still gets `SystemdRun`: the user manager has the system manager move the process,
+which systemd allows for the user's own processes (seen on the builders, above). An SSH login is
+not a fallback case.
+
 **Fallback.** Without systemd, without a user manager for this user (a session logind does not
-know, a container, a minimal system), or when `systemd-run` cannot make the scope, the process
-runs in its own session only. The launcher's log says so at info level ("no systemd user
-manager for this user: the process runs in its own session only (setsid), without a unit of its
-own") or, when `systemd-run` failed, at warning level. Tested in
-`without_a_user_manager_the_daemon_runs_in_its_own_session_and_the_log_says_so`. When the
-launcher is outside the user manager's control groups (an SSH login: its processes are in the
-session's scope, which the system manager owns), the user manager asks the system manager to
-move the process, which systemd allows for the user's own processes.
+know, a container, a minimal system), or when `systemd-run` fails before it runs the program,
+the process runs in its own session only, started once. The launcher's log says so at info
+level ("no systemd user manager for this user: the process runs in its own session only
+(setsid), without a unit of its own") or, when `systemd-run` failed, at warning level. Tested in
+`without_a_user_manager_the_daemon_runs_in_its_own_session_and_the_log_says_so`.
 
 ## Logout (spec §6.9)
 
@@ -94,5 +101,12 @@ after the test started reaches a new kernel and the programs it starts
 `a_variable_set_in_the_user_manager_reaches_a_new_kernel`), byte for byte through the quoting of
 `show-environment` (`crates/console-platform/tests/procenv_unix.rs`).
 
-Known limit: a variable removed from the user manager after the daemon started stays in new
-kernels if the session gave it to the daemon (step 1 keeps it).
+Known limits:
+
+- A variable removed from the user manager after the daemon started stays in new kernels if the
+  session gave it to the daemon (step 1 keeps it).
+- The user manager's values win over the session's. A daemon started over SSH on a machine where
+  the same user also has a desktop session gets the desktop's values for what the desktop
+  imported into the manager: its kernels see the desktop's `DISPLAY`, `WAYLAND_DISPLAY` and
+  `SSH_AUTH_SOCK` (the desktop's agent), not the SSH session's (a forwarded agent, X11
+  forwarding). Set them in the profile's overrides (step 5) where that matters.

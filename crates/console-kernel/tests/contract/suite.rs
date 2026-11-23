@@ -265,7 +265,9 @@ pub fn completion_through_the_shells_system(shell: &Shell, backend: &PtyBackend)
         assert!(items.iter().any(|item| item == full), "{full} not in {items:?}");
     }
     if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
-        // Evidence: a file name with a space, as each shell's system offers it.
+        // A file name with a space, as the item that replaces the word (`replaced`): quoted as
+        // the shell inserts it on Tab. fish's kernel (not adopted, K.md "M3-05") gives it as
+        // `complete -C` prints it, unquoted: evidence only.
         std::fs::write(kernel.work.join("ck-file one.txt"), "").expect("file");
         let (reply, took) = kernel.request(&HostMessage::Complete {
             req: 5,
@@ -273,6 +275,13 @@ pub fn completion_through_the_shells_system(shell: &Shell, backend: &PtyBackend)
             after: String::new(),
         });
         eprintln!("{:?} file completion ({took:?}): {reply:?}", shell.kind);
+        if matches!(shell.kind, ShellKind::Bash | ShellKind::Zsh) {
+            let ShellMessage::Completions { replaced, items, .. } = reply else {
+                panic!("{reply:?}")
+            };
+            assert_eq!(replaced, "ck-fi");
+            assert_eq!(items, ["ck-file\\ one.txt"]);
+        }
     }
     let after_requests = kernel.run(&dialect.echo("ck-after-completion"));
     let gap = between(&kernel, &before_requests, &after_requests);
@@ -291,6 +300,64 @@ pub fn completion_through_the_shells_system(shell: &Shell, backend: &PtyBackend)
         );
     }
     eprintln!("{:?} completion latency (first, second, third): {latencies:?}", shell.kind);
+}
+
+/// Spec §4.8, `engine_full` "Completion": Ctrl-C while the kernel's completion code runs (the
+/// host withdrawing a run held behind the completion) abandons the completion. The program the
+/// completion function started gets the default SIGINT and ends (zsh's loop ignores SIGINT,
+/// which a program would inherit: Tab on `scp host:` with a host that does not answer), the
+/// kernel says `ready` without an answer, and it takes the next run and the next completion.
+/// bash and zsh; others `SKIP`.
+pub fn an_interrupt_abandons_a_slow_completion(shell: &Shell, backend: &PtyBackend) {
+    // The slow program writes the marker itself, so it runs when Ctrl-C comes.
+    let slow = "command sh -c ': > ck-slow-started; exec sleep 30'; : > ck-slow-ended";
+    let define = match shell.kind {
+        ShellKind::Bash if shell.relay.is_none() && !windows() => {
+            format!("ck_slow() {{ {slow}; COMPREPLY=(ck-late); }}; complete -F ck_slow ck-slow")
+        }
+        ShellKind::Zsh => format!(
+            "autoload -Uz compinit && compinit -D -i; _ck_slow() {{ {slow}; compadd ck-late }}; \
+             compdef _ck_slow ck-slow"
+        ),
+        _ => {
+            eprintln!("SKIP: {:?}: a slow completion is abandoned in bash and zsh", shell.kind);
+            return;
+        }
+    };
+    let mut kernel = hermetic(shell, backend);
+    assert_eq!(kernel.run(&define).exit, Some(0));
+    kernel.send(&HostMessage::Complete {
+        req: 21,
+        before: "ck-slow x".into(),
+        after: String::new(),
+    });
+    wait_for_file(&kernel.work.join("ck-slow-started"), "the completion's program");
+    let sent = Instant::now();
+    kernel.pty.interrupt().expect("Ctrl-C");
+    let reply = kernel.next_message(Duration::from_secs(20));
+    let took = sent.elapsed();
+    eprintln!(
+        "{:?} interrupted completion: {reply:?} after {took:?}; the function went on after its \
+         program: {}",
+        shell.kind,
+        kernel.work.join("ck-slow-ended").exists()
+    );
+    assert!(
+        matches!(reply, Some(ShellMessage::Ready { .. })),
+        "abandoned, `ready` again: {reply:?}; terminal: {}",
+        kernel.dump()
+    );
+    assert!(took < Duration::from_secs(10), "the program ended on Ctrl-C: {took:?}");
+    let dialect = Dialect(shell.kind);
+    assert_eq!(kernel.run(&dialect.echo("ck-after-abandon")).exit, Some(0));
+    let (reply, _) = kernel.request(&HostMessage::Complete {
+        req: 22,
+        before: "ech".into(),
+        after: String::new(),
+    });
+    let ShellMessage::Completions { req, items, .. } = reply else { panic!("{reply:?}") };
+    assert_eq!(req, 22);
+    assert!(items.iter().any(|item| item == "echo"), "{items:?}");
 }
 
 /// Spec §4.8: every run is in the shell's own history, and `add-history` adds a text without
@@ -631,8 +698,10 @@ pub fn programs_the_shell_starts_and_the_channel(shell: &Shell, backend: &PtyBac
 ///   are dead.
 /// * **bash:** the inherited numbers and 62/63, where the kernel keeps the channel: none held
 ///   by either program (startup files and runs execute with the channel closed). **zsh:** the
-///   inherited numbers (the kernel's own copies are close-on-exec at numbers the test does not
-///   know). **fish:** the known gap that keeps fish's kernel from being adopted (K.md "M3-05":
+///   inherited numbers, and the kernel's own copies (close-on-exec, at numbers only zsh knows:
+///   `$__ck_in`, `$__ck_out`), told to probes started from a compsys completion function, a
+///   command substitution, a background job, and the run. **fish:** the known gap that keeps
+///   fish's kernel from being adopted (K.md "M3-05":
 ///   fish cannot make the inherited descriptors close-on-exec, and a `begin … end N<&- M>&-`
 ///   block does not reach command substitutions or the handlers fish calls), so both programs
 ///   reach them.
@@ -732,9 +801,45 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
         });
         hook_lines.push(report(&kernel, "completion"));
     }
+    if shell.kind == ShellKind::Zsh {
+        // The kernel's own copies of the channel, at the numbers zsh holds them (`$__ck_in`,
+        // `$__ck_out`), expanded where each probe starts: a compsys completion function, a
+        // command substitution, a background job.
+        let live = "$__ck_in,$__ck_out";
+        let define = format!(
+            "autoload -Uz compinit && compinit -D -i; \
+             _ck_probe_complete() {{ CK_PROBE=\"completion;{live}\" '{exe}' {args} >/dev/tty 2>&1 &!; compadd ck-x }}; \
+             compdef _ck_probe_complete ck-probecmd"
+        );
+        assert_eq!(kernel.run(&define).exit, Some(0));
+        let (_, _) = kernel.request(&HostMessage::Complete {
+            req: 78,
+            before: "ck-probecmd x".into(),
+            after: String::new(),
+        });
+        let completion = report(&kernel, "completion");
+        let subst =
+            kernel.run(&format!("print -r -- \"$(CK_PROBE=\"subst;{live}\" '{exe}' {args})\""));
+        let subst_text = subst.text();
+        let subst_line = subst_text
+            .find("CKPROBE subst")
+            .and_then(|at| subst_text[at..].lines().next())
+            .unwrap_or_else(|| panic!("no report from the substitution's probe: {subst_text}"))
+            .to_owned();
+        assert_eq!(
+            kernel.run(&format!("CK_PROBE=\"background;{live}\" '{exe}' {args} &!")).exit,
+            Some(0)
+        );
+        let background = report(&kernel, "background");
+        eprintln!("zsh's own copies:\n  {completion}\n  {subst_line}\n  {background}");
+        hook_lines.extend([completion, subst_line, background]);
+    }
     for line in &hook_lines {
         let states: Vec<&str> = line.split(' ').skip(2).collect();
-        assert!(states.iter().all(|s| *s == "absent"), "{line}");
+        assert!(!states.is_empty() && states.iter().all(|s| *s == "absent"), "{line}");
+        if shell.kind == ShellKind::Zsh && !line.contains(" hook ") {
+            assert_eq!(states.len(), 2, "both of zsh's own copies were probed: {line}");
+        }
     }
     let all = names.join(",");
     let run = kernel.run(&match shell.kind {
@@ -742,7 +847,9 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
             format!("$env:CK_PROBE = 'run;{all}'; & '{exe}' {args}; Remove-Item Env:CK_PROBE")
         }
         ShellKind::Fish => format!("env CK_PROBE='run;{all}' '{exe}' {args}"),
-        ShellKind::Bash | ShellKind::Zsh => format!("CK_PROBE='run;{all}' '{exe}' {args}"),
+        ShellKind::Bash => format!("CK_PROBE='run;{all}' '{exe}' {args}"),
+        // And zsh's own copies.
+        ShellKind::Zsh => format!("CK_PROBE=\"run;{all},$__ck_in,$__ck_out\" '{exe}' {args}"),
         ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
     });
     // libtest prints its own `test probe::channel_probe ... ` in front of the report.
@@ -782,6 +889,9 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
         ShellKind::Bash | ShellKind::Zsh => {
             assert!(profile.iter().all(|s| s == "absent"), "{profile:?}");
             assert!(run.iter().all(|s| s == "absent"), "{run:?}");
+            if shell.kind == ShellKind::Zsh {
+                assert_eq!(run.len(), names.len() + 2, "zsh's own copies too: {run:?}");
+            }
         }
         ShellKind::Cmd => unreachable!("{FULL_ONLY}"),
     }

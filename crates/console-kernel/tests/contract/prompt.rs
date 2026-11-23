@@ -764,14 +764,17 @@ fn fish_marks_its_prompt() {
     session.type_bytes(b"echo ck-typed-ahead\r");
     let after = session.prompt(running, TIMEOUT);
     eprintln!("MEASURE fish_type_ahead_discarded {} (typed 20)", after.discarded);
-    std::thread::sleep(Duration::from_millis(1000));
-    let later = session.bytes();
-    evidence("fish after type-ahead", &later[after.input..]);
-    let shown = visible(&later[after.input..]);
-    assert!(!shown.contains("ck-typed-ahead"), "the typed-ahead line never runs");
-    assert!(after.discarded >= 19, "all of it is counted: {}", after.discarded);
+    // `echo ck-typed-ahead` and Enter: 20 bytes, every one of them counted.
+    assert_eq!(after.discarded, 20, "the type-ahead count");
+    // The next run ends at its own prompt: had fish kept the typed line, it would have run it
+    // first, between this prompt and that one.
+    let (next, _) = session.run(&after, &paste("echo ck-next"));
+    let shown = visible(&session.bytes()[after.input..next.at]);
+    evidence("fish after type-ahead", &session.bytes()[after.input..next.at]);
+    assert!(shown.contains("ck-next"), "{shown:?}");
+    assert!(!shown.contains("ck-typed-ahead"), "the typed-ahead line never runs: {shown:?}");
 
-    let (root, _) = session.run(&after, &paste("cd /tmp"));
+    let (root, _) = session.run(&next, &paste("cd /tmp"));
     assert_eq!(osc7_directory(&session, &root).as_deref(), Some("/tmp"));
     session.type_bytes(&paste("exit 3"));
     assert!(matches!(session.pty.wait(TIMEOUT), Ok(Some(ExitStatus::Code(3)))));

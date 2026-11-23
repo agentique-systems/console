@@ -298,15 +298,39 @@ group!(group_bash, 3, "submit to running, end to end (bash)");
 group!(group_zsh, 4, "submit to running, end to end (zsh)");
 group!(group_fish, 5, "submit to running, end to end (fish, Prompt level)");
 
+/// Whether the reference builder of this platform has `shell` (Windows: PowerShell 7, Windows
+/// PowerShell, Git Bash; Linux: bash, zsh, fish, PowerShell 7).
+fn expected_here(shell: &Shell) -> bool {
+    let metrics: &[&str] = if cfg!(windows) {
+        &["M-05.e2e.pwsh", "M-05.e2e.winps", "M-05.e2e.gitbash"]
+    } else if cfg!(target_os = "linux") {
+        &["M-05.e2e.bash", "M-05.e2e.zsh", "M-05.e2e.fish", "M-05.e2e.pwsh"]
+    } else {
+        &[]
+    };
+    metrics.contains(&shell.metric)
+}
+
 /// Runs the group of shell `n` under the suite's driver with the arguments of
-/// `CONSOLE_BENCH_ARGS`. A shell this machine does not have (another platform's) prints `SKIP`.
+/// `CONSOLE_BENCH_ARGS`. Another platform's shell prints `SKIP`; one of this platform's
+/// reference builder that is missing (or not at its level) fails, so that `xtask bench` never
+/// loses a metric without a word.
 fn scenario(n: usize, group: fn() -> Group) -> anyhow::Result<()> {
     let Some(raw) = std::env::var_os("CONSOLE_BENCH_ARGS") else {
         println!("SKIP: M-05 end to end is measured by `cargo xtask bench`");
         return Ok(());
     };
-    if launch_of(&SHELLS[n]).is_none() {
-        println!("SKIP: {} is not on this machine at {:?} level", SHELLS[n].name, SHELLS[n].level);
+    let shell = &SHELLS[n];
+    if launch_of(shell).is_none() {
+        ensure!(
+            !expected_here(shell),
+            "{} is not on this machine at {:?} level, which this platform's reference builder \
+             has: {} cannot be measured",
+            shell.name,
+            shell.level,
+            shell.metric
+        );
+        println!("SKIP: {} is not on this machine at {:?} level", shell.name, shell.level);
         return Ok(());
     }
     let raw = raw.to_str().context("CONSOLE_BENCH_ARGS is not text")?;
