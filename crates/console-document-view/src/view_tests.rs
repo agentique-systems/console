@@ -758,6 +758,75 @@ fn extra_rows_add_to_the_height_and_keep_it_measured() {
     assert_eq!(world.height(cell).0, 15 + 4 * ROW);
 }
 
+/// Spec §9.1, §9.3: the rows of a cell's typed output items and recognized view are below its
+/// output and its extra rows, count in its height (measured or estimated), need no lines, and
+/// stay when the output is hidden by the alternative view.
+#[test]
+fn item_rows_add_to_the_height_below_the_extra_rows() {
+    let mut world = World::standard();
+    let (cell, run) = world.command();
+    world.grow(run, 2, 10);
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), true);
+    world.view.receive_lines(source(run), 0, numbered(0..2));
+    world.view.frame(viewport, 0).unwrap();
+    assert_eq!(world.height(cell), (15 + 2 * ROW, true));
+
+    world.view.set_extra_rows(cell, 3);
+    world.view.set_item_rows(cell, 4);
+    assert_eq!(world.view.item_rows(cell), 4);
+    assert_eq!(world.height(cell), (15 + 9 * ROW, true));
+    assert_eq!(world.view.output_rows(cell, 0..9).len(), 2, "the item rows need no lines");
+    let frame = world.view.frame(viewport, 0).unwrap();
+    assert!(frame.fetch.is_empty());
+    assert_eq!(world.height(cell), (15 + 9 * ROW, true));
+
+    // An estimate counts them, and a hidden output keeps them.
+    world.grow(run, 4, 10);
+    assert_eq!(world.height(cell), (15 + (4 + 7) * ROW, false));
+    world.view.set_output_hidden(cell, true);
+    assert_eq!(world.height(cell).0, 15 + 7 * ROW);
+    world.view.set_output_hidden(cell, false);
+
+    // A replaced output (a rendered view in its place) takes no rows and is not fetched, and is
+    // not hidden.
+    world.view.set_output_replaced(cell, true);
+    assert!(world.view.is_output_replaced(cell) && !world.view.is_output_hidden(cell));
+    assert_eq!(world.height(cell).0, 15 + 7 * ROW);
+    assert!(world.view.output_rows(cell, 0..9).is_empty());
+    assert!(world.view.frame(viewport, 0).unwrap().fetch.is_empty());
+    world.view.set_output_replaced(cell, false);
+    assert_eq!(world.height(cell).0, 15 + (4 + 7) * ROW);
+
+    world.view.set_item_rows(cell, 0);
+    world.view.set_extra_rows(cell, 0);
+    assert_eq!(world.height(cell).0, 15 + 4 * ROW);
+
+    // A deleted cell's rows are forgotten.
+    world.view.set_item_rows(cell, 2);
+    world.finish(run);
+    let revision = world.daemon.cell(cell).unwrap().revision;
+    let deleted = world.daemon.delete_cell(cell, revision).unwrap();
+    world.push(&deleted);
+    assert_eq!(world.view.item_rows(cell), 0);
+}
+
+#[test]
+fn lines_asked_by_a_frame_are_in_flight_until_they_arrive_or_fail() {
+    let mut world = World::standard();
+    let (_, run) = world.command();
+    world.grow(run, 3, 10);
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), true);
+    assert!(!world.view.in_flight(source(run)));
+    let frame = world.view.frame(viewport, 0).unwrap();
+    assert_eq!(frame.fetch.len(), 1);
+    assert!(world.view.in_flight(source(run)));
+    world.view.fetch_failed(source(run), 0);
+    assert!(!world.view.in_flight(source(run)));
+    world.view.frame(viewport, 0).unwrap();
+    world.view.receive_lines(source(run), 0, numbered(0..3));
+    assert!(!world.view.in_flight(source(run)));
+}
+
 #[test]
 fn settings_of_deleted_cells_are_dropped() {
     let mut world = World::standard();

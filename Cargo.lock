@@ -1287,6 +1287,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "console-client",
+ "console-crop",
  "console-document-view",
  "console-domain",
  "console-protocol",
@@ -1295,8 +1296,10 @@ dependencies = [
  "gpui_linux",
  "gpui_platform",
  "gpui_windows",
+ "image",
  "jiff",
  "png 0.18.1",
+ "proptest",
  "prost",
  "pulldown-cmark",
  "serde_json",

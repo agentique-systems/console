@@ -16,6 +16,14 @@
 #      window shows the same cells, the ping still live, then finished with the replies that
 #      came while no window was open, and the draft.
 #
+# With -Scenario J, only the window's start and Scenario J (spec §9.1-§9.5, §18): `console show
+# results.csv` is a table attached to that run, sorted by a click on a header and by the
+# keyboard, copied as tab-separated text, its fallback text found by find; an image is decoded
+# and shown; a broken image, an image over 50 megapixels, and an invalid payload sent straight
+# to the session's CROP endpoint are error items showing their fallback text, and the window
+# and the daemon go on; a CSV output offers its table view, JSON over the cell cap none.
+# Screenshots j-1-table, j-2-sorted, j-3-error, j-4-rendered.
+#
 # Output: one line per check (CHECK <tab> scenario <tab> ok|FAIL <tab> what <tab> detail), and
 # in -Out: results.json and shots/<name>.json (the window as PNG, base64). Exit code: 0 = every
 # check passed, 1 = a check failed, 2 = no window.
@@ -26,7 +34,8 @@ param(
   [Parameter(Mandatory = $true)] [string] $Channel,
   [Parameter(Mandatory = $true)] [string] $DataDir,
   [Parameter(Mandatory = $true)] [string] $Repo,
-  [Parameter(Mandatory = $true)] [string] $Out
+  [Parameter(Mandatory = $true)] [string] $Out,
+  [string] $Scenario = ''
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
@@ -267,6 +276,183 @@ function Finish([int] $code) {
   exit $code
 }
 
+# ---- J: rich output (spec §9.1-§9.5, §18 Scenario J) ----------------------------------------------
+# Elements whose automation ID matches $pattern, in tree order.
+function IdsMatching([string] $pattern) {
+  $all = $script:win.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $found = @()
+  foreach ($element in $all) {
+    try { if ($element.Current.AutomationId -match $pattern) { $found += $element } } catch { }
+  }
+  return $found
+}
+
+function NameOf($element) {
+  if ($null -eq $element) { return $null }
+  try { return $element.Current.Name } catch { return $null }
+}
+
+# The typed output items shown, newest last: [Item, Name].
+function Items {
+  $found = @()
+  foreach ($element in (IdsMatching '^console\.item\.[0-9a-f-]+$')) {
+    $found += [pscustomobject]@{ Item = $element.Current.AutomationId.Substring(13); Name = $element.Current.Name; Element = $element }
+  }
+  return $found
+}
+
+# The text of the cell at row $row, column $column of the grid of item $item.
+function CellText([string] $item, [int] $row, [int] $column) {
+  return NameOf (ById "console.item.$item.row.$row.col.$column")
+}
+
+function ScenarioJ {
+  $work = Join-Path $Out 'j'
+  New-Item -ItemType Directory -Force -Path $work | Out-Null
+  [IO.File]::WriteAllText((Join-Path $work 'results.csv'), "name,duration_ms`nparse,12.4`nrender,8.1`nlayout,30.5`nalpha,2`n")
+  $bitmap = New-Object System.Drawing.Bitmap 160, 90
+  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+  $graphics.Clear([System.Drawing.Color]::SteelBlue)
+  $graphics.FillEllipse([System.Drawing.Brushes]::Gold, 40, 10, 80, 70)
+  $graphics.Dispose()
+  $bitmap.Save((Join-Path $work 'chart.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+  $bitmap.Dispose()
+  # Invalid: a PNG signature, then nothing a decoder can read.
+  $broken = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) + [Text.Encoding]::ASCII.GetBytes('not an image')
+  [IO.File]::WriteAllBytes((Join-Path $work 'broken.png'), [byte[]]$broken)
+  # Over the limit: a PNG whose header says 20,000 x 20,000 pixels (400 megapixels).
+  [IO.File]::WriteAllBytes((Join-Path $work 'huge.png'), [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+      0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0x4E, 0x20, 0, 0, 0x4E, 0x20, 8, 6, 0, 0, 0, 0, 0, 0, 0))
+  # An invalid payload, sent straight to the session's CROP endpoint (a table whose columns
+  # are no list): the endpoint makes it an error item that keeps its fallback text.
+  $producer = @'
+$name = $env:CONSOLE_CROP_ENDPOINT -replace '^\\\\\.\\pipe\\', ''
+$pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $name, [System.IO.Pipes.PipeDirection]::InOut)
+$pipe.Connect(5000)
+function ReadFrame {
+  $head = [byte[]]::new(5); $got = 0
+  while ($got -lt 5) { $n = $pipe.Read($head, $got, 5 - $got); if ($n -le 0) { throw 'closed' }; $got += $n }
+  $length = [BitConverter]::ToInt32($head, 1); $body = [byte[]]::new($length); $got = 0
+  while ($got -lt $length) { $n = $pipe.Read($body, $got, $length - $got); if ($n -le 0) { throw 'closed' }; $got += $n }
+  return [Text.Encoding]::UTF8.GetString($body)
+}
+$token = [Text.Encoding]::ASCII.GetBytes($env:CONSOLE_CROP_TOKEN + "`n")
+$pipe.Write($token, 0, $token.Length)
+$null = ReadFrame
+$json = '{"crop":1,"kind":"console.table","schema_version":1,"fallback_text":"broken-table fallback: name ms","payload":{"columns":"no list"}}'
+$body = [Text.Encoding]::UTF8.GetBytes($json)
+$frame = [byte[]]::new(5 + $body.Length)
+$frame[0] = 0x4A
+[BitConverter]::GetBytes([int]$body.Length).CopyTo($frame, 1)
+$body.CopyTo($frame, 5)
+$pipe.Write($frame, 0, $frame.Length)
+$pipe.Flush()
+ReadFrame
+$pipe.Dispose()
+'@
+  [IO.File]::WriteAllText((Join-Path $work 'invalid.ps1'), $producer)
+
+  $cd = RunCommand "Set-Location '$work'"
+  Check 'J' 'the scenario directory' ($cd -and $cd.Label -match 'succeeded') "$($cd.Label)"
+  [void](RunCommand "Set-Alias console '$Exe'")
+
+  # The table, attached to the run that ran `console show`.
+  $before = @(Items | ForEach-Object { $_.Item })
+  $show = RunCommand 'console show results.csv'
+  Check 'J' 'console show results.csv runs' ($show -and $show.Label -match 'succeeded') "$($show.Label)"
+  $table = WaitFor { Items | Where-Object { $before -notcontains $_.Item -and $_.Name -eq 'Table' } | Select-Object -Last 1 } 20
+  $grid = if ($table) { WaitFor { ById "console.item.$($table.Item).grid" } 20 }
+  Check 'J' 'a table item is shown, as a grid with headers' ($null -ne $grid) "$(NameOf $grid)"
+  if ($null -eq $grid) { return }
+  $headerOf = (Headers | Where-Object { $_.Cell -eq $show.Cell } | Select-Object -First 1)
+  $cellTop = (ById "console.cell.$($show.Cell).header").Current.BoundingRectangle.Y
+  $gridTop = $grid.Current.BoundingRectangle.Y
+  Check 'J' 'the table is in the cell of the run that made it' (($null -ne $headerOf) -and $gridTop -gt $cellTop) "header at $cellTop, table at $gridTop"
+  $first = WaitFor { $t = CellText $table.Item 0 0; if ($t -eq 'parse') { $t } } 10
+  $columns = @((NameOf (ById "console.item.$($table.Item).col.0")), (NameOf (ById "console.item.$($table.Item).col.1")))
+  Check 'J' 'its columns and rows come from the CSV, in its order' (($first -eq 'parse') -and $columns[0] -eq 'name' -and $columns[1] -eq 'duration_ms') "columns: $($columns -join ', '); first row: $(CellText $table.Item 0 0)"
+  Shot 'j-1-table'
+
+  # Sorted by a click on a header: duration ascending.
+  ClickCenter (ById "console.item.$($table.Item).col.1")
+  $byDuration = WaitFor { if ((CellText $table.Item 0 0) -eq 'alpha' -and (CellText $table.Item 3 0) -eq 'layout') { $true } } 10
+  Check 'J' 'a click on a header sorts by it (ascending)' ([bool]$byDuration) "rows: $((0..3 | ForEach-Object { CellText $table.Item $_ 0 }) -join ', '); header: $(NameOf (ById "console.item.$($table.Item).col.1"))"
+  # By the keyboard: Left to the names, Enter twice (ascending, then descending).
+  Keys '{LEFT}'
+  Keys '{ENTER}'
+  Keys '{ENTER}'
+  $byName = WaitFor { if ((CellText $table.Item 0 0) -eq 'render' -and (CellText $table.Item 3 0) -eq 'alpha') { $true } } 10
+  Check 'J' 'Left and Enter sort by the names, descending on the second Enter' ([bool]$byName) "rows: $((0..3 | ForEach-Object { CellText $table.Item $_ 0 }) -join ', '); header: $(NameOf (ById "console.item.$($table.Item).col.0"))"
+  Shot 'j-2-sorted'
+  [System.Windows.Forms.Clipboard]::Clear()
+  Keys '^c'
+  $copied = WaitFor { $t = [System.Windows.Forms.Clipboard]::GetText(); if ($t) { $t } } 5
+  Check 'J' 'Ctrl+C copies the table as tab-separated text, as sorted' ("$copied" -match "^name`tduration_ms\r?\nrender`t8.1") "$copied"
+
+  # Find hits the table's fallback text (not in the output: console show printed nothing).
+  Keys '^f'
+  TypeText 'layout'
+  $found = WaitFor { $s = ById 'console.pane.find.status'; $v = "$(NameOf $s) $(ValueOf $s)"; if ($v -match 'typed result') { $v } } 15
+  Check 'J' 'find in the window hits the fallback text of the table' ($null -ne $found) "$found"
+  Keys '{ESC}'
+  [void](WaitFor { EditorFocused } 5)
+
+  # An image, decoded off the window's thread and named by its fallback text.
+  $before = @(Items | ForEach-Object { $_.Item })
+  $shown = RunCommand 'console show chart.png'
+  $image = WaitFor { Items | Where-Object { $before -notcontains $_.Item -and $_.Name -eq 'Image' } | Select-Object -Last 1 } 20
+  $pixels = if ($image) {
+    WaitFor { $e = ById "console.item.$($image.Item).image"; if ($e -and $e.Current.BoundingRectangle.Height -ge 60) { $e } } 20
+  }
+  Check 'J' 'an image is decoded and shown, named by its fallback text' (($null -ne $pixels) -and (NameOf $pixels) -match 'chart\.png: PNG image, 160x90') "$(NameOf $pixels); $($shown.Label)"
+
+  # Error items: a broken image, one over 50 megapixels, an invalid payload.
+  $before = @(Items | ForEach-Object { $_.Item })
+  $bad = RunCommand 'console show broken.png'
+  $over = RunCommand 'console show huge.png'
+  $raw = RunCommand "& '$(Join-Path $work 'invalid.ps1')'"
+  $errors = WaitFor {
+    $e = @(Items | Where-Object { $before -notcontains $_.Item -and $_.Name -match '^Error' })
+    if ($e.Count -ge 3) { $e }
+  } 30
+  $names = @(Items | Where-Object { $before -notcontains $_.Item } | ForEach-Object { $_.Name }) -join ' | '
+  Check 'J' 'a broken image, one over 50 megapixels, and an invalid payload are error items' (@($errors).Count -ge 3) "$names; runs: $($bad.Label) / $($over.Label) / $($raw.Label)"
+  # A row of text is a label: AccessKit gives its text as its name.
+  $texts = @($errors | ForEach-Object { $row = ById "console.item.$($_.Item).row.0"; "$(NameOf $row)$(ValueOf $row)" }) -join ' | '
+  Check 'J' 'each error item shows its fallback text' ($texts -match 'broken\.png' -and $texts -match 'huge\.png: PNG image, 20000x20000' -and $texts -match 'broken-table fallback') "$texts"
+  Check 'J' 'the over-limit image says why' ($names -match '50 megapixels') "$names"
+  Shot 'j-3-error'
+  $alive = RunCommand 'echo alive'
+  $still = if ($alive) { WaitFor { $o = OutputOf $alive.Cell; if ($o -match 'alive') { $o } } 15 }
+  Check 'J' 'the window and the daemon go on' (($null -ne $still) -and -not $script:proc.HasExited) "$($alive.Label)"
+
+  # A CSV output offers its table view (spec §9.3); the plain output stays the default.
+  $cat = RunCommand 'Get-Content results.csv'
+  $switch = if ($cat) { WaitFor { ById "console.cell.$($cat.Cell).view-switch" } 20 }
+  Check 'J' 'a finished CSV output offers "View as table"' (($null -ne $switch) -and (NameOf $switch) -match 'View as table') "$(NameOf $switch)"
+  if ($switch) {
+    $plain = OutputOf $cat.Cell
+    ClickCenter $switch
+    $rendered = WaitFor { ById "console.cell.$($cat.Cell).rendered.grid" } 10
+    Check 'J' 'the table view replaces the output when switched on' (($null -ne $rendered) -and ($plain -match 'parse,12.4')) "$(NameOf $rendered)"
+    Shot 'j-4-rendered'
+  }
+
+  # JSON over the cells a table may have (one object of 1,024 keys, then 1,000 empty ones:
+  # 15 KB that would be a million cells): no view is offered, and the window goes on.
+  $keys = (0..1023 | ForEach-Object { '"c' + $_ + '":0' }) -join ','
+  [IO.File]::WriteAllText((Join-Path $work 'wide.json'), '[{' + $keys + '}' + (',{}' * 1000) + ']')
+  # The switch has the keyboard after its click: back to the input editor.
+  $editor = ById 'console.input-editor'
+  if ($editor) { ClickCenter $editor }
+  $wide = RunCommand 'Get-Content wide.json'
+  Start-Sleep -Seconds 3
+  $offered = if ($wide) { ById "console.cell.$($wide.Cell).view-switch" }
+  $after = RunCommand 'echo still-alive'
+  $alive = if ($after) { WaitFor { $o = OutputOf $after.Cell; if ($o -match 'still-alive') { $o } } 15 }
+  Check 'J' 'JSON over the cell cap offers no view, and the window goes on' (($null -ne $wide) -and ($null -eq $offered) -and ($null -ne $alive) -and -not $script:proc.HasExited) "$($wide.Label); offered: $(NameOf $offered)"
+}
+
 $script:restoreMs = $null
 & git init -q $Repo
 if ($LASTEXITCODE -ne 0) { Log "git init failed"; Finish 1 }
@@ -282,6 +468,11 @@ Check 'A' 'a notebook opens with a PowerShell kernel' ($null -ne $header) "$head
 Check 'A' 'the input editor has the keyboard focus' ([bool](WaitFor { EditorFocused } 10))
 Shot 'a-1-open'
 if ($null -eq $header) { [void](CloseConsole); Finish 1 }
+if ($Scenario -eq 'J') {
+  ScenarioJ
+  [void](CloseConsole)
+  Finish 0
+}
 
 $cd = RunCommand "Set-Location '$Repo'"
 Check 'A' 'Set-Location runs' ($cd -and $cd.Label -match 'succeeded') "$($cd.Label)"

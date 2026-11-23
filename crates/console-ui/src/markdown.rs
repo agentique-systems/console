@@ -38,6 +38,9 @@ pub const MAX_LINKS: usize = 1_000;
 pub const MAX_LINK_BYTES: usize = 2_048;
 /// Columns a nested list or a quote is indented by.
 const INDENT: usize = 2;
+/// The most levels of list indentation and of quote bars drawn *(tunable)*; deeper nesting is
+/// drawn at this depth.
+pub const MAX_DRAWN_DEPTH: usize = 8;
 /// What a tab becomes.
 const TAB: &str = "    ";
 
@@ -145,6 +148,48 @@ pub fn link_action(target: &str) -> LinkAction {
     }
 }
 
+/// What a click on a link in a program's output (a Markdown item or recognized Markdown output,
+/// spec §9.1, §9.3) to `target` does: as [`link_action`], except that a `file` link opens only
+/// when the output came from a kernel on this machine (`local`) and the link names a path on
+/// it, never a UNC path or another host's (spec §12.2 "file (local kernels)"). A refusal says
+/// why.
+pub fn output_link_action(target: &str, local: bool) -> Result<LinkAction, &'static str> {
+    let action = link_action(target);
+    let is_file =
+        target.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
+    if !is_file || action != LinkAction::Open {
+        return Ok(action);
+    }
+    if !local {
+        return Err("A file link opens only from a kernel on this machine.");
+    }
+    if !local_file(target) {
+        return Err("A file link to another computer does not open.");
+    }
+    Ok(LinkAction::Open)
+}
+
+/// Whether a `file:` target names a path on this machine: no host but `localhost`, and no
+/// path that starts with two separators (a UNC path), written plainly or percent-encoded.
+fn local_file(target: &str) -> bool {
+    let rest = &target[target.find(':').map_or(0, |at| at + 1)..];
+    let path = match rest.strip_prefix("//") {
+        Some(after) => {
+            let end = after.find('/').unwrap_or(after.len());
+            let host = &after[..end];
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return false;
+            }
+            &after[end..]
+        }
+        None => rest,
+    };
+    let path =
+        path.replace("%5c", "\\").replace("%5C", "\\").replace("%2f", "/").replace("%2F", "/");
+    let path = path.strip_prefix('/').unwrap_or(&path);
+    !path.starts_with(['/', '\\'])
+}
+
 /// `text` with characters that are invisible or reorder text shown as `⟨U+XXXX⟩`, and tabs as
 /// spaces (spec §12.2). Line breaks are kept.
 #[must_use]
@@ -214,11 +259,13 @@ impl Reader {
         }
     }
 
-    /// The indentation and quote bars of a block that starts now.
+    /// The indentation and quote bars of a block that starts now: at most [`MAX_DRAWN_DEPTH`]
+    /// levels of each are drawn, deeper ones flat, so that a row's lead stays short whatever
+    /// the nesting.
     fn lead(&self) -> String {
-        let depth = self.lists.len().saturating_sub(1) * INDENT;
+        let depth = self.lists.len().saturating_sub(1).min(MAX_DRAWN_DEPTH) * INDENT;
         let mut lead = " ".repeat(depth);
-        for _ in 0..self.quotes {
+        for _ in 0..self.quotes.min(MAX_DRAWN_DEPTH) {
             lead.push_str("│ ");
         }
         lead
@@ -395,8 +442,7 @@ pub fn render(source: &str, cols: u32) -> Rendered {
             continue;
         }
         previous_blank = false;
-        wrap_block(&block, width, &mut rows);
-        if rows.len() > MAX_ROWS {
+        if wrap_block(&block, width, &mut rows) || rows.len() > MAX_ROWS {
             cut = true;
             break;
         }
@@ -414,8 +460,9 @@ pub fn render(source: &str, cols: u32) -> Rendered {
 }
 
 /// The rows of one block at `width` columns: its spans broken at `\n` and wrapped at spaces,
-/// a word wider than a row broken between grapheme clusters.
-fn wrap_block(block: &Block, width: usize, rows: &mut Vec<Row>) {
+/// a word wider than a row broken between grapheme clusters. Stops, returning true, once there
+/// are more than [`MAX_ROWS`] rows: one block cannot make more.
+fn wrap_block(block: &Block, width: usize, rows: &mut Vec<Row>) -> bool {
     if block.kind == RowKind::Rule {
         let lead = block.first.width();
         let rule = "─".repeat(width.saturating_sub(lead).max(1));
@@ -424,7 +471,7 @@ fn wrap_block(block: &Block, width: usize, rows: &mut Vec<Row>) {
             Span { text: rule, style: SpanStyle::default() },
         ];
         rows.push(Row { kind: RowKind::Rule, spans });
-        return;
+        return false;
     }
     let start = rows.len();
     let mut line = Row { kind: block.kind, spans: Vec::new() };
@@ -448,6 +495,9 @@ fn wrap_block(block: &Block, width: usize, rows: &mut Vec<Row>) {
                     std::mem::replace(&mut line, Row { kind: block.kind, spans: Vec::new() }),
                     rows,
                 );
+                if rows.len() > MAX_ROWS {
+                    return true;
+                }
                 used = push_lead(&mut line, &block.rest);
                 fresh = true;
             }
@@ -463,6 +513,9 @@ fn wrap_block(block: &Block, width: usize, rows: &mut Vec<Row>) {
                         std::mem::replace(&mut line, Row { kind: block.kind, spans: Vec::new() }),
                         rows,
                     );
+                    if rows.len() > MAX_ROWS {
+                        return true;
+                    }
                     used = push_lead(&mut line, &block.rest);
                     if space && !code {
                         fresh = true;
@@ -479,6 +532,9 @@ fn wrap_block(block: &Block, width: usize, rows: &mut Vec<Row>) {
                         if used + g > width && used > block.rest.width() {
                             let next = Row { kind: block.kind, spans: Vec::new() };
                             finish(std::mem::replace(&mut line, next), rows);
+                            if rows.len() > MAX_ROWS {
+                                return true;
+                            }
                             used = push_lead(&mut line, &block.rest);
                         }
                         push_text(&mut line, grapheme, span.style);
@@ -491,9 +547,10 @@ fn wrap_block(block: &Block, width: usize, rows: &mut Vec<Row>) {
     }
     // A block that ends with a line break (a code block does) has no empty row after it.
     if rows.len() > start && line.text() == block.rest {
-        return;
+        return false;
     }
     finish(line, rows);
+    rows.len() > MAX_ROWS
 }
 
 /// Puts a block's lead (indentation, quote bars, list marker) at the start of a row; returns
@@ -643,6 +700,50 @@ mod tests {
         // Not cut inside a character.
         let source = "é".repeat(MAX_SOURCE_BYTES);
         assert!(render(&source, 80).cut);
+    }
+
+    /// Deep nesting is drawn at most [`MAX_DRAWN_DEPTH`] levels deep, so a row's lead stays
+    /// short; and one block cannot make more than [`MAX_ROWS`] rows.
+    #[test]
+    fn deep_nesting_and_long_blocks_are_bounded() {
+        let source = format!("{}{}", ">".repeat(32_000), "a ".repeat(16_000));
+        let rendered = render(&source, 8);
+        assert!(rendered.rows.len() <= MAX_ROWS);
+        assert!(rendered.cut, "one block of 16,000 words at 8 columns");
+        for row in &rendered.rows {
+            assert!(row.text().len() <= 4 * MAX_DRAWN_DEPTH * 2 + 64, "{}", row.text().len());
+        }
+        let lists: String = (0..200).map(|n| format!("{}- item\n", "  ".repeat(n))).collect();
+        let rendered = render(&lists, 400);
+        let mut bullets = 0;
+        for row in &rendered.rows {
+            let text = row.text();
+            if let Some(at) = text.find('•') {
+                bullets += 1;
+                assert!(text[..at].width() <= INDENT * MAX_DRAWN_DEPTH, "{text:?}");
+            }
+        }
+        assert!(bullets > MAX_DRAWN_DEPTH, "{bullets} items");
+    }
+
+    /// Spec §12.2 "file (local kernels)": a `file` link of a program's output opens only from a
+    /// kernel on this machine and only to a path on it.
+    #[test]
+    fn output_file_links_open_only_locally() {
+        assert_eq!(output_link_action("file:///C:/notes.txt", true), Ok(LinkAction::Open));
+        assert_eq!(output_link_action("file://localhost/C:/x", true), Ok(LinkAction::Open));
+        assert!(output_link_action("file:///C:/notes.txt", false).is_err());
+        for unc in [
+            "file://server/share/x",
+            "file:////server/share/x",
+            "file:///\\\\server\\share",
+            "file:%5C%5Cserver%5Cshare",
+            "FILE://Server/x",
+        ] {
+            assert!(output_link_action(unc, true).is_err(), "{unc}");
+        }
+        assert_eq!(output_link_action("https://e.com", false), Ok(LinkAction::Open));
+        assert_eq!(output_link_action("javascript:x", true), Ok(LinkAction::Refuse));
     }
 
     #[test]

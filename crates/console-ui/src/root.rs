@@ -583,6 +583,20 @@ impl RootView {
                 let event = DaemonEvent::ScreenEnded(run);
                 self.hand_to_panes(|pane| pane.model().watches_screen(run), &event, window, cx);
             }
+            // A typed output item's content and an image's asset: to the panes that show it.
+            DaemonEvent::ItemContent(content) => {
+                let item = content.item;
+                let event = DaemonEvent::ItemContent(content);
+                self.hand_to_panes(|pane| pane.model().has_item(item), &event, window, cx);
+            }
+            DaemonEvent::Image { item, bytes } => {
+                let event = DaemonEvent::Image { item, bytes };
+                self.hand_to_panes(|pane| pane.model().has_item(item), &event, window, cx);
+            }
+            DaemonEvent::Text { source, text } => {
+                let event = DaemonEvent::Text { source, text };
+                self.hand_to_panes(|pane| pane.model().has_source(source), &event, window, cx);
+            }
             event @ (DaemonEvent::Completions { id, .. }
             | DaemonEvent::History { id, .. }
             | DaemonEvent::SearchResults { id, .. }
@@ -617,6 +631,9 @@ impl RootView {
                     }
                     RequestKind::SubscribeScreen(_) | RequestKind::Input(_) => {
                         self.hand_to_panes(|_| true, &event, window, cx);
+                    }
+                    RequestKind::Item(item) => {
+                        self.hand_to_panes(|pane| pane.model().has_item(item), &event, window, cx);
                     }
                     RequestKind::Workbench => {
                         let why = display_line(&error, 160);

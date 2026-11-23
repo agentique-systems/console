@@ -24,9 +24,11 @@ use console_domain::document::{CellKind, Delta, Document, OutputCell, SystemNoti
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::HistoryEntry;
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
+    CellId, DocumentId, ItemId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId,
+    WorkspaceId,
 };
 use console_domain::input::{InputEvent, Key, KeyAction, NamedKey};
+use console_domain::item::{ItemState, OutputItem, Provenance};
 use console_domain::kernel::{
     KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
 };
@@ -36,7 +38,7 @@ use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
 use console_domain::search::{SearchPage, SearchPosition, SearchRequest, comes_after};
 use console_domain::time::Timestamp;
 use console_domain::workspace::{LayoutNode, Pane, Surface, View, Workspace};
-use console_protocol::client::ClipboardSettled;
+use console_protocol::client::{ClipboardSettled, ItemContent};
 use console_ui::cell::{CellAction, action_id};
 use console_ui::clipboard::KEY_GRACE;
 use console_ui::clipboard::bar::{ClipboardBar, bar_id};
@@ -50,6 +52,7 @@ use console_ui::notebook::{
     cell_editor_id, find_id, history_row_id, live_screen_id, local_time, markdown_id,
     markdown_row_id, output_id, pane_id,
 };
+use console_ui::rich::{TableKey, item_id, item_part_id};
 use console_ui::terminal::{CellMetrics, default_terminal_font};
 use console_ui::workbench::AnswerClipboardQuestion;
 use console_ui::{AppOptions, RootView, open_main_window};
@@ -89,6 +92,8 @@ struct State {
     /// How many of the next searches are answered with `BUSY` (a newer search of the same
     /// scope on the connection replaced them).
     busy_searches: usize,
+    /// The contents of typed output items, as `fetch_item` would return them.
+    items: BTreeMap<ItemId, ItemContent>,
 }
 
 #[derive(Clone)]
@@ -139,6 +144,7 @@ impl Daemon {
             history: Vec::new(),
             empty_fetches: 0,
             busy_searches: 0,
+            items: BTreeMap::new(),
         })))
     }
 
@@ -209,6 +215,11 @@ impl Daemon {
                     DaemonRequest::SubscribeScreen(run) => {
                         if let Some(screen) = state.screens.get(run) {
                             answers.push(DaemonEvent::Screen(screen.clone()));
+                        }
+                    }
+                    DaemonRequest::FetchItem(item) => {
+                        if let Some(content) = state.items.get(item) {
+                            answers.push(DaemonEvent::ItemContent(content.clone()));
                         }
                     }
                     // One command completes `Get-Ch`.
@@ -460,6 +471,67 @@ fn metrics(cx: &mut VisualTestContext) -> CellMetrics {
 }
 
 // --- the tests -------------------------------------------------------------------------------------
+
+/// Spec §9.1, §18 Scenario J: a table `console show` attached to a run is fetched once it is in
+/// view, read off the window's thread, and drawn below the run's cell as a grid (column names,
+/// then rows); a click on a column's name sorts by it.
+#[gpui::test]
+fn a_table_item_is_drawn_in_its_run_and_sorts_on_a_click(cx: &mut TestAppContext) {
+    const PAYLOAD: &str = r#"{"columns":[{"name":"name","type":"string"},{"name":"duration_ms","type":"number"}],"rows":[["parse",12.4],["render",8.1]]}"#;
+    const TEXT: &str = "name\tduration_ms\nparse\t12.4\nrender\t8.1";
+    let daemon = Daemon::new();
+    let (cell, run) = daemon.command("console show results.csv", &[]);
+    let item = {
+        let mut state = daemon.lock();
+        let item = OutputItem {
+            id: ItemId::new(),
+            target: OutputSource::Run(run),
+            kind: "console.table".into(),
+            schema_version: 1,
+            fallback_preview: TEXT.into(),
+            fallback_bytes: TEXT.len() as u64,
+            state: ItemState::Ok,
+            payload_bytes: PAYLOAD.len() as u64,
+            assets: Vec::new(),
+            provenance: Provenance {
+                kernel_session: state.kernel.id,
+                run: Some(run),
+                producer_pid: None,
+            },
+            created_at: Timestamp(1_200),
+        };
+        state.document.add_item(item.clone()).expect("attach");
+        state
+            .document
+            .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+            .unwrap();
+        let content =
+            ItemContent { item: item.id, payload: PAYLOAD.into(), fallback_text: TEXT.into() };
+        state.items.insert(item.id, content);
+        item.id
+    };
+    let (window, mut cx) = open(cx, &daemon);
+    settle(&mut cx, &daemon);
+    assert_eq!(
+        daemon.received().iter().filter(|r| **r == DaemonRequest::FetchItem(item)).count(),
+        1,
+        "fetched once"
+    );
+
+    let header = painted(&mut cx, console_ui::cell::header_id(cell));
+    let grid = painted(&mut cx, format!("{}.grid", item_id(item)));
+    assert!(grid.top() >= header.bottom(), "below its run's cell header");
+    let duration = painted(&mut cx, item_part_id(item, "col.1"));
+    let first = painted(&mut cx, item_part_id(item, "row.0.col.0"));
+    painted(&mut cx, item_part_id(item, "row.1.col.1"));
+    assert!(first.top() >= duration.bottom(), "the rows below the column names");
+
+    cx.simulate_click(duration.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    let pane = pane_of(window, &cx);
+    let order = cx.update(|_, cx| pane.read(cx).model().rich().order_of(TableKey::Item(item)));
+    assert_eq!(order.as_deref(), Some(&vec![1, 0]), "sorted by duration, ascending");
+}
 
 #[gpui::test]
 fn the_pane_shows_the_surface_its_kernel_and_finished_output(cx: &mut TestAppContext) {

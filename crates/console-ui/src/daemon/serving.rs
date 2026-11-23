@@ -16,6 +16,10 @@
 //! * **workbench** performs workspace, view, layout, surface, and kernel operations and lists
 //!   the workbench, in order, on their own thread: deleting a surface waits until its kernel has
 //!   ended (seconds), and no fetch or subscription waits behind it.
+//! * **rich** fetches typed output items and image assets (spec §9.1, §9.5), in order, on their
+//!   own thread: an image of up to 100 MB comes in many parts, and no line fetch waits behind
+//!   it. An image's first part is checked before the rest is asked for
+//!   ([`crate::rich::image::check_header`]).
 //!
 //! When the window drops the link and the request queue, the request threads end and drop their
 //! clients, the connection closes, and the events thread ends with it. Nothing here stops the
@@ -41,11 +45,18 @@ use console_client::{
     Request, StreamMessage, Subscription,
 };
 use console_domain::document::NewCell;
-use console_domain::ids::{CellId, DocumentId, RunId};
+use console_domain::ids::{AssetId, CellId, DocumentId, RunId};
 use console_domain::input::InputEvent;
+use console_domain::limits::MAX_ASSET_BYTES;
+use console_domain::output::OutputSource;
 use console_protocol::client::{Reply, SnapshotAssembler, pb};
 use console_protocol::common::convert::id;
 use console_protocol::common::{ErrorCode, WireId, pb as common_pb};
+
+use crate::notebook::OutputCopy;
+use crate::rich::image::{HEADER_BYTES, ImageRefusal, check_header};
+use crate::rich::recognize::MAX_RECOGNIZED_BYTES;
+use crate::rich::store::Cancel;
 
 use super::link::{
     Connected, DaemonEvent, DaemonIdentity, DaemonRequest, Link, LinkFuture, OutputLines,
@@ -61,6 +72,9 @@ const INPUT_QUEUE: usize = 4096;
 
 /// Workbench requests the workbench thread holds at most before the request thread waits.
 const WORKBENCH_QUEUE: usize = 256;
+
+/// Item and image fetches the rich thread holds at most before the request thread waits.
+const RICH_QUEUE: usize = 1024;
 
 /// An event for the window, or why the connection ended.
 type Sent = Result<DaemonEvent, String>;
@@ -111,6 +125,7 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
     let (requests, incoming) = async_channel::bounded(super::worker::MESSAGE_QUEUE);
     let (input, input_queue) = mpsc::sync_channel(INPUT_QUEUE);
     let (workbench_ops, workbench_queue) = mpsc::sync_channel(WORKBENCH_QUEUE);
+    let (rich, rich_queue) = mpsc::sync_channel(RICH_QUEUE);
 
     let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new()
@@ -147,6 +162,19 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
             }
         }),
     )?;
+    let (rich_client, rich_sink) = (client.clone(), sink.clone());
+    spawn(
+        "console-ui-rich",
+        Box::new(move || {
+            while let Ok(request) = rich_queue.recv() {
+                if let Some(event) = perform(&rich_client, request)
+                    && rich_sink.send_blocking(Ok(event)).is_err()
+                {
+                    break;
+                }
+            }
+        }),
+    )?;
     let request_client = client.clone();
     spawn(
         "console-ui-requests",
@@ -159,6 +187,18 @@ pub(super) fn attach(client: Client, list: ListWorkbench) -> Result<Connected, S
                     DaemonRequest::Refresh | DaemonRequest::Workbench { .. } => {
                         workbench_ops.send(request).map_err(drop)
                     }
+                    // Never waits for the rich thread: a fetch it has no room for is answered
+                    // as not available now, and a later frame asks again.
+                    DaemonRequest::FetchItem(_)
+                    | DaemonRequest::FetchImage { .. }
+                    | DaemonRequest::FetchText { .. } => match rich.try_send(request) {
+                        Ok(()) => Ok(()),
+                        Err(mpsc::TrySendError::Full(request)) => match no_room(request) {
+                            Some(event) => sink.send_blocking(Ok(event)).map_err(drop),
+                            None => Ok(()),
+                        },
+                        Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
+                    },
                     request => {
                         if let Some(event) = perform(&request_client, request)
                             && sink.send_blocking(Ok(event)).is_err()
@@ -446,7 +486,110 @@ fn perform(client: &Client, request: DaemonRequest) -> Option<DaemonEvent> {
             }
             Err(error) => failed(RequestKind::Search(id), error),
         },
+        DaemonRequest::FetchItem(item) => match client.fetch_item(item) {
+            Ok(content) => Some(DaemonEvent::ItemContent(content)),
+            Err(error) => failed(RequestKind::Item(item), error),
+        },
+        // The pane that asked is gone: nothing is fetched, and nobody listens.
+        DaemonRequest::FetchImage { cancel, .. } | DaemonRequest::FetchText { cancel, .. }
+            if cancel.is_cancelled() =>
+        {
+            None
+        }
+        DaemonRequest::FetchImage { item, asset, size, cancel } => {
+            Some(DaemonEvent::Image { item, bytes: fetch_image(client, asset, size, &cancel) })
+        }
+        DaemonRequest::FetchText { source, first_line, end, cancel } => {
+            let text = fetch_text(client, source, first_line, end, &cancel);
+            Some(DaemonEvent::Text { source, text })
+        }
     }
+}
+
+/// What the window hears about a fetch the rich thread had no room for: the same as for one
+/// that failed, so that a later frame asks again.
+fn no_room(request: DaemonRequest) -> Option<DaemonEvent> {
+    match request {
+        DaemonRequest::FetchItem(item) => Some(DaemonEvent::Failed {
+            request: RequestKind::Item(item),
+            error: "too many fetches are waiting".to_owned(),
+        }),
+        DaemonRequest::FetchImage { item, .. } => {
+            Some(DaemonEvent::Image { item, bytes: Err(ImageRefusal::Unavailable) })
+        }
+        DaemonRequest::FetchText { source, .. } => Some(DaemonEvent::Text { source, text: None }),
+        _ => None,
+    }
+}
+
+/// Lines `first..end` of `source` as one text, a page at a time, joined as a copy of the
+/// output joins them; `None` when a page fails or comes back empty, the text grows past
+/// [`MAX_RECOGNIZED_BYTES`], or the pane that asked is gone.
+fn fetch_text(
+    client: &Client,
+    source: OutputSource,
+    first: u64,
+    end: u64,
+    cancel: &Cancel,
+) -> Option<String> {
+    let mut copy = OutputCopy::new(source, first, end);
+    while !copy.is_done() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let page = match client.fetch_output(source, copy.next, copy.page()) {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::debug!(%error, "an output could not be fetched to recognize it");
+                return None;
+            }
+        };
+        if page.lines.is_empty() || !copy.append(page.first_line, &page.lines) {
+            return None;
+        }
+        if copy.text.len() as u64 > MAX_RECOGNIZED_BYTES {
+            return None;
+        }
+    }
+    (!copy.cut).then_some(copy.text)
+}
+
+/// An image asset, whole: its first part is checked first ([`check_header`]: an image over
+/// the pixel quota is refused before the rest is asked for), then the rest is fetched in parts,
+/// into one buffer that is handed on as it is. Never more than the size the descriptor gave (at
+/// most 100 MB, spec §9.1); stops when the pane that asked is gone.
+fn fetch_image(
+    client: &Client,
+    asset: AssetId,
+    size: u64,
+    cancel: &Cancel,
+) -> Result<Arc<Vec<u8>>, ImageRefusal> {
+    if size == 0 || size > MAX_ASSET_BYTES {
+        return Err(ImageRefusal::Unavailable);
+    }
+    let unavailable = |error: ClientError| {
+        tracing::debug!(%error, "an image asset could not be fetched");
+        ImageRefusal::Unavailable
+    };
+    let first = client.fetch_asset(asset, 0, HEADER_BYTES).map_err(unavailable)?;
+    if first.size != size || first.data.is_empty() {
+        return Err(ImageRefusal::Unavailable);
+    }
+    check_header(&first.data)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(size).map_err(|_| ImageRefusal::TooLarge)?);
+    bytes.extend_from_slice(&first.data);
+    while (bytes.len() as u64) < size {
+        if cancel.is_cancelled() {
+            return Err(ImageRefusal::Unavailable);
+        }
+        let part = client.fetch_asset(asset, bytes.len() as u64, 0).map_err(unavailable)?;
+        if part.data.is_empty() || part.size != size {
+            return Err(ImageRefusal::Unavailable);
+        }
+        let room = usize::try_from(size).unwrap_or(usize::MAX) - bytes.len();
+        bytes.extend_from_slice(&part.data[..part.data.len().min(room)]);
+    }
+    Ok(Arc::new(bytes))
 }
 
 /// Edits a cell at `revision` (`edit_cell`); the cell's revision after the edit.

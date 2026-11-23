@@ -26,6 +26,9 @@
 //! its output (it takes no rows and its lines are not fetched; kernel startup output starts
 //! hidden, spec §4.4 item 7), and [`DocumentView::set_extra_rows`] adds rows the pane draws
 //! below the output, such as a running run's live screen (spec §3.5).
+//! [`DocumentView::set_item_rows`] adds the rows of the typed output items and the recognized
+//! view the pane draws below those (spec §9.1, §9.3): they are part of the cell's height, so
+//! scrolling and find place everything after them correctly, and they need no lines.
 //!
 //! # Logical lines and markers
 //!
@@ -240,6 +243,10 @@ pub struct DocumentView {
     hidden: HashMap<CellId, bool>,
     /// Rows the caller draws below a cell's output.
     extra_rows: HashMap<CellId, u64>,
+    /// Rows the caller draws below those for the cell's typed output items (spec §9.1).
+    item_rows: HashMap<CellId, u64>,
+    /// Cells whose output the caller replaces with a rendered view (spec §9.3).
+    replaced: HashSet<CellId>,
     /// Rows the caller draws in a cell's chrome besides its own text.
     header_rows: HashMap<CellId, u64>,
     /// The run a command cell shows in place of its latest one.
@@ -264,6 +271,8 @@ impl DocumentView {
             expanded: HashSet::new(),
             hidden: HashMap::new(),
             extra_rows: HashMap::new(),
+            item_rows: HashMap::new(),
+            replaced: HashSet::new(),
             header_rows: HashMap::new(),
             shown: HashMap::new(),
             viewports: BTreeMap::new(),
@@ -303,6 +312,8 @@ impl DocumentView {
         self.inflight.clear();
         self.expanded.clear();
         self.extra_rows.clear();
+        self.item_rows.clear();
+        self.replaced.clear();
         self.rebuild_index();
         true
     }
@@ -501,6 +512,55 @@ impl DocumentView {
         self.extra_rows.get(&cell).copied().unwrap_or(0)
     }
 
+    /// Sets the rows the caller draws for a cell's typed output items and its recognized view,
+    /// below its output and its extra rows (spec §9.1, §9.3); 0 for none. The cell's height
+    /// includes them, measured or estimated alike; they need no lines.
+    pub fn set_item_rows(&mut self, cell: CellId, rows: u64) {
+        let before = self.item_rows(cell);
+        if rows == 0 {
+            self.item_rows.remove(&cell);
+        } else {
+            self.item_rows.insert(cell, rows);
+        }
+        if before != rows {
+            self.relayout(cell);
+        }
+    }
+
+    /// The rows the caller draws for a cell's typed output items and recognized view.
+    #[must_use]
+    pub fn item_rows(&self, cell: CellId) -> u64 {
+        self.item_rows.get(&cell).copied().unwrap_or(0)
+    }
+
+    /// Replaces a cell's output with what the caller draws in its item rows, or shows it again
+    /// (spec §9.3: a recognized output's rendered view). Unlike a hidden output, which the user
+    /// chose, it is the same output in another form: it takes no rows and its lines are not
+    /// fetched, and [`Self::is_output_hidden`] does not change.
+    pub fn set_output_replaced(&mut self, cell: CellId, replaced: bool) {
+        let changed =
+            if replaced { self.replaced.insert(cell) } else { self.replaced.remove(&cell) };
+        if changed {
+            self.relayout(cell);
+        }
+    }
+
+    /// Whether a cell's output is replaced by a rendered view ([`Self::set_output_replaced`]).
+    #[must_use]
+    pub fn is_output_replaced(&self, cell: CellId) -> bool {
+        self.replaced.contains(&cell)
+    }
+
+    /// Whether a cell's output takes no rows: hidden, or replaced.
+    fn shows_no_output(&self, cell: CellId) -> bool {
+        self.is_output_hidden(cell) || self.replaced.contains(&cell)
+    }
+
+    /// Every row the caller draws below a cell's output: the extra rows, then the item rows.
+    fn below_rows(&self, cell: CellId) -> u64 {
+        self.extra_rows(cell).saturating_add(self.item_rows(cell))
+    }
+
     /// Sets the rows the caller draws in a cell's chrome besides the cell's own text, above its
     /// output: the list of its runs (spec §3.6), Markdown rendered taller than its source, an
     /// editor taller than the text (spec §3.7); 0 for none. The cell's height includes them.
@@ -664,6 +724,13 @@ impl DocumentView {
         true
     }
 
+    /// Whether lines of `source` are being fetched for the view (asked by a frame, not yet
+    /// received or failed).
+    #[must_use]
+    pub fn in_flight(&self, source: OutputSource) -> bool {
+        self.inflight.get(&source).is_some_and(|ranges| !ranges.is_empty())
+    }
+
     /// A `fetch_output` request failed or was dropped: ask again in a later frame.
     pub fn fetch_failed(&mut self, source: OutputSource, first_line: u64) {
         let chunk = first_line..first_line.saturating_add(u64::from(self.config.max_fetch_lines));
@@ -694,13 +761,13 @@ impl DocumentView {
                     live_runs.push(run);
                 }
                 let chrome = self.chrome(&display);
-                let extra = self.extra_rows(cell.id).saturating_mul(self.layout.row_height);
-                let height = if self.is_output_hidden(cell.id) {
+                let extra = self.below_rows(cell.id).saturating_mul(self.layout.row_height);
+                let height = if self.shows_no_output(cell.id) {
                     Some(chrome.saturating_add(extra))
                 } else {
                     let Some(source) = display.source else { continue };
                     let shape = self.shape(cell.id, &display);
-                    // The extra rows are below the output: they need no lines.
+                    // The extra and item rows are below the output: they need no lines.
                     let span = visible.span.start
                         ..visible.span.end.min(visible.height.saturating_sub(extra));
                     let ranges = self.wanted_lines(source, &shape, chrome, &span);
@@ -839,7 +906,7 @@ impl DocumentView {
     pub fn output_rows(&mut self, cell: CellId, rows: Range<u64>) -> Vec<OutputRow> {
         let Some(document) = self.model.document() else { return Vec::new() };
         let Some(cell) = document.cell(cell) else { return Vec::new() };
-        if self.is_output_hidden(cell.id) {
+        if self.shows_no_output(cell.id) {
             return Vec::new();
         }
         let display = display_of(document, cell, &self.shown);
@@ -886,7 +953,7 @@ impl DocumentView {
     pub fn output_row_of(&self, cell: CellId, source: OutputSource, line: u64) -> Option<u64> {
         let document = self.model.document()?;
         let cell = document.cell(cell)?;
-        if self.is_output_hidden(cell.id) {
+        if self.shows_no_output(cell.id) {
             return None;
         }
         let display = display_of(document, cell, &self.shown);
@@ -925,7 +992,7 @@ impl DocumentView {
     pub fn line_at_row(&self, cell: CellId, row: u64) -> Option<(OutputSource, u64)> {
         let document = self.model.document()?;
         let cell = document.cell(cell)?;
-        if self.is_output_hidden(cell.id) {
+        if self.shows_no_output(cell.id) {
             return None;
         }
         let display = display_of(document, cell, &self.shown);
@@ -1024,8 +1091,8 @@ impl DocumentView {
     fn estimate(&self, document: &Document, cell: &Cell) -> CellEstimate {
         let display = display_of(document, cell, &self.shown);
         let chrome = self.chrome(&display);
-        let extra = self.extra_rows(cell.id);
-        if self.is_output_hidden(cell.id) {
+        let extra = self.below_rows(cell.id);
+        if self.shows_no_output(cell.id) {
             return CellEstimate { rows: extra, chrome };
         }
         let shape = self.shape(cell.id, &display);
@@ -1061,8 +1128,8 @@ impl DocumentView {
     fn measure(&self, document: &Document, cell: &Cell) -> Option<u64> {
         let display = display_of(document, cell, &self.shown);
         let chrome = self.chrome(&display);
-        let extra = self.extra_rows(cell.id).saturating_mul(self.layout.row_height);
-        if self.is_output_hidden(cell.id) {
+        let extra = self.below_rows(cell.id).saturating_mul(self.layout.row_height);
+        if self.shows_no_output(cell.id) {
             return Some(chrome.saturating_add(extra));
         }
         let source = display.source?;
@@ -1138,6 +1205,8 @@ impl DocumentView {
             self.expanded.retain(|id| document.cell(*id).is_some());
             self.hidden.retain(|id, _| document.cell(*id).is_some());
             self.extra_rows.retain(|id, _| document.cell(*id).is_some());
+            self.item_rows.retain(|id, _| document.cell(*id).is_some());
+            self.replaced.retain(|id| document.cell(*id).is_some());
             self.header_rows.retain(|id, _| document.cell(*id).is_some());
             self.shown.retain(|id, _| document.cell(*id).is_some());
         }
@@ -1160,13 +1229,16 @@ impl DocumentView {
                     self.expanded.remove(id);
                     self.hidden.remove(id);
                     self.extra_rows.remove(id);
+                    self.item_rows.remove(id);
+                    self.replaced.remove(id);
                     self.header_rows.remove(id);
                     self.shown.remove(id);
                     true
                 }
                 DocumentChange::RunUpdated(run) => self.refresh(run.cell),
                 DocumentChange::RunRemoved(_) => true,
-                // Typed output items take no rows of their own yet: the layout is unchanged.
+                // The rows of typed output items are the caller's ([`Self::set_item_rows`]):
+                // it lays them out again when it sees the change.
                 DocumentChange::ItemAdded(_) | DocumentChange::ItemRemoved(_) => true,
             };
             if !consistent {
