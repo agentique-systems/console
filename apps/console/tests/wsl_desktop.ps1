@@ -13,7 +13,10 @@
 #      `wsl --shutdown` from the PowerShell notebook: the WSL notebook says "Session ended — WSL
 #      stopped" and offers Restart kernel, the daemon and PowerShell go on (p-3-stopped).
 #   Q  workspace root C:\src\app: file.txt dragged from Explorer onto the PowerShell notebook
-#      gives 'C:\src\app\file.txt', onto the WSL notebook '/mnt/c/src/app/file.txt' (q-1-drop);
+#      gives 'C:\src\app\file.txt', onto the WSL notebook '/mnt/c/src/app/file.txt' (q-1-drop).
+#      When nothing arrives from Explorer (on the farm's desktops its drag, driven by synthetic
+#      input, has not reached Console's window), the same OLE drag with the file list
+#      (CF_HDROP) comes from a small window of this script; the check says which source it was.
 #      Ctrl+click on a file:// link printed in the WSL notebook opens the file at its
 #      \\wsl.localhost\<distro>\... location (q-2-link).
 #
