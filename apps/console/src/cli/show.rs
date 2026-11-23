@@ -427,18 +427,18 @@ mod tests {
         let shown = prepare(&path, None).unwrap();
         assert_eq!(shown.item.kind, KIND_TABLE);
         let wire = String::from_utf8(shown.item.to_json()).unwrap();
-        // The payload as sent; the fallback text beside it writes numbers below 1e16 out in
-        // full for people to read (`table::Cell::text`), so it is not checked here.
-        let sent = serde_json::from_str::<serde_json::Value>(&wire).unwrap()["payload"].to_string();
+        // The bytes as sent, not parsed again (parsing into a `Value` would write the numbers
+        // out in full). The fallback text beside the payload writes numbers below 1e16 in full
+        // for people to read (`table::Cell::text`), without a `.0`.
         let canonical = checks(&shown).unwrap();
-        for text in [&sent, &canonical] {
-            assert!(text.contains("1e15") && text.contains("2.5e-7"), "{}", &text[..200]);
-            assert!(!text.contains("1000000000000000"), "{}", &text[..200]);
-        }
-        // The payload the daemon stores is what the producer measured, and the payload sent is
-        // that payload and a little more.
+        assert!(wire.contains(r#""rows":[[1e15,2.5e-7],"#), "{}", &wire[..300]);
+        assert!(!wire.contains("1000000000000000.0"), "{}", &wire[..300]);
+        assert!(canonical.contains("1e15") && !canonical.contains("1000000000000000"));
+        // The payload the daemon stores is what the producer measured, and the message is that
+        // payload and the fallback text (escaped) and a little more.
         assert!(canonical.len() <= file.len(), "{} > {}", canonical.len(), file.len());
-        assert!(sent.len() < canonical.len() + 1_000, "{} vs {}", sent.len(), canonical.len());
+        let room = canonical.len() + 2 * shown.item.fallback_text.len() + 1_000;
+        assert!(wire.len() < room, "{} vs {}", wire.len(), room);
         // A second pass changes nothing: the daemon's form is a fixed point.
         let again = ItemMessage {
             payload: serde_json::from_str(&canonical).unwrap(),
