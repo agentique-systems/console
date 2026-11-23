@@ -545,7 +545,7 @@ impl ItemPainter<'_> {
             return element.into_any_element();
         };
         let on_action = Rc::clone(&self.on_action);
-        let shown: SharedString = display_line(&target, 200).into();
+        let shown: SharedString = link_tip(&target).into();
         let tip = shown.clone();
         identified(format!("{id}.link.{row}.{index}"))
             .role(Role::Link)
@@ -806,11 +806,66 @@ pub fn visible_columns(table: &TableView, focus: usize, cols: usize) -> Vec<usiz
     shown
 }
 
+/// Columns a link's tip takes at most.
+const TIP_COLS: usize = 200;
+
+/// A link's target as its tip shows it (spec §12.2): its scheme and host first, whole up to
+/// half the tip (a long user part cannot push the host out of sight; a user part shows as
+/// `…@`), then the rest of it, cut to fit.
+#[must_use]
+fn link_tip(target: &str) -> String {
+    let (origin, rest) = split_origin(target);
+    let origin = display_line(&origin, TIP_COLS / 2);
+    let room = TIP_COLS.saturating_sub(UnicodeWidthStr::width(origin.as_str())).max(1);
+    let rest = if rest.is_empty() { String::new() } else { display_line(rest, room) };
+    origin + &rest
+}
+
+/// A target's scheme and host (`https://host`, `mailto:`), and what follows them. The host
+/// ends where a browser ends it: at `/`, `\`, `?`, or `#`, after the last `@`.
+fn split_origin(target: &str) -> (String, &str) {
+    let scheme = target.split_once(':').filter(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    let Some((scheme, after)) = scheme else { return (String::new(), target) };
+    let Some(authority) = after.strip_prefix("//") else { return (format!("{scheme}:"), after) };
+    let end = authority.find(['/', '\\', '?', '#']).unwrap_or(authority.len());
+    let (authority, rest) = authority.split_at(end);
+    let origin = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://…@{host}"),
+        None => format!("{scheme}://{authority}"),
+    };
+    (origin, rest)
+}
+
 #[cfg(test)]
 mod tests {
     use console_crop::table::read_delimited;
 
     use super::*;
+
+    /// Review: a link's tip shows its scheme and host first, whatever comes before or after
+    /// them; the rest is cut.
+    #[test]
+    fn a_links_tip_shows_its_host_first() {
+        assert_eq!(link_tip("https://example.com/a/b?c#d"), "https://example.com/a/b?c#d");
+        let user = format!("https://www.bank.example{}@evil.example/x", "a".repeat(300));
+        assert_eq!(link_tip(&user), "https://…@evil.example/x");
+        assert_eq!(
+            split_origin(r"https://evil.example\@bank.example/"),
+            ("https://evil.example".to_owned(), r"\@bank.example/"),
+            "a browser ends the host at a backslash"
+        );
+        let long = format!("https://example.com/{}", "p".repeat(500));
+        let tip = link_tip(&long);
+        assert!(tip.starts_with("https://example.com/ppp") && tip.ends_with('…'), "{tip}");
+        assert!(UnicodeWidthStr::width(tip.as_str()) <= TIP_COLS);
+        assert_eq!(link_tip("mailto:someone@example.com"), "mailto:someone@example.com");
+        assert_eq!(link_tip("file:///C:/data/report.csv"), "file:///C:/data/report.csv");
+        assert_eq!(link_tip("notes/today.md"), "notes/today.md");
+        assert!(link_tip("https://example.com/\u{202E}txt").contains("⟨U+202E⟩"));
+    }
 
     #[test]
     fn the_columns_shown_follow_the_keyboard() {

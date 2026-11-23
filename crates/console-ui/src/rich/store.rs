@@ -18,9 +18,12 @@
 //!
 //! The image budget and what read contents take are per kernel session across every pane of
 //! the window's process ([`Shared`]): a pane made by the window shares the one handle
-//! ([`RichStore::with_shared`]). Read contents are counted as what they take parsed
-//! ([`ItemView::bytes`]); beyond [`MAX_HELD_CONTENT_BYTES`] for a session, the items out of
-//! view shown longest ago are let go and fetched again when they come back. Every job runs
+//! ([`RichStore::with_shared`]). An image is evicted for another's room only when no pane has
+//! it in view and it is not being decoded; the pane that holds it drops its pixels. A decode's
+//! memory stays counted until the decode ends, even when its image is let go meanwhile. Read
+//! contents are counted as what they take parsed ([`ItemView::bytes`]); beyond
+//! [`MAX_HELD_CONTENT_BYTES`] for a session, the items out of view shown longest ago are let go
+//! and fetched again when they come back. Every job runs
 //! under `catch_unwind`: a panic on hostile content becomes an error item or no view, never a
 //! crash. What a store asked the link for is cancelled when the store goes ([`Cancel`]).
 //!
@@ -115,9 +118,38 @@ pub struct Shared {
     budget: ImageBudget,
     contents: HashMap<KernelSessionId, usize>,
     decoding: usize,
+    /// The window's clock: a tick a frame of any pane (the budget's "shown longest ago").
+    clock: u64,
+    /// The items each store (pane) has in view: their images are not evicted.
+    in_view: HashMap<u64, HashSet<ItemId>>,
+    /// The images being decoded: not evicted, their memory is in use.
+    running: HashSet<ImageKey>,
+    /// Images being decoded whose store is gone: given back when the decode ends.
+    orphans: HashSet<ImageKey>,
+    /// Images evicted for another's room, by store: the store forgets them.
+    evicted: HashMap<u64, Vec<ItemId>>,
 }
 
 impl Shared {
+    /// Takes `bytes` for `image` of `session` in the budget, evicting the session's images no
+    /// pane has in view and not being decoded, least recently shown first; their stores
+    /// forget them ([`RichStore::forget_evicted`]).
+    fn reserve(
+        &mut self,
+        session: KernelSessionId,
+        image: ImageKey,
+        bytes: u64,
+    ) -> Result<(), ImageRefusal> {
+        let mut kept = self.running.clone();
+        for (store, items) in &self.in_view {
+            kept.extend(items.iter().map(|item| (*store, *item)));
+        }
+        for (store, item) in self.budget.reserve(session, image, bytes, self.clock, &kept)? {
+            self.evicted.entry(store).or_default().push(item);
+        }
+        Ok(())
+    }
+
     /// A session's images' bytes, at their peak while decoding and as kept afterwards.
     #[must_use]
     pub fn image_bytes(&self, session: KernelSessionId) -> u64 {
@@ -135,14 +167,22 @@ impl Shared {
 pub type SharedRich = Rc<RefCell<Shared>>;
 
 /// A running decode's place among [`MAX_CONCURRENT_DECODES`]: given back when dropped, whether
-/// its result arrives or not.
+/// its result arrives or not. The decode's memory is counted until then; when its store is
+/// gone, it is given back here.
 #[derive(Debug)]
-pub struct DecodeSlot(SharedRich);
+pub struct DecodeSlot {
+    shared: SharedRich,
+    image: ImageKey,
+}
 
 impl Drop for DecodeSlot {
     fn drop(&mut self) {
-        let mut shared = self.0.borrow_mut();
+        let mut shared = self.shared.borrow_mut();
         shared.decoding = shared.decoding.saturating_sub(1);
+        shared.running.remove(&self.image);
+        if shared.orphans.remove(&self.image) {
+            shared.budget.release(self.image);
+        }
     }
 }
 
@@ -446,7 +486,12 @@ pub enum Done {
         order: Vec<u32>,
     },
     /// A table, copied.
-    Copied(Copied),
+    Copied {
+        /// The table.
+        key: TableKey,
+        /// Its copy.
+        copied: Copied,
+    },
     /// A run's output, recognized.
     Recognized {
         /// The run.
@@ -508,9 +553,10 @@ impl Job {
             Job::Sort { key, table, sort } => {
                 Done::Sorted { key, sort, order: table.sorted_order(sort) }
             }
-            Job::Copy { table, order, .. } => {
-                Done::Copied(table.tsv_within(order.as_deref().map(Vec::as_slice), MAX_COPY_BYTES))
-            }
+            Job::Copy { key, table, order } => Done::Copied {
+                key,
+                copied: table.tsv_within(order.as_deref().map(Vec::as_slice), MAX_COPY_BYTES),
+            },
             Job::Recognize { run, text, cols } => {
                 let view = recognize(&text).map(|recognized| {
                     let format = recognized.format();
@@ -713,6 +759,11 @@ pub struct RichStore {
     jobs: Vec<Job>,
     /// Images whose pixels the pane drops.
     dropped: Vec<ItemId>,
+    /// Images let go while their decode runs: their memory stays counted until it ends, and
+    /// the result is dropped.
+    discarding: HashSet<ItemId>,
+    /// Tables being copied: another copy waits until this one is done.
+    copying: HashSet<TableKey>,
 }
 
 impl Default for RichStore {
@@ -729,9 +780,17 @@ impl Drop for RichStore {
         for item in items {
             self.take_content(item);
         }
-        let images: Vec<ItemId> = self.images.keys().copied().collect();
-        for item in images {
-            self.shared.borrow_mut().budget.release((self.id, item));
+        let mut shared = self.shared.borrow_mut();
+        shared.in_view.remove(&self.id);
+        shared.evicted.remove(&self.id);
+        for item in self.images.keys() {
+            let image = (self.id, *item);
+            // A decode running keeps its memory until it ends (`DecodeSlot`).
+            if shared.running.contains(&image) {
+                shared.orphans.insert(image);
+            } else {
+                shared.budget.release(image);
+            }
         }
     }
 }
@@ -769,6 +828,8 @@ impl RichStore {
             frame: 0,
             jobs: Vec::new(),
             dropped: Vec::new(),
+            discarding: HashSet::new(),
+            copying: HashSet::new(),
         }
     }
 
@@ -934,11 +995,20 @@ impl RichStore {
     /// images are asked for, their Markdown and text laid out again at a new width. Returns
     /// the requests to send.
     pub fn frame(&mut self, in_view: &[&OutputItem]) -> Vec<DaemonRequest> {
+        self.forget_evicted();
         self.frame += 1;
         self.in_view = in_view.iter().map(|item| item.id).collect();
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.clock += 1;
+            let now = shared.clock;
+            for item in in_view {
+                shared.budget.shown((self.id, item.id), now);
+            }
+            shared.in_view.insert(self.id, self.in_view.clone());
+        }
         let mut requests = Vec::new();
         for item in in_view {
-            self.shared.borrow_mut().budget.shown((self.id, item.id), self.frame);
             self.last_shown.insert(item.id, self.frame);
             match self.content.get(&item.id) {
                 None => {
@@ -1076,17 +1146,10 @@ impl RichStore {
             }
         };
         let session = item.provenance.kernel_session;
-        let in_view: HashSet<ImageKey> = self.in_view.iter().map(|item| (self.id, *item)).collect();
-        let reserved = self.shared.borrow_mut().budget.reserve(
-            session,
-            (self.id, item.id),
-            peak,
-            self.frame,
-            &in_view,
-        );
+        let reserved = self.shared.borrow_mut().reserve(session, (self.id, item.id), peak);
+        self.forget_evicted();
         match reserved {
-            Ok(evicted) => {
-                self.forget_evicted(evicted);
+            Ok(()) => {
                 self.image_sessions.insert(item.id, session);
                 self.images.insert(item.id, ImageState::Decoding);
                 self.decodes.push_back(Job::Decode { item: item.id, bytes });
@@ -1097,18 +1160,32 @@ impl RichStore {
         }
     }
 
-    /// Images another reservation evicted: those of this store are forgotten here; another
-    /// pane's are forgotten when it next looks (their state no longer matches the budget).
-    fn forget_evicted(&mut self, evicted: Vec<ImageKey>) {
-        for (store, item) in evicted {
-            if store == self.id {
-                self.forget_image(item);
-            }
+    /// Forgets this store's images evicted for another's room (this pane's or another's): their
+    /// pixels are dropped ([`Self::take_dropped_images`]), and they are fetched again when they
+    /// are in view. The pane calls it when another pane evicted ([`Self::evicted_elsewhere`]).
+    pub fn forget_evicted(&mut self) {
+        let evicted = self.shared.borrow_mut().evicted.remove(&self.id).unwrap_or_default();
+        for item in evicted {
+            self.forget_image(item);
         }
     }
 
-    /// Drops an image's pixels and what it counts; it is fetched again when it is in view.
+    /// Whether images of another store (pane) were evicted that it has not forgotten yet: the
+    /// pane tells the others ([`Self::forget_evicted`]).
+    #[must_use]
+    pub fn evicted_elsewhere(&self) -> bool {
+        self.shared.borrow().evicted.keys().any(|store| *store != self.id)
+    }
+
+    /// Drops an image's pixels and what it counts; it is fetched again when it is in view. One
+    /// being decoded counts until its decode ends ([`Self::decoded`]).
     fn forget_image(&mut self, item: ItemId) {
+        if self.images.get(&item) == Some(&ImageState::Decoding)
+            && self.shared.borrow().running.contains(&(self.id, item))
+        {
+            self.discarding.insert(item);
+            return;
+        }
         if matches!(self.images.remove(&item), Some(ImageState::Ready { .. })) {
             self.dropped.push(item);
         }
@@ -1142,14 +1219,23 @@ impl RichStore {
     /// The work to do off the window's thread: everything asked, and the decodes waiting while
     /// fewer than [`MAX_CONCURRENT_DECODES`] run in the process.
     pub fn take_jobs(&mut self) -> Vec<Work> {
+        // A waiting decode another pane evicted does not start.
+        self.forget_evicted();
         let mut work: Vec<Work> = std::mem::take(&mut self.jobs)
             .into_iter()
             .map(|job| Work { job, slot: None })
             .collect();
         while self.shared.borrow().decoding < MAX_CONCURRENT_DECODES {
             let Some(job) = self.decodes.pop_front() else { break };
-            self.shared.borrow_mut().decoding += 1;
-            work.push(Work { job, slot: Some(DecodeSlot(Rc::clone(&self.shared))) });
+            let JobKey::Image(item) = job.key() else { continue };
+            let image = (self.id, item);
+            {
+                let mut shared = self.shared.borrow_mut();
+                shared.decoding += 1;
+                shared.running.insert(image);
+            }
+            let slot = DecodeSlot { shared: Rc::clone(&self.shared), image };
+            work.push(Work { job, slot: Some(slot) });
         }
         work
     }
@@ -1182,7 +1268,10 @@ impl RichStore {
                 }
                 None
             }
-            Done::Copied(copied) => Some(Outcome::Copied(copied)),
+            Done::Copied { key, copied } => {
+                self.copying.remove(&key);
+                Some(Outcome::Copied(copied))
+            }
             Done::Recognized { run, view } => {
                 let format = view.as_ref().map(|(format, _)| *format);
                 self.recognitions.insert(run, Recognition::Done(format));
@@ -1214,8 +1303,14 @@ impl RichStore {
         item: ItemId,
         image: Result<DecodedImage, ImageRefusal>,
     ) -> Option<Outcome> {
+        if self.discarding.remove(&item) {
+            // Let go while it decoded: the result is dropped, and its memory given back now.
+            self.images.remove(&item);
+            self.image_sessions.remove(&item);
+            self.shared.borrow_mut().budget.release((self.id, item));
+            return None;
+        }
         if self.images.get(&item) != Some(&ImageState::Decoding) {
-            // Evicted or removed meanwhile: the result is dropped.
             return None;
         }
         let image = match image {
@@ -1230,18 +1325,10 @@ impl RichStore {
         // From its peak to the pixels kept.
         if let Some(session) = self.image_sessions.get(&item).copied() {
             let kept = u64::from(image.display_width) * u64::from(image.display_height) * 4;
-            let mut in_view: HashSet<ImageKey> =
-                self.in_view.iter().map(|item| (self.id, *item)).collect();
-            in_view.insert((self.id, item));
-            let reserved = self.shared.borrow_mut().budget.reserve(
-                session,
-                (self.id, item),
-                kept,
-                self.frame,
-                &in_view,
-            );
+            let reserved = self.shared.borrow_mut().reserve(session, (self.id, item), kept);
+            self.forget_evicted();
             match reserved {
-                Ok(evicted) => self.forget_evicted(evicted),
+                Ok(()) => {}
                 Err(refusal) => {
                     self.image_sessions.remove(&item);
                     self.images.insert(item, ImageState::Refused(refusal));
@@ -1272,7 +1359,10 @@ impl RichStore {
                 }
                 None
             }
-            JobKey::Copy(_) => Some(Outcome::CopyFailed),
+            JobKey::Copy(key) => {
+                self.copying.remove(&key);
+                Some(Outcome::CopyFailed)
+            }
             JobKey::Run(run) => {
                 self.rerender.remove(&run);
                 if self.recognitions.get(&run) == Some(&Recognition::Busy) {
@@ -1351,12 +1441,15 @@ impl RichStore {
     }
 
     /// Copies `key` as tab-separated text in the order it is shown (spec §9.1), off the
-    /// window's thread and at most [`MAX_COPY_BYTES`]: the pane gets [`Outcome::Copied`].
-    /// Returns false when there is no such table.
+    /// window's thread and at most [`MAX_COPY_BYTES`]: the pane gets [`Outcome::Copied`]. One
+    /// copy of a table at a time: asked again while it runs, nothing more is done. Returns
+    /// false when there is no such table.
     pub fn copy_table(&mut self, key: TableKey) -> bool {
         let Some(table) = self.table(key) else { return false };
-        let order = self.order_of(key);
-        self.jobs.push(Job::Copy { key, table, order });
+        if self.copying.insert(key) {
+            let order = self.order_of(key);
+            self.jobs.push(Job::Copy { key, table, order });
+        }
         true
     }
 
@@ -1654,6 +1747,12 @@ mod tests {
         work(&mut store);
         assert_eq!(store.order_of(key), None, "the producer's order again");
         assert_eq!(copy(&mut store, key), TABLE_TEXT);
+        // A copy asked again while one is made is that copy; the next is made after it.
+        assert!(store.copy_table(key));
+        assert!(store.copy_table(key));
+        let copies = work(&mut store);
+        assert_eq!(copies.iter().filter(|done| matches!(done, Outcome::Copied(_))).count(), 1);
+        assert_eq!(copy(&mut store, key), TABLE_TEXT);
         // Sorts asked while one is made wait for it; the last asked is made next.
         store.sort_table(key, 1);
         store.sort_table(key, 1);
@@ -1862,6 +1961,9 @@ mod tests {
         // The first image is removed while it decodes: its result is dropped, its place given
         // back, and the next waiting decode starts.
         store.retain_items(|item| item != items[0].id);
+        // Its memory stays counted until its decode ends.
+        let peak = peak_bytes(&png(8, 8)).unwrap();
+        assert_eq!(store.shared().borrow().image_bytes(session), 3 * peak);
         let mut outcomes = Vec::new();
         for Work { job, slot } in first {
             let done = job.run();
@@ -1871,6 +1973,90 @@ mod tests {
         assert_eq!(decoded(&outcomes), vec![items[1].id]);
         assert_eq!(decoded(&work(&mut store)), vec![items[2].id]);
         assert_eq!(store.shared().borrow().decoding, 0);
+        assert_eq!(store.shared().borrow().image_bytes(session), 2 * 8 * 8 * 4, "the two kept");
+    }
+
+    /// An image item in view in the pane of `store`, its content read and its asset asked for.
+    fn picture_in_view(store: &mut RichStore, session: KernelSessionId) -> OutputItem {
+        let mut picture = item(IMAGE, "p", session);
+        picture.assets =
+            vec![AssetRef { id: AssetId::new(), media_type: "image/png".into(), size: 1 }];
+        store.content_arrived(&picture, content(&picture, r#"{"asset":0}"#, "p"));
+        work(store);
+        store.frame(&[&picture]);
+        picture
+    }
+
+    /// Review: the budget is the process's: an image another pane has in view is never evicted;
+    /// one out of view in every pane is, and the pane that holds it drops its pixels.
+    #[test]
+    fn panes_evict_each_others_images_only_out_of_view() {
+        let session = KernelSessionId::new();
+        let mut left = RichStore::new();
+        let mut right = RichStore::with_shared(Rc::clone(left.shared()));
+        let peak = peak_bytes(&png(64, 48)).unwrap();
+        left.shared().borrow_mut().budget = ImageBudget::new(peak + 10);
+        let kept = 64 * 48 * 4;
+
+        let a = picture_in_view(&mut left, session);
+        left.image_arrived(&a, Ok(png(64, 48)));
+        assert_eq!(decoded(&work(&mut left)), vec![a.id]);
+
+        // In view on the left: the right pane's image is refused, the left one stays.
+        let b = picture_in_view(&mut right, session);
+        right.image_arrived(&b, Ok(png(64, 48)));
+        assert_eq!(right.image(b.id), Some(ImageState::Refused(ImageRefusal::OverSessionBudget)));
+        assert!(matches!(left.image(a.id), Some(ImageState::Ready { .. })));
+        assert_eq!(right.shared().borrow().image_bytes(session), kept);
+
+        // Scrolled away on the left: it is evicted for the right pane's next image, and the
+        // left pane forgets it and drops its pixels.
+        left.frame(&[]);
+        let c = picture_in_view(&mut right, session);
+        right.image_arrived(&c, Ok(png(64, 48)));
+        assert_eq!(right.image(c.id), Some(ImageState::Decoding));
+        assert!(right.evicted_elsewhere());
+        assert_eq!(right.shared().borrow().image_bytes(session), peak);
+        left.forget_evicted();
+        assert_eq!(left.take_dropped_images(), vec![a.id]);
+        assert!(left.image(a.id).is_none(), "fetched again when it is in view");
+        assert!(!right.evicted_elsewhere());
+        assert_eq!(decoded(&work(&mut right)), vec![c.id]);
+        assert_eq!(right.shared().borrow().image_bytes(session), kept);
+    }
+
+    /// Review: an image being decoded is never evicted, and its memory stays counted until the
+    /// decode ends, even when its pane closes meanwhile.
+    #[test]
+    fn a_decode_keeps_its_memory_until_it_ends() {
+        let session = KernelSessionId::new();
+        let mut left = RichStore::new();
+        let mut right = RichStore::with_shared(Rc::clone(left.shared()));
+        let shared = Rc::clone(left.shared());
+        let peak = peak_bytes(&png(64, 48)).unwrap();
+        shared.borrow_mut().budget = ImageBudget::new(peak + 10);
+
+        let a = picture_in_view(&mut left, session);
+        left.image_arrived(&a, Ok(png(64, 48)));
+        left.frame(&[]);
+        let running = left.take_jobs();
+        assert_eq!(running.len(), 1);
+
+        // Out of view, but decoding: not evicted.
+        let b = picture_in_view(&mut right, session);
+        right.image_arrived(&b, Ok(png(64, 48)));
+        assert_eq!(right.image(b.id), Some(ImageState::Refused(ImageRefusal::OverSessionBudget)));
+        assert!(!right.evicted_elsewhere());
+
+        // The left pane closes: the decode's memory is counted until the decode ends.
+        drop(left);
+        assert_eq!(shared.borrow().image_bytes(session), peak);
+        for Work { job, slot } in running {
+            let _ = job.run();
+            drop(slot);
+        }
+        assert_eq!(shared.borrow().image_bytes(session), 0);
+        assert_eq!(shared.borrow().decoding, 0);
     }
 
     /// Spec §9.5: a kernel session's images take at most 256 MB decoded; an image that does not

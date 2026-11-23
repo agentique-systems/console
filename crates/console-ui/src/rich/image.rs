@@ -110,41 +110,77 @@ pub fn check_decoded(width: u32, height: u32, decoded_bytes: u64) -> Result<(), 
     Ok(())
 }
 
-/// The most memory decoding the image `bytes` takes at once (spec §9.5), from its headers:
-/// the compressed bytes, the pixels decoded (a PNG at its channels and bit depth; a GIF's
-/// first frame as well as its screen, which may be smaller), the decoder's working memory (a
-/// JPEG's planes, one per component, twice that progressive; a WebP's second plane), and the
-/// pixels kept. Without a size in its header, the most an image may take. What a session's
-/// budget counts while the image is fetched and decoded; refused over [`MAX_DECODE_PEAK`], or
-/// when a GIF's first frame alone is over the quotas.
+/// The most memory decoding the image `bytes` takes at once (spec §9.5), from its headers
+/// ([`peak_of`]). An image whose header gives no size is refused: the decoder could find a
+/// frame of any size behind it. What a session's budget counts while the image is fetched and
+/// decoded.
 pub fn peak_bytes(bytes: &[u8]) -> Result<u64, ImageRefusal> {
     let info = check_header(bytes)?;
-    let compressed = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let Some(pixels) = info.width.zip(info.height).map(|(w, h)| u64::from(w) * u64::from(h)) else {
-        return Ok(MAX_DECODE_PEAK.min(compressed.saturating_add(MAX_IMAGE_DECODED_BYTES)));
+    let (Some(width), Some(height)) = (info.width, info.height) else {
+        return Err(ImageRefusal::Undecodable);
     };
-    let (decoded, working) = match info.media_type {
-        "image/png" => (pixels.saturating_mul(png_pixel_bytes(bytes)), 0),
+    let pixels = u64::from(width) * u64::from(height);
+    let decoded = match info.media_type {
+        "image/png" => pixels.saturating_mul(png_pixel_bytes(bytes)),
+        // A byte a component at most: grey, grey and alpha, RGB (also from YCbCr and CMYK).
         "image/jpeg" => {
-            let (components, progressive) = jpeg_frame(bytes).unwrap_or((4, true));
-            let output = if components == 1 { 1 } else { 3 };
+            pixels.saturating_mul(jpeg_frame(bytes).map_or(4, |f| f.components.clamp(1, 4)))
+        }
+        _ => pixels.saturating_mul(4),
+    };
+    peak_of(info.media_type, width, height, decoded, bytes)
+}
+
+/// The most memory decoding `bytes` (of `media_type`) at `width` × `height` into `decoded`
+/// bytes takes at once: the compressed bytes twice (the decoder reads its own copy), the pixels
+/// decoded (a GIF's first frame as well as its screen, which may be smaller), the decoder's
+/// working memory (a JPEG's planes, one per component, twice that progressive, the worst, four
+/// components progressive, unless its frame header is the one at this size; a WebP's canvas and
+/// frame), and the pixels kept. Refused over the quotas and over [`MAX_DECODE_PEAK`].
+pub fn peak_of(
+    media_type: &str,
+    width: u32,
+    height: u32,
+    decoded: u64,
+    bytes: &[u8],
+) -> Result<u64, ImageRefusal> {
+    let compressed = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let pixels = u64::from(width) * u64::from(height);
+    let mut decoded = decoded;
+    let working = match media_type {
+        "image/jpeg" => {
+            let (components, progressive) = match jpeg_frame(bytes) {
+                Some(frame) if (frame.width, frame.height) == (width, height) => {
+                    (frame.components, frame.progressive)
+                }
+                _ => (4, true),
+            };
             let planes = components.max(1).saturating_mul(if progressive { 2 } else { 1 });
-            (pixels.saturating_mul(output), pixels.saturating_mul(planes))
+            pixels.saturating_mul(planes)
         }
         "image/gif" => {
             let frame = gif_first_frame(bytes).map_or(pixels, |(w, h)| u64::from(w) * u64::from(h));
             if frame > MAX_IMAGE_PIXELS {
                 return Err(ImageRefusal::TooManyPixels);
             }
-            (pixels.max(frame).saturating_mul(4), frame.saturating_mul(4))
+            decoded = decoded.max(frame.saturating_mul(4));
+            frame.saturating_mul(4)
         }
-        _ => (pixels.saturating_mul(4), pixels.saturating_mul(4)),
+        // An animated one: its canvas and its frame besides the output, 12 bytes a pixel in all.
+        "image/webp" => pixels.saturating_mul(8),
+        _ => 0,
     };
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(ImageRefusal::TooManyPixels);
+    }
     if decoded > MAX_IMAGE_DECODED_BYTES {
         return Err(ImageRefusal::TooLarge);
     }
-    let peak =
-        compressed.saturating_add(decoded).saturating_add(working).saturating_add(DISPLAY_BYTES);
+    let peak = compressed
+        .saturating_mul(2)
+        .saturating_add(decoded)
+        .saturating_add(working)
+        .saturating_add(DISPLAY_BYTES);
     if peak > MAX_DECODE_PEAK {
         return Err(ImageRefusal::TooCostly);
     }
@@ -155,20 +191,25 @@ pub fn peak_bytes(bytes: &[u8]) -> Result<u64, ImageRefusal> {
 /// header cannot be read: the most).
 fn png_pixel_bytes(bytes: &[u8]) -> u64 {
     let (Some(depth), Some(colour)) = (bytes.get(24), bytes.get(25)) else { return 8 };
+    // A transparency chunk adds an alpha channel; a palette is expanded to RGBA.
     let channels = match colour {
-        0 => 1,
-        2 => 3,
-        // A palette is expanded to RGBA.
-        3 | 6 => 4,
-        4 => 2,
+        0 | 4 => 2,
         _ => 4,
     };
     channels * if *depth > 8 { 2 } else { 1 }
 }
 
-/// A JPEG's component count and whether it is progressive, from its first start-of-frame
-/// segment.
-fn jpeg_frame(bytes: &[u8]) -> Option<(u64, bool)> {
+/// A JPEG's frame header.
+struct JpegFrame {
+    width: u32,
+    height: u32,
+    components: u64,
+    progressive: bool,
+}
+
+/// A JPEG's size, component count, and whether it is progressive, from its first
+/// start-of-frame segment.
+fn jpeg_frame(bytes: &[u8]) -> Option<JpegFrame> {
     let mut at = 2usize;
     loop {
         while bytes.get(at) == Some(&0xFF) && bytes.get(at + 1) == Some(&0xFF) {
@@ -180,8 +221,16 @@ fn jpeg_frame(bytes: &[u8]) -> Option<(u64, bool)> {
         let marker = *bytes.get(at + 1)?;
         match marker {
             0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
-                let components = u64::from(*bytes.get(at + 9)?);
-                return Some((components, matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE)));
+                let side = |offset: usize| -> Option<u32> {
+                    let pair = bytes.get(at + offset..at + offset + 2)?;
+                    Some(u32::from(u16::from_be_bytes([pair[0], pair[1]])))
+                };
+                return Some(JpegFrame {
+                    width: side(7)?,
+                    height: side(5)?,
+                    components: u64::from(*bytes.get(at + 9)?),
+                    progressive: matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE),
+                });
             }
             0x01 | 0xD0..=0xD8 => at += 2,
             0xD9 | 0xDA => return None,
@@ -255,8 +304,8 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, ImageRefusal> {
 
 fn decode_unguarded(bytes: &[u8]) -> Result<DecodedImage, ImageRefusal> {
     // The decoders' working memory is bounded from the headers before anything is decoded:
-    // only PNG and GIF honour `max_alloc` themselves.
-    peak_bytes(bytes)?;
+    // only PNG and GIF honour `max_alloc` themselves. The budget holds this much for it.
+    let reserved = peak_bytes(bytes)?;
     let info = check_header(bytes)?;
     let format = match info.media_type {
         "image/png" => ImageFormat::Png,
@@ -273,6 +322,12 @@ fn decode_unguarded(bytes: &[u8]) -> Result<DecodedImage, ImageRefusal> {
     let (width, height) = decoder.dimensions();
     let decoded_bytes = decoder.total_bytes();
     check_decoded(width, height, decoded_bytes)?;
+    // Again from what the decoder itself found, at the worst where it differs from the header
+    // (a decoder that skips bytes the sniffer stopped at may find another frame): refused when
+    // it would take more than the budget holds.
+    if peak_of(info.media_type, width, height, decoded_bytes, bytes)? > reserved {
+        return Err(ImageRefusal::Undecodable);
+    }
     let image = DynamicImage::from_decoder(decoder).map_err(|error| match error {
         image::ImageError::Limits(_) => ImageRefusal::TooLarge,
         _ => ImageRefusal::Undecodable,
@@ -486,7 +541,8 @@ mod tests {
         assert_eq!(check_decoded(5_000, 5_000, MAX_IMAGE_DECODED_BYTES), Ok(()));
         assert_eq!(peak_bytes(&header), Err(ImageRefusal::TooLarge));
         let small = png_header(10, 10);
-        assert_eq!(peak_bytes(&small), Ok(small.len() as u64 + 400 + DISPLAY_BYTES));
+        assert_eq!(peak_bytes(&small), Ok(2 * small.len() as u64 + 400 + DISPLAY_BYTES));
+        assert_eq!(peak_bytes(b"\x89PNG\r\n\x1a\nnot an image"), Err(ImageRefusal::Undecodable));
     }
 
     /// The first bytes of a JPEG of `width` × `height` with `components` components, baseline
@@ -516,6 +572,21 @@ mod tests {
         assert_eq!(decode(&jpeg_header(5_000, 5_000, 4, true)), Err(ImageRefusal::TooCostly));
         let grey = peak_bytes(&jpeg_header(1_000, 1_000, 1, false)).unwrap();
         assert!(grey < baseline);
+        // Junk bytes before the frame header hide its size from the sniffer: refused; and a
+        // decoder that skips them is checked at the worst (four components, progressive).
+        let mut junk = jpeg_header(6_600, 5_000, 4, true);
+        junk.insert(8, 0x00);
+        assert_eq!(peak_bytes(&junk), Err(ImageRefusal::Undecodable));
+        assert_eq!(
+            peak_of("image/jpeg", 6_600, 5_000, 99_000_000, &junk),
+            Err(ImageRefusal::TooCostly)
+        );
+        // A WebP counts 12 bytes a pixel: 24 megapixels is too costly.
+        assert_eq!(
+            peak_of("image/webp", 6_000, 4_000, 96_000_000, b""),
+            Err(ImageRefusal::TooCostly)
+        );
+        assert!(peak_of("image/webp", 2_000, 2_000, 16_000_000, b"").is_ok());
     }
 
     /// Review: a GIF's screen may be smaller than its first frame; the frame counts.

@@ -300,6 +300,9 @@ pub struct NotebookModel {
     /// Streams whose last fetch failed or came back empty, at the size they had then: held
     /// until a retry is due ([`MAX_FETCH_RETRIES`]) or the stream changes.
     failed: HashMap<OutputSource, FetchFailure>,
+    /// A fetch of an item, an image, or an output's text found the link with no room for it:
+    /// a frame after the retry delay asks again ([`Self::retry_fetches`]).
+    rich_busy: bool,
     /// `None` while there is no connection.
     asked: Option<Asked>,
     /// Runs that started since [`Self::take_started`] was last called, in order.
@@ -352,6 +355,7 @@ impl NotebookModel {
             expanded: BTreeSet::new(),
             live_cells: BTreeSet::new(),
             failed: HashMap::new(),
+            rich_busy: false,
             asked: None,
             started: Vec::new(),
             revealed: None,
@@ -530,6 +534,12 @@ impl NotebookModel {
             | DaemonEvent::Clipboard(_)
             | DaemonEvent::ClipboardSettled(_)
             | DaemonEvent::Text { .. } => {}
+            // Not a failure: the item and the image are asked for again by a frame after the
+            // retry delay (the pane asks again for the text).
+            DaemonEvent::NoRoom(request) => {
+                self.rich.not_sent(&request);
+                self.rich_busy = true;
+            }
             DaemonEvent::Failed { request, error } => {
                 // The daemon's messages carry no terminal output and no command text
                 // (`docs/protocols/client.md` "Errors"); still, debug level only.
@@ -669,13 +679,17 @@ impl NotebookModel {
     /// [`Self::retry_fetches`] after its retry delay.
     #[must_use]
     pub fn fetch_retry_pending(&self) -> bool {
-        self.failed.values().any(|failure| failure.held && failure.retries < MAX_FETCH_RETRIES)
+        self.rich_busy
+            || self
+                .failed
+                .values()
+                .any(|failure| failure.held && failure.retries < MAX_FETCH_RETRIES)
     }
 
     /// Lets the next frame ask again for every held stream that has retries left. Returns
     /// whether any was let go.
     pub fn retry_fetches(&mut self) -> bool {
-        let mut any = false;
+        let mut any = std::mem::take(&mut self.rich_busy);
         for failure in self.failed.values_mut() {
             if failure.held && failure.retries < MAX_FETCH_RETRIES {
                 failure.held = false;
