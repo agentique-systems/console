@@ -199,7 +199,7 @@ fn the_size_authority_is_claimed_on_the_first_keystroke_after_the_focus() {
     let paste = PastePart { text: "p".to_owned(), first: true, last: true };
     assert!(claim.claims(&InputEvent::Paste(paste)));
     claim.focused();
-    let enter = KeyEvent {
+    let press = KeyEvent {
         key: Key::Char('a'),
         action: KeyAction::Press,
         modifiers: Modifiers::empty(),
@@ -208,7 +208,13 @@ fn the_size_authority_is_claimed_on_the_first_keystroke_after_the_focus() {
         shifted: None,
         windows_vk: None,
     };
-    assert!(claim.claims(&InputEvent::Key(enter)));
+    // A release is no typing: a window losing the focus releases the keys still held.
+    let release = KeyEvent { action: KeyAction::Release, text: String::new(), ..press.clone() };
+    assert!(!is_typing(&InputEvent::Key(release.clone())));
+    assert!(!claim.claims(&InputEvent::Key(release)), "a release claims nothing");
+    assert!(claim.claims(&InputEvent::Key(press.clone())), "and leaves the claim armed");
+    let repeat = KeyEvent { action: KeyAction::Repeat, ..press };
+    assert!(is_typing(&InputEvent::Key(repeat)));
 }
 
 /// Spec §4.6: the indicator shows while another client's input is under 10 s old, goes when

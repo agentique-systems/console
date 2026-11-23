@@ -12,8 +12,8 @@
 //!
 //! **The last input** (spec §4.6 "a pane shows an indicator when another client typed into the
 //! session in the last 10 s", client.md "Typing indicator"): each status carries when the
-//! daemon last accepted keyboard input (keys, text, paste: typing, as for the size authority of
-//! spec §7.6) for the session and whether the subscriber sent it. Input is
+//! daemon last accepted typing (a key pressed, text, a paste; as for the size authority of spec
+//! §7.6) for the session and whether the subscriber sent it. Input is
 //! reported to the subscribers only when the client that typed changed or its last report is
 //! [`INPUT_REPORT_INTERVAL`] old, so steady typing never floods them. One record per kernel
 //! session, dropped with the session's final status.

@@ -18,7 +18,6 @@ use console_domain::env::ExecEnv;
 use console_domain::ids::{
     DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
-use console_domain::input::InputEvent;
 use console_domain::kernel::{
     KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, Profile, TerminalSize,
 };
@@ -34,7 +33,7 @@ use console_ui::daemon::{
 };
 use console_ui::notebook::{NotebookPane, TYPING_TEXT};
 use console_ui::workbench::cache;
-use console_ui::workbench::windows::{SavedBounds, SavedWindow, WindowState};
+use console_ui::workbench::windows::{SavedBounds, SavedWindow, WindowState, is_typing};
 use console_ui::workbench::{MovePaneToNewWindow, NewWindow, Selection};
 use console_ui::{AppOptions, CACHE_DELAY, ConnectorFactory, RootView, open_windows};
 use gpui::{
@@ -322,9 +321,8 @@ fn sizes_and_keys(daemon: &Daemon, index: usize) -> Vec<&'static str> {
         .into_iter()
         .filter_map(|request| match request {
             DaemonRequest::Resize { claim: true, .. } => Some("claim"),
-            DaemonRequest::Input { event: InputEvent::Key(_) | InputEvent::Text(_), .. } => {
-                Some("key")
-            }
+            // A window that loses the focus releases the keys still held: no typing.
+            DaemonRequest::Input { event, .. } if is_typing(&event) => Some("key"),
             _ => None,
         })
         .collect()

@@ -139,7 +139,7 @@ use crate::terminal::{
     default_terminal_font, grid_size_for, screen_snapshot, terminal_grid, wrapped_row,
 };
 use crate::workbench::BatchKind;
-use crate::workbench::windows::{SizeClaim, Typing};
+use crate::workbench::windows::{SizeClaim, Typing, is_typing};
 
 /// Stable identifiers of the pane's elements: GPUI element id, external accessibility id (UI
 /// Automation `AutomationId`, spec §8.5) and debug selector for headless tests.
@@ -1217,11 +1217,7 @@ impl NotebookPane {
                     if self.claim.claims(input) {
                         self.report_size(true);
                     }
-                    if matches!(
-                        input,
-                        InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::Paste(_)
-                    ) && self.typing.shown(now_timestamp())
-                    {
+                    if is_typing(input) && self.typing.shown(now_timestamp()) {
                         self.typing.typed_here();
                         cx.notify();
                     }

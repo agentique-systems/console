@@ -19,7 +19,7 @@
 //!   and is less than [`TYPING_INDICATOR`] old, and announced once each time it appears.
 
 use console_domain::ids::{PaneId, ViewId, WorkspaceId};
-use console_domain::input::InputEvent;
+use console_domain::input::{InputEvent, KeyAction};
 use console_domain::time::Timestamp;
 use console_protocol::client::{LastInput, TYPING_INDICATOR};
 
@@ -368,16 +368,26 @@ impl SizeClaim {
     }
 
     /// `event` goes from the live cell to the program: whether to claim the size authority
-    /// before it. Only keyboard input claims (keys, text, paste), and only the first after the
-    /// focus came; a mouse event or a focus report does not.
+    /// before it. Only typing claims ([`is_typing`]), and only the first after the focus came;
+    /// a mouse event, a focus report or a key release does not.
     pub fn claims(&mut self, event: &InputEvent) -> bool {
-        let keyboard =
-            matches!(event, InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::Paste(_));
-        let claim = keyboard && self.armed;
-        if keyboard {
+        let typing = is_typing(event);
+        let claim = typing && self.armed;
+        if typing {
             self.armed = false;
         }
         claim
+    }
+}
+
+/// Whether `event` is typing (spec §7.6 "keyboard input", §4.6 "typed"): a key pressed or
+/// repeated, committed text, or a paste. A key release is not: a window that loses the focus
+/// releases the keys still held (the Alt of Alt+Tab), and that must not make it the typist.
+pub fn is_typing(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Key(key) => key.action != KeyAction::Release,
+        InputEvent::Text(_) | InputEvent::Paste(_) => true,
+        _ => false,
     }
 }
 

@@ -50,7 +50,7 @@ use console_domain::document::DocumentChange;
 use console_domain::env::EnvPath;
 use console_domain::history::{HistoryEntry, HistoryQuery, TextMatch, comes_after};
 use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
-use console_domain::input::{InputEvent, PASTE_TIMEOUT_MS, PasteRefusal};
+use console_domain::input::{InputEvent, KeyAction, PASTE_TIMEOUT_MS, PasteRefusal};
 use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState, TerminalSize};
 use console_domain::limits::MAX_COMPLETION_ITEMS;
 use console_domain::output::{OutputSize, OutputSource};
@@ -627,9 +627,14 @@ impl Hub {
                 serving.paste_deadlines.remove(&kernel);
             }
         }
-        // Keyboard input makes this client the size authority (spec §7.6).
-        let typed =
-            matches!(event, InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::Paste(_));
+        // Typing makes this client the size authority (spec §7.6 "keyboard input"): a key
+        // pressed or repeated, text, a paste. Not a release: a window that loses the focus
+        // releases the keys still held (the Alt of Alt+Tab), and that must not make it the typist.
+        let typed = match &event {
+            InputEvent::Key(key) => key.action != KeyAction::Release,
+            InputEvent::Text(_) | InputEvent::Paste(_) => true,
+            _ => false,
+        };
         if typed && let Some(applied) = applied {
             let sizes = serving.sizes.entry(kernel).or_default();
             sizes.typed(conn, applied, now.mono);
@@ -639,8 +644,8 @@ impl Hub {
         }
         let seq = serving.orders.entry(kernel).or_default().assign();
         // Spec §4.6: the kernel session's subscribers learn which client typed last (the typing
-        // indicator); while the same client types, every two seconds only. Typing is keyboard
-        // input, as for the size authority: a window's focus report or a click is not.
+        // indicator); while the same client types, every two seconds only. Typing as for the
+        // size authority: a window's focus report, a click or a key release is not.
         let mut told = BTreeSet::new();
         if typed
             && serving.sync.kernel_input(kernel, conn, now.wall.0)

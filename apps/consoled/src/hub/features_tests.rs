@@ -491,7 +491,7 @@ fn told_here(frames: &[(u64, Answer)], kernel: KernelSessionId) -> Vec<bool> {
 /// follows the client that typed last, not the one that asked for a size last.
 #[tokio::test]
 async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed() {
-    use console_domain::input::InputEvent;
+    use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers};
     use console_domain::kernel::KernelState;
 
     let (dir, profile) = seeded();
@@ -585,8 +585,8 @@ async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed()
     tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
     fx.tick().await;
     assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "a's size is in effect");
-    let send = |hub: &mut Hub, conn, counter, request_id, event: InputEvent| {
-        let key = OperationKey::Sequenced(SequencedId { stream: streams[1], counter });
+    let send = |hub: &mut Hub, who: usize, counter, request_id, event: InputEvent| {
+        let key = OperationKey::Sequenced(SequencedId { stream: streams[who], counter });
         let event = common_pb::InputEvent::from(&event);
         let input = pb::Input { run: run.to_wire(), event: Some(event) };
         let frame = pb::ClientMessage {
@@ -594,23 +594,41 @@ async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed()
             operation_id: key.to_wire(),
             body: Some(Request::Input(input)),
         };
-        assert_eq!(hub.handle(conn, frame, None), Next::Continue);
+        assert_eq!(hub.handle([a, b][who], frame, None), Next::Continue);
     };
     // b's window gets the focus back: a focus report is no typing, neither for the indicator
     // nor for the size.
-    send(&mut fx.hub, b, counters[1] + 1, 1_999, InputEvent::Focus(true));
+    send(&mut fx.hub, 1, counters[1] + 1, 1_999, InputEvent::Focus(true));
     assert!(told_here(&frames(&mut fx.link), kernel).is_empty());
     assert!(told_here(&frames(&mut b_link), kernel).is_empty());
     tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
     fx.tick().await;
     assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "still a's size");
     // b types once more: its size.
-    send(&mut fx.hub, b, counters[1] + 2, 2_000, InputEvent::Text("b4".into()));
+    send(&mut fx.hub, 1, counters[1] + 2, 2_000, InputEvent::Text("b4".into()));
     tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
     fx.tick().await;
     assert_eq!(resized(&mut running.requests), [(60, 20)], "b typed last");
     // Its typing, and then its size's status: each says that b typed last.
     let told = told_here(&frames(&mut b_link), kernel);
     assert!(!told.is_empty() && told.iter().all(|here| *here), "{told:?}");
+    frames(&mut fx.link);
+    // a's window lost the focus and releases a key still held (the Alt of Alt+Tab): no typing,
+    // neither for the indicator nor for the size.
+    let release = KeyEvent {
+        key: Key::Char('a'),
+        action: KeyAction::Release,
+        modifiers: Modifiers::empty(),
+        text: String::new(),
+        physical: None,
+        shifted: None,
+        windows_vk: None,
+    };
+    send(&mut fx.hub, 0, counters[0] + 1, 2_001, InputEvent::Key(release));
+    assert!(told_here(&frames(&mut fx.link), kernel).is_empty());
+    assert!(told_here(&frames(&mut b_link), kernel).is_empty());
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "still b's size");
     fx.close();
 }
