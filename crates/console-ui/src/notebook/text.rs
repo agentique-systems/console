@@ -68,6 +68,7 @@ pub fn fallback_text(reason: WslFallbackReason) -> &'static str {
         WslFallbackReason::AgentFileNotPrivate => "the installed agent is writable by others",
         WslFallbackReason::ChecksumMismatch => "the installed agent does not match its checksum",
         WslFallbackReason::LaunchFailed => "the agent did not start",
+        WslFallbackReason::Unknown => "for a reason this version does not know",
     }
 }
 

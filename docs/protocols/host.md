@@ -432,8 +432,9 @@ kernels"):
   (`WSL_FALLBACK_MODE_WSL_EXE`, the only one) and why the agent was not used
   (`WslFallbackReason`: no agent ships for the machine, another architecture, the user is root,
   the check, the install, a directory or file that is not private, a checksum mismatch, a start
-  that failed). It comes with level RAW and without `wsl`. The host's own code writes it, so a
-  daemon of 1.3 refuses an unknown mode or reason, or a fallback with an identity, as malformed.
+  that failed). It comes with level RAW and without `wsl`. A mode or reason the daemon does not
+  know (a later host's), or `UNSPECIFIED`, reads as a fallback for an unknown reason: never a
+  malformed hello. A fallback that also names an identity is malformed.
 
 Both are absent for a host kernel and from a host below 1.3, whose hello a daemon of 1.3 reads
 as before; a daemon below 1.3 ignores them. Every hello of a WSL2 kernel carries them, also the

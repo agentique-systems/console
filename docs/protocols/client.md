@@ -346,13 +346,14 @@ how it runs, and stays with the session's record:
   (`WSL_FALLBACK_MODE_WSL_EXE`) and its reason (`WslFallbackReason`), which the surface shows
   (spec §6.10 "the surface shows that it is in fallback mode"), and no user or shell.
 
-A message with a fallback that also names a user or shell, or an unknown mode or reason, is
-malformed. When the WSL VM stops (`wsl --shutdown`, a crash, an update) a WSL2 kernel session
-becomes `Lost(WSL_STOPPED)`: its run in progress ends `INTERRUPTED`, and the document gets a
-`System` cell `session_ended` with that reason ("Session ended — WSL stopped"); `restart_kernel`
-starts a new one. Kernels on the host and the daemon are unaffected. Every kernel's environment
-names its daemon's release channel in `CONSOLE_CHANNEL`, which `console` inside the kernel uses
-when it is given no `--channel`.
+A message with a fallback that also names a user or shell is malformed. A fallback mode or
+reason the client does not know (a later daemon's), or `UNSPECIFIED`, reads as a fallback for an
+unknown reason; the rest of the message is read as usual. When the WSL VM stops (`wsl
+--shutdown`, a crash, an update) a WSL2 kernel session becomes `Lost(WSL_STOPPED)`: its run in
+progress ends `INTERRUPTED`, and the document gets a `System` cell `session_ended` with that
+reason ("Session ended — WSL stopped"); `restart_kernel` starts a new one. Kernels on the host
+and the daemon are unaffected. Every kernel's environment names its daemon's release channel in
+`CONSOLE_CHANNEL`, which `console` inside the kernel uses when it is given no `--channel`.
 
 **Run marks** (spec §3.4 "pin run, bookmark", §10.3; 2.3). `set_run_marks(document, run,
 pinned, bookmarked)` replaces a run's marks and answers the run; it works on a run of any status

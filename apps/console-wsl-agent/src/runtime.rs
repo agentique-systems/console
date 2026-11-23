@@ -201,13 +201,17 @@ impl SessionDir {
 const MAX_CLI_BYTES: u64 = 256 * 1024 * 1024;
 
 impl SessionDir {
-    /// Links the `console` command line the host installed in `install_dir` as `bin/console`
-    /// below the files directory, which the host puts on the kernel's `PATH` (spec §9.2), after
-    /// checking the installed file as the start checks the agent (ADR-116 §3): opened without
-    /// following a symbolic link, a regular file owned by `uid` that neither its group nor
-    /// others may write (under a POSIX ACL the group bits are its mask, so no ACL entry may
-    /// write it either), and with the SHA-256 the host gave. Links nothing otherwise.
-    pub fn link_cli(&self, install_dir: &Path, cli: &CliLink, uid: u32) -> io::Result<()> {
+    /// Puts the `console` command line the host installed in `install_dir` into this session as
+    /// `bin/console` below the files directory, which the host puts on the kernel's `PATH`
+    /// (spec §9.2). The installed file is checked as the start checks the agent (ADR-116 §3):
+    /// opened without following a symbolic link, a regular file owned by `uid` that neither its
+    /// group nor others may write (under a POSIX ACL the group bits are its mask, so no ACL
+    /// entry may write it either), and with the SHA-256 the host gave, read through that
+    /// descriptor. The bytes that were checked are then written to a new file of the private
+    /// session directory (mode 0700, created new, never through a link): what the kernel runs
+    /// is what was checked, whatever happens to the installed file later. Puts nothing there
+    /// otherwise.
+    pub fn copy_cli(&self, install_dir: &Path, cli: &CliLink, uid: u32) -> io::Result<()> {
         let refused = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, why.to_owned());
         let installed = install_dir.join(std::ffi::OsStr::from_bytes(&cli.name));
         let file = std::fs::OpenOptions::new()
@@ -232,7 +236,14 @@ impl SessionDir {
         }
         let bin = self.files_dir().join("bin");
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&bin)?;
-        std::os::unix::fs::symlink(&installed, bin.join("console"))
+        let mut copy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(libc_nofollow())
+            .open(bin.join("console"))?;
+        copy.write_all(&bytes)?;
+        copy.sync_all()
     }
 }
 
@@ -291,15 +302,34 @@ mod tests {
     }
 
     #[test]
-    fn the_checked_command_line_is_linked_on_the_kernels_path() {
+    fn the_checked_command_line_is_copied_onto_the_kernels_path() {
         let (_root, session, dir) = dirs();
         let name = "console-cli-1-x86_64-0123456789abcdef";
         let cli = install(&dir, name, CLI, 0o700);
-        session.link_cli(&dir, &cli, uid()).expect("linked");
-        assert_eq!(std::fs::read_link(link(&session)).expect("a link"), dir.join(name));
-        assert_eq!(std::fs::read(link(&session)).expect("readable through the link"), CLI);
+        session.copy_cli(&dir, &cli, uid()).expect("copied");
+        let copy = std::fs::symlink_metadata(link(&session)).expect("bin/console");
+        assert!(copy.file_type().is_file(), "a file of its own, not a link");
+        assert_eq!(copy.permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read(link(&session)).expect("readable"), CLI);
         let bin = std::fs::metadata(session.files_dir().join("bin")).expect("bin");
         assert_eq!(bin.permissions().mode() & 0o777, 0o700);
+    }
+
+    /// Security review (M3-14): the installed file replaced after the check changes nothing
+    /// for the session; its `console` stays the bytes that were checked.
+    #[test]
+    fn a_command_line_replaced_after_the_check_leaves_the_sessions_copy_alone() {
+        let (_root, session, dir) = dirs();
+        let name = "console-cli-1-x86_64-0123456789abcdef";
+        let cli = install(&dir, name, CLI, 0o700);
+        session.copy_cli(&dir, &cli, uid()).expect("copied");
+        std::fs::remove_file(dir.join(name)).expect("removed");
+        std::fs::write(dir.join(name), b"#!/bin/sh\necho replaced\n").expect("replaced");
+        assert_eq!(std::fs::read(link(&session)).expect("the session's copy"), CLI);
+        // A second copy into the same session is refused: the first is never overwritten.
+        let again = install(&dir, "console-cli-again", CLI, 0o700);
+        assert!(session.copy_cli(&dir, &again, uid()).is_err());
+        assert_eq!(std::fs::read(link(&session)).expect("the session's copy"), CLI);
     }
 
     #[test]
@@ -307,19 +337,19 @@ mod tests {
         // Other bytes than the host's checksum names.
         let (_root, session, dir) = dirs();
         let cli = install(&dir, "console-cli-other", b"something else", 0o700);
-        assert!(session.link_cli(&dir, &cli, uid()).is_err());
+        assert!(session.copy_cli(&dir, &cli, uid()).is_err());
         assert!(std::fs::symlink_metadata(link(&session)).is_err());
         // Writable by the group or by others.
         for mode in [0o720, 0o702, 0o777] {
             let (_root, session, dir) = dirs();
             let cli = install(&dir, "console-cli-writable", CLI, mode);
-            assert!(session.link_cli(&dir, &cli, uid()).is_err(), "mode {mode:o}");
+            assert!(session.copy_cli(&dir, &cli, uid()).is_err(), "mode {mode:o}");
             assert!(std::fs::symlink_metadata(link(&session)).is_err());
         }
         // Another user's file: the owner is not the user the agent runs for.
         let (_root, session, dir) = dirs();
         let cli = install(&dir, "console-cli-theirs", CLI, 0o700);
-        assert!(session.link_cli(&dir, &cli, uid().wrapping_add(1)).is_err());
+        assert!(session.copy_cli(&dir, &cli, uid().wrapping_add(1)).is_err());
         assert!(std::fs::symlink_metadata(link(&session)).is_err());
         // A symbolic link at the installed name, even to the right bytes: not followed.
         let (_root, session, dir) = dirs();
@@ -327,13 +357,13 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("console-cli-real"), dir.join("console-cli-link"))
             .expect("a symbolic link");
         let cli = CliLink { name: b"console-cli-link".to_vec(), sha256: real.sha256 };
-        assert!(session.link_cli(&dir, &cli, uid()).is_err());
+        assert!(session.copy_cli(&dir, &cli, uid()).is_err());
         assert!(std::fs::symlink_metadata(link(&session)).is_err());
         // A directory at the installed name.
         let (_root, session, dir) = dirs();
         std::fs::create_dir(dir.join("console-cli-dir")).expect("a directory");
         let cli = CliLink { name: b"console-cli-dir".to_vec(), sha256: real.sha256 };
-        assert!(session.link_cli(&dir, &cli, uid()).is_err());
+        assert!(session.copy_cli(&dir, &cli, uid()).is_err());
         assert!(std::fs::symlink_metadata(link(&session)).is_err());
     }
 }

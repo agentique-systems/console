@@ -1356,18 +1356,30 @@ fn a_wsl_kernels_fallback_mode_is_named_with_its_reason_and_checked() {
     let old = OldKernelHello::decode(wire.encode_to_vec().as_slice()).unwrap();
     assert_eq!(old.level, crate::common::pb::KernelLevel::Raw as i32, "a daemon of 1.2 reads RAW");
     assert_eq!(HostEvent::try_from(HostBody::KernelHello(wire.clone())), Ok(hello));
-    // An unknown mode or reason, or a fallback that also names an agent identity, is refused:
-    // only the host's own code writes it.
-    let unknown_mode = pb::KernelHello {
-        fallback: Some(crate::common::pb::WslFallback { mode: 0, ..fallback }),
-        ..wire.clone()
+    // An unknown or unspecified mode or reason (a later build's) reads as a fallback for an
+    // unknown reason, never as a malformed hello (security review, M3-14).
+    let unknown = |mode: i32, reason: i32| {
+        let wire = pb::KernelHello {
+            fallback: Some(crate::common::pb::WslFallback { mode, reason }),
+            ..wire.clone()
+        };
+        HostEvent::try_from(HostBody::KernelHello(wire))
     };
-    assert!(HostEvent::try_from(HostBody::KernelHello(unknown_mode)).is_err());
-    let unknown_reason = pb::KernelHello {
-        fallback: Some(crate::common::pb::WslFallback { reason: 77, ..fallback }),
-        ..wire.clone()
+    let read_as = |reason| {
+        let wsl = WslKernel { identity: None, fallback: Some(reason) };
+        Ok(HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None, wsl: Some(wsl) })
     };
-    assert!(HostEvent::try_from(HostBody::KernelHello(unknown_reason)).is_err());
+    let wsl_exe = crate::common::pb::WslFallbackMode::WslExe as i32;
+    let reason = crate::common::pb::WslFallbackReason::ChecksumMismatch as i32;
+    assert_eq!(unknown(0, reason), read_as(WslFallbackReason::ChecksumMismatch));
+    assert_eq!(unknown(9, reason), read_as(WslFallbackReason::ChecksumMismatch));
+    assert_eq!(unknown(wsl_exe, 77), read_as(WslFallbackReason::Unknown));
+    assert_eq!(unknown(wsl_exe, 0), read_as(WslFallbackReason::Unknown));
+    // `Unknown` goes out as UNSPECIFIED and comes back as itself.
+    let wsl = WslKernel { identity: None, fallback: Some(WslFallbackReason::Unknown) };
+    let hello = HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None, wsl: Some(wsl) };
+    assert_eq!(HostEvent::try_from(HostBody::from(&hello)), Ok(hello));
+    // A fallback that also names an agent identity is refused: only the host's code writes it.
     let both = pb::KernelHello {
         wsl: Some(pb::WslIdentity { user: "dev".into(), shell: "/bin/sh".into() }),
         ..wire

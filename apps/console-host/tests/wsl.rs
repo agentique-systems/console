@@ -734,6 +734,29 @@ fn a_start_runs_off_the_host_loop_and_a_cancel_ends_it() -> Result<()> {
     Ok(())
 }
 
+/// Security review (M3-14): a start on a thread of its own holds the session's CROP endpoint
+/// only weakly until its agent runs, so a start that hangs, or one that is cancelled, keeps
+/// neither the endpoint nor its token alive.
+#[test]
+fn a_hanging_or_cancelled_start_does_not_keep_the_crop_endpoint() -> Result<()> {
+    use console_host::crop::Endpoint;
+    let sandbox = Sandbox::new()?;
+    let agent = sandbox.fake_agent()?;
+    let setup = sandbox.script(&agent, &[("WSL_STANDIN_AGENT", "hang")]);
+    let (submissions_tx, _submissions) = mpsc::channel(1);
+    let endpoint = Arc::new(Endpoint::start(submissions_tx)?);
+    let (context, _collected) = collector();
+    let context = SpawnContext { crop: Some(&endpoint), ..context };
+    let size = TerminalSize::new(80, 24).expect("a valid size");
+    let mut starting = start_wsl(&launch("", KernelLevel::Raw), size, context, setup.clone());
+    wait_log(&sandbox, "hanging")?;
+    ensure!(Arc::strong_count(&endpoint) == 1, "the hanging start holds the endpoint");
+    starting.cancel();
+    ensure!(started(&mut starting, Duration::from_secs(10))?.is_err(), "no kernel");
+    ensure!(Arc::strong_count(&endpoint) == 1, "the cancelled start holds the endpoint");
+    Ok(())
+}
+
 /// Review round 3: a resize while the kernel starts (the engine sends it while `Spawning`, and
 /// the session host has no kernel yet) reaches the kernel once the start is taken.
 #[test]

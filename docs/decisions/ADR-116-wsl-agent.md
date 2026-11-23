@@ -271,17 +271,23 @@ debug information and is stripped.
   0700, same private-directory checks as the agent's, §3). The agent's installed name then
   carries the SHA-256 of both checksums, so a new command line comes with a new agent name and
   is installed with it; an install of the command line that fails is logged and the agent runs
-  without it. Older copies are removed like older agents. At every `Spawn` that names it (A-1
-  `Spawn.cli`: its file name and SHA-256) the agent opens the installed file without following a
-  symbolic link and links it as `bin/console` in its session's files directory only if it is a
-  regular file of the user that neither its group nor others may write (under a POSIX ACL the
-  group bits are its mask) and has the SHA-256 the host gave, read through that descriptor.
-  The host puts that `bin` first on the kernel's `PATH`. What remains is the window between
-  the check and a later `exec` of the link by the kernel: only the user can write the private
-  install directory, and a process of the same user already controls the kernel (§3).
-- **M-08.** Under a flood the agent joins the reads of the pseudoterminal behind a frame for up
-  to 2 ms (a frame of at least 2 KiB is a flood's; an echo goes at once): every frame is a write
-  through `wsl.exe`'s relay out of the VM. Results in E2.md "M3-14".
+  without it. Older installed copies are removed like older agents; no session runs an
+  installed copy (below), so a removal never takes away what a live session uses. At every
+  `Spawn` that names it (A-1 `Spawn.cli`: its file name and SHA-256) the agent opens the
+  installed file (below the `$HOME` the install used) without following a symbolic link,
+  checks through that descriptor that it is a regular file of the user that neither its group
+  nor others may write (under a POSIX ACL the group bits are its mask) and that its bytes have
+  the SHA-256 the host gave, and writes those same bytes to a new file `bin/console` of its
+  private session directory (mode 0700, created new, never through a link). The host puts that
+  `bin` first on the kernel's `PATH`. The kernel so runs the bytes that were checked for its
+  whole life, whatever happens to the installed file later, as the agent itself runs the
+  descriptor it checked (§2); nothing dangles when older copies are removed. (Security review:
+  an earlier version linked the installed file, re-resolved at every run.)
+- **M-08.** Under a sustained flood the agent joins the reads of the pseudoterminal behind a
+  frame: a frame waits for further reads, at most 2 ms, only when it and the frame before it
+  are each at least 2 KiB. An echo, a prompt, and the first frame of any burst go out at once;
+  a flood's last frame is late by at most 2 ms. Every frame is a write through `wsl.exe`'s relay
+  out of the VM, so fewer frames carry a flood faster. Results in E2.md "M3-14".
 
 ## Alternatives
 

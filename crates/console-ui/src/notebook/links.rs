@@ -12,9 +12,16 @@
 //!   other link goes the way of a link in a Markdown item of the same kernel
 //!   (`crate::markdown::output_link_action`): `http`, `https`, `mailto`, and a host kernel's local
 //!   `file` link open at once, other schemes ask, script and data targets never open.
+//! * **What never opens** ([`resolved_target`]). The resolved file is checked as a host
+//!   kernel's `file:` link is (`crate::markdown::local_file_refusal`): never a shortcut
+//!   (`.lnk`, `.url`), which may lead anywhere, and never a file on a network drive (a
+//!   distribution's `/mnt/z` is the Windows drive `Z:`), with the same notice.
 
-use console_domain::env::ExecEnv;
+use std::path::PathBuf;
+
+use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::limits::MAX_LINK_URI_BYTES;
+use console_protocol::client::ResolvedLink;
 use console_text::{Line, RowSpan, clusters};
 
 /// The link at cell column `col` (from 0) of the row `span` of `line`, if there is one.
@@ -83,6 +90,22 @@ pub fn link_click(target: String, env: &ExecEnv) -> LinkClick {
     }
 }
 
+/// Where a resolved link opens: its file on this machine, unless the rule every file link
+/// Console opens follows refuses it (`crate::markdown::local_file_refusal`, with `network`
+/// for this machine's drives). A refusal says why, in the words a host kernel's link uses.
+pub fn resolved_target(
+    link: &ResolvedLink,
+    network: impl Fn(char) -> bool,
+) -> Result<PathBuf, &'static str> {
+    let EnvPath::Host(path) = &link.host_path else {
+        return Err("The link names no file of this machine.");
+    };
+    match crate::markdown::local_file_refusal(&path.to_string_lossy(), network) {
+        Some(why) => Err(why),
+        None => Ok(path.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use console_domain::output::{LogicalLine, StyledText};
@@ -146,6 +169,44 @@ mod tests {
         assert_eq!(link_click(file.clone(), &ExecEnv::Host), LinkClick::Open(file));
         let web = "https://example.com".to_owned();
         assert_eq!(link_click(web.clone(), &ubuntu), LinkClick::Open(web));
+    }
+
+    /// Security review (M3-14): a WSL2 kernel's resolved link meets the rule of a host
+    /// kernel's `file:` link: no shortcut, no network drive, with the same notice.
+    #[test]
+    fn a_resolved_shortcut_or_network_file_does_not_open() {
+        let resolved = |path: &str, host: &str| ResolvedLink {
+            path: EnvPath::Wsl { distro: "Ubuntu".into(), path: path.into() },
+            host_path: EnvPath::Host(host.into()),
+        };
+        let drive_z = |letter: char| letter.eq_ignore_ascii_case(&'z');
+        let notes = resolved("/home/dev/notes.txt", r"\\wsl.localhost\Ubuntu\home\dev\notes.txt");
+        assert_eq!(
+            resolved_target(&notes, drive_z),
+            Ok(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\notes.txt"))
+        );
+        let shortcut = "A file link to a shortcut does not open.";
+        for (path, host) in [
+            ("/home/dev/docs/x.url", r"\\wsl.localhost\Ubuntu\home\dev\docs\x.url"),
+            ("/home/dev/app.lnk", r"\\wsl.localhost\Ubuntu\home\dev\app.lnk"),
+            ("/home/dev/APP.LNK.", r"\\wsl.localhost\Ubuntu\home\dev\APP.LNK."),
+            ("/mnt/c/Users/me/Desktop/a.lnk", r"C:\Users\me\Desktop\a.lnk"),
+        ] {
+            assert_eq!(resolved_target(&resolved(path, host), drive_z), Err(shortcut), "{host}");
+        }
+        // `/mnt/z` is the mapped network drive `Z:`, which `wslpath -w` gives back.
+        let network = resolved("/mnt/z/share/p.exe", r"Z:\share\p.exe");
+        assert_eq!(
+            resolved_target(&network, drive_z),
+            Err("A file link to another computer does not open.")
+        );
+        let local = resolved("/mnt/c/src/app/file.txt", r"C:\src\app\file.txt");
+        assert_eq!(resolved_target(&local, drive_z), Ok(PathBuf::from(r"C:\src\app\file.txt")));
+        // A host kernel's link to the same places is refused alike.
+        assert_eq!(
+            crate::markdown::local_file_refusal(r"Z:\share\p.exe", drive_z),
+            Some("A file link to another computer does not open.")
+        );
     }
 
     #[test]

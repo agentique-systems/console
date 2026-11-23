@@ -1741,7 +1741,14 @@ impl NotebookPane {
             let max = file_drop::MAX_DROPPED_PATHS;
             notice(cx, format!("Only the first {max} dropped files are inserted."));
         }
-        let quoting = file_drop::quoting_of(&kernel);
+        let Some(quoting) = file_drop::quoting_of(&kernel) else {
+            let shell = super::text::kernel_name(&kernel);
+            notice(
+                cx,
+                format!("Console does not know how {shell} quotes a path; nothing is inserted."),
+            );
+            return;
+        };
         match file_drop::plan(paths.paths(), &kernel.launch.env) {
             None => notice(cx, "The dropped files have no names a shell can take.".to_owned()),
             Some(DropPlan::Insert(paths)) => match file_drop::quoted_words(&paths, quoting) {
@@ -1790,6 +1797,14 @@ impl NotebookPane {
     /// (spec §13.4).
     fn insert_dropped(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.live.focus_handle(cx).is_focused(window) {
+            // A file name may hold a line break (a Linux one may): typed into a running
+            // program it would end the line there, whatever the quoting.
+            if text.contains(['\n', '\r']) {
+                let notice = "A dropped file name with a line break is not typed into a running \
+                              program; drop it on the input editor.";
+                cx.emit(PaneEvent::Notice(notice.to_owned()));
+                return;
+            }
             self.live.update(cx, |live, cx| live.paste(text, cx));
         } else {
             self.editor.update(cx, |editor, cx| editor.insert_text(text, window, cx));
@@ -1829,8 +1844,12 @@ impl NotebookPane {
         self.resolving = None;
         tracing::info!(resolved = result.is_ok(), "a link resolution answered");
         match result {
-            Ok(ResolvedLink { host_path: EnvPath::Host(path), .. }) => cx.open_with_system(&path),
-            Ok(_) => {}
+            // The rule of a host kernel's file link (`links::resolved_target`): no shortcut,
+            // no network drive.
+            Ok(link) => match links::resolved_target(&link, crate::markdown::network_drive) {
+                Ok(path) => cx.open_with_system(&path),
+                Err(why) => cx.emit(PaneEvent::Notice(why.to_owned())),
+            },
             Err(why) => {
                 tracing::info!(why = why.as_str(), "the link does not open");
                 let why = display_line(&why, 160);

@@ -826,7 +826,7 @@ pub fn spawn_wsl(
     context: SpawnContext<'_>,
     setup: &WslSetup,
 ) -> Result<(Kernel, Option<Integration>), FailureReason> {
-    spawn_wsl_cancellable(launch, size, context, setup, &Cancel::new())
+    spawn_wsl_cancellable(launch, size, context, None, setup, &Cancel::new())
 }
 
 /// [`spawn_wsl`] on a thread of its own: the returned [`Starting`] gives the result
@@ -843,9 +843,10 @@ pub fn start_wsl(
     let starting = Starting { cancel: cancel.clone(), result, resized: None };
     let launch = launch.clone();
     let SpawnContext { kernel_session, output, events, lines, crop, channel, .. } = context;
-    // The thread holds the endpoint only while it starts the kernel, so the endpoint still
-    // closes when the session ends.
-    let crop = crop.cloned();
+    // The thread holds the endpoint only weakly: a session that ends, or a start that is
+    // cancelled, frees the endpoint and its token at once; the kernel takes it only once its
+    // agent runs ([`spawn_wsl_cancellable`]).
+    let crop = crop.map(Arc::downgrade);
     let channel = channel.to_owned();
     let started = std::thread::Builder::new().name("wsl-start".into()).spawn(move || {
         let context = SpawnContext {
@@ -854,10 +855,10 @@ pub fn start_wsl(
             output,
             events,
             lines,
-            crop: crop.as_ref(),
+            crop: None,
             channel: &channel,
         };
-        let result = spawn_wsl_cancellable(&launch, size, context, &setup, &cancel);
+        let result = spawn_wsl_cancellable(&launch, size, context, crop, &setup, &cancel);
         // Nobody takes the kernel any more (the session host dropped the start): it is killed,
         // never left running.
         if let Err(Ok((kernel, _))) = reply.send(result) {
@@ -872,11 +873,14 @@ pub fn start_wsl(
     starting
 }
 
-/// [`spawn_wsl`], ended early by `cancel` (then without a fallback).
+/// [`spawn_wsl`], ended early by `cancel` (then without a fallback). `later` is the session's
+/// endpoint as a start on a thread of its own holds it: taken only once the agent runs, and
+/// not when the start was cancelled or the session ended meanwhile.
 fn spawn_wsl_cancellable(
     launch: &LaunchSpec,
     size: TerminalSize,
     context: SpawnContext<'_>,
+    later: Option<std::sync::Weak<crate::crop::Endpoint>>,
     setup: &WslSetup,
     cancel: &Cancel,
 ) -> Result<(Kernel, Option<Integration>), FailureReason> {
@@ -901,6 +905,25 @@ fn spawn_wsl_cancellable(
             // runs is handed over even when a cancel came meanwhile: `Starting` kills it, and
             // its exit is reported like any kernel's.
             cancel.arm(&agent);
+            let held = later.filter(|_| !cancel.is_cancelled()).and_then(|weak| weak.upgrade());
+            let SpawnContext {
+                kernel_session,
+                integration_dir,
+                output,
+                events,
+                lines,
+                crop,
+                channel,
+            } = context;
+            let context = SpawnContext {
+                kernel_session,
+                integration_dir,
+                output,
+                events,
+                lines,
+                crop: crop.or(held.as_ref()),
+                channel,
+            };
             let kernel = agent_kernel(agent, launch, size, context, distro, cli);
             cancel.disarm();
             kernel
@@ -1248,8 +1271,8 @@ fn agent_kernel(
 ) -> Result<(Kernel, Option<Integration>), FailureReason> {
     let hello = agent.hello().clone();
     let identity = text(&hello.user).zip(text(&hello.shell));
-    // The `console` command line, linked by the agent into `bin/` of its files directory
-    // (spec §9.2): only where the agent has that directory.
+    // The `console` command line, copied by the agent, once checked, into `bin/` of its files
+    // directory (spec §9.2): only where the agent has that directory.
     let cli = cli.zip(hello.files_dir.clone());
     let program = if launch.program.is_empty() {
         text(&hello.shell).ok_or(FailureReason::ProgramNotFound)?

@@ -153,8 +153,9 @@ pub struct AgentBinary {
 
 /// The Linux `console` command line that ships with the agent (spec §9.2: "Inside WSL2 it is
 /// available as a Linux binary"): installed next to the agent, by the same install, under its
-/// own versioned, content-addressed name ([`CLI_FILE_PREFIX`]), and checked by the agent before
-/// it links it onto a kernel's `PATH` (`protocol::CliLink`; ADR-116 §3).
+/// own versioned, content-addressed name ([`CLI_FILE_PREFIX`]), and checked by the agent, which
+/// copies the checked bytes into each kernel session's own directory, on the kernel's `PATH`
+/// (`protocol::CliLink`; ADR-116 amendment).
 #[derive(Clone, PartialEq, Eq)]
 pub struct CliBinary {
     /// The SHA-256 of [`bytes`](Self::bytes).
@@ -431,7 +432,9 @@ pub const CLEANUP_SCRIPT: &str = guarded!(
 );
 
 /// [`CLEANUP_SCRIPT`] for the installed command lines: removes every one other than `$1` that
-/// no process is executing.
+/// no process is executing. A kernel session never runs the installed file: its agent copies
+/// the checked bytes into the session's own directory at its start (ADR-116 amendment), so a
+/// removal never takes away what a live session uses.
 pub const CLI_CLEANUP_SCRIPT: &str = guarded!(
     "cd $HOME/.local/share/console || exit 0; k=$1; set +f; \
      for f in console-cli-*; do set -f; \

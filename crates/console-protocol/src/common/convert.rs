@@ -196,19 +196,43 @@ enum_map!(/// [`LostReason`] on the wire.
     LostReason::EngineStopped => pb::LostReason::EngineStopped,
 });
 
-enum_map!(/// [`WslFallbackReason`] on the wire.
-    wsl_fallback_reason_to_wire, wsl_fallback_reason_from_wire, WslFallbackReason,
-    pb::WslFallbackReason, "fallback.reason", {
-    WslFallbackReason::NotShipped => pb::WslFallbackReason::NotShipped,
-    WslFallbackReason::ArchUnsupported => pb::WslFallbackReason::ArchUnsupported,
-    WslFallbackReason::RootUser => pb::WslFallbackReason::RootUser,
-    WslFallbackReason::CheckFailed => pb::WslFallbackReason::CheckFailed,
-    WslFallbackReason::InstallFailed => pb::WslFallbackReason::InstallFailed,
-    WslFallbackReason::InstallDirNotPrivate => pb::WslFallbackReason::InstallDirNotPrivate,
-    WslFallbackReason::AgentFileNotPrivate => pb::WslFallbackReason::AgentFileNotPrivate,
-    WslFallbackReason::ChecksumMismatch => pb::WslFallbackReason::ChecksumMismatch,
-    WslFallbackReason::LaunchFailed => pb::WslFallbackReason::LaunchFailed,
-});
+/// [`WslFallbackReason`] on the wire; [`WslFallbackReason::Unknown`] is `UNSPECIFIED`.
+#[must_use]
+pub fn wsl_fallback_reason_to_wire(reason: WslFallbackReason) -> i32 {
+    let wire = match reason {
+        WslFallbackReason::NotShipped => pb::WslFallbackReason::NotShipped,
+        WslFallbackReason::ArchUnsupported => pb::WslFallbackReason::ArchUnsupported,
+        WslFallbackReason::RootUser => pb::WslFallbackReason::RootUser,
+        WslFallbackReason::CheckFailed => pb::WslFallbackReason::CheckFailed,
+        WslFallbackReason::InstallFailed => pb::WslFallbackReason::InstallFailed,
+        WslFallbackReason::InstallDirNotPrivate => pb::WslFallbackReason::InstallDirNotPrivate,
+        WslFallbackReason::AgentFileNotPrivate => pb::WslFallbackReason::AgentFileNotPrivate,
+        WslFallbackReason::ChecksumMismatch => pb::WslFallbackReason::ChecksumMismatch,
+        WslFallbackReason::LaunchFailed => pb::WslFallbackReason::LaunchFailed,
+        WslFallbackReason::Unknown => pb::WslFallbackReason::Unspecified,
+    };
+    wire as i32
+}
+
+/// [`WslFallbackReason`] read back: `UNSPECIFIED`, and a value this build does not know (a
+/// later build's reason), read as [`WslFallbackReason::Unknown`], never as an error, so a new
+/// reason does not make a whole hello or `KernelSessionInfo` unreadable (client.md "WSL2
+/// kernels").
+#[must_use]
+pub fn wsl_fallback_reason_from_wire(reason: i32) -> WslFallbackReason {
+    match pb::WslFallbackReason::try_from(reason) {
+        Ok(pb::WslFallbackReason::NotShipped) => WslFallbackReason::NotShipped,
+        Ok(pb::WslFallbackReason::ArchUnsupported) => WslFallbackReason::ArchUnsupported,
+        Ok(pb::WslFallbackReason::RootUser) => WslFallbackReason::RootUser,
+        Ok(pb::WslFallbackReason::CheckFailed) => WslFallbackReason::CheckFailed,
+        Ok(pb::WslFallbackReason::InstallFailed) => WslFallbackReason::InstallFailed,
+        Ok(pb::WslFallbackReason::InstallDirNotPrivate) => WslFallbackReason::InstallDirNotPrivate,
+        Ok(pb::WslFallbackReason::AgentFileNotPrivate) => WslFallbackReason::AgentFileNotPrivate,
+        Ok(pb::WslFallbackReason::ChecksumMismatch) => WslFallbackReason::ChecksumMismatch,
+        Ok(pb::WslFallbackReason::LaunchFailed) => WslFallbackReason::LaunchFailed,
+        Ok(pb::WslFallbackReason::Unspecified) | Err(_) => WslFallbackReason::Unknown,
+    }
+}
 
 /// A WSL2 kernel's fallback mode on the wire (spec §6.10): `wsl.exe` under ConPTY, the only
 /// mode there is, and why.
@@ -220,12 +244,13 @@ pub fn wsl_fallback_to_wire(reason: WslFallbackReason) -> pb::WslFallback {
     }
 }
 
-/// A WSL2 kernel's fallback mode read back: a known mode and reason, or an error.
-pub fn wsl_fallback_from_wire(fallback: pb::WslFallback) -> Result<WslFallbackReason> {
-    match pb::WslFallbackMode::try_from(fallback.mode) {
-        Ok(pb::WslFallbackMode::WslExe) => wsl_fallback_reason_from_wire(fallback.reason),
-        _ => Err(ConvertError::UnknownEnum("fallback.mode")),
-    }
+/// A WSL2 kernel's fallback mode read back. The kernel runs in fallback mode whatever the
+/// mode field says: `WSL_EXE` is the only mode this build knows, and an unknown or unspecified
+/// mode (a later build's) reads as that fallback too; the reason as
+/// [`wsl_fallback_reason_from_wire`] reads it. Never an error.
+#[must_use]
+pub fn wsl_fallback_from_wire(fallback: pb::WslFallback) -> WslFallbackReason {
+    wsl_fallback_reason_from_wire(fallback.reason)
 }
 
 /// How a WSL2 kernel runs, as clients see it (`KernelSessionInfo.wsl`). An identity out of
@@ -242,12 +267,13 @@ impl From<&WslKernel> for pb::KernelWsl {
 }
 
 /// Read back: an empty user and shell is no identity; an identity out of bounds reads as none
-/// (presentation only); a fallback must be known and comes without an identity.
+/// (presentation only); a fallback of an unknown mode or reason reads as one of an unknown
+/// reason; a fallback comes without an identity.
 impl TryFrom<pb::KernelWsl> for WslKernel {
     type Error = ConvertError;
 
     fn try_from(wsl: pb::KernelWsl) -> Result<Self> {
-        let fallback = wsl.fallback.map(wsl_fallback_from_wire).transpose()?;
+        let fallback = wsl.fallback.map(wsl_fallback_from_wire);
         let identity = if wsl.user.is_empty() && wsl.shell.is_empty() {
             None
         } else {

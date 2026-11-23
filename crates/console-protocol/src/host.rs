@@ -1358,13 +1358,14 @@ fn wsl_kernel_to_wire(
 }
 
 /// A hello's WSL2 facts read back: an identity out of bounds reads as absent (presentation only:
-/// the reliable hello is never refused for it); a fallback must name a known mode and reason and
-/// comes without an identity.
+/// the reliable hello is never refused for it); a fallback of an unknown mode or reason reads
+/// as one of an unknown reason (`wsl_fallback_from_wire`); a fallback comes without an
+/// identity.
 fn wsl_kernel_from_wire(
     identity: Option<pb::WslIdentity>,
     fallback: Option<crate::common::pb::WslFallback>,
 ) -> Result<Option<WslKernel>, ConvertError> {
-    let fallback = fallback.map(crate::common::convert::wsl_fallback_from_wire).transpose()?;
+    let fallback = fallback.map(crate::common::convert::wsl_fallback_from_wire);
     if fallback.is_some() && identity.is_some() {
         return Err(ConvertError::Invalid {
             field: "fallback",

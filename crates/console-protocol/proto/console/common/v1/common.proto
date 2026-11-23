@@ -220,7 +220,8 @@ message KernelSessionInfo {
 }
 
 // Why a WSL2 kernel runs `wsl.exe` under ConPTY instead of through its agent (spec §6.10
-// "Fallback", ADR-116).
+// "Fallback", ADR-116). A reader reads UNSPECIFIED, and a value it does not know, as a fallback
+// for an unknown reason; a later build may add reasons.
 enum WslFallbackReason {
   WSL_FALLBACK_REASON_UNSPECIFIED = 0;
   // This build ships no agent for the machine's architecture.

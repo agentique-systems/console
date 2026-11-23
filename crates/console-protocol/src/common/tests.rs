@@ -204,8 +204,19 @@ fn kernel_states_and_session_info_round_trip_and_reject_mixed_fields() {
             reason: pb::WslFallbackReason::RootUser as i32,
         }),
     };
-    let refused = pb::KernelSessionInfo { wsl: Some(both), ..sent };
+    let refused = pb::KernelSessionInfo { wsl: Some(both), ..sent.clone() };
     assert!(KernelSessionInfo::try_from(refused).is_err());
+    // A fallback of a mode or reason this build does not know reads as one of an unknown
+    // reason; the rest of the session info is read (security review, M3-14).
+    let later = pb::KernelWsl {
+        user: String::new(),
+        shell: String::new(),
+        fallback: Some(pb::WslFallback { mode: 5, reason: 99 }),
+    };
+    let read = KernelSessionInfo::try_from(pb::KernelSessionInfo { wsl: Some(later), ..sent })
+        .expect("readable");
+    let fallback = WslKernel { identity: None, fallback: Some(WslFallbackReason::Unknown) };
+    assert_eq!(read.wsl, Some(fallback));
     assert!(TerminalSize::try_from(pb::TerminalSize { cols: 70_000, rows: 24 }).is_err());
     assert!(TerminalSize::try_from(pb::TerminalSize { cols: 10, rows: 24 }).is_err());
 }

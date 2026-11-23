@@ -326,15 +326,15 @@ pub struct Spawn {
     /// presented this token. `None`: no CROP for this session; the socket is closed.
     pub crop_token: Option<Vec<u8>>,
     /// The `console` command line installed next to the agent (spec §9.2): the agent checks the
-    /// installed file and links it as `bin/console` in its files directory, which the host put
-    /// on the kernel's `PATH`. `None`: none ships.
+    /// installed file and copies the checked bytes to `bin/console` in its files directory,
+    /// which the host put on the kernel's `PATH`. `None`: none ships.
     pub cli: Option<Box<CliLink>>,
 }
 
 /// The `console` command line the host installed next to the agent ([`Spawn::cli`]): the file's
-/// name in the install directory and its SHA-256. The agent links it only when the installed
-/// file is a regular file of the user that nobody else can write, without an ACL, and has this
-/// checksum (ADR-116 §3).
+/// name in the install directory and its SHA-256. The agent copies it into the session only
+/// when the installed file is a regular file of the user that nobody else can write, and its
+/// bytes have this checksum (ADR-116 amendment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliLink {
     /// The file name: 1 to [`MAX_TEXT`] bytes of ASCII letters, digits, `.`, `_`, `+`, `-`, not

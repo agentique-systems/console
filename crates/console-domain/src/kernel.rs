@@ -256,6 +256,9 @@ pub enum WslFallbackReason {
     ChecksumMismatch,
     /// The verified agent did not start.
     LaunchFailed,
+    /// A reason this build does not know (one a later build sends), or none given: the kernel
+    /// still runs in fallback mode. Never sent by this build.
+    Unknown,
 }
 
 /// Who a WSL2 kernel runs as: the distribution's user and that user's default shell from

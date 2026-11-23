@@ -151,11 +151,14 @@ impl Shared {
 /// per read then, and an interactive echo or prompt far less *(tunable)*.
 const FLOOD_READ: usize = 2048;
 
-/// How long a flood's frame waits for the reads behind it before it goes out *(tunable)*.
+/// How long a frame of a flood waits for the reads behind it before it goes out *(tunable)*.
 /// Every frame is a write through `wsl.exe`'s relay out of the VM, which costs far more than
 /// a read of the pseudoterminal (under nested virtualization, tens of microseconds and up), so
-/// fewer, larger frames carry a flood faster (spec §1.5 M-08). An echo is never held: it is
-/// smaller than [`FLOOD_READ`].
+/// fewer, larger frames carry a flood faster (spec §1.5 M-08). Only a flood waits: a frame
+/// waits when it and the frame before it are each at least [`FLOOD_READ`] (a sustained burst);
+/// an echo, a prompt, or the first frame of a burst goes out as soon as the reads already
+/// waiting are joined. The wait is at most this long per frame, so a flood's last frame is
+/// late by at most this much.
 const FLOOD_JOIN: Duration = Duration::from_millis(2);
 
 /// Reads `source` into frames for `stream`, as credit allows, starting with `first`; at the
@@ -207,6 +210,8 @@ pub fn relay_out(
         return;
     }
     let mut carried: Option<Vec<u8>> = None;
+    // The frame before was a flood's (`FLOOD_JOIN`).
+    let mut flooding = false;
     loop {
         let mut frame = match carried.take() {
             Some(chunk) => chunk,
@@ -215,12 +220,12 @@ pub fn relay_out(
                 Err(_) => break,
             },
         };
-        // Under a flood a frame waits up to `FLOOD_JOIN` for the reads behind it (see
-        // `FLOOD_READ`); an echo or a prompt goes out at once.
+        // In a flood a frame waits up to `FLOOD_JOIN` for the reads behind it (see
+        // `FLOOD_JOIN`); anything else goes out at once.
         let deadline = std::time::Instant::now() + FLOOD_JOIN;
         while frame.len() < MAX_DATA {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let next = if frame.len() >= FLOOD_READ && !left.is_zero() {
+            let next = if flooding && frame.len() >= FLOOD_READ && !left.is_zero() {
                 chunks.recv_timeout(left).map_err(|_| ())
             } else {
                 chunks.try_recv().map_err(|_| ())
@@ -236,6 +241,7 @@ pub fn relay_out(
                 Err(()) => break,
             }
         }
+        flooding = frame.len() >= FLOOD_READ;
         let mut rest = frame.as_slice();
         while !rest.is_empty() {
             let Some(taken) = shared.take(stream, rest.len()) else { return };
@@ -405,12 +411,17 @@ fn start_kernel(
         let session = prepared.session.as_ref().ok_or(SpawnFailure::BadRequest)?;
         session.write_files(&spawn.files).map_err(|_| SpawnFailure::Other)?;
     }
-    // The `console` command line next to the agent, on the kernel's `PATH` once checked (spec
-    // §9.2). The kernel starts without it when it is missing or fails the checks.
+    // The `console` command line next to the agent, copied into the session once checked and
+    // on the kernel's `PATH` (spec §9.2). The kernel starts without it when it is missing or
+    // fails the checks. It was installed below `$HOME`, as the agent was (the install's
+    // `$HOME`, the user's passwd home when that is not absolute).
     if let (Some(cli), Some(session)) = (&spawn.cli, prepared.session.as_ref()) {
-        let home = PathBuf::from(OsString::from_vec(prepared.entry.home.clone()));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(OsString::from_vec(prepared.entry.home.clone())));
         let install_dir = home.join(console_wsl::install::INSTALL_DIR);
-        if let Err(error) = session.link_cli(&install_dir, cli, prepared.uid) {
+        if let Err(error) = session.copy_cli(&install_dir, cli, prepared.uid) {
             eprintln!("console-wsl-agent: no console command line for the kernel: {error}");
         }
     }

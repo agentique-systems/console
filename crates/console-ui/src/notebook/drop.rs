@@ -9,10 +9,13 @@
 //!   never by rewriting the string here): `'/mnt/c/src/app/file.txt'` for bash. The pane asks
 //!   for every path of the drop and inserts the words once every answer is in
 //!   ([`PendingDrop`]).
-//! * Quoting follows the kernel's shell ([`quoting_of`], `console_domain::quote`): PowerShell, cmd,
-//!   fish, or POSIX (bash, zsh, sh, and any other). A path that cannot be quoted for that
-//!   shell (a control character, `%` or `"` for cmd) inserts nothing: the pane says why. So does
-//!   a path the distribution has no form for.
+//! * Quoting follows the kernel's shell ([`quoting_of`], `console_domain::quote`): PowerShell,
+//!   cmd, fish, or POSIX (sh, bash, zsh, dash, ksh, mksh, ash, yash, busybox). Any other shell
+//!   (tcsh, csh, nu, xonsh, …), or one not known yet (a WSL2 kernel before its agent said which,
+//!   or in fallback mode), gets nothing: its quoting rules differ, and a guess could run part
+//!   of the name. A path that cannot be quoted for the shell (a control character, `%` or `"`
+//!   for cmd) inserts nothing either, and neither does a path the distribution has no form for;
+//!   the pane says why.
 //!
 //! At most [`MAX_DROPPED_PATHS`] paths of one drop are taken.
 
@@ -25,9 +28,10 @@ use console_domain::quote::{QuoteError, ShellQuoting, quote_for_shell};
 pub const MAX_DROPPED_PATHS: usize = 32;
 
 /// How the shell of `kernel` reads a quoted word: by its program's name, and for a WSL2 kernel
-/// that names none, by the shell its agent reported (spec §6.10).
+/// that names none, by the shell its agent reported (spec §6.10). `None` for a shell whose
+/// rules are not known here (module documentation).
 #[must_use]
-pub fn quoting_of(kernel: &KernelSessionInfo) -> ShellQuoting {
+pub fn quoting_of(kernel: &KernelSessionInfo) -> Option<ShellQuoting> {
     let reported = kernel.wsl.as_ref().and_then(|wsl| wsl.identity.as_ref());
     let program = match reported {
         Some(identity) if kernel.launch.program.is_empty() => identity.shell.as_str(),
@@ -35,10 +39,13 @@ pub fn quoting_of(kernel: &KernelSessionInfo) -> ShellQuoting {
     };
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
     match name.strip_suffix(".exe").unwrap_or(&name) {
-        "pwsh" | "powershell" => ShellQuoting::PowerShell,
-        "cmd" => ShellQuoting::Cmd,
-        "fish" => ShellQuoting::Fish,
-        _ => ShellQuoting::Posix,
+        "pwsh" | "powershell" => Some(ShellQuoting::PowerShell),
+        "cmd" => Some(ShellQuoting::Cmd),
+        "fish" => Some(ShellQuoting::Fish),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "yash" | "busybox" => {
+            Some(ShellQuoting::Posix)
+        }
+        _ => None,
     }
 }
 
@@ -179,23 +186,31 @@ mod tests {
     #[test]
     fn the_shell_decides_the_quoting() {
         let host = |program| quoting_of(&kernel(ExecEnv::Host, program, None));
-        assert_eq!(host(r"C:\Program Files\PowerShell\7\pwsh.exe"), ShellQuoting::PowerShell);
+        let pwsh = host(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        assert_eq!(pwsh, Some(ShellQuoting::PowerShell));
         assert_eq!(
             host(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
-            ShellQuoting::PowerShell
+            Some(ShellQuoting::PowerShell)
         );
-        assert_eq!(host(r"C:\Windows\System32\cmd.exe"), ShellQuoting::Cmd);
-        assert_eq!(host(r"C:\Program Files\Git\bin\bash.exe"), ShellQuoting::Posix);
-        assert_eq!(host("/usr/bin/fish"), ShellQuoting::Fish);
+        assert_eq!(host(r"C:\Windows\System32\cmd.exe"), Some(ShellQuoting::Cmd));
+        assert_eq!(host(r"C:\Program Files\Git\bin\bash.exe"), Some(ShellQuoting::Posix));
+        assert_eq!(host("/usr/bin/fish"), Some(ShellQuoting::Fish));
+        assert_eq!(host("/bin/zsh"), Some(ShellQuoting::Posix));
+        // Security review (M3-14): shells with other rules get no guess.
+        for other in ["/bin/tcsh", "/bin/csh", "/usr/bin/nu", "/usr/bin/xonsh", "elvish.exe"] {
+            assert_eq!(host(other), None, "{other}");
+        }
         // A WSL2 kernel that names no program: the shell its agent reported.
         let reported = |shell: &str| {
             let identity = WslIdentity { user: "dev".into(), shell: shell.into() };
             let wsl = WslKernel { identity: Some(identity), fallback: None };
             quoting_of(&kernel(ubuntu(), "", Some(wsl)))
         };
-        assert_eq!(reported("/usr/bin/fish"), ShellQuoting::Fish);
-        assert_eq!(reported("/bin/bash"), ShellQuoting::Posix);
-        assert_eq!(quoting_of(&kernel(ubuntu(), "", None)), ShellQuoting::Posix);
+        assert_eq!(reported("/usr/bin/fish"), Some(ShellQuoting::Fish));
+        assert_eq!(reported("/bin/bash"), Some(ShellQuoting::Posix));
+        assert_eq!(reported("/usr/bin/tcsh"), None);
+        // Before the agent said which shell, or in fallback mode: not known.
+        assert_eq!(quoting_of(&kernel(ubuntu(), "", None)), None);
     }
 
     /// Spec §18 Scenario Q, both forms.
