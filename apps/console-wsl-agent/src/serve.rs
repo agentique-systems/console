@@ -122,18 +122,6 @@ impl Shared {
         }
     }
 
-    /// Gives back credit a source took but did not use.
-    fn give_back(&self, stream: Stream, unused: usize) {
-        if unused == 0 {
-            return;
-        }
-        let mut credits = self.lock_credits();
-        if let Some(window) = credits.windows.get_mut(&stream) {
-            // At most what was taken: within the window.
-            let _ = window.grant(u32::try_from(unused).unwrap_or(u32::MAX));
-        }
-    }
-
     /// The host returned `bytes` of `stream`. Credit for a producer connection that is gone is
     /// ignored (it crossed the close); more than was sent is a protocol violation.
     fn grant(&self, stream: Stream, bytes: u32) -> Result<(), A1Error> {
@@ -164,7 +152,7 @@ impl Shared {
 pub fn relay_out(
     shared: &Shared,
     stream: Stream,
-    mut source: impl Read,
+    mut source: impl Read + Send + 'static,
     first: Vec<u8>,
     data: impl Fn(Vec<u8>) -> ToHost,
     end: ToHost,
@@ -177,28 +165,62 @@ pub fn relay_out(
             return;
         }
     }
-    loop {
-        let Some(taken) = shared.take(stream, MAX_DATA) else { return };
-        let mut buffer = vec![0u8; taken];
-        match source.read(&mut buffer) {
-            Ok(0) => {
-                shared.give_back(stream, taken);
-                break;
-            }
-            Ok(read) => {
-                shared.give_back(stream, taken - read);
-                buffer.truncate(read);
-                if !shared.send(&data(buffer)) {
-                    return;
+    // A reader thread reads ahead at most `READ_AHEAD` chunks of `CHUNK` bytes; this thread
+    // sends them as credit allows, joining the chunks already waiting into one frame. So a
+    // flood goes out in frames of up to `MAX_DATA` bytes (a pseudoterminal gives a few KiB per
+    // read), and a lone chunk goes out at once. A program that floods while the host takes
+    // nothing blocks once the credit and the read-ahead are used up.
+    const CHUNK: usize = 16 * 1024;
+    const READ_AHEAD: usize = 8;
+    let (chunks_tx, chunks) = std::sync::mpsc::sync_channel::<Vec<u8>>(READ_AHEAD);
+    let read_ahead = std::thread::Builder::new().name("relay-read".into()).spawn(move || {
+        let mut buffer = vec![0u8; CHUNK];
+        loop {
+            match source.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    if chunks_tx.send(buffer[..read].to_vec()).is_err() {
+                        return;
+                    }
                 }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                shared.give_back(stream, taken);
+        }
+    });
+    if read_ahead.is_err() {
+        log("no thread to read a stream ahead; it ends");
+        shared.send(&end);
+        return;
+    }
+    let mut carried: Option<Vec<u8>> = None;
+    loop {
+        let mut frame = match carried.take() {
+            Some(chunk) => chunk,
+            None => match chunks.recv() {
+                Ok(chunk) => chunk,
+                Err(_) => break,
+            },
+        };
+        while frame.len() < MAX_DATA {
+            match chunks.try_recv() {
+                Ok(chunk) if frame.len() + chunk.len() <= MAX_DATA => {
+                    frame.extend_from_slice(&chunk)
+                }
+                Ok(chunk) => {
+                    carried = Some(chunk);
+                    break;
+                }
+                Err(_) => break,
             }
-            Err(_) => {
-                shared.give_back(stream, taken);
-                break;
+        }
+        let mut rest = frame.as_slice();
+        while !rest.is_empty() {
+            let Some(taken) = shared.take(stream, rest.len()) else { return };
+            if !shared.send(&data(rest[..taken].to_vec())) {
+                return;
             }
+            rest = &rest[taken..];
         }
     }
     shared.send(&end);

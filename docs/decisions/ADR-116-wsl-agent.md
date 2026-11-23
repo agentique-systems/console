@@ -83,10 +83,12 @@ reported.
 - **Flow control:** every data stream has its own credit window, fixed by the protocol
   (terminal output 256 KiB, terminal input 64 KiB, kernel channel 64 KiB each way, each CROP
   connection 64 KiB each way). A sender keeps at most the window in flight; the receiver returns
-  credit as it consumes; data beyond the window is a protocol violation. The agent reads the
-  PTY only while it has credit, so a program that floods its terminal while the host takes
-  nothing (no daemon credit, §6.5) blocks inside the distribution. A flood on one stream never
-  holds up another.
+  credit as it consumes; data beyond the window is a protocol violation. The agent reads each
+  stream at most 128 KiB ahead of its credit (8 chunks of 16 KiB) and joins the chunks waiting
+  into frames of up to 64 KiB (half 2: a pseudoterminal gives a few KiB per read, and one frame
+  per read held a flood to 18 MiB/s), so a program that floods its terminal while the host
+  takes nothing (no daemon credit, §6.5) blocks inside the distribution. A flood on one stream
+  never holds up another.
 - **The host never waits on the agent's pipe** (review F1). One thread per session reads the
   agent's frames; one thread writes every frame to it from a queue: credit is summed per stream
   instead of queued, data is bounded by the agent's windows and merged per stream, a resize or
