@@ -93,7 +93,11 @@ breakaway. The job also sets `CONSOLE_REQUIRE_DETACHMENT=1`, so a detachment tes
 skip fails instead (callers no longer pass it). The arguments after `--` are `cargo-nextest`'s
 and start with `nextest`. `--prepare` runs one `cargo` command first in the same job (one
 string, split at whitespace, quoted like the other arguments); a failure ends the run with its
-status. The timeout bounds both commands together.
+status. The timeout bounds both commands together. The same holds for `xtask ci`, which runs
+inside `cargo xtask`: `xtask ci --gui` builds the daemon and the session host beside `console`,
+so the GUI crates' end-to-end tests (`apps/console/tests/show.rs`) run for real on Linux, but on
+Windows they print `SKIP` (the daemon cannot start its hosts detached inside cargo's job; run
+20261123-000149-626d) and run for real only with `--direct-nextest`.
 
 **`--scratch-volume <GiB>`.** A builder's root volume is restored lazily from its image (see
 "Hydration at boot"): the first access of each block waits for it, so a run that writes much on

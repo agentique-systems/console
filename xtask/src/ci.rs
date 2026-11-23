@@ -27,7 +27,10 @@ const GUI_PACKAGES: &[&str] = &["console-ui", "console"];
 
 /// The programs the GUI crates' end-to-end tests start beside `console` (`tests/show.rs`,
 /// `tests/e2e.rs`: the daemon and the session host). With `--gui` the test step builds them too
-/// and runs only the tests of the packages in scope; the default gate tests them.
+/// and runs only the tests of the packages in scope; the default gate tests them. On Linux the
+/// end-to-end tests then run for real. On Windows the gate runs inside cargo's job object, which
+/// forbids breakaway, so the daemon cannot start its session hosts detached and those tests print
+/// `SKIP`; they run for real only through `remote run --direct-nextest` (see `tests/show.rs`).
 const GUI_TEST_PROGRAMS: &[&str] = &["consoled", "console-host"];
 
 /// Why a cross-architecture Linux compile check leaves the GUI crates out (printed with it).
@@ -87,7 +90,8 @@ pub struct Args {
 
     /// Add the GPUI crates: `-p console-ui -p console`. The test step also builds the daemon
     /// and the session host, which the GUI crates' end-to-end tests start beside `console`, and
-    /// runs only the tests of the packages in scope.
+    /// runs only the tests of the packages in scope (on Windows those tests skip inside cargo's
+    /// job object; `remote run --direct-nextest` runs them for real).
     #[arg(long)]
     gui: bool,
 
@@ -247,7 +251,8 @@ fn scope(args: &Args) -> Vec<String> {
 
 /// The arguments of the test step. With `--gui` it also builds [`GUI_TEST_PROGRAMS`], which the
 /// GUI crates' end-to-end tests start beside `console`, and runs only the tests of the packages
-/// in scope (a nextest filter), so that those tests run instead of skipping.
+/// in scope (a nextest filter), so that those tests do not skip for want of the programs (on
+/// Windows they still skip inside cargo's job; see [`GUI_TEST_PROGRAMS`]).
 fn nextest_args(args: &Args) -> Vec<String> {
     let packages = scope_packages(args);
     let mut words: Vec<String> = ["nextest", "run"].map(str::to_string).into();
