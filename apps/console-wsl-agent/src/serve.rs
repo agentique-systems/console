@@ -165,11 +165,13 @@ pub fn relay_out(
             return;
         }
     }
-    // A reader thread reads ahead at most `READ_AHEAD` chunks of `CHUNK` bytes; this thread
+    // A reader thread reads chunks of `CHUNK` bytes into a queue of `READ_AHEAD`; this thread
     // sends them as credit allows, joining the chunks already waiting into one frame. So a
     // flood goes out in frames of up to `MAX_DATA` bytes (a pseudoterminal gives a few KiB per
-    // read), and a lone chunk goes out at once. A program that floods while the host takes
-    // nothing blocks once the credit and the read-ahead are used up.
+    // read), and a lone chunk goes out at once. Read but not yet sent are at most 224 KiB: the
+    // queue (128 KiB), the chunk the reader hands over (16 KiB), the frame waiting for credit
+    // (64 KiB), and the chunk carried to the next frame (16 KiB). A program that floods while
+    // the host takes nothing blocks once the credit and these are used up.
     const CHUNK: usize = 16 * 1024;
     const READ_AHEAD: usize = 8;
     let (chunks_tx, chunks) = std::sync::mpsc::sync_channel::<Vec<u8>>(READ_AHEAD);

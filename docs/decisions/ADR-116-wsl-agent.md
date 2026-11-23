@@ -84,7 +84,9 @@ reported.
   (terminal output 256 KiB, terminal input 64 KiB, kernel channel 64 KiB each way, each CROP
   connection 64 KiB each way). A sender keeps at most the window in flight; the receiver returns
   credit as it consumes; data beyond the window is a protocol violation. The agent reads each
-  stream at most 128 KiB ahead of its credit (8 chunks of 16 KiB) and joins the chunks waiting
+  stream ahead of its credit, at most 224 KiB read but not yet sent (a queue of 8 chunks of
+  16 KiB, the chunk being handed over, a 64 KiB frame waiting for credit, and one chunk carried
+  to the next frame), and joins the chunks waiting
   into frames of up to 64 KiB (half 2: a pseudoterminal gives a few KiB per read, and one frame
   per read held a flood to 18 MiB/s), so a program that floods its terminal while the host
   takes nothing (no daemon credit, §6.5) blocks inside the distribution. A flood on one stream
@@ -226,11 +228,17 @@ the agent strips that line and relays what follows, with the producer's PID, and
 treats the relayed connection as authenticated. A wrong token is closed after 250 ms; at most
 16 connections exist (counting those presenting their token and those the host has not
 released). In the session host each relayed connection goes to the session endpoint's
-`crop::serve_submissions` (`kernel::serve_wsl_crop`): the same validation, answers, and limits
+`crop::serve_submissions`: the same validation, answers, and limits
 as a native producer's, among them the 16 open connections, shared with the native endpoint. A
 relayed connection's data is passed to it before its A-1 credit goes back
 (`CropRelay::next_event_held`, `consumed`), so a connection whose submissions wait holds at most
-its 64 KiB window and slows only its own producer. The spawn's `crop_token` (the session
+its 64 KiB window and slows only its own producer. One call takes the endpoint and gives
+both the spawn's token and the serving (`kernel::offer_wsl_crop`, then `WslCropOffer::serve`),
+so the agent's token and the endpoint its producers reach are always the same one's. A
+connection the endpoint ends is forgotten at once (the agent sends no close for it); a producer
+that takes nothing gets 2 s to take what is left once the endpoint has ended its connection,
+then the connection is closed; dropping the returned `WslCropServing` (with the endpoint, when
+the kernel ends) closes every relayed connection. The spawn's `crop_token` (the session
 endpoint's token) and `CONSOLE_CROP_ENDPOINT`/`CONSOLE_CROP_TOKEN` inside the distribution (the
 agent's socket) are filled when WSL2 comes into the product (M3-14); until then no token is
 given and the agent serves no socket. Translations run `wslpath -u|-w -- <path>` found on the agent's `PATH`, 2 s each, at most

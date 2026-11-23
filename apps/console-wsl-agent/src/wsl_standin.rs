@@ -22,7 +22,9 @@
 //! `crop-data-after-close`, `crop-trickle` (a window of producer bytes in one-byte frames, then
 //! the close), `ignore-signals` (reads terminate and kill and does nothing), `crop-submit` (a
 //! producer connection that submits one CROP item; every answer it gets is logged as
-//! `crop answer …`). With
+//! `crop answer …`), `crop-churn` (50 producer connections one after another, each with a
+//! frame the endpoint refuses, the next opened when the host has closed the one before; logs
+//! `churned` after the last). With
 //! `$WSL_STANDIN_LOCK` it holds an exclusive lock on that file for as long as its process lives,
 //! so a test can tell that the process is gone.
 //!
@@ -188,6 +190,9 @@ fn send(out: &mut impl Write, message: &ToHost) -> io::Result<()> {
     out.flush()
 }
 
+/// The producer connections of `crop-churn`.
+const CHURN: u32 = 50;
+
 /// Sleeps for good: a process that neither reads nor writes (it is ended from outside).
 fn stall() -> ! {
     loop {
@@ -227,6 +232,10 @@ fn after_spawn(mode: Option<&str>, out: &mut impl Write) -> io::Result<()> {
             frame.extend_from_slice(item);
             send(out, &ToHost::CropOpen { conn: 1, pid: Some(77) })?;
             send(out, &crop(1, &frame))
+        }
+        Some("crop-churn") => {
+            send(out, &ToHost::CropOpen { conn: 1, pid: None })?;
+            send(out, &crop(1, b"X\0\0\0\0"))
         }
         Some("crop-trickle") => {
             send(out, &ToHost::CropOpen { conn: 1, pid: Some(7) })?;
@@ -349,7 +358,20 @@ fn agent() -> io::Result<i32> {
             ToAgent::CropData { conn, data } => {
                 log(&format!("crop answer {conn} {}", String::from_utf8_lossy(&data)));
             }
-            ToAgent::CropClose { conn } => log(&format!("crop closed {conn}")),
+            ToAgent::CropClose { conn } => {
+                log(&format!("crop closed {conn}"));
+                // The real agent sends no close for a connection the host closed.
+                if mode == Some("crop-churn") {
+                    if conn < CHURN {
+                        let next = conn + 1;
+                        send(&mut out, &ToHost::CropOpen { conn: next, pid: None })?;
+                        let bad = b"X\0\0\0\0".to_vec();
+                        send(&mut out, &ToHost::CropData { conn: next, data: bad })?;
+                    } else {
+                        log("churned");
+                    }
+                }
+            }
             ToAgent::ChannelInput(_) | ToAgent::CloseChannel | ToAgent::Credit { .. } => {}
         }
     }

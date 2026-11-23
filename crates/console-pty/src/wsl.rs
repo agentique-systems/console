@@ -38,8 +38,13 @@
 pub mod launch;
 
 /// Protocol A-1 and the install logic, for the session host and its tests.
-pub use console_wsl::install;
 pub use console_wsl::install::fallback_args;
+
+/// What the session host's live WSL2 tests need of the install logic: the start's arguments
+/// and its exit status for root.
+pub mod install {
+    pub use console_wsl::install::{EXIT_ROOT, start_args};
+}
 pub use console_wsl::protocol;
 pub use console_wsl::{
     AgentArch, AgentBinary, CheckOutcome, FallbackReason, WslTarget, validate_distro_name,

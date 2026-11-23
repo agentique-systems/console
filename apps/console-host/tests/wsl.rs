@@ -23,7 +23,7 @@ use console_domain::kernel::{
 };
 use console_host::kernel::{
     CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext, StartResult,
-    Starting, WslSetup, serve_wsl_crop, spawn_wsl, start_wsl,
+    Starting, WslSetup, offer_wsl_crop, spawn_wsl, start_wsl,
 };
 use console_kernel::{HostMessage, ShellMessage, Token};
 use console_pty::wsl::launch::{Timeouts, WslLauncher};
@@ -625,12 +625,14 @@ fn relayed_crop_connections_are_served_by_the_sessions_endpoint() -> Result<()> 
     let mut command = direct_agent("crop-submit");
     command.env.push(("WSL_STANDIN_LOG".into(), sandbox.log_path().into_os_string()));
     let agent = Agent::start(&command, TIMEOUT, &Cancel::new())?;
-    let spawn = spawn_with_token(&agent);
-    let session = agent.spawn(spawn, TIMEOUT)?;
-    let relay = session.crop.context("a relay: the spawn gave a token")?;
     let (submissions_tx, mut submissions) = mpsc::channel(1);
     let endpoint = Endpoint::start(submissions_tx)?;
-    serve_wsl_crop(relay, endpoint.context())?;
+    let mut spawn = spawn_with_token(&agent);
+    let offer = offer_wsl_crop(&mut spawn, &endpoint);
+    ensure!(spawn.crop_token.as_deref() == Some(endpoint.variables().token().as_bytes()));
+    let session = agent.spawn(spawn, TIMEOUT)?;
+    let relay = session.crop.context("a relay: the spawn gave a token")?;
+    let serving = offer.serve(relay)?;
     let deadline = Instant::now() + TIMEOUT;
     let submission = loop {
         match submissions.try_recv() {
@@ -650,6 +652,41 @@ fn relayed_crop_connections_are_served_by_the_sessions_endpoint() -> Result<()> 
     // The producer got `ready`, then the item's answer with its ID.
     wait_log(&sandbox, "\"item\"")?;
     ensure!(sandbox.log().contains("\"status\":\"ok\""), "{}", sandbox.log());
+    // Review of half 2 (M2): the connection is still open (the producer sends nothing more);
+    // ending the serving closes it at once, long before the endpoint's idle timeout.
+    ensure!(serving.open_connections() == 1, "{}", serving.open_connections());
+    let dropped = Instant::now();
+    drop(serving);
+    wait_log(&sandbox, "crop closed 1")?;
+    ensure!(dropped.elapsed() < Duration::from_secs(5), "{:?}", dropped.elapsed());
+    session.pty.kill()?;
+    Ok(())
+}
+
+/// Review of half 2 (S1): a connection the endpoint ends is forgotten at once, although the
+/// agent sends no close for it: 50 connections, each refused by the endpoint, leave nothing
+/// behind.
+#[test]
+fn relayed_connections_the_endpoint_ends_are_forgotten() -> Result<()> {
+    use console_host::crop::Endpoint;
+    let sandbox = Sandbox::new()?;
+    let mut command = direct_agent("crop-churn");
+    command.env.push(("WSL_STANDIN_LOG".into(), sandbox.log_path().into_os_string()));
+    let agent = Agent::start(&command, TIMEOUT, &Cancel::new())?;
+    let (submissions_tx, _submissions) = mpsc::channel(1);
+    let endpoint = Endpoint::start(submissions_tx)?;
+    let mut spawn = spawn_with_token(&agent);
+    let offer = offer_wsl_crop(&mut spawn, &endpoint);
+    let session = agent.spawn(spawn, TIMEOUT)?;
+    let serving = offer.serve(session.crop.context("a relay")?)?;
+    wait_log(&sandbox, "churned")?;
+    ensure!(sandbox.log().matches("crop closed").count() == 50, "{}", sandbox.log());
+    let deadline = Instant::now() + TIMEOUT;
+    while serving.open_connections() > 0 {
+        ensure!(Instant::now() < deadline, "{} connections kept", serving.open_connections());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ensure!(session.pty.try_wait().is_none(), "the session ended");
     session.pty.kill()?;
     Ok(())
 }
