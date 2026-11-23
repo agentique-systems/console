@@ -1351,6 +1351,8 @@ fn stage_store_thread(bytes: u64) -> anyhow::Result<(f64, u64, u64, String)> {
                     }
                 }
                 Some(Done::Pruned(_)) => {}
+                // The flood stores no CROP assets.
+                Some(Done::AssetsLost(assets)) => bail!("the store lost {} assets", assets.len()),
                 Some(Done::Failed(why)) => bail!("the store failed: {why}"),
                 None => bail!("the store thread ended"),
             }
