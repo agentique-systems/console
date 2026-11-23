@@ -46,9 +46,11 @@ const WARMUP: usize = 10;
 const SAMPLES: usize = 40;
 const REPEATS: usize = 3;
 
-/// How long the samples of one shell may take in all before the scenario stops and shows the
-/// host's log: the runner ends a scenario at 120 s, without a word.
-const SAMPLES_LIMIT: Duration = Duration::from_secs(95);
+/// How long one shell's scenario may take in all before it stops and shows the host's log:
+/// `xtask bench` runs it in nextest's `ci` profile, which ends a test at 180 s without a word. A
+/// Prompt-level run takes about a second from submit to an idle kernel (fish, M3-05), so its
+/// 130 samples take longer than the default profile's 120 s.
+const SAMPLES_LIMIT: Duration = Duration::from_secs(170);
 
 /// A shell: the metric, its profile, its name, the command that prints one word, and the level
 /// its profile runs it at.
@@ -173,6 +175,10 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
         };
         let ready_after = scenario_began.elapsed();
         let mut taken = 0_usize;
+        // Not part of M-05 (an idle kernel): how long each run took to finish and the kernel to
+        // be idle again, which is what the scenario's own time is made of.
+        let mut finished_after = Vec::new();
+        let mut idle_after = Vec::new();
         let mut one = |timed: bool| -> anyhow::Result<f64> {
             let began = Instant::now();
             let run = follower.client().submit_command(seeded.document, shell.command)?.id;
@@ -181,7 +187,9 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             })?;
             let mut elapsed = began.elapsed();
             follower.finished(run, STEP)?;
+            finished_after.push(began.elapsed());
             ensure!(idle(&follower, info.id), "the kernel did not return to idle");
+            idle_after.push(began.elapsed());
             taken += 1;
             if scenario_began.elapsed() > SAMPLES_LIMIT {
                 anyhow::bail!(
@@ -213,6 +221,17 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             }
             repeats.push(Summary::from_values(&ns));
         }
+        let median = |all: &mut Vec<Duration>| {
+            all.sort();
+            all.get(all.len() / 2).copied().unwrap_or_default()
+        };
+        println!(
+            "{}: submit to the run's end, median {:?}; to an idle kernel, median {:?} (not \
+             part of M-05)",
+            shell.name,
+            median(&mut finished_after),
+            median(&mut idle_after)
+        );
         let end = pb::EndKernel { kernel_session: info.id.to_wire() };
         let _ = client.request(Request::EndKernel(end));
         Ok(repeats)
