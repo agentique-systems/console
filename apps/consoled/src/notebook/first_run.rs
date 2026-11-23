@@ -7,16 +7,14 @@
 //! [`Notebook::profiles_detected`]).
 //!
 //! The integration level of a profile follows ADR-102 and the M1 plan: PowerShell, bash, and
-//! zsh on the host run at Full level; Git Bash, MSYS2, and cmd at Prompt level; fish and any
-//! other program at Raw level. fish has a Full-level kernel, but it cannot keep the kernel
-//! channel from every program fish starts (command substitutions and the handlers fish calls
-//! itself inherit its descriptors; K.md), so it is not adopted (spec §13.6). Its Prompt-level
-//! integration (`console-kernel`'s `prompt.fish`, spec §4.2: "shells where Full fails Spike K")
-//! marks fish's prompts, but the session host does not take fish's first prompt yet: fish
-//! moves its cursor back over the prompt line after the input marker (a carriage return), which
-//! the host takes for text after the prompt, so the prompt never settles and the session would
-//! wait for one. Until the host takes it, fish runs at the level it reaches: Raw. WSL profiles
-//! are not stored yet (their shell is found inside the distribution, spec §6.10).
+//! zsh on the host run at Full level; Git Bash, MSYS2, and cmd at Prompt level; fish on a POSIX
+//! host at Prompt level; any other program at Raw level. fish has a Full-level kernel, but it
+//! cannot keep the kernel channel from every program fish starts (command substitutions and
+//! the handlers fish calls itself inherit its descriptors; K.md "M3-05"), so it is not adopted
+//! (spec §13.6), and fish runs at Prompt level (spec §4.2: "shells where Full fails Spike K";
+//! `console-kernel`'s `prompt.fish`). fish on Windows (an MSYS2 or Cygwin build) has no
+//! integration there: Raw. WSL profiles are not stored yet (their shell is found inside the
+//! distribution, spec §6.10).
 
 use console_domain::document::Document;
 use console_domain::env::ExecEnv;
@@ -46,6 +44,9 @@ pub fn level_of(profile: &DetectedProfile) -> KernelLevel {
             if HostOs::current() != HostOs::Windows =>
         {
             KernelLevel::Full
+        }
+        (ShellFamily::Fish, ProfileSource::HostShell) if HostOs::current() != HostOs::Windows => {
+            KernelLevel::Prompt
         }
         (ShellFamily::Cmd | ShellFamily::Bash | ShellFamily::Zsh, _) => KernelLevel::Prompt,
         (ShellFamily::Fish | ShellFamily::Other, _) => KernelLevel::Raw,

@@ -22,7 +22,7 @@ this PC's; rows and sections marked "pending" there are answered in the Linux se
 | Git Bash 5.2.15 (MSYS2) | **Prompt** | none: MSYS2 cannot open the channel (below) | Full-level suite skipped; `kernel.bash` exercised through a test-only relay: 26 of 27 pass (below) | p50 21.8 ms, p95 23.0 ms through the test relay (two extra MSYS2 pipe crossings; not representative of bash) |
 | bash 5.2.21, Linux arm64 (EC2) | **Full** | `--rcfile` loop in `PROMPT_COMMAND` | see "Linux round results" | p50 1.74 ms, p95 1.91 ms |
 | zsh 5.9, Linux arm64 (EC2) | **Full**, completion through compsys (M3-05) | `ZDOTDIR` chain + `zle-line-init`; output marker | see "Linux round results", "M3-05" | p50 0.28 ms, p95 0.33 ms |
-| fish 3.7.0, Linux arm64 (EC2) | **not adopted at Full** (the gap cannot be closed with fish 3.7, M3-05); Prompt-level integration written, Raw until the host takes fish's first prompt | `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker | see "Linux round results", "M3-05" | p50 2.6 ms, p95 2.8 ms |
+| fish 3.7.0, Linux arm64 (EC2) | **Prompt** (M3-05): the Full kernel is not adopted, its gap cannot be closed with fish 3.7 | Full: `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker. Prompt: `prompt.fish` | see "Linux round results", "M3-05" | Full kernel: p50 2.6 ms, p95 2.8 ms; Prompt level end to end: `bench.md` |
 | PowerShell 7.6.9, Linux arm64 (EC2) | **Full**, with the profile-program gap | same text as Windows; channel reopened close-on-exec | see "Linux round results" | p50 0.57 ms, p95 3.7 ms |
 | PowerShell 7 and 5.1, Windows Server 2025 (EC2, in-box ConPTY) | Full; the in-box ConPTY cannot place the output | same | 21 of 66 fail, all on output placement | p50 0.52 ms / 1.2 ms |
 | cmd.exe | Prompt (by spec; out of scope) | — | — | — |
@@ -1191,15 +1191,17 @@ prompt between them, no right prompt after `B`, `C` once per accepted two-line p
 1 and 3, the nonce in no program's environment, a run's own `fish_prompt` wrapped at the next
 prompt.
 
-**What the host needs.** After a visible prompt fish moves its cursor back over the line:
-`ESC [K`, `CR`, `ESC [11C` follow `B` (the same run's evidence, a prompt 11 columns wide). The
-session host's Prompt-level engine takes the `CR` for text shown after the prompt, so fish's
-first prompt (which must settle before the host trusts the nonce) was cancelled and no prompt
-ever counted: no `kernel_hello` (the end-to-end M-05 of fish timed out waiting for the kernel to
-be idle, same run). Console's editor shows no prompt of fish's anyway, so the prompt fish draws
-is now the markers alone: the user's `fish_prompt` still runs (a theme's state, a hook), its
-output discarded. Whether fish then writes nothing shown after `B` is measured by
-`fish_marks_its_prompt` (`MEASURE fish_carriage_returns_after_the_first_prompt`) and decided by
-`console-host::prompt` `fish_at_prompt_level_waits_for_the_host_to_take_its_first_prompt`,
-which pins the gap: while the host does not take fish's first prompt, `level_of` runs fish at
-Raw level, the level it reaches (`first_run.rs`).
+**The prompt fish draws is the markers alone.** After a visible prompt fish moves its cursor
+back over the line: `ESC [K`, `CR`, `ESC [11C` follow `B` (the same run's evidence, a prompt 11
+columns wide). The session host's Prompt-level engine takes the `CR` for text shown after the
+prompt, so fish's first prompt (which must settle before the host trusts the nonce) was
+cancelled and no prompt ever counted: no `kernel_hello` (the end-to-end M-05 of fish timed out
+waiting for the kernel to be idle, same run). Console's editor shows no prompt of fish's anyway,
+so `prompt.fish` now draws only the markers: the user's `fish_prompt` still runs (a theme's
+state, a hook), its output discarded. Then fish writes nothing after `B` (run
+`20261123-040244-d118`: `fish_carriage_returns_after_the_first_prompt 0`; Ctrl-C ends a run with
+130 in 4 ms; 20 bytes of type-ahead dropped and counted), and the host takes the first prompt:
+`kernel_hello` at Prompt level and a run through the real host (same run). `level_of` runs fish
+on POSIX hosts at Prompt level; `console-host::prompt`
+`fish_runs_at_prompt_level_through_the_host` checks runs, statuses, `cd`, two lines and `exit`
+through the host, and the end-to-end M-05 measures it (`bench.md`).
