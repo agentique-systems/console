@@ -815,12 +815,16 @@ impl NotebookPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "profile")]
+        let started = std::time::Instant::now();
         self.apply(event, window, cx);
         self.after_change(window, cx);
         self.check_batch(window, cx);
         self.schedule_fetch_retry(cx);
         self.rich_work(window, cx);
         cx.notify();
+        #[cfg(feature = "profile")]
+        crate::profile::event(started.elapsed());
     }
 
     /// The document this pane shows, if it is placed.
@@ -2110,7 +2114,11 @@ impl NotebookPane {
 }
 
 impl Render for NotebookPane {
+    // The frame timer wraps the element in a build with feature `profile` (`crate::profile`).
+    #[cfg_attr(not(feature = "profile"), allow(clippy::let_and_return))]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "profile")]
+        let profiled = crate::profile::render_started();
         self.renders += 1;
         let metrics = CellMetrics::measure(&self.font, self.font_size, window);
         self.update_layout(&metrics);
@@ -2375,7 +2383,7 @@ impl Render for NotebookPane {
         let last_finished = last.is_some_and(|(_, finished)| finished);
         let run_again = last_finished && self.model.can_run();
         let copy_output = last_finished && last_output;
-        div()
+        let element = div()
             .id(node_id.clone())
             .accessibility_id(node_id)
             .debug_selector(move || selector)
@@ -2494,7 +2502,10 @@ impl Render for NotebookPane {
                     .border_t_1()
                     .border_color(rgb(color::BORDER))
                     .child(self.editor.clone()),
-            )
+            );
+        #[cfg(feature = "profile")]
+        let element = crate::profile::Timed::new(element, profiled);
+        element
     }
 }
 
@@ -2567,8 +2578,7 @@ impl NotebookPane {
     /// The cell the cell commands act on, while it is in the document.
     #[must_use]
     pub fn current_cell(&self) -> Option<CellId> {
-        let document = self.model.document()?;
-        self.current.filter(|cell| document.cell(*cell).is_some())
+        self.current.filter(|cell| self.model.cell(*cell).is_some())
     }
 
     /// The cell edited in place, if one is.
@@ -2615,7 +2625,7 @@ impl NotebookPane {
             marks: false,
         };
         let (Some(document), Some(cell)) = (document, current) else { return state };
-        let Some(found) = document.cell(cell) else { return state };
+        let Some(found) = self.model.cell(cell) else { return state };
         let latest = match &found.kind {
             CellKind::Command(command) => command.runs.last().and_then(|run| document.run(*run)),
             _ => None,
@@ -2845,7 +2855,7 @@ impl NotebookPane {
     /// cell's source. Enter runs a command and keeps a note; Escape keeps either without
     /// running; Shift+Enter breaks the line.
     fn edit_cell(&mut self, cell: CellId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(found) = self.model.document().and_then(|d| d.cell(cell)) else { return };
+        let Some(found) = self.model.cell(cell) else { return };
         let (text, markdown) = match &found.kind {
             CellKind::Command(command) => {
                 (command.draft.clone().unwrap_or_else(|| command.text.clone()), false)
@@ -2989,16 +2999,13 @@ impl NotebookPane {
         else {
             return;
         };
-        let fits =
-            self.model.document().and_then(|d| d.cell(cell)).is_some_and(|found| {
-                match &found.kind {
-                    CellKind::Markdown { source } => wait.markdown && source.is_empty(),
-                    CellKind::Command(command) => {
-                        !wait.markdown && command.text.is_empty() && command.runs.is_empty()
-                    }
-                    CellKind::Output(_) | CellKind::System(_) => false,
-                }
-            });
+        let fits = self.model.cell(cell).is_some_and(|found| match &found.kind {
+            CellKind::Markdown { source } => wait.markdown && source.is_empty(),
+            CellKind::Command(command) => {
+                !wait.markdown && command.text.is_empty() && command.runs.is_empty()
+            }
+            CellKind::Output(_) | CellKind::System(_) => false,
+        });
         if fits {
             self.inserting = None;
             self.edit_cell(cell, window, cx);
@@ -3022,7 +3029,7 @@ impl NotebookPane {
     /// (confirmed if it has runs)"). The keyboard goes to the next cell, else the editor.
     fn delete_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cell) = self.current_cell() else { return };
-        let Some(found) = self.model.document().and_then(|d| d.cell(cell)) else { return };
+        let Some(found) = self.model.cell(cell) else { return };
         let runs = match &found.kind {
             CellKind::Command(command) => command.runs.len(),
             _ => 0,
@@ -3241,21 +3248,16 @@ impl NotebookPane {
         let mut wanted: Vec<(CellId, u64)> = Vec::new();
         if let Some(edit) = &self.editing {
             let lines = edit.field.read(cx).text().split('\n').count() as u64 + 1;
-            let own =
-                self.model.document().and_then(|d| d.cell(edit.cell)).map_or(0, |cell| match &cell
-                    .kind
-                {
-                    CellKind::Markdown { source } => source.lines().count().max(1) as u64,
-                    _ => 0,
-                });
+            let own = self.model.cell(edit.cell).map_or(0, |cell| match &cell.kind {
+                CellKind::Markdown { source } => source.lines().count().max(1) as u64,
+                _ => 0,
+            });
             wanted.push((edit.cell, lines.saturating_sub(own)));
         }
         if let Some(cell) = self.history {
-            let runs = self.model.document().and_then(|d| d.cell(cell)).map_or(0, |found| {
-                match &found.kind {
-                    CellKind::Command(command) => command.runs.len().min(super::runs::HISTORY_ROWS),
-                    _ => 0,
-                }
+            let runs = self.model.cell(cell).map_or(0, |found| match &found.kind {
+                CellKind::Command(command) => command.runs.len().min(super::runs::HISTORY_ROWS),
+                _ => 0,
             });
             let rows = runs as u64 + 1;
             match wanted.iter_mut().find(|(at, _)| *at == cell) {
@@ -3273,8 +3275,7 @@ impl NotebookPane {
             // the earlier runs, the run shown): two rows more keep it clear of what is below.
             let command = self
                 .model
-                .document()
-                .and_then(|d| d.cell(*cell))
+                .cell(*cell)
                 .is_some_and(|found| matches!(found.kind, CellKind::Command(_)));
             self.model.set_pane_rows(*cell, (*rows).max(1) + 2 * u64::from(command));
         }

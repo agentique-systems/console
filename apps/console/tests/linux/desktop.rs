@@ -192,6 +192,31 @@ impl Desktop {
         }
     }
 
+    /// Turns the mouse wheel `notches` times at a screen position, `every_ms` apart, with one
+    /// `xdotool` (down: towards the end): a steady scroll with no process started between the
+    /// notches.
+    pub(crate) fn wheel_burst(&self, x: i32, y: i32, down: bool, notches: u32, every_ms: u32) {
+        if self.kind != Kind::X11 {
+            return;
+        }
+        let button = if down { "5" } else { "4" };
+        run(
+            "xdotool",
+            &[
+                "mousemove",
+                "--sync",
+                &x.to_string(),
+                &y.to_string(),
+                "click",
+                "--repeat",
+                &notches.to_string(),
+                "--delay",
+                &every_ms.to_string(),
+                button,
+            ],
+        );
+    }
+
     /// Saves a screenshot named `name` of the X window `window`, or of the whole screen.
     pub(crate) fn shot(&self, name: &str, window: Option<u32>) -> bool {
         let path = self.shots.join(format!("{name}.png"));

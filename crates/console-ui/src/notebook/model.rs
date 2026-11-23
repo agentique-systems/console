@@ -728,14 +728,9 @@ impl NotebookModel {
         requests
     }
 
+    /// The runs that are running, as the document view keeps them (no pass over every run).
     fn running(&self) -> BTreeSet<RunId> {
-        self.view
-            .document()
-            .iter()
-            .flat_map(|d| d.runs())
-            .filter(|run| run.status == RunStatus::Running)
-            .map(|run| run.id)
-            .collect()
+        self.view.running_runs().clone()
     }
 
     fn size_of(&self, source: OutputSource) -> Option<OutputSize> {
@@ -743,7 +738,7 @@ impl NotebookModel {
         match source {
             OutputSource::Run(run) => document.run(run).map(|run| run.output),
             OutputSource::Cell(cell) => {
-                document.cell(cell).and_then(Cell::output).map(|o| o.output)
+                self.view.cell(cell).and_then(Cell::output).map(|o| o.output)
             }
         }
     }
@@ -760,6 +755,13 @@ impl NotebookModel {
     #[must_use]
     pub fn document(&self) -> Option<&Document> {
         self.view.document()
+    }
+
+    /// A cell of the document by ID, in constant time whatever the document's length (spec
+    /// §19.2 Spike S).
+    #[must_use]
+    pub fn cell(&self, id: CellId) -> Option<&Cell> {
+        self.view.cell(id)
     }
 
     /// The kernel session the surface shows: its live one, else the most recent one
@@ -841,7 +843,7 @@ impl NotebookModel {
     pub fn cell_view(&self, cell: CellId) -> Option<CellView<'_>> {
         let document = self.view.document()?;
         let shown = self.view.shown_run(cell);
-        let cell = document.cell(cell)?;
+        let cell = self.view.cell(cell)?;
         Some(match &cell.kind {
             CellKind::Command(command) => {
                 let run = shown.or_else(|| command.runs.last().copied());
@@ -863,7 +865,7 @@ impl NotebookModel {
     pub fn output_of(&self, cell: CellId) -> Option<(OutputSource, OutputSize)> {
         let document = self.view.document()?;
         let shown = self.view.shown_run(cell);
-        let cell = document.cell(cell)?;
+        let cell = self.view.cell(cell)?;
         match &cell.kind {
             CellKind::Command(command) => {
                 let run = document.run(shown.or_else(|| command.runs.last().copied())?)?;
@@ -915,8 +917,7 @@ impl NotebookModel {
     /// The run `cell` shows: one of its earlier runs ([`Self::show_run`]), else its latest.
     #[must_use]
     pub fn shown_run(&self, cell: CellId) -> Option<RunId> {
-        let document = self.view.document()?;
-        let CellKind::Command(command) = &document.cell(cell)?.kind else { return None };
+        let CellKind::Command(command) = &self.view.cell(cell)?.kind else { return None };
         self.view.shown_run(cell).or_else(|| command.runs.last().copied())
     }
 
@@ -931,7 +932,7 @@ impl NotebookModel {
     /// output"). Its lines are fetched by the next frames like any others.
     pub fn show_run(&mut self, cell: CellId, run: Option<RunId>) {
         self.revealed = None;
-        let latest = self.view.document().and_then(|document| match &document.cell(cell)?.kind {
+        let latest = self.view.cell(cell).and_then(|found| match &found.kind {
             CellKind::Command(command) => command.runs.last().copied(),
             _ => None,
         });
@@ -1006,8 +1007,7 @@ impl NotebookModel {
     /// Markdown cell `cell` as rendered at the pane's width, once a frame rendered it.
     #[must_use]
     pub fn markdown(&self, cell: CellId) -> Option<Arc<Rendered>> {
-        let document = self.view.document()?;
-        let revision = document.cell(cell)?.revision;
+        let revision = self.view.cell(cell)?.revision;
         let (at, cols, rendered) = self.markdown.get(&cell)?;
         (*at == revision && *cols == self.geometry.cols).then(|| Arc::clone(rendered))
     }
@@ -1110,8 +1110,7 @@ impl NotebookModel {
 
     /// The output stream `cell` shows (its shown run's, or its own), whose items it shows.
     fn shown_source(&self, cell: CellId) -> Option<OutputSource> {
-        let document = self.view.document()?;
-        let found = document.cell(cell)?;
+        let found = self.view.cell(cell)?;
         match &found.kind {
             CellKind::Command(command) => {
                 let run = self.view.shown_run(cell).or_else(|| command.runs.last().copied())?;
@@ -1794,13 +1793,12 @@ impl NotebookModel {
 
     /// The height of a cell's header and own text, as the document view counts it.
     fn chrome_of(&self, cell: CellId) -> u64 {
-        let text_lines =
-            self.view.document().and_then(|d| d.cell(cell)).map_or(0, |cell| match &cell.kind {
-                CellKind::Command(command) => command.text.lines().count().max(1) as u64,
-                CellKind::Markdown { source } => source.lines().count().max(1) as u64,
-                CellKind::Output(_) | CellKind::System(SystemNotice::StartupOutput(_)) => 0,
-                CellKind::System(_) => 1,
-            });
+        let text_lines = self.view.cell(cell).map_or(0, |cell| match &cell.kind {
+            CellKind::Command(command) => command.text.lines().count().max(1) as u64,
+            CellKind::Markdown { source } => source.lines().count().max(1) as u64,
+            CellKind::Output(_) | CellKind::System(SystemNotice::StartupOutput(_)) => 0,
+            CellKind::System(_) => 1,
+        });
         let rows = text_lines.saturating_add(self.view.header_rows(cell));
         self.geometry.cell_chrome.saturating_add(rows.saturating_mul(self.geometry.row_height))
     }

@@ -21,8 +21,12 @@ pub(crate) mod checks;
 pub(crate) mod daemon;
 pub(crate) mod desktop;
 pub(crate) mod driver;
+// The window's frame log, shared with the Windows drivers' Rust side.
+#[path = "../frames/mod.rs"]
+pub(crate) mod frames;
 pub(crate) mod notebook;
 pub(crate) mod procs;
+pub(crate) mod scale;
 pub(crate) mod spike;
 pub(crate) mod workbench;
 pub(crate) mod x11;

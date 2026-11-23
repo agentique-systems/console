@@ -454,6 +454,8 @@ impl Element for TerminalGrid {
         let painted = self.opts.first_row + rows.start..self.opts.first_row + rows.end;
         let mut cache = self.opts.cache.0.borrow_mut();
         cache.begin_frame(&context);
+        #[cfg(feature = "profile")]
+        let shaped_before = cache.stats.rows_shaped;
         let shaped: Vec<Rc<ShapedRow>> = self
             .snapshot
             .rows
@@ -463,6 +465,10 @@ impl Element for TerminalGrid {
             .map(|row| cache.row(row, || shape_row(row, &context, window)))
             .collect();
         cache.stats.last_painted_rows = painted;
+        #[cfg(feature = "profile")]
+        crate::profile::rows_shaped(
+            usize::try_from(cache.stats.rows_shaped - shaped_before).unwrap_or(usize::MAX),
+        );
         drop(cache);
 
         let cursor = self.cursor(&rows, bounds, &context, window);

@@ -102,6 +102,11 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[features]
+# The window's frame timer (`src/profile.rs`, spec §1.5 M-06): one line per frame to the file
+# `CONSOLE_FRAME_LOG` names. For measurements on the build farm's desktops only.
+profile = []
+
 [dev-dependencies]
 # `test-support` provides `#[gpui::test]`, `TestAppContext` and the headless test platform.
 gpui = { workspace = true, features = ["test-support"] }
