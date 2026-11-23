@@ -1108,6 +1108,7 @@ dependencies = [
  "console-platform",
  "console-protocol",
  "console-ui",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

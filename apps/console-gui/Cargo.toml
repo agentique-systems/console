@@ -29,3 +29,7 @@ console-ui.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# `tests/linux_smoke.rs`: the window's log goes to a file of its own.
+tempfile.workspace = true
