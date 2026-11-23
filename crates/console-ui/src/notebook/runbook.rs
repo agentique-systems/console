@@ -190,6 +190,12 @@ impl BatchWatch {
         self.patient = false;
     }
 
+    /// The batch's first run, once the daemon answered: which batch this is.
+    #[must_use]
+    pub fn first_run(&self) -> Option<RunId> {
+        self.runs.as_ref().and_then(|runs| runs.first().copied())
+    }
+
     /// How many commands the batch has.
     #[must_use]
     pub fn len(&self) -> usize {

@@ -3143,23 +3143,28 @@ impl NotebookPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match (runs, self.batch.as_mut()) {
-            (Some(runs), Some(watch)) => {
-                watch.queued(runs);
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(BATCH_GRACE).await;
-                    this.update_in(cx, |pane, window, cx| {
-                        if let Some(watch) = pane.batch.as_mut() {
-                            watch.stop_waiting();
-                            pane.check_batch(window, cx);
-                        }
-                    })
-                    .ok();
+        let Some(runs) = runs else {
+            self.batch = None;
+            cx.notify();
+            return;
+        };
+        if let Some(watch) = self.batch.as_mut() {
+            // The batch this grace is for: a later batch has its own.
+            let first = runs.first().copied();
+            watch.queued(runs);
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(BATCH_GRACE).await;
+                this.update_in(cx, |pane, window, cx| {
+                    if let Some(watch) = pane.batch.as_mut()
+                        && watch.first_run() == first
+                    {
+                        watch.stop_waiting();
+                        pane.check_batch(window, cx);
+                    }
                 })
-                .detach();
-            }
-            (None, _) => self.batch = None,
-            (Some(_), None) => {}
+                .ok();
+            })
+            .detach();
         }
         self.check_batch(window, cx);
         cx.notify();
