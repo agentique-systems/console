@@ -4407,16 +4407,19 @@ impl Painter<'_> {
         // Where the stretch was painted, for the click's row and column.
         let bounds: Rc<StdCell<Option<Bounds<Pixels>>>> = Rc::new(StdCell::new(None));
         let painted = Rc::clone(&bounds);
-        let measure =
-            canvas(move |at, _, _| painted.set(Some(at)), |_, _, _, _| {}).absolute().size_full();
+        // At the stretch's own origin: an absolute box without insets would sit where it would
+        // flow, after the grid.
+        let measure = canvas(move |at, _, _| painted.set(Some(at)), |_, _, _, _| {})
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full();
         let this = self.this.clone();
         let (row_px, cell_px) = (self.row_px, f32::from(self.metrics.cell_width));
         let on_click = move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
             if !event.modifiers.secondary(cx) {
-                tracing::info!(control = event.modifiers.control, "a click on output without Ctrl");
                 return;
             }
-            tracing::info!("a Ctrl+click on output");
             let Some(at) = bounds.get() else {
                 tracing::info!("a Ctrl+click on output not painted yet");
                 return;
@@ -4424,6 +4427,7 @@ impl Painter<'_> {
             let x = f32::from(event.position.x - at.origin.x);
             let y = f32::from(event.position.y - at.origin.y);
             if x < 0.0 || y < 0.0 || row_px <= 0.0 || cell_px <= 0.0 {
+                tracing::info!(x, y, row_px, cell_px, "a Ctrl+click outside the output's grid");
                 return;
             }
             // Whole rows and cells: the pixel offsets are small and non-negative here.
