@@ -53,6 +53,7 @@ Status: see "Results" and "What fails, and why".
 | L-R4 `20261123-113924-52c5` | c082648a | Linux reference builder (c7g.4xlarge, exclusive, scratch volume), `bench` | history: model frame, snapshot, fetch by distance (the twenty floods: see "what fails") |
 | L-R6 `20261123-121257-12e1` | 390a6a7d | same | history again (same figures within noise); the twenty floods ran, their tracking failed |
 | L-R7 `20261123-123451-a320` | f21c052e | same | history again; the twenty floods (M-10, pruning, IPC): **passed** |
+| W-R14 `20261123-173358-7d65` | c76f053f | Windows reference builder (c7i.2xlarge, exclusive, scratch volume), `bench` | history and the twenty floods: **passed** (three earlier tries, `20261123-125908-5732` and `-142856-2e27` twice, lost to spot interruptions) |
 | M-08 `20261123-152858-468f` (Linux), `20261123-163329-1acc` (Windows) | 6219e46f | reference builders, exclusive, scratch volume | M-08 at the final code commit; baselines (`bench.md`, "M3-17") |
 | W-G12 `20261123-135340-f722` | f2aa44b0 | Windows GPU desktop (g4dn.2xlarge, NVIDIA T4, on demand), `bench` + `profile` | M-06 scroll and H: **both passed** |
 | W-D11 `20261123-131505-95ff` | f21c052e | Windows desktop builder (m7i.2xlarge spot, Basic Render Driver), `bench` + `profile` | M-06 scroll (complete); H lost to a spot interruption |
@@ -233,6 +234,23 @@ frame, 250 daemon events a second taking 11–12 ms/s): the root redraws for eve
 panes' 33 ms coalescing of streamed output does not show. The click on the other notebook
 during the flood did not give it the keyboard here either (KNOWN).
 
+**M-10, pruning, IPC volume and history on the Windows reference builder** (W-R14
+`20261123-173358-7d65` at c76f053f: c7i.2xlarge, exclusive, scratch volume, `bench`; **passed**):
+
+* History: the fixture written in 163 s; the model's frame p95 at the end, middle, start 0.044 /
+  0.085 / 0.045 ms with 1,000 cells and 0.045 / 0.085 / 0.045 ms with 10,000 (flat);
+  `Document::cell` 6.35 µs at 10,000 cells, the index 0.02 µs; the snapshot 28 pages, 1.7 MB,
+  56 ms; a viewport's first fetch p95 0.490 ms for the newest run and 0.388 ms 9,980 runs back
+  (again: 0.342 and 0.244 ms).
+* Twenty floods of 250 MB: 5,000 MB in 298 s (16.8 MB/s together, 8 vCPUs and twenty
+  pseudoconsoles); the daemon 10 → peak 133 MiB (growth 123 MiB, limit 166), 118–130 MiB from
+  37 s on; the session hosts 16–27 MiB each (most growth 2 MiB), 441–465 MiB in all while the
+  floods ran; chunk files never over 4,000 MB (3,952 MB after; each surface at most 284 MB;
+  7 of 20 runs lost their oldest lines); IPC 120.3, 126.9, 129.7, 130.0 KB/s per quarter (no
+  growth); every line arrived. The window stand-in's fetches during the floods: p50 348 ms,
+  p95 472 ms (the daemon's one thread, as on Linux). After the floods, 64 lines at a flood's
+  first kept line p95 0.367 ms.
+
 ### M-08 at the final code commit (6219e46f)
 
 `cargo xtask bench --os <os> --metric M-08 --save-baseline` (exclusive reference builders,
@@ -282,9 +300,8 @@ The frame never shapes history: rows are shaped once, by content, and only the v
 |---|---|---|---|
 | A click on another notebook during a flood | The keyboard stays in the flooding notebook (KNOWN in H: Linux both phases, Windows GPU) | `Root::receive` runs `after_change` → `sync_focus` on every daemon message; until a frame has run the focus-in listener that updates the workbench's focused pane, the pane holding GPUI's focus is not the workbench's, so the root moves the focus back | `crates/console-ui/src/root.rs` (multiple-windows agent): in `sync_focus`, adopt the pane that holds the focus (the user moved it) instead of moving it back; or update the workbench on mouse-down |
 | H on Linux: typing within twice its idle p95 | 2.50 and 2.83 × idle (p95 59.5 and 67.4 ms; 0 lost) | lavapipe: a frame takes 19 ms of the main thread (12 ms idle); the window redraws for every daemon message (`Root::receive` ends with `cx.notify()`), so it draws at the most the refresh allows (one frame per two ticks) and a key's echo waits for the frame in progress, a tick, and its own frame | `root.rs`: notify only when the root's own state changed (panes redraw themselves, streamed output at most every 33 ms); measure again; a GPU Linux desktop does not exist on the farm (`remote run --gpu` is Windows only) |
-| Client requests during twenty floods | A window's fetch waits p50 220 ms (0.2 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
+| Client requests during twenty floods | A window's fetch waits p50 220 ms on Linux, 348 ms on Windows (0.2–0.5 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
 | Linux GPU desktop (M-06 "real frame time", H "on a GPU Linux desktop") | Not run | The farm's GPU builders are Windows only | Farm (`xtask/src/remote`), not this package |
-| M-10, pruning, IPC volume on Windows | Not measured | `benchmarks/tests/scale.rs` on the Windows reference builder was lost to spot interruptions three times (`20261123-125908-5732`; `20261123-142856-2e27` twice), as were two Windows desktop runs; eu-north-1's Windows spot capacity failed seven times this day | Run it again (the command is in `bench.md`, "M3-17") |
 | H on the Windows desktop without a GPU | Not measured at this package's commits | W-D11's H was lost to a spot interruption; H passed on the Windows GPU builder | — |
 
 ## Proposed decision
@@ -309,6 +326,6 @@ budgets hold with twenty sessions of 250 MB. Decisions for the ADR:
    frame timer (feature `profile`); GPU frame times on Windows only, until the farm has a Linux
    GPU desktop.
 4. **The daemon's one thread is the limit under many sessions**, not memory: with twenty floods
-   a client's request waits about 220 ms. The follow-up package (host messages decoded off the
+   a client's request waits about 220 ms on Linux and 350 ms on Windows. The follow-up package (host messages decoded off the
    daemon's thread) should measure itself against `benchmarks/tests/scale.rs`'s fetch figure as
    well as M-08's live cell.
