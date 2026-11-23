@@ -239,6 +239,11 @@ impl Dialect {
                     .into(),
             ),
             ShellKind::Fish => Some("complete -c ck-cmd -f -a 'ck-alpha ck-beta'".into()),
+            // compsys's way; compinit has run (the user's, or the kernel's at the first
+            // request).
+            ShellKind::Zsh => Some(
+                "_ck_complete() { compadd ck-alpha ck-beta }; compdef _ck_complete ck-cmd".into(),
+            ),
             _ => None,
         }
     }
