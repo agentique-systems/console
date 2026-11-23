@@ -82,7 +82,8 @@ first 32 MiB the pseudoterminal gave, one thread: the emulator alone, then with 
 their wire form, then with their encoding, then with the engine's marker scanning and framing
 into messages, and the real engine (`console_session::Engine` with a daemon `Link` in memory)
 beside the daemon's decoding of its frames; the host stage's CPU time and, for a `console-host`
-built with its feature `profile`, its timing counters (reader, loop, writer), also those of
+built with its feature `profile`, its timing counters (reader, loop with its longest turn,
+writer), also those of
 the end-to-end flood's session host; the daemon's CPU time during the flood; the store's work through the daemon's store thread with its flush
 thread and the daemon's flush policy, the host instant within its credit window; the idle steps
 that build the search index after the 256 KB stage, p50/p99/slowest of the indexing steps and
@@ -453,7 +454,8 @@ kernel 7.0.0-1018-aws, Neoverse-V1, 4 KiB pages; 256 MB of the flood's 80-byte l
 
 1. **The reader drains the terminal into a queue the loop empties** (`console_host::output`).
    The reader appends what each read returns to a queue of at most 1 MiB
-   (`OUTPUT_QUEUE_BYTES`; 128 KiB until step 5), and the loop takes every byte that waits at once. The reader never
+   (`OUTPUT_QUEUE_BYTES`; 128 KiB until step 5), and the loop takes every byte that waits at once
+   (and, since step 6, hands them to the engine 64 KiB per turn). The reader never
    waits for the loop while the queue has room, consecutive reads reach the engine as one piece
    (so the engine frames full messages from them), and bytes that arrive while the loop waits
    wake it at once (no delay for interactive output). It replaces a channel of two 64 KiB
@@ -502,9 +504,8 @@ flood):
   file's publish run on the store thread).
 * **The live cell.** Its p95 during the flood is 20–50 times below M-08's bound (M-03 × 2, 40
   ms, less a frame: 23.3 ms) on both. Within twice its idle p95: Windows 1.94 and 2.54 times,
-  Linux 8 times (it was 10 at day 0, 26 before step 3; 10–11 with step 5, whose flood runs at
-  the terminal's full rate and keeps the daemon's thread busier: 1.25–1.69 ms against 0.60–0.74
-  ms at 128 KiB). On Linux the idle p95 is 0.13 ms, so
+  Linux 8 times (it was 10 at day 0, 26 before step 3; 10–11 with step 5: 1.25–1.69 ms against
+  0.60–0.74 ms at 128 KiB, until step 6, below). On Linux the idle p95 is 0.13 ms, so
   twice is 0.26 ms, and the daemon's one thread decodes, converts, and plans 50 MB/s of flood
   meanwhile: each of the keystroke's two passes through the daemon can wait for one flood
   message (step 3), and its p50 doubles (0.11 → 0.24 ms).
@@ -539,6 +540,90 @@ builders and 79.8, 81.5, 78.2 on the second's, 7 % slower, about what Windows en
   the brief's "within twice its idle p95" (see above).
 * **Baselines:** none committed. M-08 runs alone, and committed baselines must all come from one
   commit (`compare_cli`); the candidates are in each run's `criterion/console-baseline`.
+
+**The review round** (546609f; the confirming runs above, at 56a7044, are superseded by those
+below).
+
+6. **At most 64 KiB of output per turn of the loop** (`FEED_BYTES` in `console_host`). The loop
+   took up to 1 MiB from the queue and handed all of it to the engine in one turn, so a turn
+   could hold Ctrl-C, input, the daemon's credit and acknowledgements, and a due screen update
+   behind a megabyte of output. Each turn now hands the engine at most one of the reader's
+   largest reads; the rest waits for the next turn, which a `yield_now` branch of the loop's
+   `select!` starts after any other branch that is ready. The host's raw read-ahead stays
+   bounded: 1 MiB in the queue, 1 MiB in the piece the loop took, of which 64 KiB is scanned
+   into the engine (the crate documentation of `console_host`, "Output read ahead").
+
+The `profile` counters give the longest turn, from what woke the loop to its next wait, and the
+longest turn that fed output (MB/s; live cell p95 idle / during the flood):
+
+| Run (commit) | End to end (quarters) | Live cell | Longest feeding turn | Longest turn |
+|---|---|---|---:|---:|
+| Linux 20261123-053437-7308 (4b6faae) | 51.2 (51.9, 52.1, 51.4, 49.5) | 0.13 / 0.56 ms (4.2 ×) | | 2.52 ms (host stage 2.44) |
+| Windows 20261123-053915-1d10 (4b6faae) | 57.7 (55.8, 58.2, 59.1, 57.8) | 0.51 / 0.90 ms (1.8 ×) | | 13.73 ms (host stage 41.85) |
+| Windows 20261123-055431-ccd8 (546609f) | 58.9 (60.3, 59.2, 56.7, 59.5) | 0.43 / 0.85 ms (2.0 ×) | 7.63 ms (host stage 3.05) | 13.88 ms (host stage 39.49) |
+
+(At 4b6faae the counter covered every turn, and took a turn's wake with the turn before.)
+
+* **The turn time.** A turn that feeds hands the engine at most 64 KiB: about 1 ms at the
+  engine's 60–70 MB/s. In the Windows flood the loop fed for 14.3 s over 20,916 turns (0.68 ms
+  a turn), and its longest feeding turn took 7.6 ms (3.1 ms in the host stage); on Linux no
+  turn of any kind took more than 2.5 ms. The longest Windows turns, 13.9 ms in the flood and
+  39.5 ms in the host stage, fed no output; the counter covers every turn, the kernel's start
+  included, and does not say which they were. 64 KiB costs no throughput (below), so no larger
+  part is needed.
+* **The Linux live cell.** Step 5 doubled its flood p95 (0.60–0.74 ms at 128 KiB, 1.25–1.69 ms
+  at 56a7044): the loop took a megabyte at a time, and the flood's messages grew (7.3 KiB on
+  average in run 20261123-025559-36a1). With step 6 they are 4.8 KiB, a keystroke waits behind
+  one of them on the daemon's thread (step 3), and the flood p95 is 0.58–0.71 ms in the confirming runs below (0.56 ms in the dev run): lower than at 128
+  KiB, still 4.6–5.5 times the idle p95.
+
+**M-04 through a session host, before and after** (`cargo xtask bench --os <os> --metric
+M-04.host`; exclusive reference builders; before = b3314bb, the branch's base on main; after =
+546609f; p50 / p95 µs):
+
+| OS | Metric | Before | After | p95 change |
+|---|---|---|---|---:|
+| linux-arm64 | `M-04.host.console_share` | 51.4 / 67.5 | 57.3 / 71.6 | +6 % |
+| linux-arm64 | `M-04.host.input_to_pty_written` | 24.4 / 31.6 | 28.5 / 36.5 | +15 % |
+| linux-arm64 | `M-04.host.pty_read_to_screen` | 26.8 / 37.4 | 26.5 / 37.6 | +1 % |
+| windows | `M-04.host.console_share` | 109.0 / 139.6 | 161.4 / 234.5 | +68 % |
+| windows | `M-04.host.input_to_pty_written` | 49.7 / 70.8 | 94.6 / 131.8 | +86 % |
+| windows | `M-04.host.pty_read_to_screen` | 52.5 / 74.0 | 84.8 / 110.5 | +49 % |
+
+Runs 20261123-061016-9988 and -063017-6954 (Linux; the gate called both incomparable with the
+committed baselines, taken on kernel 7.0.0-1017-aws, the builders now run 1018),
+-061401-99dc and -063416-1a78 (Windows; both pass the gate against the committed baselines,
+290.9 / 157.4 / 125.0 µs).
+
+* **What it costs.** Step 4 puts the daemon connection's reader and writer on the runtime's
+  worker thread and the loop on the main thread, so a keystroke crosses one more thread on its
+  way in and its echo one more on its way out. On Linux that costs about 4 µs (the input hop's
+  p50); on the Windows builder 30–60 µs a hop, and Console's share of a keystroke grows by 95
+  µs at p95, to 0.23 ms.
+* **Why it stays.** 0.23 ms is a quarter of M-04's budget (p95 ≤ 1 ms), the 95 µs half a
+  percent of M-03's 20 ms, and the Windows M-08 target needs the I/O thread: before step 4
+  the host waited for credit 28 % of the flood (48 MB/s). A way to have both, for later: run the loop as a task of the runtime,
+  so that the worker that reads a frame also runs the loop it wakes.
+
+**The confirming runs at 546609f** (as above: the shipped build, exclusive reference builders,
+scratch volume; MB/s):
+
+| OS, builder | Run | End to end (quarters) | pty | host | store thread | live cell p95 idle / flood |
+|---|---|---|---:|---:|---:|---|
+| Windows c7i.2xlarge | 20261123-064809-f17f | 63.9 (64.6, 65.7, 63.1, 62.4) | 170.8 | 72.8 | 81.0 | 0.25 / 0.71 ms (2.8 ×) |
+| Windows c7i.2xlarge | 20261123-070156-2f6b | 59.0 (57.2, 57.8, 60.0, 61.2) | 165.0 | 68.0 | 78.6 | 0.46 / 0.82 ms (1.8 ×) |
+| Windows c7i.2xlarge | 20261123-071532-05fd | 62.9 (61.7, 63.8, 63.7, 62.3) | 170.2 | 70.2 | 78.7 | 0.27 / 0.67 ms (2.5 ×) |
+| Linux c7g.4xlarge | 20261123-073113-205b | 50.5 (50.5, 50.9, 50.2, 50.2) | 50.2 | 47.7 | 99.5 | 0.13 / 0.65 ms (4.8 ×) |
+| Linux c7g.4xlarge | 20261123-074016-d175 | 54.9 (55.1, 56.4, 55.5, 52.8) | 56.3 | 52.7 | 101.3 | 0.13 / 0.58 ms (4.6 ×) |
+| Linux c7g.4xlarge | 20261123-074633-df02 | 52.5 (51.4, 53.3, 53.9, 51.6) | 49.0 | 49.5 | 97.7 | 0.13 / 0.71 ms (5.5 ×) |
+
+**Medians at 546609f: Windows 62.9 MB/s (target 55), Linux 52.5 MB/s (target 50).**
+Windows end to end follows the host stage (68–73 MB/s). Linux end to end is 0.98–1.07 of
+the pseudoterminal stage on the same builder (49–56 MB/s, the kernel CPU-bound in the system).
+The live cell's flood p95 is 0.67–0.82 ms on Windows (1.8–2.8 times idle) and 0.58–0.71 ms on
+Linux (4.6–5.5 times): M-08's bound (23.3 ms) met 30 times over, "within twice its idle p95"
+not, which is left to the follow-up that takes host messages' decoding off the daemon's one
+thread.
 
 ## Noise and gating
 
