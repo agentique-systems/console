@@ -397,7 +397,9 @@ fn runs_cargo_bench(args: &Args) -> bool {
 /// Runs `cargo xtask bench`.
 pub fn run(args: Args) -> anyhow::Result<()> {
     args.check()?;
-    let root = crate::hygiene::workspace_root();
+    // The checkout this command runs in, as for `remote run`: a copy of this binary run from a
+    // worktree measures that worktree's `HEAD`, not the checkout it was built from.
+    let root = crate::remote::checkout_root().unwrap_or_else(crate::hygiene::workspace_root);
     let os = args.os();
     let run_id = new_run_id();
     let exe = std::env::current_exe().context("the path of this program")?;
