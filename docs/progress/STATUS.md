@@ -90,17 +90,24 @@ or a second restart during a restart stopped the daemon) and M2-13's Git Bash fi
 building. The PC ran short of memory (the human was using it): at most two local watchers, no
 local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
-## Trial build (current): 6 (2026-11-23)
+## Trial build (current): 7 (2026-11-23)
 
-`%LOCALAPPDATA%\console-dev\try\20261122-224656-f94a\` (main b3314bb, release build on its own
-builder, 6 files verified; start and stop lines in its README.txt). New since trial 5: a cell's
-actions "Run again" and "Edit and run"; the run history of a cell, an earlier run with its full
-output one click away, two runs compared side by side and as a text diff; Markdown note cells
-(rendered, no raw HTML or remote images; links open only on a click); cells edited, inserted and
-moved by keyboard and palette; the daemon behind it serves pins, bookmarks, run batches, runbook
-import and workspace settings (their window parts come with later trials). `console show` is in
-`console.exe` (outside Console it prints the text form); its tables and images appear in the
-window from trial 7. Trial 5: `try\20261121-224935-0d66`.
+`%LOCALAPPDATA%\console-dev\try\20261123-080001-b7b3\` (main ed51216b, release build on its own builder, 7 files
+verified; start and stop lines in its README.txt). Start it with `console.exe` (it opens
+`console-gui.exe`, the window). New since trial 6:
+- **Rich output:** in the PowerShell notebook, `Set-Content some.csv "a,b`n1,2`n3,1"`, then
+  `& '<folder>\console.exe' show some.csv`: a table appears under that cell; click a column
+  name to sort, Ctrl+C copies it. `console show` also takes images and Markdown. A finished
+  run whose whole output is CSV, JSON or Markdown offers "View as table" / "View as Markdown".
+- **Runbooks:** write `deploy.md` with a heading and three ```` ```pwsh ```` blocks
+  (`Write-Output first-step`, `cmd /c exit 3`, `Write-Output never-runs`); Ctrl+Shift+P →
+  *Open runbook…* → the file → PowerShell 7: three imported cells, nothing run. Alt+Shift+R
+  lists the three commands (every character shown); Enter runs them and it stops at the
+  failure ("Run all stopped at command 2 of 3").
+- **Pins and bookmarks** on runs (cell header, Alt+Shift+P / K, *Show bookmarks*), the
+  workspace clipboard setting (palette), export as runbook.
+- **The command line:** `console daemon status`, `console ls`, `console runbook open|export`.
+Trial 6: `try\20261122-224656-f94a`.
 
 ## M1 planned (2026-11-19)
 
