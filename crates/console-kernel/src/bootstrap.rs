@@ -846,8 +846,9 @@ mod tests {
         // Every adopted kernel is planned the same either way.
         for program in ["/bin/bash", "/usr/bin/zsh", "/usr/bin/pwsh"] {
             assert_eq!(
-                plan_for(&spec(program, &[]), &base, false),
-                plan_by(plan_with_unadopted_kernels, &spec(program, &[]), &base, false),
+                plan_for(&spec(program, &[]), &base, false).expect("plan"),
+                plan_by(plan_with_unadopted_kernels, &spec(program, &[]), &base, false)
+                    .expect("plan"),
                 "{program}"
             );
         }

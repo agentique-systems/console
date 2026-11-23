@@ -162,7 +162,7 @@ if [[ -n $__ck_hello_token ]]; then
         complete)
           # Its standard error: LOCAL_LOOPS's warning when an interrupt's `break` is cancelled.
           __ck_complete "${f[2]-0}" "${f[3]-=}" "${f[4]-=}" 2>/dev/null
-          if [[ -n $__ck_interrupted ]]; then
+          if [[ -n ${__ck_interrupted-} ]]; then
             # Abandoned: `ready` again, without an answer.
             __ck_interrupted=
             __ck_enc "$PWD"
