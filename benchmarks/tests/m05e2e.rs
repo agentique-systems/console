@@ -46,6 +46,10 @@ const WARMUP: usize = 10;
 const SAMPLES: usize = 40;
 const REPEATS: usize = 3;
 
+/// How long the samples of one shell may take in all before the scenario stops and shows the
+/// host's log: the runner ends a scenario at 120 s, without a word.
+const SAMPLES_LIMIT: Duration = Duration::from_secs(95);
+
 /// A shell: the metric, its profile, its name, the command that prints one word, and the level
 /// its profile runs it at.
 struct Shell {
@@ -147,6 +151,7 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
     let mut harness = DaemonHarness::without_daemon("m05e2e").map_err(|e| format!("{e:#}"))?;
     let hosts = HostsGuard::new(&harness);
     let outcome = (|| -> anyhow::Result<Vec<Summary>> {
+        let scenario_began = Instant::now();
         let seeded = seed(&harness, launch)?;
         let client = harness.restart()?;
         let info = start_kernel(&client, seeded.surface)?;
@@ -162,6 +167,12 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             anyhow::bail!("the kernel did not become idle; its host's log ends:\n{tail}");
         }
         follower.subscribe(seeded.document)?;
+        let host_tail = || {
+            let log = host_log(&harness, info.id);
+            log.chars().skip(log.chars().count().saturating_sub(4000)).collect::<String>()
+        };
+        let ready_after = scenario_began.elapsed();
+        let mut taken = 0_usize;
         let mut one = |timed: bool| -> anyhow::Result<f64> {
             let began = Instant::now();
             let run = follower.client().submit_command(seeded.document, shell.command)?.id;
@@ -171,6 +182,16 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
             let mut elapsed = began.elapsed();
             follower.finished(run, STEP)?;
             ensure!(idle(&follower, info.id), "the kernel did not return to idle");
+            taken += 1;
+            if scenario_began.elapsed() > SAMPLES_LIMIT {
+                anyhow::bail!(
+                    "idle after {ready_after:?}, then {taken} samples, {:?} in all, the last {:?} \
+                     (started after {elapsed:?}); the host's log ends:\n{}",
+                    scenario_began.elapsed(),
+                    began.elapsed(),
+                    host_tail()
+                );
+            }
             // A PowerShell kernel says "ready" 100 ms after a run ended (late Ctrl-C, kernel.ps1
             // `SettleMs`): a command submitted sooner waits for the rest. M-05 is for an idle
             // kernel, so the next sample starts after that.

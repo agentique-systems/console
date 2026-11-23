@@ -515,7 +515,22 @@ the delta back.
 
 ## M-05 end to end (Linux, c7g.4xlarge, optimised build)
 
-LINUX_E2E_PLACEHOLDER
+Measured on the reference builder (M3-05, run RUN_ID at COMMIT, `remote run --exclusive
+--instance-type c7g.4xlarge --direct-nextest ... -E 'binary(m05e2e)'`, the command `xtask bench
+--os linux-arm64` now runs as its second command), with `--save-baseline quiet` so that the
+driver stores instead of judging. **No baseline is committed**: as for Windows, the e2e baselines
+must come from the same commit as the others, from one `cargo xtask bench --os linux-arm64
+--save-baseline`. The shells are the image's: bash 5.2.21, zsh 5.9, fish 3.7.0 (Prompt level,
+`prompt.fish`), PowerShell 7.6.9; each started from its detected profile (`first_run::profile_of`)
+with the image user's own (empty) configuration.
+
+LINUX_E2E_TABLE
+
+Machine: Ubuntu 24.04, Graviton3 (c7g.4xlarge), 16 vCPUs, 32 GiB; the `bench` profile. The
+kernel-level `M-05.bash` (above, about 1.7 ms) is the part inside the shell; fish at Prompt level
+has no kernel channel: its run starts when the host has typed the text at a prompt that has been
+quiet for 150 ms (`engine_prompt::PROMPT_QUIET`), which the sample's wait for an idle kernel and
+250 ms more covers.
 
 ## M-02 and M-03 on an EC2 desktop (indicative)
 
