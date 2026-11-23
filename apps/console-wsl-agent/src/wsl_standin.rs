@@ -200,8 +200,10 @@ fn after_spawn(mode: Option<&str>, out: &mut impl Write) -> io::Result<()> {
     let crop = |conn: u32, data: &[u8]| ToHost::CropData { conn, data: data.to_vec() };
     match mode {
         Some("flood") => {
+            // All the window the banner before it left, never more: an agent that sent beyond
+            // its window would break A-1 (and the session would end for that instead).
             let chunk = vec![b'f'; 16 * 1024];
-            for _ in 0..(PTY_OUTPUT_WINDOW as usize / chunk.len()) {
+            for _ in 0..(PTY_OUTPUT_WINDOW as usize / chunk.len() - 1) {
                 send(out, &ToHost::PtyOutput(chunk.clone()))?;
             }
             log("flooded");
