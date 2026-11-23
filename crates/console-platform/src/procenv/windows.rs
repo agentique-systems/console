@@ -16,8 +16,7 @@ use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegQueryValueExW,
+    REG_VALUE_TYPE, RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -602,7 +601,9 @@ mod tests {
     /// Creates (or opens) `path` under HKCU for writing values; the handle is closed by the
     /// returned `Key`.
     fn create_scratch(path: &str) -> Key {
-        use windows::Win32::System::Registry::{KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, RegCreateKeyExW};
+        use windows::Win32::System::Registry::{
+            KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, RegCreateKeyExW,
+        };
         let path = nul_terminated(path);
         let mut handle = HKEY::default();
         // SAFETY: `path` is NUL-terminated and outlives the call; `handle` is a valid
