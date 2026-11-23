@@ -532,6 +532,7 @@ function ColsOf([string] $line) {
 # Types into window $w's live cell (a click on its live screen gives it the keyboard first).
 function TypeInto($w, [string] $text, [switch] $Enter) {
   $script:win = $w
+  Front
   $screen = LiveScreens | Select-Object -First 1
   if ($screen -and -not $script:typedInto.Contains([string]$w.Current.NativeWindowHandle)) {
     ClickCenter $screen
@@ -768,6 +769,11 @@ if ($Scenario -eq 'J') {
 if ($Scenario -eq 'I') {
   ScenarioI
   [void](CloseConsole)
+  Finish 0
+}
+if ($Scenario -eq 'K') {
+  ScenarioK
+  [void](QuitConsole)
   Finish 0
 }
 
