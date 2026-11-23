@@ -73,6 +73,7 @@ fn plain(hello: &Hello, program: &str, args: &[&str]) -> Spawn {
         channel: false,
         user: None,
         crop_token: None,
+        cli: None,
     }
 }
 
@@ -385,6 +386,7 @@ fn full_spawn(hello: &Hello, program: &str, home: &Path) -> Result<Spawn> {
         channel: true,
         user: None,
         crop_token: None,
+        cli: None,
     })
 }
 
@@ -476,6 +478,7 @@ fn crop_connections_are_relayed_after_the_session_token() -> Result<()> {
     let token = b"0123456789abcdef0123456789abcdef".to_vec();
     let spawn = Spawn {
         crop_token: Some(token.clone()),
+        cli: None,
         ..plain(agent.hello(), "/bin/sh", &["-c", "sleep 30"])
     };
     let session = agent.spawn(spawn, TIMEOUT)?;

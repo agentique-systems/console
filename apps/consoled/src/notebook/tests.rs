@@ -926,10 +926,11 @@ fn the_first_run_creates_a_workspace_and_starts_the_default_profile() {
     assert!(notebook.needs_first_run());
     let plan = notebook.first_run(&detection, at(1));
     assert!(!notebook.needs_first_run());
-    assert_eq!(notebook.profiles().count(), 2, "WSL profiles wait for their own support");
+    assert_eq!(notebook.profiles().count(), 3, "a WSL2 distribution is a profile (spec §6.10)");
     let levels: Vec<_> = notebook.profiles().map(|p| (p.name.clone(), p.launch.level)).collect();
     assert!(levels.contains(&("host:pwsh".into(), KernelLevel::Full)));
     assert!(levels.contains(&("host:sh".into(), KernelLevel::Raw)));
+    assert!(levels.contains(&("wsl:Ubuntu".into(), KernelLevel::Full)), "{levels:?}");
     let workspace = notebook.workspaces().next().unwrap().clone();
     let views = notebook.views_of(workspace.id);
     assert_eq!(views.len(), 1);
@@ -1756,6 +1757,55 @@ fn a_waiting_session_refuses_interrupts_and_ends_from_what_it_is_when_found_lost
         })
         .expect("the record is written");
     assert_eq!(written.info.state, KernelState::Lost(LostReason::SystemRestart));
+}
+
+/// Spec §6.10, §6.8, Scenario P (host 1.3): a WSL2 kernel's hello says how it runs, which the
+/// session keeps for clients; a lost VM makes the session `Lost(WslStopped)` with its run
+/// interrupted and the "Session ended — WSL stopped" notice; a restart is offered as for any
+/// final session.
+#[test]
+fn a_wsl_kernel_says_how_it_runs_and_a_stopped_vm_loses_it() {
+    use console_domain::kernel::{WslFallbackReason, WslIdentity, WslKernel};
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let profile = notebook.surfaces[&surface].profile;
+    let launch = &mut notebook.profiles.get_mut(&profile).unwrap().launch;
+    launch.env = ExecEnv::Wsl { distro: "Ubuntu".into() };
+    launch.program = String::new();
+    let kernel = started(&mut notebook, surface);
+    let identity = WslIdentity { user: "runner".into(), shell: "/bin/bash".into() };
+    let wsl = WslKernel { identity: Some(identity), fallback: None };
+    let cwd = Some(console_domain::env::EnvPath::Wsl {
+        distro: "Ubuntu".into(),
+        path: "/home/runner".into(),
+    });
+    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd, wsl: Some(wsl.clone()) };
+    notebook.host_event(kernel, 1, hello, 0, at(4));
+    assert_eq!(notebook.live(kernel).session().info().wsl, Some(wsl));
+    let (run, _) = submit(&mut notebook, document, "sleep 100");
+    let started =
+        HostEvent::RunStarted { run, at: Timestamp(5), cwd: None, type_ahead_discarded: 0 };
+    notebook.host_event(kernel, 2, started, 0, at(5));
+    let lost = HostEvent::KernelLost { reason: LostReason::WslStopped, at: Timestamp(6) };
+    notebook.host_event(kernel, 3, lost, 0, at(6));
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Lost(LostReason::WslStopped));
+    let doc = notebook.document(document).unwrap();
+    assert_eq!(doc.run(run).unwrap().status, RunStatus::Interrupted);
+    assert!(doc.cells().iter().any(|cell| matches!(
+        cell.kind,
+        CellKind::System(SystemNotice::SessionEnded { reason: LostReason::WslStopped, .. })
+    )));
+    // A new kernel session of the surface; it learns again how it runs: here in fallback mode.
+    let (info, plan) = notebook.restart_kernel(surface, size(), at(7)).unwrap();
+    let new = info.id;
+    assert!(effects(&plan).iter().any(|e| matches!(e, Effect::StartHost(id) if *id == new)));
+    assert_eq!(info.wsl, None);
+    notebook.host_connected(new, &fresh(new), HOST, at(8));
+    let fallback = WslKernel { identity: None, fallback: Some(WslFallbackReason::NotShipped) };
+    let hello = HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None, wsl: Some(fallback) };
+    notebook.host_event(new, 1, hello, 0, at(9));
+    let info = notebook.live(new).session().info();
+    assert_eq!(info.level, KernelLevel::Raw);
+    assert_eq!(info.wsl.and_then(|wsl| wsl.fallback), Some(WslFallbackReason::NotShipped));
 }
 
 /// Client protocol 2.3 in the notebook.

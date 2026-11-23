@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use console_domain::ids::KernelSessionId;
 use console_platform::ipc::IpcError;
-use console_protocol::host::{HostCommand, HostEvent};
+use console_protocol::host::HostCommand;
 use tokio::time::{Instant, timeout_at};
 
 use super::connection::{ConnectionError, connect_when_listening};
@@ -106,7 +106,7 @@ async fn release_within(
             Ok(Ok(Some(FromHost::Event { seq, event, credit }))) => {
                 // Credit returns at once; the host keeps every message until it is acknowledged.
                 conn.consumed(credit).await?;
-                if matches!(event, HostEvent::KernelExited { .. } | HostEvent::SpawnFailed(_)) {
+                if event.ends_session() {
                     conn.ack(seq).await?;
                 }
             }
@@ -142,7 +142,7 @@ mod tests {
     use console_protocol::common::handshake::{ClientKind, hello};
     use console_protocol::host::pb::daemon_message::Body as DaemonBody;
     use console_protocol::host::pb::host_message::Body as HostBody;
-    use console_protocol::host::{HOST_SUPPORTED, HostStatus, OutputStream, pb};
+    use console_protocol::host::{HOST_SUPPORTED, HostEvent, HostStatus, OutputStream, pb};
     use tokio::io::{ReadHalf, WriteHalf};
 
     use super::*;

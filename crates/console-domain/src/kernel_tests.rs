@@ -345,6 +345,13 @@ fn launch_specs_are_validated() {
     assert_eq!(spec.validate(), Ok(()));
     spec.program.clear();
     assert!(spec.validate().is_err());
+    let wsl = LaunchSpec {
+        env: ExecEnv::Wsl { distro: "Ubuntu".into() },
+        program: String::new(),
+        cwd: None,
+        ..launch(KernelLevel::Full)
+    };
+    assert_eq!(wsl.validate(), Ok(()), "the distribution user's default shell (spec §6.10)");
     let mut spec = launch(KernelLevel::Full);
     spec.args.push("a\0b".into());
     assert!(spec.validate().is_err());
@@ -619,4 +626,46 @@ fn restore_refuses_parts_that_disagree() {
     inconsistent(KernelSession::restore(fell_back.clone(), 0, false, []));
     fell_back.fallback_run = Some(fallback);
     assert!(KernelSession::restore(fell_back, 0, false, []).is_ok());
+}
+
+#[test]
+fn a_wsl_kernel_records_how_it_runs_and_keeps_it_across_a_restore() {
+    // Spec §6.10: the surface shows the fallback mode; the user and shell come from the
+    // distribution (untrusted, §12.1).
+    let wsl_launch = LaunchSpec {
+        env: ExecEnv::Wsl { distro: "Ubuntu".into() },
+        program: String::new(),
+        args: Vec::new(),
+        cwd: None,
+        env_overrides: Vec::new(),
+        level: KernelLevel::Full,
+    };
+    let mut k =
+        KernelSession::new(KernelSessionId::new(), SurfaceId::new(), wsl_launch, size()).unwrap();
+    assert_eq!(k.wsl(), None);
+    let fallback = WslKernel { identity: None, fallback: Some(WslFallbackReason::RootUser) };
+    k.set_wsl(fallback.clone()).unwrap();
+    assert_eq!(k.info().wsl, Some(fallback.clone()));
+    let restored = KernelSession::restore(k.info(), 0, false, []).unwrap();
+    assert_eq!(restored.wsl(), Some(&fallback));
+    // An identity out of bounds is dropped.
+    let odd = WslIdentity { user: "a\nb".into(), shell: "/bin/bash".into() };
+    assert!(!odd.is_valid());
+    k.set_wsl(WslKernel { identity: Some(odd), fallback: None }).unwrap();
+    assert_eq!(k.wsl(), Some(&WslKernel { identity: None, fallback: None }));
+    assert!(WslIdentity { user: "dev".into(), shell: "/usr/bin/zsh".into() }.is_valid());
+    assert!(!WslIdentity { user: "dev".into(), shell: "zsh".into() }.is_valid());
+    // A restart is a new session: it learns again how it runs.
+    let mut ended = k.clone();
+    ended.apply(KernelEvent::Lost(LostReason::WslStopped)).unwrap();
+    assert_eq!(ended.restart(KernelSessionId::new()).unwrap().wsl(), None);
+    // Never for a kernel on the host, set or restored.
+    let mut host = session(KernelLevel::Full);
+    assert!(host.set_wsl(fallback.clone()).is_err());
+    let mut foreign = host.info();
+    foreign.wsl = Some(fallback);
+    assert!(matches!(
+        KernelSession::restore(foreign, 0, false, []),
+        Err(KernelError::Inconsistent(_))
+    ));
 }

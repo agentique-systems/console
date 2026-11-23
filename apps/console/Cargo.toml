@@ -8,7 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-clap.workspace = true
+# `--channel` defaults to `CONSOLE_CHANNEL`, which every kernel has (spec §6.8).
+clap = { workspace = true, features = ["env"] }
 console-protocol.workspace = true
 # The channel's per-user directories, the window's detached start, the build this program holds
 # in use (spec §6.8, §10.1).

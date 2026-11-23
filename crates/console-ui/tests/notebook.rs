@@ -127,6 +127,7 @@ impl Daemon {
             size: TerminalSize::new(40, 10).unwrap(),
             cwd: Some(EnvPath::Host(PathBuf::from("C:\\src"))),
             fallback_run: None,
+            wsl: None,
         };
         Self(Arc::new(Mutex::new(State {
             document: Document::new(document_id, surface_id),

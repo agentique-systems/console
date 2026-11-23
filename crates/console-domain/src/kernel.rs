@@ -64,7 +64,8 @@ impl KernelLevel {
 pub struct LaunchSpec {
     /// Execution environment the kernel runs in.
     pub env: ExecEnv,
-    /// Program to run, in the syntax of `env`.
+    /// Program to run, in the syntax of `env`. Empty only in a WSL2 distribution: the default
+    /// shell of the distribution's user, read from `/etc/passwd` inside it (spec §6.10).
     pub program: String,
     /// Arguments, not including the program name.
     pub args: Vec<String>,
@@ -77,13 +78,14 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
-    /// Checks the spec: a program is named, no string carries NUL, variable names are
-    /// non-empty and contain no `=`, the environment and `cwd` are valid ([`EnvPath::validate`])
-    /// and `cwd` is a path of the launch environment (spec §13.4: paths never cross
-    /// environments silently), and everything together is at most [`MAX_LAUNCH_BYTES`].
+    /// Checks the spec: a program is named (in a WSL2 distribution it may be left to the user's
+    /// default shell, spec §6.10), no string carries NUL, variable names are non-empty and
+    /// contain no `=`, the environment and `cwd` are valid ([`EnvPath::validate`]) and `cwd` is
+    /// a path of the launch environment (spec §13.4: paths never cross environments silently),
+    /// and everything together is at most [`MAX_LAUNCH_BYTES`].
     pub fn validate(&self) -> Result<(), KernelError> {
         let invalid = KernelError::InvalidLaunch;
-        if self.program.is_empty() {
+        if self.program.is_empty() && !matches!(self.env, ExecEnv::Wsl { .. }) {
             return Err(invalid("program is empty"));
         }
         let cwd_len = self.cwd.as_ref().map_or(0, |cwd| match cwd {
@@ -230,6 +232,70 @@ pub enum LostReason {
     SystemRestart,
     /// The daemon was lost without its hosts ("Session ended — engine stopped").
     EngineStopped,
+}
+
+/// Why a WSL2 kernel runs `wsl.exe` itself under ConPTY instead of through its agent: its
+/// fallback mode (spec §6.10 "Fallback", ADR-116), which the surface shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WslFallbackReason {
+    /// This build ships no agent for the machine's architecture.
+    NotShipped,
+    /// The distribution reported another architecture than the agent's.
+    ArchUnsupported,
+    /// The distribution's user is root, and the agent never runs as root.
+    RootUser,
+    /// The distribution could not run the agent's check.
+    CheckFailed,
+    /// The agent could not be installed in the distribution.
+    InstallFailed,
+    /// The agent's install directory in the distribution is not private.
+    InstallDirNotPrivate,
+    /// The installed agent can be written by another user, so it is never started.
+    AgentFileNotPrivate,
+    /// The installed agent does not match the agent this build ships.
+    ChecksumMismatch,
+    /// The verified agent did not start.
+    LaunchFailed,
+    /// A reason this build does not know (one a later build sends), or none given: the kernel
+    /// still runs in fallback mode. Never sent by this build.
+    Unknown,
+}
+
+/// Who a WSL2 kernel runs as: the distribution's user and that user's default shell from
+/// `/etc/passwd`, as the agent found them (spec §6.10). Text from the distribution, untrusted
+/// (spec §12.1): [`WslIdentity::is_valid`] says whether it is within bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WslIdentity {
+    /// The user: 1 to [`crate::limits::MAX_WSL_USER_BYTES`] bytes without control characters.
+    pub user: String,
+    /// The shell: an absolute POSIX path ([`EnvPath::validate`] rules).
+    pub shell: String,
+}
+
+impl WslIdentity {
+    /// True when the user is 1 to [`crate::limits::MAX_WSL_USER_BYTES`] bytes without control
+    /// characters and the shell is an absolute POSIX path without control characters, at most
+    /// [`crate::limits::MAX_PATH_BYTES`].
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let user_ok = !self.user.is_empty()
+            && self.user.len() <= crate::limits::MAX_WSL_USER_BYTES
+            && !has_control_chars(&self.user);
+        let shell = EnvPath::Wsl { distro: "d".into(), path: self.shell.clone() };
+        user_ok && shell.validate().is_ok()
+    }
+}
+
+/// How a WSL2 kernel runs, as its session host reported when the kernel became ready (spec
+/// §6.10; host protocol 1.3 `kernel_hello`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WslKernel {
+    /// Who the kernel runs as, through the agent; `None` in fallback mode, and when the report
+    /// was out of bounds.
+    pub identity: Option<WslIdentity>,
+    /// Fallback mode (`wsl.exe` under ConPTY) and why; `None`: the kernel runs through the
+    /// agent.
+    pub fallback: Option<WslFallbackReason>,
 }
 
 /// Lifecycle state of a kernel session (spec §6.6).
@@ -381,6 +447,8 @@ pub struct KernelSession {
     queue: VecDeque<RunId>,
     // The run a Full or Prompt kernel becomes if its integration does not come up.
     fallback_run: Option<RunId>,
+    // How a WSL2 kernel runs, once its host said (spec §6.10).
+    wsl: Option<WslKernel>,
 }
 
 /// What clients see of a kernel session (spec §7.3 "kernel session status").
@@ -405,6 +473,9 @@ pub struct KernelSessionInfo {
     /// when it did (spec §4.2; [`KernelSession::with_fallback_run`]). Part of the session's
     /// record, so a restarted daemon recognises the run.
     pub fallback_run: Option<RunId>,
+    /// How a WSL2 kernel runs: through its agent as a user, or in fallback mode and why (spec
+    /// §6.10). `None` for a kernel on the host, and for a WSL2 kernel until it is ready.
+    pub wsl: Option<WslKernel>,
 }
 
 impl KernelSession {
@@ -429,6 +500,7 @@ impl KernelSession {
             ready: false,
             queue: VecDeque::new(),
             fallback_run: None,
+            wsl: None,
         })
     }
 
@@ -490,7 +562,11 @@ impl KernelSession {
         queued: impl IntoIterator<Item = RunId>,
     ) -> Result<KernelSession, KernelError> {
         use KernelError::Inconsistent;
-        let KernelSessionInfo { id, surface, launch, level, state, size, cwd, fallback_run } = info;
+        let KernelSessionInfo { id, surface, launch, level, state, size, cwd, fallback_run, wsl } =
+            info;
+        if wsl.is_some() && !matches!(launch.env, ExecEnv::Wsl { .. }) {
+            return Err(Inconsistent("WSL2 facts for a kernel on the host"));
+        }
         let queue: VecDeque<RunId> = queued.into_iter().collect();
         // The level in effect decides: a kernel that fell back to Raw is a Raw kernel.
         let raw = level == KernelLevel::Raw;
@@ -563,6 +639,7 @@ impl KernelSession {
             ready,
             queue,
             fallback_run,
+            wsl,
         })
     }
 
@@ -650,7 +727,28 @@ impl KernelSession {
             size: self.size,
             cwd: self.cwd.clone(),
             fallback_run: self.fallback_run,
+            wsl: self.wsl.clone(),
         }
+    }
+
+    /// How a WSL2 kernel runs (spec §6.10), once its host said.
+    #[must_use]
+    pub fn wsl(&self) -> Option<&WslKernel> {
+        self.wsl.as_ref()
+    }
+
+    /// Records how a WSL2 kernel runs, as its host reported with the kernel's `Hello` (spec
+    /// §6.10: "the surface shows that it is in fallback mode"). An identity out of bounds is
+    /// dropped. Refused for a kernel on the host.
+    pub fn set_wsl(&mut self, mut wsl: WslKernel) -> Result<(), KernelError> {
+        if !matches!(self.launch.env, ExecEnv::Wsl { .. }) {
+            return Err(KernelError::InvalidLaunch("WSL2 facts for a kernel on the host"));
+        }
+        if wsl.identity.as_ref().is_some_and(|identity| !identity.is_valid()) {
+            wsl.identity = None;
+        }
+        self.wsl = Some(wsl);
+        Ok(())
     }
 
     /// Queues a run (spec §3.6 "further submissions queue"). A Full- or Prompt-level kernel

@@ -188,7 +188,7 @@ fn windows_block_leaves_out_what_the_format_cannot_carry() {
 // --- session_environment (required test 3) --------------------------------------------------
 
 const IDENTITY: SessionIdentity<'static> =
-    SessionIdentity { kernel_session_id: "0193-session", console_version: "0.1.0" };
+    SessionIdentity { kernel_session_id: "0193-session", console_version: "0.1.0", channel: "dev" };
 
 fn login(case: NameCase) -> EnvBlock {
     let mut block = EnvBlock::new(case);
@@ -226,6 +226,7 @@ fn session_environment_sets_the_five_identity_variables() {
         assert_eq!(env.get("TERM_PROGRAM"), Some(OsStr::new("Console")));
         assert_eq!(env.get("TERM_PROGRAM_VERSION"), Some(OsStr::new("0.1.0")));
         assert_eq!(env.get("CONSOLE_KERNEL_SESSION_ID"), Some(OsStr::new("0193-session")));
+        assert_eq!(env.get("CONSOLE_CHANNEL"), Some(OsStr::new("dev")), "the daemon's channel");
         assert_eq!(env.get("PATH"), Some(OsStr::new("/usr/bin")), "login variables are kept");
         assert_eq!(env.get("HOME"), Some(OsStr::new("/home/ada")));
         assert_eq!(env.case(), case);
@@ -239,6 +240,7 @@ fn session_environment_sets_identity_on_an_empty_login_environment() {
         pairs(&env),
         owned(&[
             ("COLORTERM", "truecolor"),
+            ("CONSOLE_CHANNEL", "dev"),
             ("CONSOLE_KERNEL_SESSION_ID", "0193-session"),
             ("TERM", "xterm-256color"),
             ("TERM_PROGRAM", "Console"),
@@ -641,6 +643,7 @@ proptest! {
             ("TERM_PROGRAM", "Console"),
             ("TERM_PROGRAM_VERSION", "0.1.0"),
             ("CONSOLE_KERNEL_SESSION_ID", "0193-session"),
+            ("CONSOLE_CHANNEL", "dev"),
         ] {
             prop_assert_eq!(env.get(name), Some(OsStr::new(last_override(name).unwrap_or(identity))));
         }

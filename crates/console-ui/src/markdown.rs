@@ -169,12 +169,15 @@ pub fn output_link_action(target: &str, local: bool) -> Result<LinkAction, &'sta
     }
 }
 
+/// What a refused file link says when it leads to another computer.
+const ANOTHER_COMPUTER: &str = "A file link to another computer does not open.";
+/// What a refused file link says when it names a shortcut.
+const SHORTCUT: &str = "A file link to a shortcut does not open.";
+
 /// Why a `file:` target does not open, if it does not: a host but `localhost`, a path that
-/// starts with two separators (a UNC path), a drive that `network` says is another computer's,
-/// or a shortcut (`.lnk`, `.url`); written plainly or percent-encoded.
+/// starts with two separators (a UNC path), or what [`local_file_refusal`] refuses; written
+/// plainly or percent-encoded.
 fn file_refusal(target: &str, network: impl Fn(char) -> bool) -> Option<&'static str> {
-    const ANOTHER_COMPUTER: &str = "A file link to another computer does not open.";
-    const SHORTCUT: &str = "A file link to a shortcut does not open.";
     let rest = &target[target.find(':').map_or(0, |at| at + 1)..];
     let path = match rest.strip_prefix("//") {
         Some(after) => {
@@ -192,6 +195,16 @@ fn file_refusal(target: &str, network: impl Fn(char) -> bool) -> Option<&'static
     if path.starts_with(['/', '\\']) {
         return Some(ANOTHER_COMPUTER);
     }
+    local_file_refusal(path, network)
+}
+
+/// Why a click on a link does not open the file at `path` on this machine, a path already
+/// decoded (`C:\x`, `C:/x`, or a WSL2 distribution's `\\wsl.localhost\<distro>\x` that the
+/// session host resolved): a drive that `network` says is another computer's, or a shortcut
+/// (`.lnk`, `.url`), which may lead anywhere (spec §12.2 "file (local kernels)"). The one rule
+/// for every file link Console opens (with [`network_drive`] for this machine's drives).
+#[must_use]
+pub fn local_file_refusal(path: &str, network: impl Fn(char) -> bool) -> Option<&'static str> {
     let mut chars = path.chars();
     if let (Some(drive), Some(':' | '|')) = (chars.next(), chars.next())
         && drive.is_ascii_alphabetic()
@@ -243,7 +256,7 @@ fn percent_decoded(text: &str) -> String {
 
 /// Whether drive `letter` is a network drive, or a `subst` of a network path or of one.
 #[cfg(windows)]
-fn network_drive(letter: char) -> bool {
+pub(crate) fn network_drive(letter: char) -> bool {
     use windows::Win32::Storage::FileSystem::{GetDriveTypeW, QueryDosDeviceW};
     use windows::core::PCWSTR;
     /// `GetDriveTypeW`'s answer for a network drive (`Win32_System_WindowsProgramming`).
@@ -279,7 +292,7 @@ fn network_drive(letter: char) -> bool {
 
 /// Elsewhere a drive letter names no drive.
 #[cfg(not(windows))]
-fn network_drive(_letter: char) -> bool {
+pub(crate) fn network_drive(_letter: char) -> bool {
     false
 }
 

@@ -251,6 +251,7 @@ fn start_kernel(state: &mut State, surface: SurfaceId) -> KernelSessionInfo {
         size: TerminalSize::new(80, 24).unwrap(),
         cwd: None,
         fallback_run: None,
+        wsl: None,
     };
     if let Some(s) = state.workbench.surfaces.iter_mut().find(|s| s.id == surface) {
         s.kernel = Some(info.id);

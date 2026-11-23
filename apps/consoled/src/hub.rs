@@ -34,6 +34,7 @@ mod kernels;
 mod search;
 mod serving;
 mod workbench;
+mod wsl_paths;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -742,7 +743,10 @@ impl Hub {
             }
             Outcome::Planned(answer, mut plan) => {
                 if let Some(outlet) = self.clients.get(&conn).cloned() {
-                    plan.effect(Effect::Reply { outlet, frame: message(request_id, answer) });
+                    plan.effect(Effect::Reply {
+                        outlet,
+                        frame: Box::new(message(request_id, answer)),
+                    });
                 }
                 self.submit(plan, permit);
                 Next::Continue
@@ -962,7 +966,7 @@ impl Hub {
             match effect {
                 Effect::Reply { outlet, frame } => {
                     // A client that left gets nothing; its queue is closed.
-                    let _ = outlet.reply(frame);
+                    let _ = outlet.reply(*frame);
                 }
                 Effect::Host { kernel, request } => {
                     if matches!(request, HostRequest::Durable { .. })
@@ -1124,7 +1128,10 @@ impl Hub {
             }
         };
         if let Some(outlet) = self.clients.get(&detecting.conn).cloned() {
-            plan.effect(Effect::Reply { outlet, frame: message(detecting.request_id, answer) });
+            plan.effect(Effect::Reply {
+                outlet,
+                frame: Box::new(message(detecting.request_id, answer)),
+            });
         }
         self.submit(plan, permit);
         self.after_kernel_change();

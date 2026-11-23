@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use console_domain::ExecEnv;
 use console_platform::profiles::{
     DetectedProfile, Detection, HostOs, ProfileSource, RegHive, RegValue, ShellFamily, SystemView,
-    detect_with,
+    WslListing, detect_with,
 };
 use proptest::prelude::*;
 
@@ -49,6 +49,10 @@ struct Fake {
     remote_drives: BTreeSet<char>,
     /// Every path asked about (existence, directory listing, version), in order.
     probed: RefCell<Vec<String>>,
+    /// What `wsl.exe --list --verbose` gives; `None`: not run.
+    wsl_list: Option<WslListing>,
+    /// How often `wsl.exe --list --verbose` was run.
+    wsl_runs: RefCell<usize>,
     /// Every drive letter asked about, in order.
     drives_asked: RefCell<Vec<char>>,
 }
@@ -143,6 +147,12 @@ impl Fake {
         self.string(RegHive::CurrentUser, LXSS, "DefaultDistribution", guid)
     }
 
+    /// What `wsl.exe --list --verbose` gives on this machine.
+    fn listing(mut self, listing: WslListing) -> Self {
+        self.wsl_list = Some(listing);
+        self
+    }
+
     fn passwd(mut self, shell: &str) -> Self {
         self.passwd = Some(shell.to_owned());
         self
@@ -207,6 +217,11 @@ impl SystemView for Fake {
 
     fn passwd_shell(&self) -> Option<String> {
         self.passwd.clone()
+    }
+
+    fn wsl_list(&self) -> WslListing {
+        *self.wsl_runs.borrow_mut() += 1;
+        self.wsl_list.clone().unwrap_or(WslListing::NotRun)
     }
 
     fn etc_shells(&self) -> Option<String> {
@@ -1040,6 +1055,107 @@ fn malformed_wsl_registrations_warn_and_never_panic() {
     assert_eq!(detection.warnings.len(), 4, "{:?}", detection.warnings);
 }
 
+// --- Windows: WSL distributions from `wsl.exe --list --verbose` (spec §6.10 "Discovery") ----
+
+/// `text` as `wsl.exe` writes it to a pipe: UTF-16LE.
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Recorded on Windows Server 2025 with WSL 2.4: one distribution running, one stopped, one
+/// WSL1 distribution, a utility distribution.
+const LISTED: &str = "  NAME              STATE           VERSION\r\n\
+                      * Ubuntu            Running         2\r\n  \
+                      Alpine            Stopped         2\r\n  \
+                      OldOne            Stopped         1\r\n  \
+                      docker-desktop    Stopped         2\r\n";
+
+#[test]
+fn the_listing_of_wsl_exe_decides_which_distributions_are_profiles() {
+    // The registry still names Debian, which `wsl.exe` no longer lists: the listing wins.
+    let fake = Fake::windows()
+        .files(&[WINPS])
+        .distros(&[(GUID_A, "Ubuntu", 2), (GUID_B, "Debian", 2)])
+        .default_distro(GUID_B)
+        .listing(WslListing::Output(utf16(LISTED)));
+    let detection = windows(&fake);
+    assert_eq!(
+        ids(&detection),
+        ["host:powershell", "wsl:Ubuntu", "wsl:Alpine", "wsl:docker-desktop", "wsl:OldOne"]
+    );
+    no_warnings(&detection);
+    assert_eq!(*fake.wsl_runs.borrow(), 1);
+    let ubuntu = profile(&detection, "wsl:Ubuntu");
+    assert_eq!(ubuntu.name, "Ubuntu (WSL)");
+    assert_eq!(ubuntu.launch.env, ExecEnv::Wsl { distro: "Ubuntu".into() });
+    assert_eq!(ubuntu.note.as_deref(), Some("Default WSL distribution"));
+    assert!(!ubuntu.hidden && !profile(&detection, "wsl:Alpine").hidden);
+    assert!(profile(&detection, "wsl:OldOne").hidden, "WSL1 is not supported (spec §2.3)");
+    assert!(profile(&detection, "wsl:docker-desktop").hidden);
+
+    // UTF-8 (`WSL_UTF8=1`) reads the same.
+    let detection = windows(&fake.clone().listing(WslListing::Output(LISTED.as_bytes().into())));
+    assert_eq!(profile(&detection, "wsl:Ubuntu").note.as_deref(), Some("Default WSL distribution"));
+}
+
+#[test]
+fn a_stopped_vm_lists_its_distributions_as_stopped_profiles() {
+    let stopped = "  NAME      STATE           VERSION\r\n* Ubuntu    Stopped         2\r\n";
+    let fake = Fake::windows()
+        .files(&[WINPS])
+        .distros(&[(GUID_A, "Ubuntu", 2)])
+        .listing(WslListing::Output(utf16(stopped)));
+    let detection = windows(&fake);
+    assert_eq!(ids(&detection), ["host:powershell", "wsl:Ubuntu"]);
+    assert!(!profile(&detection, "wsl:Ubuntu").hidden);
+    no_warnings(&detection);
+}
+
+#[test]
+fn a_failed_slow_or_empty_listing_falls_back_to_the_registry_with_a_warning() {
+    let base = || {
+        Fake::windows()
+            .files(&[WINPS])
+            .distros(&[(GUID_A, "Ubuntu", 2), (GUID_B, "Debian", 2)])
+            .default_distro(GUID_A)
+    };
+    let empty = "Windows Subsystem for Linux has no installed distributions.\r\n";
+    for (listing, why) in [
+        (WslListing::TimedOut, "did not answer in time"),
+        (WslListing::Failed("exit status Some(-1)".into()), "failed"),
+        (WslListing::Output(utf16(empty)), "printed no distribution"),
+        (WslListing::Output(Vec::new()), "printed no distribution"),
+    ] {
+        let detection = windows(&base().listing(listing));
+        assert_eq!(ids(&detection), ["host:powershell", "wsl:Ubuntu", "wsl:Debian"], "{why}");
+        one_warning_about(&detection, why);
+    }
+}
+
+#[test]
+fn wsl_exe_is_not_run_without_registrations() {
+    let listing = WslListing::Output(utf16(LISTED));
+    let none = Fake::windows().files(&[WINPS]).listing(listing.clone());
+    assert_eq!(ids(&windows(&none)), ["host:powershell"]);
+    let empty =
+        Fake::windows().files(&[WINPS]).subkeys(RegHive::CurrentUser, LXSS, &[]).listing(listing);
+    assert_eq!(ids(&windows(&empty)), ["host:powershell"]);
+    assert_eq!(*none.wsl_runs.borrow() + *empty.wsl_runs.borrow(), 0);
+}
+
+#[test]
+fn listed_names_are_checked_as_registry_names_are() {
+    let listing = "  NAME   STATE   VERSION\r\n* -d   Running   2\r\n  ok   Stopped   2\r\n  \
+                   OK   Stopped   2\r\n  a;b   Stopped   2\r\n";
+    let fake = Fake::windows()
+        .files(&[WINPS])
+        .distros(&[(GUID_A, "ok", 2)])
+        .listing(WslListing::Output(utf16(listing)));
+    let detection = windows(&fake);
+    assert_eq!(ids(&detection), ["host:powershell", "wsl:ok"], "an option and punctuation");
+    assert_eq!(detection.warnings.len(), 2, "{:?}", detection.warnings);
+}
+
 #[test]
 fn a_huge_lxss_key_is_read_up_to_a_bound() {
     let guids: Vec<String> = (0..400).map(|n| format!("{{{n:08}}}")).collect();
@@ -1355,18 +1471,14 @@ fn ids_do_not_depend_on_where_a_shell_is_installed() {
     assert_eq!(ids(&a), ["host:pwsh", "host:git-bash"]);
 }
 
-/// Brief, required test 5: detection starts no process "by design". The sources of the module
-/// contain nothing that could start one, and nothing that names the WSL command line.
+/// Brief, required test 5, with spec §6.10 "Discovery": detection starts one process,
+/// `wsl.exe --list --verbose` from the Windows system directory with a timeout, and no other.
+/// The rules and the Unix host contain nothing that could start one; the Windows host starts
+/// exactly one program, by its full path in the system directory (never a name looked up on
+/// `PATH`), and only through the listing.
 #[test]
-fn the_detection_sources_cannot_start_a_process() {
-    let sources = [
-        ("profiles.rs", include_str!("../src/profiles.rs")),
-        ("win_rules.rs", include_str!("../src/profiles/win_rules.rs")),
-        ("unix_rules.rs", include_str!("../src/profiles/unix_rules.rs")),
-        ("host_win.rs", include_str!("../src/profiles/host_win.rs")),
-        ("host_unix.rs", include_str!("../src/profiles/host_unix.rs")),
-    ];
-    let forbidden = [
+fn the_detection_sources_start_only_the_wsl_listing() {
+    let starts = [
         "std::process",
         "Command::",
         "CreateProcess",
@@ -1378,14 +1490,29 @@ fn the_detection_sources_cannot_start_a_process() {
         "execl",
         "system(",
         "popen(",
-        "\"wsl.exe",
         "\"wsl\"",
     ];
-    for (file, text) in sources {
-        for token in forbidden {
+    let rules = [
+        ("profiles.rs", include_str!("../src/profiles.rs")),
+        ("win_rules.rs", include_str!("../src/profiles/win_rules.rs")),
+        ("unix_rules.rs", include_str!("../src/profiles/unix_rules.rs")),
+        ("wsl_list.rs", include_str!("../src/profiles/wsl_list.rs")),
+        ("host_unix.rs", include_str!("../src/profiles/host_unix.rs")),
+    ];
+    for (file, text) in rules {
+        for token in starts {
             assert!(!text.contains(token), "{file} contains {token:?}");
         }
     }
+    let host = include_str!("../src/profiles/host_win.rs");
+    for token in ["CreateProcess", "ShellExecute", "WinExec", "\"wsl\"", "Command::new(\""] {
+        assert!(!host.contains(token), "host_win.rs contains {token:?}");
+    }
+    assert_eq!(host.matches("Command::new(").count(), 1, "one program is started");
+    assert_eq!(host.matches(".spawn()").count(), 1, "once");
+    assert!(host.contains("let program = dir.join(\"wsl.exe\");"));
+    assert!(host.contains("let Some(dir) = system_directory() else"));
+    assert!(host.contains("run_listing(&program, &[\"--list\", \"--verbose\"], timeout)"));
 }
 
 // --- Property: arbitrary views never panic and keep the invariants ------------------------

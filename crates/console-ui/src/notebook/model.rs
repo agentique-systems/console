@@ -530,6 +530,8 @@ impl NotebookModel {
             | DaemonEvent::History { .. }
             | DaemonEvent::SearchResults { .. }
             | DaemonEvent::SearchBusy { .. }
+            | DaemonEvent::PathTranslated { .. }
+            | DaemonEvent::LinkResolved { .. }
             | DaemonEvent::Workbench(_)
             | DaemonEvent::WorkbenchChanged(_)
             | DaemonEvent::WorkbenchEnded(_)

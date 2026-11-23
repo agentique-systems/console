@@ -509,6 +509,7 @@ fn paths_and_links_follow_the_stand_ins_rules() {
         size: TerminalSize::new(80, 24).unwrap(),
         cwd: None,
         fallback_run: None,
+        wsl: None,
     };
     daemon.kernel_session_changed(wsl.clone());
     let inside = client.resolve_link(wsl.id, "file:///home/dev/notes.md").unwrap();
@@ -541,6 +542,7 @@ fn kernel_status_tells_each_client_who_typed_and_which_sessions_went() {
         size: TerminalSize::new(80, 24).unwrap(),
         cwd: None,
         fallback_run: None,
+        wsl: None,
     };
     daemon.kernel_session_changed(info.clone());
     for client in [&typist, &watcher] {

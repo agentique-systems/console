@@ -952,4 +952,36 @@ mod tests {
             }
         }
     }
+
+    /// Spec §11.3, §13.4 Scenario O: a dropped Windows path, translated for the surface and
+    /// quoted for its shell.
+    #[test]
+    fn scenario_o_end_to_end_from_one_dropped_file() {
+        use std::path::PathBuf;
+
+        use console_domain::quote::{ShellQuoting, quote_for_shell};
+        use console_domain::{EnvPath, ExecEnv};
+
+        let quote = |path: &str, shell| quote_for_shell(path, shell).unwrap();
+
+        // The workspace root is `C:\src\app`; Explorer hands over a Windows path.
+        let dropped = EnvPath::Host(PathBuf::from("C:\\src\\app\\file.txt"));
+        let mounts = DistroMounts::default();
+
+        let EnvPath::Host(for_powershell) = translate(&dropped, &ExecEnv::Host, &mounts).unwrap()
+        else {
+            panic!("a host path stays a host path");
+        };
+        assert_eq!(
+            quote(for_powershell.to_str().unwrap(), ShellQuoting::PowerShell),
+            "'C:\\src\\app\\file.txt'"
+        );
+
+        let bash = ExecEnv::Wsl { distro: "Ubuntu".into() };
+        let EnvPath::Wsl { path: for_bash, .. } = translate(&dropped, &bash, &mounts).unwrap()
+        else {
+            panic!("a WSL2 surface receives a WSL2 path");
+        };
+        assert_eq!(quote(&for_bash, ShellQuoting::Posix), "'/mnt/c/src/app/file.txt'");
+    }
 }

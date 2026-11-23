@@ -142,6 +142,7 @@ fn kernel(daemon: &NotebookDaemon) -> KernelSessionInfo {
         size: TerminalSize::new(80, 24).expect("a valid size"),
         cwd: None,
         fallback_run: None,
+        wsl: None,
     }
 }
 

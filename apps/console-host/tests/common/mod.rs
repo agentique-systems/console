@@ -438,6 +438,8 @@ pub struct Daemon {
     pub started: bool,
     /// The kernel exited.
     pub exit: Option<KernelExit>,
+    /// The kernel was lost (host 1.3 `kernel_lost`).
+    pub lost: Option<console_domain::kernel::LostReason>,
     /// The kernel could not start.
     pub failed: Option<FailureReason>,
     /// Screen updates received.
@@ -480,6 +482,7 @@ impl Daemon {
             acked: stored,
             started: false,
             exit: None,
+            lost: None,
             failed: None,
             screens: Vec::new(),
             clipboard: Vec::new(),
@@ -545,6 +548,9 @@ impl Daemon {
             FromHost::Screen(update) => self.screens.push(update),
             FromHost::InputCredit(_) => {}
             FromHost::Completions(_) => bail!("completions this daemon did not ask for"),
+            FromHost::PathAnswer(_) | FromHost::LinkAnswer(_) => {
+                bail!("path answers this daemon did not ask for")
+            }
             FromHost::Clipboard(write) => self.clipboard.push(write),
             FromHost::Crop { seq, receipt, credit } => {
                 self.crops.push((seq, receipt));
@@ -632,6 +638,7 @@ impl Daemon {
                 self.hello = Some(level);
             }
             HostEvent::KernelExited { exit, .. } => self.exit = Some(exit),
+            HostEvent::KernelLost { reason, .. } => self.lost = Some(reason),
             HostEvent::SpawnFailed(reason) => self.failed = Some(reason),
         }
         Ok(())

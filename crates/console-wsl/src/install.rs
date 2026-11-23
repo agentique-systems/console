@@ -147,6 +147,30 @@ pub struct AgentBinary {
     pub sha256: [u8; 32],
     /// The binary.
     pub bytes: Vec<u8>,
+    /// The `console` command line that ships with it, if any ([`AgentBinary::with_cli`]).
+    cli: Option<CliBinary>,
+}
+
+/// The Linux `console` command line that ships with the agent (spec §9.2: "Inside WSL2 it is
+/// available as a Linux binary"): installed next to the agent, by the same install, under its
+/// own versioned, content-addressed name ([`CLI_FILE_PREFIX`]), and checked by the agent, which
+/// copies the checked bytes into each kernel session's own directory, on the kernel's `PATH`
+/// (`protocol::CliLink`; ADR-116 amendment).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CliBinary {
+    /// The SHA-256 of [`bytes`](Self::bytes).
+    pub sha256: [u8; 32],
+    /// The binary.
+    pub bytes: Vec<u8>,
+    name: String,
+}
+
+impl CliBinary {
+    /// The name of the installed file.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        &self.name
+    }
 }
 
 impl fmt::Debug for AgentBinary {
@@ -155,6 +179,16 @@ impl fmt::Debug for AgentBinary {
             .field("arch", &self.arch)
             .field("version", &self.version)
             .field("sha256", &hex(&self.sha256))
+            .field("len", &self.bytes.len())
+            .field("cli", &self.cli.as_ref().map(|cli| cli.name.as_str()))
+            .finish()
+    }
+}
+
+impl fmt::Debug for CliBinary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliBinary")
+            .field("name", &self.name)
             .field("len", &self.bytes.len())
             .finish()
     }
@@ -172,18 +206,41 @@ impl AgentBinary {
         if !valid {
             return Err(PlanError::InvalidVersion { version: version.to_owned() });
         }
-        Ok(AgentBinary { arch, version: version.to_owned(), sha256: sha256(&bytes), bytes })
+        let sha256 = sha256(&bytes);
+        Ok(AgentBinary { arch, version: version.to_owned(), sha256, bytes, cli: None })
     }
 
-    /// The versioned, content-addressed name of the installed file.
+    /// The same agent shipping the `console` command line in `bytes`, built for the same
+    /// architecture.
     #[must_use]
-    pub fn file_name(&self) -> String {
-        format!(
-            "{AGENT_FILE_PREFIX}{}-{}-{}",
+    pub fn with_cli(mut self, bytes: Vec<u8>) -> AgentBinary {
+        let digest = sha256(&bytes);
+        let name = format!(
+            "{CLI_FILE_PREFIX}{}-{}-{}",
             self.version,
             self.arch.as_str(),
-            hex(&self.sha256[..8])
-        )
+            hex(&digest[..8])
+        );
+        self.cli = Some(CliBinary { sha256: digest, bytes, name });
+        self
+    }
+
+    /// The `console` command line that ships with it.
+    #[must_use]
+    pub fn cli(&self) -> Option<&CliBinary> {
+        self.cli.as_ref()
+    }
+
+    /// The versioned, content-addressed name of the installed file: the first 16 hex digits of
+    /// the agent's SHA-256, or, when a command line ships with it, of the SHA-256 of both
+    /// checksums, so that a new command line is installed with the agent.
+    #[must_use]
+    pub fn file_name(&self) -> String {
+        let content = match &self.cli {
+            None => self.sha256,
+            Some(cli) => sha256(&[self.sha256, cli.sha256].concat()),
+        };
+        format!("{AGENT_FILE_PREFIX}{}-{}-{}", self.version, self.arch.as_str(), hex(&content[..8]))
     }
 }
 
@@ -251,6 +308,10 @@ pub const INSTALL_DIR: &str = ".local/share/console";
 
 /// Prefix of every installed agent file. [`cleanup_args`] only ever touches files with it.
 pub const AGENT_FILE_PREFIX: &str = "console-wsl-agent-";
+
+/// Prefix of every installed `console` command line ([`AgentBinary::with_cli`]).
+/// [`cli_cleanup_args`] only ever touches files with it.
+pub const CLI_FILE_PREFIX: &str = "console-cli-";
 
 /// Longest home directory accepted from the distribution.
 pub const MAX_HOME: usize = 1024;
@@ -370,6 +431,18 @@ pub const CLEANUP_SCRIPT: &str = guarded!(
      [ $u = 0 ] && rm -f ./$f; done; exit 0"
 );
 
+/// [`CLEANUP_SCRIPT`] for the installed command lines: removes every one other than `$1` that
+/// no process is executing. A kernel session never runs the installed file: its agent copies
+/// the checked bytes into the session's own directory at its start (ADR-116 amendment), so a
+/// removal never takes away what a live session uses.
+pub const CLI_CLEANUP_SCRIPT: &str = guarded!(
+    "cd $HOME/.local/share/console || exit 0; k=$1; set +f; \
+     for f in console-cli-*; do set -f; \
+     [ -f $f ] || continue; [ $f = $k ] && continue; u=0; set +f; \
+     for e in /proc/[0-9]*/exe; do set -f; [ $e -ef $f ] && u=1 && break; done; set -f; \
+     [ $u = 0 ] && rm -f ./$f; done; exit 0"
+);
+
 /// Why the session runs in fallback mode, `wsl.exe` under ConPTY (spec §6.10 "Fallback").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FallbackReason {
@@ -465,6 +538,12 @@ pub fn install_args(target: &WslTarget<'_>, file_name: &str) -> Result<Vec<Strin
 /// Its failure is harmless.
 pub fn cleanup_args(target: &WslTarget<'_>, file_name: &str) -> Result<Vec<String>, PlanError> {
     script(target, CLEANUP_SCRIPT, file_name)
+}
+
+/// The arguments that remove installed command lines other than `file_name` that nothing
+/// executes. Its failure is harmless.
+pub fn cli_cleanup_args(target: &WslTarget<'_>, file_name: &str) -> Result<Vec<String>, PlanError> {
+    script(target, CLI_CLEANUP_SCRIPT, file_name)
 }
 
 /// Checks a home directory the distribution reported (untrusted): absolute, printable, at most
@@ -772,6 +851,25 @@ mod tests {
         assert!(AgentBinary::new(AgentArch::Aarch64, "1.2.3+g1a2b-dirty_x", Vec::new()).is_ok());
     }
 
+    /// Spec §9.2: the command line ships with the agent; a new command line gives the agent a
+    /// new installed name, so the two are always installed together.
+    #[test]
+    fn a_command_line_ships_with_the_agent_under_its_own_name() {
+        let plain = agent(b"one");
+        assert_eq!(plain.cli(), None);
+        let with = agent(b"one").with_cli(b"cli-1".to_vec());
+        let cli = with.cli().expect("a command line");
+        assert!(cli.file_name().starts_with("console-cli-0.1.0-x86_64-"), "{}", cli.file_name());
+        assert_eq!(cli.file_name().len(), "console-cli-0.1.0-x86_64-".len() + 16);
+        assert_eq!(cli.sha256, sha256(b"cli-1"));
+        assert_eq!(with.sha256, plain.sha256, "the agent is verified by its own bytes");
+        assert_ne!(with.file_name(), plain.file_name());
+        let other = agent(b"one").with_cli(b"cli-2".to_vec());
+        assert_ne!(with.file_name(), other.file_name());
+        assert_ne!(cli.file_name(), other.cli().unwrap().file_name());
+        assert!(cli_cleanup_args(&target(), cli.file_name()).is_ok());
+    }
+
     #[test]
     fn only_known_architectures_are_accepted() {
         assert_eq!(AgentArch::parse(b"x86_64\n"), Some(AgentArch::X86_64));
@@ -802,7 +900,7 @@ mod tests {
                 "console-wsl-agent-x"
             ]
         );
-        for script in [START_SCRIPT, INSTALL_SCRIPT, CLEANUP_SCRIPT] {
+        for script in [START_SCRIPT, INSTALL_SCRIPT, CLEANUP_SCRIPT, CLI_CLEANUP_SCRIPT] {
             assert!(!script.contains(['"', '\'', '\\', '\n', '\r']), "{script}");
             assert!(script.starts_with("set -f; IFS=; case x$(id -u)"), "{script}");
         }

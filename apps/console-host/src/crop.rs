@@ -130,6 +130,14 @@ impl CropVariables {
     pub fn token(&self) -> &str {
         &self.token
     }
+
+    /// The variables of a WSL2 kernel whose agent relays this endpoint (ADR-115 item 5, ADR-116
+    /// §7): the agent's `socket` inside the distribution as `CONSOLE_CROP_ENDPOINT`, and the
+    /// same token, which the agent checks before it relays a connection.
+    #[must_use]
+    pub fn relayed_at(&self, socket: String) -> CropVariables {
+        CropVariables { endpoint: socket, token: self.token.clone() }
+    }
 }
 
 impl std::fmt::Debug for CropVariables {

@@ -164,6 +164,8 @@ message HostMessage {
     // Since 1.3 (see "Rich output" above).
     CropItem crop_item = 36;
     CropAssetPart crop_asset_part = 37;
+    // Since 1.3: the kernel was lost (spec §6.6).
+    KernelLost kernel_lost = 38;
   }
 }
 
@@ -324,6 +326,10 @@ message KernelHello {
   // from a host below 1.3, which an earlier daemon ignores). A daemon reads an identity it finds
   // invalid as absent: it never refuses the reliable hello for it.
   WslIdentity wsl = 3;
+  // Since 1.3: for a kernel inside a WSL2 distribution that runs in fallback mode (`wsl.exe`
+  // under ConPTY, spec §6.10), how and why; absent otherwise. Comes with level RAW. A daemon of
+  // 1.3 refuses a fallback with an unknown mode or reason, or with `wsl` set.
+  console.common.v1.WslFallback fallback = 4;
 }
 
 // The distribution's user a WSL2 kernel runs as, never root unless the profile asks for it (spec
@@ -459,6 +465,16 @@ message OutputLines {
 // The kernel process ended (spec §6.6 `Ended`).
 message KernelExited {
   console.common.v1.KernelExit exit = 1;
+  uint64 at_ms = 2;
+}
+
+// The kernel was lost (spec §6.6 `Lost`; since 1.3): the host saw its pseudoterminal end with no
+// exit to report. WSL_STOPPED: a WSL2 kernel's agent went away without reporting its kernel's
+// exit (`wsl --shutdown`, the VM stopped or crashed, spec §6.8). Like `kernel_exited` it ends
+// the session and is the last reliable message; a host sends it only on a 1.3 connection and
+// reports the same end as `kernel_exited` with an unknown exit to an earlier daemon.
+message KernelLost {
+  console.common.v1.LostReason reason = 1;
   uint64 at_ms = 2;
 }
 

@@ -13,8 +13,8 @@
 //! the handlers fish calls itself inherit its descriptors; K.md "M3-05"), so it is not adopted
 //! (spec §13.6), and fish runs at Prompt level (spec §4.2: "shells where Full fails Spike K";
 //! `console-kernel`'s `prompt.fish`). fish on Windows (an MSYS2 or Cygwin build) has no
-//! integration there: Raw. WSL profiles are not stored yet (their shell is found inside the
-//! distribution, spec §6.10).
+//! integration there: Raw. A WSL2 distribution is a profile at Full level whose program is left
+//! empty: its user's default shell, found inside it (spec §6.10).
 
 use console_domain::document::Document;
 use console_domain::env::ExecEnv;
@@ -33,9 +33,14 @@ pub const WORKSPACE_NAME: &str = "Default";
 /// The name of its view.
 pub const VIEW_NAME: &str = "Main";
 
-/// The integration level Console runs a detected shell at (spec §4.2, ADR-102).
+/// The integration level Console runs a detected shell at (spec §4.2, ADR-102). A WSL2
+/// distribution runs at Full level (spec §6.10): its user's shell is found inside it, and the
+/// session host falls back to Raw for a shell without a plan or without the agent.
 #[must_use]
 pub fn level_of(profile: &DetectedProfile) -> KernelLevel {
+    if profile.source == ProfileSource::Wsl {
+        return KernelLevel::Full;
+    }
     match (profile.family, profile.source) {
         (ShellFamily::Pwsh | ShellFamily::WindowsPowerShell, _) => KernelLevel::Full,
         (ShellFamily::Bash, ProfileSource::GitBash | ProfileSource::Msys2) => KernelLevel::Prompt,
@@ -53,15 +58,17 @@ pub fn level_of(profile: &DetectedProfile) -> KernelLevel {
     }
 }
 
-/// The profile Console stores for a detected shell; `None` for one it cannot start yet (a WSL
-/// distribution, whose program is found inside it).
+/// The profile Console stores for a detected shell, or for a WSL2 distribution ("Ubuntu
+/// (WSL)": its user's default shell, found inside it, spec §6.10); `None` for one it cannot
+/// start (a host profile without a program).
 #[must_use]
 pub fn profile_of(detected: &DetectedProfile) -> Option<Profile> {
-    if detected.launch.env != ExecEnv::Host || detected.launch.program.is_empty() {
+    let wsl = matches!(detected.launch.env, ExecEnv::Wsl { .. });
+    if detected.launch.program.is_empty() && !wsl {
         return None;
     }
     let launch = LaunchSpec {
-        env: ExecEnv::Host,
+        env: detected.launch.env.clone(),
         program: detected.launch.program.clone(),
         args: detected.launch.args.clone(),
         cwd: None,
@@ -236,7 +243,7 @@ mod tests {
         let windows = HostOs::current() == HostOs::Windows;
         let host = level_of(&detected(ShellFamily::Fish, ProfileSource::HostShell));
         assert_eq!(host, if windows { KernelLevel::Raw } else { KernelLevel::Prompt });
-        for source in [ProfileSource::GitBash, ProfileSource::Msys2, ProfileSource::Wsl] {
+        for source in [ProfileSource::GitBash, ProfileSource::Msys2] {
             assert_eq!(level_of(&detected(ShellFamily::Fish, source)), KernelLevel::Raw);
         }
         // bash and zsh keep their Full kernels there.
@@ -244,5 +251,44 @@ mod tests {
             let level = level_of(&detected(family, ProfileSource::HostShell));
             assert_eq!(level, if windows { KernelLevel::Prompt } else { KernelLevel::Full });
         }
+    }
+
+    /// Spec §6.10, Scenario P: a WSL2 distribution is a profile at Full level; its shell is
+    /// found inside it, so the profile names no program.
+    #[test]
+    fn a_wsl_distribution_is_a_full_level_profile_without_a_program() {
+        let wsl = DetectedProfile {
+            id: "wsl:Ubuntu".into(),
+            name: "Ubuntu (WSL)".into(),
+            launch: console_domain::LaunchSpec {
+                env: console_domain::ExecEnv::Wsl { distro: "Ubuntu".into() },
+                program: String::new(),
+                args: Vec::new(),
+                cwd: None,
+                env_overrides: Vec::new(),
+            },
+            ..detected(ShellFamily::Other, ProfileSource::Wsl)
+        };
+        assert_eq!(level_of(&wsl), KernelLevel::Full);
+        let profile = super::profile_of(&wsl).expect("a profile");
+        assert_eq!(profile.name, "Ubuntu (WSL)");
+        assert_eq!(profile.launch.env, console_domain::ExecEnv::Wsl { distro: "Ubuntu".into() });
+        assert_eq!(
+            (profile.launch.program.as_str(), profile.launch.level),
+            ("", KernelLevel::Full)
+        );
+        // A host profile without a program is still none.
+        let empty = DetectedProfile {
+            launch: console_domain::LaunchSpec { program: String::new(), ..wsl.launch.clone() },
+            ..detected(ShellFamily::Bash, ProfileSource::HostShell)
+        };
+        let empty = DetectedProfile {
+            launch: console_domain::LaunchSpec {
+                env: console_domain::ExecEnv::Host,
+                ..empty.launch
+            },
+            ..empty
+        };
+        assert!(super::profile_of(&empty).is_none());
     }
 }

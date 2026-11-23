@@ -28,7 +28,7 @@ use console_domain::input::{
 use console_domain::item::{AssetRef, ItemState, OutputItem, Provenance};
 use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, LostReason,
-    Profile, TerminalSize,
+    Profile, TerminalSize, WslFallbackReason, WslIdentity, WslKernel,
 };
 use console_domain::limits::sanitize_title;
 use console_domain::output::{
@@ -195,6 +195,99 @@ enum_map!(/// [`LostReason`] on the wire.
     LostReason::SystemRestart => pb::LostReason::SystemRestart,
     LostReason::EngineStopped => pb::LostReason::EngineStopped,
 });
+
+/// [`WslFallbackReason`] on the wire; [`WslFallbackReason::Unknown`] is `UNSPECIFIED`.
+#[must_use]
+pub fn wsl_fallback_reason_to_wire(reason: WslFallbackReason) -> i32 {
+    let wire = match reason {
+        WslFallbackReason::NotShipped => pb::WslFallbackReason::NotShipped,
+        WslFallbackReason::ArchUnsupported => pb::WslFallbackReason::ArchUnsupported,
+        WslFallbackReason::RootUser => pb::WslFallbackReason::RootUser,
+        WslFallbackReason::CheckFailed => pb::WslFallbackReason::CheckFailed,
+        WslFallbackReason::InstallFailed => pb::WslFallbackReason::InstallFailed,
+        WslFallbackReason::InstallDirNotPrivate => pb::WslFallbackReason::InstallDirNotPrivate,
+        WslFallbackReason::AgentFileNotPrivate => pb::WslFallbackReason::AgentFileNotPrivate,
+        WslFallbackReason::ChecksumMismatch => pb::WslFallbackReason::ChecksumMismatch,
+        WslFallbackReason::LaunchFailed => pb::WslFallbackReason::LaunchFailed,
+        WslFallbackReason::Unknown => pb::WslFallbackReason::Unspecified,
+    };
+    wire as i32
+}
+
+/// [`WslFallbackReason`] read back: `UNSPECIFIED`, and a value this build does not know (a
+/// later build's reason), read as [`WslFallbackReason::Unknown`], never as an error, so a new
+/// reason does not make a whole hello or `KernelSessionInfo` unreadable (client.md "WSL2
+/// kernels").
+#[must_use]
+pub fn wsl_fallback_reason_from_wire(reason: i32) -> WslFallbackReason {
+    match pb::WslFallbackReason::try_from(reason) {
+        Ok(pb::WslFallbackReason::NotShipped) => WslFallbackReason::NotShipped,
+        Ok(pb::WslFallbackReason::ArchUnsupported) => WslFallbackReason::ArchUnsupported,
+        Ok(pb::WslFallbackReason::RootUser) => WslFallbackReason::RootUser,
+        Ok(pb::WslFallbackReason::CheckFailed) => WslFallbackReason::CheckFailed,
+        Ok(pb::WslFallbackReason::InstallFailed) => WslFallbackReason::InstallFailed,
+        Ok(pb::WslFallbackReason::InstallDirNotPrivate) => WslFallbackReason::InstallDirNotPrivate,
+        Ok(pb::WslFallbackReason::AgentFileNotPrivate) => WslFallbackReason::AgentFileNotPrivate,
+        Ok(pb::WslFallbackReason::ChecksumMismatch) => WslFallbackReason::ChecksumMismatch,
+        Ok(pb::WslFallbackReason::LaunchFailed) => WslFallbackReason::LaunchFailed,
+        Ok(pb::WslFallbackReason::Unspecified) | Err(_) => WslFallbackReason::Unknown,
+    }
+}
+
+/// A WSL2 kernel's fallback mode on the wire (spec §6.10): `wsl.exe` under ConPTY, the only
+/// mode there is, and why.
+#[must_use]
+pub fn wsl_fallback_to_wire(reason: WslFallbackReason) -> pb::WslFallback {
+    pb::WslFallback {
+        mode: pb::WslFallbackMode::WslExe as i32,
+        reason: wsl_fallback_reason_to_wire(reason),
+    }
+}
+
+/// A WSL2 kernel's fallback mode read back. The kernel runs in fallback mode whatever the
+/// mode field says: `WSL_EXE` is the only mode this build knows, and an unknown or unspecified
+/// mode (a later build's) reads as that fallback too; the reason as
+/// [`wsl_fallback_reason_from_wire`] reads it. Never an error.
+#[must_use]
+pub fn wsl_fallback_from_wire(fallback: pb::WslFallback) -> WslFallbackReason {
+    wsl_fallback_reason_from_wire(fallback.reason)
+}
+
+/// How a WSL2 kernel runs, as clients see it (`KernelSessionInfo.wsl`). An identity out of
+/// bounds is left out ([`WslIdentity::is_valid`]).
+impl From<&WslKernel> for pb::KernelWsl {
+    fn from(wsl: &WslKernel) -> Self {
+        let identity = wsl.identity.as_ref().filter(|identity| identity.is_valid());
+        pb::KernelWsl {
+            user: identity.map(|identity| identity.user.clone()).unwrap_or_default(),
+            shell: identity.map(|identity| identity.shell.clone()).unwrap_or_default(),
+            fallback: wsl.fallback.map(wsl_fallback_to_wire),
+        }
+    }
+}
+
+/// Read back: an empty user and shell is no identity; an identity out of bounds reads as none
+/// (presentation only); a fallback of an unknown mode or reason reads as one of an unknown
+/// reason; a fallback comes without an identity.
+impl TryFrom<pb::KernelWsl> for WslKernel {
+    type Error = ConvertError;
+
+    fn try_from(wsl: pb::KernelWsl) -> Result<Self> {
+        let fallback = wsl.fallback.map(wsl_fallback_from_wire);
+        let identity = if wsl.user.is_empty() && wsl.shell.is_empty() {
+            None
+        } else {
+            Some(WslIdentity { user: wsl.user, shell: wsl.shell }).filter(WslIdentity::is_valid)
+        };
+        if fallback.is_some() && identity.is_some() {
+            return Err(ConvertError::Invalid {
+                field: "wsl",
+                reason: "a kernel in fallback mode has no agent identity".into(),
+            });
+        }
+        Ok(WslKernel { identity, fallback })
+    }
+}
 
 enum_map!(/// [`RunOrigin`] on the wire.
     origin_to_wire, origin_from_wire, RunOrigin, pb::RunOrigin, "origin", {
@@ -690,6 +783,7 @@ impl TryFrom<&KernelSessionInfo> for pb::KernelSessionInfo {
             size: Some(info.size.into()),
             cwd: path_to_wire(info.cwd.as_ref())?,
             fallback_run: optional_id_bytes(info.fallback_run),
+            wsl: info.wsl.as_ref().map(Into::into),
         })
     }
 }
@@ -707,6 +801,7 @@ impl TryFrom<pb::KernelSessionInfo> for KernelSessionInfo {
             size: required("size", info.size)?.try_into()?,
             cwd: optional_path(info.cwd)?,
             fallback_run: optional_id("fallback_run", &info.fallback_run)?,
+            wsl: info.wsl.map(TryInto::try_into).transpose()?,
         })
     }
 }

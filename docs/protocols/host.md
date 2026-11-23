@@ -7,8 +7,9 @@ with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
 level (a fallback run in `launch`, `kernel_hello` RAW), in 1.2 the modifier and media keys
 and a key event's shifted character and Windows virtual key in `input` (see "Keys (1.2)") and
 OSC 52 clipboard writes (see "Clipboard (1.2)"), and in 1.3 CROP items and assets (see "Rich
-output (1.3)"), path and link questions (see "Paths and links (1.3)"), and a WSL2 kernel's user
-and shell in `kernel_hello` (see "WSL2 identity (1.3)"). A daemon of this build serves 1.0, 1.1,
+output (1.3)"), path and link questions (see "Paths and links (1.3)"), a WSL2 kernel's user
+and shell, or its fallback mode and why, in `kernel_hello` (see "WSL2 identity and fallback
+(1.3)"), and `kernel_lost` (see "A lost kernel (1.3)"). A daemon of this build serves 1.0, 1.1,
 and 1.2 hosts (negotiation takes the lower minor; 1.3 once it takes items, see "Versions"), asks
 only hosts of 1.1 or later to complete (`host::supports_completion`), names a fallback run only
 to them, and sends the keys of 1.2 and `clipboard_decision` only to hosts of 1.2
@@ -64,10 +65,10 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 
 | Host → daemon | Purpose |
 |---|---|
-| `kernel_hello` * | Kernel ready, at the level achieved (Full or Prompt; spec §4.2 fallback; 1.1: Raw, then `run_started` for the fallback run); 1.3: a WSL2 kernel's user and shell |
+| `kernel_hello` * | Kernel ready, at the level achieved (Full or Prompt; spec §4.2 fallback; 1.1: Raw, then `run_started` for the fallback run); 1.3: a WSL2 kernel's user and shell, or its fallback mode and why |
 | `run_started` * / `run_finished` * | Run boundaries: from verified markers at Full level, from the shell's prompt markers at Prompt level (unverified, see "Prompt level"); (1.1) the bytes of type-ahead discarded before the run as its start marker (Full) or the prompt before it (Prompt) counts them (spec §4.4 item 4); final status, cwd, alternate-screen use |
 | `output` * | Lines (segments, and "cleared here" marker lines, spec §5.3) appended to a stream (a run, startup output, or a numbered burst of background output), with the first line's index |
-| `kernel_exited` * / `spawn_failed` * | Spec §6.6 final states |
+| `kernel_exited` * / `spawn_failed` * / `kernel_lost` * (1.3) | Spec §6.6 final states: `Ended`, `Failed`, `Lost` with its reason |
 | `screen` | Live-screen updates while watched |
 | `completions` (1.1) | The answer to `complete` with its `req` |
 | `clipboard_write` (1.2) | A program asked to write the clipboard (OSC 52) |
@@ -415,16 +416,47 @@ connection is dropped by the host. A resolution of a later minor reads as UNAVAI
   resolution that fails this as NONE (`TryFrom<&LinkAnswer>`), and the daemon refuses one on the
   wire and checks that `path` is in the session's distribution (`ResolvedLink::check_for`).
 
-## WSL2 identity (1.3)
+## WSL2 identity and fallback (1.3)
 
-Spec §6.10. A WSL2 session's `kernel_hello` names the distribution's user the kernel runs as and
-that user's default shell from `/etc/passwd` (`host::WslIdentity`), as the agent found them;
-absent for a host kernel, and from a host below 1.3, whose hello a daemon of 1.3 reads as
-before. What the distribution reports is untrusted (spec §12.1): the user is 1 to 256 bytes
-without control characters and the shell an absolute POSIX path; the host drops an identity
-that fails this before it encodes the reliable hello, and a daemon that still finds one invalid
-(a host of another build, other limits) reads it as absent: it never refuses the reliable hello
-for it.
+Spec §6.10. A WSL2 session's `kernel_hello` says how the kernel runs (`host::WslKernel`, which
+the daemon keeps with the session and clients see as `KernelSessionInfo.wsl`, client.md "WSL2
+kernels"):
+
+- **Through its agent:** `wsl` names the distribution's user the kernel runs as and that user's
+  default shell from `/etc/passwd` (`host::WslIdentity`), as the agent found them. What the
+  distribution reports is untrusted (spec §12.1): the user is 1 to 256 bytes without control
+  characters and the shell an absolute POSIX path; the host drops an identity that fails this
+  before it encodes the reliable hello, and a daemon that still finds one invalid (a host of
+  another build, other limits) reads it as absent: it never refuses the reliable hello for it.
+- **In fallback mode** (`wsl.exe` itself under ConPTY, at Raw level): `fallback` names the mode
+  (`WSL_FALLBACK_MODE_WSL_EXE`, the only one) and why the agent was not used
+  (`WslFallbackReason`: no agent ships for the machine, another architecture, the user is root,
+  the check, the install, a directory or file that is not private, a checksum mismatch, a start
+  that failed). It comes with level RAW and without `wsl`. A mode or reason the daemon does not
+  know (a later host's), or `UNSPECIFIED`, reads as a fallback for an unknown reason: never a
+  malformed hello. A fallback that also names an identity is malformed.
+
+Both are absent for a host kernel and from a host below 1.3, whose hello a daemon of 1.3 reads
+as before; a daemon below 1.3 ignores them. Every hello of a WSL2 kernel carries them, also the
+Raw one of a fallback run. The host also answers path and link questions through the agent only
+for a kernel that runs through it ("Paths and links (1.3)").
+
+## A lost kernel (1.3)
+
+Spec §6.6 `Lost(reason)`, §6.8 "WSL VM shutdown". `kernel_lost {reason, at_ms}` ends the session
+like `kernel_exited` and is likewise the host's last reliable message: after the output the
+kernel wrote (the host waits for the end of its terminal's output, "End of a session"), the run
+in progress ends `INTERRUPTED`, and the daemon records `Lost(reason)` and appends the "Session
+ended" notice (client.md). Today the host sends it for one reason: `WSL_STOPPED`, when a WSL2
+kernel's agent went away without reporting its kernel's exit (`wsl --shutdown`, the VM stopped or
+crashed; a protocol violation or a failed write to the agent is no loss, the host ended the agent:
+`kernel_exited` with an unknown exit).
+
+`kernel_lost` is a message of 1.3: the host puts it in the reliable sequence only while the
+current daemon connection, or with none the last one, negotiated 1.3; otherwise it reports the
+same end as `kernel_exited` with an unknown exit, which every daemon reads. While a `kernel_lost`
+waits for its acknowledgement the host accepts no daemon below 1.3, as for CROP messages
+("Versions").
 
 ## Versions
 
@@ -436,9 +468,10 @@ host that negotiated 1.3 must answer path questions. This build's daemon and hos
 1.3 (`host::DAEMON_SUPPORTED`, `host::HOST_SUPPORTED`); with a peer of an earlier build they
 negotiate the highest version both speak. A host of this build that meets a daemon below 1.3
 answers producers "unavailable" from its CROP endpoint and lets nothing of CROP into its reliable
-sequence ("Rich output (1.3)"), and while it holds an unacknowledged CROP message from an earlier
-1.3 connection it accepts no daemon below 1.3. The field of 1.3 in `kernel_hello` (`wsl`) is
-ignored by an earlier daemon.
+sequence ("Rich output (1.3)"), and while it holds an unacknowledged CROP message or
+`kernel_lost` from an earlier 1.3 connection it accepts no daemon below 1.3. The fields of 1.3 in
+`kernel_hello` (`wsl`, `fallback`) are ignored by an earlier daemon; `kernel_lost` never reaches
+one ("A lost kernel (1.3)").
 
 ## Interrupt and input
 
@@ -471,14 +504,15 @@ the run ends with stands.
   kills the kernel's containment and treats the terminal as closed (a process outside the
   kernel's process group, such as a background job of an interactive shell, can hold a POSIX
   terminal open forever). Then `kernel_exited` follows the last `output`.
-- **Exit.** The host exits once the session has ended (`kernel_exited` or `spawn_failed`, or
-  the daemon ended an unlaunched session) and the daemon has acknowledged everything; frames
-  already queued for the daemon are written first, each whole, for at most 5 s.
-- **The daemon's view.** `kernel_exited` and `spawn_failed` are the last reliable messages. Once
-  a daemon has acknowledged one of them, the end of the connection is the normal end, even
-  inside a frame: on Windows a named-pipe write still in flight when the host exits is
-  cancelled, so the host's last frame (nothing reliable follows the end) may be cut off or
-  lost. Before that acknowledgement a connection that ends inside a frame is an error
+- **Exit.** The host exits once the session has ended (`kernel_exited`, `kernel_lost`, or
+  `spawn_failed`, or the daemon ended an unlaunched session) and the daemon has acknowledged
+  everything; frames already queued for the daemon are written first, each whole, for at most
+  5 s.
+- **The daemon's view.** `kernel_exited`, `kernel_lost`, and `spawn_failed` are the last
+  reliable messages. Once a daemon has acknowledged one of them, the end of the connection is
+  the normal end, even inside a frame: on Windows a named-pipe write still in flight when the
+  host exits is cancelled, so the host's last frame (nothing reliable follows the end) may be
+  cut off or lost. Before that acknowledgement a connection that ends inside a frame is an error
   (`consoled::hosts::Link::session_acknowledged`).
 
 ## Program-controlled text

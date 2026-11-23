@@ -33,6 +33,10 @@ fn spawn() -> Spawn {
         channel: true,
         user: Some(b"ada".to_vec()),
         crop_token: Some(vec![7; 32]),
+        cli: Some(Box::new(CliLink {
+            name: b"console-cli-0.1.0-x86_64-0011223344556677".to_vec(),
+            sha256: [9; 32],
+        })),
     }
 }
 
@@ -142,6 +146,11 @@ fn values_over_their_bounds_are_never_sent() {
     refused(ToAgent::Spawn(Spawn { program: Vec::new(), ..spawn() }));
     refused(ToAgent::Spawn(Spawn { cwd: Some(b"tmp".to_vec()), ..spawn() }));
     refused(ToAgent::Spawn(Spawn { crop_token: Some(vec![1; 8]), ..spawn() }));
+    // The CLI's name is a plain file name of the install directory (spec §9.2, ADR-116 §3).
+    for name in [&b""[..], b"../console", b"a/b", b".hidden", b"-x", b"a b", b"a\0b"] {
+        let cli = Some(Box::new(CliLink { name: name.to_vec(), sha256: [1; 32] }));
+        refused(ToAgent::Spawn(Spawn { cli, ..spawn() }));
+    }
     refused(ToAgent::Spawn(Spawn { args: vec![b"a".to_vec(); MAX_ARGS + 1], ..spawn() }));
     refused(ToAgent::Spawn(Spawn {
         env: vec![(b"X".to_vec(), vec![b'v'; MAX_FILE]); 16],

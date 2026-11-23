@@ -169,6 +169,41 @@ pub enum HostRequest {
     /// `clipboard`). Not ordered with commands or input; dropped with a broken connection (the
     /// next one hears the verdict when it resumes).
     Clipboard(console_domain::clipboard::ClipboardVerdict),
+    /// A question about a path in another environment, or the file a `file:` URI names (host
+    /// protocol 1.3 `translate_path`, `resolve_link`; spec §13.4), which a WSL2 kernel's host
+    /// answers through its agent. The answer goes to `reply`: the host's, UNAVAILABLE from a
+    /// host below 1.3, or `None` while [`console_protocol::host::MAX_PATH_QUESTIONS`] questions
+    /// are outstanding on the connection (`BUSY` for the client). Dropped with a broken
+    /// connection, which the asker sees as no answer.
+    Path {
+        /// The question.
+        question: PathQuestion,
+        /// Where the answer goes.
+        reply: oneshot::Sender<Option<PathResolution>>,
+    },
+}
+
+/// A path or link question for a session host ([`HostRequest::Path`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathQuestion {
+    /// The path `path` in environment `to` (`translate_path`).
+    Translate {
+        /// An absolute path.
+        path: console_domain::env::EnvPath,
+        /// The environment wanted.
+        to: console_domain::env::ExecEnv,
+    },
+    /// The file the `file:` URI `uri` names (`resolve_link`).
+    Resolve(String),
+}
+
+/// A session host's answer to a [`PathQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathResolution {
+    /// To `Translate`.
+    Path(console_protocol::host::Resolution<console_domain::env::EnvPath>),
+    /// To `Resolve`.
+    Link(console_protocol::host::Resolution<console_protocol::client::ResolvedLink>),
 }
 
 /// Something to do once everything planned before it is durable.
@@ -179,7 +214,7 @@ pub enum Effect {
         /// The client's queue.
         outlet: Arc<Outlet>,
         /// The answer.
-        frame: pb::ServerMessage,
+        frame: Box<pb::ServerMessage>,
     },
     /// A request for the host task of a kernel session.
     Host {

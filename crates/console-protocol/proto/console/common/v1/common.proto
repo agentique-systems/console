@@ -228,6 +228,59 @@ message KernelSessionInfo {
   // The run a FULL or PROMPT kernel becomes if its integration does not come up, or became
   // when it did (spec §4.2; since 2.1). Empty: none (the kernel never falls back to RAW).
   bytes fallback_run = 8;
+  // How a WSL2 kernel runs, once its host said (spec §6.10; host 1.3 `kernel_hello`): through
+  // its agent as a user, or in fallback mode and why. Absent for a kernel on the host and until
+  // a WSL2 kernel is ready.
+  KernelWsl wsl = 9;
+}
+
+// Why a WSL2 kernel runs `wsl.exe` under ConPTY instead of through its agent (spec §6.10
+// "Fallback", ADR-116). A reader reads UNSPECIFIED, and a value it does not know, as a fallback
+// for an unknown reason; a later build may add reasons.
+enum WslFallbackReason {
+  WSL_FALLBACK_REASON_UNSPECIFIED = 0;
+  // This build ships no agent for the machine's architecture.
+  WSL_FALLBACK_REASON_NOT_SHIPPED = 1;
+  // The distribution reported another architecture than the agent's.
+  WSL_FALLBACK_REASON_ARCH_UNSUPPORTED = 2;
+  // The distribution's user is root; the agent never runs as root.
+  WSL_FALLBACK_REASON_ROOT_USER = 3;
+  // The distribution could not run the agent's check.
+  WSL_FALLBACK_REASON_CHECK_FAILED = 4;
+  // The agent could not be installed.
+  WSL_FALLBACK_REASON_INSTALL_FAILED = 5;
+  // The agent's install directory is not private.
+  WSL_FALLBACK_REASON_INSTALL_DIR_NOT_PRIVATE = 6;
+  // The installed agent can be written by another user.
+  WSL_FALLBACK_REASON_AGENT_FILE_NOT_PRIVATE = 7;
+  // The installed agent does not match the agent the host ships.
+  WSL_FALLBACK_REASON_CHECKSUM_MISMATCH = 8;
+  // The verified agent did not start.
+  WSL_FALLBACK_REASON_LAUNCH_FAILED = 9;
+}
+
+// How a WSL2 kernel in fallback mode runs instead of through its agent (spec §6.10).
+enum WslFallbackMode {
+  WSL_FALLBACK_MODE_UNSPECIFIED = 0;
+  // `wsl.exe` itself under ConPTY, at the level the kernel reports (RAW).
+  WSL_FALLBACK_MODE_WSL_EXE = 1;
+}
+
+// A WSL2 kernel's fallback mode (spec §6.10 "the surface shows that it is in fallback mode"):
+// how it runs, and why the agent was not used. Both required.
+message WslFallback {
+  WslFallbackMode mode = 1;
+  WslFallbackReason reason = 2;
+}
+
+// How a WSL2 kernel runs (spec §6.10). Through its agent: `user` and `shell` as the agent found
+// them in `/etc/passwd` (untrusted text from the distribution: the user 1 to 256 bytes without
+// control characters, the shell an absolute POSIX path; both empty when the host dropped them),
+// and no `fallback`. In fallback mode: `fallback`, and no user or shell.
+message KernelWsl {
+  string user = 1;
+  string shell = 2;
+  WslFallback fallback = 3;
 }
 
 // ---------------------------------------------------------------------------

@@ -92,6 +92,14 @@ struct World {
     /// The monotonic clock, in milliseconds.
     now: u64,
     wall: u64,
+    /// Where the launch runs.
+    env: ExecEnv,
+    /// How a WSL2 kernel runs, as the driver tells the engine before it is spawned.
+    wsl: Option<WslKernel>,
+    /// Path and link questions the engine handed the driver.
+    questions: Vec<Action>,
+    /// Answers to path and link questions the daemon received.
+    path_answers: Vec<HostBody>,
     /// The fallback run the launch names.
     fallback: RunId,
 }
@@ -120,6 +128,10 @@ impl World {
             now: 1_000,
             wall: 1_700_000_000_000,
             fallback: RunId::new(),
+            env: ExecEnv::Host,
+            wsl: None,
+            questions: Vec::new(),
+            path_answers: Vec::new(),
         };
         world.connect();
         world
@@ -172,10 +184,15 @@ impl World {
 
     fn launch(&mut self, level: KernelLevel) {
         let launch = LaunchSpec {
-            env: ExecEnv::Host,
+            env: self.env.clone(),
             program: absolute("pwsh"),
             args: Vec::new(),
-            cwd: Some(EnvPath::Host(absolute("start").into())),
+            cwd: Some(match &self.env {
+                ExecEnv::Host => EnvPath::Host(absolute("start").into()),
+                ExecEnv::Wsl { distro } => {
+                    EnvPath::Wsl { distro: distro.clone(), path: "/start".into() }
+                }
+            }),
             env_overrides: Vec::new(),
             level,
         };
@@ -217,6 +234,9 @@ impl World {
                     KernelLevel::Full | KernelLevel::Prompt => prompt.map(Integration::Prompt),
                     KernelLevel::Raw => None,
                 };
+                if let Some(wsl) = self.wsl.clone() {
+                    self.engine.wsl_kernel(wsl);
+                }
                 self.engine.spawned(self.at(), integration);
             }
             Action::Write { bytes, credit } => {
@@ -236,6 +256,9 @@ impl World {
             Action::CloseChannel => self.closed = true,
             Action::Resize(size) => self.resizes.push(size),
             Action::Terminate | Action::Kill => {}
+            question @ (Action::Translate { .. } | Action::Resolve { .. }) => {
+                self.questions.push(question);
+            }
         }
     }
 
@@ -271,6 +294,9 @@ impl World {
         } else if let HostBody::Completions(answer) = body {
             assert_eq!(received.seq, 0, "an answer is not reliable");
             self.answers.push(CompletionReply::try_from(answer).expect("a valid answer"));
+        } else if matches!(body, HostBody::PathTranslated(_) | HostBody::LinkResolved(_)) {
+            assert_eq!(received.seq, 0, "an answer is not reliable");
+            self.path_answers.push(body);
         }
     }
 
@@ -1479,3 +1505,106 @@ proptest! {
 
 #[path = "engine_prompt_tests.rs"]
 mod prompt_tests;
+
+fn wsl_world(fallback: Option<console_domain::kernel::WslFallbackReason>) -> World {
+    let mut world = full_world();
+    world.env = ExecEnv::Wsl { distro: "Ubuntu".into() };
+    let identity =
+        console_domain::kernel::WslIdentity { user: "dev".into(), shell: "/usr/bin/zsh".into() };
+    world.wsl = Some(WslKernel { identity: fallback.is_none().then_some(identity), fallback });
+    world
+}
+
+/// Spec §6.10, §13.4, host 1.3: a WSL2 kernel's hello says how it runs, and the directories it
+/// reports are paths of its distribution, not of the host.
+#[test]
+fn a_wsl_kernel_says_how_it_runs_and_reports_directories_of_its_distribution() {
+    let mut world = wsl_world(None);
+    world.launch(KernelLevel::Full);
+    let token = world.init();
+    world.pty(&Marker::Hello { token }.encode());
+    world.line(&hello(Some(7)));
+    world.line(&ShellMessage::Ready { cwd: "/home/dev".into() });
+    let hello = world.events.iter().find_map(|event| match event {
+        HostEvent::KernelHello { level, cwd, wsl } => Some((*level, cwd.clone(), wsl.clone())),
+        _ => None,
+    });
+    let in_ubuntu = EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home/dev".into() };
+    assert_eq!(hello, Some((KernelLevel::Full, Some(in_ubuntu), world.wsl.clone())));
+    // OSC 7 of a program in the distribution is a path there too.
+    let run = world.run("cd /tmp", b"\x1b]7;file://pc/tmp/x%20y\x07", Some(0), "/tmp");
+    let (_, cwd, _) = world.finished(run).expect("finished");
+    assert_eq!(cwd, Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/tmp".into() }));
+}
+
+/// Host.md "Paths and links (1.3)": a WSL2 kernel that runs through its agent hands path and
+/// link questions to the driver, whose answer goes out once, on the connection that asked; in
+/// fallback mode the session answers UNAVAILABLE at once.
+#[test]
+fn a_wsl_kernel_answers_path_questions_through_its_agent_on_the_connection_that_asked() {
+    use console_protocol::host::{PathAnswer, PathQuery, Resolution};
+    let ask = |world: &mut World, req: u64| {
+        let query = PathQuery {
+            req,
+            path: EnvPath::Host(absolute("file.txt").into()),
+            to: ExecEnv::Wsl { distro: "Ubuntu".into() },
+        };
+        let body = pb::daemon_message::Body::TranslatePath((&query).try_into().unwrap());
+        world.engine.receive(message(body), 0, world.at()).unwrap();
+        world.settle();
+    };
+    let mut world = wsl_world(None);
+    world.start();
+    ask(&mut world, 5);
+    let Some(Action::Translate { epoch, query }) = world.questions.pop() else {
+        panic!("the question went to the driver: {:?}", world.questions)
+    };
+    assert_eq!(query.req, 5);
+    assert!(world.path_answers.is_empty(), "nothing answered before the agent did");
+    let found = EnvPath::Wsl { distro: "Ubuntu".into(), path: "/mnt/c/file.txt".into() };
+    world.engine.path_answered(epoch, PathAnswer { req: 5, resolution: Resolution::Found(found) });
+    world.settle();
+    let Some(HostBody::PathTranslated(answer)) = world.path_answers.pop() else {
+        panic!("an answer")
+    };
+    let answer = PathAnswer::try_from(answer).unwrap();
+    assert!(matches!(answer.resolution, Resolution::Found(_)) && answer.req == 5);
+    // An answer for a connection that is gone is dropped.
+    ask(&mut world, 6);
+    let Some(Action::Translate { epoch, .. }) = world.questions.pop() else { panic!("asked") };
+    world.connect();
+    let late = PathAnswer { req: 6, resolution: Resolution::None };
+    world.engine.path_answered(epoch, late);
+    world.settle();
+    assert!(world.path_answers.is_empty(), "the old connection's answer is dropped");
+
+    // Fallback mode: no agent to ask.
+    let mut fallback = wsl_world(Some(console_domain::kernel::WslFallbackReason::NotShipped));
+    fallback.launch(KernelLevel::Full);
+    ask(&mut fallback, 7);
+    assert!(fallback.questions.is_empty());
+    let Some(HostBody::PathTranslated(answer)) = fallback.path_answers.pop() else {
+        panic!("answered at once")
+    };
+    assert_eq!(PathAnswer::try_from(answer).unwrap().resolution, Resolution::Unavailable);
+}
+
+/// Spec §6.6 `Lost`: a WSL2 kernel whose agent went away is lost, and its run in progress ends
+/// with it; the event says why.
+#[test]
+fn a_lost_wsl_kernel_ends_with_kernel_lost() {
+    let mut world = wsl_world(None);
+    world.start();
+    let (run, token) = world.submit("sleep 100");
+    world.pty(&Marker::Start { run_id: run, token, discarded: 0 }.encode());
+    world.pty(b"working\r\n");
+    world.engine.kernel_lost(console_domain::kernel::LostReason::WslStopped, world.at());
+    world.engine.pty_closed(world.at());
+    world.settle();
+    assert!(matches!(
+        world.events.last(),
+        Some(HostEvent::KernelLost { reason: console_domain::kernel::LostReason::WslStopped, .. })
+    ));
+    assert!(!world.events.iter().any(|event| matches!(event, HostEvent::KernelExited { .. })));
+    assert_eq!(world.run_lines(run), ["working"]);
+}

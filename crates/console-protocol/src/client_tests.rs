@@ -1266,6 +1266,7 @@ fn kernel_status_carries_the_last_input_for_the_typing_indicator() {
         size: console_domain::kernel::TerminalSize::new(80, 24).unwrap(),
         cwd: None,
         fallback_run: None,
+        wsl: None,
     };
     let other = LastInput { at: Timestamp(100_000), here: false };
     let change = KernelSessionChange { info: info.clone(), last_input: Some(other) };

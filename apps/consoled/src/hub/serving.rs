@@ -184,6 +184,14 @@ impl Hub {
             Request::Input(input) => self.input(conn, input),
             Request::Resize(resize) => self.resize(conn, resize),
             Request::Complete(complete) => self.complete(conn, request_id, complete),
+            // Through a WSL2 kernel's host (module `wsl_paths`); the notebook answers for the
+            // host.
+            Request::TranslatePath(translate) => {
+                return self.translate_path_in_wsl(conn, request_id, translate);
+            }
+            Request::ResolveLink(resolve) => {
+                return self.resolve_link_in_wsl(conn, request_id, resolve);
+            }
             Request::QueryHistory(query) => self.query_history(conn, request_id, query),
             Request::DecideClipboard(decide) => self.decide_clipboard(conn, decide),
             _ => return None,

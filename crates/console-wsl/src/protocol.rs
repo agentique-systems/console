@@ -325,6 +325,34 @@ pub struct Spawn {
     /// The kernel session's CROP token: the agent relays a producer connection only after it
     /// presented this token. `None`: no CROP for this session; the socket is closed.
     pub crop_token: Option<Vec<u8>>,
+    /// The `console` command line installed next to the agent (spec §9.2): the agent checks the
+    /// installed file and copies the checked bytes to `bin/console` in its files directory,
+    /// which the host put on the kernel's `PATH`. `None`: none ships.
+    pub cli: Option<Box<CliLink>>,
+}
+
+/// The `console` command line the host installed next to the agent ([`Spawn::cli`]): the file's
+/// name in the install directory and its SHA-256. The agent copies it into the session only
+/// when the installed file is a regular file of the user that nobody else can write, and its
+/// bytes have this checksum (ADR-116 amendment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliLink {
+    /// The file name: 1 to [`MAX_TEXT`] bytes of ASCII letters, digits, `.`, `_`, `+`, `-`, not
+    /// starting with `.` or `-`.
+    pub name: Vec<u8>,
+    /// Its SHA-256.
+    pub sha256: [u8; 32],
+}
+
+/// Checks a file name of the install directory ([`CliLink::name`]).
+fn check_file_name(name: &[u8]) -> Result<(), A1Error> {
+    let allowed = |byte: &u8| byte.is_ascii_alphanumeric() || b"._+-".contains(byte);
+    let plain = !name.is_empty() && name.iter().all(allowed) && !name.starts_with(b".");
+    if plain && !name.starts_with(b"-") {
+        Ok(())
+    } else {
+        Err(A1Error::Malformed("a CLI file name"))
+    }
 }
 
 /// A message from the agent to the host.
@@ -946,6 +974,14 @@ impl ToAgent {
                     return Err(A1Error::Limit("CROP token"));
                 }
                 out.option_bytes(spawn.crop_token.as_deref(), *TOKEN_LEN.end(), "CROP token")?;
+                if let Some(cli) = &spawn.cli {
+                    check_file_name(&cli.name)?;
+                }
+                let name = spawn.cli.as_ref().map(|cli| cli.name.as_slice());
+                out.option_bytes(name, MAX_TEXT, "CLI file name")?;
+                if let Some(cli) = &spawn.cli {
+                    out.bytes(&cli.sha256, cli.sha256.len(), "CLI checksum")?;
+                }
             }
             ToAgent::PtyInput(data) => {
                 out = Out::new(tag::PTY_INPUT);
@@ -1042,6 +1078,17 @@ impl ToAgent {
                 if crop_token.as_ref().is_some_and(|token| !TOKEN_LEN.contains(&token.len())) {
                     return Err(A1Error::Malformed("a CROP token"));
                 }
+                let cli = match input.option_bytes(MAX_TEXT)? {
+                    Some(name) => {
+                        check_file_name(&name)?;
+                        let sha256: [u8; 32] = input
+                            .bytes(32)?
+                            .try_into()
+                            .map_err(|_| A1Error::Malformed("a CLI checksum"))?;
+                        Some(Box::new(CliLink { name, sha256 }))
+                    }
+                    None => None,
+                };
                 ToAgent::Spawn(Spawn {
                     program,
                     args,
@@ -1053,6 +1100,7 @@ impl ToAgent {
                     channel,
                     user,
                     crop_token,
+                    cli,
                 })
             }
             tag::PTY_INPUT => ToAgent::PtyInput(input.data()?),

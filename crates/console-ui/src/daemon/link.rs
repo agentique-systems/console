@@ -31,6 +31,7 @@ use std::sync::Arc;
 use console_domain::clipboard::{ClipboardPolicy, ClipboardRequest};
 use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, NewCell, Snapshot};
+use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{
     AssetId, CellId, DocumentId, ItemId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId,
@@ -45,7 +46,9 @@ use console_domain::search::{SearchPage, SearchRequest};
 use console_domain::workspace::{
     LayoutNode, ScrollAnchor, Surface, View, Workspace, WorkspaceSettings,
 };
-use console_protocol::client::{ClipboardSettled, ItemContent, LastInput, WorkbenchChange};
+use console_protocol::client::{
+    ClipboardSettled, ItemContent, LastInput, ResolvedLink, WorkbenchChange,
+};
 use console_protocol::common::ErrorCode;
 
 use crate::rich::image::ImageRefusal;
@@ -462,6 +465,22 @@ pub enum DaemonEvent {
         /// The request's id.
         id: u64,
     },
+    /// The answer to [`DaemonRequest::TranslatePath`]: the path, or the daemon's reason
+    /// (untrusted text, shown only bounded).
+    PathTranslated {
+        /// The request's id.
+        id: u64,
+        /// The path in the environment asked for.
+        result: Result<EnvPath, String>,
+    },
+    /// The answer to [`DaemonRequest::ResolveLink`]: where the file opens (checked to be a
+    /// local file, `ResolvedLink::validate`), or the daemon's reason.
+    LinkResolved {
+        /// The request's id.
+        id: u64,
+        /// The file.
+        result: Result<ResolvedLink, String>,
+    },
     /// A request failed; `error` is the daemon's text (untrusted, shown only bounded).
     Failed {
         /// What was asked for.
@@ -747,5 +766,26 @@ pub enum DaemonRequest {
         end: u64,
         /// Set once the pane that asked no longer wants it: the fetch stops between pages.
         cancel: Cancel,
+    },
+    /// The same file in another execution environment (`translate_path`, client 2.3, spec
+    /// §13.4: a file dropped on a WSL2 surface), translated inside the distribution. Answered
+    /// with [`DaemonEvent::PathTranslated`].
+    TranslatePath {
+        /// Names the answer.
+        id: u64,
+        /// An absolute path.
+        path: EnvPath,
+        /// The environment wanted.
+        to: ExecEnv,
+    },
+    /// The file a `file:` URI printed in a kernel session names (`resolve_link`, client 2.3,
+    /// spec §13.4). Answered with [`DaemonEvent::LinkResolved`].
+    ResolveLink {
+        /// Names the answer.
+        id: u64,
+        /// The kernel session that printed it.
+        kernel: KernelSessionId,
+        /// The URI.
+        uri: String,
     },
 }

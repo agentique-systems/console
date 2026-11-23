@@ -16,10 +16,11 @@ use console_domain::item::{
     AssetRef, ERROR_ITEM_KIND, ItemError, ItemState, OutputItem, Provenance, fallback_preview,
     sanitize_error_reason, sanitize_fallback_text, valid_kind, valid_media_type, validate_content,
 };
-use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
+use console_domain::kernel::{
+    FailureReason, KernelExit, KernelLevel, LaunchSpec, LostReason, TerminalSize,
+};
 use console_domain::limits::{
-    MAX_ASSET_BYTES, MAX_ASSET_PART_BYTES, MAX_ITEM_ASSETS, MAX_ITEM_ERROR_BYTES,
-    MAX_WSL_USER_BYTES, has_control_chars,
+    MAX_ASSET_BYTES, MAX_ASSET_PART_BYTES, MAX_ITEM_ASSETS, MAX_ITEM_ERROR_BYTES, has_control_chars,
 };
 use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::run::RunStatus;
@@ -33,8 +34,9 @@ use crate::common::convert::{
     ConvertError, WireId, clipboard_verdict_from_wire, clipboard_verdict_to_wire,
     completion_items_to_wire, failure_from_wire, failure_to_wire, id, item_state_from_wire,
     item_state_to_wire, kernel_completion_from_wire, kernel_completion_to_wire,
-    kernel_level_from_wire, kernel_level_to_wire, needs_c2_2_keys, optional_id, optional_id_bytes,
-    optional_path, reported_path, run_status_from_wire, run_status_to_wire,
+    kernel_level_from_wire, kernel_level_to_wire, lost_from_wire, lost_to_wire, needs_c2_2_keys,
+    optional_id, optional_id_bytes, optional_path, reported_path, run_status_from_wire,
+    run_status_to_wire,
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
@@ -211,10 +213,18 @@ pub fn is_reliable(body: &HostBody) -> bool {
             | HostBody::RunFinished(_)
             | HostBody::Output(_)
             | HostBody::KernelExited(_)
+            | HostBody::KernelLost(_)
             | HostBody::SpawnFailed(_)
             | HostBody::CropItem(_)
             | HostBody::CropAssetPart(_)
     )
+}
+
+/// True for the host messages that end the session (spec §6.6 final states): `kernel_exited`,
+/// (1.3) `kernel_lost`, and `spawn_failed`. Each is the host's last reliable message.
+#[must_use]
+pub fn ends_session(body: &HostBody) -> bool {
+    matches!(body, HostBody::KernelExited(_) | HostBody::KernelLost(_) | HostBody::SpawnFailed(_))
 }
 
 /// True when a host message counts against the credit the daemon granted: only data, `output`,
@@ -847,9 +857,10 @@ pub enum HostEvent {
         level: KernelLevel,
         /// The kernel's working directory.
         cwd: Option<EnvPath>,
-        /// For a kernel inside a WSL2 distribution (host 1.3): who it runs as; `None` for a
-        /// host kernel and from a host below 1.3.
-        wsl: Option<WslIdentity>,
+        /// For a kernel inside a WSL2 distribution (host 1.3): who it runs as through its
+        /// agent, or its fallback mode and why (spec §6.10); `None` for a host kernel and from
+        /// a host below 1.3.
+        wsl: Option<WslKernel>,
     },
     /// A run's start marker arrived.
     RunStarted {
@@ -894,8 +905,30 @@ pub enum HostEvent {
         /// When.
         at: Timestamp,
     },
+    /// The kernel was lost (host 1.3; spec §6.6 `Lost`): its pseudoterminal ended with no exit
+    /// to report, for example a WSL2 kernel's agent when the VM stopped (spec §6.8).
+    KernelLost {
+        /// Why.
+        reason: LostReason,
+        /// When.
+        at: Timestamp,
+    },
     /// The kernel could not start.
     SpawnFailed(FailureReason),
+}
+
+impl HostEvent {
+    /// Whether this event ends the session (spec §6.6 final states); it is then the host's
+    /// last reliable message.
+    #[must_use]
+    pub fn ends_session(&self) -> bool {
+        matches!(
+            self,
+            HostEvent::KernelExited { .. }
+                | HostEvent::KernelLost { .. }
+                | HostEvent::SpawnFailed(_)
+        )
+    }
 }
 
 /// A command from the daemon to its session host.
@@ -952,16 +985,17 @@ pub enum HostCommand {
 impl From<&HostEvent> for HostBody {
     fn from(event: &HostEvent) -> Self {
         match event {
-            HostEvent::KernelHello { level, cwd, wsl } => HostBody::KernelHello(pb::KernelHello {
-                level: kernel_level_to_wire(*level),
-                cwd: reported_path(cwd.as_ref()),
-                // What the distribution reported is untrusted: an invalid one is dropped, so the
-                // daemon never refuses the reliable hello because of it.
-                wsl: wsl.as_ref().filter(|wsl| wsl.validate().is_ok()).map(|wsl| pb::WslIdentity {
-                    user: wsl.user.clone(),
-                    shell: wsl.shell.clone(),
-                }),
-            }),
+            HostEvent::KernelHello { level, cwd, wsl } => {
+                // What the distribution reported is untrusted: an invalid identity is dropped,
+                // so the daemon never refuses the reliable hello because of it.
+                let (identity, fallback) = wsl_kernel_to_wire(wsl.as_ref());
+                HostBody::KernelHello(pb::KernelHello {
+                    level: kernel_level_to_wire(*level),
+                    cwd: reported_path(cwd.as_ref()),
+                    wsl: identity,
+                    fallback,
+                })
+            }
             HostEvent::RunStarted { run, at, cwd, type_ahead_discarded } => {
                 HostBody::RunStarted(pb::RunStarted {
                     run: run.to_wire(),
@@ -998,6 +1032,9 @@ impl From<&HostEvent> for HostBody {
             HostEvent::KernelExited { exit, at } => {
                 HostBody::KernelExited(pb::KernelExited { exit: Some((*exit).into()), at_ms: at.0 })
             }
+            HostEvent::KernelLost { reason, at } => {
+                HostBody::KernelLost(pb::KernelLost { reason: lost_to_wire(*reason), at_ms: at.0 })
+            }
             HostEvent::SpawnFailed(reason) => {
                 HostBody::SpawnFailed(pb::SpawnFailed { reason: failure_to_wire(*reason) })
             }
@@ -1016,7 +1053,7 @@ impl TryFrom<HostBody> for HostEvent {
                 // Presentation only, and untrusted: an identity this daemon finds invalid (a
                 // host of another build, other limits) reads as absent, so the reliable hello is
                 // never refused for it.
-                wsl: hello.wsl.and_then(|wsl| WslIdentity::try_from(wsl).ok()),
+                wsl: wsl_kernel_from_wire(hello.wsl, hello.fallback)?,
             },
             HostBody::RunStarted(s) => HostEvent::RunStarted {
                 run: id("run", &s.run)?,
@@ -1063,6 +1100,10 @@ impl TryFrom<HostBody> for HostEvent {
             HostBody::KernelExited(e) => HostEvent::KernelExited {
                 exit: e.exit.ok_or(ConvertError::Missing("exit"))?.try_into()?,
                 at: Timestamp(e.at_ms),
+            },
+            HostBody::KernelLost(lost) => HostEvent::KernelLost {
+                reason: lost_from_wire(lost.reason)?,
+                at: Timestamp(lost.at_ms),
             },
             HostBody::SpawnFailed(f) => HostEvent::SpawnFailed(failure_from_wire(f.reason)?),
             HostBody::CropItem(_) | HostBody::CropAssetPart(_) => {
@@ -1284,41 +1325,55 @@ impl TryFrom<pb::Completions> for CompletionReply {
 // Host 1.3: a WSL2 kernel's identity, CROP messages, path and link questions
 // ---------------------------------------------------------------------------------------------
 
-/// Who a WSL2 kernel runs as (host 1.3 `kernel_hello`; spec §6.10): the distribution's user and
-/// that user's default shell from `/etc/passwd`, as the agent found them. Untrusted (spec §12.1).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct WslIdentity {
-    /// The user: 1 to [`MAX_WSL_USER_BYTES`] bytes without control characters.
-    pub user: String,
-    /// The shell: an absolute POSIX path ([`EnvPath::validate`] rules).
-    pub shell: String,
-}
+/// How a WSL2 kernel runs and who it runs as (host 1.3 `kernel_hello`; spec §6.10), as the
+/// domain has it. The identity is untrusted text from the distribution (spec §12.1).
+pub use console_domain::kernel::{WslFallbackReason, WslIdentity, WslKernel};
 
-impl WslIdentity {
-    /// Checks the user's bounds and that the shell is an absolute path without control
-    /// characters, at most [`console_domain::limits::MAX_PATH_BYTES`].
-    pub fn validate(&self) -> Result<(), ConvertError> {
-        let invalid = |reason: &str| ConvertError::Invalid { field: "wsl", reason: reason.into() };
-        if self.user.is_empty()
-            || self.user.len() > MAX_WSL_USER_BYTES
-            || has_control_chars(&self.user)
-        {
-            return Err(invalid("invalid user"));
-        }
-        let shell = EnvPath::Wsl { distro: "d".into(), path: self.shell.clone() };
-        shell.validate().map_err(|e| invalid(&e.to_string()))
-    }
-}
-
-/// Checked ([`WslIdentity::validate`]).
+/// Checked ([`WslIdentity::is_valid`]).
 impl TryFrom<pb::WslIdentity> for WslIdentity {
     type Error = ConvertError;
 
     fn try_from(wsl: pb::WslIdentity) -> Result<Self, ConvertError> {
         let wsl = WslIdentity { user: wsl.user, shell: wsl.shell };
-        wsl.validate()?;
+        if !wsl.is_valid() {
+            return Err(ConvertError::Invalid {
+                field: "wsl",
+                reason: "user or shell out of bounds".into(),
+            });
+        }
         Ok(wsl)
     }
+}
+
+/// A WSL2 kernel's hello facts on the wire (`kernel_hello.wsl` and `.fallback`): an identity
+/// that fails its bounds is dropped, so the reliable hello never carries one a daemon refuses.
+fn wsl_kernel_to_wire(
+    wsl: Option<&WslKernel>,
+) -> (Option<pb::WslIdentity>, Option<crate::common::pb::WslFallback>) {
+    let Some(wsl) = wsl else { return (None, None) };
+    let identity = wsl.identity.as_ref().filter(|identity| identity.is_valid()).map(|identity| {
+        pb::WslIdentity { user: identity.user.clone(), shell: identity.shell.clone() }
+    });
+    (identity, wsl.fallback.map(crate::common::convert::wsl_fallback_to_wire))
+}
+
+/// A hello's WSL2 facts read back: an identity out of bounds reads as absent (presentation only:
+/// the reliable hello is never refused for it); a fallback of an unknown mode or reason reads
+/// as one of an unknown reason (`wsl_fallback_from_wire`); a fallback comes without an
+/// identity.
+fn wsl_kernel_from_wire(
+    identity: Option<pb::WslIdentity>,
+    fallback: Option<crate::common::pb::WslFallback>,
+) -> Result<Option<WslKernel>, ConvertError> {
+    let fallback = fallback.map(crate::common::convert::wsl_fallback_from_wire);
+    if fallback.is_some() && identity.is_some() {
+        return Err(ConvertError::Invalid {
+            field: "fallback",
+            reason: "a kernel in fallback mode has no agent identity".into(),
+        });
+    }
+    let identity = identity.and_then(|identity| WslIdentity::try_from(identity).ok());
+    Ok((identity.is_some() || fallback.is_some()).then_some(WslKernel { identity, fallback }))
 }
 
 /// A CROP item as the session host relays it (host 1.3 `crop_item`; ADR-115).

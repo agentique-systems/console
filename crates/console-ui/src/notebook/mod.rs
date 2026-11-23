@@ -17,7 +17,9 @@
 //! Closing it ends nothing (spec §3.10).
 
 mod commands;
+mod drop;
 mod find;
+mod links;
 mod model;
 mod pane;
 mod runbook;

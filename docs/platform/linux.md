@@ -91,8 +91,9 @@ the one before:
    shell, started as a login shell with the environment of steps 1 and 2, prints its
    environment, which replaces it (its profile's changes on top).
 4. Console's own variables (`TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`,
-   `CONSOLE_KERNEL_SESSION_ID`, the session's CROP variables), with Console's internal ones and
-   inherited CROP variables removed.
+   `CONSOLE_KERNEL_SESSION_ID`, `CONSOLE_CHANNEL` (the release channel of the session's daemon,
+   which `console` uses when `--channel` is not given), the session's CROP variables), with
+   Console's internal ones and inherited CROP variables removed.
 5. The profile's overrides (`LaunchSpec.env_overrides`).
 
 Tested on a builder with a user manager: a variable set with `systemctl --user set-environment`

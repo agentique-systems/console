@@ -20,7 +20,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use console_wsl::install::{cleanup_args, install_args, install_result, start_args};
+use console_wsl::install::{
+    cleanup_args, cli_cleanup_args, install_args, install_result, start_args,
+};
 use console_wsl::protocol::Refusal;
 use console_wsl::{AgentBinary, CheckOutcome, FallbackReason, WslTarget};
 
@@ -202,15 +204,41 @@ fn install(
     if cancel.is_cancelled() {
         return Err(LaunchError::Cancelled);
     }
-    install_result(code).map_err(LaunchError::Fallback)
+    install_result(code).map_err(LaunchError::Fallback)?;
+    // The command line that ships with the agent goes in by the same install (spec §9.2). The
+    // agent runs without it: a failure is logged, and its kernels have no `console`.
+    if let Some(cli) = agent.cli() {
+        let installed = install_args(target, cli.file_name())
+            .map_err(|_| FallbackReason::InstallFailed)
+            .and_then(|args| {
+                run(launcher.command(&args, true), Some(cli.bytes.clone()), timeout, cancel)
+                    .map_err(|_| FallbackReason::InstallFailed)
+            })
+            .and_then(install_result);
+        if cancel.is_cancelled() {
+            return Err(LaunchError::Cancelled);
+        }
+        if let Err(reason) = installed {
+            tracing::warn!(reason = reason.as_str(), "the console command line was not installed");
+        }
+    }
+    Ok(())
 }
 
-/// Removes older copies of the agent, on a thread of its own; its failure is harmless.
+/// Removes older copies of the agent and of the command line, on a thread of its own; its
+/// failure is harmless.
 fn clean_up(launcher: &WslLauncher, target: &WslTarget<'_>, agent: &AgentBinary) {
     let Ok(args) = cleanup_args(target, &agent.file_name()) else { return };
     let command = launcher.command(&args, false);
+    let cli = agent
+        .cli()
+        .and_then(|cli| cli_cleanup_args(target, cli.file_name()).ok())
+        .map(|args| launcher.command(&args, false));
     let started = std::thread::Builder::new().name("wsl-cleanup".into()).spawn(move || {
         let _ = run(command, None, Duration::from_secs(30), &Cancel::new());
+        if let Some(cli) = cli {
+            let _ = run(cli, None, Duration::from_secs(30), &Cancel::new());
+        }
     });
     if let Err(error) = started {
         tracing::debug!(%error, "no thread for the cleanup of older agents");

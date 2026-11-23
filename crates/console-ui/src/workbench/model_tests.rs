@@ -69,6 +69,7 @@ impl Daemon {
                 size: TerminalSize::new(80, 24).unwrap(),
                 cwd: None,
                 fallback_run: None,
+                wsl: None,
             };
             surface.kernel = Some(info.id);
             self.kernels.push(info);

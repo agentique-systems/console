@@ -96,10 +96,15 @@ fn agent_path() -> Result<PathBuf> {
     bail!("no agent below {}: run `cargo xtask wsl-agent` first", profile.display())
 }
 
-/// The agent as the session host ships and installs it.
+/// The agent as the session host ships and installs it: with the Linux `console` beside it.
 fn agent_binary() -> Result<AgentBinary> {
     let arch = AgentArch::of_this_machine().context("an architecture")?;
-    Ok(AgentBinary::new(arch, env!("CARGO_PKG_VERSION"), std::fs::read(agent_path()?)?)?)
+    let path = agent_path()?;
+    let agent = AgentBinary::new(arch, env!("CARGO_PKG_VERSION"), std::fs::read(&path)?)?;
+    Ok(match std::fs::read(path.with_file_name("console")) {
+        Ok(cli) => agent.with_cli(cli),
+        Err(_) => agent,
+    })
 }
 
 fn launcher() -> Result<WslLauncher> {
@@ -107,7 +112,8 @@ fn launcher() -> Result<WslLauncher> {
 }
 
 fn setup(agent: PathBuf) -> Result<WslSetup> {
-    Ok(WslSetup { launcher: launcher()?, agent, timeouts: Timeouts::default() })
+    let cli = agent.with_file_name("console");
+    Ok(WslSetup { launcher: launcher()?, agent, cli, timeouts: Timeouts::default() })
 }
 
 fn launch(distro: &str, program: &str, level: KernelLevel) -> LaunchSpec {
@@ -311,6 +317,15 @@ impl Running {
 /// Starts `launch` through `setup` like the session host, collecting what the kernel's threads
 /// hand over.
 fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<(Running, Duration)> {
+    start_with(launch, setup, None)
+}
+
+/// [`start`] with the session's CROP endpoint, as the session host offers it.
+fn start_with(
+    launch: &LaunchSpec,
+    setup: &WslSetup,
+    crop: Option<&Arc<console_host::crop::Endpoint>>,
+) -> Result<(Running, Duration)> {
     let (output_tx, output_rx) = output_queue();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
@@ -320,7 +335,8 @@ fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<(Running, Duration)> {
         output: output_tx,
         events: event_tx,
         lines: lines_tx,
-        crop: None,
+        crop,
+        channel: "test",
     };
     let size = TerminalSize::new(120, 40).expect("a valid size");
     let started = Instant::now();
@@ -386,6 +402,26 @@ fn installed_path(distro: &str, agent: &AgentBinary) -> Result<String> {
 }
 
 // --- end to end -------------------------------------------------------------------------------
+
+/// Spec §10.5: the distribution is detected as a profile, "<distribution> (WSL)" that runs the
+/// user's default shell, through `wsl.exe --list --verbose` (not the `Lxss` fallback).
+#[test]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
+fn live_0_the_distribution_is_detected() -> Result<()> {
+    let Some(distro) = distro("live_0_the_distribution_is_detected") else { return Ok(()) };
+    let started = Instant::now();
+    let detection = console_platform::profiles::detect();
+    println!("MEASURE profiles.detect_ms {:.0}", started.elapsed().as_secs_f64() * 1000.0);
+    println!("warnings: {:?}", detection.warnings);
+    let id = format!("wsl:{distro}");
+    let profile = detection.profiles.iter().find(|p| p.id == id).context("no WSL profile")?;
+    println!("detected: {} {:?}", profile.name, profile.launch);
+    ensure!(profile.name == format!("{distro} (WSL)"), "{}", profile.name);
+    ensure!(profile.launch.env == ExecEnv::Wsl { distro: distro.clone() });
+    ensure!(profile.launch.program.is_empty(), "{:?}", profile.launch.program);
+    ensure!(detection.warnings.iter().all(|w| !w.contains("Lxss")), "{:?}", detection.warnings);
+    Ok(())
+}
 
 /// Install and checksum on a fresh distribution, then Full-level bash through the agent: hello,
 /// runs and their status, M-05, interrupt, terminate, kill; the start-up cost, cold and warm.
@@ -626,6 +662,7 @@ fn live_3_crop_through_the_agents_socket() -> Result<()> {
         channel: false,
         user: None,
         crop_token: None,
+        cli: None,
     };
     let offer = offer_wsl_crop(&mut spawn, &endpoint);
     let session = agent.spawn(spawn, TIMEOUT)?;
@@ -673,6 +710,76 @@ fn live_3_crop_through_the_agents_socket() -> Result<()> {
     ensure!(!root.stdout.contains("\"status\""), "{}", root.stdout);
     println!("CROP: a wrong token and root's connection were refused");
     session.pty.kill()?;
+    Ok(())
+}
+
+/// Spec §9.2, §9.1, §6.8: the Linux `console` the session host installs beside the agent, on a
+/// Full-level kernel's `PATH` once the agent checked it: `console show` attaches a table through
+/// the agent's socket to the session's endpoint; with no Console around it prints the text; in a
+/// kernel session without CROP (the fallback's) it says CROP is not available. The kernel's
+/// environment names its daemon's channel.
+#[test]
+#[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
+fn live_3b_console_show_inside_the_distribution() -> Result<()> {
+    use console_host::crop::Endpoint;
+    use console_protocol::host::CropMessage;
+    use console_session::CropTaken;
+    let Some(distro) = distro("live_3b_console_show_inside_the_distribution") else {
+        return Ok(());
+    };
+    let setup = setup(agent_path()?)?;
+    ensure!(setup.cli.is_file(), "no Linux console at {}", setup.cli.display());
+    let (submissions_tx, mut submissions) = mpsc::channel(1);
+    let endpoint = Arc::new(Endpoint::start(submissions_tx)?);
+    // The session host's loop: every submission is taken, and the items are kept.
+    let (items_tx, items) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Some(submission) = submissions.blocking_recv() {
+            let taken = match &submission.message {
+                CropMessage::Item(item) => {
+                    let _ = items_tx.send((item.kind.clone(), item.fallback_text.clone()));
+                    CropTaken::Item(console_domain::item::ItemState::Ok)
+                }
+                CropMessage::AssetPart(_) => CropTaken::Part,
+            };
+            let _ = submission.reply.send(taken);
+        }
+    });
+    let launch = launch(&distro, "/bin/bash", KernelLevel::Full);
+    let (bash, took) = start_with(&launch, &setup, Some(&endpoint))?;
+    println!("MEASURE start.agent.with_cli_ms {:.0}", took.as_secs_f64() * 1000.0);
+    ensure!(bash.kernel.wsl_fallback().is_none(), "{:?}", bash.kernel.wsl_fallback());
+    ensure!(bash.greet()? == "bash");
+    let from = bash.terminal.len();
+    let (_, exit) = bash.run("echo channel-$CONSOLE_CHANNEL at-$(command -v console)")?;
+    ensure!(exit == Some(0));
+    let at = bash.terminal.wait_for(b"channel-test at-/", from, TIMEOUT)?;
+    let line =
+        String::from_utf8_lossy(&bash.terminal.bytes_from(at)).lines().next().map(str::to_owned);
+    println!("console on the kernel's PATH: /{}", line.unwrap_or_default().trim());
+    let csv = "printf 'name,duration_ms\\nparse,12.4\\nrender,8.1\\n' > /tmp/results.csv";
+    ensure!(bash.run(csv)?.1 == Some(0));
+    let shown = Instant::now();
+    let (_, exit) = bash.run("console show /tmp/results.csv")?;
+    ensure!(exit == Some(0), "console show: {exit:?}");
+    let (kind, text) = items.recv_timeout(TIMEOUT).context("no item from console show")?;
+    println!("console show: {kind} after {:?}: {text:?}", shown.elapsed());
+    ensure!(kind == "console.table" && text.contains("parse"), "{kind}: {text}");
+    // Outside Console: the text.
+    let from = bash.terminal.len();
+    let outside = "env -u CONSOLE_CROP_ENDPOINT -u CONSOLE_CROP_TOKEN -u CONSOLE_KERNEL_SESSION_ID \
+                   console show /tmp/results.csv";
+    ensure!(bash.run(outside)?.1 == Some(0));
+    bash.terminal.wait_for(b"render", from, TIMEOUT)?;
+    // In a kernel session without CROP: it says so, and shows the text.
+    let from = bash.terminal.len();
+    let without =
+        "env -u CONSOLE_CROP_ENDPOINT -u CONSOLE_CROP_TOKEN console show /tmp/results.csv";
+    ensure!(bash.run(without)?.1 == Some(0));
+    bash.terminal.wait_for(b"CROP is not available", from, TIMEOUT)?;
+    ensure!(items.try_recv().is_err(), "no item without the endpoint");
+    bash.kernel.kill();
+    ensure!(bash.exit(TIMEOUT)? == KernelExit::Signal(9));
     Ok(())
 }
 

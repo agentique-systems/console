@@ -4,8 +4,8 @@
 //! (a surface title, a working directory) is bounded and its hidden characters are made visible
 //! ([`display_line`], [`display_cwd`]).
 
-use console_domain::env::EnvPath;
-use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState};
+use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState, WslFallbackReason};
 use console_domain::time::Timestamp;
 
 use crate::cell::display_cwd;
@@ -23,8 +23,9 @@ pub const LIVE_TITLE_MAX_COLS: usize = 120;
 pub const NO_SURFACE: &str = "No notebook";
 
 /// The kernel as a pane header names it: the program's name without directory and `.exe`,
-/// the integration level when it is not Full (spec §4.2), and the state when the kernel is
-/// not simply there (spec §6.6). For example `pwsh`, `cmd (prompt level)`,
+/// the integration level when it is not Full (spec §4.2), a WSL2 kernel's fallback mode and
+/// why (spec §6.10), and the state when the kernel is not simply there (spec §6.6). For example
+/// `pwsh`, `cmd (prompt level)`, `bash (raw) · WSL fallback: the agent did not start`,
 /// `pwsh · starting`, `bash · ended`.
 #[must_use]
 pub fn kernel_label(info: &KernelSessionInfo) -> String {
@@ -33,6 +34,10 @@ pub fn kernel_label(info: &KernelSessionInfo) -> String {
         KernelLevel::Full => {}
         KernelLevel::Prompt => label.push_str(" (prompt level)"),
         KernelLevel::Raw => label.push_str(" (raw)"),
+    }
+    if let Some(reason) = info.wsl.as_ref().and_then(|wsl| wsl.fallback) {
+        label.push_str(" · WSL fallback: ");
+        label.push_str(fallback_text(reason));
     }
     let state = match info.state {
         KernelState::Starting => Some("starting"),
@@ -49,11 +54,35 @@ pub fn kernel_label(info: &KernelSessionInfo) -> String {
     label
 }
 
+/// Why a WSL2 kernel runs `wsl.exe` under ConPTY instead of through its agent, in the pane's
+/// words (spec §6.10 "the surface shows that it is in fallback mode").
+#[must_use]
+pub fn fallback_text(reason: WslFallbackReason) -> &'static str {
+    match reason {
+        WslFallbackReason::NotShipped => "no agent ships for this machine",
+        WslFallbackReason::ArchUnsupported => "no agent for the distribution's architecture",
+        WslFallbackReason::RootUser => "the distribution's user is root",
+        WslFallbackReason::CheckFailed => "the distribution could not check the agent",
+        WslFallbackReason::InstallFailed => "the agent could not be installed",
+        WslFallbackReason::InstallDirNotPrivate => "the agent's install directory is not private",
+        WslFallbackReason::AgentFileNotPrivate => "the installed agent is writable by others",
+        WslFallbackReason::ChecksumMismatch => "the installed agent does not match its checksum",
+        WslFallbackReason::LaunchFailed => "the agent did not start",
+        WslFallbackReason::Unknown => "for a reason this version does not know",
+    }
+}
+
 /// The kernel's program name without directory and `.exe`, as the input editor's prompt shows
-/// it (spec §3.3 "Prompt line"): `pwsh`, `bash`, `cmd`.
+/// it (spec §3.3 "Prompt line"): `pwsh`, `bash`, `cmd`. A WSL2 kernel that names no program is
+/// its user's shell as the agent reported it (spec §6.10), or else its distribution's name.
 #[must_use]
 pub fn kernel_name(info: &KernelSessionInfo) -> String {
-    let program = &info.launch.program;
+    let reported = info.wsl.as_ref().and_then(|wsl| wsl.identity.as_ref());
+    let program = match (&info.launch.env, reported) {
+        (ExecEnv::Wsl { .. }, Some(identity)) if info.launch.program.is_empty() => &identity.shell,
+        (ExecEnv::Wsl { distro }, None) if info.launch.program.is_empty() => distro,
+        _ => &info.launch.program,
+    };
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let name = match name.len().checked_sub(4) {
         Some(stem) if name.is_char_boundary(stem) && name[stem..].eq_ignore_ascii_case(".exe") => {
@@ -133,6 +162,7 @@ mod tests {
             size: TerminalSize::new(80, 24).unwrap(),
             cwd: Some(EnvPath::Host(PathBuf::from("C:\\src\\api"))),
             fallback_run: None,
+            wsl: None,
         }
     }
 
@@ -180,6 +210,31 @@ mod tests {
             "cmd · failed to start"
         );
         assert_eq!(label(KernelLevel::Full, KernelState::Lost(LostReason::HostLost)), "cmd · lost");
+    }
+
+    /// Spec §6.10: a WSL2 kernel is named by its user's shell, and its fallback mode is shown
+    /// with its reason.
+    #[test]
+    fn a_wsl_kernel_is_named_by_its_shell_and_says_when_it_runs_in_fallback_mode() {
+        use console_domain::kernel::{WslIdentity, WslKernel};
+        let mut info = kernel("", KernelLevel::Full, KernelState::Idle);
+        info.launch.env = ExecEnv::Wsl { distro: "Ubuntu".into() };
+        info.cwd = None;
+        assert_eq!(kernel_label(&info), "Ubuntu", "before its hello: the distribution");
+        let identity = WslIdentity { user: "dev".into(), shell: "/usr/bin/zsh".into() };
+        info.wsl = Some(WslKernel { identity: Some(identity), fallback: None });
+        assert_eq!(kernel_label(&info), "zsh");
+        info.level = KernelLevel::Raw;
+        info.wsl = Some(WslKernel {
+            identity: None,
+            fallback: Some(WslFallbackReason::InstallDirNotPrivate),
+        });
+        assert_eq!(
+            kernel_label(&info),
+            "Ubuntu (raw) · WSL fallback: the agent's install directory is not private"
+        );
+        info.state = KernelState::Lost(LostReason::WslStopped);
+        assert!(kernel_label(&info).ends_with(" · lost"));
     }
 
     #[test]

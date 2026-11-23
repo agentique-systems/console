@@ -65,8 +65,8 @@ pub enum QuoteError {
 }
 
 /// Quotes `path` as a single word for `shell`, for insertion at its prompt (spec §11.3,
-/// Scenario O). The path must already be in the target session's syntax (see
-/// [`crate::path::translate`]); this function changes no separator and no letter.
+/// Scenario O). The path must already be in the target session's syntax (`console_wsl::path`
+/// translates it); this function changes no separator and no letter.
 pub fn quote_for_shell(path: &str, shell: ShellQuoting) -> Result<String, QuoteError> {
     let allowed_control = |ch: char| match shell {
         ShellQuoting::Posix | ShellQuoting::Fish | ShellQuoting::PowerShell => {
@@ -154,35 +154,6 @@ mod tests {
             quote("C:\\src\\app\\file.txt", ShellQuoting::Cmd),
             "\"C:\\src\\app\\file.txt\""
         );
-    }
-
-    #[test]
-    fn scenario_o_end_to_end_from_one_dropped_file() {
-        use std::path::PathBuf;
-
-        use console_domain::{EnvPath, ExecEnv};
-
-        use crate::path::{DistroMounts, translate};
-
-        // The workspace root is `C:\src\app`; Explorer hands over a Windows path.
-        let dropped = EnvPath::Host(PathBuf::from("C:\\src\\app\\file.txt"));
-        let mounts = DistroMounts::default();
-
-        let EnvPath::Host(for_powershell) = translate(&dropped, &ExecEnv::Host, &mounts).unwrap()
-        else {
-            panic!("a host path stays a host path");
-        };
-        assert_eq!(
-            quote(for_powershell.to_str().unwrap(), ShellQuoting::PowerShell),
-            "'C:\\src\\app\\file.txt'"
-        );
-
-        let bash = ExecEnv::Wsl { distro: "Ubuntu".into() };
-        let EnvPath::Wsl { path: for_bash, .. } = translate(&dropped, &bash, &mounts).unwrap()
-        else {
-            panic!("a WSL2 surface receives a WSL2 path");
-        };
-        assert_eq!(quote(&for_bash, ShellQuoting::Posix), "'/mnt/c/src/app/file.txt'");
     }
 
     #[test]
@@ -382,6 +353,24 @@ mod tests {
         ) {
             let quoted = quote(&path, ShellQuoting::PowerShell);
             prop_assert_eq!(powershell_unquote(&quoted), Some(path));
+        }
+
+        /// Very long paths (Windows long paths reach 32,767 UTF-16 units; Linux `PATH_MAX` is
+        /// 4096 bytes) of spaces, quotes, `$`, backticks, and non-ASCII text: every shell reads
+        /// back exactly the path.
+        #[test]
+        fn long_paths_round_trip_in_every_shell(
+            parts in prop::collection::vec("[ a-z'$`\"\\\\\u{e9}\u{4e2d}\u{1f600}\u{2019}]{16,64}", 60..160)
+        ) {
+            let path = format!("/{}", parts.join("/"));
+            prop_assert!(path.len() > 1000);
+            prop_assert_eq!(posix_unquote(&quote(&path, ShellQuoting::Posix)), Some(path.clone()));
+            prop_assert_eq!(fish_unquote(&quote(&path, ShellQuoting::Fish)), Some(path.clone()));
+            let windows = path.replace(['"', '/'], "\\");
+            prop_assert_eq!(
+                powershell_unquote(&quote(&windows, ShellQuoting::PowerShell)),
+                Some(windows.clone())
+            );
         }
 
         /// A quoted cmd word has exactly two `"`, no `%`, and no control character, so cmd

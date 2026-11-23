@@ -161,6 +161,24 @@ impl HostConnection {
         self.flush().await
     }
 
+    /// Asks the host for a path in another environment ([`Link::translate_path`]).
+    pub async fn translate_path(
+        &mut self,
+        query: &console_protocol::host::PathQuery,
+    ) -> Result<(), ConnectionError> {
+        self.link.translate_path(query)?;
+        self.flush().await
+    }
+
+    /// Asks the host which file a `file:` URI names ([`Link::resolve_link`]).
+    pub async fn resolve_link(
+        &mut self,
+        query: &console_protocol::host::LinkQuery,
+    ) -> Result<(), ConnectionError> {
+        self.link.resolve_link(query)?;
+        self.flush().await
+    }
+
     /// Tells the host the daemon's verdict on its OSC 52 writes ([`Link::clipboard_verdict`]).
     pub async fn clipboard_verdict(
         &mut self,

@@ -33,7 +33,9 @@ use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::InputEvent;
 use console_platform::spawn::SpawnError;
 use console_protocol::Channel;
-use console_protocol::host::{CompletionQuery, CompletionReply};
+use console_protocol::host::{
+    CompletionQuery, CompletionReply, LinkQuery, MAX_PATH_QUESTIONS, PathQuery, Resolution,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -42,7 +44,7 @@ use super::connection::{
 };
 use super::link::{DaemonIdentity, FromHost, LinkError};
 use crate::hub::{SharedHub, lock};
-use crate::notebook::{HostFailure, HostRequest};
+use crate::notebook::{HostFailure, HostRequest, PathQuestion, PathResolution};
 use crate::serving::InputTicket;
 
 /// How long a host that was just started may take to listen *(tunable)*. A fresh Windows
@@ -281,6 +283,9 @@ struct Pending {
     /// Who waits for the answer to each `complete`, by its `req`. An answer nobody waits for
     /// any more (the asker's deadline passed) is dropped.
     completions: HashMap<u64, oneshot::Sender<CompletionReply>>,
+    /// Who waits for the answer to each path or link question (host 1.3), by its `req`: at
+    /// most [`MAX_PATH_QUESTIONS`] outstanding, answered or not by their askers' deadline.
+    paths: HashMap<u64, oneshot::Sender<Option<PathResolution>>>,
     next_req: u64,
 }
 
@@ -358,6 +363,16 @@ async fn serve(
                         let _ = asker.send(reply);
                     }
                 }
+                Ok(Some(FromHost::PathAnswer(answer))) => {
+                    if let Some(asker) = pending.paths.remove(&answer.req) {
+                        let _ = asker.send(Some(PathResolution::Path(answer.resolution)));
+                    }
+                }
+                Ok(Some(FromHost::LinkAnswer(answer))) => {
+                    if let Some(asker) = pending.paths.remove(&answer.req) {
+                        let _ = asker.send(Some(PathResolution::Link(answer.resolution)));
+                    }
+                }
                 Ok(Some(FromHost::Clipboard(write))) => lock(hub).host_clipboard(kernel, write),
                 Ok(Some(FromHost::Crop { seq, receipt, credit })) => {
                     let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
@@ -427,5 +442,31 @@ async fn carry_out(
             Ok(())
         }
         HostRequest::Clipboard(verdict) => conn.clipboard_verdict(verdict).await,
+        HostRequest::Path { question, reply } => {
+            if !conn.link().asks_paths() {
+                let unavailable = match question {
+                    PathQuestion::Translate { .. } => PathResolution::Path(Resolution::Unavailable),
+                    PathQuestion::Resolve(_) => PathResolution::Link(Resolution::Unavailable),
+                };
+                let _ = reply.send(Some(unavailable));
+                return Ok(());
+            }
+            // Bounded, so that no client can make a distribution start `wslpath` without
+            // bound (host.md "Paths and links (1.3)").
+            if pending.paths.len() >= MAX_PATH_QUESTIONS {
+                let _ = reply.send(None);
+                return Ok(());
+            }
+            pending.next_req += 1;
+            let req = pending.next_req;
+            match question {
+                PathQuestion::Translate { path, to } => {
+                    conn.translate_path(&PathQuery { req, path, to }).await?;
+                }
+                PathQuestion::Resolve(uri) => conn.resolve_link(&LinkQuery { req, uri }).await?,
+            }
+            pending.paths.insert(req, reply);
+            Ok(())
+        }
     }
 }

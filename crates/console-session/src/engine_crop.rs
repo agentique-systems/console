@@ -15,8 +15,9 @@
 //!   item and refuses an invalid part).
 //! * **Never below 1.3** ([`host::supports_crop`]). While the current connection, or with none
 //!   the last one, is below 1.3 (or none was made yet), the endpoint answers "unavailable"
-//!   ([`CropGate::Unavailable`]) and nothing enters the sequence. While a CROP message waits for
-//!   an acknowledgement, only a daemon of 1.3 or later is accepted ([`Engine::hello_answered`]).
+//!   ([`CropGate::Unavailable`]) and nothing enters the sequence. While a CROP message (or a
+//!   `kernel_lost`, the other message of 1.3 in the sequence) waits for an acknowledgement, only
+//!   a daemon of 1.3 or later is accepted ([`Engine::hello_answered`]).
 //! * **Bounded.** The endpoint hands the engine a message only while the unacknowledged
 //!   messages leave room for one more frame within the 8 MB budget and no item waits for its
 //!   run ([`CropGate::Wait`]); otherwise it stops reading its connections, so producers block.
@@ -135,12 +136,7 @@ impl<S: VtScreen> Engine<S> {
     /// Before `event` goes into the sequence: items that waited for a run that ends without
     /// starting (or for a kernel that ends) go first, to an `Output` cell.
     pub(super) fn crop_before_event(&mut self, event: &HostEvent) {
-        if matches!(
-            event,
-            HostEvent::RunFinished { .. }
-                | HostEvent::KernelExited { .. }
-                | HostEvent::SpawnFailed(_)
-        ) {
+        if matches!(event, HostEvent::RunFinished { .. }) || event.ends_session() {
             self.crop.started = None;
             while let Some(mut item) = self.crop.waiting.pop_front() {
                 item.run = None;
@@ -158,6 +154,22 @@ impl<S: VtScreen> Engine<S> {
                 self.push_crop(&CropMessage::Item(item));
             }
         }
+    }
+
+    /// Whether the current daemon connection, or with none the last one, speaks host 1.3: only
+    /// then may a message of 1.3 enter the reliable sequence.
+    pub(super) fn crop_carried(&self) -> bool {
+        self.crop.carried
+    }
+
+    /// Puts a run event that only a daemon of 1.3 reads (`kernel_lost`) in the reliable
+    /// sequence. Like a CROP message, while it waits for its acknowledgement only a daemon of
+    /// 1.3 or later is accepted.
+    pub(super) fn push_only_1_3(&mut self, event: &HostEvent) {
+        // Items that waited for a run go first (`crop_before_event`): the event is the last
+        // message in.
+        self.push_event(event);
+        self.crop.unacked.push_back(self.next_seq - 1);
     }
 
     /// Puts a CROP message in the reliable sequence, as only valid messages go out.

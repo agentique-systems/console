@@ -193,6 +193,7 @@ mod tests {
             size: TerminalSize::new(80, 24).unwrap(),
             cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home/u".into() }),
             fallback_run: Some(RunId::new()),
+            wsl: None,
         }
     }
 
