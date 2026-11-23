@@ -11,8 +11,14 @@
 //!   is inherited from the calling process.
 //! * **macOS:** captured from a login shell once per [`LoginEnv`], because GUI applications do
 //!   not inherit the shell environment.
-//! * **Linux:** the process environment (the session / systemd user environment), or a
-//!   login-shell capture when [`LoginEnvOptions::capture_login_shell`] is set.
+//! * **Linux:** the session and systemd user environment, read at every
+//!   [`LoginEnv::current`] call: the environment the daemon was started with (the session's),
+//!   updated with the systemd user manager's environment as of now (`systemctl --user
+//!   show-environment`; a variable the manager holds wins), so that what the desktop session
+//!   or `systemctl --user set-environment` put there after the daemon started reaches the next
+//!   spawn. Without a user manager, the session's alone. With
+//!   [`LoginEnvOptions::capture_login_shell`], a login shell started with that environment is
+//!   captured instead, once per [`LoginEnv`]: its profile's changes on top of it.
 //!
 //! [`session_environment`] then removes Console-internal variables and inherited CROP
 //! variables, sets the terminal identity, and applies the Launch Spec's overrides (spec §3.4).
@@ -29,6 +35,8 @@ mod block;
 mod capture;
 #[cfg(any(windows, test))]
 mod regenv;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod systemd;
 #[cfg(windows)]
 mod windows;
 
@@ -169,9 +177,9 @@ pub struct LoginEnvOptions {
     pub shell: Option<PathBuf>,
     /// Upper bound for one capture; the shell is killed when it expires. Unused on Windows.
     pub timeout: Duration,
-    /// Linux: capture from a login shell instead of using the process environment (spec §6.7:
-    /// "optionally captured from a login shell (setting)"). macOS always captures; Windows
-    /// never does.
+    /// Linux: capture from a login shell, started with the session and systemd user
+    /// environment, instead of taking that environment as it is (spec §6.7: "optionally
+    /// captured from a login shell (setting)"). macOS always captures; Windows never does.
     pub capture_login_shell: bool,
     /// How long a failed capture is remembered. Until it has passed, calls fail at once with
     /// [`EnvError::CaptureBackoff`] instead of starting another shell, so a profile that hangs
@@ -196,7 +204,8 @@ impl Default for LoginEnvOptions {
 /// * Windows: [`current`](LoginEnv::current) rebuilds the block from the registry at every
 ///   call; it does not inherit from the calling process.
 /// * macOS: captured from a login shell once per `LoginEnv`, at the first successful call.
-/// * Linux: the process environment, or one login-shell capture when asked.
+/// * Linux: the session's environment updated with the systemd user manager's, read at every
+///   call, or one login-shell capture started from it when asked.
 ///
 /// The daemon creates one `LoginEnv` at start and calls `current` for every spawn.
 ///
@@ -238,6 +247,9 @@ impl LoginEnv {
     /// On Windows this reads the registry and the process token's user (about a millisecond)
     /// and fails only if the machine or user `Environment` key cannot be read.
     ///
+    /// On Linux without a capture it never fails: a user manager that cannot be asked (within
+    /// 2 s; logged) leaves the session's environment as it is.
+    ///
     /// Where a login shell is captured, the first call blocks for up to
     /// [`LoginEnvOptions::timeout`]. Calls that arrive meanwhile wait for that one capture and
     /// share its result. A failure is remembered for [`LoginEnvOptions::retry_after`]: until
@@ -254,19 +266,51 @@ impl LoginEnv {
             if cfg!(target_os = "macos") || self.options.capture_login_shell {
                 self.captured()
             } else {
-                Ok(EnvBlock::from_process())
+                Ok(session_and_user_manager())
             }
         }
     }
 
-    /// The login-shell capture, made at most once successfully.
+    /// The login-shell capture, made at most once successfully. On Linux the shell starts with
+    /// the session and systemd user environment (spec §6.7's order: the login shell's profile
+    /// on top of it); on macOS with this process's environment.
     #[cfg(not(windows))]
     fn captured(&self) -> Result<EnvBlock, EnvError> {
         self.capture.get(self.options.retry_after, || {
             let shell = self.options.shell.clone().unwrap_or_else(default_shell);
-            capture::login_environment(&shell, self.options.timeout)
+            let base = (!cfg!(target_os = "macos")).then(session_and_user_manager);
+            capture::login_environment(&shell, self.options.timeout, base.as_ref())
         })
     }
+}
+
+/// Linux (spec §6.7 "the session/systemd user environment"): this process's environment (the
+/// session's, which the daemon was started with), updated with the systemd user manager's
+/// environment as of now. A variable the manager holds wins; one it does not hold stays as the
+/// session gave it. Without a user manager, or when it cannot be asked (logged; no value is),
+/// the session's alone. Elsewhere this process's environment.
+#[cfg(target_os = "linux")]
+fn session_and_user_manager() -> EnvBlock {
+    let mut block = EnvBlock::from_process();
+    match systemd::manager_environment(systemd::SHOW_ENVIRONMENT_TIMEOUT) {
+        Ok(Some(vars)) => {
+            for (name, value) in vars {
+                block.set(name, value);
+            }
+        }
+        Ok(None) => tracing::debug!("no systemd user manager: the session's environment alone"),
+        Err(reason) => tracing::warn!(
+            %reason,
+            "the systemd user manager's environment cannot be read: the session's alone"
+        ),
+    }
+    block
+}
+
+/// Other POSIX systems: this process's environment.
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn session_and_user_manager() -> EnvBlock {
+    EnvBlock::from_process()
 }
 
 /// The user's shell: `$SHELL` when it is an absolute path, else the platform's default.

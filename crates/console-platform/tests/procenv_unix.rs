@@ -53,10 +53,34 @@ fn process_exists(pid: &str) -> bool {
     rustix::process::test_kill_process(pid).is_ok()
 }
 
-/// The Linux default is the environment the daemon itself runs in.
-#[cfg(not(target_os = "macos"))]
+/// Whether this user has a systemd user manager to ask (its private socket exists).
+#[cfg(target_os = "linux")]
+fn user_manager() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
+}
+
+/// `systemctl --user <args>`, which must succeed.
+#[cfg(target_os = "linux")]
+fn systemctl_user(args: &[&str]) {
+    let out = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .expect("systemctl runs");
+    assert!(
+        out.status.success(),
+        "systemctl --user {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The Linux default (spec §6.7) is the session's environment, the one the daemon itself runs
+/// in, updated with the systemd user manager's: without a manager exactly this process's
+/// environment, and no shell is started either way.
+#[cfg(target_os = "linux")]
 #[test]
-fn the_default_is_the_process_environment() {
+fn the_default_is_the_session_and_user_manager_environment() {
     let options = LoginEnvOptions::default();
     assert!(!options.capture_login_shell);
     // A shell that would fail the test if it were ever started.
@@ -64,10 +88,46 @@ fn the_default_is_the_process_environment() {
         shell: Some(PathBuf::from("/nonexistent/shell/for/procenv")),
         ..options
     });
-    let block = login.current().expect("the process environment needs no shell");
-    assert_eq!(block, console_platform::procenv::EnvBlock::from_process());
+    let block = login.current().expect("no shell is needed");
     assert_eq!(block.case(), NameCase::Sensitive);
-    assert_eq!(block.get("PATH"), std::env::var_os("PATH").as_deref());
+    let process = console_platform::procenv::EnvBlock::from_process();
+    if !user_manager() {
+        println!("no systemd user manager here: the session's environment alone");
+        assert_eq!(block, process);
+        return;
+    }
+    // Every variable of the session is there; the manager may have given some a newer value.
+    for (name, _) in process.iter() {
+        assert!(block.get(&name.to_string_lossy()).is_some(), "{name:?}");
+    }
+    assert!(block.len() >= process.len());
+}
+
+/// Spec §6.7 (Linux "the session/systemd user environment"), M3-05: a variable set in the user
+/// manager after this process started reaches the next login environment, byte for byte, and
+/// one removed from it is gone again for a later call. Needs a user manager (`remote run
+/// --user-manager`); elsewhere `SKIP`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_variable_set_in_the_user_manager_reaches_the_next_login_environment() {
+    if !user_manager() {
+        println!("SKIP: no systemd user manager for this user (remote run --user-manager)");
+        return;
+    }
+    let name = format!(
+        "CK_PROCENV_{}_{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+    );
+    let value = "two words, a 'quote', a \"double\", a $dollar, tab\there";
+    assert!(std::env::var_os(&name).is_none());
+    let login = LoginEnv::new(LoginEnvOptions::default());
+    assert_eq!(login.current().expect("environment").get(&name), None);
+    systemctl_user(&["set-environment", &format!("{name}={value}")]);
+    let block = login.current().expect("environment");
+    systemctl_user(&["unset-environment", &name]);
+    assert_eq!(block.get(&name), Some(OsStr::new(value)), "the same LoginEnv reads it again");
+    assert_eq!(login.current().expect("environment").get(&name), None, "and again after unset");
 }
 
 #[test]

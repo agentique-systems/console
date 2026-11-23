@@ -103,6 +103,12 @@ fn in_a_job() -> bool {
 /// for [`SpawnError::BreakawayRefused`], `start-error os=<code> …` for [`SpawnError::Start`],
 /// or `error …`.
 fn launcher() -> i32 {
+    // What `spawn_detached` logs (its fallbacks say so at info) goes to standard error.
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .try_init();
     if std::env::var_os(WAIT_ENV).is_some() {
         // The parent first puts this process into its job objects.
         let mut go = String::new();
@@ -322,6 +328,142 @@ fn relative_program_is_rejected() {
     };
     let error = spawn_detached(&cmd).unwrap_err();
     assert!(matches!(error, SpawnError::InvalidCommand(_)), "{error:?}");
+}
+
+// --- Linux: systemd user units (spec §6.8, §6.9) -----------------------------------------------
+
+/// Whether this user has a systemd user manager (`remote run --user-manager` on a builder).
+#[cfg(target_os = "linux")]
+fn user_manager() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
+}
+
+/// Reads `stream` to its end on a thread (lossy UTF-8).
+#[cfg(target_os = "linux")]
+fn read_all(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+/// The systemd unit of process `pid`: the last path component of its control group.
+#[cfg(target_os = "linux")]
+fn unit_of(pid: u32) -> String {
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::")).unwrap_or_default();
+    path.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+/// Spec §6.8 (Linux: "its own session (`setsid`), started as a transient systemd user unit when
+/// systemd is available"): a daemon started from a process in a unit of the user manager (as a
+/// GUI runs in the app scope the desktop made for it) lands in a transient scope of its own,
+/// and survives that unit being stopped, as the desktop stops an app's scope when it closes it.
+/// Needs a user manager (`remote run --user-manager`); elsewhere `SKIP`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_daemon_gets_a_unit_of_its_own_and_outlives_the_launchers_unit() {
+    if !user_manager() {
+        println!("SKIP: no systemd user manager for this user (remote run --user-manager)");
+        return;
+    }
+    let test_start = std::time::SystemTime::now();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+    let launcher_unit = format!("ck-launcher-{}-{nanos}.service", std::process::id());
+    // The launcher runs as a transient unit of the user manager, its standard streams ours.
+    let mut command = std::process::Command::new("systemd-run");
+    command
+        .args(["--user", "--quiet", "--collect", "--pipe", "--wait"])
+        .arg(format!("--unit={launcher_unit}"))
+        .arg(format!("--setenv={}=launcher", proc::ROLE_ENV))
+        .arg(format!("--setenv={LOG_ENV}={}", log.display()))
+        .arg(format!("--setenv={STAY_ENV}=1"))
+        .arg(format!("--setenv={INHERIT_ENV}=yes"))
+        .arg("--")
+        .arg(this_exe())
+        .args(proc::helper_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut launcher = ChildGuard(command.spawn().expect("systemd-run starts"));
+    let stdout = Lines::spawn(launcher.0.stdout.take().unwrap());
+    let stderr = read_all(launcher.0.stderr.take().unwrap());
+    let stop = |unit: &str| {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", unit])
+            .stdin(Stdio::null())
+            .output();
+    };
+    let Some(line) = stdout.next_marked("", Duration::from_secs(60)) else {
+        stop(&launcher_unit);
+        drop(launcher);
+        panic!("no report from the launcher unit; its standard error: {}", stderr.join().unwrap());
+    };
+    assert!(line.starts_with("spawned"), "launcher failed: {line}");
+    let report = parse_report(&line);
+    let daemon = PidGuard::pin(report.pid, &this_exe(), test_start).expect("the reported daemon");
+    let daemon_unit = unit_of(report.pid);
+    println!(
+        "launcher unit {launcher_unit}; daemon {} in {daemon_unit}, method {}",
+        report.pid, report.method
+    );
+    assert_eq!(report.method, "SystemdRun", "{line}");
+    assert!(
+        daemon_unit.starts_with("console-detached-") && daemon_unit.ends_with(".scope"),
+        "the daemon's unit: {daemon_unit}"
+    );
+    // The launcher's unit is stopped: every process in it ends, the daemon does not.
+    stop(&launcher_unit);
+    let status = launcher.wait_timeout(Duration::from_secs(30)).expect("the launcher unit ends");
+    println!("launcher unit stopped: systemd-run ended with {status}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(proc::is_alive(report.pid), "the daemon ended with the launcher's unit");
+    assert_eq!(unit_of(report.pid), daemon_unit, "still in its own unit");
+    let described = proc::wait_for_marked_line(&log, "daemon", Duration::from_secs(30))
+        .expect("daemon log line");
+    assert_eq!(field(&described, "leader"), Some("1"), "its own session too: {described}");
+    drop(daemon);
+    assert!(proc::wait_until(Duration::from_secs(5), || !proc::is_alive(report.pid)));
+}
+
+/// Spec §6.8: without a systemd user manager the start falls back to the process's own session
+/// (`setsid`), cleanly, and the launcher's log says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_user_manager_the_daemon_runs_in_its_own_session_and_the_log_says_so() {
+    let test_start = std::time::SystemTime::now();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let mut command = proc::self_command("launcher");
+    command
+        .env(LOG_ENV, &log)
+        // No runtime directory, so no user manager to talk to (as without systemd).
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut launcher = ChildGuard(command.spawn().unwrap());
+    let stdout = Lines::spawn(launcher.0.stdout.take().unwrap());
+    let stderr = read_all(launcher.0.stderr.take().unwrap());
+    let line = stdout.next_marked("", Duration::from_secs(60)).expect("launcher report");
+    assert!(line.starts_with("spawned"), "launcher failed: {line}");
+    let report = parse_report(&line);
+    let daemon = PidGuard::pin(report.pid, &this_exe(), test_start).expect("the reported daemon");
+    assert_eq!(report.method, "Setsid", "{line}");
+    let status = launcher.wait_timeout(Duration::from_secs(30)).expect("launcher exits");
+    assert!(status.success(), "launcher status {status}");
+    let said = stderr.join().expect("the launcher's standard error");
+    assert!(said.contains("no systemd user manager"), "the launcher's log: {said}");
+    let described = proc::wait_for_marked_line(&log, "daemon", Duration::from_secs(30))
+        .expect("daemon log line");
+    assert_eq!(field(&described, "leader"), Some("1"), "{described}");
+    assert!(proc::is_alive(report.pid), "the daemon runs");
+    drop(daemon);
+    assert!(proc::wait_until(Duration::from_secs(5), || !proc::is_alive(report.pid)));
 }
 
 // --- Windows job cases (spec §19.2 Spike H) ----------------------------------------------------
