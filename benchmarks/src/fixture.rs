@@ -182,9 +182,12 @@ pub fn write_notebook(root: &Path, notebook: &Notebook, at: u64) -> Result<Writt
                 RunOrigin::User,
             )?;
             txn.apply_delta(&queued)?;
+            // The kernel session's own state goes through the run at once (one run at a time
+            // executes, spec §3.6); the document's runs finish after their output is published.
             kernel.submit(run)?;
             let _ = kernel.dispatch();
             let number = kernel.run_started(run)?;
+            kernel.run_finished(run)?;
             let started =
                 document.start_run(run, number, Timestamp(at + cell as u64), None, true, 0)?;
             txn.apply_delta(&started)?;
@@ -221,7 +224,6 @@ pub fn write_notebook(root: &Path, notebook: &Notebook, at: u64) -> Result<Writt
                 None,
                 false,
             )?)?;
-            kernel.run_finished(*run)?;
         }
         txn.update_kernel_session(&record(&kernel))?;
         txn.commit()?;

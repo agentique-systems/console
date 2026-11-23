@@ -1743,6 +1743,8 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         pause(1000);
         d.desktop.click(prompt_screen.0, prompt_screen.1);
         let (cpu_gui, cpu_daemon) = (cpu(gui_pid), cpu(daemon_pid));
+        let main_thread = |pid: Option<u32>| pid.map_or(0, |pid| procs::thread_cpu_ticks(pid, pid));
+        let cpu_gui_main = main_thread(gui_pid);
         // At most three seconds a glyph: a window that does not answer then is not waited for.
         let busy = probe.as_ref().map(|p| probe_samples(&x, p, 40, Duration::from_secs(3)));
         let probed = started.elapsed().as_secs_f64();
@@ -1762,9 +1764,11 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         let ticks = |now: u64, then: u64| now.saturating_sub(then) as f64 / 100.0;
         d.log(format!(
             "{phase}: the flood ran {seconds:.1} s ({:.1} MB/s through the window); CPU: window \
-             {:.1} s, daemon {:.1} s; probe samples in the first {probed:.1} s",
+             {:.1} s ({:.1} s of it its main thread), daemon {:.1} s; probe samples in the first \
+             {probed:.1} s",
             flood_mb as f64 / seconds.max(0.1),
             ticks(cpu(gui_pid), cpu_gui),
+            ticks(main_thread(gui_pid), cpu_gui_main),
             ticks(cpu(daemon_pid), cpu_daemon)
         ));
         if !a11y {

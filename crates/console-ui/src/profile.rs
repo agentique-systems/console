@@ -20,7 +20,8 @@
 //!    <paint µs>  <panes>  <rows shaped>  <events since the last frame>  <their µs>
 //! ```
 //!
-//! The file is flushed at most every [`FLUSH_EVERY`] and is bounded by [`MAX_FRAMES`] lines.
+//! A frame's line is written, and the file flushed, when the next frame starts; the file is
+//! bounded by [`MAX_FRAMES`] lines.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -34,9 +35,6 @@ use gpui::{
 
 /// The environment variable that names the frame log; nothing is timed without it.
 pub const LOG_VAR: &str = "CONSOLE_FRAME_LOG";
-
-/// How often the frame log is flushed to its file, at most.
-pub const FLUSH_EVERY: Duration = Duration::from_millis(500);
 
 /// The most frames one log holds (about an hour at 60 frames a second).
 pub const MAX_FRAMES: u64 = 216_000;
@@ -71,21 +69,13 @@ struct Timer {
     frames: u64,
     events: u64,
     event_time: Duration,
-    flushed: Instant,
 }
 
 impl Timer {
     fn new() -> Self {
         let out =
             std::env::var_os(LOG_VAR).and_then(|path| File::create(path).ok()).map(BufWriter::new);
-        Timer {
-            out,
-            frame: Frame::default(),
-            frames: 0,
-            events: 0,
-            event_time: Duration::ZERO,
-            flushed: Instant::now(),
-        }
+        Timer { out, frame: Frame::default(), frames: 0, events: 0, event_time: Duration::ZERO }
     }
 
     fn enabled(&self) -> bool {
@@ -132,13 +122,8 @@ impl Timer {
         self.frames += 1;
         if let Some(out) = self.out.as_mut() {
             // A measurement aid: a write that fails ends the log, never the window.
-            if out.write_all(line.as_bytes()).is_err() {
+            if out.write_all(line.as_bytes()).and_then(|()| out.flush()).is_err() {
                 self.out = None;
-            } else if self.flushed.elapsed() >= FLUSH_EVERY {
-                self.flushed = Instant::now();
-                if out.flush().is_err() {
-                    self.out = None;
-                }
             }
         }
     }

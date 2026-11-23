@@ -74,7 +74,9 @@ use console_client::find::{Direction, Find, FindStatus};
 use console_document_view::DiffLimits;
 use console_document_view::OutputRow;
 use console_domain::completion::{Completions, KernelCompletion};
-use console_domain::document::{CellKind, CommandCell, Document, NewCell, SystemNotice};
+use console_domain::document::{
+    CellKind, CommandCell, Document, DocumentChange, NewCell, SystemNotice,
+};
 use console_domain::env::ExecEnv;
 use console_domain::history::HistoryQuery;
 use console_domain::ids::{CellId, DocumentId, ItemId, KernelSessionId, PaneId, RunId, SurfaceId};
@@ -177,6 +179,16 @@ pub mod pane_id {
 /// The shortest time between two announcements of error items *(tunable)*: a flood of errors
 /// does not flood a screen reader.
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// While output streams into a pane (lines, a live screen that is not echoing a key, a run's
+/// growth), the pane is drawn at most this often (spec §8.2 "Output updates are batched per
+/// frame"; §1.5 M-08: other surfaces stay responsive during a flood). Everything else, a key's
+/// echo among it, is drawn by the next frame.
+pub const STREAM_FRAME: Duration = Duration::from_millis(33);
+
+/// A live screen's update this soon after a key went to its program is that key's echo, drawn
+/// by the next frame (spec §1.5 M-03).
+const ECHO_WINDOW: Duration = Duration::from_millis(500);
 
 /// The bit of a search request's own id that names the search of the items' fallback texts
 /// (`crate::rich::find`); the bits below it are the find's generation.
@@ -553,6 +565,12 @@ pub struct NotebookPane {
     /// This pane, for the handlers of its elements.
     this: WeakEntity<Self>,
     _subscriptions: Vec<Subscription>,
+    /// When the pane was last drawn, and the redraw of streamed output that waits for its
+    /// turn ([`STREAM_FRAME`]).
+    drawn_at: Option<Instant>,
+    stream_redraw: Option<Task<()>>,
+    /// When a key last went to the attached run's program ([`ECHO_WINDOW`]).
+    input_at: Option<Instant>,
 }
 
 /// A cell edited in place, and its editor.
@@ -675,6 +693,9 @@ impl NotebookPane {
             item_stop: None,
             this: cx.weak_entity(),
             _subscriptions: subscriptions,
+            drawn_at: None,
+            stream_redraw: None,
+            input_at: None,
         }
     }
 
@@ -817,12 +838,17 @@ impl NotebookPane {
     ) {
         #[cfg(feature = "profile")]
         let started = std::time::Instant::now();
+        let streamed = self.streams(&event);
         self.apply(event, window, cx);
         self.after_change(window, cx);
         self.check_batch(window, cx);
         self.schedule_fetch_retry(cx);
         self.rich_work(window, cx);
-        cx.notify();
+        if streamed {
+            self.redraw_streamed(cx);
+        } else {
+            cx.notify();
+        }
         #[cfg(feature = "profile")]
         crate::profile::event(started.elapsed());
     }
@@ -1143,6 +1169,7 @@ impl NotebookPane {
         match event {
             LiveInputEvent::Input(input) => {
                 if let Some(run) = self.attached {
+                    self.input_at = Some(Instant::now());
                     self.send(vec![DaemonRequest::Input { run, event: input.clone() }]);
                 }
             }
@@ -2113,6 +2140,54 @@ impl NotebookPane {
     }
 }
 
+/// Streamed output and its redraws (spec §8.2, §1.5 M-08).
+impl NotebookPane {
+    /// Whether `event` only brings output that streams in: fetched lines, a live screen's
+    /// update that is not the echo of a key, runs that grew or changed. Those are drawn at most
+    /// every [`STREAM_FRAME`]; anything else by the next frame.
+    fn streams(&self, event: &DaemonEvent) -> bool {
+        match event {
+            DaemonEvent::Lines(_) => true,
+            DaemonEvent::Screen(update) => {
+                let echo = Some(update.run) == self.attached
+                    && self.input_at.is_some_and(|at| at.elapsed() < ECHO_WINDOW);
+                !echo
+            }
+            DaemonEvent::Delta(delta) => delta.changes.iter().all(|change| {
+                matches!(
+                    change,
+                    DocumentChange::RunUpdated(_)
+                        | DocumentChange::ItemAdded(_)
+                        | DocumentChange::ItemRemoved(_)
+                )
+            }),
+            _ => false,
+        }
+    }
+
+    /// Draws the pane again once [`STREAM_FRAME`] has passed since it was last drawn: at once
+    /// when it has, else by a timer; one at a time, and none once a frame drew the pane.
+    fn redraw_streamed(&mut self, cx: &mut Context<Self>) {
+        if self.stream_redraw.is_some() {
+            return;
+        }
+        let wait =
+            self.drawn_at.map_or(Duration::ZERO, |at| STREAM_FRAME.saturating_sub(at.elapsed()));
+        if wait.is_zero() {
+            cx.notify();
+            return;
+        }
+        self.stream_redraw = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |pane, cx| {
+                pane.stream_redraw = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+}
+
 impl Render for NotebookPane {
     // The frame timer wraps the element in a build with feature `profile` (`crate::profile`).
     #[cfg_attr(not(feature = "profile"), allow(clippy::let_and_return))]
@@ -2120,6 +2195,8 @@ impl Render for NotebookPane {
         #[cfg(feature = "profile")]
         let profiled = crate::profile::render_started();
         self.renders += 1;
+        self.drawn_at = Some(Instant::now());
+        self.stream_redraw = None;
         let metrics = CellMetrics::measure(&self.font, self.font_size, window);
         self.update_layout(&metrics);
         self.report_size(false);
