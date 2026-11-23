@@ -32,7 +32,11 @@ running (spec §6.8 survival table: "GUI exit or crash: kernel sessions keep run
 session host has a scope of its own too, so a daemon that exits (an upgrade, a crash) leaves its
 hosts running. Tested on a builder with a user manager (`remote run --user-manager`):
 `crates/console-platform/tests/spawn.rs`,
-`the_daemon_gets_a_unit_of_its_own_and_outlives_the_launchers_unit`.
+`the_daemon_gets_a_unit_of_its_own_and_outlives_the_launchers_unit` (runs
+20261123-032912-bb7c and 20261123-035034-13c3: the daemon in `console-detached-…scope`, alive
+after `systemctl --user stop` of the launcher's unit). The same builders show that a launcher
+outside the user manager's control groups (the test process itself, started through SSM) also
+gets `SystemdRun`.
 
 **Fallback.** Without systemd, without a user manager for this user (a session logind does not
 know, a container, a minimal system), or when `systemd-run` cannot make the scope, the process

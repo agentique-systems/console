@@ -513,6 +513,10 @@ the `bench` profile. The kernel-level `M-05.pwsh` (above, 0.6 ms) is the part in
 the rest is the client's request, the daemon's store thread and kernel manager, the host hop, and
 the delta back.
 
+## M-05 end to end (Linux, c7g.4xlarge, optimised build)
+
+LINUX_E2E_PLACEHOLDER
+
 ## M-02 and M-03 on an EC2 desktop (indicative)
 
 `integration-tests/tests/scenarios_desktop.rs` (`the_latency_on_a_desktop`, ignored unless
