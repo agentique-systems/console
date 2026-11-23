@@ -8,6 +8,13 @@
 //! within the daemon's credit and the 8 MB budget, then the kernel blocks until a daemon
 //! reconnects and resumes (spec §6.8, §10.3).
 //!
+//! **Output read ahead.** Besides those 8 MB of unacknowledged messages, the host holds at most
+//! 2 MiB and 64 KiB of the terminal's raw output that the emulator has not taken: up to
+//! [`output::OUTPUT_QUEUE_BYTES`] (1 MiB) in the reader's queue, up to as much again in the
+//! piece the loop took from it, of which at most `FEED_BYTES` (64 KiB, one turn's part) are
+//! scanned into the engine and wait for the emulator. Then the reader stops, and the program's
+//! writes block in the OS (spec §6.5).
+//!
 //! **Start.** The daemon starts the host detached, outside any job object or process group it
 //! could be killed with (`consoled::hosts::spawn_host`, spec §6.3, §6.8). The launch spec
 //! arrives in `launch`, never on the command line. `--foreground` keeps the host attached to
@@ -98,6 +105,12 @@ const INCOMING_MESSAGES: usize = 16;
 
 /// Messages for the daemon that may wait for the connection's writer.
 const OUTGOING_MESSAGES: usize = 16;
+
+/// The most pseudoterminal output one turn of the loop hands the engine *(tunable)*: one of the
+/// reader's largest reads. The rest of a larger piece taken from the queue waits for the next
+/// turn, after any other branch that is ready, so a flood holds Ctrl-C, input, the daemon's
+/// credit and acknowledgements, and a due screen update behind at most this much output.
+const FEED_BYTES: usize = kernel::READ_CHUNK;
 
 /// How long the output of an exited kernel may take to end, counted while the host takes
 /// output (see [`ExitGrace`]; spec §6.7: each escalation step waits 5 s *(tunable)*).
@@ -624,16 +637,19 @@ pub async fn serve(
 
     loop {
         profile::add(Counter::Turns, 1);
-        // Output taken now may produce replies and lines; actions run right after it.
+        // Output taken now may produce replies and lines; actions run right after it. At most
+        // `FEED_BYTES` per turn.
         if let Some((bytes, offset)) = pending.as_mut() {
-            while *offset < bytes.len() && engine.wants_pty_output() {
-                *offset += engine.pty_output(&bytes[*offset..], now());
+            if *offset < bytes.len() && engine.wants_pty_output() {
+                let end = bytes.len().min(*offset + FEED_BYTES);
+                *offset += engine.pty_output(&bytes[*offset..end], now());
             }
             if *offset == bytes.len() {
                 pending = None;
             }
         }
-        timer.lap(Counter::FeedNs);
+        // The turn's work, without its wait (`profile`: the longest turn).
+        let mut work = timer.lap(Counter::FeedNs);
         let crop_env = crop_variables.as_ref();
         act(
             &mut engine,
@@ -655,7 +671,7 @@ pub async fn serve(
             &senders,
             crop_env,
         );
-        timer.lap(Counter::ActNs);
+        work += timer.lap(Counter::ActNs);
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
                 let Ok(permit) = outgoing.sender.try_reserve() else { break };
@@ -664,7 +680,7 @@ pub async fn serve(
                 }
             }
         }
-        timer.lap(Counter::QueueNs);
+        work += timer.lap(Counter::QueueNs);
         if engine.is_done() || (stopping && (exited || (kernel.is_none() && starting.is_none()))) {
             break;
         }
@@ -675,6 +691,7 @@ pub async fn serve(
         let crop_takes = engine.crop_gate() != CropGate::Wait;
         let screen_due = engine.next_deadline().map(|after| origin + after);
         let take_output = pending.is_none() && engine.wants_pty_output();
+        let feed_more = pending.is_some() && engine.wants_pty_output();
         let output_cut = grace.deadline(Instant::now(), engine.wants_pty_output());
         let can_send = outgoing.is_some() && engine.has_message();
         tokio::select! {
@@ -813,6 +830,11 @@ pub async fn serve(
                 let taken = engine.crop(submission.message, now());
                 let _ = submission.reply.send(taken);
             },
+            // The rest of the piece taken, a part per turn: `yield_now` is not ready when it is
+            // first polled, so a branch that is ready already goes first.
+            () = tokio::task::yield_now(), if feed_more => {
+                woke(&mut timer, Counter::WakeChunk, Counter::WaitChunkNs);
+            },
             () = sleep_until(screen_due) => woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs),
             () = sleep_until(output_cut) => {
                 woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
@@ -840,7 +862,8 @@ pub async fn serve(
                 }
             },
         }
-        timer.lap(Counter::BranchNs);
+        work += timer.lap(Counter::BranchNs);
+        profile::max(Counter::TurnMaxNs, work);
     }
     profile::log();
     tracing::info!(done = engine.is_done(), "session host exiting");

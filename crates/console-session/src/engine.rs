@@ -59,8 +59,9 @@
 //! * **Budget.** The engine takes pseudoterminal bytes only while nothing reliable waits to be
 //!   sent and unacknowledged messages leave room for one emulator feed
 //!   ([`console_terminal::MAX_PENDING_BYTES`]) within [`HOST_UNACKED_BUDGET`] (spec §10.3: 8
-//!   MB). The bytes of one driver read wait, scanned, until the emulator has taken them; one
-//!   feed adds at most that bound plus the output of one library piece
+//!   MB). The bytes of one [`Engine::pty_output`] call (the session host passes at most 64 KiB
+//!   at a time) wait, scanned, until the emulator has taken them; one feed adds at most that
+//!   bound plus the output of one library piece
 //!   (`console_terminal::VtScreen::feed`), so held output stays at 8 MB except for that piece.
 //!   Otherwise the driver stops reading and the program blocks in the OS (spec §6.5). The
 //!   budget counts encoded bytes, and unacknowledged messages are held as the encoded frames

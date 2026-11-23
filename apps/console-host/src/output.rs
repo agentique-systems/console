@@ -13,7 +13,8 @@
 //! The queue holds at most [`OUTPUT_QUEUE_BYTES`]. Beyond that the reader waits until the loop
 //! has taken them, the terminal's buffer fills, and the program's writes block in the OS (spec
 //! §6.5: when the engine takes no output, because of credit or the 8 MB budget, the host stops
-//! reading).
+//! reading). The loop takes again only once it has handed the engine all of the piece it took,
+//! a part per turn (the crate documentation, "Output read ahead").
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 

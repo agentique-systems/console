@@ -258,6 +258,20 @@ impl Kernel {
         self.raw_run
     }
 
+    /// Where the lines of `stream` go now, for tests: its run, or the cell of its start-up
+    /// output or of its current background burst.
+    #[cfg(test)]
+    pub(crate) fn stream_source(&self, stream: OutputStream) -> Option<OutputSource> {
+        match stream {
+            OutputStream::Run(run) => Some(OutputSource::Run(run)),
+            OutputStream::Startup => self.startup.map(OutputSource::Cell),
+            OutputStream::Background(burst) => match self.burst {
+                Some((Some(current), cell)) if current == burst => Some(OutputSource::Cell(cell)),
+                _ => None,
+            },
+        }
+    }
+
     /// Where its host connection is.
     #[must_use]
     pub fn phase(&self) -> HostPhase {
