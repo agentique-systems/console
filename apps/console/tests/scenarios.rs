@@ -48,6 +48,19 @@
 //!     -p consoled -p console-host --run-ignored only --no-capture the_rich_output_on_a_desktop
 //! ```
 //!
+//! The third test, `the_runbook_on_a_desktop`, is Scenario I in the window
+//! (`tests/scenarios.ps1 -Scenario I`, spec §3.6, §3.7): `console runbook open` in the window's
+//! kernel opens a runbook of three pwsh blocks in a view the window shows by itself, nothing run;
+//! Run all lists the three commands first, then runs them and stops at the second, which fails.
+//! Its screenshots are `i-1-open`, `i-2-confirm`, `i-3-stopped`:
+//!
+//! ```text
+//! xtask remote run --os windows --gpui --desktop --direct-nextest --prepare "xtask conpty" \
+//!     --wp M3-10 -- nextest run \
+//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p console-gui \
+//!     -p consoled -p console-host --run-ignored only --no-capture the_runbook_on_a_desktop
+//! ```
+//!
 //! The run uses a channel and a data directory of its own: a fresh install for Scenario A. On
 //! Windows the script starts `console.exe` through the desktop's shell, as a person does: a test
 //! process is inside a job object that forbids breakaway (the scheduled task's of a desktop run,
@@ -72,6 +85,13 @@ fn the_notebook_window_on_a_desktop() {
 #[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
 fn the_rich_output_on_a_desktop() {
     real::run("J", "m3-12");
+}
+
+/// Scenario I in the window; ignored unless asked for, see the top of this file.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_runbook_on_a_desktop() {
+    real::run("I", "m3-10");
 }
 
 /// Spike I on Linux (spec §19.2, `docs/progress/spikes/I.md`): dead keys and AltGr (de, pl, sv),
@@ -101,9 +121,9 @@ mod real {
     use super::linux::notebook::{R_KERNELS, R_TICKS, r_loop};
 
     pub(super) fn run(scenario: &str, results: &str) {
-        if scenario == "J" {
-            // Scenario J's Linux driver comes with the Linux exit evidence (M3-18).
-            eprintln!("SKIP: Scenario J has no Linux desktop driver yet");
+        if scenario == "J" || scenario == "I" {
+            // Scenarios J's and I's Linux drivers come with the Linux exit evidence (M3-18).
+            eprintln!("SKIP: Scenario {scenario} has no Linux desktop driver yet");
             return;
         }
         linux::run(results, linux::notebook::run, |channel| {
