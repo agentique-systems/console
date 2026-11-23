@@ -51,6 +51,27 @@ public static extern bool MoveWindow(System.IntPtr hWnd, int x, int y, int width
 public static extern bool ShowWindow(System.IntPtr hWnd, int command);
 [DllImport("user32.dll")]
 public static extern System.IntPtr GetForegroundWindow();
+
+// Moves the mouse from (x0, y0) to (x1, y1) on a thread of its own after `delay` ms, hovers,
+// and releases the left button: the drag source's modal loop runs on the caller's thread.
+public static void DragLater(int x0, int y0, int x1, int y1, int delay) {
+  var thread = new System.Threading.Thread(() => {
+    System.Threading.Thread.Sleep(delay);
+    for (int step = 1; step <= 30; step++) {
+      SetCursorPos(x0 + (x1 - x0) * step / 30, y0 + (y1 - y0) * step / 30);
+      mouse_event(0x0001, 0, 0, 0, System.UIntPtr.Zero);
+      System.Threading.Thread.Sleep(50);
+    }
+    for (int wiggle = 0; wiggle < 6; wiggle++) {
+      SetCursorPos(x1 + wiggle % 2, y1);
+      mouse_event(0x0001, 0, 0, 0, System.UIntPtr.Zero);
+      System.Threading.Thread.Sleep(100);
+    }
+    mouse_event(0x0004, 0, 0, 0, System.UIntPtr.Zero);
+  });
+  thread.IsBackground = true;
+  thread.Start();
+}
 '@
 
 $AE = [System.Windows.Automation.AutomationElement]
@@ -420,7 +441,8 @@ function DragOnto([string] $pane) {
 
 # The same drop from a small window of this script: an OLE drag whose data is the file list
 # (CF_HDROP), what Explorer offers. `DoDragDrop` answers how the target took it, which tells a
-# target that refuses the drop from a source that synthetic input does not drive.
+# target that refuses the drop from a source that synthetic input does not drive. A thread of
+# its own moves the mouse (`DragLater`); the form closes itself after 20 s whatever happens.
 function FormDragOnto([string] $pane) {
   $path = Join-Path $root 'file.txt'
   $to = (PaneById $pane).Rect
@@ -435,42 +457,32 @@ function FormDragOnto([string] $pane) {
   $label.Text = 'file.txt'
   $label.Dock = 'Fill'
   $form.Controls.Add($label)
-  $state = @{ Step = 0; X0 = 0; Y0 = 0; Effect = 'not started' }
-  $timer = New-Object System.Windows.Forms.Timer
-  $timer.Interval = 50
-  $timer.Add_Tick({
-    $state.Step += 1
-    if ($state.Step -le 30) {
-      [void][M314.Native]::SetCursorPos([int]($state.X0 + ($x1 - $state.X0) * $state.Step / 30), [int]($state.Y0 + ($y1 - $state.Y0) * $state.Step / 30))
-      [M314.Native]::mouse_event(0x0001, 0, 0, 0, [System.UIntPtr]::Zero)
-    } elseif ($state.Step -le 36) {
-      [void][M314.Native]::SetCursorPos($x1 + ($state.Step % 2), $y1)
-      [M314.Native]::mouse_event(0x0001, 0, 0, 0, [System.UIntPtr]::Zero)
-    } elseif ($state.Step -eq 37) {
-      [M314.Native]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
-    } elseif ($state.Step -ge 60) {
-      $timer.Stop()
-      $form.Close()
-    }
-  })
+  $state = @{ Effect = 'not started' }
+  $guard = New-Object System.Windows.Forms.Timer
+  $guard.Interval = 20000
+  $guard.Add_Tick({ $guard.Stop(); $form.Close() })
   $label.Add_MouseDown({
     $data = New-Object System.Windows.Forms.DataObject
     $files = New-Object System.Collections.Specialized.StringCollection
     [void]$files.Add($path)
     $data.SetFileDropList($files)
-    $timer.Start()
+    $at = [System.Windows.Forms.Cursor]::Position
+    [M314.Native]::DragLater($at.X, $at.Y, $x1, $y1, 200)
     $state.Effect = [string]$label.DoDragDrop($data, [System.Windows.Forms.DragDropEffects]::Copy)
+    $form.Close()
   })
   $form.Add_Shown({
+    $guard.Start()
+    $form.Activate()
     $at = $label.PointToScreen((New-Object System.Drawing.Point(40, 30)))
-    $state.X0 = $at.X; $state.Y0 = $at.Y
     [void][M314.Native]::SetCursorPos($at.X, $at.Y)
-    Start-Sleep -Milliseconds 200
     [M314.Native]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
   })
   Log "drag from this script's window to ($x1, $y1)"
   [void]$form.ShowDialog()
-  $timer.Dispose(); $form.Dispose()
+  $guard.Dispose(); $form.Dispose()
+  # A left button still down (the form closed by the guard) is released.
+  [M314.Native]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
   Log "the drag from this script's window ended: $($state.Effect)"
   Start-Sleep -Milliseconds 500
 }
