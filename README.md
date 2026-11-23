@@ -52,8 +52,8 @@ rustup installs the pinned toolchain from `rust-toolchain.toml` by itself the fi
 
 The commands are meant to be the same in every shell on every platform. They have been run on
 a fresh Windows Server 2025 with exactly the prerequisites above (ADR-109, `cargo xtask remote
-fresh`); on a fresh Ubuntu 24.04 the same check is `cargo xtask remote fresh --os
-linux-arm64`; on macOS they are untested.
+fresh`). For a fresh Ubuntu 24.04, `cargo xtask remote fresh --os linux-arm64` has the steps for the
+same check, which has not run yet; on macOS they are untested.
 
 ```sh
 git clone https://github.com/agentique-systems/console.git

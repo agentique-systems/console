@@ -1174,8 +1174,9 @@ close-on-exec, no `exec` with only redirections, and the descriptors must stay o
 the kernel's own reads. **The gap cannot be closed with fish 3.7**: programs started by runs (a
 command substitution is one) and by the handlers fish calls around a run keep reaching the
 channel, which the K-0 principle forbids. fish's Full-level kernel stays not adopted, with its
-tests; `plan` still gives it to a launch that asks for Full level, which no profile does. §13.6
-keeps fish's row.
+tests: `plan` gives fish the Prompt-level integration also for a launch that asks for Full level, and
+only `plan_with_unadopted_kernels` (`#[doc(hidden)]`, for the contract suite and these probes) plans
+the kernel. §13.6 keeps fish's row.
 
 ### fish at Prompt level
 

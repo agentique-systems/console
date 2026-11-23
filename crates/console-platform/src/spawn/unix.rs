@@ -15,11 +15,14 @@
 //! manager instead, with the manager's environment and the journal as its output, and its
 //! process ID known only by asking the manager.
 //!
-//! Without a user manager (no systemd, no user instance, a session logind does not know), or
-//! when `systemd-run` cannot make the scope (a launcher outside the user manager's control
-//! groups, such as an SSH login), the process leads its own session only, and the log says so
-//! (info). Logging out may then still end it, as it ends a scope when logind's
-//! `KillUserProcesses` is set or the user manager stops (spec §6.9; `docs/platform/linux.md`).
+//! A launcher outside the user manager's control groups (an SSH login, a system service such as
+//! SSM's agent) gets its scope too: the user manager has the system manager move the process,
+//! which systemd allows for the user's own processes (seen on the builders). Without a user
+//! manager (no systemd, no user instance, a session logind does not know), or when
+//! `systemd-run` fails before it runs the program, the process leads its own session only, and
+//! the log says so (info, or warning when `systemd-run` failed); it is started once either way.
+//! Logging out may still end it, as it ends a scope when logind's `KillUserProcesses` is set or
+//! the user manager stops (spec §6.9; `docs/platform/linux.md`).
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -98,6 +101,8 @@ mod systemd {
     //! kill it.
 
     use std::ffi::OsString;
+    use std::hash::{BuildHasher, Hasher};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
@@ -106,8 +111,17 @@ mod systemd {
     /// How long `systemd-run` may take to register the scope before we fall back.
     const SCOPE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// Tries the systemd path. `Ok(None)` means "not available or failed before the program
-    /// ran": the caller then uses plain `setsid`; each such case is logged at info or above.
+    /// What `systemd-run` runs in the scope: a shell that creates the start marker (`$0`) and
+    /// replaces itself with the program and its arguments (`"$@"`), so the program keeps the
+    /// process ID. `systemd-run --scope` runs it only once the scope exists; so a marker means
+    /// "the program runs in its scope", and `systemd-run` ending without one means "it failed
+    /// before the program ran".
+    const MARKED_EXEC: &str = ": > \"$0\" && exec \"$@\"";
+
+    /// Tries the systemd path. `Ok(None)` means "not available, or `systemd-run` failed before
+    /// the program ran": the caller then uses plain `setsid`; each such case is logged at info
+    /// or above. The program is never started twice: once it has run in its scope (its start
+    /// marker exists), this returns `Ok(Some)`, however it ended.
     pub(super) fn try_spawn(cmd: &DetachedCommand) -> Result<Option<Spawned>, SpawnError> {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -125,15 +139,21 @@ mod systemd {
             return Ok(None);
         }
 
+        // A random part too: a launcher whose process ID is reused never meets an old unit.
         let unit = format!(
-            "console-detached-{}-{}.scope",
+            "console-detached-{}-{}-{:016x}.scope",
             std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            std::collections::hash_map::RandomState::new().build_hasher().finish()
         );
+        // Next to the log file: a directory of this user's, which the caller already writes.
+        let marker = marker_path(&cmd.log_file, &unit);
+        let _ = std::fs::remove_file(&marker);
         let mut args: Vec<OsString> =
             ["--user", "--scope", "--quiet", "--collect"].into_iter().map(OsString::from).collect();
         args.push(format!("--unit={unit}").into());
-        args.push("--".into());
+        args.extend(["--".into(), "/bin/sh".into(), "-c".into(), MARKED_EXEC.into()]);
+        args.push(marker.clone().into_os_string());
         args.push(cmd.program.clone().into_os_string());
         args.extend(cmd.args.iter().cloned());
 
@@ -145,21 +165,30 @@ mod systemd {
             }
         };
         let pid = child.id();
+        // Removed only once seen: the shell may create it between a look and a removal.
+        let started = |marker: &Path| {
+            let ran = marker.exists();
+            if ran {
+                let _ = std::fs::remove_file(marker);
+            }
+            ran
+        };
         let deadline = Instant::now() + SCOPE_TIMEOUT;
         loop {
-            // Once the process is in the scope's control group, `systemd-run` executes the
-            // program in place: same process ID.
-            if in_scope(pid, &unit) {
+            // The program runs in its scope (or is about to: the shell replaces itself with
+            // it), under the same process ID.
+            if started(&marker) {
                 reap_in_background(child);
                 tracing::debug!(pid, unit, method = %SpawnMethod::SystemdRun, "started detached process");
                 return Ok(Some(Spawned { pid, method: SpawnMethod::SystemdRun }));
             }
             match child.try_wait() {
-                // The program ran in the scope and has already finished.
-                Ok(Some(status)) if status.success() => {
+                // The program ran in its scope and has already ended, with whatever status.
+                Ok(Some(status)) if started(&marker) => {
+                    tracing::debug!(pid, unit, %status, "the detached process ran in its scope and ended");
                     return Ok(Some(Spawned { pid, method: SpawnMethod::SystemdRun }));
                 }
-                // `systemd-run` failed before it reached the program.
+                // `systemd-run` failed before it ran the program.
                 Ok(Some(status)) => {
                     tracing::warn!(%status, "systemd-run could not make the scope: the process runs in its own session only (setsid)");
                     return Ok(None);
@@ -167,26 +196,39 @@ mod systemd {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(%error, "cannot poll systemd-run: the process runs in its own session only (setsid)");
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(None);
+                    return gone(child, &marker, pid);
                 }
             }
             if Instant::now() >= deadline {
                 tracing::warn!(
                     "systemd-run did not make the scope in time: the process runs in its own session only (setsid)"
                 );
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(None);
+                return gone(child, &marker, pid);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
-    /// Whether process `pid` is in the control group of `unit`.
-    fn in_scope(pid: u32, unit: &str) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-            .is_ok_and(|cgroups| cgroups.lines().any(|line| line.ends_with(unit)))
+    /// Ends a `systemd-run` that did not get the program started in time. If the program got
+    /// started meanwhile (its marker appeared just now), it was ended too, by the same kill;
+    /// either way nothing runs, and the caller starts the program once, in its own session.
+    fn gone(
+        mut child: std::process::Child,
+        marker: &Path,
+        pid: u32,
+    ) -> Result<Option<Spawned>, SpawnError> {
+        let _ = child.kill();
+        let _ = child.wait();
+        if marker.exists() {
+            tracing::warn!(pid, "the detached process had just started in its scope and was ended");
+        }
+        let _ = std::fs::remove_file(marker);
+        Ok(None)
+    }
+
+    /// The start marker of `unit`'s program, in the directory of `log_file`.
+    fn marker_path(log_file: &Path, unit: &str) -> PathBuf {
+        let dir = log_file.parent().filter(|dir| !dir.as_os_str().is_empty());
+        dir.unwrap_or(Path::new(".")).join(format!(".{unit}.started"))
     }
 }

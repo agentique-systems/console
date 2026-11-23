@@ -256,10 +256,13 @@ __ck_finish() {
   __ck_running=
 }
 
-# Sets COMPREPLY as readline would ask bash's completion system (spec 4.8). Called with the
-# channel closed: completion functions and the programs they start are the user's code.
+# Sets COMPREPLY as readline would ask bash's completion system (spec 4.8), and __ck_names to 1
+# when its items are file names, which readline would quote as it inserts them (no compspec, or
+# one with `-o filenames`). Called with the channel closed: completion functions and the
+# programs they start are the user's code.
 __ck_completions() {
   builtin local before="$1" after="$2" words cword spec func i
+  __ck_names=
   IFS=$' \t\n' builtin read -r -a words <<<"$before"
   if [[ -z $before || $before == *[[:space:]] ]]; then words+=(''); fi
   cword=$(( ${#words[@]} - 1 ))
@@ -270,6 +273,7 @@ __ck_completions() {
   else
     spec=$(builtin complete -p -- "${words[0]}" 2>/dev/null)
     if [[ -z $spec ]]; then spec=$(builtin complete -p -D 2>/dev/null); fi
+    if [[ $spec == *' -o filenames '* ]]; then __ck_names=1; fi
     if [[ $spec == *' -F '* ]]; then
       func=${spec##* -F }
       func=${func%% *}
@@ -283,6 +287,7 @@ __ck_completions() {
       done
     else
       builtin mapfile -t COMPREPLY < <(builtin compgen -f -- "$__ck_cur" 2>/dev/null)
+      __ck_names=1
     fi
   fi
 }
@@ -296,6 +301,9 @@ __ck_complete() {
   __ck_enc "$__ck_cur"
   builtin local reply="completions $req $__ck_e" item
   for item in "${COMPREPLY[@]}"; do
+    # A file name as readline inserts it: `ck-file\ one.txt` (spec 4.8: the item replaces the
+    # word as it is).
+    if [[ -n ${__ck_names-} ]]; then builtin printf -v item '%q' "$item"; fi
     __ck_enc "$item"
     reply+=" $__ck_e"
   done

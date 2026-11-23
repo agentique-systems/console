@@ -1,8 +1,10 @@
 //! The kernel contract harness: a real shell in a real pseudoterminal (`console_pty`), with
 //! its kernel channel, driven the way a session host drives it.
 //!
-//! * The shell is started from its bootstrap plan (`console_kernel::plan`) with the two pipe
-//!   ends inherited, and `init` is written at once.
+//! * The shell is started from its bootstrap plan with the two pipe ends inherited, and `init`
+//!   is written at once. The plan is `console_kernel::plan`'s, except that fish gets its Full-level
+//!   kernel, which is not adopted (`plan_with_unadopted_kernels`, K.md "M3-05"): the suite and
+//!   K.md's probes keep measuring it.
 //! * A reader thread keeps everything the terminal writes and answers the console host's
 //!   cursor-position requests (`CSI 6 n`), as the session host's emulator does (the pinned
 //!   ConPTY waits for the answer, `docs/progress/archive-v1/spikes/M1-06-shells.md` §3.1).
@@ -26,10 +28,11 @@ use std::time::{Duration, Instant};
 use console_domain::env::ExecEnv;
 use console_domain::ids::RunId;
 use console_domain::kernel::{KernelLevel, LaunchSpec};
+use console_kernel::bootstrap::plan_with_unadopted_kernels;
 use console_kernel::marker::{INTRODUCER, Marker};
 use console_kernel::{
     BootstrapPlan, BootstrapRequest, ChannelNames, HostMessage, LineReader, MessageError,
-    ShellKind, ShellMessage, Token, plan,
+    ShellKind, ShellMessage, Token,
 };
 use console_pty::{InheritedPipe, Pty, PtyBackend, PtyReader, PtySize, PtyWriter, SpawnSpec};
 
@@ -439,7 +442,7 @@ impl Kernel {
         let mut base = environment((options.home == Home::Hermetic).then_some(home.as_path()));
         base.extend(shell.env.iter().cloned());
         base.extend(options.env.iter().cloned());
-        let mut plan = plan(&BootstrapRequest {
+        let mut plan = plan_with_unadopted_kernels(&BootstrapRequest {
             spec: &spec,
             base_env: &base,
             channel: Some(&names),

@@ -15,10 +15,11 @@
 //! | zsh (not on a Windows host) | `zsh -i`, with `ZDOTDIR=<dir>/zsh` | `zsh/.zshenv`, `zsh/.zprofile`, `zsh/.zshrc`, `zsh/.zlogin` |
 //! | fish (not on a Windows host; not adopted, see below) | `fish -i`, with `<dir>/fish-data` first on `XDG_DATA_DIRS` | `fish-data/fish/vendor_conf.d/console-kernel.fish` |
 //!
-//! fish's Full-level kernel is planned only for a launch that asks for Full level, which no
-//! profile does (`first_run::level_of`): it cannot keep the channel from every program fish
+//! fish's Full-level kernel is not adopted: it cannot keep the channel from every program fish
 //! starts (command substitutions and the handlers fish calls itself inherit its descriptors;
-//! K.md "M3-05", spec §13.6). fish's integration is the Prompt-level one below.
+//! K.md "M3-05", spec §13.6). [`plan`] gives fish the Prompt-level integration below, also to a
+//! launch that asks for Full level; only [`plan_with_unadopted_kernels`] plans the kernel, for
+//! the contract suite and K.md's probes.
 //!
 //! Every Full-level shell also gets `CONSOLE_KERNEL_CHANNEL=<from host>,<to host>`: the
 //! numbers of the two inherited pipe ends (spec §4.3: "Its handle number may appear in the
@@ -39,8 +40,8 @@
 //! one integration directory serves every session of a build.
 //!
 //! A launch that asks for Full level gets a Prompt-level plan where the shell has no Full-level
-//! kernel on this host but has a Prompt-level integration (cmd, Git Bash); the plan's
-//! [`BootstrapPlan::level`] says which. A PowerShell kernel that cannot run (no channel, a
+//! kernel on this host, or one that is not adopted (fish), but has a Prompt-level integration
+//! (cmd, Git Bash, fish); the plan's [`BootstrapPlan::level`] says which. A PowerShell kernel that cannot run (no channel, a
 //! language mode that forbids it, a channel that ended) marks the user's prompt itself, so a
 //! Full-level PowerShell session can continue at Prompt level ([`BootstrapPlan::prompt`]).
 
@@ -182,11 +183,13 @@ fn prompt_markers(shell: ShellKind, windows: bool) -> Option<PromptMarkers> {
     }
 }
 
-/// Whether `shell` has a Full-level kernel on this host.
-fn full_here(shell: ShellKind, windows: bool) -> bool {
+/// Whether `shell` has a Full-level kernel on this host: an adopted one, or with `unadopted`
+/// also fish's (K.md "M3-05").
+fn full_here(shell: ShellKind, windows: bool, unadopted: bool) -> bool {
     match shell {
         ShellKind::Pwsh | ShellKind::WindowsPowerShell => true,
-        ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => !windows,
+        ShellKind::Bash | ShellKind::Zsh => !windows,
+        ShellKind::Fish => unadopted && !windows,
         ShellKind::Cmd => false,
     }
 }
@@ -203,6 +206,23 @@ fn full_here(shell: ShellKind, windows: bool) -> bool {
 /// for a Full-level plan without the channel's names. The caller then runs the session at
 /// another level (spec §4.2).
 pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError> {
+    plan_with(request, false)
+}
+
+/// Like [`plan`], but a launch that asks for Full level also gets a kernel that is not adopted:
+/// fish's (`kernel.fish`, K.md "M3-05", spec §13.6), whose programs can reach the channel. For
+/// the contract suite and K.md's probes only; a session host calls [`plan`].
+#[doc(hidden)]
+pub fn plan_with_unadopted_kernels(
+    request: &BootstrapRequest<'_>,
+) -> Result<BootstrapPlan, KernelError> {
+    plan_with(request, true)
+}
+
+fn plan_with(
+    request: &BootstrapRequest<'_>,
+    unadopted: bool,
+) -> Result<BootstrapPlan, KernelError> {
     if request.spec.level == KernelLevel::Raw {
         return Err(KernelError::RawLevel);
     }
@@ -211,7 +231,9 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
     }
     let shell = ShellKind::detect(&request.spec.program).ok_or(KernelError::UnsupportedShell)?;
     let prompt = prompt_markers(shell, request.windows);
-    let level = if request.spec.level == KernelLevel::Full && full_here(shell, request.windows) {
+    let level = if request.spec.level == KernelLevel::Full
+        && full_here(shell, request.windows, unadopted)
+    {
         KernelLevel::Full
     } else if prompt.is_some() {
         KernelLevel::Prompt
@@ -484,9 +506,19 @@ mod tests {
         base: &[(String, String)],
         windows: bool,
     ) -> Result<BootstrapPlan, KernelError> {
+        plan_by(plan, spec, base, windows)
+    }
+
+    /// [`plan_for`] through `planner`.
+    fn plan_by(
+        planner: fn(&BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError>,
+        spec: &LaunchSpec,
+        base: &[(String, String)],
+        windows: bool,
+    ) -> Result<BootstrapPlan, KernelError> {
         let channel = ChannelNames { from_host: "612".into(), to_host: "616".into() };
         let dir = PathBuf::from("/data/console/integration/0.1.0");
-        plan(&BootstrapRequest {
+        planner(&BootstrapRequest {
             spec,
             base_env: base,
             channel: Some(&channel),
@@ -764,7 +796,7 @@ mod tests {
     /// fish: Prompt level from `prompt.fish` in a data directory of its own, so that a
     /// Full-level fish of the same build, whose kernel lives in the same integration directory,
     /// never loads it (fish loads every file of a `vendor_conf.d`); no channel, not even an
-    /// inherited one. The Full-level kernel is planned only for a launch that asks for it.
+    /// inherited one. The Full-level kernel is planned only for the contract suite.
     #[test]
     fn fish_runs_at_prompt_level_from_a_data_directory_of_its_own() {
         let base = vec![
@@ -785,10 +817,41 @@ mod tests {
             ["fish-prompt-data/fish/vendor_conf.d/console-prompt.fish"]
         );
         assert_eq!(prompt.files[0].contents, FISH_PROMPT);
-        let full = plan_for(&spec("/usr/bin/fish", &[]), &base, false).expect("plan");
-        assert_eq!((full.level, full.prompt), (KernelLevel::Full, Some(FISH_MARKERS)));
-        assert_eq!(full.files[0].relative_path, "fish-data/fish/vendor_conf.d/console-kernel.fish");
-        assert_eq!(value(&full, CHANNEL_VARIABLE), Some("612,616"));
+        let probes =
+            plan_by(plan_with_unadopted_kernels, &spec("/usr/bin/fish", &[]), &base, false)
+                .expect("plan");
+        assert_eq!((probes.level, probes.prompt), (KernelLevel::Full, Some(FISH_MARKERS)));
+        assert_eq!(
+            probes.files[0].relative_path,
+            "fish-data/fish/vendor_conf.d/console-kernel.fish"
+        );
+        assert_eq!(probes.files[0].contents, FISH);
+        assert_eq!(value(&probes, CHANNEL_VARIABLE), Some("612,616"));
+    }
+
+    /// fish's kernel is not adopted (K.md "M3-05"): a launch that asks for Full level gets the
+    /// Prompt-level plan, without the channel, so the session host drops the pipes it made.
+    #[test]
+    fn an_explicit_full_launch_of_fish_gets_prompt_level() {
+        let base = vec![("CONSOLE_KERNEL_CHANNEL".to_owned(), "1,2".to_owned())];
+        let fish = spec("/usr/bin/fish", &[]);
+        assert_eq!(fish.level, KernelLevel::Full);
+        let plan = plan_for(&fish, &base, false).expect("plan");
+        assert_eq!((plan.level, plan.prompt), (KernelLevel::Prompt, Some(FISH_MARKERS)));
+        assert_eq!(value(&plan, CHANNEL_VARIABLE), None);
+        assert_eq!(
+            plan.files.iter().map(|f| f.relative_path.as_str()).collect::<Vec<_>>(),
+            ["fish-prompt-data/fish/vendor_conf.d/console-prompt.fish"]
+        );
+        // Every adopted kernel is planned the same either way.
+        for program in ["/bin/bash", "/usr/bin/zsh", "/usr/bin/pwsh"] {
+            assert_eq!(
+                plan_for(&spec(program, &[]), &base, false).expect("plan"),
+                plan_by(plan_with_unadopted_kernels, &spec(program, &[]), &base, false)
+                    .expect("plan"),
+                "{program}"
+            );
+        }
     }
 
     #[test]
@@ -903,7 +966,7 @@ mod tests {
 
         let fish = plan_for(&spec("/usr/bin/fish", &["-l"]), &base, false).expect("plan");
         let dirs = value(&fish, "XDG_DATA_DIRS").expect("set");
-        assert!(dirs.ends_with("fish-data:/usr/share"), "{dirs}");
+        assert!(dirs.ends_with("fish-prompt-data:/usr/share"), "{dirs}");
         assert_eq!(value(&fish, "CONSOLE_KERNEL_XDG_DATA_DIRS"), Some("/usr/share"));
         assert_eq!(fish.args, ["-i", "-l"]);
     }

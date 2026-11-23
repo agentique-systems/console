@@ -158,11 +158,15 @@ impl Step {
     /// the pinned downloads filled in. Fails when a placeholder is left or `text` is missing.
     pub fn script(&self, os: Os, text: Option<&str>) -> Result<String, String> {
         if !os.is_windows() {
-            let aws = pins::for_os(os).aws_cli;
+            let pins = pins::for_os(os);
+            let (aws, rustup) = (pins.aws_cli, pins.rustup_init);
             let values = [
                 ("AWS_VERSION", aws.version.to_string()),
                 ("AWS_URL", aws.url.to_string()),
                 ("AWS_SHA", aws.sha256.to_string()),
+                ("RUSTUP_VERSION", rustup.version.to_string()),
+                ("RUSTUP_URL", rustup.url.to_string()),
+                ("RUSTUP_SHA", rustup.sha256.to_string()),
                 ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
             ];
             let template = match self.origin {
@@ -620,6 +624,19 @@ mod tests {
         assert!(STEPS[1].script(Os::Windows, Some("@('a') @{ b = 1 }")).is_ok());
     }
 
+    /// Linux's rustup step downloads the pinned rustup-init and checks its SHA-256, as the
+    /// Windows one does: no `curl … | sh`.
+    #[test]
+    fn the_linux_rustup_step_runs_the_pinned_rustup_init() {
+        let text = include_str!("../../../../scripts/fresh/linux/02-rustup.sh");
+        assert!(!text.contains("sh.rustup.rs"), "{text}");
+        let step = LINUX_STEPS.iter().find(|s| s.name == "rustup").expect("the rustup step");
+        let script = step.script(Os::LinuxArm64, Some(text)).unwrap();
+        let pin = pins::for_os(Os::LinuxArm64).rustup_init;
+        assert!(script.contains(pin.url) && script.contains(pin.sha256), "{script}");
+        assert!(script.contains("sha256sum") && script.contains(" -y"), "{script}");
+    }
+
     fn rendered(who: Who) -> String {
         let steps: Vec<(Step, String)> = STEPS
             .iter()
@@ -713,9 +730,11 @@ mod tests {
         for line in packages.lines().filter(|l| l.starts_with("sudo apt-get install")) {
             assert!(readme.contains(line), "not in the README: {line}");
         }
+        // rustup: the README's `sh.rustup.rs | sh -s -- -y` is rustup-init with `-y`; the step
+        // runs the same rustup-init, pinned by version and SHA-256 (as on Windows).
+        assert!(readme.contains("https://sh.rustup.rs \\| sh -s -- -y"), "the README's rustup");
         let rustup = repo_text(&LINUX_STEPS[2]).unwrap();
-        let command = rustup.lines().find(|l| l.starts_with("curl")).expect("rustup's command");
-        assert!(readme.contains(&command.replace('|', "\\|")), "not in the README: {command}");
+        assert!(rustup.contains("\"$dl/rustup-init\" -y"), "{rustup}");
         let farm = LINUX_STEPS[0].script(os, None).unwrap();
         let aws = pins::for_os(os).aws_cli;
         assert!(farm.contains(aws.url) && farm.contains(aws.sha256));

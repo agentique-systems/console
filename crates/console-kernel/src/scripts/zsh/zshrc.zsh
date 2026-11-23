@@ -94,6 +94,8 @@ if [[ -n $__ck_hello_token ]]; then
     # SIGINT is ignored while the kernel waits and works here (restored when the widget
     # returns): a late Ctrl-C must not cut it off between taking a Run and accepting it.
     setopt localoptions noallexport localtraps
+    # An interrupt in a completion must not break this loop (__ck_complete).
+    setopt localloops 2>/dev/null
     trap '' INT
     local line junk n
     local -a f
@@ -158,7 +160,14 @@ if [[ -n $__ck_hello_token ]]; then
           __ck_send "prompt ${f[2]-0} $REPLY"
           ;;
         complete)
-          __ck_complete "${f[2]-0}" "${f[3]-=}" "${f[4]-=}"
+          # Its standard error: LOCAL_LOOPS's warning when an interrupt's `break` is cancelled.
+          __ck_complete "${f[2]-0}" "${f[3]-=}" "${f[4]-=}" 2>/dev/null
+          if [[ -n ${__ck_interrupted-} ]]; then
+            # Abandoned: `ready` again, without an answer.
+            __ck_interrupted=
+            __ck_enc "$PWD"
+            __ck_send "ready $REPLY"
+          fi
           ;;
         is-complete)
           __ck_send "completeness ${f[2]-0} unknown"
@@ -207,22 +216,51 @@ if [[ -n $__ck_hello_token ]]; then
   # (compinit without a dump file; insecure directories are left out silently, never asked
   # about). Called from the zle-line-init widget, between runs; programs that completion
   # functions start get no channel (its descriptors are close-on-exec).
+  #
+  # Ctrl-C (the host withdrawing a run held behind the completion, engine_full) abandons it.
+  # The loop ignores SIGINT (`trap '' INT`), and programs inherit an ignored signal: an `ssh` to
+  # a host that does not answer (Tab on `scp host:`) could not be stopped. So while compsys runs
+  # SIGINT has a trap of its own: the programs it starts get the default SIGINT (a caught
+  # signal is reset at exec), the trap notes the interrupt and has zsh abandon the completion
+  # code (a trap function's non-zero status), the always block takes the interrupt back (zsh
+  # survives), and the loop says `ready` instead of an answer (the host answers the question
+  # `busy`): there, because the interrupt's `break` of every loop may skip the rest of this
+  # function; LOCAL_LOOPS, set in the loop's function, cancels that break when this returns.
+  # A program that runs as a job of its own (a plain command, not a substitution) gets the
+  # SIGINT alone: its end stops the completion function, ZLE's completion takes the interrupt
+  # itself, and the answer has no matches (seen with zsh 5.9).
   __ck_complete() {
-    setopt localoptions nobeep nolistbeep noallexport
+    setopt localoptions localtraps nobeep nolistbeep noallexport
     local req=$1 before after item reply
     __ck_dec "$2"; before=$REPLY
     __ck_dec "$3"; after=$REPLY
-    typeset -g __ck_replaced=
+    typeset -g __ck_replaced= __ck_interrupted=
     typeset -ga __ck_items
     __ck_items=()
-    if (( ! ${+_comps} )); then
-      autoload -Uz compinit && compinit -D -i >/dev/null 2>&1
-    fi
-    if (( ${+_comps} )); then
-      BUFFER=$before$after
-      CURSOR=$#before
-      zle __ck_complete_widget >/dev/null 2>&1
+    {
+      TRAPINT() {
+        __ck_interrupted=1
+        return $(( 128 + $1 ))
+      }
+      if (( ! ${+_comps} )); then
+        autoload -Uz compinit && compinit -D -i >/dev/null 2>&1
+      fi
+      if (( ${+_comps} )); then
+        BUFFER=$before$after
+        CURSOR=$#before
+        zle __ck_complete_widget >/dev/null 2>&1
+      fi
+    } always {
+      trap '' INT
       BUFFER= CURSOR=0
+      if (( TRY_BLOCK_INTERRUPT )); then
+        __ck_interrupted=1
+        TRY_BLOCK_INTERRUPT=0
+      fi
+    }
+    if [[ -n $__ck_interrupted ]]; then
+      __ck_items=()
+      return 0
     fi
     __ck_enc "$__ck_replaced"
     reply="completions $req $REPLY"

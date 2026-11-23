@@ -48,13 +48,23 @@ pub(crate) fn user_manager_socket() -> Option<PathBuf> {
 pub(crate) fn manager_environment(
     timeout: Duration,
 ) -> Result<Option<Vec<(OsString, OsString)>>, String> {
-    use std::io::Read as _;
-    use std::process::{Command, Stdio};
-
     if user_manager_socket().is_none() {
         return Ok(None);
     }
-    let mut child = Command::new("systemctl")
+    show_environment(std::ffi::OsStr::new("systemctl"), timeout).map(Some)
+}
+
+/// What `<systemctl> --user --no-pager show-environment` prints, parsed; `Err` as
+/// [`manager_environment`] says. `systemctl` is a parameter for the tests.
+#[cfg(target_os = "linux")]
+fn show_environment(
+    systemctl: &std::ffi::OsStr,
+    timeout: Duration,
+) -> Result<Vec<(OsString, OsString)>, String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(systemctl)
         .args(["--user", "--no-pager", "show-environment"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -95,7 +105,7 @@ pub(crate) fn manager_environment(
     if output.len() > OUTPUT_LIMIT {
         return Err(format!("systemctl printed more than {OUTPUT_LIMIT} bytes"));
     }
-    Ok(Some(parse(&output)))
+    Ok(parse(&output))
 }
 
 /// The variables of `systemctl --user show-environment` output: one `NAME=value` per line,
@@ -221,6 +231,42 @@ fn bytes_to_os(bytes: &[u8]) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `systemctl` that does not answer is cut off at [`SHOW_ENVIRONMENT_TIMEOUT`] (2 s) and
+    /// killed, so a kernel's start waits no longer; one that answers is parsed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_systemctl_is_cut_off_at_two_seconds() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let pid_file = dir.path().join("pid");
+        let hung = script("hung", &format!("echo $$ > '{}'\nexec sleep 60", pid_file.display()));
+        let began = Instant::now();
+        let error = show_environment(hung.as_os_str(), SHOW_ENVIRONMENT_TIMEOUT).unwrap_err();
+        let took = began.elapsed();
+        assert!(error.contains("did not answer within"), "{error}");
+        assert!(took >= SHOW_ENVIRONMENT_TIMEOUT, "{took:?}");
+        assert!(took < SHOW_ENVIRONMENT_TIMEOUT + Duration::from_secs(2), "{took:?}");
+        // It was killed, not left running.
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "the hung systemctl ({}) still runs",
+            pid.trim()
+        );
+        let answers = script("answers", "printf 'A=1\\nB=$'\\''x\\\\ty'\\''\\n'");
+        let parsed = show_environment(answers.as_os_str(), SHOW_ENVIRONMENT_TIMEOUT).unwrap();
+        let pair = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+        assert_eq!(parsed, [pair("A", "1"), pair("B", "x\ty")]);
+    }
 
     fn pairs(output: &str) -> Vec<(String, String)> {
         parse(output.as_bytes())

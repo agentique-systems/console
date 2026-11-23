@@ -37,6 +37,7 @@ macro_rules! contract {
                 exit_ends_the_session,
                 exec_ends_the_session,
                 completion_through_the_shells_system,
+                an_interrupt_abandons_a_slow_completion,
                 history,
                 psreadline_history_gets_every_run,
                 psreadline_history_lock_is_psreadlines_own,

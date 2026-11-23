@@ -202,3 +202,47 @@ impl Notebook {
         plan
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use console_domain::kernel::KernelLevel;
+    use console_platform::profiles::{DetectedProfile, HostOs, ProfileSource, ShellFamily};
+
+    use super::level_of;
+
+    fn detected(family: ShellFamily, source: ProfileSource) -> DetectedProfile {
+        DetectedProfile {
+            id: "host:shell".into(),
+            name: "shell".into(),
+            family,
+            source,
+            launch: console_domain::LaunchSpec {
+                env: console_domain::ExecEnv::Host,
+                program: "/usr/bin/shell".into(),
+                args: Vec::new(),
+                cwd: None,
+                env_overrides: Vec::new(),
+            },
+            version: None,
+            hidden: false,
+            note: None,
+        }
+    }
+
+    /// fish runs at Prompt level where it has that integration (POSIX hosts) and Raw on
+    /// Windows; never at Full level, whose kernel is not adopted (K.md "M3-05", §13.6).
+    #[test]
+    fn fish_runs_at_prompt_level_on_posix_hosts_and_raw_on_windows() {
+        let windows = HostOs::current() == HostOs::Windows;
+        let host = level_of(&detected(ShellFamily::Fish, ProfileSource::HostShell));
+        assert_eq!(host, if windows { KernelLevel::Raw } else { KernelLevel::Prompt });
+        for source in [ProfileSource::GitBash, ProfileSource::Msys2, ProfileSource::Wsl] {
+            assert_eq!(level_of(&detected(ShellFamily::Fish, source)), KernelLevel::Raw);
+        }
+        // bash and zsh keep their Full kernels there.
+        for family in [ShellFamily::Bash, ShellFamily::Zsh] {
+            let level = level_of(&detected(family, ProfileSource::HostShell));
+            assert_eq!(level, if windows { KernelLevel::Prompt } else { KernelLevel::Full });
+        }
+    }
+}
