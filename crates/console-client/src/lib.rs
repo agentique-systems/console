@@ -77,6 +77,12 @@
 //! ([`Client::import_runbook`]), workspace settings, the workbench stream
 //! ([`Client::subscribe_workbench`]), profiles on demand ([`Client::detect_profiles`],
 //! [`Client::set_default_profile`]), and the daemon's hand-over ([`Client::hand_over_daemon`]).
+//!
+//! # Runbooks
+//!
+//! [`runbook`] parses a runbook (a Markdown file, spec §3.7) into the cells of an import and
+//! writes a notebook's cells back as one; the GUI and the CLI share it. [`window`] says whether a
+//! window is open on a data directory, so that the CLI shows things in it or starts one.
 
 mod client;
 mod error;
@@ -90,10 +96,12 @@ mod notebook;
 mod notebook_tests;
 mod operation;
 mod options;
+pub mod runbook;
 mod start;
 mod stream;
 #[cfg(test)]
 mod tests;
+pub mod window;
 mod workbench;
 
 pub use client::{
@@ -105,6 +113,6 @@ pub use error::ClientError;
 pub use notebook::{HistoryPage, OutputLines, PASTE_PART_BYTES, PASTE_RETRY_PAUSES, paste_parts};
 pub use operation::{Operation, OperationStream};
 pub use options::{Autostart, ClientOptions, default_daemon_program};
-pub use start::{DAEMON_PROGRAM_NAME, DAEMON_STDIO_LOG};
+pub use start::{DAEMON_PROGRAM_NAME, DAEMON_STDIO_LOG, newest_daemon_program};
 pub use stream::{StreamMessage, Subscription, Unsubscribed, UnsubscribedReason};
 pub use workbench::MAX_PAGES;

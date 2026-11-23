@@ -24,13 +24,30 @@
 //! Which kernels an action would detach is decided with the same function the daemon uses
 //! (`console_domain::workspace::lifecycle::close_impact`) on the views the daemon listed. The
 //! window's dialog lists them; the daemon ends exactly the kernels the user chose.
+//!
+//! # Views made elsewhere
+//!
+//! The daemon's workbench stream (client protocol 2.3) says what changed. The window shows a
+//! new view another program made only when that program opened a runbook: a view it did not know,
+//! whose one pane shows a notebook that was itself new on the stream just before
+//! (`console runbook open` imports a notebook, then makes its view; [`Workbench::changed`]).
+//! Views other clients make otherwise only appear in the sidebar. The view the window was
+//! started to show is shown once listed ([`Workbench::follow`]). A runbook the window opens
+//! (spec §3.7) gets a view of its own in the shown view's workspace, and is shown.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use console_domain::ids::{KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId};
+use console_domain::clipboard::ClipboardPolicy;
+use console_domain::document::NewCell;
+use console_domain::ids::{
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
+};
 use console_domain::kernel::{KernelSessionInfo, KernelState, Profile};
 use console_domain::workspace::lifecycle::close_impact;
-use console_domain::workspace::{Edge, LayoutHistory, LayoutNode, Pane, Surface, View, Workspace};
+use console_domain::workspace::{
+    Edge, LayoutHistory, LayoutNode, Pane, Surface, View, Workspace, WorkspaceSettings,
+};
+use console_protocol::client::WorkbenchChange;
 use console_protocol::common::ErrorCode;
 
 use super::layout::{self, Direction, LayoutOp};
@@ -89,6 +106,15 @@ enum Pending {
     ReopenView,
     /// A restart of this surface's kernel: a second one is not sent while it is in flight.
     RestartKernel(SurfaceId),
+    /// A runbook's surface: once it exists it gets a view of its own in `workspace`, titled
+    /// `title`, which is shown.
+    OpenRunbook { workspace: Option<WorkspaceId>, title: String },
+    /// A workspace's settings, for the clipboard setting's dialog.
+    Settings,
+    /// A new clipboard setting of the workspace called `name`.
+    SetSettings { name: String },
+    /// A run batch of `document`: its runs, or its refusal, go to the pane that watches it.
+    RunCells { document: DocumentId },
     /// Anything else; `what` names it in a notice when it fails.
     Other { what: &'static str },
 }
@@ -169,7 +195,20 @@ pub struct Workbench {
     notices: Vec<String>,
     /// Changes the cache would want written.
     revision: u64,
+    /// A view to show once the daemon lists it (see the module documentation).
+    follow: Option<ViewId>,
+    /// A workspace's settings the daemon sent for the clipboard setting's dialog.
+    settings: Option<WorkspaceSettings>,
+    /// Notebooks the workbench stream announced as new while this window was connected, the
+    /// latest [`FRESH_SURFACES`] of them: a new view showing one of them is a runbook another
+    /// program opened.
+    fresh: Vec<SurfaceId>,
+    /// Run batches answered since the last call of [`Workbench::take_batch_answers`].
+    batches: Vec<(DocumentId, Option<Vec<RunId>>)>,
 }
+
+/// How many new notebooks [`Workbench::changed`] remembers.
+const FRESH_SURFACES: usize = 16;
 
 impl Default for Workbench {
     fn default() -> Self {
@@ -199,6 +238,10 @@ impl Workbench {
             next_id: 1,
             notices: Vec::new(),
             revision: 0,
+            follow: None,
+            settings: None,
+            fresh: Vec::new(),
+            batches: Vec::new(),
         }
     }
 
@@ -213,7 +256,13 @@ impl Workbench {
     /// on the next connection, which lists everything afresh).
     pub fn disconnected(&mut self) {
         self.connected = false;
-        self.pending.clear();
+        // A batch whose answer is lost is not watched any longer; its runs, if the daemon
+        // queued them, show in their cells.
+        for pending in std::mem::take(&mut self.pending).into_values() {
+            if let Pending::RunCells { document } = pending {
+                self.batches.push((document, None));
+            }
+        }
         for state in self.views.values_mut() {
             state.in_flight = None;
             state.retry = false;
@@ -299,6 +348,12 @@ impl Workbench {
     /// Keeps the shown view, the focused panes, and the maximized panes where they still fit.
     fn reconcile_selection(&mut self) {
         let open = |state: &ViewState| state.confirmed.archived_at.is_none();
+        if let Some(view) = self.follow
+            && self.views.get(&view).is_some_and(open)
+        {
+            self.active = Some(view);
+            self.follow = None;
+        }
         if self.active.is_none_or(|view| !self.views.get(&view).is_some_and(open)) {
             self.active = self
                 .workspaces
@@ -375,6 +430,47 @@ impl Workbench {
                 self.active = Some(view_id);
                 self.reconcile_selection();
             }
+            (Pending::OpenRunbook { workspace, title }, Ok(WorkbenchReply::Surface(surface))) => {
+                let surface_id = surface.id;
+                self.surfaces.insert(surface_id, surface);
+                let workspace = workspace
+                    .filter(|id| self.workspaces.iter().any(|w| w.id == *id))
+                    .or_else(|| self.workspaces.first().map(|w| w.id));
+                match workspace {
+                    Some(workspace) => requests.push(self.op(
+                        WorkbenchOp::CreateView {
+                            workspace,
+                            name: title,
+                            layout: Some(LayoutNode::single(Pane::new(surface_id))),
+                        },
+                        Pending::CreateView,
+                    )),
+                    None => self.notices.push(
+                        "The runbook is open, but there is no workspace to show it in: create \
+                         one in the sidebar."
+                            .to_owned(),
+                    ),
+                }
+            }
+            (Pending::Settings, Ok(WorkbenchReply::Settings(settings))) => {
+                self.settings = Some(settings);
+            }
+            (Pending::RunCells { document }, Ok(WorkbenchReply::Runs(runs))) => {
+                self.batches.push((document, Some(runs)));
+            }
+            (Pending::RunCells { document }, Err(error)) => {
+                self.notice_error("The commands did not run", &error);
+                self.batches.push((document, None));
+            }
+            (Pending::SetSettings { name }, Ok(WorkbenchReply::Settings(settings))) => {
+                let policy = match settings.clipboard {
+                    ClipboardPolicy::Ask => "ask once per kernel session",
+                    ClipboardPolicy::Allow => "allowed without asking",
+                    ClipboardPolicy::Deny => "never allowed",
+                };
+                let name = display_line(&name, 60);
+                self.notices.push(format!("Clipboard writes in \u{201c}{name}\u{201d}: {policy}."));
+            }
             (_, Ok(reply)) => self.take_reply(reply),
             (pending, Err(error)) => {
                 let what = match pending {
@@ -383,6 +479,10 @@ impl Workbench {
                     Pending::CreateView => "The view could not be created",
                     Pending::ReopenView => "The view could not be reopened",
                     Pending::RestartKernel(_) => "The kernel could not be restarted",
+                    Pending::OpenRunbook { .. } => "The runbook could not be opened",
+                    Pending::Settings => "The workspace's settings could not be read",
+                    Pending::SetSettings { .. } => "The clipboard setting could not be changed",
+                    Pending::RunCells { .. } => "The commands did not run",
                     Pending::Other { what } => what,
                     Pending::Layout(_) => "The layout could not be changed",
                 };
@@ -401,7 +501,7 @@ impl Workbench {
                 self.surfaces.insert(surface.id, surface);
             }
             WorkbenchReply::Kernel(info) => self.kernel_changed(*info),
-            WorkbenchReply::Done => {}
+            WorkbenchReply::Settings(_) | WorkbenchReply::Runs(_) | WorkbenchReply::Done => {}
         }
         self.reconcile_selection();
     }
@@ -442,6 +542,142 @@ impl Workbench {
     /// Notices for the user since the last call (failures, refusals), in order.
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
+    }
+
+    /// Shows `view` once the daemon lists it (the view a window was started to show, `console
+    /// runbook open`), at once if it is listed.
+    pub fn follow(&mut self, view: ViewId) {
+        self.follow = Some(view);
+        self.reconcile_selection();
+    }
+
+    /// What the daemon's workbench stream said changed (client protocol 2.3), and what to ask
+    /// next. A view this window did not know is shown once listed (see the module
+    /// documentation). A view or a surface it knows is brought up to date in place, unless a
+    /// layout transaction of the window's own is on its way: its answer brings the view. Other
+    /// changes list the workbench again.
+    pub fn changed(&mut self, change: WorkbenchChange) -> Vec<DaemonRequest> {
+        match change {
+            WorkbenchChange::View(view) => {
+                let Some(state) = self.views.get(&view.id) else {
+                    let panes = view.panes();
+                    let opened = view.archived_at.is_none()
+                        && panes.len() == 1
+                        && panes.iter().all(|pane| self.fresh.contains(&pane.surface));
+                    if opened {
+                        self.follow = Some(view.id);
+                    }
+                    return vec![DaemonRequest::Refresh];
+                };
+                if state.in_flight.is_none() && state.ops.is_empty() && !state.retry {
+                    self.upsert_view(view);
+                    self.reconcile_selection();
+                }
+                Vec::new()
+            }
+            WorkbenchChange::Surface(surface) => {
+                if !self.surfaces.contains_key(&surface.id) {
+                    if self.fresh.len() == FRESH_SURFACES {
+                        self.fresh.remove(0);
+                    }
+                    self.fresh.push(surface.id);
+                }
+                let newer =
+                    self.surfaces.get(&surface.id).is_none_or(|s| s.revision < surface.revision);
+                if newer {
+                    self.surfaces.insert(surface.id, surface);
+                    self.revision += 1;
+                }
+                Vec::new()
+            }
+            WorkbenchChange::Settings(_) | WorkbenchChange::DefaultProfile(_) => Vec::new(),
+            WorkbenchChange::Workspace(_)
+            | WorkbenchChange::WorkspaceDeleted(_)
+            | WorkbenchChange::ViewDeleted(_)
+            | WorkbenchChange::SurfaceDeleted(_)
+            | WorkbenchChange::Profile(_)
+            | WorkbenchChange::ProfileDeleted(_) => vec![DaemonRequest::Refresh],
+        }
+    }
+
+    /// Opens a runbook the window parsed (spec §3.7): a new surface from `profile` with
+    /// `cells` (imported, without runs; no kernel starts, nothing runs), then a view of its own
+    /// named `title` in the shown view's workspace, which is shown.
+    pub fn open_runbook(
+        &mut self,
+        title: String,
+        profile: ProfileId,
+        cells: Vec<NewCell>,
+    ) -> Vec<DaemonRequest> {
+        let workspace = self.active_workspace();
+        vec![self.op(
+            WorkbenchOp::ImportRunbook { title: title.clone(), profile, cells },
+            Pending::OpenRunbook { workspace, title },
+        )]
+    }
+
+    /// Runs the confirmed batch `cells` of `surface`'s document (spec §3.6): its kernel is
+    /// started first when it has none, then the batch is queued, in that order.
+    pub fn run_cells(
+        &mut self,
+        surface: SurfaceId,
+        document: DocumentId,
+        cells: Vec<(CellId, u64)>,
+    ) -> Vec<DaemonRequest> {
+        if cells.is_empty() {
+            return Vec::new();
+        }
+        let mut requests = Vec::new();
+        if self.live_kernel(surface).is_none() {
+            requests.push(self.op(
+                WorkbenchOp::StartKernel { surface, size: None },
+                Pending::Other { what: "The notebook's kernel could not be started" },
+            ));
+        }
+        requests.push(
+            self.op(WorkbenchOp::RunCells { document, cells }, Pending::RunCells { document }),
+        );
+        requests
+    }
+
+    /// The run batches the daemon answered since the last call: each document with the runs
+    /// it queued, in the order of the cells, or `None` when it refused the batch (the notice
+    /// says why). The pane that watches the batch learns how to follow it, or that it ended.
+    pub fn take_batch_answers(&mut self) -> Vec<(DocumentId, Option<Vec<RunId>>)> {
+        std::mem::take(&mut self.batches)
+    }
+
+    /// Asks for the shown view's workspace's settings, for the clipboard setting's dialog
+    /// ([`Workbench::take_settings`]).
+    pub fn ask_settings(&mut self) -> Vec<DaemonRequest> {
+        let Some(workspace) = self.active_workspace() else { return Vec::new() };
+        vec![self.op(WorkbenchOp::GetWorkspaceSettings { workspace }, Pending::Settings)]
+    }
+
+    /// The settings the daemon sent for the clipboard setting's dialog, once.
+    pub fn take_settings(&mut self) -> Option<WorkspaceSettings> {
+        self.settings.take()
+    }
+
+    /// Changes a workspace's clipboard setting (spec §12.2), at the revision of `settings`.
+    pub fn set_clipboard(
+        &mut self,
+        settings: WorkspaceSettings,
+        clipboard: ClipboardPolicy,
+    ) -> Vec<DaemonRequest> {
+        let name = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == settings.workspace)
+            .map_or_else(String::new, |w| w.name.clone());
+        vec![self.op(
+            WorkbenchOp::SetWorkspaceSettings {
+                workspace: settings.workspace,
+                revision: settings.revision,
+                clipboard,
+            },
+            Pending::SetSettings { name },
+        )]
     }
 
     // ---- requests ------------------------------------------------------------------------

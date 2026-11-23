@@ -24,6 +24,14 @@
 # and the daemon go on; a CSV output offers its table view, JSON over the cell cap none.
 # Screenshots j-1-table, j-2-sorted, j-3-error, j-4-rendered.
 #
+# With -Scenario I, only the window's start and Scenario I (spec §3.6, §3.7, §18): `console
+# runbook open deploy.md` in the window's kernel opens a runbook of headings, notes and three
+# pwsh blocks in a view of its own, which the window shows by itself; nothing has run. Run all
+# (Alt+Shift+R) lists the three commands in a dialog first; confirmed, they run in order and the
+# batch stops at the second, which fails; the third never runs, and the window says where it
+# stopped. The notebook exported again holds the same blocks. Screenshots i-1-open, i-2-confirm,
+# i-3-stopped.
+#
 # Output: one line per check (CHECK <tab> scenario <tab> ok|FAIL <tab> what <tab> detail), and
 # in -Out: results.json and shots/<name>.json (the window as PNG, base64). Exit code: 0 = every
 # check passed, 1 = a check failed, 2 = no window.
@@ -193,6 +201,9 @@ function Shot([string] $name) {
 # inside a job object that forbids breakaway, and a daemon started from inside it would be
 # refused (spec §6.8). The shell opens a launcher file; the window is found by its process.
 $script:launches = 0
+# The window is console-gui.exe beside console.exe (ADR-117): console.exe, started without a
+# command, starts it detached and returns. The window's process is the one to find.
+$Gui = Join-Path (Split-Path -Parent $Exe) 'console-gui.exe'
 function StartConsole {
   $script:launches += 1
   $launcher = Join-Path $Out "launch-$($script:launches).cmd"
@@ -201,13 +212,13 @@ function StartConsole {
   # carries it (spec §5.3): the session host finds it through the same cache variable.
   $cache = if ($env:CONSOLE_DEV_CACHE) { 'set "CONSOLE_DEV_CACHE=' + $env:CONSOLE_DEV_CACHE + '"' + "`r`n" } else { '' }
   [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$line`r`n")
-  $before = @(Get-Process -Name console -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+  $before = @(Get-Process -Name console-gui -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
   Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
   $script:proc = WaitFor {
-    Get-Process -Name console -ErrorAction SilentlyContinue |
-      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Exe } | Select-Object -First 1
+    Get-Process -Name console-gui -ErrorAction SilentlyContinue |
+      Where-Object { $before -notcontains $_.Id -and $_.Path -eq $Gui } | Select-Object -First 1
   } 60
-  if ($null -eq $script:proc) { Log 'console.exe did not start'; return $false }
+  if ($null -eq $script:proc) { Log 'the window (console-gui.exe) did not start'; return $false }
   $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
   # The process may own small helper windows: look the window up again, and take its largest.
   $script:win = WaitFor {
@@ -453,6 +464,71 @@ $pipe.Dispose()
   Check 'J' 'JSON over the cell cap offers no view, and the window goes on' (($null -ne $wide) -and ($null -eq $offered) -and ($null -ne $alive) -and -not $script:proc.HasExited) "$($wide.Label); offered: $(NameOf $offered)"
 }
 
+# ---- I: runbook (spec §3.6, §3.7, §12.2, §18 Scenario I) -----------------------------------------
+function ScenarioI {
+  $work = Join-Path $Out 'i'
+  New-Item -ItemType Directory -Force -Path $work | Out-Null
+  $file = Join-Path $work 'deploy.md'
+  $fence = ([string][char]96) * 3
+  # The first command is padded: the confirmation must show what follows the padding.
+  $cmds = @(('Write-Output first-step' + (' ' * 20) + '; Write-Output padded-tail'), 'cmd /c exit 3', 'Write-Output never-runs')
+  $lines = @('# Deploy', '', 'Three steps; the second fails.', '', '## Check', '',
+    ($fence + 'pwsh'), $cmds[0], $fence, '', 'Then:', '',
+    ($fence + 'pwsh'), $cmds[1], $fence, '', ($fence + 'pwsh'), $cmds[2], $fence, '')
+  [IO.File]::WriteAllText($file, ($lines -join "`n"))
+
+  # Opened from the window's own kernel: the window shows the new view by itself (the cell of
+  # the command goes out of sight with the view it is in).
+  [void](WaitFor { EditorFocused } 15)
+  TypeText ("& '" + $Exe + "' --channel " + $Channel + " runbook open '" + $file + "'")
+  Keys '{ENTER}'
+  $header = WaitFor { $h = ById 'console.pane.header'; if ($h -and $h.Current.Name -match 'Deploy') { $h.Current.Name } } 60
+  Check 'I' 'the window shows the runbook in a view of its own' ($null -ne $header) "$header"
+  Start-Sleep -Seconds 2
+  $windows = @(Get-Process -Name console-gui -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Gui }).Count
+  Check 'I' 'inside a kernel console runbook open starts no other window' ($windows -eq 1) "$windows window process(es)"
+  $imported = WaitFor {
+    $all = @($cmds | ForEach-Object { HeaderOf $_ })
+    if (@($all | Where-Object { $_ -and $_.Label -match '^not run, imported from a runbook' }).Count -eq 3) { $all }
+  } 30
+  $labels = @($cmds | ForEach-Object { $h = HeaderOf $_; if ($h) { $h.Label } }) -join ' | '
+  Check 'I' 'three command cells, imported, none run (nothing ran on open)' ($null -ne $imported) "$labels"
+  Shot 'i-1-open'
+
+  # Run all lists the commands first.
+  Keys '%+r'
+  $title = WaitFor { $t = ById 'console.dialog.title'; if ($t -and $t.Current.Name -match 'Run all') { $t.Current.Name } } 20
+  Check 'I' 'Run all asks first' ($title -eq 'Run all: 3 commands?') "$title"
+  $listed = @(0..2 | ForEach-Object { NameOf (ById "console.dialog.commands.$_") }) -join '|'
+  $padded = 'Write-Output first-step' + [char]0x27E8 + '20 spaces' + [char]0x27E9 + '; Write-Output padded-tail'
+  Check 'I' 'the dialog lists the three commands, in order, the padded one whole with its padding counted' ($listed -eq ('1. ' + $padded + '|2. ' + $cmds[1] + '|3. ' + $cmds[2])) "$listed"
+  $ran = @($cmds | Where-Object { $h = HeaderOf $_; $h -and $h.Label -notmatch '^not run' }).Count
+  Check 'I' 'nothing runs before the confirmation' ($ran -eq 0) "$ran ran"
+  Shot 'i-2-confirm'
+
+  # Confirmed: in order, and the batch stops at the first failure.
+  Keys '{ENTER}'
+  $failed = WaitFor { $h = HeaderOf $cmds[1]; if ($h -and $h.Label -match 'failed') { $h } } 180
+  Check 'I' 'the second command fails with exit code 3' ($failed -and $failed.Label -match 'exit code 3') "$($failed.Label)"
+  $first = HeaderOf $cmds[0]
+  Check 'I' 'the first command succeeded, marked as from a runbook' ($first -and $first.Label -match 'succeeded' -and $first.Label -match 'from a runbook') "$($first.Label)"
+  $third = HeaderOf $cmds[2]
+  Check 'I' 'the batch stopped: the third command never ran' ($third -and $third.Label -match '^not run') "$($third.Label)"
+  $toast = WaitFor { $t = ById 'console.toast'; if ($t -and $t.Current.Name -match 'stopped at command 2 of 3') { $t.Current.Name } } 20
+  Check 'I' 'the window says where it stopped' ($null -ne $toast) "$toast"
+  Shot 'i-3-stopped'
+
+  # Exported (by the CLI in the runbook's own kernel), it holds the same three blocks. The
+  # keyboard is on the cell where the batch stopped: back to the input editor.
+  $editor = ById 'console.input-editor'
+  if ($editor) { ClickCenter $editor }
+  $exported = Join-Path $work 'exported.md'
+  $export = RunCommand ("& '" + $Exe + "' --channel " + $Channel + " runbook export Deploy '" + $exported + "'") 90
+  $text = if (Test-Path -LiteralPath $exported) { [IO.File]::ReadAllText($exported) } else { '' }
+  $blocks = @($cmds | Where-Object { $text.Contains($fence + "pwsh`n" + $_ + "`n" + $fence) }).Count
+  Check 'I' 'the export holds the notes and the three blocks' (($blocks -eq 3) -and $text.Contains('# Deploy')) "$($export.Label); $blocks blocks"
+}
+
 $script:restoreMs = $null
 & git init -q $Repo
 if ($LASTEXITCODE -ne 0) { Log "git init failed"; Finish 1 }
@@ -470,6 +546,11 @@ Shot 'a-1-open'
 if ($null -eq $header) { [void](CloseConsole); Finish 1 }
 if ($Scenario -eq 'J') {
   ScenarioJ
+  [void](CloseConsole)
+  Finish 0
+}
+if ($Scenario -eq 'I') {
+  ScenarioI
   [void](CloseConsole)
   Finish 0
 }

@@ -7,11 +7,18 @@
 //! finds no endpoint starts a daemon, and of those daemons exactly one acquires the lock and
 //! serves. The others exit at once (exit code 3, no error). The clients simply keep trying to
 //! connect, with a short backoff, until the winner's endpoint is there.
+//!
+//! **The newest build** (spec §6.8, client.md "Hand-over"): a client that runs from a build
+//! directory starts the daemon of the newest build of its channel installed beside its own,
+//! ordered by (installed, name), never simply its own build's ([`newest_daemon_program`]). So a
+//! client of an older build that reconnects first after a hand-over still starts the newer
+//! daemon, and an upgrade cannot be undone by whoever happens to connect first.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use console_platform::builds::{self, Build};
 use console_platform::dirs::Dirs;
 use console_platform::ipc::{IpcError, blocking};
 use console_platform::spawn::{DetachedCommand, Spawned, spawn_detached};
@@ -39,13 +46,55 @@ const RETRY_MAX: Duration = Duration::from_millis(100);
 /// the instance lock when ours looked at it.
 const RESTART_AFTER: Duration = Duration::from_secs(3);
 
-/// Starts the daemon for `channel`, detached from this process (spec §6.8).
+/// The daemon program to start for `channel` instead of `daemon_program` (see the module
+/// documentation): when `daemon_program` is in a build directory, the program of the same name
+/// in the newest build of `channel` installed in the same root, ordered by (installed, name);
+/// otherwise (a cargo target directory, a test's program), when the root is not the user's
+/// own ([`builds::is_trusted_root`]), or when the root holds no build of `channel` with that
+/// program, `daemon_program` itself. Directories that cannot be read are passed over.
+#[must_use]
+pub fn newest_daemon_program(daemon_program: &Path, channel: &Channel) -> PathBuf {
+    let own = || daemon_program.to_path_buf();
+    let (Some(dir), Some(name)) = (daemon_program.parent(), daemon_program.file_name()) else {
+        return own();
+    };
+    let Ok(Some(build)) = Build::at(dir) else { return own() };
+    if !builds::is_trusted_root(build.root()) {
+        tracing::warn!(
+            root = %build.root().display(),
+            "the install root is not the user's own: only this build's daemon is started"
+        );
+        return own();
+    }
+    let Ok(entries) = std::fs::read_dir(build.root()) else { return own() };
+    let mut newest: Option<Build> = None;
+    for entry in entries.flatten() {
+        let Ok(Some(candidate)) = Build::at(&entry.path()) else { continue };
+        if candidate.channel() != channel || !candidate.dir().join(name).is_file() {
+            continue;
+        }
+        if newest.as_ref().is_none_or(|newest| newest.is_older_than(&candidate)) {
+            newest = Some(candidate);
+        }
+    }
+    newest.map_or_else(own, |newest| newest.dir().join(name))
+}
+
+/// Starts the daemon for `channel`, detached from this process (spec §6.8): the newest
+/// installed build's ([`newest_daemon_program`]).
 fn start_daemon(
     channel: &Channel,
     daemon_program: &Path,
     data_dir: Option<&Path>,
     daemon_args: &[OsString],
 ) -> Result<Spawned, ClientError> {
+    let program = newest_daemon_program(daemon_program, channel);
+    if program != daemon_program {
+        tracing::info!(
+            program = %program.display(),
+            "starting the daemon of the newest build installed for the channel"
+        );
+    }
     let io = |error| ClientError::Ipc(IpcError::Io(error));
     let mut args: Vec<OsString> = vec!["--channel".into(), channel.as_str().into()];
     let dirs = match data_dir {
@@ -63,7 +112,7 @@ fn start_daemon(
     dirs.create_all()?;
 
     let command = DetachedCommand {
-        program: daemon_program.to_path_buf(),
+        program,
         args,
         env: Vec::new(),
         cwd: None,
@@ -165,8 +214,44 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use console_platform::builds;
+
     use super::*;
     use crate::fake::{options, unique_channel};
+
+    /// Client.md "Hand-over": a client of an older build starts the newest build of its channel,
+    /// ordered by (installed, name), never a build of another channel or one without a daemon.
+    #[test]
+    fn the_newest_build_of_the_channel_is_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("builds");
+        let source = temp.path().join("source");
+        std::fs::write(&source, b"program").unwrap();
+        let exe = format!("{DAEMON_PROGRAM_NAME}{}", std::env::consts::EXE_SUFFIX);
+        let daemon = [(source.clone(), PathBuf::from(&exe))];
+        let channel = Channel::new("t-newest".to_owned()).unwrap();
+        let other = Channel::new("t-other".to_owned()).unwrap();
+        let old = builds::install(&root, "a-old", &channel, 1, &daemon).unwrap();
+        let new = builds::install(&root, "b-new", &channel, 2, &daemon).unwrap();
+        let foreign = builds::install(&root, "c-foreign", &other, 9, &daemon).unwrap();
+        let host_only = [(source, PathBuf::from("console-host"))];
+        builds::install(&root, "d-no-daemon", &channel, 9, &host_only).unwrap();
+        let program = |build: &builds::Build| build.dir().join(&exe);
+
+        assert_eq!(newest_daemon_program(&program(&old), &channel), program(&new));
+        assert_eq!(newest_daemon_program(&program(&new), &channel), program(&new));
+        // Installed in the same second: the name decides.
+        let same = builds::install(&root, "b-newer", &channel, 2, &daemon).unwrap();
+        assert_eq!(newest_daemon_program(&program(&old), &channel), program(&same));
+        // A build of another channel asked for this one: this channel's newest.
+        assert_eq!(newest_daemon_program(&program(&foreign), &channel), program(&same));
+        assert_eq!(newest_daemon_program(&program(&old), &other), program(&foreign));
+        // No build of the channel there, or no build directory: the program itself.
+        let third = Channel::new("t-third".to_owned()).unwrap();
+        assert_eq!(newest_daemon_program(&program(&old), &third), program(&old));
+        let loose = temp.path().join(&exe);
+        assert_eq!(newest_daemon_program(&loose, &channel), loose);
+    }
 
     #[test]
     fn a_connect_timeout_too_long_to_represent_is_not_a_panic() {

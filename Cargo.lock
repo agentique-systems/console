@@ -1012,12 +1012,10 @@ dependencies = [
  "console-platform",
  "console-protocol",
  "console-pty",
- "console-ui",
  "consoled",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tracing-subscriber",
  "x11rb",
  "zbus 5.19.0",
 ]
@@ -1097,6 +1095,22 @@ dependencies = [
  "proptest",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "console-gui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "console-client",
+ "console-domain",
+ "console-platform",
+ "console-protocol",
+ "console-ui",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

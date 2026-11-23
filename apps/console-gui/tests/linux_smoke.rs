@@ -1,5 +1,5 @@
 //! A GPUI window on a desktop of the build farm (spec §13.1: runtime evidence per platform;
-//! `docs/infra/remote.md`, "Desktop builders"): the real `console` window, without a daemon,
+//! `docs/infra/remote.md`, "Desktop builders"): the real window (`console-gui`), without a daemon,
 //! opens and renders. On Linux (X11 under Xvfb, or a headless sway) the test finds the window,
 //! saves a screenshot and checks that it shows more than one colour (GPUI rendered through Mesa's
 //! software Vulkan), and reads the window's name through AT-SPI, as Orca and the Linux drivers
@@ -13,9 +13,9 @@
 //! passes, so it never opens a window on a person's machine:
 //!
 //! ```text
-//! xtask remote run --os linux-arm64 --desktop --wp M3-02 -- test -p console --test linux_smoke -- --nocapture
-//! xtask remote run --os linux-arm64 --desktop --sway --wp M3-02 -- test -p console --test linux_smoke -- --nocapture
-//! xtask remote run --os windows --desktop --gpu --wp M3-02 -- test -p console --test linux_smoke -- --nocapture
+//! xtask remote run --os linux-arm64 --desktop --wp M3-02 -- test -p console-gui --test linux_smoke -- --nocapture
+//! xtask remote run --os linux-arm64 --desktop --sway --wp M3-02 -- test -p console-gui --test linux_smoke -- --nocapture
+//! xtask remote run --os windows --desktop --gpu --wp M3-02 -- test -p console-gui --test linux_smoke -- --nocapture
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -68,15 +68,16 @@ fn a_gpui_window_opens_on_a_desktop_of_the_build_farm() {
 struct Window(Child);
 
 impl Window {
-    /// Starts `console` without a daemon, on a channel of its own, logging to `log`.
+    /// Starts the window (`console-gui`) without a daemon, on a channel of its own, logging to
+    /// `log`.
     fn open(log: &Path) -> Window {
         let channel = format!("smoke-{}", std::process::id());
-        let child = Command::new(env!("CARGO_BIN_EXE_console"))
+        let child = Command::new(env!("CARGO_BIN_EXE_console-gui"))
             .args(["--no-daemon", "--channel", &channel])
             .env("CONSOLE_GUI_LOG", log)
             .stdin(Stdio::null())
             .spawn()
-            .expect("console starts");
+            .expect("console-gui starts");
         Window(child)
     }
 }

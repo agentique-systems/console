@@ -42,7 +42,7 @@ shared `xtask.exe`.
 | `remote setup` | Creates or verifies the bucket, the IAM role, instance profile, and agent policy, the security group, the log group (and the region's default VPC if it has none). A second run prints `setup: nothing changed`. |
 | `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--desktop [--sway] [--gpu]] [--user-manager] [--wsl [--bare-metal]] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--exclusive [--instance-type <type>]] [--scratch-volume <GiB>] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`; with `--desktop` also `screenshots/*.png`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below); with `--desktop` it runs in a desktop: the standard user's session on a Windows desktop builder, or an X server in memory (`--sway`: a headless sway) on Linux (see "Desktop builders"); `--user-manager` gives the Linux build user a systemd user manager; `--wsl` runs on a Windows builder with WSL2 (see "WSL builders"); `--gpu` runs a Windows desktop run on an NVIDIA GPU (see "GPU builders"). |
 | `remote fresh [--wp <id>] [--from <step>] [--until <step>] [--keep] [--instance <id>]` | The M0 fresh-machine check: the README's steps on a new Windows Server from the base image (see "Fresh machine"). Exits with the first failing step's status. |
-| `remote try [--wp <id>] [--timeout <min>]` | A trial build for the developer's PC: a Windows release build of `console`, `consoled`, and `console-host` from `HEAD` on a builder of its own, without the compiler cache, packaged and downloaded to `%LOCALAPPDATA%\console-dev\try\<run>\` with every file checked against the list SSM reports from that builder (see "Trial builds"). Runs nothing locally; exits with the build's status. |
+| `remote try [--wp <id>] [--timeout <min>]` | A trial build for the developer's PC: a Windows release build of `console`, `console-gui`, `consoled`, and `console-host` from `HEAD` on a builder of its own, without the compiler cache, packaged and downloaded to `%LOCALAPPDATA%\console-dev\try\<run>\` with every file checked against the list SSM reports from that builder (see "Trial builds"). Runs nothing locally; exits with the build's status. |
 | `remote launch --os <os> [--lifetime <min>] [--wait]` | Starts an idle builder: pre-warm a Windows builder before a session, or test the self-destruct with a short lifetime (10 to 180 minutes). |
 | `remote status` | Every live resource tagged `Project=console`: instances (with their kind: the OS, `+desktop` for a desktop builder, and `+nested`, `+metal`, or `+gpu` for their hardware, as in `windows+desktop+gpu`; their cost per hour, spot or on demand; and the runs holding them, or `unknown` when the leases cannot be read), volumes, spot requests, images (one current per OS and kind: `windows`, `windows-wsl`) and snapshots, bucket size, log group size, and the free infrastructure (default VPC, security group, IAM role with its policies, instance profile, agent policy); estimated cost; and the line `summary: running instances: N, unattached volumes: N, open spot requests: N`. |
 | `remote sweep [--dry-run] [--all]` | Terminates idle builders (a builder whose leases cannot be read counts as busy); with `--all` (the kill switch) every builder, without reading anything from S3. Then cancels open spot requests, deletes unattached volumes, images older than the current one per OS with their snapshots (except an image a live builder runs from), and orphan snapshots, and verifies and prints the three counts. Fails if anything billable is left. |
@@ -59,14 +59,14 @@ cargo xtask remote run --os linux-arm64 -- clippy -p console-ui --all-targets --
 cargo xtask remote run --os windows -- nextest run -p console-domain
 cargo xtask remote run --os windows -- nextest run -p console-pty
 cargo xtask remote run --os windows -- nextest run -p console-terminal
-cargo xtask remote run --os windows --gpui -- build -p console
+cargo xtask remote run --os windows --gpui -- build -p console-gui
 cargo xtask remote run --os windows --direct-nextest -- nextest run -p console-host
 cargo xtask remote run --os windows --desktop -- run -p console-ui --example grid_demo -- --mode idle --seconds 30
-cargo xtask remote run --os linux-arm64 --desktop -- test -p console --test linux_smoke -- --nocapture
-cargo xtask remote run --os linux-arm64 --desktop --sway -- test -p console --test linux_smoke -- --nocapture
+cargo xtask remote run --os linux-arm64 --desktop -- test -p console-gui --test linux_smoke -- --nocapture
+cargo xtask remote run --os linux-arm64 --desktop --sway -- test -p console-gui --test linux_smoke -- --nocapture
 cargo xtask remote run --os linux-arm64 --user-manager -- nextest run -p console-platform
 cargo xtask remote run --os windows --wsl -- nextest run -p console-wsl
-cargo xtask remote run --os windows --desktop --gpu -- test -p console --test linux_smoke -- --nocapture
+cargo xtask remote run --os windows --desktop --gpu -- test -p console-gui --test linux_smoke -- --nocapture
 ```
 
 **What every run finds.** The images carry the pinned libraries that `cargo xtask conpty` and
@@ -537,14 +537,15 @@ refused with uncommitted changes):
   has used it. Cap, budget guard, guard, lease, and `sweep` apply as to every builder.
 - **The build.** The ordinary Windows job (run files, the user's password task, hygiene); its
   work part (`scripts/trial.rs`) runs as `console-runner`: `cargo build --release --locked -p
-  console -p consoled -p console-host` in a fresh clone of the bundle, with **no compiler
-  cache** (no `sccache`; every `RUSTC_WRAPPER` variable cleared; the image's cargo
+  console -p console-gui -p consoled -p console-host` in a fresh clone of the bundle, with **no
+  compiler cache** (no `sccache`; every `RUSTC_WRAPPER` variable cleared; the image's cargo
   configuration is empty and read-only) and a **new target directory** (the job fails if it
   exists). What reaches the PC is compiled from the commit's source and the image alone (the
   toolchain, the dependency sources, and the pinned libraries: libghostty-vt, which
   `console-terminal` links, and the ConPTY pair).
-- **The package.** `console.exe`, `consoled.exe`, `console-host.exe`; the pinned ConPTY pair at
-  `conpty\<version>\x64\` beside them, where a release build looks for it (spec §5.8 MUST 1);
+- **The package.** `console.exe` (the command line; without a command it starts the window),
+  `console-gui.exe` (the window, ADR-117), `consoled.exe`, `console-host.exe`; the pinned ConPTY
+  pair at `conpty\<version>\x64\` beside them, where a release build looks for it (spec §5.8 MUST 1);
   and each Visual C++ runtime library a shipped file imports (`dumpbin /dependents`), from the
   pinned Build Tools' redistributable files (`pins::VC_REDIST`), checked against its SHA-256 in
   `pins::VC_RUNTIME`, its own imports checked in turn. Every other import must be on the
@@ -566,11 +567,11 @@ refused with uncommitted changes):
   `try\.<run>.partial\` below the developer cache root
   (`%LOCALAPPDATA%\console-dev`, or `CONSOLE_DEV_CACHE`) and checks the folder: exactly the
   listed files, no links (a symbolic link or junction is refused), each with its listed
-  SHA-256, and nothing but the three programs, the ConPTY pair with the hashes of
+  SHA-256, and nothing but the four programs, the ConPTY pair with the hashes of
   `console_pty::pin`, and pinned runtime libraries. Then it writes `SHA256SUMS` (the list) and a
   `README.txt` (what the build is, how to start it, how to stop everything it started with a
-  `Get-Process … | Stop-Process` line that matches only programs started from that folder, how
-  to remove it), and renames the folder to `try\<run>\`. A failed check deletes the folder,
+  `Get-Process console, console-gui, consoled, console-host … | Stop-Process` line that matches
+  only programs started from that folder, how to remove it), and renames the folder to `try\<run>\`. A failed check deletes the folder,
   retrying a few times, and names it if it stays; an interrupted command leaves at most the
   `.partial` folder, never a `try\<run>\` that was not checked. The run's log, `job.log` (the
   build, each file's imports, the list), and `summary.txt` are in `target/remote/<run>/` (for
@@ -578,8 +579,9 @@ refused with uncommitted changes):
 - **Its own channel.** Started with the line `README.txt` and the summary give, the package
   runs on the release channel `try-<run>` with `--data-dir <folder>\data`, so it has its own
   endpoint, lock, and data (spec §6.8) and never touches another Console, a development
-  instance on the `dev` channel included. Started any other way (a double-click on
-  `console.exe`), it runs on `stable` with Console's default data folder; `README.txt` says so.
+  instance on the `dev` channel included. `console.exe` passes both options on to the window
+  it starts. Started any other way (a double-click on `console.exe` or `console-gui.exe`), it
+  runs on `stable` with Console's default data folder; `README.txt` says so.
 - **Nothing runs locally.** The command uploads a bundle, downloads, hashes, and writes the
   notes; it starts nothing of the package.
 

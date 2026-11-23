@@ -517,7 +517,7 @@ fn push_mark(out: &mut impl Pieces, c: char) -> bool {
 /// [`is_variation_selector`]. A character that is not in this list and has no width is marked
 /// when it stands alone ([`push_cluster`]). Look-alike letters and unusual spaces are not
 /// hidden characters and are out of scope.
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     matches!(
         c,
         '\u{0000}'..='\u{001F}'

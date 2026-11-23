@@ -6,7 +6,7 @@
 //! never ends a kernel session or any process (spec §3.10).
 //!
 //! GPUI is pinned to one upstream Zed revision (ADR-016, spec §8.1) and all GPUI-specific code
-//! stays in this crate: `apps/console` only calls [`run`].
+//! stays in this crate: the window's program, `apps/console-gui`, only calls [`run`] (ADR-117).
 //!
 //! # The window
 //!
@@ -77,6 +77,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use console_domain::ids::ViewId;
 use console_protocol::Channel;
 use gpui::{
     App, AppContext as _, Bounds, DisplayId, TitlebarOptions, WindowBounds, WindowHandle,
@@ -154,11 +155,14 @@ pub struct AppOptions {
     /// The user's keymap file ([`keymap`], spec §10.6), read when the window opens; it need not
     /// exist. `None`: the default keys only.
     pub keymap: Option<PathBuf>,
+    /// A view to show once the daemon lists it (`console runbook open` starts the window with
+    /// the view it made). `None`: the view the window showed last.
+    pub show_view: Option<ViewId>,
 }
 
 impl Default for AppOptions {
     /// The stable channel, activated, in the default place, and **offline**: the library
-    /// default reaches no daemon. `apps/console` sets [`DaemonLaunch::Autostart`] itself.
+    /// default reaches no daemon. `apps/console-gui` sets [`DaemonLaunch::Autostart`] itself.
     fn default() -> Self {
         Self {
             channel: Channel::stable(),
@@ -169,6 +173,7 @@ impl Default for AppOptions {
             cache_dir: None,
             clipboard_grace: clipboard::KEY_GRACE,
             keymap: None,
+            show_view: None,
         }
     }
 }
@@ -306,6 +311,7 @@ pub fn open_main_window(
     let channel = options.channel.clone();
     let cache_dir = options.cache_dir.clone();
     let clipboard_grace = options.clipboard_grace;
+    let show_view = options.show_view;
     let window_options = main_window_options(cx, options)?;
     // The window shows the keymap file's notice, if it has one (spec §10.6).
     keymap::install(cx, options.keymap.as_deref());
@@ -315,7 +321,14 @@ pub fn open_main_window(
         window.set_window_title(WINDOW_TITLE);
         let connection =
             connector.map(|connector| cx.new(|cx| DaemonConnection::new(connector, cx)));
-        cx.new(|cx| RootView::new(channel, connection, cache_dir, clipboard_grace, window, cx))
+        cx.new(|cx| {
+            let mut root =
+                RootView::new(channel, connection, cache_dir, clipboard_grace, window, cx);
+            if let Some(view) = show_view {
+                root.show_view(view);
+            }
+            root
+        })
     })
     .map_err(|error| RunError::OpenWindow(error.into()))
 }
@@ -351,6 +364,7 @@ mod tests {
         assert_eq!(options.data_dir, None);
         assert_eq!(options.cache_dir, None);
         assert_eq!(options.keymap, None);
+        assert_eq!(options.show_view, None);
         assert!(options.activate);
         assert!(client_connector(&options).is_none());
     }

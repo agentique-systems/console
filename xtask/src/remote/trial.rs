@@ -1,6 +1,6 @@
 //! `remote try`: a build of Console for the developer to try on their own PC.
 //!
-//! It builds `console`, `consoled`, and `console-host` for Windows from the checkout's
+//! It builds `console`, `console-gui`, `consoled`, and `console-host` for Windows from the checkout's
 //! committed `HEAD`, in release mode, on a builder of its own (launched for this build from the
 //! current image, on demand, terminated afterwards), as the builder's standard user, without
 //! the shared compiler cache and into a new target directory ([`scripts::trial`]). The package
@@ -22,7 +22,7 @@
 //! size checked), into `try\.<run>.partial\` below the developer cache root
 //! (`%LOCALAPPDATA%\console-dev`, or `CONSOLE_DEV_CACHE`), and [`take_package`] checks the
 //! folder: exactly the listed files, no
-//! links, each file's SHA-256 as listed, only the three programs, the pinned ConPTY pair, and
+//! links, each file's SHA-256 as listed, only the four programs, the pinned ConPTY pair, and
 //! pinned runtime libraries. Then it writes `SHA256SUMS` and a `README.txt` and renames the
 //! folder to `try\<run>\`; a failed check deletes the folder (retried, and reported if it stays).
 //! An interrupted download leaves only the `.partial` folder. The command runs nothing of the
@@ -119,7 +119,10 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let dir = ctx.root.join("target").join("remote").join(&run_id);
     fs::create_dir_all(&dir)?;
-    println!("try {run_id}: windows release build of console, consoled, console-host at {commit}");
+    println!(
+        "try {run_id}: windows release build of console, console-gui, consoled, console-host at \
+         {commit}"
+    );
     let infra = Infra::lookup(ctx)?;
     let image = ami::current(ctx, Os::Windows)?
         .context("no image for windows; run `cargo xtask remote ami build --os windows`")?;
@@ -584,7 +587,7 @@ impl Allowed {
 }
 
 /// Checks a downloaded package: `dir` holds exactly the files of `entries` (no links), each
-/// with its listed SHA-256; every file is one of the three programs, the ConPTY pair, or a
+/// with its listed SHA-256; every file is one of the four programs, the ConPTY pair, or a
 /// runtime library of `allowed`, the last two with their pinned SHA-256; the programs and the
 /// pair are all there.
 pub fn verify(dir: &Path, entries: &[Entry], allowed: &Allowed) -> anyhow::Result<()> {
@@ -713,8 +716,9 @@ pub fn readme(notes: &Notes<'_>) -> String {
     let dir = notes.dir.display().to_string();
     let channel = channel(notes.run_id);
     let mut files = String::from(
-        "  console.exe        the application (its window)\n\
-         \x20 consoled.exe       the daemon; the application starts it when none is running\n\
+        "  console.exe        the command line; without a command it starts the window\n\
+         \x20 console-gui.exe    the window (the application)\n\
+         \x20 consoled.exe       the daemon; the window starts it when none is running\n\
          \x20 console-host.exe   the session host; the daemon starts one per shell session\n",
     );
     files.push_str(&format!(
@@ -762,7 +766,7 @@ pub fn readme(notes: &Notes<'_>) -> String {
          \x20 Close the window. By default the daemon ends by itself 10 minutes after its last\n\
          \x20 window has closed and its last shell session has ended. To stop everything started\n\
          \x20 from this folder at once (this matches only programs started from this folder):\n\
-         \x20 Get-Process console, consoled, console-host -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith({prefix}, 'OrdinalIgnoreCase') }} | Stop-Process\n\
+         \x20 Get-Process console, console-gui, consoled, console-host -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith({prefix}, 'OrdinalIgnoreCase') }} | Stop-Process\n\
          \n\
          Remove\n\
          \x20 Stop it, then delete this folder.\n",
@@ -1135,6 +1139,9 @@ mod tests {
         );
         assert!(text.contains(&format!("$_.Path.StartsWith('{dir_text}\\', 'OrdinalIgnoreCase')")));
         assert!(text.contains("| Stop-Process\n"));
+        // ADR-117: the window is a program of its own, which the command line starts.
+        assert!(text.contains("Get-Process console, console-gui, consoled, console-host "));
+        assert!(text.contains("  console-gui.exe    the window"));
         assert!(text.contains("  vcruntime140.dll   Microsoft Visual C++ runtime library"));
         assert!(text.contains("  console-build      marks this folder as one build of Console"));
         assert!(text.contains("delete this folder"));

@@ -10,6 +10,7 @@
 //! | [`SendEscape`], [`SendNextKey`], [`RunLastAgain`], [`CopyLastOutput`], [`GoToCellStart`], … | the pane's commands for the command palette (spec §3.4, §3.5, §8.2, §8.3, F-018) |
 //! | [`RunCell`], [`EditCell`], [`FocusPreviousCell`], [`InsertMarkdownBelow`], [`MoveCellUp`], [`CompareRuns`], … | the commands on the current cell: run again, edit in place, insert, move, delete, run history, compare runs (spec §3.6, §3.7, F-024, F-025, F-027) |
 //! | [`history_rows`], [`RunText`], [`compare`], [`Comparison`] | a cell's run history and the comparison of two runs, without GPUI |
+//! | [`RunAll`], [`RunFromHere`], [`RunSelection`], [`SelectCell`], [`PinRun`], [`BookmarkRun`]; [`batch_cells`], [`BatchWatch`], [`export_cells`] | runbooks in the pane: run batches with their confirmation and where they stopped, the selection, run marks, export (spec §3.4, §3.6, §3.7, F-026) |
 //!
 //! The pane is a projection (spec §2.2): it holds the document as the daemon sent it, and only
 //! the window's own state besides (which cells are collapsed, scroll position, caches).
@@ -19,9 +20,11 @@ mod commands;
 mod find;
 mod model;
 mod pane;
+mod runbook;
 mod runs;
 mod text;
 
+pub use commands::{BookmarkRun, PinRun, RunAll, RunFromHere, RunSelection, SelectCell};
 pub use commands::{
     COPY_MAX_BYTES, COPY_PAGE_LINES, CancelCellRun, ClearCellOutput, CloseComparison, CompareRuns,
     CopyLastCommand, CopyLastOutput, DeleteCell, EditCell, FocusEditor, FocusNextCell,
@@ -29,6 +32,9 @@ pub use commands::{
     GoToNotebookStart, InsertCommandAbove, InsertCommandBelow, InsertMarkdownAbove,
     InsertMarkdownBelow, InterruptRun, MoveCellDown, MoveCellUp, OutputCopy, RunCell, RunLastAgain,
     SendEscape, SendNextKey, ShowRunHistory, ToggleLastOutput,
+};
+pub use runbook::{
+    BatchOutcome, BatchWatch, RunBatch, any_imported, batch_cells, bookmarked_runs, export_cells,
 };
 
 pub use find::{

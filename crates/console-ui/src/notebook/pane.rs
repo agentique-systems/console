@@ -63,7 +63,7 @@
 //! out: the pane emits them ([`PaneEvent`]).
 
 use std::cell::Cell as StdCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
@@ -79,8 +79,9 @@ use console_domain::env::ExecEnv;
 use console_domain::history::HistoryQuery;
 use console_domain::ids::{CellId, DocumentId, ItemId, KernelSessionId, PaneId, RunId, SurfaceId};
 use console_domain::kernel::TerminalSize;
+use console_domain::limits::MAX_BATCH_CELLS;
 use console_domain::output::{LogicalLine, OutputSource};
-use console_domain::run::{Run, RunStatus};
+use console_domain::run::{Run, RunMarks, RunStatus};
 use console_domain::screen::ScreenModes;
 use console_domain::search::{SearchMatch, SearchPage, SearchQuery, SearchScope};
 use console_domain::time::Timestamp;
@@ -92,11 +93,12 @@ use gpui::{
 };
 
 use super::commands::{
-    COPY_MAX_BYTES, CancelCellRun, ClearCellOutput, CloseComparison, CompareRuns, CopyLastCommand,
-    CopyLastOutput, DeleteCell, EditCell, FocusEditor, FocusNextCell, FocusPreviousCell,
-    FocusRunningProgram, GoToCellEnd, GoToCellStart, GoToNotebookEnd, GoToNotebookStart,
-    InsertCommandAbove, InsertCommandBelow, InsertMarkdownAbove, InsertMarkdownBelow, InterruptRun,
-    MoveCellDown, MoveCellUp, OutputCopy, RunCell, RunLastAgain, SendEscape, SendNextKey,
+    BookmarkRun, COPY_MAX_BYTES, CancelCellRun, ClearCellOutput, CloseComparison, CompareRuns,
+    CopyLastCommand, CopyLastOutput, DeleteCell, EditCell, FocusEditor, FocusNextCell,
+    FocusPreviousCell, FocusRunningProgram, GoToCellEnd, GoToCellStart, GoToNotebookEnd,
+    GoToNotebookStart, InsertCommandAbove, InsertCommandBelow, InsertMarkdownAbove,
+    InsertMarkdownBelow, InterruptRun, MoveCellDown, MoveCellUp, OutputCopy, PinRun, RunAll,
+    RunCell, RunFromHere, RunLastAgain, RunSelection, SelectCell, SendEscape, SendNextKey,
     ShowRunHistory, ToggleLastOutput,
 };
 use super::find::{
@@ -106,6 +108,7 @@ use super::model::{
     CellView, FrameCell, Geometry, LiveScreen, MatchPlace, NotebookModel, RecognitionStep, px_of,
     units,
 };
+use super::runbook::{BATCH_GRACE, BatchOutcome, BatchWatch, RunBatch, any_imported, batch_cells};
 use super::runs::{
     Comparison, RunText, compare, compare_pair, history_rows, run_title, summary, unified_rows,
 };
@@ -129,6 +132,7 @@ use crate::terminal::{
     CellAttrs, CellMetrics, GridCache, GridOptions, GridRow, GridSnapshot, StyleRun, TerminalTheme,
     default_terminal_font, grid_size_for, screen_snapshot, terminal_grid, wrapped_row,
 };
+use crate::workbench::BatchKind;
 
 /// Stable identifiers of the pane's elements: GPUI element id, external accessibility id (UI
 /// Automation `AutomationId`, spec §8.5) and debug selector for headless tests.
@@ -307,6 +311,9 @@ pub enum PaneEvent {
     Action(PaneAction),
     /// Something to say in a notice: what a command of the pane did (copied, or could not).
     Notice(String),
+    /// Run all, from here, or the selection: the window lists the commands and asks first
+    /// (spec §3.6, §12.2); nothing runs without that.
+    RunBatch(RunBatch),
 }
 
 /// The id of the live screen of `run`.
@@ -514,6 +521,10 @@ pub struct NotebookPane {
     editing: Option<CellEdit>,
     /// The cell whose run history is open (spec §3.6).
     history: Option<CellId>,
+    /// The cells selected for *Run the selection* (spec §3.6).
+    selected: BTreeSet<CellId>,
+    /// A confirmed run batch, until it ended: the pane says how (spec §3.6).
+    batch: Option<BatchWatch>,
     /// The cells the pane asked rows of the chrome for in the last frame.
     rows_for: Vec<CellId>,
     /// A comparison of two runs, while it is open (spec §3.6 "Compare runs").
@@ -648,6 +659,8 @@ impl NotebookPane {
             cell_focus: HashMap::new(),
             editing: None,
             history: None,
+            selected: BTreeSet::new(),
+            batch: None,
             rows_for: Vec::new(),
             comparison: None,
             compare_focus: cx.focus_handle(),
@@ -804,6 +817,7 @@ impl NotebookPane {
     ) {
         self.apply(event, window, cx);
         self.after_change(window, cx);
+        self.check_batch(window, cx);
         self.schedule_fetch_retry(cx);
         self.rich_work(window, cx);
         cx.notify();
@@ -1333,6 +1347,8 @@ impl NotebookPane {
                         .push(DaemonRequest::CancelRun { document: document.id(), run: run.id });
                 }
             }
+            CellAction::Pin => requests.extend(self.toggle_mark(cell, true)),
+            CellAction::Bookmark => requests.extend(self.toggle_mark(cell, false)),
             CellAction::Edit | CellAction::Compare | CellAction::ShowHistory => {}
         }
         if action == CellAction::RunAgain {
@@ -2213,6 +2229,7 @@ impl Render for NotebookPane {
             current_cell: self.current,
             editing,
             history: self.history,
+            selected: &self.selected,
             this: self.this.clone(),
             tracked: HashSet::new(),
             items: ItemPainter {
@@ -2538,6 +2555,10 @@ struct CellCommands {
     down: bool,
     /// It can be deleted.
     delete: bool,
+    /// It is a command cell: it can be selected for *Run the selection*.
+    select: bool,
+    /// It shows a run, which can be pinned and bookmarked.
+    marks: bool,
 }
 
 impl NotebookPane {
@@ -2590,6 +2611,8 @@ impl NotebookPane {
             up: false,
             down: false,
             delete: false,
+            select: false,
+            marks: false,
         };
         let (Some(document), Some(cell)) = (document, current) else { return state };
         let Some(found) = document.cell(cell) else { return state };
@@ -2612,6 +2635,8 @@ impl NotebookPane {
                 let runs: Vec<&Run> =
                     command.runs.iter().filter_map(|run| document.run(*run)).collect();
                 state.compare = shown.is_some_and(|shown| compare_pair(&runs, shown).is_some());
+                state.select = true;
+                state.marks = !command.runs.is_empty();
             }
             CellKind::Markdown { .. } => state.edit = true,
             CellKind::Output(_) | CellKind::System(_) => {}
@@ -2646,9 +2671,47 @@ impl NotebookPane {
                     }))
             })
             .when(state.current.is_some(), |element| {
-                element.on_action(cx.listener(|pane, _: &FocusNextCell, window, cx| {
-                    pane.focus_next_cell(window, cx);
+                element
+                    .on_action(cx.listener(|pane, _: &FocusNextCell, window, cx| {
+                        pane.focus_next_cell(window, cx);
+                    }))
+                    .on_action(cx.listener(|pane, _: &RunFromHere, _, cx| {
+                        pane.ask_batch(BatchKind::FromHere, cx);
+                    }))
+            })
+            .when(state.document, |element| {
+                element.on_action(cx.listener(|pane, _: &RunAll, _, cx| {
+                    pane.ask_batch(BatchKind::All, cx);
                 }))
+            })
+            .when(state.document && !self.selected.is_empty(), |element| {
+                element.on_action(cx.listener(|pane, _: &RunSelection, _, cx| {
+                    pane.ask_batch(BatchKind::Selection, cx);
+                }))
+            })
+            .when(state.select, |element| {
+                element.on_action(cx.listener(|pane, _: &SelectCell, _, cx| {
+                    if let Some(cell) = pane.current_cell() {
+                        pane.toggle_selected(cell, cx);
+                    }
+                }))
+            })
+            .when(state.marks, |element| {
+                element
+                    .on_action(cx.listener(|pane, _: &PinRun, _, cx| {
+                        if let Some(cell) = pane.current_cell() {
+                            let requests = pane.toggle_mark(cell, true);
+                            pane.send(requests);
+                            cx.notify();
+                        }
+                    }))
+                    .on_action(cx.listener(|pane, _: &BookmarkRun, _, cx| {
+                        if let Some(cell) = pane.current_cell() {
+                            let requests = pane.toggle_mark(cell, false);
+                            pane.send(requests);
+                            cx.notify();
+                        }
+                    }))
             })
             .when(state.run, |element| {
                 element.on_action(cx.listener(|pane, _: &RunCell, window, cx| {
@@ -3016,6 +3079,145 @@ impl NotebookPane {
             self.send(vec![DaemonRequest::ClearRunOutput(run)]);
         }
         cx.notify();
+    }
+
+    // ---- runbooks: batches, the selection, marks (spec §3.4, §3.6, §3.7) -------------------
+
+    /// The cells selected for *Run the selection*, in no particular order.
+    #[must_use]
+    pub fn selected_cells(&self) -> &BTreeSet<CellId> {
+        &self.selected
+    }
+
+    /// Adds `cell` to the selection, or takes it out.
+    fn toggle_selected(&mut self, cell: CellId, cx: &mut Context<Self>) {
+        if !self.selected.remove(&cell) {
+            self.selected.insert(cell);
+        }
+        self.current = Some(cell);
+        cx.notify();
+    }
+
+    /// Asks the window to confirm a batch of `kind` (spec §3.6): its commands, in order, at
+    /// their revisions. Nothing runs here.
+    fn ask_batch(&mut self, kind: BatchKind, cx: &mut Context<Self>) {
+        let (Some(document), Some(surface)) = (self.model.document(), self.surface_id()) else {
+            return;
+        };
+        let cells = batch_cells(document, kind, self.current_cell(), &self.selected);
+        let notice = if cells.is_empty() {
+            Some("There is no command to run: a command that runs now is left out.".to_owned())
+        } else if cells.len() > MAX_BATCH_CELLS {
+            Some(format!(
+                "A batch runs at most {MAX_BATCH_CELLS} commands; this one has {}.",
+                cells.len()
+            ))
+        } else {
+            None
+        };
+        if let Some(text) = notice {
+            cx.emit(PaneEvent::Notice(text));
+            return;
+        }
+        let imported = any_imported(document, &cells);
+        let batch = RunBatch { kind, surface, document: document.id(), cells, imported };
+        cx.emit(PaneEvent::RunBatch(batch));
+    }
+
+    /// The window sent `batch` after the user confirmed it: the pane says how it ends. A
+    /// selection that ran is cleared.
+    pub fn watch_batch(&mut self, batch: &RunBatch, cx: &mut Context<Self>) {
+        let Some(document) = self.model.document() else { return };
+        self.batch = Some(BatchWatch::new(batch, document));
+        if batch.kind == BatchKind::Selection {
+            self.selected.clear();
+        }
+        cx.notify();
+    }
+
+    /// The daemon answered this pane's batch: the runs it queued (the pane follows them), or
+    /// `None` when it refused the batch, which ends the watch (the window's notice says why).
+    pub fn batch_answered(
+        &mut self,
+        runs: Option<Vec<RunId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runs) = runs else {
+            self.batch = None;
+            cx.notify();
+            return;
+        };
+        if let Some(watch) = self.batch.as_mut() {
+            // The batch this grace is for: a later batch has its own.
+            let first = runs.first().copied();
+            watch.queued(runs);
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(BATCH_GRACE).await;
+                this.update_in(cx, |pane, window, cx| {
+                    if let Some(watch) = pane.batch.as_mut()
+                        && watch.first_run() == first
+                    {
+                        watch.stop_waiting();
+                        pane.check_batch(window, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+        self.check_batch(window, cx);
+        cx.notify();
+    }
+
+    /// Says how the watched batch ended, once it has: where it stopped (that cell is shown and
+    /// becomes current; the keyboard goes there when it is in this pane), that every command
+    /// ran, or that some were withdrawn.
+    fn check_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(watch), Some(document)) = (&mut self.batch, self.model.document()) else {
+            return;
+        };
+        let Some(outcome) = watch.outcome(document) else { return };
+        let text = outcome.text(watch.kind, watch.len());
+        self.batch = None;
+        if let BatchOutcome::Stopped { cell, .. } = outcome {
+            if self.contains_focus(window, cx) {
+                self.focus_cell(cell, window, cx);
+            } else {
+                self.model.reveal_cell(cell);
+                self.current = Some(cell);
+            }
+        }
+        cx.emit(PaneEvent::Notice(text));
+    }
+
+    /// Pins (`pin`) or bookmarks the run `cell` shows, or takes that mark off (spec §3.4).
+    fn toggle_mark(&self, cell: CellId, pin: bool) -> Vec<DaemonRequest> {
+        let Some(document) = self.model.document() else { return Vec::new() };
+        let latest = match document.cell(cell).map(|c| &c.kind) {
+            Some(CellKind::Command(command)) => command.runs.last().copied(),
+            _ => None,
+        };
+        let Some(run) = self.model.shown_run(cell).or(latest).and_then(|run| document.run(run))
+        else {
+            return Vec::new();
+        };
+        let marks = if pin {
+            RunMarks { pinned: !run.marks.pinned, ..run.marks }
+        } else {
+            RunMarks { bookmarked: !run.marks.bookmarked, ..run.marks }
+        };
+        vec![DaemonRequest::SetRunMarks { document: document.id(), run: run.id, marks }]
+    }
+
+    /// Shows run `run` in its cell and gives that cell the keyboard (a bookmark chosen, spec
+    /// §3.4).
+    pub fn go_to_run(&mut self, run: RunId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell) = self.model.document().and_then(|d| d.run(run)).map(|r| r.cell) else {
+            return;
+        };
+        self.model.show_run(cell, Some(run));
+        self.focus_cell(cell, window, cx);
     }
 
     /// Opens or closes `cell`'s run history (spec §3.6).
@@ -3511,6 +3713,8 @@ struct Painter<'a> {
     editing: Option<(CellId, Entity<InputEditor>, bool)>,
     /// The cell whose run history is open.
     history: Option<CellId>,
+    /// The cells selected for *Run the selection*.
+    selected: &'a BTreeSet<CellId>,
     /// The pane, for the handlers of what is drawn.
     this: WeakEntity<NotebookPane>,
     /// The cells whose focus handle an element of this frame holds.
@@ -3702,6 +3906,8 @@ impl Painter<'_> {
             history_open: self.history == Some(cell),
             earlier,
             current: self.current_cell == Some(cell),
+            imported: command.imported,
+            selected: self.selected.contains(&cell),
         }
     }
 

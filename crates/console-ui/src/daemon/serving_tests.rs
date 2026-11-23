@@ -314,7 +314,7 @@ fn snapshot_pages_are_assembled_and_a_broken_one_resubscribes() {
         match translate(answer, &mut assembler) {
             Translated::Event(event) => whole.push(*event),
             Translated::Nothing => {}
-            Translated::End(reason) => panic!("{reason}"),
+            other => panic!("{other:?}"),
         }
     }
     assert_eq!(whole, [DaemonEvent::Snapshot(document.snapshot())]);
@@ -354,6 +354,24 @@ fn ended_subscriptions_say_what_to_do() {
         translate(notice(Target::KernelSessions(true)), &mut assembler),
         Translated::End(_)
     ));
+    // The workbench stream: the window subscribes again (client.md "The workbench stream").
+    assert_eq!(
+        translate(notice(Target::Workbench(true)), &mut assembler),
+        Translated::WorkbenchEnded
+    );
+    // Its events keep their place in the stream, for that.
+    let view = console_domain::ids::ViewId::new();
+    let event = Answer::WorkbenchEvent(pb::WorkbenchEvent {
+        seq: 7,
+        event: Some(pb::workbench_event::Event::ViewDeleted(view.to_wire())),
+    });
+    assert_eq!(
+        translate(event, &mut assembler),
+        Translated::Workbench {
+            seq: 7,
+            change: Box::new(console_protocol::client::WorkbenchChange::ViewDeleted(view))
+        }
+    );
     // Something that is no stream message is dropped.
     assert_eq!(translate(Answer::Done(pb::Done {}), &mut assembler), Translated::Nothing);
 }

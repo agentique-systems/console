@@ -9,7 +9,7 @@
 //! ```text
 //! xtask remote run --os windows --gpui --desktop --direct-nextest --prepare "xtask conpty" \
 //!     --wp M1-11 -- nextest run --config-file apps/console/tests/scenarios.nextest.toml \
-//!     --cargo-profile bench -p console -p consoled -p console-host -p console-integration-tests \
+//!     --cargo-profile bench -p console -p console-gui -p consoled -p console-host -p console-integration-tests \
 //!     --run-ignored only --no-capture the_latency_on_a_desktop
 //! ```
 //!
@@ -158,11 +158,11 @@ mod real {
             .expect("a profile directory")
             .to_path_buf();
         let console = profile_dir.join("console.exe");
-        for program in ["console.exe", "consoled.exe", "console-host.exe"] {
+        for program in ["console.exe", "console-gui.exe", "consoled.exe", "console-host.exe"] {
             assert!(
                 profile_dir.join(program).is_file(),
-                "{program} is missing: build it in the same command (`-p console -p consoled -p \
-                 console-host`)"
+                "{program} is missing: build it in the same command (`-p console -p console-gui \
+                 -p consoled -p console-host`)"
             );
         }
         install_pinned_conpty(&profile_dir);

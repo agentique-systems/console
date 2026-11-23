@@ -138,6 +138,7 @@ fn command<A: Action>(
 #[must_use]
 pub fn commands() -> Vec<Command> {
     use Scope::{Controls, Live, Pane, Regions, Window};
+    use notebook::{BookmarkRun, PinRun, RunAll, RunFromHere, RunSelection, SelectCell};
     use notebook::{
         CancelCellRun, ClearCellOutput, CloseComparison, CloseFind, CompareRuns, CopyLastCommand,
         CopyLastOutput, DeleteCell, EditCell, FindInCell, FindNext, FindPrevious, FocusEditor,
@@ -156,6 +157,7 @@ pub fn commands() -> Vec<Command> {
         SplitRight, SwapPaneDown, SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleMaximize,
         UndoLayout,
     };
+    use workbench::{ClipboardSetting, ExportRunbook, OpenRunbook, ShowBookmarks};
     let mut toggle = command(
         palette::Toggle,
         "Command palette",
@@ -731,7 +733,88 @@ pub fn commands() -> Vec<Command> {
             &[],
             &[],
         ),
+        // Runbooks (spec §3.6, §3.7, F-026) and run marks (spec §3.4).
+        command(
+            OpenRunbook,
+            "Open runbook…",
+            "Opens a Markdown file as a notebook of its own; nothing runs until you choose",
+            Window,
+            &[],
+            &[],
+        ),
+        command(
+            ExportRunbook,
+            "Export as runbook…",
+            "Writes the focused notebook's notes and commands to a Markdown file",
+            Window,
+            &[],
+            &[],
+        ),
+        command(
+            RunAll,
+            "Run all",
+            "Lists every command of the notebook, then runs them in order; stops at a failure",
+            Pane,
+            &["alt-shift-r"],
+            &["cmd-alt-r"],
+        ),
+        command(
+            RunFromHere,
+            "Run from here",
+            "Lists the current cell's command and those after it, then runs them in order",
+            Pane,
+            &[],
+            &[],
+        ),
+        command(
+            RunSelection,
+            "Run the selection",
+            "Lists the selected commands, then runs them in order; stops at a failure",
+            Pane,
+            &[],
+            &[],
+        ),
+        command(
+            SelectCell,
+            "Select or deselect the cell",
+            "Adds the current cell to the selection that Run the selection runs, or takes it out",
+            Pane,
+            &["ctrl-shift-space"],
+            &["cmd-shift-space"],
+        ),
+        command(
+            PinRun,
+            "Pin or unpin the run",
+            "Pinned runs keep their output longest when space runs out",
+            Pane,
+            &["alt-shift-p"],
+            &["cmd-alt-p"],
+        ),
+        command(
+            BookmarkRun,
+            "Bookmark the run or remove the bookmark",
+            "Marks the run the current cell shows, to find it again with Show bookmarks",
+            Pane,
+            &["alt-shift-k"],
+            &["cmd-alt-k"],
+        ),
+        command(
+            ShowBookmarks,
+            "Show bookmarks",
+            "Lists the bookmarked runs of the focused notebook; choose one to go to it",
+            Window,
+            &[],
+            &[],
+        ),
         // Settings (spec §10.6).
+        command(
+            ClipboardSetting,
+            "Clipboard setting…",
+            "May programs in this workspace's notebooks write the clipboard: ask, allow, never",
+            Window,
+            &[],
+            &[],
+        ),
         command(
             ReloadKeyBindings,
             "Reload key bindings",
@@ -929,6 +1012,16 @@ mod tests {
             "notebook::MoveCellUp",
             "notebook::MoveCellDown",
             "notebook::DeleteCell",
+            "notebook::RunAll",
+            "notebook::RunFromHere",
+            "notebook::RunSelection",
+            "notebook::SelectCell",
+            "notebook::PinRun",
+            "notebook::BookmarkRun",
+            "workbench::OpenRunbook",
+            "workbench::ExportRunbook",
+            "workbench::ShowBookmarks",
+            "workbench::ClipboardSetting",
             "live_input::Paste",
         ] {
             assert!(names.contains(name), "{name} is not in the registry");

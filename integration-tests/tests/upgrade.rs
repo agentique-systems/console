@@ -526,10 +526,12 @@ fn host_pids(harness: &DaemonHarness, kernels: &[KernelSessionId]) -> anyhow::Re
 /// The daemon of build "h-old" (a child of the test) names its build and starts two kernels,
 /// each a run that prints a line every 20 ms. A client asks it to hand over: the reply names no
 /// kernel, and the daemon exits by itself, successfully, ending none. Its session hosts keep
-/// their kernels and wait, registered under the same process IDs. The next client, of the newer
-/// build "h-new", starts that build's daemon, which adopts every host: the same kernel sessions,
-/// the same host processes, the same runs, every line printed while no daemon ran served once
-/// and in order. The kernels end only when the user ends them; nothing was lost.
+/// their kernels and wait, registered under the same process IDs. The next client is one of the
+/// older build "h-old" that reconnects first (client.md "Hand-over"): it still starts the daemon
+/// of the newest build installed for the channel, "h-new", which adopts every host: the same
+/// kernel sessions, the same host processes, the same runs, every line printed while no daemon
+/// ran served once and in order. The kernels end only when the user ends them; nothing was
+/// lost.
 fn hand_over() -> anyhow::Result<()> {
     const SCENARIO: &str = "scenario_r_a_hand_over_upgrades_without_a_kill";
     const KERNELS: usize = 2;
@@ -582,8 +584,9 @@ fn hand_over() -> anyhow::Result<()> {
         std::thread::sleep(OUTAGE);
         ensure!(host_pids(harness, &kernels)? == pids, "the same hosts wait, registered");
 
-        // The next client, of the newer build, starts the newer daemon; it adopts every host.
-        let client = autostarting(harness, &new)?;
+        // The next client is of the older build, and still starts the newer daemon (never its
+        // own build's); that daemon adopts every host.
+        let client = autostarting(harness, &old)?;
         let (listening, build) = serving(harness, &client)?;
         ensure!(build == new.name(), "the newer build serves, not {build}");
         still_running(&client, &kernels, &runs)?;
