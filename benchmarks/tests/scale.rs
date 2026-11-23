@@ -34,6 +34,7 @@
 //!     -p console-benchmarks --features console-benchmarks/flood --test scale --no-capture
 //! ```
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -43,9 +44,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, bail, ensure};
 use console_benchmarks::fixture::{Notebook, Written, write_notebook};
-use console_client::{Client, ClientEvent, EventReceiver, StreamMessage};
+use console_client::{
+    Client, ClientEvent, EventReceiver, StreamMessage, Subscription, Unsubscribed,
+};
 use console_document_view::{DocumentView, Layout, ScrollAnchor, ViewConfig};
-use console_domain::document::DocumentChange;
 use console_domain::env::ExecEnv;
 use console_domain::ids::{DocumentId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::{KernelLevel, KernelState, LaunchSpec, Profile};
@@ -532,8 +534,20 @@ fn twenty_with_daemon(
     let db = store_root(harness).join("db").join("console.db");
     let registry = registry_dir(harness);
     let ipc = AtomicU64::new(0);
-    let mut runs: BTreeMap<RunId, (u64, bool)> = BTreeMap::new();
-    let mut ipc_received = 0u64;
+    // Each flood run's lines so far, as the daemon serves them.
+    let mut runs: BTreeMap<RunId, u64> = BTreeMap::new();
+    let ipc_received = Cell::new(0u64);
+    let resubscribed = Cell::new(0u32);
+    let receive = |wait: Duration| -> anyhow::Result<()> {
+        let (bytes, ended) = pump(&events, wait, &documents)?;
+        ipc_received.set(ipc_received.get() + bytes);
+        if let Some(document) = ended {
+            // The daemon ended a subscription this client fell behind on: as a window does.
+            resubscribed.set(resubscribed.get() + 1);
+            client.subscribe_document(document, None)?;
+        }
+        Ok(())
+    };
 
     let before = harness.stats().and_then(|s| s.working_set).unwrap_or(0);
     let started = Instant::now();
@@ -552,7 +566,7 @@ fn twenty_with_daemon(
         };
         kernels.push(kernel.id);
         flood_runs.push(run);
-        ipc_received += pump(&events, Duration::ZERO, &mut runs, &documents)?;
+        receive(Duration::ZERO)?;
     }
     let host_base = host_memory(&registry);
     println!(
@@ -598,7 +612,7 @@ fn twenty_with_daemon(
         let mut sampled = Instant::now() - SAMPLE_EVERY;
         let outcome = (|| -> anyhow::Result<()> {
             loop {
-                ipc_received += pump(&events, Duration::from_millis(10), &mut runs, &documents)?;
+                receive(Duration::from_millis(10))?;
                 if sampled.elapsed() >= SAMPLE_EVERY {
                     sampled = Instant::now();
                     let hosts = host_memory(&registry);
@@ -606,7 +620,11 @@ fn twenty_with_daemon(
                         let peak = host_peaks.entry(*pid).or_default();
                         *peak = (*peak).max(*rss);
                     }
-                    let ingested = runs.values().map(|(lines, _)| lines * LINE_BYTES).sum::<u64>();
+                    for run in &flood_runs {
+                        let size = client.fetch_output(OutputSource::Run(*run), 0, 1)?.size;
+                        runs.insert(*run, size.lines);
+                    }
+                    let ingested = runs.values().map(|lines| lines * LINE_BYTES).sum::<u64>();
                     samples.push(Sample {
                         at: started.elapsed(),
                         ingested,
@@ -614,14 +632,36 @@ fn twenty_with_daemon(
                         daemon: harness.stats().and_then(|s| s.working_set).unwrap_or(0),
                         hosts_sum: hosts.values().sum(),
                         hosts_max: hosts.values().copied().max().unwrap_or(0),
-                        ipc: ipc_received + ipc.load(Ordering::Relaxed),
+                        ipc: ipc_received.get() + ipc.load(Ordering::Relaxed),
                     });
+                    if samples.len() % 20 == 1 {
+                        // Progress as it goes: a run that does not finish still shows how far
+                        // it got.
+                        let last = samples[samples.len() - 1];
+                        println!(
+                            "PROGRESS {:.0} s: {:.0} MB ingested, chunk files {:.0} MB, daemon {} \
+                             MiB, hosts {} MiB",
+                            last.at.as_secs_f64(),
+                            last.ingested as f64 / MB,
+                            last.disk as f64 / MB,
+                            last.daemon / MIB,
+                            last.hosts_sum / MIB
+                        );
+                    }
                 }
-                let done = flood_runs
-                    .iter()
-                    .all(|run| runs.get(run).is_some_and(|(_, finished)| *finished));
-                if done {
-                    return Ok(());
+                // Every flood kernel ended (a Raw-level kernel ends with its program).
+                if sampled.elapsed() < Duration::from_millis(20) {
+                    let ended = console_integration_tests::notebook::kernel_sessions(&client)?
+                        .iter()
+                        .filter(|info| kernels.contains(&info.id))
+                        .all(|info| info.state.is_final());
+                    if ended {
+                        for run in &flood_runs {
+                            let size = client.fetch_output(OutputSource::Run(*run), 0, 1)?.size;
+                            runs.insert(*run, size.lines);
+                        }
+                        return Ok(());
+                    }
                 }
                 ensure!(started.elapsed() < FLOODS_LIMIT, "the floods took over {FLOODS_LIMIT:?}");
             }
@@ -635,21 +675,23 @@ fn twenty_with_daemon(
         outcome
     })?;
     let seconds = started.elapsed().as_secs_f64();
-    let total: u64 = runs.values().map(|(lines, _)| lines * LINE_BYTES).sum();
+    let total: u64 = runs.values().map(|lines| lines * LINE_BYTES).sum();
     println!(
         "MEASURE {SURFACES} floods of {} MB: {:.0} MB in {seconds:.1} s ({:.1} MB/s together); \
-         the window's fetches of the last {VIEWPORT_LINES} lines of {WATCHED} runs: {}",
+         the window's fetches of the last {VIEWPORT_LINES} lines of {WATCHED} runs: {}; document \
+         subscriptions the daemon ended (and the client renewed): {}",
         SURFACE_BYTES / 1_000_000,
         total as f64 / MB,
         total as f64 / MB / seconds,
-        spread(&fetch_times)
+        spread(&fetch_times),
+        resubscribed.get()
     );
     report_samples(&samples, before, &host_base, &host_peaks, failures);
 
     // Every line, and the history of a run that retention cut.
     let lines_each = SURFACE_BYTES / LINE_BYTES;
     let short: Vec<_> =
-        flood_runs.iter().filter(|run| runs.get(run).map_or(0, |(l, _)| *l) < lines_each).collect();
+        flood_runs.iter().filter(|run| runs.get(run).copied().unwrap_or(0) < lines_each).collect();
     check(
         failures,
         short.is_empty(),
@@ -723,32 +765,27 @@ fn twenty_with_daemon(
     Ok(())
 }
 
-/// Handles what arrives within `wait`: the flood runs' growth and end from the documents'
-/// deltas. Returns the bytes received.
+/// Handles what arrives within `wait`. Returns the bytes received, and one of `documents`
+/// whose subscription the daemon ended.
 fn pump(
     events: &EventReceiver,
     wait: Duration,
-    runs: &mut BTreeMap<RunId, (u64, bool)>,
     documents: &BTreeSet<DocumentId>,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<(u64, Option<DocumentId>)> {
     match events.recv_timeout(wait) {
         Ok(ClientEvent::Stream(body)) => {
             let bytes = body.encoded_len() as u64;
-            if let StreamMessage::Delta(delta) = StreamMessage::decode(*body)?
-                && documents.contains(&delta.document)
-            {
-                for change in &delta.changes {
-                    if let DocumentChange::RunUpdated(run) = change {
-                        let entry = runs.entry(run.id).or_default();
-                        entry.0 = entry.0.max(run.output.lines);
-                        entry.1 |= run.status.is_finished();
-                    }
-                }
-            }
-            Ok(bytes)
+            let ended = match StreamMessage::decode(*body)? {
+                StreamMessage::Unsubscribed(Unsubscribed {
+                    subscription: Subscription::Document(document),
+                    ..
+                }) if documents.contains(&document) => Some(document),
+                _ => None,
+            };
+            Ok((bytes, ended))
         }
         Ok(ClientEvent::Disconnected(reason)) => bail!("disconnected: {reason:?}"),
-        Err(RecvTimeoutError::Timeout) => Ok(0),
+        Err(RecvTimeoutError::Timeout) => Ok((0, None)),
         Err(RecvTimeoutError::Disconnected) => bail!("the event receiver closed"),
     }
 }
