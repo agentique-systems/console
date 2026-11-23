@@ -609,6 +609,8 @@ async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed()
     tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
     fx.tick().await;
     assert_eq!(resized(&mut running.requests), [(60, 20)], "b typed last");
-    assert_eq!(told_here(&frames(&mut b_link), kernel), [true]);
+    // Its typing, and then its size's status: each says that b typed last.
+    let told = told_here(&frames(&mut b_link), kernel);
+    assert!(!told.is_empty() && told.iter().all(|here| *here), "{told:?}");
     fx.close();
 }
