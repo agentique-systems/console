@@ -147,6 +147,17 @@ impl Shared {
     }
 }
 
+/// A frame of at least this many bytes is output of a flood: a pseudoterminal gives a few KiB
+/// per read then, and an interactive echo or prompt far less *(tunable)*.
+const FLOOD_READ: usize = 2048;
+
+/// How long a flood's frame waits for the reads behind it before it goes out *(tunable)*.
+/// Every frame is a write through `wsl.exe`'s relay out of the VM, which costs far more than
+/// a read of the pseudoterminal (under nested virtualization, tens of microseconds and up), so
+/// fewer, larger frames carry a flood faster (spec §1.5 M-08). An echo is never held: it is
+/// smaller than [`FLOOD_READ`].
+const FLOOD_JOIN: Duration = Duration::from_millis(2);
+
 /// Reads `source` into frames for `stream`, as credit allows, starting with `first`; at the
 /// end of `source` sends `end`.
 pub fn relay_out(
@@ -204,8 +215,17 @@ pub fn relay_out(
                 Err(_) => break,
             },
         };
+        // Under a flood a frame waits up to `FLOOD_JOIN` for the reads behind it (see
+        // `FLOOD_READ`); an echo or a prompt goes out at once.
+        let deadline = std::time::Instant::now() + FLOOD_JOIN;
         while frame.len() < MAX_DATA {
-            match chunks.try_recv() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let next = if frame.len() >= FLOOD_READ && !left.is_zero() {
+                chunks.recv_timeout(left).map_err(|_| ())
+            } else {
+                chunks.try_recv().map_err(|_| ())
+            };
+            match next {
                 Ok(chunk) if frame.len() + chunk.len() <= MAX_DATA => {
                     frame.extend_from_slice(&chunk)
                 }
@@ -213,7 +233,7 @@ pub fn relay_out(
                     carried = Some(chunk);
                     break;
                 }
-                Err(_) => break,
+                Err(()) => break,
             }
         }
         let mut rest = frame.as_slice();
@@ -384,6 +404,15 @@ fn start_kernel(
     if !spawn.files.is_empty() {
         let session = prepared.session.as_ref().ok_or(SpawnFailure::BadRequest)?;
         session.write_files(&spawn.files).map_err(|_| SpawnFailure::Other)?;
+    }
+    // The `console` command line next to the agent, on the kernel's `PATH` once checked (spec
+    // §9.2). The kernel starts without it when it is missing or fails the checks.
+    if let (Some(cli), Some(session)) = (&spawn.cli, prepared.session.as_ref()) {
+        let home = PathBuf::from(OsString::from_vec(prepared.entry.home.clone()));
+        let install_dir = home.join(console_wsl::install::INSTALL_DIR);
+        if let Err(error) = session.link_cli(&install_dir, cli, prepared.uid) {
+            eprintln!("console-wsl-agent: no console command line for the kernel: {error}");
+        }
     }
     let pipes = if spawn.channel {
         Some(prepared.channel.take().ok_or(SpawnFailure::BadRequest)?)

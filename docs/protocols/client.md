@@ -334,6 +334,26 @@ surface is `BUSY`; the new session may be resized (the size applies when it star
 surface's kernel: the old kernel ends and the restart is called off. An `end_kernel` of the old
 kernel calls the restart off too.
 
+**WSL2 kernels** (spec §6.10, §6.8; host 1.3). A profile of a WSL2 distribution (`ExecEnv::Wsl`,
+"Ubuntu (WSL)") names no program: its kernel is the distribution user's default shell, found
+inside the distribution, at Full level. Once such a kernel is ready, `KernelSessionInfo.wsl` says
+how it runs, and stays with the session's record:
+
+- through its agent: `user` and `shell` as the agent found them in `/etc/passwd` (untrusted text
+  from the distribution, at most 256 bytes and an absolute path; both empty when it was out of
+  bounds), and no `fallback`;
+- in fallback mode (`wsl.exe` under ConPTY, at Raw level): `fallback` with its mode
+  (`WSL_FALLBACK_MODE_WSL_EXE`) and its reason (`WslFallbackReason`), which the surface shows
+  (spec §6.10 "the surface shows that it is in fallback mode"), and no user or shell.
+
+A message with a fallback that also names a user or shell, or an unknown mode or reason, is
+malformed. When the WSL VM stops (`wsl --shutdown`, a crash, an update) a WSL2 kernel session
+becomes `Lost(WSL_STOPPED)`: its run in progress ends `INTERRUPTED`, and the document gets a
+`System` cell `session_ended` with that reason ("Session ended — WSL stopped"); `restart_kernel`
+starts a new one. Kernels on the host and the daemon are unaffected. Every kernel's environment
+names its daemon's release channel in `CONSOLE_CHANNEL`, which `console` inside the kernel uses
+when it is given no `--channel`.
+
 **Run marks** (spec §3.4 "pin run, bookmark", §10.3; 2.3). `set_run_marks(document, run,
 pinned, bookmarked)` replaces a run's marks and answers the run; it works on a run of any status
 and is the one change a finished run allows besides losing output (`Run.pinned`,

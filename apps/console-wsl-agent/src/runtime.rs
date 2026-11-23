@@ -26,7 +26,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use console_wsl::protocol::SpawnFile;
+use console_wsl::protocol::{CliLink, SpawnFile};
 use rustix::fs::{FileType, Mode, OFlags};
 
 /// Longest socket path a `sockaddr_un` holds, with room for its terminating NUL.
@@ -194,6 +194,45 @@ impl SessionDir {
                 .write_all(&file.contents)?;
         }
         Ok(())
+    }
+}
+
+/// Largest `console` command line the agent reads to check it *(tunable)*.
+const MAX_CLI_BYTES: u64 = 256 * 1024 * 1024;
+
+impl SessionDir {
+    /// Links the `console` command line the host installed in `install_dir` as `bin/console`
+    /// below the files directory, which the host puts on the kernel's `PATH` (spec §9.2), after
+    /// checking the installed file as the start checks the agent (ADR-116 §3): opened without
+    /// following a symbolic link, a regular file owned by `uid` that neither its group nor
+    /// others may write (under a POSIX ACL the group bits are its mask, so no ACL entry may
+    /// write it either), and with the SHA-256 the host gave. Links nothing otherwise.
+    pub fn link_cli(&self, install_dir: &Path, cli: &CliLink, uid: u32) -> io::Result<()> {
+        let refused = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, why.to_owned());
+        let installed = install_dir.join(std::ffi::OsStr::from_bytes(&cli.name));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc_nofollow())
+            .open(&installed)?;
+        let stat = rustix::fs::fstat(&file)?;
+        let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_uid != uid
+            || stat.st_mode & 0o022 != 0
+        {
+            return Err(refused("not a file of the user that only the user can write"));
+        }
+        if size > MAX_CLI_BYTES {
+            return Err(refused("too large"));
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        file.by_ref().take(MAX_CLI_BYTES + 1).read_to_end(&mut bytes)?;
+        if console_wsl::install::sha256(&bytes) != cli.sha256 {
+            return Err(refused("not the command line the host ships"));
+        }
+        let bin = self.files_dir().join("bin");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&bin)?;
+        std::os::unix::fs::symlink(&installed, bin.join("console"))
     }
 }
 

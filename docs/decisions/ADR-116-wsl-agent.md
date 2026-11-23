@@ -214,10 +214,10 @@ An agent ended by the host for a terminate or kill that did not reach it, or for
 a kill, is reported as killed (signal 9). The first end the host sees decides: when the VM
 stops, the agent's stream usually ends first (lost), but a write to the gone agent may fail
 first, and the kernel is then reported as an exit of unknown status, not as lost; after a
-kill the VM stop is reported as killed. Until the host protocol can carry a loss (contract
-change request), the host reports a lost kernel's exit as unknown too, and the daemon records
-`Ended(Unknown)`; telling a VM stop apart on the surface waits for that, in the later work
-that brings WSL2 into the product (review F5).
+kill the VM stop is reported as killed. A lost kernel ends the session with host 1.3
+`kernel_lost {WSL_STOPPED}` (host.md "A lost kernel (1.3)", amendment below): the daemon records
+`Lost(WslStopped)` and the surface says "Session ended — WSL stopped"; to a daemon below 1.3 it
+is an exit of unknown status.
 
 ### 7. CROP and paths
 
@@ -238,17 +238,50 @@ so the agent's token and the endpoint its producers reach are always the same on
 connection the endpoint ends is forgotten at once (the agent sends no close for it); a producer
 that takes nothing gets 2 s to take what is left once the endpoint has ended its connection,
 then the connection is closed; dropping the returned `WslCropServing` (with the endpoint, when
-the kernel ends) closes every relayed connection. The spawn's `crop_token` (the session
-endpoint's token) and `CONSOLE_CROP_ENDPOINT`/`CONSOLE_CROP_TOKEN` inside the distribution (the
-agent's socket) are filled when WSL2 comes into the product (M3-14); until then no token is
-given and the agent serves no socket. Translations run `wslpath -u|-w -- <path>` found on the agent's `PATH`, 2 s each, at most
-16 at a time, output ≤ 4 KiB on one line.
+the kernel ends) closes every relayed connection. The session host offers the endpoint to every
+WSL2 kernel whose agent has a socket: the spawn's `crop_token` is the endpoint's token, the
+kernel's environment names the agent's socket in `CONSOLE_CROP_ENDPOINT` and the same token in
+`CONSOLE_CROP_TOKEN`, and the returned `WslCropServing` is kept with the endpoint and dropped
+with it when the session ends. The fallback has no CROP: `console show` there says so.
+Translations run `wslpath -u|-w -- <path>` found on the agent's `PATH`, 2 s each, at most
+16 at a time, output ≤ 4 KiB on one line; the daemon's `translate_path` and `resolve_link` for a
+distribution reach them through a live kernel session of it (host 1.3 `translate_path`,
+`resolve_link`), and a `\\wsl$\` answer is given as `\\wsl.localhost\`.
 
 ### 8. Build
 
 `cargo xtask wsl-agent` builds both musl targets with `-C linker=rust-lld -C
 linker-flavor=ld.lld -C link-self-contained=yes` (the musl objects the Rust targets ship; no C
-cross toolchain) and prints each SHA-256.
+cross toolchain) and prints each SHA-256. It builds the Linux `console` command line beside the
+agent (`wsl-agent/<arch>/console`; amendment below), and a development build of both carries no
+debug information and is stripped.
+
+## Amendment 2026-11-23 (M3-14): WSL2 in the product
+
+- **Contract (host 1.3, amended before it shipped).** `kernel_hello` carries how a WSL2 kernel
+  runs: the agent's `wsl` identity, or `fallback {mode WSL_EXE, reason}`; `kernel_lost
+  {reason}` ends a lost session (§6). The daemon keeps both in `KernelSessionInfo.wsl` and
+  `Lost(reason)`; the pane shows "bash (raw) · WSL fallback: <reason>" and the "Session ended —
+  WSL stopped" notice. WSL profiles are offered: "<distribution> (WSL)", Full level, no program
+  (the user's default shell), detected through `wsl.exe --list --verbose` (5 s) with the `Lxss`
+  key as fallback.
+- **The Linux `console` command line in the distribution** (spec §9.2). It ships beside the agent
+  and is installed by the agent's install, right after the agent, under its own versioned,
+  content-addressed name (`console-cli-<version>-<arch>-<16 hex digits of its SHA-256>`, mode
+  0700, same private-directory checks as the agent's, §3). The agent's installed name then
+  carries the SHA-256 of both checksums, so a new command line comes with a new agent name and
+  is installed with it; an install of the command line that fails is logged and the agent runs
+  without it. Older copies are removed like older agents. At every `Spawn` that names it (A-1
+  `Spawn.cli`: its file name and SHA-256) the agent opens the installed file without following a
+  symbolic link and links it as `bin/console` in its session's files directory only if it is a
+  regular file of the user that neither its group nor others may write (under a POSIX ACL the
+  group bits are its mask) and has the SHA-256 the host gave, read through that descriptor.
+  The host puts that `bin` first on the kernel's `PATH`. What remains is the window between
+  the check and a later `exec` of the link by the kernel: only the user can write the private
+  install directory, and a process of the same user already controls the kernel (§3).
+- **M-08.** Under a flood the agent joins the reads of the pseudoterminal behind a frame for up
+  to 2 ms (a frame of at least 2 KiB is a flood's; an echo goes at once): every frame is a write
+  through `wsl.exe`'s relay out of the VM. Results in E2.md "M3-14".
 
 ## Alternatives
 

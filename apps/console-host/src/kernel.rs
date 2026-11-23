@@ -73,7 +73,7 @@ use console_protocol::client::ResolvedLink;
 use console_protocol::host::{LinkAnswer, LinkQuery, PathAnswer, PathQuery, Resolution};
 use console_pty::wsl::launch::{LaunchError, Timeouts, WslLauncher, start_agent};
 use console_pty::wsl::protocol::{
-    Direction, EnvVars, Hello, Spawn, SpawnFailure, SpawnFile, Translation,
+    CliLink, Direction, EnvVars, Hello, Spawn, SpawnFailure, SpawnFile, Translation,
 };
 use console_pty::wsl::{
     Agent, AgentArch, AgentBinary, AgentEnd, Cancel, CropEvent, CropRelay, FallbackReason,
@@ -372,15 +372,18 @@ pub struct WslSetup {
     pub launcher: WslLauncher,
     /// The agent binary to install for this machine's architecture.
     pub agent: PathBuf,
+    /// The Linux `console` command line that ships with the agent (spec §9.2); a build without
+    /// it starts kernels without `console`.
+    pub cli: PathBuf,
     /// How long each step may take.
     pub timeouts: Timeouts,
 }
 
 impl WslSetup {
     /// The installed layout: `wsl.exe` from the Windows system directory, and the agent shipped
-    /// next to the host, `<host's directory>/wsl-agent/<arch>/console-wsl-agent` (`cargo xtask
-    /// wsl-agent` puts the development builds there). `None` where WSL2 kernels cannot run
-    /// (not Windows, no `wsl.exe`).
+    /// next to the host, `<host's directory>/wsl-agent/<arch>/console-wsl-agent`, with the
+    /// Linux `console` beside it (`cargo xtask wsl-agent` puts the development builds there).
+    /// `None` where WSL2 kernels cannot run (not Windows, no `wsl.exe`).
     #[must_use]
     pub fn installed(env: Vec<(OsString, OsString)>) -> Option<WslSetup> {
         let launcher = match WslLauncher::system(env) {
@@ -391,9 +394,9 @@ impl WslSetup {
             }
         };
         let arch = AgentArch::of_this_machine().map_or("unknown", AgentArch::as_str);
-        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        let agent = dir.join("wsl-agent").join(arch).join("console-wsl-agent");
-        Some(WslSetup { launcher, agent, timeouts: Timeouts::default() })
+        let dir = std::env::current_exe().ok()?.parent()?.join("wsl-agent").join(arch);
+        let (agent, cli) = (dir.join("console-wsl-agent"), dir.join("console"));
+        Some(WslSetup { launcher, agent, cli, timeouts: Timeouts::default() })
     }
 }
 
@@ -885,7 +888,13 @@ fn spawn_wsl_cancellable(
         return Err(FailureReason::EnvironmentUnavailable);
     }
     let target = WslTarget { distro, user: None };
-    let started = agent_binary(&setup.agent)
+    let binary = agent_binary(&setup.agent, &setup.cli);
+    let cli = binary
+        .as_ref()
+        .ok()
+        .and_then(AgentBinary::cli)
+        .map(|cli| CliLink { name: cli.file_name().as_bytes().to_vec(), sha256: cli.sha256 });
+    let started = binary
         .map_err(LaunchError::Fallback)
         .and_then(|agent| start_agent(&setup.launcher, &target, &agent, setup.timeouts, cancel));
     match started {
@@ -894,7 +903,7 @@ fn spawn_wsl_cancellable(
             // runs is handed over even when a cancel came meanwhile: `Starting` kills it, and
             // its exit is reported like any kernel's.
             cancel.arm(&agent);
-            let kernel = agent_kernel(agent, launch, size, context, distro);
+            let kernel = agent_kernel(agent, launch, size, context, distro, cli);
             cancel.disarm();
             kernel
         }
@@ -1035,14 +1044,44 @@ fn wsl_localhost(path: &str) -> String {
     }
 }
 
-/// The agent binary at `path`, for this machine's architecture.
-fn agent_binary(path: &Path) -> Result<AgentBinary, FallbackReason> {
+/// The agent binary at `path`, for this machine's architecture, with the Linux `console`
+/// command line at `cli` when one ships (spec §9.2).
+fn agent_binary(path: &Path, cli: &Path) -> Result<AgentBinary, FallbackReason> {
     let arch = AgentArch::of_this_machine().ok_or(FallbackReason::NotShipped)?;
     let bytes = std::fs::read(path).map_err(|error| {
         tracing::warn!(%error, path = %path.display(), "the WSL agent binary cannot be read");
         FallbackReason::NotShipped
     })?;
-    AgentBinary::new(arch, env!("CARGO_PKG_VERSION"), bytes).map_err(|_| FallbackReason::NotShipped)
+    let agent = AgentBinary::new(arch, env!("CARGO_PKG_VERSION"), bytes)
+        .map_err(|_| FallbackReason::NotShipped)?;
+    match std::fs::read(cli) {
+        Ok(cli) => Ok(agent.with_cli(cli)),
+        Err(error) => {
+            tracing::info!(%error, path = %cli.display(), "no console command line for WSL2");
+            Ok(agent)
+        }
+    }
+}
+
+/// `dir` in front of the `PATH` of `env` (the files directory's `bin`, where the agent links
+/// the `console` command line, spec §9.2); without a `PATH`, the distribution's usual one after
+/// it.
+fn with_bin_on_path(env: &mut EnvVars, dir: &[u8]) {
+    match env.iter_mut().find(|(name, _)| name == b"PATH") {
+        Some((_, path)) => {
+            let mut value = dir.to_vec();
+            value.push(b':');
+            value.extend_from_slice(path);
+            *path = value;
+        }
+        None => {
+            let mut value = dir.to_vec();
+            value.extend_from_slice(
+                b":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            );
+            env.push((b"PATH".to_vec(), value));
+        }
+    }
 }
 
 /// Text, if the bytes are UTF-8.
@@ -1207,9 +1246,13 @@ fn agent_kernel(
     size: TerminalSize,
     context: SpawnContext<'_>,
     distro: &str,
+    cli: Option<CliLink>,
 ) -> Result<(Kernel, Option<Integration>), FailureReason> {
     let hello = agent.hello().clone();
     let identity = text(&hello.user).zip(text(&hello.shell));
+    // The `console` command line, linked by the agent into `bin/` of its files directory
+    // (spec §9.2): only where the agent has that directory.
+    let cli = cli.zip(hello.files_dir.clone());
     let program = if launch.program.is_empty() {
         text(&hello.shell).ok_or(FailureReason::ProgramNotFound)?
     } else {
@@ -1222,13 +1265,16 @@ fn agent_kernel(
     let endpoint = context.crop.filter(|_| socket.is_some());
     let relayed =
         endpoint.zip(socket).map(|(endpoint, socket)| endpoint.variables().relayed_at(socket));
-    let env = wsl_environment(
+    let mut env = wsl_environment(
         &hello.env,
         launch,
         context.kernel_session,
         context.channel,
         relayed.as_ref(),
     )?;
+    if let Some((_, files_dir)) = &cli {
+        with_bin_on_path(&mut env, &[files_dir.as_slice(), b"bin"].concat());
+    }
     let mut spawn = Spawn {
         program: program.clone().into_bytes(),
         args: launch.args.iter().map(|arg| arg.clone().into_bytes()).collect(),
@@ -1240,6 +1286,7 @@ fn agent_kernel(
         channel: false,
         user: None,
         crop_token: None,
+        cli: cli.map(|(link, _)| link),
     };
     let mut integration = None;
     if launch.level != KernelLevel::Raw

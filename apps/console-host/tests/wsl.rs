@@ -122,6 +122,7 @@ impl Sandbox {
         WslSetup {
             launcher: WslLauncher { program: fixture("wsl-standin"), env },
             agent: agent.to_path_buf(),
+            cli: agent.with_file_name("no-console"),
             timeouts: Timeouts {
                 check: Duration::from_secs(30),
                 install: Duration::from_secs(30),
@@ -577,6 +578,7 @@ fn spawn_with_token(agent: &Agent) -> Spawn {
         channel: false,
         user: None,
         crop_token: Some(vec![b'k'; 32]),
+        cli: None,
     }
 }
 
@@ -872,6 +874,7 @@ fn on_linux_bash_and_zsh_run_at_full_level_through_the_real_agent() -> Result<()
         let setup = WslSetup {
             launcher: WslLauncher { program: fixture("wsl-standin"), env },
             agent: agent.clone(),
+            cli: agent.with_file_name("no-console"),
             timeouts: Timeouts::default(),
         };
         let (mut kernel, integration, collected) =

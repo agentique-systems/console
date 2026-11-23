@@ -548,6 +548,9 @@ impl Daemon {
             FromHost::Screen(update) => self.screens.push(update),
             FromHost::InputCredit(_) => {}
             FromHost::Completions(_) => bail!("completions this daemon did not ask for"),
+            FromHost::PathAnswer(_) | FromHost::LinkAnswer(_) => {
+                bail!("path answers this daemon did not ask for")
+            }
             FromHost::Clipboard(write) => self.clipboard.push(write),
             FromHost::Crop { seq, receipt, credit } => {
                 self.crops.push((seq, receipt));

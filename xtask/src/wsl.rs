@@ -1,16 +1,20 @@
-//! `cargo xtask wsl-agent`: builds `console-wsl-agent` for both WSL2 architectures and prints
-//! the SHA-256 of each binary (spec §6.10, §13.5: "the WSL agent cross-build is a `cargo xtask`
-//! subcommand"; ADR-116).
+//! `cargo xtask wsl-agent`: builds `console-wsl-agent` and the Linux `console` command line for
+//! both WSL2 architectures and prints the SHA-256 of each binary (spec §6.10, §9.2, §13.5: "the
+//! WSL agent cross-build is a `cargo xtask` subcommand"; ADR-116).
 //!
-//! The agent is pure Rust, so it links statically for `x86_64-unknown-linux-musl` and
-//! `aarch64-unknown-linux-musl` with the toolchain's own `rust-lld` and the musl objects the
-//! Rust targets ship (`-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes`):
-//! no C cross toolchain, on Windows, Linux, or macOS alike. The targets must be installed
-//! (`rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl`).
+//! Both are pure Rust (the command line has no GPUI, ADR-117), so they link statically for
+//! `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` with the toolchain's own
+//! `rust-lld` and the musl objects the Rust targets ship (`-C linker=rust-lld -C
+//! linker-flavor=ld.lld -C link-self-contained=yes`): no C cross toolchain, on Windows, Linux,
+//! or macOS alike. The targets must be installed (`rustup target add x86_64-unknown-linux-musl
+//! aarch64-unknown-linux-musl`). A development build carries no debug information and is
+//! stripped: the host installs and checks these files in every distribution, so their size is
+//! start-up time.
 //!
-//! Each binary is copied to `<out>/wsl-agent/<arch>/console-wsl-agent`, where the session host
-//! looks for the agent it installs (next to its own executable; `--out` defaults to the cargo
-//! profile directory, `target/debug` or `target/release`).
+//! The binaries are copied to `<out>/wsl-agent/<arch>/console-wsl-agent` and
+//! `<out>/wsl-agent/<arch>/console`, where the session host looks for what it installs (next to
+//! its own executable; `--out` defaults to the cargo profile directory, `target/debug` or
+//! `target/release`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,33 +80,47 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         let mut command = Command::new(&cargo);
         command
             .current_dir(&root)
-            .args(["build", "--locked", "-p", "console-wsl-agent", "--bin", "console-wsl-agent"])
+            .args(["build", "--locked"])
+            .args(BINARIES.iter().flat_map(|&(package, bin)| ["-p", package, "--bin", bin]))
             .args(["--target", target])
             .env_remove("RUSTFLAGS")
-            .env("CARGO_ENCODED_RUSTFLAGS", rustflags());
+            .env("CARGO_ENCODED_RUSTFLAGS", rustflags())
+            .envs(SMALL_DEV_BUILD);
         if args.release {
             command.arg("--release");
         }
         let status = command.status().context("cargo could not be started")?;
         if !status.success() {
             bail!(
-                "the agent did not build for {target} ({status}); is the target installed? \
-                 rustup target add {target}"
+                "the agent and the command line did not build for {target} ({status}); is the \
+                 target installed? rustup target add {target}"
             );
         }
-        let built = target_dir.join(target).join(profile).join("console-wsl-agent");
-        let bytes =
-            std::fs::read(&built).with_context(|| format!("reading {}", built.display()))?;
         let dir = out.join("wsl-agent").join(arch);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let copy = dir.join("console-wsl-agent");
-        std::fs::write(&copy, &bytes).with_context(|| format!("writing {}", copy.display()))?;
-        let digest: String =
-            Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
-        println!("{digest}  {target}  {} bytes  {}", bytes.len(), copy.display());
+        for (_, bin) in BINARIES {
+            let built = target_dir.join(target).join(profile).join(bin);
+            let bytes =
+                std::fs::read(&built).with_context(|| format!("reading {}", built.display()))?;
+            let copy = dir.join(bin);
+            std::fs::write(&copy, &bytes).with_context(|| format!("writing {}", copy.display()))?;
+            let digest: String =
+                Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+            println!("{digest}  {target}  {} bytes  {}", bytes.len(), copy.display());
+        }
     }
     Ok(())
 }
+
+/// The package and binary of the agent and of the command line, which the session host ships
+/// for WSL2 under these file names.
+const BINARIES: [(&str, &str); 2] =
+    [("console-wsl-agent", "console-wsl-agent"), ("console", "console")];
+
+/// What makes a development build of the two small: no debug information, stripped. A release
+/// build strips its debug information anyway.
+const SMALL_DEV_BUILD: [(&str, &str); 2] =
+    [("CARGO_PROFILE_DEV_DEBUG", "false"), ("CARGO_PROFILE_DEV_STRIP", "symbols")];
 
 #[cfg(test)]
 mod tests {
@@ -122,5 +140,12 @@ mod tests {
     #[test]
     fn both_architectures_are_built() {
         assert_eq!(TARGETS.map(|(_, arch)| arch), ["x86_64", "aarch64"]);
+    }
+
+    /// Spec §9.2: the Linux `console` ships beside the agent, under the name the session host
+    /// looks for (`console_host::kernel::WslSetup::installed`).
+    #[test]
+    fn the_agent_and_the_command_line_are_built() {
+        assert_eq!(BINARIES.map(|(_, bin)| bin), ["console-wsl-agent", "console"]);
     }
 }
