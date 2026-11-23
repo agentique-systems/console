@@ -366,7 +366,7 @@ disk_used() { df --output=used -B1 / | tail -1 | tr -d ' '; }
 received() { awk 'NR > 2 { sum += $2 } END { print sum + 0 }' /proc/net/dev; }
 # One step: name, who (root or user), fetch the bundle (1), screenshots (1), script.
 run_step() {
-  local name=$1 who=$2 wants_bundle=$3 wants_screen=$4 text=$5 script started
+  local name=$1 who=$2 wants_bundle=$3 wants_screen=$4 text=$5 script started lavapipe
   local -a extra=()
   # After a failing step nothing more runs.
   [ "$code" = 0 ] || return 0
@@ -395,7 +395,11 @@ run_step() {
         import -display "$DISPLAY" -window root "$0/$(printf %03d "$n").png" 2>/dev/null || true
       done' "$shots" &
     shooter=$!
-    extra+=("DISPLAY=@DISPLAY@" "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2>/dev/null | head -1)")
+    extra+=("DISPLAY=@DISPLAY@")
+    # Mesa's software Vulkan (lavapipe), when its manifest is there; an empty value would hide
+    # every driver.
+    lavapipe=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)
+    [ -n "$lavapipe" ] && extra+=("VK_ICD_FILENAMES=$lavapipe")
   fi
   local before_disk before_net
   before_disk=$(disk_used)

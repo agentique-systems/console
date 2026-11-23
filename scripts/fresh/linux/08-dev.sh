@@ -10,6 +10,9 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
   XDG_RUNTIME_DIR=$(mktemp -d)
   export XDG_RUNTIME_DIR
 fi
+# An empty VK_ICD_FILENAMES hides every Vulkan driver; a desktop sets none, and the loader finds
+# Mesa's in its own directories.
+if [ -z "${VK_ICD_FILENAMES:-}" ]; then unset VK_ICD_FILENAMES; fi
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
   exec dbus-run-session -- bash "$0" "$@"
 fi
