@@ -586,6 +586,7 @@ function ScenarioK {
   $script:win = $b
   $headerB = WaitFor { $h = ById 'console.pane.header'; if ($h -and $h.Current.Name -match 'pwsh|powershell' -and $h.Current.Name -notmatch 'starting') { $h.Current.Name } } 60
   $script:win = $a
+  Front
   $headerA = (ById 'console.pane.header').Current.Name
   Check 'K' 'the second window shows the same notebook' (($null -ne $headerB) -and $headerB -eq $headerA) "A: $headerA; B: $headerB"
 
@@ -599,6 +600,7 @@ function ScenarioK {
 
   # A program reads lines in a live cell both windows show, and prints the terminal width.
   $script:win = $a
+  Front
   $define = RunCommand 'function kloop { while ($true) { $l = Read-Host; if ($l -eq ''end'') { break }; "got:$l cols:$($Host.UI.RawUI.WindowSize.Width)" } }'
   Check 'K' 'the reading function is defined' ($define -and $define.Label -match 'succeeded') "$($define.Label)"
   [void](WaitFor { EditorFocused } 15)
@@ -649,6 +651,7 @@ function ScenarioK {
 
   # Finished output wraps to each window's width (spec §7.6).
   $script:win = $a
+  Front
   $editor = ById 'console.input-editor'
   if ($editor) { ClickCenter $editor }
   $long = RunCommand 'Write-Output (''k'' * 150)'
