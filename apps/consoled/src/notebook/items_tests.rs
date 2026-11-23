@@ -181,11 +181,11 @@ fn an_item_goes_to_its_run_or_to_an_output_cell_and_is_acknowledged() {
 /// assets of its own session, with their size and media type.
 #[test]
 fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
-    let quotas = AssetQuotas { per_session: 1_000, per_document: 10, total: 1_000 };
+    let quotas = AssetQuotas { per_session: 1_000, per_document: 200, total: 1_000 };
     let (mut notebook, document, kernel, run) =
         running(Tunables { asset_quotas: quotas, ..Tunables::default() });
     let (a, b, c) = (AssetId::new(), AssetId::new(), AssetId::new());
-    let plan = notebook.host_crop(kernel, 2, store(part(a, 6)), 10, at(21));
+    let plan = notebook.host_crop(kernel, 2, store(part(a, 90)), 10, at(21));
     assert!(
         plan.steps()
             .iter()
@@ -196,12 +196,12 @@ fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
             .iter()
             .any(|write| matches!(write, Write::InsertAsset(stored) if stored.id == a))
     );
-    let with_a = item(Some(run), vec![named(a, 6)]);
+    let with_a = item(Some(run), vec![named(a, 90)]);
     notebook.host_crop(kernel, 3, store(CropMessage::Item(with_a.clone())), 10, at(22));
     assert_eq!(notebook.document(document).unwrap().item(with_a.id).unwrap().state, ItemState::Ok);
 
-    // Six more bytes do not fit ten: the least recently used asset goes, its item stays.
-    let plan = notebook.host_crop(kernel, 4, store(part(b, 6)), 10, at(23));
+    // 90 more bytes do not fit 200 with the items content: the least recently used asset goes, its item stays.
+    let plan = notebook.host_crop(kernel, 4, store(part(b, 90)), 10, at(23));
     let written = writes(&plan);
     assert!(written.iter().any(|write| matches!(write, Write::DeleteAsset(gone) if *gone == a)));
     assert!(
@@ -209,11 +209,11 @@ fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
     );
     assert!(notebook.document(document).unwrap().item(with_a.id).is_some());
 
-    // Eleven bytes never fit: refused at once, and its item is an error item without assets.
-    let plan = notebook.host_crop(kernel, 5, store(part(c, 11)), 10, at(24));
+    // 201 bytes never fit: refused at once, and its item is an error item without assets.
+    let plan = notebook.host_crop(kernel, 5, store(part(c, 201)), 10, at(24));
     assert!(!writes(&plan).iter().any(|write| matches!(write, Write::InsertAsset(_))));
     assert!(!plan.steps().iter().any(|step| matches!(step, Step::AssetPart { .. })));
-    let with_c = item(Some(run), vec![named(c, 11)]);
+    let with_c = item(Some(run), vec![named(c, 201)]);
     notebook.host_crop(kernel, 6, store(CropMessage::Item(with_c.clone())), 10, at(25));
     let added = notebook.document(document).unwrap().item(with_c.id).unwrap().clone();
     assert!(
@@ -224,7 +224,7 @@ fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
     assert!(added.assets.is_empty());
 
     // Another size than uploaded, an asset never uploaded, an evicted one: error items.
-    let cases = [vec![named(b, 5)], vec![named(AssetId::new(), 6)], vec![named(a, 6)]];
+    let cases = [vec![named(b, 89)], vec![named(AssetId::new(), 90)], vec![named(a, 90)]];
     for (n, refs) in cases.into_iter().enumerate() {
         let bad = item(Some(run), refs);
         notebook.host_crop(kernel, 7 + n as u64, store(CropMessage::Item(bad.clone())), 10, at(26));
@@ -232,10 +232,10 @@ fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
         assert!(matches!(added.state, ItemState::Error(_)) && added.assets.is_empty(), "{n}");
     }
     // An asset is named by one item only.
-    let with_b = item(Some(run), vec![named(b, 6)]);
+    let with_b = item(Some(run), vec![named(b, 90)]);
     notebook.host_crop(kernel, 10, store(CropMessage::Item(with_b.clone())), 10, at(27));
     assert_eq!(notebook.document(document).unwrap().item(with_b.id).unwrap().state, ItemState::Ok);
-    let twice = item(Some(run), vec![named(b, 6)]);
+    let twice = item(Some(run), vec![named(b, 90)]);
     notebook.host_crop(kernel, 11, store(CropMessage::Item(twice.clone())), 10, at(28));
     assert!(matches!(
         notebook.document(document).unwrap().item(twice.id).unwrap().state,
