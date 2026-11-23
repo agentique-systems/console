@@ -23,10 +23,12 @@ pub(crate) enum Counter {
     HandNs,
     /// Appends that waited for room in the loop's queue (the loop was behind).
     QueueFull,
-    /// The longest work of one turn of the loop (its feed, actions, timers, queueing, and what
-    /// woke it; not its wait): how long anything that arrives waits for the loop at most. A
-    /// maximum, not a sum.
+    /// The longest work of one turn of the loop, from what woke it to its next wait (handling
+    /// the branch, then the feed, actions, timers, and queueing): how long anything that arrives
+    /// waits for the loop at most. A maximum, not a sum; it includes the kernel's start.
     TurnMaxNs,
+    /// The longest of the turns that handed the engine output (at most `FEED_BYTES`).
+    FeedTurnMaxNs,
     /// Turns of the loop.
     Turns,
     /// Time feeding the engine the pseudoterminal's bytes (scanner, emulator, logical lines,
@@ -131,7 +133,7 @@ mod counting {
             "span {span:.1} ms from the first read to the last; reader: {} reads, {:.1} MB, mean \
              {:.1} KiB, {} full, reading {:.1} ms, handing over {:.1} ms ({} waits for room); \
              loop: {} turns, feeding {:.1} ms, actions and timers {:.1} ms, queueing frames {:.1} \
-             ms, woken {:.1} ms, longest turn {:.2} ms; \
+             ms, woken {:.1} ms, longest turn {:.2} ms, longest feeding turn {:.2} ms; \
              waited for chunks {} times {:.1} ms, for the daemon {} times {:.1} ms, for the \
              writer's room {} times {:.1} ms, for other things {} times {:.1} ms; writer: {} \
              frames, {:.1} MB, mean {:.1} KiB, writing {:.1} ms",
@@ -148,6 +150,7 @@ mod counting {
             ms(Counter::QueueNs),
             ms(Counter::BranchNs),
             ms(Counter::TurnMaxNs),
+            ms(Counter::FeedTurnMaxNs),
             get(Counter::WakeChunk),
             ms(Counter::WaitChunkNs),
             get(Counter::WakeDaemon),

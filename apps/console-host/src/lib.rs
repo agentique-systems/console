@@ -635,21 +635,24 @@ pub async fn serve(
         profile::add(wake, 1);
     };
 
+    // A turn's work, from what woke the loop to its next wait (`profile`: the longest turn).
+    let mut work = 0;
     loop {
         profile::add(Counter::Turns, 1);
         // Output taken now may produce replies and lines; actions run right after it. At most
         // `FEED_BYTES` per turn.
+        let mut fed = false;
         if let Some((bytes, offset)) = pending.as_mut() {
             if *offset < bytes.len() && engine.wants_pty_output() {
                 let end = bytes.len().min(*offset + FEED_BYTES);
                 *offset += engine.pty_output(&bytes[*offset..end], now());
+                fed = true;
             }
             if *offset == bytes.len() {
                 pending = None;
             }
         }
-        // The turn's work, without its wait (`profile`: the longest turn).
-        let mut work = timer.lap(Counter::FeedNs);
+        work += timer.lap(Counter::FeedNs);
         let crop_env = crop_variables.as_ref();
         act(
             &mut engine,
@@ -681,6 +684,10 @@ pub async fn serve(
             }
         }
         work += timer.lap(Counter::QueueNs);
+        profile::max(Counter::TurnMaxNs, work);
+        if fed {
+            profile::max(Counter::FeedTurnMaxNs, work);
+        }
         if engine.is_done() || (stopping && (exited || (kernel.is_none() && starting.is_none()))) {
             break;
         }
@@ -862,8 +869,7 @@ pub async fn serve(
                 }
             },
         }
-        work += timer.lap(Counter::BranchNs);
-        profile::max(Counter::TurnMaxNs, work);
+        work = timer.lap(Counter::BranchNs);
     }
     profile::log();
     tracing::info!(done = engine.is_done(), "session host exiting");
