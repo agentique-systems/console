@@ -50,6 +50,7 @@ impl Hub {
         self.host_applied_input(kernel, status.last_input_seq);
         let watches = self.watches_of(kernel);
         self.plan_with(permit, |notebook, now| {
+            notebook.uploads_reconnected(kernel, now);
             let mut plan = notebook.host_connected(kernel, status, negotiated, now);
             for watch in watches {
                 plan.effect(watch);
@@ -78,6 +79,12 @@ impl Hub {
     /// The store removed output to keep its disk budgets (spec §10.3): the documents say so.
     pub fn output_pruned(&mut self, pruned: &[console_store::Pruned], permit: Permit) {
         self.plan_with(permit, |notebook, _| notebook.output_pruned(pruned));
+    }
+
+    /// The store gave up CROP assets (`crate::storage::Done::AssetsLost`): the book ends their
+    /// uploads and the items that name them become error items.
+    pub fn assets_lost(&mut self, lost: &[console_domain::ids::AssetId], permit: Permit) {
+        self.plan_with(permit, |notebook, _| notebook.assets_lost(lost));
     }
 
     /// When the host task of `kernel` has to call [`Hub::host_tick`] next.

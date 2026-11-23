@@ -181,11 +181,11 @@ fn an_item_goes_to_its_run_or_to_an_output_cell_and_is_acknowledged() {
 /// assets of its own session, with their size and media type.
 #[test]
 fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
-    let quotas = AssetQuotas { per_session: 10, per_document: 1_000, total: 1_000 };
+    let quotas = AssetQuotas { per_session: 1_000, per_document: 200, total: 1_000 };
     let (mut notebook, document, kernel, run) =
         running(Tunables { asset_quotas: quotas, ..Tunables::default() });
     let (a, b, c) = (AssetId::new(), AssetId::new(), AssetId::new());
-    let plan = notebook.host_crop(kernel, 2, store(part(a, 6)), 10, at(21));
+    let plan = notebook.host_crop(kernel, 2, store(part(a, 90)), 10, at(21));
     assert!(
         plan.steps()
             .iter()
@@ -196,12 +196,12 @@ fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
             .iter()
             .any(|write| matches!(write, Write::InsertAsset(stored) if stored.id == a))
     );
-    let with_a = item(Some(run), vec![named(a, 6)]);
+    let with_a = item(Some(run), vec![named(a, 90)]);
     notebook.host_crop(kernel, 3, store(CropMessage::Item(with_a.clone())), 10, at(22));
     assert_eq!(notebook.document(document).unwrap().item(with_a.id).unwrap().state, ItemState::Ok);
 
-    // Six more bytes do not fit ten: the least recently used asset goes, its item stays.
-    let plan = notebook.host_crop(kernel, 4, store(part(b, 6)), 10, at(23));
+    // 90 more bytes do not fit 200 with the items content: the least recently used asset goes, its item stays.
+    let plan = notebook.host_crop(kernel, 4, store(part(b, 90)), 10, at(23));
     let written = writes(&plan);
     assert!(written.iter().any(|write| matches!(write, Write::DeleteAsset(gone) if *gone == a)));
     assert!(
@@ -209,11 +209,11 @@ fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
     );
     assert!(notebook.document(document).unwrap().item(with_a.id).is_some());
 
-    // Eleven bytes never fit: refused at once, and its item is an error item without assets.
-    let plan = notebook.host_crop(kernel, 5, store(part(c, 11)), 10, at(24));
+    // 201 bytes never fit: refused at once, and its item is an error item without assets.
+    let plan = notebook.host_crop(kernel, 5, store(part(c, 201)), 10, at(24));
     assert!(!writes(&plan).iter().any(|write| matches!(write, Write::InsertAsset(_))));
     assert!(!plan.steps().iter().any(|step| matches!(step, Step::AssetPart { .. })));
-    let with_c = item(Some(run), vec![named(c, 11)]);
+    let with_c = item(Some(run), vec![named(c, 201)]);
     notebook.host_crop(kernel, 6, store(CropMessage::Item(with_c.clone())), 10, at(25));
     let added = notebook.document(document).unwrap().item(with_c.id).unwrap().clone();
     assert!(
@@ -224,7 +224,7 @@ fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
     assert!(added.assets.is_empty());
 
     // Another size than uploaded, an asset never uploaded, an evicted one: error items.
-    let cases = [vec![named(b, 5)], vec![named(AssetId::new(), 6)], vec![named(a, 6)]];
+    let cases = [vec![named(b, 89)], vec![named(AssetId::new(), 90)], vec![named(a, 90)]];
     for (n, refs) in cases.into_iter().enumerate() {
         let bad = item(Some(run), refs);
         notebook.host_crop(kernel, 7 + n as u64, store(CropMessage::Item(bad.clone())), 10, at(26));
@@ -232,10 +232,10 @@ fn assets_fit_the_quotas_and_items_name_only_their_sessions_complete_assets() {
         assert!(matches!(added.state, ItemState::Error(_)) && added.assets.is_empty(), "{n}");
     }
     // An asset is named by one item only.
-    let with_b = item(Some(run), vec![named(b, 6)]);
+    let with_b = item(Some(run), vec![named(b, 90)]);
     notebook.host_crop(kernel, 10, store(CropMessage::Item(with_b.clone())), 10, at(27));
     assert_eq!(notebook.document(document).unwrap().item(with_b.id).unwrap().state, ItemState::Ok);
-    let twice = item(Some(run), vec![named(b, 6)]);
+    let twice = item(Some(run), vec![named(b, 90)]);
     notebook.host_crop(kernel, 11, store(CropMessage::Item(twice.clone())), 10, at(28));
     assert!(matches!(
         notebook.document(document).unwrap().item(twice.id).unwrap().state,
@@ -369,7 +369,8 @@ fn unfinished_uploads_count_against_the_quotas_and_are_bounded() {
         added.state
     );
 
-    // Within quotas of 1,000 bytes: ten uploads of 100 declared bytes.
+    // Within quotas of 1,000 bytes: unfinished uploads hold half of them, five of 100 declared
+    // bytes.
     let quotas = AssetQuotas { per_session: 1_000, per_document: 1_000, total: 1_000 };
     let (mut notebook, document, kernel, _) =
         running(Tunables { asset_quotas: quotas, ..Tunables::default() });
@@ -381,8 +382,8 @@ fn unfinished_uploads_count_against_the_quotas_and_are_bounded() {
             taken += 1;
         }
     }
-    assert_eq!(taken, 10);
-    assert_eq!(notebook.assets().totals(kernel, document), (1_000, 1_000, 1_000));
+    assert_eq!(taken, 5);
+    assert_eq!(notebook.assets().totals(kernel, document), (500, 500, 500));
 
     // A minute without a part gives them up, on the session's deadline: the room is free again.
     let idle = notebook.tunables().upload_idle;
@@ -391,7 +392,7 @@ fn unfinished_uploads_count_against_the_quotas_and_are_bounded() {
     let later = Now { wall: Timestamp(100), mono: due + Duration::from_secs(1) };
     let plan = notebook.tick(kernel, later);
     let dropped = plan.steps().iter().filter(|step| matches!(step, Step::AssetDrop(_))).count();
-    assert_eq!(dropped, 10);
+    assert_eq!(dropped, 5);
     assert_eq!(notebook.assets().uploads_of(kernel), 0);
     assert_eq!(notebook.assets().totals(kernel, document), (0, 0, 0));
     let fresh = AssetId::new();
@@ -446,8 +447,7 @@ fn an_upload_goes_on_after_a_restart_where_it_was_durable() {
         size: 12,
         received: 8,
     };
-    notebook.assets =
-        AssetBook::load(Vec::new(), vec![pending], Vec::new(), tokio::time::Instant::now());
+    notebook.assets = AssetBook::load(Vec::new(), vec![pending], Vec::new());
     assert_eq!(notebook.assets().totals(kernel, document), (12, 12, 12));
     let resent = |offset: u64| {
         CropMessage::AssetPart(CropAssetPart {
@@ -470,4 +470,256 @@ fn an_upload_goes_on_after_a_restart_where_it_was_durable() {
     let with = item(Some(run), vec![named(asset, 12)]);
     notebook.host_crop(kernel, 4, store(CropMessage::Item(with.clone())), 10, at(23));
     assert_eq!(notebook.document(document).unwrap().item(with.id).unwrap().state, ItemState::Ok);
+}
+
+/// A second kernel session of `notebook`, with its own document, its host connected.
+fn add_session(notebook: &mut Notebook) -> (DocumentId, KernelSessionId) {
+    let profile = *notebook.profiles.keys().next().expect("a profile");
+    let surface = Surface::new(SurfaceId::new(), "Shell".into(), DocumentId::new(), profile)
+        .expect("a valid surface");
+    let (id, document) = (surface.id, surface.document);
+    notebook.documents.insert(document, Document::new(document, id));
+    notebook.surfaces.insert(id, surface);
+    let size = TerminalSize::new(80, 24).expect("a valid size");
+    let (info, _) = notebook.start_kernel(id, size, None, at(1)).expect("started");
+    let status = HostStatus {
+        kernel_session: info.id,
+        launched: false,
+        next_seq: 1,
+        size,
+        run: None,
+        last_input_seq: 0,
+    };
+    notebook.host_connected(info.id, &status, console_protocol::host::V1_3, at(2));
+    (document, info.id)
+}
+
+fn deletions(plan: &Plan) -> Vec<AssetId> {
+    writes(plan)
+        .iter()
+        .filter_map(|write| match write {
+            Write::DeleteAsset(asset) => Some(*asset),
+            _ => None,
+        })
+        .collect()
+}
+
+fn started_part(plan: &Plan) -> bool {
+    plan.steps().iter().any(|step| matches!(step, Step::AssetPart { .. }))
+}
+
+/// Module `items` (the review's remaining attack): a producer that trickles a large upload
+/// pins at most half of its session's quota and of the total, for as long as it keeps sending,
+/// and evicts nothing of other sessions meanwhile or when it stops: room is made for an upload
+/// only when it completes. Uploads of other sessions are refused rather than evicted for it.
+#[test]
+fn a_trickling_upload_pins_a_bounded_room_and_evicts_nothing() {
+    let quotas = AssetQuotas { per_session: 1_000, per_document: 1_000, total: 1_000 };
+    let (mut notebook, victim_document, victim, _) =
+        running(Tunables { asset_quotas: quotas, ..Tunables::default() });
+    let mut stored = Vec::new();
+    for n in 0..6u64 {
+        let asset = AssetId::new();
+        let plan = notebook.host_crop(victim, 2 + n, store(part(asset, 100)), 10, at(21));
+        assert!(deletions(&plan).is_empty());
+        stored.push(asset);
+    }
+    assert_eq!(notebook.assets().totals(victim, victim_document), (600, 600, 600));
+    let (_, attacker) = add_session(&mut notebook);
+
+    // A declared 500 bytes (half of the quotas) trickles in, a part just inside the idle limit:
+    // reserved, and nothing of the victim's evicted, although 600 + 500 > 1,000.
+    let base = tokio::time::Instant::now();
+    let slow = |step: u32| Now {
+        wall: Timestamp(1_000 + u64::from(step)),
+        mono: base + Duration::from_secs(59 * u64::from(step)),
+    };
+    let big = AssetId::new();
+    let trickle = |offset: u64| {
+        CropMessage::AssetPart(CropAssetPart {
+            asset: big,
+            offset,
+            data: vec![9; 10],
+            size: 500,
+            media_type: "image/png".into(),
+        })
+    };
+    for step in 0..8u32 {
+        let plan = notebook.host_crop(
+            attacker,
+            2 + u64::from(step),
+            store(trickle(10 * u64::from(step))),
+            10,
+            slow(step),
+        );
+        assert!(deletions(&plan).is_empty(), "step {step}");
+        notebook.tick(attacker, slow(step));
+        assert_eq!(notebook.assets().uploads_of(attacker), 1, "still held at step {step}");
+    }
+    assert_eq!(notebook.assets().totals(victim, victim_document).0, 1_100, "reserved, not evicted");
+
+    // It holds no more than half: another upload of its session, or of any other, is refused.
+    let (more, other) = (AssetId::new(), AssetId::new());
+    let plan = notebook.host_crop(attacker, 20, store(part(more, 1)), 10, slow(8));
+    assert!(!started_part(&plan));
+    let plan = notebook.host_crop(victim, 20, store(part(other, 100)), 10, slow(8));
+    assert!(!started_part(&plan));
+    let named_other = item(None, vec![named(other, 100)]);
+    notebook.host_crop(victim, 21, store(CropMessage::Item(named_other.clone())), 10, slow(8));
+    let refused = notebook.document(victim_document).unwrap().item(named_other.id).unwrap();
+    assert!(
+        matches!(&refused.state, ItemState::Error(reason) if reason.contains("unfinished")),
+        "{:?}",
+        refused.state
+    );
+
+    // It stops: given up after the idle limit, the victim's assets all still there.
+    let idle = notebook.tunables().upload_idle;
+    let stopped =
+        Now { wall: Timestamp(2_000), mono: slow(7).mono + idle + Duration::from_secs(1) };
+    let plan = notebook.tick(attacker, stopped);
+    assert!(plan.steps().iter().any(|step| matches!(step, Step::AssetDrop(a) if *a == big)));
+    // (The 12 bytes are the content of the refused item.)
+    assert_eq!(notebook.assets().totals(victim, victim_document).0, 612);
+    assert_eq!(notebook.assets().uploads_of(attacker), 0);
+
+    // An upload that does complete makes its room then, the least recently used first.
+    let whole = AssetId::new();
+    let plan = notebook.host_crop(attacker, 30, store(part(whole, 500)), 10, stopped);
+    let mut gone = deletions(&plan);
+    gone.sort();
+    let mut oldest = vec![stored[0], stored[1]];
+    oldest.sort();
+    assert_eq!(gone, oldest, "112 bytes over: the two least recently used");
+}
+
+/// Module `items`, the store's give-ups (`crate::storage::Done::AssetsLost`): an upload the store
+/// lost while it arrived, an asset it lost before an item named it, and one an item names already
+/// all end in the book, and no OK item names an asset that is not there.
+#[test]
+fn an_asset_the_store_lost_ends_in_the_book_and_its_item_is_an_error_item() {
+    let (mut notebook, document, kernel, run) = running(Tunables::default());
+    let item_of = |notebook: &Notebook, item: ItemId| {
+        notebook.document(document).unwrap().item(item).unwrap().clone()
+    };
+
+    // Lost while it arrives: the upload is given up and the item that names it says why.
+    let arriving = AssetId::new();
+    let half = |offset: u64| {
+        CropMessage::AssetPart(CropAssetPart {
+            asset: arriving,
+            offset,
+            data: vec![1; 4],
+            size: 8,
+            media_type: "image/png".into(),
+        })
+    };
+    notebook.host_crop(kernel, 2, store(half(0)), 10, at(21));
+    let plan = notebook.assets_lost(&[arriving]);
+    assert!(
+        plan.steps()
+            .iter()
+            .any(|step| matches!(step, Step::AssetDrop(asset) if *asset == arriving))
+    );
+    assert_eq!(notebook.assets().uploads_of(kernel), 0);
+    let plan = notebook.host_crop(kernel, 3, store(half(4)), 10, at(22));
+    assert!(!started_part(&plan), "ignored");
+    let with = item(Some(run), vec![named(arriving, 8)]);
+    notebook.host_crop(kernel, 4, store(CropMessage::Item(with.clone())), 10, at(23));
+    let added = item_of(&notebook, with.id);
+    assert!(
+        matches!(&added.state, ItemState::Error(reason) if reason.contains("could not be stored")),
+        "{:?}",
+        added.state
+    );
+    assert!(added.assets.is_empty());
+
+    // Lost after it was complete, before any item named it.
+    let complete = AssetId::new();
+    notebook.host_crop(kernel, 5, store(part(complete, 6)), 10, at(24));
+    notebook.assets_lost(&[complete]);
+    let with = item(Some(run), vec![named(complete, 6)]);
+    notebook.host_crop(kernel, 6, store(CropMessage::Item(with.clone())), 10, at(25));
+    assert!(matches!(item_of(&notebook, with.id).state, ItemState::Error(_)));
+
+    // Lost after an item named it: the item becomes an ERROR item in place, keeping the start
+    // of its fallback text, and the daemon forgets the asset.
+    let named_already = AssetId::new();
+    notebook.host_crop(kernel, 7, store(part(named_already, 6)), 10, at(26));
+    let with = item(Some(run), vec![named(named_already, 6)]);
+    notebook.host_crop(kernel, 8, store(CropMessage::Item(with.clone())), 10, at(27));
+    assert_eq!(item_of(&notebook, with.id).state, ItemState::Ok);
+    let before = notebook.document(document).unwrap().seq();
+    let plan = notebook.assets_lost(&[named_already]);
+    let failed = item_of(&notebook, with.id);
+    assert!(matches!(failed.state, ItemState::Error(_)), "{:?}", failed.state);
+    assert!(failed.assets.is_empty());
+    assert_eq!((failed.payload_bytes, failed.fallback_preview.as_str()), (0, "the fallback"));
+    assert_eq!(notebook.document(document).unwrap().seq(), before + 1, "one delta");
+    let written = writes(&plan);
+    assert!(written.iter().any(|write| matches!(write, Write::Delta(_))));
+    assert!(written.iter().any(|write| matches!(write, Write::ItemContent { item, payload, fallback_text } if *item == with.id && payload.is_empty() && fallback_text == "the fallback")));
+    assert!(deletions(&plan).is_empty(), "the store removes the assets with the item");
+    // The same report again changes nothing.
+    assert!(writes(&notebook.assets_lost(&[named_already])).is_empty());
+}
+
+/// Module `items`: an item that is dropped (its run is not of its session) costs no asset: the
+/// assets that would have made room for its content go only once it is added.
+#[test]
+fn an_item_that_is_dropped_evicts_no_asset() {
+    let quotas = AssetQuotas { per_session: 1_000, per_document: 100, total: 1_000 };
+    let (mut notebook, document, kernel, run) =
+        running(Tunables { asset_quotas: quotas, ..Tunables::default() });
+    let asset = AssetId::new();
+    notebook.host_crop(kernel, 2, store(part(asset, 50)), 10, at(21));
+    let stray = CropItem { fallback_text: "f".repeat(62), ..item(Some(RunId::new()), Vec::new()) };
+    let plan = notebook.host_crop(kernel, 3, store(CropMessage::Item(stray.clone())), 10, at(22));
+    assert!(notebook.document(document).unwrap().item(stray.id).is_none(), "dropped");
+    assert!(deletions(&plan).is_empty());
+    assert_eq!(notebook.assets().totals(kernel, document).0, 50, "the asset is still there");
+    // The same content on a run of the session is added, and the asset goes.
+    let fits = CropItem { fallback_text: "f".repeat(62), ..item(Some(run), Vec::new()) };
+    let plan = notebook.host_crop(kernel, 4, store(CropMessage::Item(fits.clone())), 10, at(23));
+    assert_eq!(deletions(&plan), [asset]);
+}
+
+/// Module `items`, ADR-115 "survives daemon restarts": an upload the daemon went on with is
+/// idle from its host's connection, not from the daemon's start, so that a host that reconnects
+/// late does not lose it.
+#[test]
+fn a_resumed_upload_is_idle_from_its_hosts_connection() {
+    let (mut notebook, document, kernel, _) = running(Tunables::default());
+    let asset = AssetId::new();
+    let pending = PendingAsset {
+        id: asset,
+        kernel_session: kernel,
+        document,
+        media_type: "image/png".into(),
+        size: 12,
+        received: 8,
+    };
+    notebook.assets = AssetBook::load(Vec::new(), vec![pending], Vec::new());
+    let idle = notebook.tunables().upload_idle;
+    assert!(notebook.assets().idle_deadline(kernel, idle).is_none(), "no clock before the host");
+    let base = tokio::time::Instant::now();
+    let at_mono = |after: Duration| Now { wall: Timestamp(100), mono: base + after };
+    // A host that connects ten minutes after the daemon's start: nothing was given up meanwhile.
+    let late = at_mono(Duration::from_secs(600));
+    let plan = notebook.tick(kernel, late);
+    assert!(!plan.steps().iter().any(|step| matches!(step, Step::AssetDrop(_))));
+    assert_eq!(notebook.assets().uploads_of(kernel), 1);
+    // Another session's connection starts no clock for it.
+    let (_, other) = add_session(&mut notebook);
+    notebook.uploads_reconnected(other, late);
+    assert!(notebook.assets().idle_deadline(kernel, idle).is_none());
+    notebook.uploads_reconnected(kernel, late);
+    assert_eq!(notebook.assets().idle_deadline(kernel, idle), Some(late.mono + idle));
+    // From there it is given up like any upload that stops.
+    let before = at_mono(Duration::from_secs(600) + idle - Duration::from_secs(1));
+    let plan = notebook.tick(kernel, before);
+    assert!(!plan.steps().iter().any(|step| matches!(step, Step::AssetDrop(_))));
+    let after = at_mono(Duration::from_secs(600) + idle + Duration::from_secs(1));
+    let plan = notebook.tick(kernel, after);
+    assert!(plan.steps().iter().any(|step| matches!(step, Step::AssetDrop(a) if *a == asset)));
 }

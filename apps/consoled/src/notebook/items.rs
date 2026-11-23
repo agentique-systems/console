@@ -8,14 +8,24 @@
 //!   ([`Step::AssetPart`]); the store makes them durable, and records how far each upload is, in
 //!   the commit before the session host is told they are stored, so that an upload goes on after
 //!   a daemon restart from where it was durable (`console_store::PendingAsset`). A kernel session
-//!   has at most [`MAX_UPLOADS`] uploads unfinished at a time. An upload's whole declared size
-//!   counts against the quotas from its first part on: room is made then, as for a stored asset,
-//!   and an upload that does not fit even then, or that would be one too many, is refused (its
-//!   parts are ignored and the item that names it becomes an ERROR item). An upload that
-//!   receives no part for [`super::Tunables::upload_idle`] is given up, and so is one that a part
-//!   does not continue (another size or media type, out of order). A part that ends where the
-//!   upload already is (resent after a restart, before its acknowledgement) is skipped; a part of
-//!   an asset complete already, or of another session's, is ignored.
+//!   has at most [`MAX_UPLOADS`] uploads unfinished at a time, and holds at most half of its
+//!   quota, and the daemon half of the total quota ([`UNFINISHED_SHARE`]), in declared bytes of
+//!   them: an upload that trickles cannot pin more room than that. An upload's whole declared
+//!   size is *reserved* in the session, document and total quotas from its first part on. A
+//!   reservation takes room only from what is free and from other reservations' absence: it
+//!   evicts nothing. When the upload completes, the least recently used stored assets make room
+//!   for it, as for any stored asset (so that an upload that never completes costs no one else's
+//!   asset), and an upload that does not fit the reservable room, or that would be one too many,
+//!   is refused (its parts are ignored and the item that names it becomes an ERROR item). An
+//!   upload that receives no part for [`super::Tunables::upload_idle`] is given up, counted from
+//!   the start of the host's connection for one the daemon went on with after a restart
+//!   ([`Notebook::uploads_reconnected`]), and so is one that a part does not continue (another
+//!   size or media type, out of order). A part that ends where the upload already is (resent
+//!   after a restart, before its acknowledgement) is skipped; a part of an asset complete
+//!   already, or of another session's, is ignored. An upload the store gives up (a failed write
+//!   or flush, an asset it cannot record: `crate::storage::Done::AssetsLost`) ends in the book
+//!   too ([`Notebook::assets_lost`]): an item that names it is an ERROR item, and one that
+//!   already does becomes one, so that no OK item names an asset `fetch_asset` cannot find.
 //! * **Quotas** (client.md "Asset quotas"): at most 256 MB of assets per kernel session, 512 MB
 //!   per document, 1 GB in all, counting stored assets and unfinished uploads; an item's content
 //!   (payload and whole fallback text) counts against its document's and the total quota too. To
@@ -49,7 +59,7 @@ use std::time::Duration;
 use console_crop::message::{AssetInfo, ItemMessage};
 use console_domain::document::Document;
 use console_domain::ids::{AssetId, CellId, DocumentId, ItemId, KernelSessionId};
-use console_domain::item::{ItemState, fallback_preview, sanitize_error_reason};
+use console_domain::item::{ItemState, OutputItem, fallback_preview, sanitize_error_reason};
 use console_domain::limits::{
     MAX_ASSET_BYTES_PER_DOCUMENT, MAX_ASSET_BYTES_PER_SESSION, MAX_ASSET_BYTES_TOTAL,
 };
@@ -72,13 +82,23 @@ pub const MAX_UPLOADS: usize = 16;
 /// How long an upload may receive no part before it is given up *(tunable)*.
 pub const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 
+/// The part of a quota that unfinished uploads may hold: one over this (so one half) is
+/// refused *(tunable)*. A session's quota is not meant to be pinned by uploads that never end,
+/// and one image of the most an asset is (100 MB) fits half of a session's 256 MB.
+pub const UNFINISHED_SHARE: u64 = 2;
+
 /// Why an item is an ERROR item: an asset it names did not fit a quota.
 const OVER_QUOTA: &str = "an asset of the item is over its quota";
 /// Why an item is an ERROR item: an asset it names came while its session had as many uploads
 /// unfinished as it may.
 const TOO_MANY_UPLOADS: &str = "an asset of the item came while too many others were unfinished";
+/// Why an item is an ERROR item: an asset it names came while its session, or the daemon, held
+/// as many bytes of unfinished uploads as they may.
+const TOO_MUCH_UNFINISHED: &str = "an asset of the item came while too many bytes were unfinished";
 /// Why an item is an ERROR item: an asset it names stopped arriving.
 const STOPPED: &str = "an asset of the item stopped arriving";
+/// Why an item is an ERROR item: the store lost an asset it names.
+const STORE_LOST: &str = "an asset of the item could not be stored";
 /// Why an item is an ERROR item: its content did not fit its document's or the total quota.
 const ITEM_OVER_QUOTA: &str = "the item is over its document's quota";
 
@@ -149,8 +169,9 @@ struct Upload {
     size: u64,
     /// Bytes received so far.
     received: u64,
-    /// When its last part came.
-    last_part: Instant,
+    /// When its last part came, or its host's connection began; `None` for an upload the daemon
+    /// went on with after a restart, until its host connects ([`Notebook::uploads_reconnected`]).
+    last_part: Option<Instant>,
 }
 
 /// The content of an item: what it counts against its document's and the total quota.
@@ -172,14 +193,13 @@ pub struct AssetBook {
 
 impl AssetBook {
     /// The book of what the store holds: its assets, used in the order they were made; the
-    /// uploads it went on with, as if their last part came `now`; and the size of every item's
-    /// content.
+    /// uploads it went on with, whose idle time starts when their host connects; and the size of
+    /// every item's content.
     #[must_use]
     pub fn load(
         mut stored: Vec<StoredAsset>,
         uploads: Vec<PendingAsset>,
         contents: Vec<(ItemId, DocumentId, u64)>,
-        now: Instant,
     ) -> AssetBook {
         stored.sort_by_key(|asset| (asset.created_at, asset.id));
         let mut book = AssetBook::default();
@@ -207,7 +227,7 @@ impl AssetBook {
                     media_type: upload.media_type,
                     size: upload.size,
                     received: upload.received,
-                    last_part: now,
+                    last_part: None,
                 },
             );
         }
@@ -230,16 +250,18 @@ impl AssetBook {
         }
     }
 
-    /// Bytes that `scope`'s quota counts and no eviction frees: unfinished uploads (their
-    /// declared sizes) and, but for a session's quota, item contents.
-    fn fixed(&self, scope: Scope) -> u64 {
-        let uploads = self
-            .uploads
+    /// The declared sizes of the unfinished uploads `scope` holds: the room they reserve.
+    fn reserved(&self, scope: Scope) -> u64 {
+        self.uploads
             .values()
             .filter(|upload| scope.holds(upload.kernel_session, upload.document))
             .map(|upload| upload.size)
-            .fold(0, u64::saturating_add);
-        let contents = match scope {
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The size of the item contents `scope` holds (a session's quota counts none).
+    fn contents_of(&self, scope: Scope) -> u64 {
+        match scope {
             Scope::Session(_) => 0,
             Scope::Document(document) => self
                 .contents
@@ -250,19 +272,44 @@ impl AssetBook {
             Scope::Total => {
                 self.contents.values().map(|content| content.bytes).fold(0, u64::saturating_add)
             }
-        };
-        uploads.saturating_add(contents)
+        }
     }
 
-    /// Bytes that `scope`'s quota counts: stored assets, and what [`AssetBook::fixed`] counts.
-    fn used(&self, scope: Scope) -> u64 {
+    /// Bytes that `scope`'s quota counts and no eviction frees: reservations and, but for a
+    /// session's quota, item contents.
+    fn fixed(&self, scope: Scope) -> u64 {
+        self.reserved(scope).saturating_add(self.contents_of(scope))
+    }
+
+    /// Bytes `scope` holds that are stored: stored assets and item contents, not reservations.
+    /// Eviction brings this within the quota; [`AssetBook::fixed`] is what it cannot free.
+    fn stored(&self, scope: Scope) -> u64 {
         self.assets
             .values()
             .filter(|asset| {
                 asset.refused.is_none() && scope.holds(asset.kernel_session, asset.document)
             })
             .map(|asset| asset.size)
-            .fold(self.fixed(scope), u64::saturating_add)
+            .fold(self.contents_of(scope), u64::saturating_add)
+    }
+
+    /// Bytes that `scope`'s quota counts: what is stored and what is reserved.
+    fn used(&self, scope: Scope) -> u64 {
+        self.stored(scope).saturating_add(self.reserved(scope))
+    }
+
+    /// Whether a new upload of `size` bytes of `session` stays within what unfinished uploads
+    /// may hold ([`UNFINISHED_SHARE`]) in the session and in all.
+    fn unfinished_fits(&self, session: KernelSessionId, size: u64, quotas: AssetQuotas) -> bool {
+        let session_held = self
+            .uploads
+            .values()
+            .filter(|upload| upload.kernel_session == session)
+            .map(|upload| upload.size)
+            .fold(0, u64::saturating_add);
+        let all_held = self.uploads.values().map(|upload| upload.size).fold(0, u64::saturating_add);
+        session_held.saturating_add(size) <= quotas.per_session / UNFINISHED_SHARE
+            && all_held.saturating_add(size) <= quotas.total / UNFINISHED_SHARE
     }
 
     /// What the whole book, one kernel session, and one document count against their quotas
@@ -282,13 +329,14 @@ impl AssetBook {
         self.uploads.values().filter(|upload| upload.kernel_session == session).count()
     }
 
-    /// When the first upload of `session` that receives nothing more is given up.
+    /// When the first upload of `session` that receives nothing more is given up. An upload
+    /// the daemon went on with, whose host has not connected yet, has no deadline.
     #[must_use]
     pub fn idle_deadline(&self, session: KernelSessionId, idle: Duration) -> Option<Instant> {
         self.uploads
             .values()
             .filter(|upload| upload.kernel_session == session)
-            .map(|upload| upload.last_part + idle)
+            .filter_map(|upload| upload.last_part.map(|last| last + idle))
             .min()
     }
 }
@@ -380,6 +428,13 @@ impl Notebook {
         });
     }
 
+    /// Whether `need` more bytes may be reserved in each quota of `scopes`: what no eviction
+    /// frees (reservations, item contents) leaves them. Nothing is removed.
+    fn reservable(&mut self, scopes: &[(Scope, u64)], need: u64) -> bool {
+        self.forget_gone();
+        scopes.iter().all(|&(scope, quota)| self.assets.fixed(scope).saturating_add(need) <= quota)
+    }
+
     /// Makes room for `need` more bytes in each quota of `scopes` (module documentation),
     /// keeping the assets `keep` names. Returns whether there is room; when there is none even
     /// then, nothing is removed.
@@ -390,10 +445,34 @@ impl Notebook {
         keep: &[AssetId],
         plan: &mut Plan,
     ) -> bool {
-        self.forget_gone();
+        let Some(victims) = self.room_for(scopes, need, keep) else { return false };
+        self.evict(victims, plan);
+        true
+    }
+
+    /// Removes the stored assets `victims` (chosen by [`Notebook::room_for`]).
+    fn evict(&mut self, victims: Vec<AssetId>, plan: &mut Plan) {
+        for victim in victims {
+            self.assets.assets.remove(&victim);
+            plan.write(Write::DeleteAsset(victim));
+        }
+    }
+
+    /// The stored assets that make room for `need` more bytes in each quota of `scopes`: the
+    /// least recently used of each, those of marked runs' items last, never one of `keep` and
+    /// never a reservation; `None` when there is no room even then. Nothing is removed.
+    fn room_for(
+        &mut self,
+        scopes: &[(Scope, u64)],
+        need: u64,
+        keep: &[AssetId],
+    ) -> Option<Vec<AssetId>> {
+        if !self.reservable(scopes, need) {
+            return None;
+        }
         let mut chosen: HashSet<AssetId> = HashSet::new();
         for &(scope, quota) in scopes {
-            let mut used = self.assets.used(scope);
+            let mut used = self.assets.stored(scope);
             for victim in &chosen {
                 if let Some(held) = self.assets.assets.get(victim)
                     && scope.holds(held.kernel_session, held.document)
@@ -428,14 +507,10 @@ impl Notebook {
                 used = used.saturating_sub(size);
             }
             if used.saturating_add(need) > quota {
-                return false;
+                return None;
             }
         }
-        for victim in chosen {
-            self.assets.assets.remove(&victim);
-            plan.write(Write::DeleteAsset(victim));
-        }
-        true
+        Some(chosen.into_iter().collect())
     }
 
     /// Drops a complete or refused asset from the book, and a stored one from the store.
@@ -483,7 +558,9 @@ impl Notebook {
             .iter()
             .filter(|(_, upload)| {
                 session.is_none_or(|id| id == upload.kernel_session)
-                    && now.mono.saturating_duration_since(upload.last_part) >= idle
+                    && upload
+                        .last_part
+                        .is_some_and(|last| now.mono.saturating_duration_since(last) >= idle)
             })
             .map(|(asset, _)| *asset)
             .collect();
@@ -551,7 +628,7 @@ impl Notebook {
         });
         if let Some(upload) = self.assets.uploads.get_mut(&asset) {
             upload.received = upload.received.saturating_add(len);
-            upload.last_part = now.mono;
+            upload.last_part = Some(now.mono);
         }
         plan.step(Step::AssetPart { asset, offset, data, start });
         if completes {
@@ -571,16 +648,19 @@ impl Notebook {
     ) -> bool {
         self.expire_uploads(None, plan, now);
         self.limit_pending(id, plan);
+        let limits = self.tunables.asset_quotas;
         let refused = if self.assets.uploads_of(id) >= MAX_UPLOADS {
             Some(TOO_MANY_UPLOADS)
+        } else if !self.assets.unfinished_fits(id, part.size, limits) {
+            Some(TOO_MUCH_UNFINISHED)
         } else {
-            let limits = self.tunables.asset_quotas;
+            // Reserved only: what makes room for it is evicted when it completes.
             let scopes = [
                 (Scope::Session(id), limits.per_session),
                 (Scope::Document(document), limits.per_document),
                 (Scope::Total, limits.total),
             ];
-            (!self.make_room(&scopes, part.size, &[], plan)).then_some(OVER_QUOTA)
+            (!self.reservable(&scopes, part.size)).then_some(OVER_QUOTA)
         };
         let used = self.assets.tick();
         if let Some(reason) = refused {
@@ -607,7 +687,7 @@ impl Notebook {
                 media_type: part.media_type.clone(),
                 size: part.size,
                 received: 0,
-                last_part: now.mono,
+                last_part: Some(now.mono),
             },
         );
         true
@@ -630,52 +710,72 @@ impl Notebook {
         }
     }
 
-    /// The last part of `asset` arrived: it is recorded (its room was made when it started).
+    /// The last part of `asset` arrived: the least recently used stored assets make room for
+    /// it (it was reserved room when it started, so there is some), and it is recorded.
     fn asset_complete(&mut self, asset: AssetId, plan: &mut Plan, now: Now) {
         let Some(upload) = self.assets.uploads.remove(&asset) else { return };
+        let limits = self.tunables.asset_quotas;
+        let scopes = [
+            (Scope::Session(upload.kernel_session), limits.per_session),
+            (Scope::Document(upload.document), limits.per_document),
+            (Scope::Total, limits.total),
+        ];
+        // What it takes is counted as stored already: it makes room for itself.
         let used = self.assets.tick();
-        plan.write(Write::InsertAsset(StoredAsset {
-            id: asset,
-            kernel_session: upload.kernel_session,
-            document: upload.document,
-            item: None,
-            media_type: upload.media_type.clone(),
-            size: upload.size,
-            created_at: now.wall,
-        }));
         self.assets.assets.insert(
             asset,
             Asset {
                 kernel_session: upload.kernel_session,
                 document: upload.document,
-                media_type: upload.media_type,
+                media_type: upload.media_type.clone(),
                 size: upload.size,
                 refused: None,
                 item: None,
                 used,
             },
         );
+        if !self.make_room(&scopes, 0, &[asset], plan) {
+            // Not reachable while the reservations hold (module documentation): kept honest.
+            tracing::warn!("an asset that was reserved room found none; it was refused");
+            plan.step(Step::AssetDrop(asset));
+            if let Some(held) = self.assets.assets.get_mut(&asset) {
+                held.refused = Some(OVER_QUOTA);
+            }
+            return;
+        }
+        plan.write(Write::InsertAsset(StoredAsset {
+            id: asset,
+            kernel_session: upload.kernel_session,
+            document: upload.document,
+            item: None,
+            media_type: upload.media_type,
+            size: upload.size,
+            created_at: now.wall,
+        }));
     }
 
-    /// `item` as its document's and the total quota take its content (module documentation).
-    fn fit_content(&mut self, document: DocumentId, item: CropItem, plan: &mut Plan) -> CropItem {
+    /// `item` as its document's and the total quota take its content (module documentation),
+    /// with the stored assets that make room for it. They are removed only once the item is
+    /// added ([`Notebook::evict`]): an item that is dropped costs no asset.
+    fn fit_content(&mut self, document: DocumentId, item: CropItem) -> (CropItem, Vec<AssetId>) {
         let limits = self.tunables.asset_quotas;
         let scopes =
             [(Scope::Document(document), limits.per_document), (Scope::Total, limits.total)];
         let keep: Vec<AssetId> = item.assets.iter().map(|asset| asset.id).collect();
-        if self.make_room(&scopes, content_bytes(&item), &keep, plan) {
-            return item;
+        if let Some(victims) = self.room_for(&scopes, content_bytes(&item), &keep) {
+            return (item, victims);
         }
         tracing::info!(
             "an item over its document's quota keeps only the start of its fallback text"
         );
-        CropItem {
+        let error = CropItem {
             fallback_text: fallback_preview(&item.fallback_text).to_owned(),
             payload: String::new(),
             state: ItemState::Error(ITEM_OVER_QUOTA.into()),
             assets: Vec::new(),
             ..item
-        }
+        };
+        (error, Vec::new())
     }
 
     /// An item of kernel session `id` (module documentation).
@@ -729,7 +829,7 @@ impl Notebook {
             }
         };
         let item = checked_again(item);
-        let item = self.fit_content(document, item, plan);
+        let (item, victims) = self.fit_content(document, item);
         let target = match item.run {
             Some(run) => OutputSource::Run(run),
             None => {
@@ -765,6 +865,8 @@ impl Notebook {
             self.changes.deltas.push(Arc::new(delta.clone()));
             plan.write(Write::Delta(delta));
         }
+        // The item is in: the assets chosen to make room for its content go now.
+        self.evict(victims, plan);
         let now = self.assets.tick();
         for asset in &item.assets {
             if let Some(held) = self.assets.assets.get_mut(&asset.id) {
@@ -778,6 +880,72 @@ impl Notebook {
             payload: item.payload,
             fallback_text: item.fallback_text,
         });
+    }
+
+    /// The host of kernel session `id` connected: the uploads the daemon went on with after a
+    /// restart, which no part has reached yet, are idle from now on, not from the daemon's start
+    /// (a host that reconnects late does not lose them).
+    pub fn uploads_reconnected(&mut self, id: KernelSessionId, now: Now) {
+        for upload in self.assets.uploads.values_mut() {
+            if upload.kernel_session == id && upload.last_part.is_none() {
+                upload.last_part = Some(now.mono);
+            }
+        }
+    }
+
+    /// The store gave up `lost` (`crate::storage::Done::AssetsLost`): none of them can be
+    /// fetched. An upload still receiving ends here too, and an item that names the asset
+    /// afterwards is an ERROR item. An item that names one already becomes an ERROR item in
+    /// place (the same descriptor with an error state and no assets, its content reduced to
+    /// the start of its fallback text), so that no OK item names an asset that is not there.
+    pub fn assets_lost(&mut self, lost: &[AssetId]) -> Plan {
+        let mut plan = Plan::default();
+        for &asset in lost {
+            if self.assets.uploads.contains_key(&asset) {
+                tracing::warn!("the store lost an asset still arriving; it was given up");
+                self.drop_upload(asset, Some(STORE_LOST), &mut plan);
+                continue;
+            }
+            let Some(held) = self.assets.assets.get_mut(&asset) else { continue };
+            if held.refused.is_some() {
+                continue;
+            }
+            let (document, item) = (held.document, held.item);
+            tracing::warn!("the store lost an asset it had recorded complete");
+            match item {
+                None => held.refused = Some(STORE_LOST),
+                Some(item) => self.fail_item(document, item, &mut plan),
+            }
+        }
+        plan
+    }
+
+    /// Replaces `item` of `document` by an ERROR item that keeps the start of its fallback
+    /// text, and forgets the assets it named (they go with the item in the store).
+    fn fail_item(&mut self, document: DocumentId, item: ItemId, plan: &mut Plan) {
+        self.assets.assets.retain(|_, held| held.item != Some(item));
+        let Some(old) = self.documents.get(&document).and_then(|doc| doc.item(item)).cloned()
+        else {
+            return;
+        };
+        let preview = old.fallback_preview.clone();
+        let failed = OutputItem {
+            fallback_bytes: u64::try_from(preview.len()).unwrap_or(u64::MAX),
+            state: ItemState::Error(STORE_LOST.into()),
+            payload_bytes: 0,
+            assets: Vec::new(),
+            ..old
+        };
+        let replaced = self.change_document(plan, document, |doc| doc.replace_item(failed));
+        if let Err(error) = replaced {
+            tracing::warn!(%error, "an item whose asset was lost could not be made an error item");
+            return;
+        }
+        self.assets.contents.insert(
+            item,
+            Content { document, bytes: u64::try_from(preview.len()).unwrap_or(u64::MAX) },
+        );
+        plan.write(Write::ItemContent { item, payload: String::new(), fallback_text: preview });
     }
 
     /// Kernel session `id` ended: its assets no item names and its unfinished uploads go (the

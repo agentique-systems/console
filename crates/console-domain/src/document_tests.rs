@@ -902,6 +902,31 @@ fn items_attach_to_started_runs_and_output_cells_and_go_with_them() {
     assert!(d.item(table.id).is_none());
 }
 
+#[test]
+fn an_item_is_replaced_in_place_by_an_error_item() {
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (_, run) = started(&mut d, kernel, 1);
+    let table = item(OutputSource::Run(run), Some(run), kernel);
+    d.add_item(table.clone()).unwrap();
+    let mut replica = Document::from_snapshot(d.snapshot()).unwrap();
+    let error = OutputItem {
+        state: crate::item::ItemState::Error("an asset was lost".into()),
+        payload_bytes: 0,
+        ..table.clone()
+    };
+    let delta = d.replace_item(error.clone()).unwrap();
+    replica.apply(&delta).unwrap();
+    assert_eq!(replica, d);
+    assert_eq!(d.item(table.id), Some(&error));
+    assert_eq!(d.items_of(OutputSource::Run(run)).count(), 1);
+    // Only an item that is there, where it is.
+    let unknown = item(OutputSource::Run(run), Some(run), kernel);
+    assert_eq!(d.replace_item(unknown.clone()), Err(DocumentError::ItemNotFound(unknown.id)));
+    let moved = OutputItem { target: OutputSource::Cell(CellId::new()), ..table };
+    assert!(d.replace_item(moved).is_err());
+}
+
 /// Appends a command whose run ran as execution `n` and succeeded (one run at a time, spec
 /// §3.6); items still attach to it.
 fn ran(d: &mut Document, kernel: KernelSessionId, n: u64) -> RunId {
