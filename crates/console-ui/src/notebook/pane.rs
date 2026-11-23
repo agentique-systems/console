@@ -83,7 +83,6 @@ use console_domain::document::{CellKind, CommandCell, Document, NewCell, SystemN
 use console_domain::env::ExecEnv;
 use console_domain::history::HistoryQuery;
 use console_domain::ids::{CellId, DocumentId, ItemId, KernelSessionId, PaneId, RunId, SurfaceId};
-use console_domain::input::InputEvent;
 use console_domain::kernel::TerminalSize;
 use console_domain::limits::MAX_BATCH_CELLS;
 use console_domain::output::{LogicalLine, OutputSource};
