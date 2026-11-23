@@ -419,6 +419,7 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
     - resumed uploads get their idle time from the host's reconnection, not from load;
     - numbers in exponent form do not grow in the canonical table (`1e15`);
     - `read_json` memory is bounded for many small objects.
+  - **[added after M3-13 half 2]** Wire CROP inside WSL with `kernel::offer_wsl_crop(&mut spawn, &endpoint)` (it sets the spawn's token and serves the relay from the same endpoint; keep its guard with the endpoint), set `CONSOLE_CROP_ENDPOINT` (the hello's `crop_endpoint`) and `CONSOLE_CROP_TOKEN` in the kernel's environment, and ship a Linux `console` CLI build into the distribution for `console show`. M-08 through WSL is 24 MiB/s with the agent and 15–17 with the fallback (the `wsl.exe` pipe alone carries 164–265 MiB/s): profile the agent's and the host's per-frame work and state the WSL M-08 result against §1.5.
 
 - **M3-15.** Scenario K passes on the Windows and Linux desktops:
   - one surface shows in two windows, and input from both is serialized exactly once;
