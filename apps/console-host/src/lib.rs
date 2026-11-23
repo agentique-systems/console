@@ -66,6 +66,7 @@
 //! while the engine takes it, and closes the endpoint when the session ends.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use console_domain::ids::KernelSessionId;
@@ -87,8 +88,10 @@ pub mod kernel;
 pub mod output;
 mod profile;
 
+use console_protocol::host::{LinkAnswer, PathAnswer, Resolution};
 use kernel::{
     CHANNEL_LINES, ChannelEvent, Event, Kernel, SpawnContext, Spawned, StartResult, Starting,
+    WslCropServing,
 };
 use output::{Output, OutputSender};
 use profile::Counter;
@@ -476,33 +479,70 @@ struct Senders {
     output: OutputSender,
     events: mpsc::UnboundedSender<Event>,
     lines: mpsc::Sender<ChannelEvent>,
+    /// The answers to path and link questions, from the threads that ask a WSL2 kernel's agent.
+    answers: mpsc::UnboundedSender<PathReply>,
+}
+
+/// The answer to a path or link question (host 1.3) for the daemon connection `epoch`.
+enum PathReply {
+    Path(u64, PathAnswer),
+    Link(u64, LinkAnswer),
+}
+
+/// What [`act`] starts kernels with besides the action.
+struct Setting<'a> {
+    kernel_session: KernelSessionId,
+    integration_dir: Option<&'a Path>,
+    senders: &'a Senders,
+    /// The session's CROP endpoint, if it has one.
+    crop: Option<&'a Arc<crop::Endpoint>>,
+    /// The release channel of the session's daemon.
+    channel: &'a str,
+}
+
+/// The engine takes a kernel that runs: how a WSL2 kernel runs goes into its hello (host 1.3),
+/// and the serving of the CROP connections its agent relays is kept with the session's endpoint.
+fn adopt(
+    engine: &mut Engine<Screen>,
+    started: &mut Kernel,
+    crop_serving: &mut Option<WslCropServing>,
+) {
+    if let Some(wsl) = started.wsl_kernel() {
+        engine.wsl_kernel(wsl);
+    }
+    if let Some(serving) = started.take_crop_serving() {
+        *crop_serving = Some(serving);
+    }
 }
 
 /// Carries out the engine's actions. A kernel that starts on a thread of its own (WSL2) is held
 /// in `starting` until it has finished ([`Starting::finished`]); a terminate or kill meanwhile
-/// cancels the start, and a kernel it still delivers is killed at once.
+/// cancels the start, and a kernel it still delivers is killed at once. A path or link question
+/// for a WSL2 kernel is answered through its agent on a blocking thread, its answer handed back
+/// through `senders.answers`.
 fn act(
     engine: &mut Engine<Screen>,
     kernel: &mut Option<Kernel>,
     starting: &mut Option<Starting>,
-    kernel_session: KernelSessionId,
-    integration_dir: Option<&Path>,
-    senders: &Senders,
-    crop: Option<&crop::CropVariables>,
+    crop_serving: &mut Option<WslCropServing>,
+    setting: &Setting<'_>,
 ) {
+    let senders = setting.senders;
     while let Some(action) = engine.poll_action() {
         match action {
             Action::Spawn { launch, size } => {
                 let context = SpawnContext {
-                    kernel_session,
-                    integration_dir,
+                    kernel_session: setting.kernel_session,
+                    integration_dir: setting.integration_dir,
                     output: senders.output.clone(),
                     events: senders.events.clone(),
                     lines: senders.lines.clone(),
-                    crop,
+                    crop: setting.crop,
+                    channel: setting.channel,
                 };
                 match kernel::spawn(&launch, size, context) {
-                    Ok(Spawned::Ready(started, integration)) => {
+                    Ok(Spawned::Ready(mut started, integration)) => {
+                        adopt(engine, &mut started, crop_serving);
                         *kernel = Some(*started);
                         engine.spawned(now(), integration);
                     }
@@ -576,6 +616,38 @@ fn act(
                     kernel.kill();
                 }
             }
+            Action::Translate { epoch, query } => {
+                match kernel.as_ref().and_then(Kernel::translator) {
+                    Some(translator) => {
+                        let answers = senders.answers.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let answer = translator.translate(&query);
+                            let _ = answers.send(PathReply::Path(epoch, answer));
+                        });
+                    }
+                    None => {
+                        let req = query.req;
+                        let answer = PathAnswer { req, resolution: Resolution::Unavailable };
+                        engine.path_answered(epoch, answer);
+                    }
+                }
+            }
+            Action::Resolve { epoch, query } => {
+                match kernel.as_ref().and_then(Kernel::translator) {
+                    Some(translator) => {
+                        let answers = senders.answers.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let answer = translator.resolve(&query);
+                            let _ = answers.send(PathReply::Link(epoch, answer));
+                        });
+                    }
+                    None => {
+                        let answer =
+                            LinkAnswer { req: query.req, resolution: Resolution::Unavailable };
+                        engine.link_answered(epoch, answer);
+                    }
+                }
+            }
         }
     }
 }
@@ -603,17 +675,21 @@ pub async fn serve(
     // one the kernel gets no CROP variables.
     let (crop_tx, mut crop_rx) = mpsc::channel::<crop::Submission>(crop::QUEUED_SUBMISSIONS);
     let mut crop_endpoint = match crop::Endpoint::start(crop_tx) {
-        Ok(endpoint) => Some(endpoint),
+        Ok(endpoint) => Some(Arc::new(endpoint)),
         Err(error) => {
             tracing::warn!(%error, "the session has no CROP endpoint");
             None
         }
     };
-    let crop_variables = crop_endpoint.as_ref().map(|endpoint| endpoint.variables().clone());
+    // A WSL2 kernel's relayed CROP connections, served while the endpoint is (ADR-116 §7).
+    let mut crop_serving: Option<WslCropServing> = None;
     let (output_tx, output_rx) = output::output_queue();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
-    let senders = Senders { output: output_tx, events: event_tx, lines: lines_tx };
+    let (answers_tx, mut answers_rx) = mpsc::unbounded_channel::<PathReply>();
+    let senders =
+        Senders { output: output_tx, events: event_tx, lines: lines_tx, answers: answers_tx };
+    let channel = options.channel.to_string();
     let mut kernel: Option<Kernel> = None;
     let mut starting: Option<Starting> = None;
     let mut pending: Option<(Vec<u8>, usize)> = None;
@@ -653,27 +729,17 @@ pub async fn serve(
             }
         }
         work += timer.lap(Counter::FeedNs);
-        let crop_env = crop_variables.as_ref();
-        act(
-            &mut engine,
-            &mut kernel,
-            &mut starting,
+        let setting = Setting {
             kernel_session,
-            integration_dir.as_deref(),
-            &senders,
-            crop_env,
-        );
+            integration_dir: integration_dir.as_deref(),
+            senders: &senders,
+            crop: crop_endpoint.as_ref(),
+            channel: &channel,
+        };
+        act(&mut engine, &mut kernel, &mut starting, &mut crop_serving, &setting);
         engine.tick(origin.elapsed());
         // Timers may have produced actions (a fallback closes the channel).
-        act(
-            &mut engine,
-            &mut kernel,
-            &mut starting,
-            kernel_session,
-            integration_dir.as_deref(),
-            &senders,
-            crop_env,
-        );
+        act(&mut engine, &mut kernel, &mut starting, &mut crop_serving, &setting);
         work += timer.lap(Counter::ActNs);
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
@@ -691,8 +757,10 @@ pub async fn serve(
         if engine.is_done() || (stopping && (exited || (kernel.is_none() && starting.is_none()))) {
             break;
         }
-        // The end of the session invalidates its token (spec §9.1): the endpoint closes.
+        // The end of the session invalidates its token (spec §9.1): the endpoint closes, and
+        // with it the serving of a WSL2 agent's relayed connections.
         if crop_endpoint.is_some() && engine.kernel() == KernelPhase::Ended {
+            crop_serving = None;
             crop_endpoint = None;
         }
         let crop_takes = engine.crop_gate() != CropGate::Wait;
@@ -807,9 +875,19 @@ pub async fn serve(
                 match event {
                     Event::Written(credit) => engine.written(credit),
                     Event::Exited(exit) => {
-                        tracing::info!(?exit, "the kernel exited");
                         exited = true;
-                        engine.kernel_exited(exit, now());
+                        // A WSL2 kernel whose agent went away without an exit report is lost
+                        // (spec §6.8 "WSL VM shutdown"), not ended.
+                        match kernel.as_ref().and_then(Kernel::lost) {
+                            Some(reason) => {
+                                tracing::info!(?reason, "the kernel was lost");
+                                engine.kernel_lost(reason, now());
+                            }
+                            None => {
+                                tracing::info!(?exit, "the kernel exited");
+                                engine.kernel_exited(exit, now());
+                            }
+                        }
                         // Ends the output stream of an exited kernel (Windows: closes the
                         // pseudoconsole; POSIX: hangs up what is left of its process group).
                         if let Some(kernel) = kernel.as_ref() {
@@ -825,11 +903,19 @@ pub async fn serve(
                 woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
                 starting = None;
                 match result {
-                    Ok((started, integration)) => {
+                    Ok((mut started, integration)) => {
+                        adopt(&mut engine, &mut started, &mut crop_serving);
                         kernel = Some(started);
                         engine.spawned(now(), integration);
                     }
                     Err(reason) => engine.spawn_failed(reason, now()),
+                }
+            },
+            Some(reply) = answers_rx.recv() => {
+                woke(&mut timer, Counter::WakeOther, Counter::WaitOtherNs);
+                match reply {
+                    PathReply::Path(epoch, answer) => engine.path_answered(epoch, answer),
+                    PathReply::Link(epoch, answer) => engine.link_answered(epoch, answer),
                 }
             },
             Some(submission) = crop_rx.recv(), if crop_takes => {
@@ -873,7 +959,7 @@ pub async fn serve(
     }
     profile::log();
     tracing::info!(done = engine.is_done(), "session host exiting");
-    drop((crop_endpoint, candidate, incoming, listener, kernel, starting));
+    drop((crop_serving, crop_endpoint, candidate, incoming, listener, kernel, starting));
     if let Some(outgoing) = outgoing {
         outgoing.finish().await;
     }

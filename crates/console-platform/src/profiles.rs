@@ -2,9 +2,11 @@
 //!
 //! [`detect`] answers "which shells can this user start here, and which one opens by default"
 //! (spec §17 Scenario A, F-001). It reads files, the environment, and on Windows the registry.
-//! It **never starts a process** and never talks to a service: WSL distributions come from the
-//! per-user `Lxss` registry key (the fallback spec §6.8 names), because `wsl.exe` can block for
-//! as long as the WSL service does.
+//! The one process it starts is `wsl.exe --list --verbose` (spec §6.10 "Discovery"), on Windows
+//! only, only when the per-user `Lxss` registry key names registrations, and only for
+//! [`WSL_LIST_TIMEOUT`]: `wsl.exe` can block for as long as the WSL service does. When it fails,
+//! times out, or prints nothing usable, the distributions come from that `Lxss` key (the
+//! fallback spec §6.10 names; `wsl_list`).
 //!
 //! Every rule lives in [`detect_with`], a pure function over a [`SystemView`], so the Windows,
 //! Linux, and macOS rules are tested on every host (spec §11.1 rule 3). The real views are the
@@ -42,6 +44,13 @@ mod host_unix;
 mod host_win;
 mod unix_rules;
 mod win_rules;
+mod wsl_list;
+
+pub use wsl_list::{MAX_OUTPUT_BYTES as MAX_WSL_LIST_BYTES, WslListing};
+
+/// How long `wsl.exe --list --verbose` may take before detection ends it and reads the
+/// registry instead *(tunable)*.
+pub const WSL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(unix)]
 use host_unix as host;
@@ -166,9 +175,8 @@ pub enum RegValue {
     Other,
 }
 
-/// What detection may ask about the system. Every method is a cheap, read-only query: no
-/// implementation may start a process or wait on a service (spec §10.5; `wsl.exe` is never
-/// called).
+/// What detection may ask about the system. Every method but [`SystemView::wsl_list`] is a
+/// cheap, read-only query that starts no process and waits on no service (spec §10.5).
 ///
 /// Paths are strings in the syntax of the [`HostOs`] passed to [`detect_with`], so Windows
 /// rules can be exercised on a Unix host and the reverse.
@@ -195,6 +203,14 @@ pub trait SystemView {
     /// query on those can block for as long as a server or a device does. The Windows rules
     /// ask this before any other query about a path on that drive. Always false on Unix.
     fn is_local_drive(&self, letter: char) -> bool;
+    /// Runs `wsl.exe --list --verbose` from the Windows system directory (never a name looked
+    /// up on `PATH`), with no window and no input, for at most [`WSL_LIST_TIMEOUT`], reading at
+    /// most [`MAX_WSL_LIST_BYTES`] of its output (spec §6.10 "Discovery"). The Windows rules
+    /// ask it only when the per-user `Lxss` key names registrations. [`WslListing::NotRun`]
+    /// where there is no WSL (by default).
+    fn wsl_list(&self) -> WslListing {
+        WslListing::NotRun
+    }
 }
 
 /// The machine this process runs on, as a [`SystemView`]: the real filesystem, registry, and
@@ -280,13 +296,19 @@ impl SystemView for HostSystem {
     fn is_local_drive(&self, letter: char) -> bool {
         host::is_local_drive(letter)
     }
+
+    fn wsl_list(&self) -> WslListing {
+        host::wsl_list(WSL_LIST_TIMEOUT)
+    }
 }
 
 /// Detects profiles on this machine (spec §10.5, F-043).
 ///
-/// Never spawns a process and never blocks on a service: it reads files, the environment of
-/// this process, and on Windows the registry. It is cheap enough to call on first run and on
-/// demand. See the module documentation for when to pass an explicit environment instead.
+/// It reads files, the environment of this process, and on Windows the registry; on a Windows
+/// machine with registered WSL distributions it runs `wsl.exe --list --verbose` for at most
+/// [`WSL_LIST_TIMEOUT`] (module documentation). Call it off any thread that must stay
+/// responsive, on first run and on demand. See the module documentation for when to pass an
+/// explicit environment instead.
 #[must_use]
 pub fn detect() -> Detection {
     let started = Instant::now();

@@ -34,6 +34,7 @@ mod kernels;
 mod search;
 mod serving;
 mod workbench;
+mod wsl_paths;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

@@ -1352,7 +1352,7 @@ impl Notebook {
     fn event(&mut self, id: KernelSessionId, event: HostEvent, plan: &mut Plan, now: Now) {
         let Some(document) = self.document_of_kernel(id) else { return };
         match event {
-            HostEvent::KernelHello { level, cwd, .. } => {
+            HostEvent::KernelHello { level, cwd, wsl } => {
                 let Some(kernel) = self.kernel_mut(id) else { return };
                 let applied = match kernel.session.apply(KernelEvent::Hello(level)) {
                     Ok(applied) => applied,
@@ -1363,6 +1363,13 @@ impl Notebook {
                 };
                 if let Some(cwd) = cwd {
                     let _ = kernel.session.set_cwd(cwd);
+                }
+                // How a WSL2 kernel runs reaches clients with its state (spec §6.10: "the
+                // surface shows that it is in fallback mode").
+                if let Some(wsl) = wsl
+                    && let Err(error) = kernel.session.set_wsl(wsl)
+                {
+                    tracing::warn!(kernel_session = %id, %error, "WSL2 facts were refused");
                 }
                 if let Some(cell) = kernel.startup.take() {
                     self.seal(id, document, cell, plan);
@@ -1430,6 +1437,10 @@ impl Notebook {
             HostEvent::KernelExited { exit, at } => {
                 self.final_event(id, KernelEvent::Exited(exit), at, plan, now);
             }
+            // "Session ended — WSL stopped" with *Restart kernel* (spec §6.8, §18 Scenario P).
+            HostEvent::KernelLost { reason, at } => {
+                self.final_event(id, KernelEvent::Lost(reason), at, plan, now);
+            }
             HostEvent::SpawnFailed(reason) => {
                 self.final_event(id, KernelEvent::SpawnFailed(reason), now.wall, plan, now);
             }
@@ -1446,8 +1457,13 @@ impl Notebook {
         now: Now,
     ) {
         let Some(kernel) = self.kernel_mut(id) else { return };
+        // A lost session gets its "Session ended" notice (spec §10.4).
+        let lost = match event {
+            KernelEvent::Lost(reason) => Some(reason),
+            _ => None,
+        };
         match kernel.session.apply(event) {
-            Ok(Applied::Ended(termination)) => self.terminate(id, termination, at, None, plan, now),
+            Ok(Applied::Ended(termination)) => self.terminate(id, termination, at, lost, plan, now),
             Ok(Applied::Continued | Applied::FellBack { .. }) => {}
             Err(error) => tracing::warn!(kernel_session = %id, %error, "a final event was refused"),
         }

@@ -62,12 +62,15 @@ use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::KernelSessionId;
 use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, LaunchSpec, LostReason, TerminalSize,
+    WslFallbackReason, WslIdentity, WslKernel,
 };
 use console_kernel::{BootstrapRequest, ChannelNames, LineReader, MessageError};
 use console_platform::fs::{create_private_dir_all, write_atomic};
 use console_platform::procenv::{
     self, EnvBlock, LoginEnv, LoginEnvOptions, NameCase, SessionIdentity,
 };
+use console_protocol::client::ResolvedLink;
+use console_protocol::host::{LinkAnswer, LinkQuery, PathAnswer, PathQuery, Resolution};
 use console_pty::wsl::launch::{LaunchError, Timeouts, WslLauncher, start_agent};
 use console_pty::wsl::protocol::{
     Direction, EnvVars, Hello, Spawn, SpawnFailure, SpawnFile, Translation,
@@ -309,6 +312,8 @@ impl Clone for Term {
 /// What a WSL2 kernel adds.
 #[derive(Debug, Default)]
 struct WslInfo {
+    /// The distribution.
+    distro: String,
     /// Who the kernel runs as and that user's default shell, as the agent found them in
     /// `/etc/passwd` (untrusted, spec §12.1); `None` in fallback mode.
     identity: Option<(String, String)>,
@@ -318,6 +323,9 @@ struct WslInfo {
     note: Option<String>,
     /// The agent's stream ended without an exit report.
     lost: Arc<AtomicBool>,
+    /// The serving of the producer connections the agent relays to the session's CROP
+    /// endpoint, until the session host takes it to keep with the endpoint.
+    crop: Option<WslCropServing>,
 }
 
 /// A running kernel.
@@ -349,9 +357,12 @@ pub struct SpawnContext<'a> {
     pub events: mpsc::UnboundedSender<Event>,
     /// Kernel-channel lines, to the host's loop.
     pub lines: mpsc::Sender<ChannelEvent>,
-    /// The session's CROP endpoint and token for the kernel's environment (spec §9.1), if it
-    /// has one.
-    pub crop: Option<&'a crate::crop::CropVariables>,
+    /// The session's CROP endpoint (spec §9.1, ADR-115), if it has one: its name and token go
+    /// into a native kernel's environment; a WSL2 kernel's agent relays to it
+    /// ([`offer_wsl_crop`]).
+    pub crop: Option<&'a Arc<crate::crop::Endpoint>>,
+    /// The release channel of the session's daemon, for `CONSOLE_CHANNEL` (spec §6.8).
+    pub channel: &'a str,
 }
 
 /// How WSL2 kernels are started: `wsl.exe`, the agent this host ships, the bounds of each step.
@@ -438,12 +449,14 @@ fn with_console_variables(
     login: EnvBlock,
     launch: &LaunchSpec,
     kernel_session: KernelSessionId,
+    channel: &str,
     crop: Option<&crate::crop::CropVariables>,
 ) -> Result<Vec<(OsString, OsString)>, FailureReason> {
     let kernel_session_id = kernel_session.to_string();
     let identity = SessionIdentity {
         kernel_session_id: &kernel_session_id,
         console_version: env!("CARGO_PKG_VERSION"),
+        channel,
     };
     let mut block =
         procenv::session_environment(login, &identity, &launch.env_overrides).map_err(|error| {
@@ -468,9 +481,10 @@ fn with_console_variables(
 fn environment(
     launch: &LaunchSpec,
     kernel_session: KernelSessionId,
+    channel: &str,
     crop: Option<&crate::crop::CropVariables>,
 ) -> Result<Vec<(OsString, OsString)>, FailureReason> {
-    with_console_variables(login_environment(), launch, kernel_session, crop)
+    with_console_variables(login_environment(), launch, kernel_session, channel, crop)
 }
 
 /// The program as an absolute path. Resolving a program name is profile detection's job (spec
@@ -646,7 +660,8 @@ fn spawn_native(
         Some(EnvPath::Wsl { .. }) => return Err(FailureReason::EnvironmentUnavailable),
     };
     let program = program(launch)?;
-    let env = environment(launch, context.kernel_session, context.crop)?;
+    let crop = context.crop.map(|endpoint| endpoint.variables());
+    let env = environment(launch, context.kernel_session, context.channel, crop)?;
     let prepared = if launch.level == KernelLevel::Raw {
         None
     } else {
@@ -824,7 +839,11 @@ pub fn start_wsl(
     let (reply, result) = oneshot::channel();
     let starting = Starting { cancel: cancel.clone(), result, resized: None };
     let launch = launch.clone();
-    let SpawnContext { kernel_session, output, events, lines, .. } = context;
+    let SpawnContext { kernel_session, output, events, lines, crop, channel, .. } = context;
+    // The thread holds the endpoint only while it starts the kernel, so the endpoint still
+    // closes when the session ends.
+    let crop = crop.cloned();
+    let channel = channel.to_owned();
     let started = std::thread::Builder::new().name("wsl-start".into()).spawn(move || {
         let context = SpawnContext {
             kernel_session,
@@ -832,7 +851,8 @@ pub fn start_wsl(
             output,
             events,
             lines,
-            crop: None,
+            crop: crop.as_ref(),
+            channel: &channel,
         };
         let result = spawn_wsl_cancellable(&launch, size, context, &setup, &cancel);
         // Nobody takes the kernel any more (the session host dropped the start): it is killed,
@@ -887,6 +907,134 @@ fn spawn_wsl_cancellable(
     }
 }
 
+/// Why a WSL2 kernel runs in fallback mode, as the surface is told (spec §6.10).
+fn fallback_reason(reason: FallbackReason) -> WslFallbackReason {
+    match reason {
+        FallbackReason::NotShipped => WslFallbackReason::NotShipped,
+        FallbackReason::ArchUnsupported => WslFallbackReason::ArchUnsupported,
+        FallbackReason::RootUser => WslFallbackReason::RootUser,
+        FallbackReason::CheckFailed => WslFallbackReason::CheckFailed,
+        FallbackReason::InstallFailed => WslFallbackReason::InstallFailed,
+        FallbackReason::InstallDirNotPrivate => WslFallbackReason::InstallDirNotPrivate,
+        FallbackReason::AgentFileNotPrivate => WslFallbackReason::AgentFileNotPrivate,
+        FallbackReason::ChecksumMismatch => WslFallbackReason::ChecksumMismatch,
+        FallbackReason::LaunchFailed => WslFallbackReason::LaunchFailed,
+    }
+}
+
+/// Answers the daemon's path and link questions for a WSL2 kernel through its agent (host 1.3
+/// `translate_path`, `resolve_link`; spec §13.4: translation runs inside the distribution, with
+/// `wslpath` rules). Each answer may take up to [`WSL_TRANSLATE_TIMEOUT`]: call it off the
+/// host's loop.
+#[derive(Debug, Clone)]
+pub struct Translator {
+    pty: Arc<WslPty>,
+    distro: String,
+}
+
+impl Translator {
+    /// The path of `query` in the environment it asks for: a Windows path in the kernel's
+    /// distribution, or a path of the distribution on Windows. UNAVAILABLE for another
+    /// distribution or when the agent did not answer; NONE when `wslpath` found no form.
+    #[must_use]
+    pub fn translate(&self, query: &PathQuery) -> PathAnswer {
+        let found = match (&query.path, &query.to) {
+            (EnvPath::Host(path), ExecEnv::Wsl { distro }) if self.ours(distro) => {
+                match path.to_str() {
+                    Some(path) => match self.ask(Direction::ToLinux, path) {
+                        Resolution::Found(found) => Resolution::Found(EnvPath::Wsl {
+                            distro: self.distro.clone(),
+                            path: found,
+                        }),
+                        Resolution::None => Resolution::None,
+                        Resolution::Unavailable => Resolution::Unavailable,
+                    },
+                    None => Resolution::None,
+                }
+            }
+            (EnvPath::Wsl { distro, path }, ExecEnv::Host) if self.ours(distro) => {
+                match self.ask(Direction::ToWindows, path) {
+                    Resolution::Found(found) => {
+                        Resolution::Found(EnvPath::Host(PathBuf::from(wsl_localhost(&found))))
+                    }
+                    Resolution::None => Resolution::None,
+                    Resolution::Unavailable => Resolution::Unavailable,
+                }
+            }
+            _ => Resolution::Unavailable,
+        };
+        // What the distribution answered is untrusted: only an absolute, valid path goes out.
+        let resolution = match found {
+            Resolution::Found(path) if path.validate().is_ok() && path.check_absolute().is_ok() => {
+                Resolution::Found(path)
+            }
+            Resolution::Found(_) | Resolution::None => Resolution::None,
+            Resolution::Unavailable => Resolution::Unavailable,
+        };
+        PathAnswer { req: query.req, resolution }
+    }
+
+    /// The file a `file:` URI printed in the kernel names (spec §13.4: "OSC 7 and OSC 8
+    /// `file://` URIs from WSL2 kernels are resolved inside that distribution"): its path in
+    /// the distribution, read by the URI rules of a WSL2 session (`console_wsl::uri`), and its
+    /// Windows form from `wslpath` (`\\wsl.localhost\<distro>\…`, or a drive path for a file
+    /// under the automount root). NONE when the URI names no file there or the answer is not a
+    /// local file of this machine.
+    #[must_use]
+    pub fn resolve(&self, query: &LinkQuery) -> LinkAnswer {
+        let env = ExecEnv::Wsl { distro: self.distro.clone() };
+        let resolution = match console_wsl::uri::resolve_file_uri(&query.uri, &env, None) {
+            Ok(EnvPath::Wsl { distro, path: inside }) => {
+                match self.ask(Direction::ToWindows, &inside) {
+                    Resolution::Found(windows) => {
+                        let link = ResolvedLink {
+                            path: EnvPath::Wsl { distro, path: inside },
+                            host_path: EnvPath::Host(PathBuf::from(wsl_localhost(&windows))),
+                        };
+                        if link.check_for(&env).is_ok() {
+                            Resolution::Found(link)
+                        } else {
+                            Resolution::None
+                        }
+                    }
+                    Resolution::None => Resolution::None,
+                    Resolution::Unavailable => Resolution::Unavailable,
+                }
+            }
+            Ok(EnvPath::Host(_)) | Err(_) => Resolution::None,
+        };
+        LinkAnswer { req: query.req, resolution }
+    }
+
+    fn ours(&self, distro: &str) -> bool {
+        distro.eq_ignore_ascii_case(&self.distro)
+    }
+
+    /// `wslpath` inside the distribution, through the agent: the path as UTF-8 text.
+    fn ask(&self, to: Direction, path: &str) -> Resolution<String> {
+        match self.pty.translate(to, path.as_bytes(), WSL_TRANSLATE_TIMEOUT) {
+            Ok(Translation::Path(found)) => match String::from_utf8(found) {
+                Ok(found) if !found.is_empty() => Resolution::Found(found),
+                _ => Resolution::None,
+            },
+            Ok(Translation::None) => Resolution::None,
+            Ok(Translation::Failed) | Err(_) => Resolution::Unavailable,
+        }
+    }
+}
+
+/// A distribution's Windows path in the form spec §13.4 names: `\\wsl.localhost\<distro>\…`
+/// where `wslpath` of an older WSL gives `\\wsl$\<distro>\…`; any other path unchanged.
+fn wsl_localhost(path: &str) -> String {
+    const OLD: &str = r"\\wsl$\";
+    match path.get(..OLD.len()) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(OLD) => {
+            format!(r"\\wsl.localhost\{}", &path[OLD.len()..])
+        }
+        _ => path.to_owned(),
+    }
+}
+
 /// The agent binary at `path`, for this machine's architecture.
 fn agent_binary(path: &Path) -> Result<AgentBinary, FallbackReason> {
     let arch = AgentArch::of_this_machine().ok_or(FallbackReason::NotShipped)?;
@@ -904,12 +1052,15 @@ fn text(bytes: &[u8]) -> Option<String> {
 
 /// The environment of a WSL2 kernel (spec §6.7 "WSL2: the distribution's own login environment,
 /// plus only Console's variables"): the agent's environment as the distribution gave it,
-/// Console's variables, then the launch spec's overrides. A variable that is not text passes
-/// through unless Console sets its name.
+/// Console's variables (with `crop`, the agent's CROP socket inside the distribution and the
+/// session's token, spec §9.1), then the launch spec's overrides. A variable that is not text
+/// passes through unless Console sets its name.
 fn wsl_environment(
     base: &[(Vec<u8>, Vec<u8>)],
     launch: &LaunchSpec,
     kernel_session: KernelSessionId,
+    channel: &str,
+    crop: Option<&crate::crop::CropVariables>,
 ) -> Result<EnvVars, FailureReason> {
     let mut block = EnvBlock::new(NameCase::Sensitive);
     let mut raw = Vec::new();
@@ -919,9 +1070,7 @@ fn wsl_environment(
             _ => raw.push((name.clone(), value.clone())),
         }
     }
-    // No CROP variables yet: the agent's relayed endpoint inside the distribution comes with
-    // WSL in the product (the spawn's `crop_token` stays `None` until then).
-    let env = with_console_variables(block, launch, kernel_session, None)?;
+    let env = with_console_variables(block, launch, kernel_session, channel, crop)?;
     let mut env: Vec<(Vec<u8>, Vec<u8>)> = env
         .into_iter()
         .filter_map(|(name, value)| {
@@ -1067,7 +1216,19 @@ fn agent_kernel(
         launch.program.clone()
     };
     let cwd = wsl_cwd(&agent, launch, distro);
-    let env = wsl_environment(&hello.env, launch, context.kernel_session)?;
+    // The session's CROP endpoint, which the agent relays from its socket inside the
+    // distribution (spec §9.1, ADR-115 item 5): only when the agent has a socket.
+    let socket = hello.crop_endpoint.as_deref().and_then(text);
+    let endpoint = context.crop.filter(|_| socket.is_some());
+    let relayed =
+        endpoint.zip(socket).map(|(endpoint, socket)| endpoint.variables().relayed_at(socket));
+    let env = wsl_environment(
+        &hello.env,
+        launch,
+        context.kernel_session,
+        context.channel,
+        relayed.as_ref(),
+    )?;
     let mut spawn = Spawn {
         program: program.clone().into_bytes(),
         args: launch.args.iter().map(|arg| arg.clone().into_bytes()).collect(),
@@ -1091,20 +1252,32 @@ fn agent_kernel(
         spawn.channel = plan.channel;
         integration = Some(plan.integration);
     }
+    // The token the agent checks and the endpoint its connections are served by are one.
+    let offer = endpoint.map(|endpoint| offer_wsl_crop(&mut spawn, endpoint));
     let session = agent.spawn(spawn, WSL_SPAWN_TIMEOUT).map_err(|error| {
         tracing::warn!(%error, "the agent could not start the kernel");
         wsl_failure(&error)
     })?;
-    // The host's CROP endpoint (ADR-115) is not there yet: no token was given, so there is no
-    // relay, and a producer connection from the agent ends the session (A-1).
-    let console_pty::wsl::WslSession { pty, reader, writer, channel, .. } = session;
+    let console_pty::wsl::WslSession { pty, reader, writer, channel, crop } = session;
+    // Without a token there is no relay, and a producer connection from the agent ends the
+    // session (A-1). A relay that cannot be served is dropped: it refuses further connections.
+    let crop = match (offer, crop) {
+        (Some(offer), Some(relay)) => match offer.serve(relay) {
+            Ok(serving) => Some(serving),
+            Err(error) => {
+                tracing::warn!(%error, "the agent's CROP connections cannot be served");
+                None
+            }
+        },
+        _ => None,
+    };
     let ends = channel.map(|(to_shell, from_shell)| {
         (Box::new(to_shell) as ChannelOut, Box::new(from_shell) as ChannelIn)
     });
     let note =
         hello.directory_note.as_deref().map(|note| String::from_utf8_lossy(note).into_owned());
     let lost = Arc::new(AtomicBool::new(false));
-    let wsl = WslInfo { identity, fallback: None, note, lost };
+    let wsl = WslInfo { distro: distro.to_owned(), identity, fallback: None, note, lost, crop };
     let threads = Threads { reader, writer, ends, rebind: false, degraded: false, wsl: Some(wsl) };
     let kernel = start_threads(Term::Wsl(Arc::new(pty)), threads, context)?;
     tracing::info!(pid = kernel.pid(), distro, ?integration, "WSL2 kernel started by its agent");
@@ -1425,14 +1598,17 @@ fn fallback_kernel(
         block.set(name.clone(), value.clone());
     }
     // No CROP in the fallback: a Windows endpoint cannot be reached from inside the
-    // distribution.
-    let mut env = with_console_variables(block, launch, context.kernel_session, None)?;
+    // distribution (`console show` there says so: it finds the kernel session's variable and
+    // no endpoint).
+    let mut env =
+        with_console_variables(block, launch, context.kernel_session, context.channel, None)?;
     let mut forwarded = vec![
         "TERM",
         "COLORTERM",
         "TERM_PROGRAM",
         "TERM_PROGRAM_VERSION",
         procenv::KERNEL_SESSION_VARIABLE,
+        procenv::CHANNEL_VARIABLE,
     ];
     forwarded.extend(launch.env_overrides.iter().map(|(name, _)| name.as_str()));
     forward_to_wsl(&mut env, &forwarded);
@@ -1443,7 +1619,8 @@ fn fallback_kernel(
         env,
         size: PtySize::new(size.cols(), size.rows()),
     };
-    let wsl = WslInfo { fallback: Some(reason), ..WslInfo::default() };
+    let wsl =
+        WslInfo { distro: target.distro.to_owned(), fallback: Some(reason), ..WslInfo::default() };
     let kernel = start_native(spec, Vec::new(), None, context, Some(wsl))?;
     tracing::info!(pid = kernel.pid(), "WSL2 kernel started in fallback mode");
     Ok((kernel, None))
@@ -1674,6 +1851,32 @@ impl Kernel {
     pub fn wsl_identity(&self) -> Option<(&str, &str)> {
         let (user, shell) = self.wsl.as_ref()?.identity.as_ref()?;
         Some((user, shell))
+    }
+
+    /// How a WSL2 kernel runs, as its `kernel_hello` reports it (host 1.3; spec §6.10): through
+    /// its agent as a user, or in fallback mode and why. `None` for a kernel on the host.
+    #[must_use]
+    pub fn wsl_kernel(&self) -> Option<WslKernel> {
+        let wsl = self.wsl.as_ref()?;
+        let identity = wsl
+            .identity
+            .as_ref()
+            .map(|(user, shell)| WslIdentity { user: user.clone(), shell: shell.clone() });
+        Some(WslKernel { identity, fallback: wsl.fallback.map(fallback_reason) })
+    }
+
+    /// The serving of the CROP connections a WSL2 kernel's agent relays (ADR-116 §7), for the
+    /// session host to keep with the session's endpoint and drop with it when the session ends.
+    pub fn take_crop_serving(&mut self) -> Option<WslCropServing> {
+        self.wsl.as_mut()?.crop.take()
+    }
+
+    /// What answers the daemon's path and link questions for a WSL2 kernel that runs through
+    /// its agent (host 1.3, spec §13.4); `None` for every other kernel.
+    #[must_use]
+    pub fn translator(&self) -> Option<Translator> {
+        let (Term::Wsl(pty), Some(wsl)) = (&self.term, self.wsl.as_ref()) else { return None };
+        Some(Translator { pty: Arc::clone(pty), distro: wsl.distro.clone() })
     }
 
     /// `Some(WslStopped)` once a WSL2 kernel's agent went away without an exit report (spec

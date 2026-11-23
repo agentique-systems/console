@@ -26,6 +26,8 @@ console-protocol.workspace = true
 console-pty.workspace = true
 console-session.workspace = true
 console-terminal.workspace = true
+# A `file:` URI printed by a WSL2 kernel, read by the rules of its distribution (spec §13.4).
+console-wsl.workspace = true
 # The CROP endpoint's name and token (spec §9.1, ADR-115).
 getrandom.workspace = true
 subtle.workspace = true

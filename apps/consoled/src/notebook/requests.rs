@@ -775,8 +775,9 @@ impl Notebook {
     }
 
     /// `translate_path` (spec §13.4): host to host is the path itself. To or from a WSL2
-    /// distribution the daemon would ask a live kernel session of it (host protocol 1.3), which
-    /// it does not serve yet: no kernel session can translate (`NOT_FOUND`).
+    /// distribution the hub asks a live kernel session of it through its host (host protocol
+    /// 1.3; `crate::hub` module `wsl_paths`) and this is never reached; without a hub, no
+    /// kernel session can translate (`NOT_FOUND`).
     fn translate_path(&self, translate: &pb::TranslatePath) -> Served {
         let (path, to) = translate_path_query(translate).map_err(malformed)?;
         match (&path, &to) {
@@ -795,8 +796,9 @@ impl Notebook {
     /// session of this machine names, resolved by its text (`console_wsl::uri`): its host empty
     /// or `localhost`, percent-decoded, a drive path on Windows. The answer is checked to be a
     /// local file of this machine before it is sent (`ResolvedLink::check_for`): never a network
-    /// or device path. A WSL2 session's link is resolved inside the distribution (host protocol
-    /// 1.3), which this daemon does not serve yet (`UNSUPPORTED`).
+    /// or device path. A WSL2 session's link is resolved inside the distribution through its
+    /// host (host protocol 1.3; `crate::hub` module `wsl_paths`), so it is never resolved here
+    /// (`UNSUPPORTED`).
     fn resolve_link(&self, resolve: &pb::ResolveLink) -> Served {
         let (kernel, uri) = resolve_link_query(resolve).map_err(malformed)?;
         let env = match self.kernels.get(&kernel) {

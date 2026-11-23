@@ -926,10 +926,11 @@ fn the_first_run_creates_a_workspace_and_starts_the_default_profile() {
     assert!(notebook.needs_first_run());
     let plan = notebook.first_run(&detection, at(1));
     assert!(!notebook.needs_first_run());
-    assert_eq!(notebook.profiles().count(), 2, "WSL profiles wait for their own support");
+    assert_eq!(notebook.profiles().count(), 3, "a WSL2 distribution is a profile (spec §6.10)");
     let levels: Vec<_> = notebook.profiles().map(|p| (p.name.clone(), p.launch.level)).collect();
     assert!(levels.contains(&("host:pwsh".into(), KernelLevel::Full)));
     assert!(levels.contains(&("host:sh".into(), KernelLevel::Raw)));
+    assert!(levels.contains(&("wsl:Ubuntu".into(), KernelLevel::Full)), "{levels:?}");
     let workspace = notebook.workspaces().next().unwrap().clone();
     let views = notebook.views_of(workspace.id);
     assert_eq!(views.len(), 1);

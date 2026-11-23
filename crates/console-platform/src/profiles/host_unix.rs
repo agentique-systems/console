@@ -50,6 +50,11 @@ pub(super) fn is_local_drive(_letter: char) -> bool {
     false
 }
 
+/// WSL distributions are a Windows host's.
+pub(super) fn wsl_list(_timeout: std::time::Duration) -> super::WslListing {
+    super::WslListing::NotRun
+}
+
 /// The shell field of the current user's passwd entry, through `getpwuid_r`, so that directory
 /// services (NSS on Linux, Open Directory on macOS) are consulted and not only the
 /// `/etc/passwd` file.

@@ -78,11 +78,9 @@
 //! The channel's end is not the shell's exit (K-0): a kernel whose channel ended takes no
 //! further runs, and the run in progress goes on until its end marker or the kernel's exit.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use console_domain::completion::{CompletionItem, CompletionSource, Completions, KernelCompletion};
-use console_domain::env::EnvPath;
 use console_domain::ids::RunId;
 use console_domain::input::InputEvent;
 use console_domain::kernel::KernelLevel;
@@ -284,13 +282,6 @@ enum Readiness {
     Rebind(u32),
     NoPid,
     Ready(String),
-}
-
-/// A directory the kernel reported (its own path syntax on this host), if it is valid;
-/// otherwise unknown (host.md "Program-controlled text").
-fn kernel_path(text: &str) -> Option<EnvPath> {
-    let path = EnvPath::Host(PathBuf::from(text));
-    path.validate().ok().map(|()| path)
 }
 
 /// The kernel's K-0 answer to `question` as the daemon gets it (host.md "Completion"): every
@@ -612,7 +603,8 @@ impl<S: VtScreen> Engine<S> {
             "the kernel's integration did not start; the session runs at Raw level"
         );
         let cwd = self.cwd.clone();
-        self.push_event(&HostEvent::KernelHello { level: KernelLevel::Raw, cwd, wsl: None });
+        let wsl = self.wsl.clone();
+        self.push_event(&HostEvent::KernelHello { level: KernelLevel::Raw, cwd, wsl });
         self.start_fallback_run(run);
     }
 
@@ -622,10 +614,11 @@ impl<S: VtScreen> Engine<S> {
         if let Mode::Full(full) = &mut self.mode {
             full.idle = Some(since);
         }
-        self.cwd = kernel_path(cwd);
+        self.cwd = self.kernel_path(cwd);
         let cwd = self.cwd.clone();
         tracing::info!("the kernel is ready at Full level");
-        self.push_event(&HostEvent::KernelHello { level: KernelLevel::Full, cwd, wsl: None });
+        let wsl = self.wsl.clone();
+        self.push_event(&HostEvent::KernelHello { level: KernelLevel::Full, cwd, wsl });
     }
 
     /// Sends the throw-away completion of [`WARM_UP`] once it is due ([`WARM_UP_IDLE`]).
@@ -838,7 +831,7 @@ impl<S: VtScreen> Engine<S> {
                     self.check_ready();
                     return;
                 }
-                self.cwd = kernel_path(&cwd);
+                self.cwd = self.kernel_path(&cwd);
                 if !full.is_ready() {
                     return;
                 }
@@ -1040,7 +1033,7 @@ impl<S: VtScreen> Engine<S> {
             }
         };
         if let Some(cwd) = &run.finished {
-            self.cwd = kernel_path(cwd);
+            self.cwd = self.kernel_path(cwd);
         }
         self.handed.finished(run.id);
         let cwd = self.cwd.clone();

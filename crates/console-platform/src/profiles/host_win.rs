@@ -1,9 +1,18 @@
 //! The real system on Windows, behind [`super::HostSystem`]: the filesystem, drive types, file
-//! version resources, and the registry. Read-only, and no process is started.
+//! version resources, and the registry, read-only; and `wsl.exe --list --verbose`, the one
+//! process detection starts ([`wsl_list`]).
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
+use std::io::Read;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use windows::Win32::Foundation::{
     ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WIN32_ERROR,
@@ -20,7 +29,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
-use super::{RegHive, RegValue};
+use super::{MAX_WSL_LIST_BYTES, RegHive, RegValue, WslListing};
 
 /// `FILE_ATTRIBUTE_DIRECTORY` and `FILE_ATTRIBUTE_REPARSE_POINT`.
 const DIRECTORY: u32 = 0x10;
@@ -229,6 +238,80 @@ pub(super) fn registry_subkeys(hive: RegHive, key: &str) -> Option<Vec<String>> 
     Some(names)
 }
 
+/// `CREATE_NO_WINDOW`: `wsl.exe` is a console program; no console window appears for it.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// `wsl.exe --list --verbose` from the system directory (spec §6.10 "Discovery"), for at most
+/// `timeout`: its output when it exits with status 0.
+pub(super) fn wsl_list(timeout: Duration) -> WslListing {
+    let Some(dir) = system_directory() else {
+        return WslListing::Failed("no Windows system directory".to_owned());
+    };
+    let program = dir.join("wsl.exe");
+    if !program.is_file() {
+        return WslListing::NotRun;
+    }
+    run_listing(&program, &["--list", "--verbose"], timeout)
+}
+
+/// Runs `program` with `args`, without a window or input, reading at most
+/// [`MAX_WSL_LIST_BYTES`] of its standard output; ends it after `timeout`.
+fn run_listing(program: &Path, args: &[&str], timeout: Duration) -> WslListing {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return WslListing::Failed(format!("not started: {}", error.kind())),
+    };
+    let reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut buffer = [0u8; 4096];
+            // Read to the end, keeping the bound: a full pipe would hold the program up.
+            while let Ok(read @ 1..) = stdout.read(&mut buffer) {
+                let room = MAX_WSL_LIST_BYTES.saturating_sub(kept.len());
+                kept.extend_from_slice(&buffer[..read.min(room)]);
+            }
+            kept
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) | Err(_) => break None,
+        }
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return WslListing::TimedOut;
+    };
+    let output = reader.and_then(|reader| reader.join().ok()).unwrap_or_default();
+    if status.success() {
+        WslListing::Output(output)
+    } else {
+        WslListing::Failed(format!("exit status {:?}", status.code()))
+    }
+}
+
+/// The Windows system directory, as the operating system reports it.
+fn system_directory() -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: `buffer` is a writable slice; the function writes at most its length.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..length])))
+}
+
 /// There is no passwd database on Windows.
 pub(super) fn passwd_shell() -> Option<String> {
     None
@@ -380,6 +463,29 @@ mod tests {
                 assert!(!is_local_drive(letter), "{letter}: has no volume");
             }
         }
+    }
+
+    /// The runner of `wsl.exe --list --verbose`, with `cmd.exe` standing in for it (an agent
+    /// never runs `wsl.exe` on a developer's machine): the output of a success, the status of a
+    /// failure, and a program that does not end in time is ended.
+    #[test]
+    fn the_listing_runner_keeps_output_reports_failures_and_ends_a_slow_program() {
+        let cmd = system_directory().expect("a system directory").join("cmd.exe");
+        let quick = Duration::from_secs(20);
+        match run_listing(&cmd, &["/d", "/c", "echo", "listed"], quick) {
+            WslListing::Output(bytes) => assert_eq!(bytes, b"listed\r\n"),
+            other => panic!("expected output, got {other:?}"),
+        }
+        assert!(matches!(
+            run_listing(&cmd, &["/d", "/c", "exit", "3"], quick),
+            WslListing::Failed(why) if why.contains('3')
+        ));
+        let started = Instant::now();
+        let slow = run_listing(&cmd, &["/d", "/c", "ping", "-n", "30", "127.0.0.1"], quick / 40);
+        assert_eq!(slow, WslListing::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10), "ended at its time");
+        let missing = run_listing(Path::new(r"C:\no\such\program.exe"), &[], quick);
+        assert!(matches!(missing, WslListing::Failed(_)));
     }
 
     #[test]

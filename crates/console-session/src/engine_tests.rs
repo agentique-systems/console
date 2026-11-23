@@ -41,6 +41,8 @@ struct Store {
     started: Option<u64>,
     exit: Option<KernelExit>,
     failed: Option<FailureReason>,
+    /// The kernel was lost (host 1.3 `kernel_lost`).
+    lost: Option<console_domain::kernel::LostReason>,
     /// The sequence number of the message that ended the session, or 0.
     ended: u64,
 }
@@ -56,7 +58,7 @@ impl Store {
             self.started = None;
         }
         if self.ended > through {
-            (self.exit, self.failed, self.ended) = (None, None, 0);
+            (self.exit, self.failed, self.lost, self.ended) = (None, None, None, 0);
         }
     }
 }
@@ -333,6 +335,9 @@ impl World {
                 Some(FromHost::Screen(_)) => self.screens += 1,
                 Some(FromHost::InputCredit(_)) => {}
                 Some(FromHost::Completions(_)) => panic!("completions this daemon did not ask for"),
+                Some(FromHost::PathAnswer(_) | FromHost::LinkAnswer(_)) => {
+                    panic!("answers this daemon did not ask for")
+                }
                 Some(FromHost::Clipboard(write)) => self.clipboard.push(write),
                 Some(FromHost::Event { seq, event, credit }) => {
                     self.store_event(seq, event);
@@ -376,6 +381,10 @@ impl World {
                 self.store.exit = Some(exit);
                 self.store.ended = seq;
             }
+            HostEvent::KernelLost { reason, .. } => {
+                self.store.lost = Some(reason);
+                self.store.ended = seq;
+            }
             HostEvent::SpawnFailed(reason) => {
                 self.store.failed = Some(reason);
                 self.store.ended = seq;
@@ -416,6 +425,8 @@ impl World {
                 | Action::Rebind { .. }
                 | Action::SwitchChannel
                 | Action::CloseChannel
+                | Action::Translate { .. }
+                | Action::Resolve { .. }
                 | Action::Type(_) => {}
             }
         }
@@ -1877,4 +1888,46 @@ fn a_link_question_is_answered_unavailable_at_once() {
     let answer = console_protocol::host::LinkAnswer::try_from(answer.1).unwrap();
     assert_eq!(answer.req, 11);
     assert_eq!(answer.resolution, console_protocol::host::Resolution::Unavailable);
+}
+
+/// Spec §6.6 `Lost`, §6.8 "WSL VM shutdown": a lost kernel ends the session with `kernel_lost`
+/// (host 1.3) after every line it wrote, and a daemon of 1.3 is the only one the host accepts
+/// until that is acknowledged.
+#[test]
+fn a_lost_kernel_ends_with_kernel_lost_after_its_output() {
+    use console_domain::kernel::LostReason;
+    let (mut world, lines) = started(50);
+    world.run_out();
+    world.engine.kernel_lost(LostReason::WslStopped, world.at());
+    world.engine.pty_closed(world.at());
+    world.closed = true;
+    world.pump_host();
+    world.engine.disconnected();
+    let old = DaemonIdentity { supported: vec![console_protocol::host::V1_2], ..identity() };
+    let (_, verdict) = world.answer_hello(old);
+    assert!(verdict.is_err(), "a daemon below 1.3 is refused while kernel_lost waits");
+    world.connect(true, false);
+    world.settle_until(|world| world.engine.is_done());
+    assert_eq!(world.store.lost, Some(LostReason::WslStopped));
+    assert_eq!(world.store.exit, None, "lost, not exited");
+    assert_eq!(world.store.lines, lines, "every line before the end");
+    assert_eq!(world.store.ended, world.engine.status().next_seq - 1, "the last message");
+}
+
+/// A daemon below 1.3 cannot read `kernel_lost`: to it a lost kernel ended with an unknown exit.
+#[test]
+fn to_a_daemon_below_1_3_a_lost_kernel_exited_unknown() {
+    use console_domain::kernel::LostReason;
+    let old = || DaemonIdentity { supported: vec![console_protocol::host::V1_2], ..identity() };
+    let mut world = World::new(Vec::new());
+    world.reconnect_as(old());
+    world.link.resume(0).unwrap();
+    world.pump_daemon();
+    world.launch();
+    world.settle_until(|world| world.store.started.is_some());
+    world.engine.kernel_lost(LostReason::WslStopped, world.at());
+    world.close_pty();
+    world.settle_until(|world| world.engine.is_done());
+    assert_eq!(world.store.exit, Some(KernelExit::Unknown));
+    assert_eq!(world.store.lost, None);
 }

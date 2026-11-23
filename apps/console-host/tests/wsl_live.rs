@@ -321,6 +321,7 @@ fn start(launch: &LaunchSpec, setup: &WslSetup) -> Result<(Running, Duration)> {
         events: event_tx,
         lines: lines_tx,
         crop: None,
+        channel: "test",
     };
     let size = TerminalSize::new(120, 40).expect("a valid size");
     let started = Instant::now();

@@ -17,6 +17,7 @@ use std::cell::RefCell;
 
 use console_domain::{ExecEnv, LaunchSpec};
 
+use super::wsl_list::{self, WslListing};
 use super::{
     Collector, DetectedProfile, Detection, HostOs, ProfileSource, RegHive, RegValue, ShellFamily,
     SystemView, clean_version, host_profile,
@@ -446,13 +447,70 @@ struct Distribution {
     is_default: bool,
 }
 
-/// Lists the distributions registered under the per-user `Lxss` key (spec §6.8 "Discovery").
+/// The installed WSL distributions (spec §6.10 "Discovery"): `wsl.exe --list --verbose`, with
+/// the per-user `Lxss` key as fallback.
 ///
 /// Every WSL2 distribution becomes a profile (F-043). WSL1 distributions, utility
 /// distributions, and registrations that are not in the installed state are listed hidden.
-/// No `Lxss` key means WSL was never used by this user: no profiles and no warning.
+/// No `Lxss` key, or one without registrations, means this user has no distribution: no
+/// profiles, no warning, and `wsl.exe` is not run. Otherwise `wsl.exe` lists them; when it
+/// fails, times out, or lists nothing, the `Lxss` key does, with a warning.
 fn wsl_distributions(sys: &dyn SystemView, out: &mut Collector) {
-    let Some(mut guids) = sys.registry_subkeys(RegHive::CurrentUser, LXSS_KEY) else { return };
+    let Some(guids) = sys.registry_subkeys(RegHive::CurrentUser, LXSS_KEY) else { return };
+    if guids.is_empty() {
+        return;
+    }
+    let why = match sys.wsl_list() {
+        WslListing::Output(bytes) => match wsl_list::parse(&bytes) {
+            Some(listed) => {
+                listed_distributions(listed, out);
+                return;
+            }
+            None => Some("printed no distribution".to_owned()),
+        },
+        WslListing::Failed(why) => Some(format!("failed ({why})")),
+        WslListing::TimedOut => Some("did not answer in time".to_owned()),
+        WslListing::NotRun => None,
+    };
+    if let Some(why) = why {
+        out.warn(format!("wsl.exe --list --verbose {why}; the distributions are read from Lxss"));
+    }
+    registered_distributions(guids, sys, out);
+}
+
+/// The distributions `wsl.exe --list --verbose` printed (spec §6.10): names checked as the
+/// registry's are, the default (`*`) first.
+fn listed_distributions(listed: Vec<wsl_list::Listed>, out: &mut Collector) {
+    let mut distributions: Vec<Distribution> = Vec::new();
+    for found in listed.into_iter().take(MAX_DISTRIBUTIONS) {
+        if !is_distribution_name(&found.name) {
+            out.warn("wsl.exe --list --verbose: an unusable distribution name; skipped".to_owned());
+            continue;
+        }
+        if distributions.iter().any(|known| known.name.eq_ignore_ascii_case(&found.name)) {
+            continue;
+        }
+        let version = match found.version {
+            2 => WslVersion::Two,
+            0 | 1 => WslVersion::One,
+            _ => WslVersion::Unknown,
+        };
+        distributions.push(Distribution {
+            name: found.name,
+            version,
+            odd_state: None,
+            is_default: found.is_default,
+        });
+    }
+    distributions.sort_by_key(|d| (!d.is_default, d.name.to_lowercase(), d.name.clone()));
+    for distribution in distributions {
+        out.push(wsl_profile(distribution));
+    }
+}
+
+/// Lists the distributions registered under the per-user `Lxss` key (`guids` are its subkeys;
+/// spec §6.10 "Discovery", the fallback).
+fn registered_distributions(mut guids: Vec<String>, sys: &dyn SystemView, out: &mut Collector) {
     guids.sort_by_key(|guid| (guid.to_lowercase(), guid.clone()));
     guids.dedup_by_key(|guid| guid.to_lowercase());
     if guids.len() > MAX_DISTRIBUTIONS {

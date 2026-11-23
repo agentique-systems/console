@@ -54,12 +54,24 @@ fn events() -> Vec<HostEvent> {
         },
         HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(40) },
         HostEvent::SpawnFailed(FailureReason::AccessDenied),
-        // Host 1.3: a WSL2 kernel's identity.
+        // Host 1.3: a WSL2 kernel's identity, a WSL2 kernel in fallback mode, a lost kernel.
         HostEvent::KernelHello {
             level: KernelLevel::Full,
             cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home/dev".into() }),
-            wsl: Some(WslIdentity { user: "dev".into(), shell: "/usr/bin/zsh".into() }),
+            wsl: Some(WslKernel {
+                identity: Some(WslIdentity { user: "dev".into(), shell: "/usr/bin/zsh".into() }),
+                fallback: None,
+            }),
         },
+        HostEvent::KernelHello {
+            level: KernelLevel::Raw,
+            cwd: None,
+            wsl: Some(WslKernel {
+                identity: None,
+                fallback: Some(WslFallbackReason::InstallDirNotPrivate),
+            }),
+        },
+        HostEvent::KernelLost { reason: LostReason::WslStopped, at: Timestamp(50) },
     ]
 }
 
@@ -68,6 +80,7 @@ fn host_events_round_trip_and_are_the_reliable_messages() {
     for (seq, event) in (1u64..).zip(events()) {
         let body = HostBody::from(&event);
         assert!(is_reliable(&body));
+        assert_eq!(ends_session(&body), event.ends_session(), "{event:?}");
         let message = reliable(seq, body);
         assert_eq!(check_host_message(&message), Ok(()));
         let decoded = pb::HostMessage::decode(message.encode_to_vec().as_slice()).unwrap();
@@ -1303,7 +1316,8 @@ struct OldKernelHello {
 fn a_wsl_kernels_identity_is_checked_dropped_when_invalid_and_ignored_by_1_2() {
     // Spec §6.10 "The default shell is read from /etc/passwd"; §12.1: untrusted.
     let identity = WslIdentity { user: "dev".into(), shell: "/bin/bash".into() };
-    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: Some(identity) };
+    let wsl = WslKernel { identity: Some(identity), fallback: None };
+    let hello = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: Some(wsl) };
     let HostBody::KernelHello(wire) = HostBody::from(&hello) else { panic!("a hello") };
     let old = OldKernelHello::decode(wire.encode_to_vec().as_slice()).unwrap();
     let full = crate::common::pb::KernelLevel::Full as i32;
@@ -1314,10 +1328,10 @@ fn a_wsl_kernels_identity_is_checked_dropped_when_invalid_and_ignored_by_1_2() {
         WslIdentity { user: "a\nb".into(), shell: "/bin/sh".into() },
         WslIdentity { user: "dev".into(), shell: "bin/sh".into() },
     ] {
-        assert!(bad.validate().is_err(), "{bad:?}");
+        assert!(!bad.is_valid(), "{bad:?}");
         // The host drops it, so the reliable hello is never refused for it.
-        let event =
-            HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: Some(bad.clone()) };
+        let wsl = WslKernel { identity: Some(bad.clone()), fallback: None };
+        let event = HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: Some(wsl) };
         let HostBody::KernelHello(wire) = HostBody::from(&event) else { panic!("a hello") };
         assert_eq!(wire.wsl, None);
         // A daemon that gets one anyway (a host of another build) reads it as absent.
@@ -1327,6 +1341,53 @@ fn a_wsl_kernels_identity_is_checked_dropped_when_invalid_and_ignored_by_1_2() {
         };
         let read = HostEvent::try_from(HostBody::KernelHello(raw)).expect("never refused");
         assert_eq!(read, HostEvent::KernelHello { level: KernelLevel::Full, cwd: None, wsl: None });
+    }
+}
+
+#[test]
+fn a_wsl_kernels_fallback_mode_is_named_with_its_reason_and_checked() {
+    // Spec §6.10: "the surface shows that it is in fallback mode".
+    let wsl = WslKernel { identity: None, fallback: Some(WslFallbackReason::ChecksumMismatch) };
+    let hello = HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None, wsl: Some(wsl) };
+    let HostBody::KernelHello(wire) = HostBody::from(&hello) else { panic!("a hello") };
+    let fallback = wire.fallback.expect("the fallback is on the wire");
+    assert_eq!(fallback.mode, crate::common::pb::WslFallbackMode::WslExe as i32);
+    assert_eq!(fallback.reason, crate::common::pb::WslFallbackReason::ChecksumMismatch as i32);
+    let old = OldKernelHello::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(old.level, crate::common::pb::KernelLevel::Raw as i32, "a daemon of 1.2 reads RAW");
+    assert_eq!(HostEvent::try_from(HostBody::KernelHello(wire.clone())), Ok(hello));
+    // An unknown mode or reason, or a fallback that also names an agent identity, is refused:
+    // only the host's own code writes it.
+    let unknown_mode = pb::KernelHello {
+        fallback: Some(crate::common::pb::WslFallback { mode: 0, ..fallback }),
+        ..wire.clone()
+    };
+    assert!(HostEvent::try_from(HostBody::KernelHello(unknown_mode)).is_err());
+    let unknown_reason = pb::KernelHello {
+        fallback: Some(crate::common::pb::WslFallback { reason: 77, ..fallback }),
+        ..wire.clone()
+    };
+    assert!(HostEvent::try_from(HostBody::KernelHello(unknown_reason)).is_err());
+    let both = pb::KernelHello {
+        wsl: Some(pb::WslIdentity { user: "dev".into(), shell: "/bin/sh".into() }),
+        ..wire
+    };
+    assert!(HostEvent::try_from(HostBody::KernelHello(both)).is_err());
+}
+
+#[test]
+fn a_lost_kernel_ends_the_session_with_its_reason() {
+    // Spec §6.6 `Lost(reason)`, §6.8 "WSL VM shutdown".
+    let lost = HostEvent::KernelLost { reason: LostReason::WslStopped, at: Timestamp(9) };
+    let body = HostBody::from(&lost);
+    assert!(is_reliable(&body) && ends_session(&body) && lost.ends_session());
+    let HostBody::KernelLost(wire) = &body else { panic!("kernel_lost") };
+    assert_eq!(wire.reason, crate::common::pb::LostReason::WslStopped as i32);
+    assert_eq!(HostEvent::try_from(body.clone()), Ok(lost));
+    let unknown = HostBody::KernelLost(pb::KernelLost { reason: 0, at_ms: 9 });
+    assert!(HostEvent::try_from(unknown).is_err(), "a lost kernel names its reason");
+    for not_final in [HostBody::from(&events()[0]), HostBody::from(&events()[1])] {
+        assert!(!ends_session(&not_final));
     }
 }
 

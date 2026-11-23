@@ -19,7 +19,7 @@ use console_domain::input::{
 };
 use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, LostReason,
-    Profile, TerminalSize,
+    Profile, TerminalSize, WslFallbackReason, WslIdentity, WslKernel,
 };
 use console_domain::output::{
     Color, LineKind, Link, LogicalLine, OutputRemoval, OutputSize, OutputSource, Style, StyleFlags,
@@ -171,10 +171,41 @@ fn kernel_states_and_session_info_round_trip_and_reject_mixed_fields() {
         size: size(),
         cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/tmp".into() }),
         fallback_run: Some(RunId::new()),
+        wsl: None,
     };
     assert_eq!(round_trip::<KernelSessionInfo, pb::KernelSessionInfo>(&info), info);
-    let none = KernelSessionInfo { fallback_run: None, ..info };
+    let none = KernelSessionInfo { fallback_run: None, ..info.clone() };
     assert_eq!(round_trip::<KernelSessionInfo, pb::KernelSessionInfo>(&none), none);
+    // Spec §6.10: how a WSL2 kernel runs reaches clients: through its agent as a user, or in
+    // fallback mode and why.
+    let agent = WslKernel {
+        identity: Some(WslIdentity { user: "dev".into(), shell: "/bin/bash".into() }),
+        fallback: None,
+    };
+    let fallback = WslKernel { identity: None, fallback: Some(WslFallbackReason::RootUser) };
+    for wsl in [agent, fallback] {
+        let with = KernelSessionInfo { wsl: Some(wsl), ..info.clone() };
+        assert_eq!(round_trip::<KernelSessionInfo, pb::KernelSessionInfo>(&with), with);
+    }
+    // An identity out of bounds is left out; a fallback with an identity is refused.
+    let odd = WslKernel {
+        identity: Some(WslIdentity { user: "a\u{7}".into(), shell: "/bin/sh".into() }),
+        fallback: None,
+    };
+    let sent =
+        pb::KernelSessionInfo::try_from(&KernelSessionInfo { wsl: Some(odd), ..info.clone() })
+            .unwrap();
+    assert_eq!(sent.wsl.as_ref().map(|wsl| wsl.user.as_str()), Some(""));
+    let both = pb::KernelWsl {
+        user: "dev".into(),
+        shell: "/bin/sh".into(),
+        fallback: Some(pb::WslFallback {
+            mode: pb::WslFallbackMode::WslExe as i32,
+            reason: pb::WslFallbackReason::RootUser as i32,
+        }),
+    };
+    let refused = pb::KernelSessionInfo { wsl: Some(both), ..sent };
+    assert!(KernelSessionInfo::try_from(refused).is_err());
     assert!(TerminalSize::try_from(pb::TerminalSize { cols: 70_000, rows: 24 }).is_err());
     assert!(TerminalSize::try_from(pb::TerminalSize { cols: 10, rows: 24 }).is_err());
 }
@@ -866,6 +897,7 @@ fn the_largest_records_fit_one_frame() {
         size: size(),
         cwd: Some(path(MAX_PATH_BYTES)),
         fallback_run: Some(RunId::new()),
+        wsl: None,
     };
     frame(pb::KernelSessionInfo::try_from(&info).unwrap().encoded_len());
     frame(

@@ -619,7 +619,8 @@ impl<S: VtScreen> Engine<S> {
             self.set_sink(Sink::Background);
             let cwd = self.cwd.clone();
             tracing::info!("the kernel is ready at Prompt level");
-            self.push_event(&HostEvent::KernelHello { level: KernelLevel::Prompt, cwd, wsl: None });
+            let wsl = self.wsl.clone();
+            self.push_event(&HostEvent::KernelHello { level: KernelLevel::Prompt, cwd, wsl });
             return;
         }
         if !trusted {

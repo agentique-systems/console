@@ -84,9 +84,11 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use console_domain::clipboard::{ClipboardVerdict, ClipboardWrite};
-use console_domain::env::EnvPath;
+use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
-use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
+use console_domain::kernel::{
+    FailureReason, KernelExit, KernelLevel, LaunchSpec, LostReason, TerminalSize, WslKernel,
+};
 use console_domain::output::LogicalLine;
 use console_domain::time::Timestamp;
 use console_kernel::{Marker, PromptMarkers};
@@ -243,6 +245,24 @@ pub enum Action {
     /// the session continues at Raw level (spec §4.2). A kernel that starts later finds the
     /// channel closed.
     CloseChannel,
+    /// The daemon's `translate_path` (host 1.3) for a WSL2 kernel that runs through its agent:
+    /// translate the path inside the distribution (spec §13.4, `wslpath` rules), off the loop
+    /// (it may take up to 2 s), and report the answer once with [`Engine::path_answered`] and
+    /// this `epoch`. Every other session answers UNAVAILABLE by itself.
+    Translate {
+        /// The daemon connection that asked.
+        epoch: u64,
+        /// The question.
+        query: host::PathQuery,
+    },
+    /// The daemon's `resolve_link` (host 1.3) for such a kernel: the file the `file:` URI names
+    /// in the distribution and its Windows form, reported once with [`Engine::link_answered`].
+    Resolve {
+        /// The daemon connection that asked.
+        epoch: u64,
+        /// The question.
+        query: host::LinkQuery,
+    },
 }
 
 /// The daemon broke host protocol 1.0, or refused this host. The driver closes the connection;
@@ -786,6 +806,14 @@ pub struct Engine<S: VtScreen> {
     launched: bool,
     /// The level the launch asked for.
     requested: KernelLevel,
+    /// The launch's execution environment: the kernel's directories are paths there (spec
+    /// §13.4).
+    env: ExecEnv,
+    /// How a WSL2 kernel runs, as the driver found when it started it ([`Engine::wsl_kernel`]);
+    /// its `kernel_hello` says so (host 1.3).
+    wsl: Option<WslKernel>,
+    /// The kernel was lost, not exited ([`Engine::kernel_lost`]).
+    lost: Option<LostReason>,
     /// The run a Full or Prompt kernel becomes if its integration does not come up (the
     /// launch's `raw_run`, host 1.1); without one it never falls back to Raw level.
     fallback_run: Option<RunId>,
@@ -890,6 +918,9 @@ impl<S: VtScreen> Engine<S> {
             kernel: KernelPhase::NotLaunched,
             launched: false,
             requested: KernelLevel::Raw,
+            env: ExecEnv::Host,
+            wsl: None,
+            lost: None,
             fallback_run: None,
             mode: Mode::Unset,
             cwd: None,
@@ -1410,6 +1441,7 @@ impl<S: VtScreen> Engine<S> {
         self.launched = true;
         self.size = size;
         self.requested = launch.level;
+        self.env = launch.env.clone();
         match (launch.level, raw_run) {
             (KernelLevel::Raw, Some(run)) => {
                 // Nothing was handed over before the first launch, so this executes.
@@ -1576,19 +1608,33 @@ impl<S: VtScreen> Engine<S> {
         self.crop_after_event(event);
     }
 
-    /// A path or link question (host 1.3): a session that is no WSL2 session answers
-    /// UNAVAILABLE at once (`docs/protocols/host.md` "Paths and links (1.3)": the daemon
-    /// translates host paths and resolves host links itself).
+    /// A path or link question (host 1.3): a WSL2 kernel that runs through its agent answers it
+    /// from inside its distribution ([`Action::Translate`], [`Action::Resolve`]); every other
+    /// session answers UNAVAILABLE at once (`docs/protocols/host.md` "Paths and links (1.3)": the
+    /// daemon translates host paths and resolves host links itself).
     fn path_question(&mut self, body: DaemonBody) -> Result<(), ProtocolError> {
+        let through_agent = self.kernel == KernelPhase::Running
+            && self.wsl.as_ref().is_some_and(|wsl| wsl.fallback.is_none());
+        let epoch = self.conn.as_ref().map_or(0, |conn| conn.epoch);
         let answer = match body {
             DaemonBody::TranslatePath(question) => {
-                let req = host::PathQuery::try_from(question)?.req;
-                let answer = host::PathAnswer { req, resolution: host::Resolution::Unavailable };
+                let query = host::PathQuery::try_from(question)?;
+                if through_agent {
+                    self.actions.push_back(Action::Translate { epoch, query });
+                    return Ok(());
+                }
+                let answer =
+                    host::PathAnswer { req: query.req, resolution: host::Resolution::Unavailable };
                 HostBody::PathTranslated(pb::PathTranslated::try_from(&answer)?)
             }
             DaemonBody::ResolveLink(question) => {
-                let req = host::LinkQuery::try_from(question)?.req;
-                let answer = host::LinkAnswer { req, resolution: host::Resolution::Unavailable };
+                let query = host::LinkQuery::try_from(question)?;
+                if through_agent {
+                    self.actions.push_back(Action::Resolve { epoch, query });
+                    return Ok(());
+                }
+                let answer =
+                    host::LinkAnswer { req: query.req, resolution: host::Resolution::Unavailable };
                 HostBody::LinkResolved(pb::LinkResolved::try_from(&answer)?)
             }
             _ => return Err(ProtocolError::Unexpected("not a path or link question")),
@@ -1597,6 +1643,42 @@ impl<S: VtScreen> Engine<S> {
             conn.control.push_back(unsequenced(answer));
         }
         Ok(())
+    }
+
+    /// The answer to the [`Action::Translate`] of `epoch`. An answer for an earlier connection
+    /// is dropped (its daemon is gone, or stopped waiting); one that cannot be encoded is sent
+    /// as UNAVAILABLE.
+    pub fn path_answered(&mut self, epoch: u64, answer: host::PathAnswer) {
+        let req = answer.req;
+        let body = pb::PathTranslated::try_from(&answer).unwrap_or_else(|error| {
+            tracing::debug!(%error, "a path answer could not be encoded");
+            pb::PathTranslated { req, resolution: pb::Resolution::Unavailable as i32, path: None }
+        });
+        self.answer(epoch, HostBody::PathTranslated(body));
+    }
+
+    /// The answer to the [`Action::Resolve`] of `epoch`; as [`Engine::path_answered`]. A
+    /// resolution that is not a local file of this machine goes out as NONE
+    /// (`host::LinkAnswer`'s encoding).
+    pub fn link_answered(&mut self, epoch: u64, answer: host::LinkAnswer) {
+        let req = answer.req;
+        let body = pb::LinkResolved::try_from(&answer).unwrap_or_else(|error| {
+            tracing::debug!(%error, "a link answer could not be encoded");
+            pb::LinkResolved {
+                req,
+                resolution: pb::Resolution::Unavailable as i32,
+                path: None,
+                host_path: None,
+            }
+        });
+        self.answer(epoch, HostBody::LinkResolved(body));
+    }
+
+    fn answer(&mut self, epoch: u64, body: HostBody) {
+        match self.conn.as_mut() {
+            Some(conn) if conn.epoch == epoch => conn.control.push_back(unsequenced(body)),
+            _ => tracing::debug!("an answer for an earlier daemon connection was dropped"),
+        }
     }
 
     fn push_reliable(&mut self, body: HostBody) {
@@ -1728,6 +1810,45 @@ impl<S: VtScreen> Engine<S> {
         self.maybe_end();
     }
 
+    /// The kernel was lost (spec §6.6 `Lost`, §6.8): its pseudoterminal is gone with no exit to
+    /// report, as when a WSL2 kernel's agent goes away because the VM stopped. The session ends
+    /// once its output has ended, like an exit, with `kernel_lost` (host 1.3), or, while the
+    /// daemon connection (or with none the last one) is below 1.3, with `kernel_exited` and an
+    /// unknown exit, which every daemon reads.
+    pub fn kernel_lost(&mut self, reason: LostReason, now: Timestamp) {
+        self.now = now;
+        if self.exit.is_none() {
+            self.lost = Some(reason);
+            self.exit = Some(KernelExit::Unknown);
+        }
+        self.maybe_end();
+    }
+
+    /// How the WSL2 kernel of [`Action::Spawn`] runs, as the driver found when it started it:
+    /// through its agent as a user, or in fallback mode and why (spec §6.10). The driver tells
+    /// it before [`Engine::spawned`]; the kernel's `kernel_hello` carries it (host 1.3), and a
+    /// kernel that runs through its agent answers path and link questions through it
+    /// ([`Action::Translate`], [`Action::Resolve`]). Ignored for a kernel on the host.
+    pub fn wsl_kernel(&mut self, wsl: WslKernel) {
+        if matches!(self.env, ExecEnv::Wsl { .. }) {
+            self.wsl = Some(wsl);
+        }
+    }
+
+    /// The kernel's directory `text` as a path of its execution environment (spec §13.4): a
+    /// path of the host for a kernel on the host, a path of its distribution for a WSL2 kernel.
+    /// `None` when it is not a valid absolute path there.
+    pub(crate) fn kernel_path(&self, text: &str) -> Option<EnvPath> {
+        let path = match &self.env {
+            ExecEnv::Host => EnvPath::Host(std::path::PathBuf::from(text)),
+            ExecEnv::Wsl { distro } if text.starts_with('/') => {
+                EnvPath::Wsl { distro: distro.clone(), path: text.to_owned() }
+            }
+            ExecEnv::Wsl { .. } => return None,
+        };
+        path.validate().ok().map(|()| path)
+    }
+
     /// Ends the session once the kernel exited, its output ended, and every piece of it was
     /// taken: the rows on the screen are the last lines of the current stream, a run without its
     /// end marker ends Interrupted (spec §4.5 rule 3), then `kernel_exited`.
@@ -1758,7 +1879,15 @@ impl<S: VtScreen> Engine<S> {
         }
         self.emulator = None;
         let at = self.now;
-        self.push_event(&HostEvent::KernelExited { exit, at });
+        match self.lost {
+            // A daemon below 1.3 cannot read `kernel_lost`; the lost kernel reads to it as one
+            // that exited with an unknown status.
+            Some(reason) if self.crop_carried() => {
+                let event = HostEvent::KernelLost { reason, at };
+                self.push_only_1_3(&event);
+            }
+            _ => self.push_event(&HostEvent::KernelExited { exit, at }),
+        }
     }
 
     /// Takes the pending pieces as far as the budget allows: bytes into the emulator, markers
@@ -1820,7 +1949,13 @@ impl<S: VtScreen> Engine<S> {
         match marker {
             vt::Marker::Osc { number: CONSOLE_OSC, payload } => self.kernel_marker(&payload),
             vt::Marker::Osc7 { uri } => {
-                if let Some(cwd) = osc::osc7_cwd(&uri) {
+                let cwd = match self.env {
+                    ExecEnv::Host => osc::osc7_cwd(&uri),
+                    ExecEnv::Wsl { .. } => {
+                        osc::osc7_text(&uri).and_then(|text| self.kernel_path(&text))
+                    }
+                };
+                if let Some(cwd) = cwd {
                     self.report(Report::Cwd(cwd));
                 }
             }
@@ -1923,6 +2058,12 @@ impl<S: VtScreen> Engine<S> {
     /// becomes the kernel's own once that prompt counts as the shell's (unverified, like
     /// everything at that level; `engine_prompt.rs`).
     fn report(&mut self, report: Report) {
+        // A directory of the host (OSC 9;9) is none of a WSL2 kernel's (spec §13.4).
+        if let Report::Cwd(cwd) = &report
+            && cwd.exec_env() != self.env
+        {
+            return;
+        }
         if let (Mode::Prompt(prompt), Report::Cwd(cwd)) = (&mut self.mode, &report)
             && prompt.drawing()
         {

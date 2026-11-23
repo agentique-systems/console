@@ -152,6 +152,13 @@ pub fn report(number: u32, payload: &str) -> Option<Report> {
 /// arrives as `file:///C:/dir`, whose leading slash is dropped.
 #[must_use]
 pub fn osc7_cwd(uri: &str) -> Option<EnvPath> {
+    osc7_text(uri).and_then(host_path)
+}
+
+/// The decoded path of an OSC 7 report (see [`osc7_cwd`]), not yet placed in an execution
+/// environment: a WSL2 kernel's is a path of its distribution (`Engine::kernel_path`).
+#[must_use]
+pub fn osc7_text(uri: &str) -> Option<String> {
     let scheme = uri.get(..7)?;
     if !scheme.eq_ignore_ascii_case("file://") {
         return None;
@@ -164,7 +171,7 @@ pub fn osc7_cwd(uri: &str) -> Option<EnvPath> {
     if drive.len() >= 3 && drive[0] == b'/' && drive[1].is_ascii_alphabetic() && drive[2] == b':' {
         text.remove(0);
     }
-    host_path(text)
+    Some(text)
 }
 
 /// The directory of an OSC 9;9 report (ConEmu's form, which Windows programs use): the path,

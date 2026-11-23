@@ -42,8 +42,8 @@ use console_protocol::common::handshake::{
 };
 use console_protocol::host::{
     self, CompletionQuery, CompletionReply, CreditError, CropReceipt, DAEMON_UNFLUSHED_BUDGET,
-    Delivery, HostCommand, HostEvent, HostStatus, InputSequence, ReliableReceiver, SequenceGap,
-    Window, pb,
+    Delivery, HostCommand, HostEvent, HostStatus, InputSequence, LinkAnswer, LinkQuery, PathAnswer,
+    PathQuery, ReliableReceiver, SequenceGap, Window, pb,
 };
 use console_protocol::{Channel, ProtocolVersion};
 use prost::Message;
@@ -155,6 +155,10 @@ pub enum FromHost {
         /// The credit it took.
         credit: u64,
     },
+    /// The answer to a `translate_path` (host protocol 1.3, spec §13.4) with its `req`.
+    PathAnswer(PathAnswer),
+    /// The answer to a `resolve_link` (host protocol 1.3) with its `req`.
+    LinkAnswer(LinkAnswer),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +329,12 @@ impl Link {
             (Phase::Ready, HostBody::Completions(completions)) if self.completes() => {
                 Ok(Some(FromHost::Completions(CompletionReply::try_from(completions)?)))
             }
+            (Phase::Ready, HostBody::PathTranslated(answer)) if self.asks_paths() => {
+                Ok(Some(FromHost::PathAnswer(PathAnswer::try_from(answer)?)))
+            }
+            (Phase::Ready, HostBody::LinkResolved(answer)) if self.asks_paths() => {
+                Ok(Some(FromHost::LinkAnswer(LinkAnswer::try_from(answer)?)))
+            }
             (Phase::Ready, HostBody::ClipboardWrite(write)) if self.takes_clipboard() => {
                 // Consumed on receipt and never stored (host.md "Clipboard (1.2)").
                 let window = self.window.as_mut().ok_or(LinkError::Unexpected("clipboard"))?;
@@ -349,7 +359,7 @@ impl Link {
                 Err(LinkError::Unexpected("a CROP message below host protocol 1.3"))
             }
             (Phase::Ready, body) if host::is_reliable(&body) => {
-                if matches!(body, HostBody::KernelExited(_) | HostBody::SpawnFailed(_)) {
+                if host::ends_session(&body) {
                     self.ended = Some(seq);
                 }
                 let uses_credit = host::host_message_uses_credit(&body);
@@ -522,6 +532,36 @@ impl Link {
             return Err(LinkError::Misuse("a host of protocol 1.0 does not complete"));
         }
         self.out.push_back(daemon_message(DaemonBody::Complete(query.into())));
+        Ok(())
+    }
+
+    /// Whether the host speaks host protocol 1.3 and answers path and link questions
+    /// ([`host::supports_paths`]).
+    #[must_use]
+    pub fn asks_paths(&self) -> bool {
+        self.negotiated().is_some_and(host::supports_paths)
+    }
+
+    /// Asks the host for a path in another environment (host protocol 1.3 `translate_path`,
+    /// spec §13.4). The host answers with [`FromHost::PathAnswer`] of the same `req`.
+    pub fn translate_path(&mut self, query: &PathQuery) -> Result<(), LinkError> {
+        self.ask_path(DaemonBody::TranslatePath(pb::TranslatePath::try_from(query)?))
+    }
+
+    /// Asks the host which file a `file:` URI names (host protocol 1.3 `resolve_link`). The host
+    /// answers with [`FromHost::LinkAnswer`] of the same `req`.
+    pub fn resolve_link(&mut self, query: &LinkQuery) -> Result<(), LinkError> {
+        self.ask_path(DaemonBody::ResolveLink(query.into()))
+    }
+
+    fn ask_path(&mut self, body: DaemonBody) -> Result<(), LinkError> {
+        if self.phase != Phase::Ready {
+            return Err(LinkError::Misuse("path questions follow resume"));
+        }
+        if !self.asks_paths() {
+            return Err(LinkError::Misuse("a host below protocol 1.3 answers no path question"));
+        }
+        self.out.push_back(daemon_message(body));
         Ok(())
     }
 
