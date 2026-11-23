@@ -47,6 +47,9 @@ pub(crate) struct Driver {
     pub(crate) checks: Checks,
     pub(crate) setup: Setup,
     window: Option<Window>,
+    /// The window of the process the driver reads and acts on, by its title, when the process
+    /// has several (Scenario K); `None`: the whole application.
+    frame: Option<String>,
     launches: u32,
     /// Extra environment for the next `console` started (the input method of Spike I).
     pub(crate) env: Vec<(String, String)>,
@@ -137,7 +140,16 @@ impl Driver {
         std::fs::create_dir_all(setup.out.join("logs"))?;
         let atspi = Atspi::connect()?;
         let checks = Checks::new(&setup.out);
-        Ok(Driver { desktop, atspi, checks, setup, window: None, launches: 0, env: Vec::new() })
+        Ok(Driver {
+            desktop,
+            atspi,
+            checks,
+            setup,
+            window: None,
+            frame: None,
+            launches: 0,
+            env: Vec::new(),
+        })
     }
 
     /// A line of the log.
@@ -162,6 +174,7 @@ impl Driver {
     /// its accessibility tree. The daemon it starts is detached (spec §6.8) and outlives it.
     pub(crate) fn start(&mut self) -> bool {
         self.launches += 1;
+        self.frame = None;
         let log = self.setup.out.join("logs").join(format!("console-gui-{}.log", self.launches));
         let stdio =
             self.setup.out.join("logs").join(format!("console-stdio-{}.log", self.launches));
@@ -362,9 +375,76 @@ impl Driver {
         self.window.as_ref().map(|window| window.app.as_str()).filter(|app| !app.is_empty())
     }
 
-    /// A reading of the window's whole tree.
+    /// A reading of the window's whole tree (of the window [`Self::use_window`] chose, when the
+    /// process has several).
     pub(crate) fn tree(&self) -> Option<Tree> {
-        self.atspi.tree(self.app()?).ok()
+        let tree = self.atspi.tree(self.app()?).ok()?;
+        match &self.frame {
+            Some(title) => tree.window(title),
+            None => Some(tree),
+        }
+    }
+
+    /// From now on the driver reads, types into, clicks, and shoots the window of the process
+    /// titled `title` (`Console`, `Console (2)`, …), once it is mapped; false when it is not
+    /// there within `seconds`.
+    pub(crate) fn use_window(&mut self, title: &str, seconds: u64) -> bool {
+        let Some(pid) = self.pid() else { return false };
+        let xid = match self.desktop.kind {
+            Kind::X11 => match wait_for(seconds, || find_x_window_titled(pid, title)) {
+                Some(xid) => Some(xid),
+                None => {
+                    self.log(format!("no X window titled {title:?} of process {pid}"));
+                    return false;
+                }
+            },
+            Kind::Sway => None,
+        };
+        if let Some(window) = self.window.as_mut() {
+            window.xid = xid;
+        }
+        self.frame = Some(title.to_owned());
+        // As a person turns to a window: it gets the keyboard.
+        self.focus();
+        wait_until(seconds, || self.by_id("console.status-bar").is_some())
+    }
+
+    /// Moves the window to `x`, `y` on the screen and gives it this size (X11: configured
+    /// directly, there is no window manager), then waits for it to lay itself out.
+    pub(crate) fn place(&self, x: i32, y: i32, width: u32, height: u32) {
+        let Some(xid) = self.xid() else { return };
+        let xid = xid.to_string();
+        super::desktop::run("xdotool", &["windowmove", &xid, &x.to_string(), &y.to_string()]);
+        super::desktop::run(
+            "xdotool",
+            &["windowsize", &xid, &width.to_string(), &height.to_string()],
+        );
+        pause(1500);
+    }
+
+    /// The window's position and size on the screen (X11).
+    pub(crate) fn geometry(&self) -> Option<(i32, i32, i32, i32)> {
+        let xid = self.xid()?;
+        let text = output("xdotool", &["getwindowgeometry", "--shell", &xid.to_string()])?;
+        let value = |name: &str| -> Option<i32> {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('=')?.trim().parse().ok())
+        };
+        Some((value("X")?, value("Y")?, value("WIDTH")?, value("HEIGHT")?))
+    }
+
+    /// Waits up to `seconds` for the process to end by itself (after *Quit*); true if it did.
+    pub(crate) fn wait_exit(&mut self, seconds: u64) -> bool {
+        let Some(window) = self.window.as_mut() else { return true };
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < deadline {
+            if matches!(window.child.try_wait(), Ok(Some(_))) {
+                self.window = None;
+                return true;
+            }
+            pause(200);
+        }
+        false
     }
 
     /// The first object whose id is `id`.
@@ -696,12 +776,30 @@ pub(crate) fn starting(header: &str) -> bool {
 
 /// The visible top-level X window named "Console" of process `pid`.
 fn find_x_window(pid: u32) -> Option<u32> {
+    find_x_window_titled(pid, "Console")
+}
+
+/// The visible top-level X window of process `pid` titled exactly `title`.
+fn find_x_window_titled(pid: u32, title: &str) -> Option<u32> {
+    let pattern = format!("^{}$", regex_quoted(title));
+    // `--all`: of the process *and* so named (xdotool's default is either, which is any window
+    // of the process once it has two).
     let text = output(
         "xdotool",
-        &["search", "--onlyvisible", "--pid", &pid.to_string(), "--name", "^Console$"],
+        &["search", "--all", "--onlyvisible", "--pid", &pid.to_string(), "--name", &pattern],
     )
-    .or_else(|| output("xdotool", &["search", "--onlyvisible", "--name", "^Console$"]))?;
+    .or_else(|| output("xdotool", &["search", "--onlyvisible", "--name", &pattern]))?;
     text.lines().filter_map(|line| line.trim().parse().ok()).next_back()
+}
+
+/// `text` as a regular expression that matches it literally (`xdotool search --name`).
+fn regex_quoted(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let special = "\\^$.|?*+()[]{}".contains(c);
+            special.then_some('\\').into_iter().chain(std::iter::once(c))
+        })
+        .collect()
 }
 
 fn collect_logs(dir: &Path, out: &mut Vec<PathBuf>) {

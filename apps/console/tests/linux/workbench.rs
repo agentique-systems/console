@@ -1534,6 +1534,39 @@ fn key(name: &str) {
     super::desktop::run("xdotool", &["key", name]);
 }
 
+/// H: whether a click on the other notebook's prompt during a flood gives it the keyboard
+/// (spec §3.1), by one key and the screen probe. Reported as `KNOWN` either way until package
+/// M3-19 makes it a check; "not run" when it could not be tried.
+fn click_during_flood(
+    d: &mut Driver,
+    x: &X11,
+    probe: Option<&Probe>,
+    prompt: (i32, i32),
+    phase: &str,
+) {
+    let what =
+        format!("{phase}: a click on the other notebook during the flood gives it the keyboard");
+    let Some(probe) = probe else {
+        d.checks.known("H", &what, false, "not run: the screen probe found no glyph");
+        return;
+    };
+    if procs::with_arg("flood.py").is_empty() {
+        d.checks.known("H", &what, false, "not run: the flood had ended before the click");
+        return;
+    }
+    d.desktop.click(prompt.0, prompt.1);
+    let (shown, _) = probe_samples(x, probe, 1, Duration::from_secs(3));
+    let detail = match shown.first() {
+        Some(ms) => format!("the key's glyph showed in {ms:.1} ms"),
+        None => "the key's glyph did not show within 3 s; the window's root moves the focus back \
+                 to the pane its workbench says is focused on every daemon message, before the \
+                 frame that tells the workbench of the click (crates/console-ui/src/root.rs \
+                 `sync_focus`; GPUI's focus-in listeners run after a draw)"
+            .to_owned(),
+    };
+    d.checks.known("H", &what, !shown.is_empty(), detail);
+}
+
 /// Calibrates the probe on the live screen of `pane`: types `m` five times, finds the box of
 /// pixels it changes, and how many must change.
 fn probe_setup(d: &Driver, x: &X11, pane: &str) -> Option<Probe> {
@@ -1741,9 +1774,11 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         let (flood_from, flood_bytes) = (frames::now_ms(), stdio_len(d));
         d.desktop.keys("Return");
         pause(1000);
+        // A click on the other notebook's prompt while the flood's pane has the keyboard, then
+        // one key: first thing, so that the flood (tens of seconds) is sure to be running.
+        click_during_flood(d, &x, probe.as_ref(), prompt_screen, phase);
         // The other notebook takes the keyboard by the keyboard (Alt+Right: the pane to the
-        // right, spec §3.1). A click is tried after the samples: during a flood the window
-        // takes it back (the check below).
+        // right, spec §3.1), whatever the click did; from the right-hand pane it stays there.
         d.desktop.keys("alt+Right");
         pause(300);
         d.shot(&format!("h-1-{}", if a11y { "at-on" } else { "at-off" }));
@@ -1753,33 +1788,6 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         // At most three seconds a glyph: a window that does not answer then is not waited for.
         let busy = probe.as_ref().map(|p| probe_samples(&x, p, 40, Duration::from_secs(3)));
         let probed = started.elapsed().as_secs_f64();
-        // A click on the other notebook's prompt while the flood still runs: the flood's pane
-        // takes the keyboard back first (Alt+Left), then the click, then one key.
-        if let Some(p) = probe.as_ref().filter(|_| !procs::with_arg("flood.py").is_empty()) {
-            d.desktop.keys("alt+Left");
-            pause(300);
-            d.desktop.click(prompt_screen.0, prompt_screen.1);
-            let (shown, _) = probe_samples(&x, p, 1, Duration::from_secs(3));
-            d.checks.known(
-                "H",
-                &format!(
-                    "{phase}: a click on the other notebook during the flood gives it the keyboard"
-                ),
-                !shown.is_empty(),
-                format!(
-                    "{}; the window's root moves the focus back to the pane its workbench says is \
-                     focused on every daemon message, before the frame that tells the workbench \
-                     of the click (crates/console-ui/src/root.rs `sync_focus`; GPUI's focus-in \
-                     listeners run after a draw)",
-                    if shown.is_empty() {
-                        "the key's glyph did not show within 3 s"
-                    } else {
-                        "the key's glyph showed"
-                    }
-                ),
-            );
-            d.desktop.keys("alt+Right");
-        }
         let ended = wait_until(1200, || {
             peak_daemon = peak_daemon.max(rss(daemon_pid));
             peak_gui = peak_gui.max(rss(gui_pid));

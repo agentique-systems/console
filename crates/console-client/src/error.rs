@@ -8,7 +8,7 @@ use console_platform::spawn::SpawnError;
 use console_protocol::Channel;
 use console_protocol::client::Reply;
 use console_protocol::common::handshake::HandshakeError;
-use console_protocol::common::{ConvertError, DaemonVersions, ErrorCode, RemoteError};
+use console_protocol::common::{ConvertError, DaemonVersions, ErrorCode, ErrorReason, RemoteError};
 
 /// Why a client operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -100,6 +100,15 @@ impl ClientError {
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
             ClientError::Remote(remote) => Some(remote.code),
+            _ => None,
+        }
+    }
+
+    /// The reason the daemon gave with a typed error, if any (client protocol 2.3).
+    #[must_use]
+    pub fn reason(&self) -> Option<ErrorReason> {
+        match self {
+            ClientError::Remote(remote) => remote.reason,
             _ => None,
         }
     }

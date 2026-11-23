@@ -96,7 +96,7 @@ impl Fixture {
             match report {
                 Done::Effects(effects) => self.hub.execute(effects),
                 // No budget is reached by these tests' output.
-                Done::Pruned(_) => {}
+                Done::Pruned(_) | Done::AssetsLost(_) => {}
                 Done::Failed(why) => panic!("the store failed: {why}"),
             }
         }

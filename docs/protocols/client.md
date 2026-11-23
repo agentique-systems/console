@@ -417,7 +417,10 @@ events). Deleting a cell removes its items; a clear removes the output's items w
   `NOT_FOUND`.
 - *Asset quotas* (spec §9.5, §10.1 "Quota + LRU"; *tunable*). The daemon keeps at most 256 MB
   of assets per kernel session (spec §9.5's per-session number), 512 MB per document, and 1 GB in
-  all. An upload counts its whole declared size from its first part on, and each item's content
+  all. An upload reserves its whole declared size from its first part on (it evicts nothing then:
+  the least recently used assets make room for it once it is complete, so an upload that never
+  finishes costs no other asset), and unfinished uploads hold at most half of a session's quota
+  and half of the total, so a producer that trickles an upload cannot pin more. Each item's content
   (its payload and its whole fallback text) counts against its document's quota and the total.
   Assets and item contents are not output and do not count against the output budgets of spec
   §10.3. When a quota is full the least recently used assets go first, those of pinned or
@@ -425,8 +428,11 @@ events). Deleting a cell removes its items; a clear removes the output's items w
   then is not stored, and its item becomes an ERROR item ("over its quota"); an item whose
   content would exceed one keeps only the start of its fallback text, as an ERROR item. A kernel
   session has at most 16 uploads unfinished at a time, and an upload that receives nothing for
-  60 s is given up; an item naming such an asset becomes an ERROR item too. An upload goes on
-  across a daemon restart from the parts the daemon had acknowledged.
+  60 s is given up; an item naming such an asset becomes an ERROR item too. An asset the
+  daemon's store fails to keep (a failed write or flush) ends the same way: an item that names it
+  is an ERROR item, also one already added (replaced in place by a delta). An upload goes on
+  across a daemon restart from the parts the daemon had acknowledged; its 60 s count from its
+  host's reconnection.
 - `fetch_item(item)` answers `item_content`: the payload (for a kind the daemon knows, the
   canonical JSON it validated for that kind; empty for an error item) and the whole fallback
   text, together at most 1 MB, so one frame. Immutable: cache it by item ID. `NOT_FOUND` once
@@ -541,13 +547,17 @@ boundaries, inside the distribution, never by rewriting strings in a client.
   (`ResolvedLink::try_from`): a daemon or host of another build cannot make a client open one.
 
 **Typing indicator** (spec §4.6, §7.6, Scenario K; 2.3). `kernel_session_changed` also carries
-the time of the last input event the daemon accepted for the session (`last_input_at_ms`, absent:
-none since the daemon started) and whether it came on this connection (`last_input_here`). A
-pane shows "another client typed here" while the last input is another connection's and less
-than 10 s *(tunable)* old (`client::LastInput::another_client_typed`; one machine, one clock).
-The daemon reports input only when the last input's connection changed or its last report is
-older than 2 s *(tunable)*, so typing never floods the subscribers. A client that reconnected
-sees its own earlier input as another's until it types again.
+the time of the last typing the daemon accepted for the session (`last_input_at_ms`, absent:
+none since the daemon started) and whether it came on this connection (`last_input_here`).
+Typing is what makes a client the size authority (spec §7.6): a key press or repeat, text, a
+paste; not a key release (a window that loses the focus releases the keys still held), a focus
+report, or a mouse event. The daemon reports typing only when the typing connection changed or
+its last report is older than 2 s *(tunable)*, so typing never floods the subscribers; such a
+report is the session's status unchanged, and goes to connections of 2.3 only. A pane shows
+"another client typed here" while the last typing is another connection's and less than 10 s
+*(tunable)* plus those 2 s old, so at least 10 s after the last key
+(`client::LastInput::another_client_typed`; one machine, one clock). A client that reconnected
+sees its own earlier typing as another's until it types again.
 
 **Daemon control.** `daemon_status` answers the daemon version, channel, instance ID, uptime,
 connected clients, and live kernel sessions, and (2.3) its build. `stop_daemon` is refused with
@@ -582,7 +592,10 @@ without that explicit choice.
 **Paste.** A paste larger than one frame is sent as several `paste` parts in order, the first
 with `first`, the last with `last` (a paste that fits is one part with both). The daemon keeps
 one paste open per kernel session (`console_domain::input::PasteOrder`): while it is open,
-other input to the session is answered `BUSY`; a part that does not continue it (another
+other input to the session is answered `BUSY`, on a 2.3 connection with the reason
+`PASTE_OPEN` ("Errors"): it got no number in the session's input order, and the client may
+send it again once the paste ended (the GUI does, for a few seconds, so that a key typed in one
+window while another pastes is not lost); a part that does not continue it (another
 client, `first` while open, a later part while none is open) is answered `UNSUPPORTED`; when
 the pasting client disconnects, the run ends, or the paste has seen no part for 5 s
 *(tunable)*, the daemon sends the empty `last` part itself.
@@ -631,6 +644,13 @@ Exactly the codes of spec §7.3: `STALE_REVISION`, `NOT_FOUND`, `PERMISSION_DENI
 `INCOMPATIBLE_VERSION`, `BUSY` (the target's state does not allow it), `INTERNAL`. Messages
 never contain terminal output, command text, or secrets.
 
+Since 2.3 an error may carry a machine-readable `reason` (`ErrorReason`,
+`console_protocol::common::ErrorReason`) where the code alone does not let a client act on it;
+it is never sent on a connection of an earlier minor, and an unknown value reads as none. One
+so far: `PASTE_OPEN`, with `BUSY` for an `input` while another client's paste is open on the
+kernel session ("Paste"). A `BUSY` without a reason (the run is not running, the session's input
+is backed up) says nothing about when trying again could succeed.
+
 ## Synchronization (spec §7.4)
 
 Three kinds of data, one mechanism each. No message lays text out for a client's width.
@@ -668,7 +688,8 @@ Three kinds of data, one mechanism each. No message lays text out for a client's
    without control characters (spec §12.2), valid paths.
 
 After `subscribe_kernel_sessions` the daemon sends `kernel_session_changed` for every kernel
-session it holds, one per frame, then one for each change, in the order the changes happened;
+session it holds, one per frame, then one for each change, in the order the changes happened
+(on a 2.3 connection also a status unchanged but for its last typing: "Typing indicator");
 a client that falls behind may get only the latest state of a session (never one session's
 change before another session's earlier one: a restarted kernel's end comes before its
 successor's start). Since 2.3 each carries the session's last input for the typing indicator

@@ -1414,10 +1414,12 @@ fn cell_in<'d>(
     positions: &HashMap<CellId, usize>,
     id: CellId,
 ) -> Option<&'d Cell> {
-    match positions.get(&id).and_then(|at| document.cells().get(*at)) {
-        Some(cell) if cell.id == id => Some(cell),
-        _ => document.cell(id),
-    }
+    let Some(&at) = positions.get(&id) else { return document.cell(id) };
+    let cell = document.cells().get(at).filter(|cell| cell.id == id);
+    // The index follows every delta; a position that names another cell is a bug in
+    // `reindex_after`, which release builds survive by the search below.
+    debug_assert!(cell.is_some(), "the index places cell {id:?} at {at}, where it is not");
+    cell.or_else(|| document.cell(id))
 }
 
 /// The output streams a cell holds.

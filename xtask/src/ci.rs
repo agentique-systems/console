@@ -389,7 +389,20 @@ fn plan(args: &Args, toolchain: &Toolchain) -> Vec<Planned> {
             Step::Fmt => one(step, cargo(&["fmt", "--all", "--check"], false, &[])),
             Step::Hygiene => one(step, Action::Hygiene),
             Step::Clippy => {
-                one(step, cargo(&["clippy"], true, &["--all-targets", "--", "-D", "warnings"]))
+                let lints = ["--all-targets", "--", "-D", "warnings"];
+                let mut planned = one(step, cargo(&["clippy"], true, &lints));
+                // The window's frame timer (`console-ui` feature `profile`: M-06 on the farm's
+                // desktops) is built by no other step.
+                if scope_packages(args).contains(&"console-ui") {
+                    let head = ["clippy", "-p", "console-ui", "--features", "profile"];
+                    planned.push(Planned {
+                        step,
+                        label: "clippy profile".to_string(),
+                        action: cargo(&head, false, &lints),
+                        note: None,
+                    });
+                }
+                planned
             }
             Step::Nextest => one(step, Action::Cargo(nextest_args(args))),
             Step::Check => TARGETS
@@ -868,6 +881,20 @@ mod tests {
         assert!(lines(&args, &linux_arm64())[2].starts_with(
             "clippy: cargo clippy -p console -p console-client -p console-ui -p console-gui "
         ));
+    }
+
+    /// `ci --gui` lints `console-ui` with its frame timer too (feature `profile`), which no
+    /// other step builds.
+    #[test]
+    fn gui_lints_the_frame_timer() {
+        let profile = "clippy profile: cargo clippy -p console-ui --features profile --all-targets -- -D warnings";
+        for args in [&["--gui"][..], &["-p", "console-ui"]] {
+            let all = lines(&parse(args).unwrap(), &linux_arm64());
+            let at = all.iter().position(|line| line == profile).expect(profile);
+            assert!(all[at - 1].starts_with("clippy: "), "{all:#?}");
+        }
+        let plain = lines(&parse(&[]).unwrap(), &linux_arm64());
+        assert!(!plain.iter().any(|line| line.starts_with("clippy profile")), "{plain:#?}");
     }
 
     /// `ci --gui` builds the daemon and the session host the GUI crates' end-to-end tests start

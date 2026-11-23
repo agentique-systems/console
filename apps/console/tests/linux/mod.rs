@@ -8,8 +8,8 @@
 //!   ImageMagick or `grim`; [`x11`] closes windows and reads and owns the X selections.
 //! * [`driver`] is the window as the scenarios see it (panes, cells, outputs, the editor's
 //!   focus), with named checks ([`checks`]); [`procs`] finds the processes a scenario watches.
-//! * [`notebook`], [`workbench`] and [`spike`] are the scenarios: the same list and the same
-//!   checks as `tests/scenarios.ps1` and `tests/workbench.ps1` on Windows, with bash for
+//! * [`notebook`], [`workbench`], [`windows`] and [`spike`] are the scenarios: the same list and
+//!   the same checks as `tests/scenarios.ps1` and `tests/workbench.ps1` on Windows, with bash for
 //!   PowerShell, and Spike I's Linux cases.
 //!
 //! Everything here runs only in a desktop run of the build farm, as its standard user
@@ -28,6 +28,7 @@ pub(crate) mod notebook;
 pub(crate) mod procs;
 pub(crate) mod scale;
 pub(crate) mod spike;
+pub(crate) mod windows;
 pub(crate) mod workbench;
 pub(crate) mod x11;
 

@@ -30,10 +30,19 @@
 //! The daemon's workbench stream (client protocol 2.3) says what changed. The window shows a
 //! new view another program made only when that program opened a runbook: a view it did not know,
 //! whose one pane shows a notebook that was itself new on the stream just before
-//! (`console runbook open` imports a notebook, then makes its view; [`Workbench::changed`]).
-//! Views other clients make otherwise only appear in the sidebar. The view the window was
-//! started to show is shown once listed ([`Workbench::follow`]). A runbook the window opens
-//! (spec §3.7) gets a view of its own in the shown view's workspace, and is shown.
+//! (`console runbook open` imports a notebook, then makes its view; [`Workbench::changed`]),
+//! and of several windows of one GUI only the one that was active last, never because another
+//! window of the GUI made the view ([`Workbench::changed_with`]). Views other clients make
+//! otherwise only appear in the sidebar. The view the window was started to show is shown once
+//! listed ([`Workbench::follow`]). A runbook the window opens (spec §3.7) gets a view of its own
+//! in the shown view's workspace, and is shown.
+//!
+//! # Windows (F-032)
+//!
+//! Every window has its own workbench, over its own connection. A notebook moved to a new
+//! window, or shown in a new one as well, gets a view of its own, which a new window shows
+//! ([`Workbench::move_to_new_window`], [`Workbench::show_in_new_window`],
+//! [`Workbench::take_windows_to_open`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,6 +124,9 @@ enum Pending {
     SetSettings { name: String },
     /// A run batch of `document`: its runs, or its refusal, go to the pane that watches it.
     RunCells { document: DocumentId },
+    /// A view of its own for a notebook, shown in a new window once it exists; with `from`, the
+    /// pane it came from is closed then (the notebook moved).
+    WindowView { from: Option<(ViewId, PaneId)> },
     /// Anything else; `what` names it in a notice when it fails.
     Other { what: &'static str },
 }
@@ -205,6 +217,11 @@ pub struct Workbench {
     fresh: Vec<SurfaceId>,
     /// Run batches answered since the last call of [`Workbench::take_batch_answers`].
     batches: Vec<(DocumentId, Option<Vec<RunId>>)>,
+    /// Views to show in new windows, since the last call of
+    /// [`Workbench::take_windows_to_open`].
+    windows_to_open: Vec<ViewId>,
+    /// Notebooks this window created, since the last call of [`Workbench::take_created`].
+    created: Vec<SurfaceId>,
 }
 
 /// How many new notebooks [`Workbench::changed`] remembers.
@@ -242,6 +259,8 @@ impl Workbench {
             settings: None,
             fresh: Vec::new(),
             batches: Vec::new(),
+            windows_to_open: Vec::new(),
+            created: Vec::new(),
         }
     }
 
@@ -406,6 +425,7 @@ impl Workbench {
             (Pending::NewNotebook { view, target, edge }, Ok(WorkbenchReply::Surface(surface))) => {
                 let surface_id = surface.id;
                 self.surfaces.insert(surface_id, surface);
+                self.created.push(surface_id);
                 requests.extend(self.place_new_surface(view, target, edge, surface_id));
                 requests.push(self.op(
                     WorkbenchOp::StartKernel { surface: surface_id, size: None },
@@ -433,6 +453,7 @@ impl Workbench {
             (Pending::OpenRunbook { workspace, title }, Ok(WorkbenchReply::Surface(surface))) => {
                 let surface_id = surface.id;
                 self.surfaces.insert(surface_id, surface);
+                self.created.push(surface_id);
                 let workspace = workspace
                     .filter(|id| self.workspaces.iter().any(|w| w.id == *id))
                     .or_else(|| self.workspaces.first().map(|w| w.id));
@@ -457,6 +478,17 @@ impl Workbench {
             }
             (Pending::RunCells { document }, Ok(WorkbenchReply::Runs(runs))) => {
                 self.batches.push((document, Some(runs)));
+            }
+            // The notebook's own view exists: a new window shows it; a moved notebook leaves
+            // the pane it came from (a layout transaction there; nothing ends).
+            (Pending::WindowView { from }, Ok(WorkbenchReply::View(view))) => {
+                let view_id = view.id;
+                self.upsert_view(view);
+                if let Some((from, pane)) = from {
+                    requests.extend(self.change(from, LayoutOp::Remove { pane }, true));
+                }
+                self.windows_to_open.push(view_id);
+                self.reconcile_selection();
             }
             (Pending::RunCells { document }, Err(error)) => {
                 self.notice_error("The commands did not run", &error);
@@ -483,6 +515,12 @@ impl Workbench {
                     Pending::Settings => "The workspace's settings could not be read",
                     Pending::SetSettings { .. } => "The clipboard setting could not be changed",
                     Pending::RunCells { .. } => "The commands did not run",
+                    Pending::WindowView { from: Some(_) } => {
+                        "The notebook could not be moved to a new window"
+                    }
+                    Pending::WindowView { from: None } => {
+                        "The notebook could not be shown in a new window"
+                    }
                     Pending::Other { what } => what,
                     Pending::Layout(_) => "The layout could not be changed",
                 };
@@ -552,18 +590,34 @@ impl Workbench {
     }
 
     /// What the daemon's workbench stream said changed (client protocol 2.3), and what to ask
-    /// next. A view this window did not know is shown once listed (see the module
-    /// documentation). A view or a surface it knows is brought up to date in place, unless a
-    /// layout transaction of the window's own is on its way: its answer brings the view. Other
-    /// changes list the workbench again.
+    /// next: [`Workbench::changed_with`] for a window that follows every runbook another
+    /// program opens.
     pub fn changed(&mut self, change: WorkbenchChange) -> Vec<DaemonRequest> {
+        self.changed_with(change, |_| true)
+    }
+
+    /// What the daemon's workbench stream said changed (client protocol 2.3), and what to ask
+    /// next. A view this window did not know is shown once listed when it is a runbook another
+    /// program opened (see the module documentation) and `follows` says this window shows that
+    /// notebook: not when another window of this GUI made it, which shows it itself (spec §2.2:
+    /// a window shows what it asked for), and in one window of several only. A view or a
+    /// surface it knows is brought up to date in place, unless a layout transaction of the
+    /// window's own is on its way: its answer brings the view. Other changes list the
+    /// workbench again.
+    pub fn changed_with(
+        &mut self,
+        change: WorkbenchChange,
+        follows: impl Fn(SurfaceId) -> bool,
+    ) -> Vec<DaemonRequest> {
         match change {
             WorkbenchChange::View(view) => {
                 let Some(state) = self.views.get(&view.id) else {
                     let panes = view.panes();
                     let opened = view.archived_at.is_none()
                         && panes.len() == 1
-                        && panes.iter().all(|pane| self.fresh.contains(&pane.surface));
+                        && panes.iter().all(|pane| {
+                            self.fresh.contains(&pane.surface) && follows(pane.surface)
+                        });
                     if opened {
                         self.follow = Some(view.id);
                     }
@@ -834,13 +888,18 @@ impl Workbench {
             surfaces: self.surfaces.values().cloned().collect(),
             profiles: self.profiles.clone(),
         };
-        let selection = Selection {
+        (state, self.selection())
+    }
+
+    /// The window's own selection (spec §2.2, §10.4): what the window cache keeps of it.
+    #[must_use]
+    pub fn selection(&self) -> Selection {
+        Selection {
             active: self.active,
             focused: self.focused.clone(),
             maximized: self.maximized.clone(),
             collapsed: self.collapsed.clone(),
-        };
-        (state, selection)
+        }
     }
 
     /// The sidebar's entries in order (spec §3.1): each workspace, then (unless it is collapsed)
@@ -1122,6 +1181,53 @@ impl Workbench {
             None => LayoutOp::Restore(Some(LayoutNode::single(new))),
         };
         self.change(target, op, true)
+    }
+
+    /// Moves the notebook of `pane` of `view` to a new window (spec §3.9 "move a surface to
+    /// another … window", F-032): a view of its own in the same workspace, named after the
+    /// notebook, is created; once it exists the pane here is closed (a layout transaction) and
+    /// a new window shows that view ([`Workbench::take_windows_to_open`]). The notebook's kernel
+    /// is not touched.
+    pub fn move_to_new_window(&mut self, view: ViewId, pane: PaneId) -> Vec<DaemonRequest> {
+        self.window_view(view, pane, true)
+    }
+
+    /// Shows the notebook of `pane` of `view` in a new window as well (F-032): a view of its own
+    /// in the same workspace, which a new window shows once it exists. The pane here stays.
+    pub fn show_in_new_window(&mut self, view: ViewId, pane: PaneId) -> Vec<DaemonRequest> {
+        self.window_view(view, pane, false)
+    }
+
+    fn window_view(&mut self, view: ViewId, pane: PaneId, moved: bool) -> Vec<DaemonRequest> {
+        if !self.connected {
+            self.notices.push("Not connected to the daemon: no view can be made now.".to_owned());
+            return Vec::new();
+        }
+        let Some(workspace) = self.view(view).map(|v| v.workspace) else { return Vec::new() };
+        let Some(surface) = self.layout(view).and_then(|l| l.pane(pane).map(|p| p.surface)) else {
+            return Vec::new();
+        };
+        let name = self
+            .surface(surface)
+            .map_or_else(|| "Notebook".to_owned(), |s| s.title.chars().take(200).collect());
+        vec![self.op(
+            WorkbenchOp::CreateView {
+                workspace,
+                name,
+                layout: Some(LayoutNode::single(Pane::new(surface))),
+            },
+            Pending::WindowView { from: moved.then_some((view, pane)) },
+        )]
+    }
+
+    /// The views to show in new windows since the last call, in order.
+    pub fn take_windows_to_open(&mut self) -> Vec<ViewId> {
+        std::mem::take(&mut self.windows_to_open)
+    }
+
+    /// The notebooks this window created since the last call (new notebooks, runbooks).
+    pub fn take_created(&mut self) -> Vec<SurfaceId> {
+        std::mem::take(&mut self.created)
     }
 
     /// Swaps the focused pane of `view` with its neighbour in `direction` (spec §3.9 "swap";

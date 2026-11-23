@@ -104,17 +104,58 @@ impl ItemMessage {
     /// The message as JSON, for a producer.
     #[must_use]
     pub fn to_json(&self) -> Vec<u8> {
-        let mut object = Map::new();
-        object.insert("crop".into(), Value::from(CROP_VERSION));
-        object.insert("kind".into(), Value::from(self.kind.as_str()));
-        object.insert("schema_version".into(), Value::from(self.schema_version));
-        object.insert("fallback_text".into(), Value::from(self.fallback_text.as_str()));
-        object.insert("payload".into(), self.payload.clone());
-        if !self.assets.is_empty() {
-            let names = self.assets.iter().map(|name| Value::from(name.as_str())).collect();
-            object.insert("assets".into(), Value::Array(names));
+        /// The message as it goes on the wire.
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            crop: u64,
+            kind: &'a str,
+            schema_version: u32,
+            fallback_text: &'a str,
+            payload: Shortest<'a>,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            assets: &'a [String],
         }
-        serde_json::to_vec(&Value::Object(object)).unwrap_or_default()
+        let wire = Wire {
+            crop: CROP_VERSION,
+            kind: &self.kind,
+            schema_version: self.schema_version,
+            fallback_text: &self.fallback_text,
+            payload: Shortest(&self.payload),
+            assets: &self.assets,
+        };
+        serde_json::to_vec(&wire).unwrap_or_default()
+    }
+}
+
+/// A JSON value written with its floating-point numbers in their shortest form
+/// ([`crate::table::serialize_number`]), so that a payload a producer measured by its canonical
+/// text is no larger on the wire (`1e15`, not `1000000000000000.0`).
+struct Shortest<'a>(&'a Value);
+
+impl Serialize for Shortest<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap as _, SerializeSeq as _};
+        match self.0 {
+            Value::Number(number) if number.is_f64() => match number.as_f64() {
+                Some(value) => crate::table::serialize_number(value, serializer),
+                None => number.serialize(serializer),
+            },
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&Shortest(item))?;
+                }
+                seq.end()
+            }
+            Value::Object(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    map.serialize_entry(key, &Shortest(value))?;
+                }
+                map.end()
+            }
+            other => other.serialize(serializer),
+        }
     }
 }
 

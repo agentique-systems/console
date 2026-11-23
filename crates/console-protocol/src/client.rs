@@ -1387,11 +1387,21 @@ pub struct LastInput {
 }
 
 impl LastInput {
-    /// Whether a pane shows "another client typed here" at `now` (spec §4.6).
+    /// When the indicator for this input ends: [`TYPING_INDICATOR`] after it, plus
+    /// [`INPUT_REPORT_INTERVAL`], since the daemon reports steady typing only that often and
+    /// the last key can be that much younger than the last report. So the indicator shows at
+    /// least 10 s after the last key, and at most 12 s.
+    #[must_use]
+    pub fn indicator_ends(&self) -> Timestamp {
+        let window = TYPING_INDICATOR.saturating_add(INPUT_REPORT_INTERVAL);
+        Timestamp(self.at.0.saturating_add(u64::try_from(window.as_millis()).unwrap_or(u64::MAX)))
+    }
+
+    /// Whether a pane shows "another client typed here" at `now` (spec §4.6): the input is
+    /// another connection's, and `now` is before [`Self::indicator_ends`].
     #[must_use]
     pub fn another_client_typed(&self, now: Timestamp) -> bool {
-        let window = u64::try_from(TYPING_INDICATOR.as_millis()).unwrap_or(u64::MAX);
-        !self.here && now.0.saturating_sub(self.at.0) < window
+        !self.here && now < self.indicator_ends()
     }
 }
 

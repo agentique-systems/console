@@ -266,6 +266,106 @@ fn a_connection_carries_the_notebook_both_ways() {
     );
 }
 
+/// Spec §4.6, §7.6, Scenario K: two windows are two connections. Their keys to one live cell
+/// reach the daemon in the order they were typed, each once; each window learns from the
+/// kernel session's status who typed last, `here` only for its own keys (client 2.3).
+#[test]
+fn two_windows_type_into_one_live_cell_and_each_learns_who_typed() {
+    let daemon = NotebookDaemon::start("ui-two");
+    let (Connected { link: mut first, requests: to_first, .. }, _) = open(&daemon);
+    let (Connected { link: mut second, requests: to_second, .. }, _) = open(&daemon);
+    let (first, second) = (first.as_mut(), second.as_mut());
+    daemon.kernel_session_changed(kernel(&daemon));
+    until(first, |e| matches!(e, DaemonEvent::Kernel(_)));
+    until(second, |e| matches!(e, DaemonEvent::Kernel(_)));
+
+    // A command runs in a live cell both windows show.
+    let document = daemon.document().id();
+    send(&to_first, DaemonRequest::Submit { document, text: "cat".to_owned() });
+    eventually(|| daemon.document().runs().next().is_some());
+    let run = daemon.document().runs().next().map(|run| run.id).expect("the submitted run");
+    daemon
+        .change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0))
+        .expect("the run starts");
+
+    // Interleaved, a key at a time from each window.
+    let typed = [(true, "a1"), (false, "b1"), (true, "a2"), (false, "b2"), (false, "b3")];
+    for (count, (from_first, text)) in typed.iter().enumerate() {
+        let to = if *from_first { &to_first } else { &to_second };
+        send(to, DaemonRequest::Input { run, event: InputEvent::Text((*text).to_owned()) });
+        eventually(|| daemon.inputs().len() > count);
+    }
+    let texts: Vec<String> = daemon
+        .inputs()
+        .into_iter()
+        .map(|(_, event)| match event {
+            InputEvent::Text(text) => text,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(texts, ["a1", "b1", "a2", "b2", "b3"], "in order, each once");
+
+    // The second window typed last: it is told so with `here`, the first without.
+    let last_input = |link: &mut dyn Link, here: bool| {
+        until(link, |e| matches!(e, DaemonEvent::LastInput { input, .. } if input.here == here))
+    };
+    let DaemonEvent::LastInput { kernel: told, .. } = last_input(&mut *first, false) else {
+        unreachable!()
+    };
+    assert_eq!(told, daemon.kernel_session());
+    last_input(&mut *second, true);
+}
+
+/// Client.md "Paste" (2.3), Scenario K: one window pastes more than 256 KiB (in two parts)
+/// while another types. The daemon refuses the other window's key while the paste is open
+/// (`BUSY`, `PASTE_OPEN`); the window sends it again, so every key arrives once, in order,
+/// after the paste: none is lost, a key never overtakes the one before it.
+#[test]
+fn keys_typed_while_another_window_pastes_arrive_once_and_in_order() {
+    let daemon = NotebookDaemon::start("ui-paste-two");
+    let (Connected { link: _first, requests: to_first, .. }, _) = open(&daemon);
+    let (Connected { link: _second, requests: to_second, .. }, _) = open(&daemon);
+    let document = daemon.document().id();
+    send(&to_first, DaemonRequest::Submit { document, text: "cat".to_owned() });
+    eventually(|| daemon.document().runs().next().is_some());
+    let run = daemon.document().runs().next().map(|run| run.id).expect("the submitted run");
+    daemon
+        .change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0))
+        .expect("the run starts");
+
+    let parts = [
+        PastePart { text: "p".repeat(console_client::PASTE_PART_BYTES), first: true, last: false },
+        PastePart { text: "q".to_owned(), first: false, last: true },
+    ];
+    let paste =
+        |part: &PastePart| DaemonRequest::Input { run, event: InputEvent::Paste(part.clone()) };
+    send(&to_first, paste(&parts[0]));
+    eventually(|| daemon.accepted_inputs().len() == 1);
+    // The second window types while the paste is open.
+    let keys = ["l", "s"].map(|key| InputEvent::Text(key.to_owned()));
+    for key in &keys {
+        send(&to_second, DaemonRequest::Input { run, event: key.clone() });
+    }
+    eventually(|| daemon.inputs().iter().any(|(_, event)| *event == keys[0]));
+    assert_eq!(daemon.accepted_inputs().len(), 1, "refused while the paste is open");
+    send(&to_first, paste(&parts[1]));
+    eventually(|| daemon.accepted_inputs().len() == 4);
+    let accepted: Vec<InputEvent> =
+        daemon.accepted_inputs().into_iter().map(|(_, event)| event).collect();
+    assert_eq!(
+        accepted,
+        [
+            InputEvent::Paste(parts[0].clone()),
+            InputEvent::Paste(parts[1].clone()),
+            keys[0].clone(),
+            keys[1].clone(),
+        ]
+    );
+    // Nothing more comes: each key once.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(daemon.accepted_inputs().len(), 4);
+}
+
 #[test]
 fn a_refused_request_comes_back_as_a_failure_and_a_lost_connection_ends_the_link() {
     let daemon = NotebookDaemon::start("ui-fail");
@@ -291,6 +391,45 @@ fn a_refused_request_comes_back_as_a_failure_and_a_lost_connection_ends_the_link
 }
 
 // --- stream messages without a connection ----------------------------------------------------
+
+/// Client 2.3: the daemon repeats a kernel session's status unchanged to say who typed last;
+/// the window hears only changes of the status (the typing report goes to the panes of that
+/// session), and an ended session is not remembered.
+#[test]
+fn an_unchanged_kernel_status_is_passed_on_once() {
+    let launch = LaunchSpec {
+        env: ExecEnv::Host,
+        program: "bash".to_owned(),
+        args: Vec::new(),
+        cwd: None,
+        env_overrides: Vec::new(),
+        level: KernelLevel::Full,
+    };
+    let live = KernelSessionInfo {
+        id: KernelSessionId::new(),
+        surface: SurfaceId::new(),
+        launch,
+        level: KernelLevel::Full,
+        state: KernelState::Idle,
+        size: TerminalSize::new(80, 24).expect("a valid size"),
+        cwd: None,
+        fallback_run: None,
+    };
+    let mut statuses = Statuses::default();
+    assert!(statuses.changes(&live), "the first status");
+    assert!(!statuses.changes(&live), "the same again: a typing report");
+    let resized = KernelSessionInfo { size: TerminalSize::new(100, 30).unwrap(), ..live.clone() };
+    assert!(statuses.changes(&resized));
+    assert!(!statuses.changes(&resized));
+    let other = KernelSessionInfo { id: KernelSessionId::new(), ..live.clone() };
+    assert!(statuses.changes(&other), "another session");
+    let ended = KernelSessionInfo {
+        state: KernelState::Ended(console_domain::kernel::KernelExit::Code(0)),
+        ..live
+    };
+    assert!(statuses.changes(&ended));
+    assert_eq!(statuses.0.len(), 1, "the ended session is forgotten");
+}
 
 fn page_answers(document: &Document) -> Vec<Answer> {
     let pages = snapshot_pages(&document.snapshot(), 120).expect("pages");

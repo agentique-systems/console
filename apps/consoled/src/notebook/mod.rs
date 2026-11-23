@@ -517,12 +517,8 @@ impl Notebook {
         }
         notebook.default_profile = store.default_profile()?;
         notebook.detected = store.profile_detections()?.into_iter().collect();
-        notebook.assets = items::AssetBook::load(
-            store.assets()?,
-            store.resumed_uploads(),
-            store.item_sizes()?,
-            tokio::time::Instant::now(),
-        );
+        notebook.assets =
+            items::AssetBook::load(store.assets()?, store.resumed_uploads(), store.item_sizes()?);
         // A batch keeps its rule across a restart (client 2.3 "Run batches"); one with no run
         // left to stop is done.
         for stored in store.run_batches()? {

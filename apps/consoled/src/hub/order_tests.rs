@@ -97,7 +97,7 @@ impl Fixture {
                 any = true;
                 match done {
                     Done::Effects(effects) => self.hub.execute(effects),
-                    Done::Pruned(_) => {}
+                    Done::Pruned(_) | Done::AssetsLost(_) => {}
                     Done::Failed(why) => panic!("the store failed: {why}"),
                 }
             }

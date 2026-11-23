@@ -523,8 +523,10 @@ impl NotebookModel {
                 }
             }
             // The input editor's and the find bar's answers: the pane passes them on. The
-            // workbench's and the clipboard's are the window's.
+            // workbench's and the clipboard's are the window's; the last input is the pane's
+            // typing indicator.
             DaemonEvent::Completions { .. }
+            | DaemonEvent::LastInput { .. }
             | DaemonEvent::History { .. }
             | DaemonEvent::SearchResults { .. }
             | DaemonEvent::SearchBusy { .. }
@@ -731,6 +733,12 @@ impl NotebookModel {
     /// The runs that are running, as the document view keeps them (no pass over every run).
     fn running(&self) -> BTreeSet<RunId> {
         self.view.running_runs().clone()
+    }
+
+    /// Whether `run` is running now.
+    #[must_use]
+    pub fn is_running(&self, run: RunId) -> bool {
+        self.view.running_runs().contains(&run)
     }
 
     fn size_of(&self, source: OutputSource) -> Option<OutputSize> {

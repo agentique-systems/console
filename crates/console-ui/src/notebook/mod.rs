@@ -19,6 +19,7 @@
 mod commands;
 mod find;
 mod model;
+mod pacing;
 mod pane;
 mod runbook;
 mod runs;
@@ -49,9 +50,9 @@ pub use model::{
 };
 pub use pane::{
     DRAFT_SAVE_DELAY, FETCH_RETRY_DELAY, NotebookPane, PaneAction, PaneChrome, PaneEvent, PaneText,
-    cell_editor_id, cell_id, editor_request_id, editor_request_tag, history_row_id, live_screen_id,
-    markdown_id, markdown_link_id, markdown_row_id, output_id, pane_action_id, pane_id,
-    pane_node_id,
+    TYPING_TEXT, cell_editor_id, cell_id, editor_request_id, editor_request_tag, history_row_id,
+    live_screen_id, markdown_id, markdown_link_id, markdown_row_id, output_id, pane_action_id,
+    pane_id, pane_node_id,
 };
 pub use runs::{
     COMPARE_PAGE_LINES, Compared, Comparison, HISTORY_ROWS, HistoryRow, RunText, compare,

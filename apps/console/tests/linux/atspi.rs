@@ -157,6 +157,24 @@ impl Tree {
     pub(crate) fn focused(&self) -> Option<&Node> {
         self.nodes.iter().find(|node| node.focused())
     }
+
+    /// The part of the reading that is the window named `name` (an application with several
+    /// windows has a frame for each, under its root): that frame and everything below it, in
+    /// document order. `None` when there is no such window.
+    pub(crate) fn window(&self, name: &str) -> Option<Tree> {
+        let frame = self
+            .nodes
+            .iter()
+            .find(|node| node.parent == ROOT_PATH && node.name == name)
+            .or_else(|| self.nodes.iter().find(|node| node.name == name))?;
+        let mut nodes = vec![frame.clone()];
+        nodes.extend(self.descendants(frame).into_iter().cloned());
+        let mut children: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, node) in nodes.iter().enumerate().skip(1) {
+            children.entry(node.parent.clone()).or_default().push(index);
+        }
+        Some(Tree { nodes, children })
+    }
 }
 
 /// The session's accessibility bus.

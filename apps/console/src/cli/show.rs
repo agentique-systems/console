@@ -417,6 +417,37 @@ mod tests {
         assert!(shown.asset.is_none());
     }
 
+    /// Numbers in exponent form do not grow: what `console show` sends and what the daemon
+    /// stores (the same `console_crop::message::check`) are both as short as the file wrote them.
+    #[test]
+    fn numbers_in_exponent_form_are_as_short_on_the_wire_and_in_the_daemons_form() {
+        let rows = vec![r#"{"n":1e15,"m":2.5e-7}"#; 2000].join(",");
+        let file = format!("[{rows}]");
+        let (_dir, path) = temp_file("exponents.json", file.as_bytes());
+        let shown = prepare(&path, None).unwrap();
+        assert_eq!(shown.item.kind, KIND_TABLE);
+        let wire = String::from_utf8(shown.item.to_json()).unwrap();
+        // The bytes as sent, not parsed again (parsing into a `Value` would write the numbers
+        // out in full). The fallback text beside the payload writes numbers below 1e16 in full
+        // for people to read (`table::Cell::text`), without a `.0`.
+        let canonical = checks(&shown).unwrap();
+        assert!(wire.contains(r#""rows":[[1e15,2.5e-7],"#), "{}", &wire[..300]);
+        assert!(!wire.contains("1000000000000000.0"), "{}", &wire[..300]);
+        assert!(canonical.contains("1e15") && !canonical.contains("1000000000000000"));
+        // The payload the daemon stores is what the producer measured, and the message is that
+        // payload and the fallback text (escaped) and a little more.
+        assert!(canonical.len() <= file.len(), "{} > {}", canonical.len(), file.len());
+        let room = canonical.len() + 2 * shown.item.fallback_text.len() + 1_000;
+        assert!(wire.len() < room, "{} vs {}", wire.len(), room);
+        // A second pass changes nothing: the daemon's form is a fixed point.
+        let again = ItemMessage {
+            payload: serde_json::from_str(&canonical).unwrap(),
+            ..shown.item.clone()
+        };
+        let second = Shown { item: again, asset: None };
+        assert_eq!(checks(&second).unwrap(), canonical);
+    }
+
     #[test]
     fn formats_come_from_the_option_the_name_or_the_bytes() {
         let (_dir, path) = temp_file("data", br#"[{"a": 1}, {"a": 2}]"#);

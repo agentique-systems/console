@@ -418,7 +418,9 @@ mod tests {
                 for direction in [SortDirection::Ascending, SortDirection::Descending] {
                     let mut order = view.sorted_order(Some(Sort { column, direction }));
                     let tsv = view.tsv(Some(&order));
-                    prop_assert_eq!(tsv.lines().count(), view.row_count() + 1);
+                    // One line per row after the names; a last row of empty cells is an empty
+                    // last line, which `lines()` would not count.
+                    prop_assert_eq!(tsv.split('\n').count(), view.row_count() + 1);
                     order.sort_unstable();
                     let all: Vec<u32> = (0..view.row_count() as u32).collect();
                     prop_assert_eq!(order, all);

@@ -302,6 +302,11 @@ pub enum Done {
     /// (`crate::notebook::Notebook::output_pruned`); fetches meanwhile already report the
     /// store's first kept line (`crate::hub` `read_lines`).
     Pruned(Vec<Pruned>),
+    /// The store gave up these CROP assets (a part or a flush failed, or the asset could not be
+    /// recorded): they are not in the store and `fetch_asset` cannot find them. The daemon's
+    /// book ends their uploads and turns the items that name them into error items
+    /// (`crate::notebook::Notebook::assets_lost`).
+    AssetsLost(Vec<AssetId>),
     /// The store failed; the thread took no further job. The text names the failure, never
     /// stored content (spec §12.2).
     Failed(String),
@@ -544,6 +549,9 @@ struct StoreThread<'d> {
     uploads: HashMap<AssetId, AssetUpload>,
     /// Uploads given up whose records the next commit removes.
     forgotten: Vec<AssetId>,
+    /// Assets the store lost (it gave their uploads up, or could not record them) that the
+    /// daemon has not been told of ([`Done::AssetsLost`]).
+    lost: Vec<AssetId>,
 }
 
 fn run(
@@ -590,6 +598,7 @@ impl<'d> StoreThread<'d> {
             slow: SlowCommits::default(),
             uploads,
             forgotten: Vec::new(),
+            lost: Vec::new(),
         }
     }
 
@@ -740,7 +749,25 @@ impl<'d> StoreThread<'d> {
             }
             Step::AssetDrop(asset) => self.give_up(asset),
         }
+        self.report_lost();
         Ok(())
+    }
+
+    /// Tells the daemon which assets the store lost since it last did ([`Done::AssetsLost`]).
+    fn report_lost(&mut self) {
+        if self.lost.is_empty() {
+            return;
+        }
+        let lost = std::mem::take(&mut self.lost);
+        // The daemon may be gone already at shutdown; nothing waits then.
+        let _ = self.done.send(Done::AssetsLost(lost));
+    }
+
+    /// Gives up the upload of `asset` because the store could not go on with it, and notes that
+    /// the daemon has to be told.
+    fn lose(&mut self, asset: AssetId) {
+        self.give_up(asset);
+        self.lost.push(asset);
     }
 
     /// Writes a part of an asset to its upload, which the first part starts (`start`) unless the
@@ -760,6 +787,7 @@ impl<'d> StoreThread<'d> {
                     Ok(upload) => entry.insert(upload),
                     Err(error) => {
                         tracing::warn!(%error, "an asset could not be started");
+                        self.lost.push(asset);
                         return;
                     }
                 }
@@ -776,7 +804,7 @@ impl<'d> StoreThread<'d> {
         };
         if let Err(error) = written {
             tracing::warn!(%error, "an asset was given up");
-            self.give_up(asset);
+            self.lose(asset);
         }
     }
 
@@ -808,7 +836,7 @@ impl<'d> StoreThread<'d> {
             }
         }
         for asset in failed {
-            self.give_up(asset);
+            self.lose(asset);
         }
         synced
     }
@@ -970,17 +998,23 @@ impl<'d> StoreThread<'d> {
             if let Write::InsertAsset(asset) = write {
                 // An asset that cannot be recorded is lost, not the store: its item is served
                 // without it (`fetch_asset` NOT_FOUND).
+                // The daemon is told, so that its book ends the asset too.
                 match self.uploads.remove(&asset.id) {
                     Some(upload) if upload.is_complete() => {
                         if let Err(error) = txn.insert_asset(upload, &asset) {
                             tracing::warn!(%error, "an asset could not be recorded");
+                            self.lost.push(asset.id);
                         }
                     }
                     Some(upload) => {
                         tracing::warn!("an incomplete asset was not recorded");
                         upload.discard();
+                        self.lost.push(asset.id);
                     }
-                    None => tracing::warn!("an asset whose upload was given up was not recorded"),
+                    None => {
+                        tracing::warn!("an asset whose upload was given up was not recorded");
+                        self.lost.push(asset.id);
+                    }
                 }
                 continue;
             }
@@ -992,6 +1026,8 @@ impl<'d> StoreThread<'d> {
             refuse_missing_kernel(kernel, txn.set_acked_seq(kernel, seq))?;
         }
         txn.commit()?;
+        // The assets this commit could not record, and the uploads it gave up.
+        self.report_lost();
         for source in close {
             self.writers.remove(&source);
         }
@@ -1428,6 +1464,83 @@ mod tests {
         assert!(matches!(fx.reports.recv().await, Some(Done::Failed(_))));
         assert!(fx.reports.recv().await.is_none(), "the thread ended");
         assert!(fx.handle.reserve().await.is_err());
+        fx.thread.join().unwrap();
+    }
+
+    /// An upload the store gives up (a part that does not continue it, as a failed write would
+    /// leave it), and an asset it cannot record, are reported to the daemon, whose book would
+    /// otherwise keep an asset `fetch_asset` cannot find. An upload the daemon itself drops is
+    /// not.
+    #[tokio::test]
+    async fn assets_the_store_loses_are_reported_to_the_daemon() {
+        use console_domain::ids::DocumentId;
+
+        let mut fx = fixture();
+        let kernel = fx.kernel;
+        let document = DocumentId::new();
+        let pending = |id| PendingAsset {
+            id,
+            kernel_session: kernel,
+            document,
+            media_type: "image/png".into(),
+            size: 8,
+            received: 0,
+        };
+        let (broken, dropped, never) = (AssetId::new(), AssetId::new(), AssetId::new());
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                // `broken` is continued at the wrong place: given up, and reported.
+                Step::AssetPart {
+                    asset: broken,
+                    offset: 0,
+                    data: vec![1, 2, 3, 4],
+                    start: Some(pending(broken)),
+                },
+                Step::AssetPart { asset: broken, offset: 6, data: vec![5, 6], start: None },
+                // `dropped` is given up by the daemon's own order: not reported.
+                Step::AssetPart {
+                    asset: dropped,
+                    offset: 0,
+                    data: vec![1, 2, 3, 4],
+                    start: Some(pending(dropped)),
+                },
+                Step::AssetDrop(dropped),
+            ],
+        });
+        let report = tokio::time::timeout(Duration::from_secs(30), fx.reports.recv()).await;
+        assert!(
+            matches!(&report, Ok(Some(Done::AssetsLost(lost))) if *lost == [broken]),
+            "{report:?}"
+        );
+        // An asset recorded with no upload behind it (given up before) is reported too.
+        let (done, durable) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Commit(Commit {
+                    writes: vec![Write::InsertAsset(StoredAsset {
+                        id: never,
+                        kernel_session: kernel,
+                        document,
+                        item: None,
+                        media_type: "image/png".into(),
+                        size: 8,
+                        created_at: Timestamp(1),
+                    })],
+                    ..Commit::default()
+                }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ],
+        });
+        let report = tokio::time::timeout(Duration::from_secs(30), fx.reports.recv()).await;
+        assert!(
+            matches!(&report, Ok(Some(Done::AssetsLost(lost))) if *lost == [never]),
+            "{report:?}"
+        );
+        carry_out_next_effects(&mut fx.reports).await;
+        durable.await.unwrap();
+        drop(fx.handle);
         fx.thread.join().unwrap();
     }
 

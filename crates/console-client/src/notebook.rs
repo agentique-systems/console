@@ -205,7 +205,9 @@ impl Client {
 
     /// Sends one input event to a running run (spec §4.6) and returns its place in the kernel
     /// session's input order. Checked first ([`InputEvent::validate`]); `BUSY` when the run is
-    /// not running, or while another client's paste is open on the session.
+    /// not running, or while another client's paste is open on the session (2.3: with the
+    /// reason [`ErrorReason::PasteOpen`](console_protocol::common::ErrorReason::PasteOpen), see
+    /// [`ClientError::reason`]: the same input may be sent again once the paste ended).
     ///
     /// Numbered on the connection's own stream (client protocol 2.1), never repeated: a key
     /// whose answer was lost with the connection is not typed again on the next one, which may

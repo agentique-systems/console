@@ -20,8 +20,8 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use console_client::{Autostart, Client, ClientError, ClientOptions, default_daemon_program};
@@ -62,24 +62,35 @@ pub enum DaemonStart {
 /// helper thread checks a flag before the step that starts the daemon and does not start one
 /// for a window that is gone. A start that is already under way is not undone, and a daemon
 /// that was started stays (spec §3.10, §6.8).
-#[derive(Debug)]
+///
+/// # Several windows
+///
+/// Every window is its own client with its own connection (spec §7.6): a clone connects for
+/// another window to the same channel, and shares the budget, so that windows together start
+/// the daemon no more often than one does.
+#[derive(Debug, Clone)]
 pub struct ClientConnector {
     channel: Channel,
     start: DaemonStart,
-    budget: AutostartBudget,
+    budget: Arc<Mutex<AutostartBudget>>,
 }
 
 impl ClientConnector {
     /// A connector for the daemon of `channel`.
     #[must_use]
     pub fn new(channel: Channel, start: DaemonStart) -> Self {
-        Self { channel, start, budget: AutostartBudget::default() }
+        Self { channel, start, budget: Arc::new(Mutex::new(AutostartBudget::default())) }
     }
 
     /// Whether this connector may start the daemon; see [`DaemonStart`].
     #[must_use]
     pub fn start(&self) -> &DaemonStart {
         &self.start
+    }
+
+    /// The budget of daemon starts, shared by the clones of this connector.
+    fn budget(&self) -> MutexGuard<'_, AutostartBudget> {
+        self.budget.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The options for connecting to a daemon that is already running.
@@ -115,7 +126,7 @@ impl Connector for ClientConnector {
             // it may not (never, for a connector that only connects).
             let (start, refused) = match &self.start {
                 DaemonStart::Never => (None, None),
-                DaemonStart::IfAbsent { data_dir } => match self.budget.allow(now) {
+                DaemonStart::IfAbsent { data_dir } => match self.budget().allow(now) {
                     Ok(()) => (Some(self.start_options(data_dir.as_ref())?), None),
                     Err(why) => (None, Some(why)),
                 },
@@ -132,11 +143,11 @@ impl Connector for ClientConnector {
 
             if opened.start_attempted {
                 let error = opened.result.as_ref().err().map(ToString::to_string);
-                self.budget.started(now, error);
+                self.budget().started(now, error);
             }
             match opened.result {
                 Ok(connected) => {
-                    self.budget.connected();
+                    self.budget().connected();
                     Ok(connected)
                 }
                 Err(OpenError::Client(ClientError::NotRunning)) if refused.is_some() => {
@@ -536,7 +547,7 @@ mod tests {
         assert_eq!(error, ConnectError::Failed("no daemon is running on this channel".to_owned()));
         // A second attempt on the same connector behaves the same: it holds no stale state.
         assert!(block_on(connector.connect()).is_err());
-        assert_eq!(connector.budget.counted(), 0);
+        assert_eq!(connector.budget().counted(), 0);
     }
 
     #[test]
@@ -636,7 +647,7 @@ mod tests {
         );
         let now = Instant::now();
         for _ in 0..MAX_STARTS {
-            connector.budget.started(now, Some("the daemon was not reachable".to_owned()));
+            connector.budget().started(now, Some("the daemon was not reachable".to_owned()));
         }
 
         let error = block_on(connector.connect()).err().expect("nothing serves this channel");
@@ -649,6 +660,10 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("(last start: the daemon was not reachable)"), "{text}");
-        assert_eq!(connector.budget.counted(), MAX_STARTS, "the attempt started nothing");
+        assert_eq!(connector.budget().counted(), MAX_STARTS, "the attempt started nothing");
+        // A clone (another window's connector) shares the budget: it starts nothing either.
+        let mut other = connector.clone();
+        assert!(block_on(other.connect()).is_err());
+        assert_eq!(other.budget().counted(), MAX_STARTS);
     }
 }

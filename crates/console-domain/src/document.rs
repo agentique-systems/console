@@ -1315,6 +1315,25 @@ impl Document {
         Ok(deltas)
     }
 
+    /// Replaces the item with `item`'s ID by `item`, on the same target, in one delta with the
+    /// target's record: the daemon's way to turn an item whose asset was lost into an error item
+    /// (client.md "Typed output items and assets"). Nothing changes when there is no such item or
+    /// `item` is attached elsewhere or is not valid.
+    pub fn replace_item(&mut self, item: OutputItem) -> Result<Delta> {
+        let old = self.items.get(&item.id).ok_or(DocumentError::ItemNotFound(item.id))?;
+        if old.target != item.target {
+            return Err(DocumentError::Inconsistent("an item's target changed"));
+        }
+        self.check_attachable(&item)?;
+        let size = self.output_size(item.target)?;
+        let record = self.output_change(item.target, size)?;
+        self.commit(vec![
+            record,
+            DocumentChange::ItemRemoved(item.id),
+            DocumentChange::ItemAdded(item),
+        ])
+    }
+
     /// Removes items of `target`, in one delta with the target's record.
     fn remove_items(&mut self, target: OutputSource, ids: Vec<ItemId>) -> Result<Delta> {
         let size = self.output_size(target)?;

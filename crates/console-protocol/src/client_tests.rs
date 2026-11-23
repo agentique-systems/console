@@ -1271,8 +1271,10 @@ fn kernel_status_carries_the_last_input_for_the_typing_indicator() {
     let change = KernelSessionChange { info: info.clone(), last_input: Some(other) };
     let wire = decoded(&pb::KernelSessionChanged::try_from(&change).unwrap());
     assert_eq!(KernelSessionChange::try_from(wire), Ok(change));
-    assert!(other.another_client_typed(Timestamp(109_999)));
-    assert!(!other.another_client_typed(Timestamp(110_000)), "10 s later");
+    // 10 s, plus the 2 s the last key can be younger than the last report.
+    assert_eq!(other.indicator_ends(), Timestamp(112_000));
+    assert!(other.another_client_typed(Timestamp(111_999)));
+    assert!(!other.another_client_typed(Timestamp(112_000)), "12 s later");
     assert!(!LastInput { here: true, ..other }.another_client_typed(Timestamp(100_001)));
     // From a daemon of 2.2: no input known.
     let old = pb::KernelSessionChanged {
