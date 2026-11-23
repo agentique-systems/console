@@ -50,13 +50,15 @@ use console_domain::document::DocumentChange;
 use console_domain::env::EnvPath;
 use console_domain::history::{HistoryEntry, HistoryQuery, TextMatch, comes_after};
 use console_domain::ids::{DocumentId, KernelSessionId, RunId, SurfaceId};
-use console_domain::input::{InputEvent, PASTE_TIMEOUT_MS, PasteRefusal};
+use console_domain::input::{InputEvent, KeyAction, PASTE_TIMEOUT_MS, PasteRefusal};
 use console_domain::kernel::{KernelLevel, KernelSessionInfo, KernelState, TerminalSize};
 use console_domain::limits::MAX_COMPLETION_ITEMS;
 use console_domain::output::{OutputSize, OutputSource};
 use console_protocol::client::{self, pb, take_page};
 use console_protocol::common::convert::{id, optional_id};
-use console_protocol::common::{ErrorCode, RemoteError, STREAM_TARGET_LEN, pb as common_pb};
+use console_protocol::common::{
+    ErrorCode, ErrorReason, RemoteError, STREAM_TARGET_LEN, pb as common_pb,
+};
 use console_protocol::host::HostCommand;
 use console_store::history::{HistoryPageQuery, MAX_HISTORY_PAGE};
 use console_store::{
@@ -552,6 +554,10 @@ impl Hub {
         if let Err(error) = event.validate() {
             return refuse(malformed(error));
         }
+        // Since 2.3 a refusal for an open paste says so, and typing is reported (client.md
+        // "Errors", "Typing indicator"); never to a client of an earlier minor.
+        let versions = &self.versions;
+        let speaks_2_3 = |conn: &ConnId| versions.get(conn).is_some_and(|v| *v >= client::V2_3);
         let Some(core) = self.core.as_mut() else { return refuse(busy("no kernel")) };
         let Some(kernel) = core.notebook.executing(run) else {
             return refuse(busy("the run is not running"));
@@ -608,7 +614,13 @@ impl Hub {
         match order.admit(conn, run, &event, now.wall) {
             Ok(()) => {}
             Err(PasteRefusal::PasteOpen) => {
-                return refused(busy("a paste is in progress on this kernel session"), plan);
+                // The client may send the same input again once the paste ended (client.md
+                // "Paste"): it got no number in the session's input order.
+                let mut error = busy("a paste is in progress on this kernel session");
+                if speaks_2_3(&conn) {
+                    error = error.with_reason(ErrorReason::PasteOpen);
+                }
+                return refused(error, plan);
             }
             Err(PasteRefusal::OutOfOrder) => {
                 let error = RemoteError::new(
@@ -627,10 +639,15 @@ impl Hub {
                 serving.paste_deadlines.remove(&kernel);
             }
         }
-        // Keyboard input makes this client the size authority (spec §7.6).
-        if matches!(event, InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::Paste(_))
-            && let Some(applied) = applied
-        {
+        // Typing makes this client the size authority (spec §7.6 "keyboard input"): a key
+        // pressed or repeated, text, a paste. Not a release: a window that loses the focus
+        // releases the keys still held (the Alt of Alt+Tab), and that must not make it the typist.
+        let typed = match &event {
+            InputEvent::Key(key) => key.action != KeyAction::Release,
+            InputEvent::Text(_) | InputEvent::Paste(_) => true,
+            _ => false,
+        };
+        if typed && let Some(applied) = applied {
             let sizes = serving.sizes.entry(kernel).or_default();
             sizes.typed(conn, applied, now.mono);
             if let Some(at) = sizes.deadline() {
@@ -638,8 +655,23 @@ impl Hub {
             }
         }
         let seq = serving.orders.entry(kernel).or_default().assign();
+        // Spec §4.6: the kernel session's subscribers learn which client typed last (the typing
+        // indicator); while the same client types, every two seconds only. Typing as for the
+        // size authority: a window's focus report, a click or a key release is not.
+        let mut told = BTreeSet::new();
+        if typed
+            && serving.sync.kernel_input(kernel, conn, now.wall.0)
+            && let Some(info) = core.notebook.kernel(kernel).map(|k| k.session().info())
+        {
+            // An unchanged status, for the last input: only to the clients that read it.
+            match core.serving.sync.kernel_input_changed(&info, speaks_2_3) {
+                Ok(clients) => told.extend(clients),
+                Err(error) => tracing::error!(%error, "a kernel session could not be published"),
+            }
+        }
         let request = HostRequest::Input { run, seq, event, ticket: Some(ticket) };
         plan.effect(Effect::Host { kernel, request });
+        self.pump_all(told);
         Outcome::Planned(Answer::InputAccepted(pb::InputAccepted { seq }), plan)
     }
 

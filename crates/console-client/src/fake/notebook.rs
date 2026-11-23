@@ -52,7 +52,7 @@ use console_domain::history::{HistoryEntry, HistoryQuery};
 use console_domain::ids::{
     AssetId, CellId, DocumentId, ItemId, KernelSessionId, ProfileId, RunId, SurfaceId, WorkspaceId,
 };
-use console_domain::input::InputEvent;
+use console_domain::input::{InputEvent, KeyAction, PasteOrder, PasteRefusal};
 use console_domain::item::OutputItem;
 use console_domain::kernel::{KernelLevel, KernelSessionInfo, LaunchSpec, Profile, TerminalSize};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
@@ -75,7 +75,8 @@ use console_protocol::common::handshake::{
     ClientKind, DaemonBuild, DaemonInstanceId, accept_hello, hello_ack, set_build,
 };
 use console_protocol::common::{
-    ConvertError, ErrorCode, RemoteError, STREAM_TARGET_LEN, WireId, codec, pb as common_pb,
+    ConvertError, ErrorCode, ErrorReason, RemoteError, STREAM_TARGET_LEN, WireId, codec,
+    pb as common_pb,
 };
 use console_protocol::{Channel, ProtocolVersion};
 use tokio::io::AsyncWriteExt;
@@ -101,6 +102,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn refuse(code: ErrorCode, why: &str) -> RemoteError {
     RemoteError::new(code, why)
+}
+
+/// Whether `event` is typing (client.md "Typing indicator"): a key pressed or repeated, text, a
+/// paste; not a key release, a focus report, or a mouse event.
+fn typing(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Key(key) => key.action != KeyAction::Release,
+        InputEvent::Text(_) | InputEvent::Paste(_) => true,
+        _ => false,
+    }
 }
 
 fn unsupported(why: &str) -> RemoteError {
@@ -204,6 +215,10 @@ struct State {
     items: BTreeMap<ItemId, ItemContent>,
     assets: BTreeMap<AssetId, Vec<u8>>,
     inputs_seen: BTreeMap<KernelSessionId, InputSeen>,
+    /// The open paste of each kernel session (client.md "Paste").
+    pastes: BTreeMap<KernelSessionId, PasteOrder<u64>>,
+    /// Every input event accepted, with its run, in order.
+    accepted: Vec<(RunId, InputEvent)>,
 }
 
 impl State {
@@ -481,8 +496,9 @@ impl State {
         }
     }
 
-    /// Records input of `peer` to the kernel session of `run`, and reports it when the inputting
-    /// connection changed or the last report is older than [`INPUT_REPORT_INTERVAL`].
+    /// Records typing of `peer` into the kernel session of `run` (a key pressed or repeated,
+    /// text, a paste: client.md "Typing indicator"), and reports it when the typing connection
+    /// changed or the last report is older than [`INPUT_REPORT_INTERVAL`].
     fn input_seen(&mut self, peer: u64, run: RunId) {
         let Some(kernel) = self
             .document_of_run(run)
@@ -500,8 +516,15 @@ impl State {
             self.inputs_seen.get(&kernel).map_or_else(Instant::now, |seen| seen.reported)
         };
         self.inputs_seen.insert(kernel, InputSeen { at: now(), peer, reported });
+        // The status unchanged, for its last input: to the subscribers of 2.3 only.
         if report && let Some(info) = self.kernel_sessions.get(&kernel).cloned() {
-            self.kernel_changed(&info);
+            for subscriber in &self.kernel_subscribers {
+                if self.version(*subscriber) >= client::V2_3
+                    && let Some(body) = self.kernel_change(&info, *subscriber)
+                {
+                    self.send(*subscriber, frame(0, body));
+                }
+            }
         }
     }
 
@@ -946,19 +969,45 @@ impl State {
             Request::Input(input) => {
                 let run: RunId = id("run", &input.run).map_err(malformed)?;
                 let event = input.event.ok_or_else(|| unsupported("no event"))?;
-                InputEvent::try_from(event).map_err(malformed)?;
-                let running = self
+                let event = InputEvent::try_from(event).map_err(malformed)?;
+                let kernel = self
                     .document_of_run(run)
                     .and_then(|doc| self.hosted(doc).document.run(run))
-                    .is_some_and(|r| r.status == RunStatus::Running);
-                if !running {
+                    .filter(|r| r.status == RunStatus::Running)
+                    .map(|r| r.kernel_session);
+                let Some(kernel) = kernel else {
                     return Err(refuse(ErrorCode::Busy, "the run is not running"));
-                }
+                };
                 if self.busy_inputs.pop_front() == Some(true) {
                     return Err(refuse(ErrorCode::Busy, "the input is backed up"));
                 }
+                // One paste open per kernel session; other input meanwhile is `BUSY`, with its
+                // reason on a connection of 2.3 (client.md "Paste", "Errors").
+                let reasons = self.version(peer) >= client::V2_3;
+                let order = self.pastes.entry(kernel).or_default();
+                // A paste that saw no part for 5 s ends first (the daemon writes its end).
+                let _ = order.expire(now());
+                match order.admit(peer, run, &event, now()) {
+                    Ok(()) => {}
+                    Err(PasteRefusal::PasteOpen) => {
+                        let error = refuse(ErrorCode::Busy, "a paste is in progress");
+                        return Err(if reasons {
+                            error.with_reason(ErrorReason::PasteOpen)
+                        } else {
+                            error
+                        });
+                    }
+                    Err(PasteRefusal::OutOfOrder) => {
+                        return Err(unsupported(
+                            "this paste part does not continue the open paste",
+                        ));
+                    }
+                }
                 self.input_seq += 1;
-                self.input_seen(peer, run);
+                if typing(&event) {
+                    self.input_seen(peer, run);
+                }
+                self.accepted.push((run, event));
                 Answer::InputAccepted(pb::InputAccepted { seq: self.input_seq })
             }
             Request::Resize(resize) => {
@@ -1257,6 +1306,8 @@ impl NotebookDaemon {
             items: BTreeMap::new(),
             assets: BTreeMap::new(),
             inputs_seen: BTreeMap::new(),
+            pastes: BTreeMap::new(),
+            accepted: Vec::new(),
         }));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (ready, bound) = std::sync::mpsc::channel();
@@ -1575,7 +1626,13 @@ impl NotebookDaemon {
         lock(&self.state).requests.clone()
     }
 
-    /// Every input event received, with its run, in order.
+    /// Every input event accepted (refused ones left out), with its run, in order.
+    #[must_use]
+    pub fn accepted_inputs(&self) -> Vec<(RunId, InputEvent)> {
+        lock(&self.state).accepted.clone()
+    }
+
+    /// Every input event received, refused ones too, with its run, in order.
     #[must_use]
     pub fn inputs(&self) -> Vec<(RunId, InputEvent)> {
         lock(&self.state)

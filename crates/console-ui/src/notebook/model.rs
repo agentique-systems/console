@@ -523,8 +523,10 @@ impl NotebookModel {
                 }
             }
             // The input editor's and the find bar's answers: the pane passes them on. The
-            // workbench's and the clipboard's are the window's.
+            // workbench's and the clipboard's are the window's; the last input is the pane's
+            // typing indicator.
             DaemonEvent::Completions { .. }
+            | DaemonEvent::LastInput { .. }
             | DaemonEvent::History { .. }
             | DaemonEvent::SearchResults { .. }
             | DaemonEvent::SearchBusy { .. }

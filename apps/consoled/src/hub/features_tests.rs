@@ -467,3 +467,261 @@ async fn profiles_are_detected_on_demand_and_the_build_is_reported() {
     assert_eq!((status.build.as_str(), status.build_installed_ms), ("b-7", 1234));
     fx.close();
 }
+
+/// What two clients' frames say about the last input of `kernel`: per kernel session status
+/// that carries one, whether it came from that client.
+fn told_here(frames: &[(u64, Answer)], kernel: KernelSessionId) -> Vec<bool> {
+    frames
+        .iter()
+        .filter_map(|(_, body)| match body {
+            Answer::KernelSessionChanged(changed)
+                if changed.kernel_session.as_ref().is_some_and(|k| k.id == kernel.to_wire())
+                    && changed.last_input_at_ms.is_some() =>
+            {
+                Some(changed.last_input_here)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Spec §4.6, §7.6, Scenario K (client 2.3 "Typing indicator"): two clients (two windows) type
+/// into one live cell. Their input is numbered in one order, the order it arrived in, each event
+/// once; every subscriber learns which client typed last, `here` only for that one; the size
+/// follows the client that typed last, not the one that asked for a size last.
+#[tokio::test]
+async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed() {
+    use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers};
+    use console_domain::kernel::KernelState;
+
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let mut running = shown_and_running(&mut fx, profile).await;
+    let kernel = running.kernel;
+    let state = fx.hub.core().unwrap().notebook().kernel(kernel).expect("live").session().state();
+    let KernelState::Busy(run) = state else { panic!("the Raw-level kernel is {state:?}") };
+    let (a, b) = (fx.conn, fx.hub.connection_opened().unwrap());
+    let mut b_link = fx.hub.client_joined(b, client::CURRENT);
+    for (conn, request_id) in [(a, 900), (b, 901)] {
+        let subscribe = pb::ClientMessage {
+            request_id,
+            operation_id: Vec::new(),
+            body: Some(Request::SubscribeKernelSessions(pb::SubscribeKernelSessions {})),
+        };
+        assert_eq!(fx.hub.handle(conn, subscribe, None), Next::Continue);
+    }
+    // Each window asks for the size of its own pane; the first is the authority at first.
+    for (conn, cols, rows) in [(a, 100, 30), (b, 60, 20)] {
+        let resize = pb::ClientMessage {
+            request_id: 902,
+            operation_id: OperationId::new().to_bytes().to_vec(),
+            body: Some(Request::Resize(pb::Resize {
+                kernel_session: kernel.to_wire(),
+                size: Some(common_pb::TerminalSize { cols, rows }),
+                claim_authority: false,
+            })),
+        };
+        assert_eq!(fx.hub.handle(conn, resize, None), Next::Continue);
+    }
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    frames(&mut fx.link);
+    frames(&mut b_link);
+    let resized = |requests: &mut mpsc::UnboundedReceiver<HostRequest>| {
+        commands(requests)
+            .into_iter()
+            .filter_map(|command| match command {
+                HostCommand::Resize(size) => Some((size.cols(), size.rows())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(resized(&mut running.requests), [(100, 30)], "the first to ask");
+
+    let streams = [StreamId::new(), StreamId::new()];
+    let mut counters = [0u64; 2];
+    let mut typed = Vec::new();
+    let keys = [(0, "a1"), (1, "b1"), (0, "a2"), (1, "b2"), (1, "b3"), (0, "a3")];
+    for (request_id, (who, text)) in (1_001u64..).zip(keys) {
+        counters[who] += 1;
+        let key =
+            OperationKey::Sequenced(SequencedId { stream: streams[who], counter: counters[who] });
+        let event = common_pb::InputEvent::from(&InputEvent::Text(text.into()));
+        let input = pb::Input { run: run.to_wire(), event: Some(event) };
+        let frame = pb::ClientMessage {
+            request_id,
+            operation_id: key.to_wire(),
+            body: Some(Request::Input(input)),
+        };
+        assert!(!fx.hub.needs_store_slot(&frame), "nothing is queued for the session");
+        assert_eq!(fx.hub.handle([a, b][who], frame, None), Next::Continue);
+        typed.push(text);
+    }
+
+    // One order across both clients, as they arrived, each event once.
+    let mut inputs = Vec::new();
+    let mut resizes = Vec::new();
+    while let Ok(request) = running.requests.try_recv() {
+        match request {
+            HostRequest::Input { seq, event: InputEvent::Text(text), .. } => {
+                inputs.push((seq, text))
+            }
+            HostRequest::Command(HostCommand::Resize(size)) => resizes.push(size),
+            _ => {}
+        }
+    }
+    let texts: Vec<&str> = inputs.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, typed, "each event once, in the order it arrived");
+    let seqs: Vec<u64> = inputs.iter().map(|(seq, _)| *seq).collect();
+    assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "one sequence: {seqs:?}");
+    assert!(resizes.is_empty(), "debounced");
+
+    // Every subscriber is told whenever the client that typed changed (a, b, a, b, a), each
+    // with `here` for itself; b's second key in a row is not reported again.
+    assert_eq!(told_here(&frames(&mut fx.link), kernel), [true, false, true, false, true]);
+    assert_eq!(told_here(&frames(&mut b_link), kernel), [false, true, false, true, false]);
+
+    // The size follows the client that typed last: a.
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "a's size is in effect");
+    let send = |hub: &mut Hub, who: usize, counter, request_id, event: InputEvent| {
+        let key = OperationKey::Sequenced(SequencedId { stream: streams[who], counter });
+        let event = common_pb::InputEvent::from(&event);
+        let input = pb::Input { run: run.to_wire(), event: Some(event) };
+        let frame = pb::ClientMessage {
+            request_id,
+            operation_id: key.to_wire(),
+            body: Some(Request::Input(input)),
+        };
+        assert_eq!(hub.handle([a, b][who], frame, None), Next::Continue);
+    };
+    // b's window gets the focus back: a focus report is no typing, neither for the indicator
+    // nor for the size.
+    send(&mut fx.hub, 1, counters[1] + 1, 1_999, InputEvent::Focus(true));
+    assert!(told_here(&frames(&mut fx.link), kernel).is_empty());
+    assert!(told_here(&frames(&mut b_link), kernel).is_empty());
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "still a's size");
+    // b types once more: its size.
+    send(&mut fx.hub, 1, counters[1] + 2, 2_000, InputEvent::Text("b4".into()));
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(resized(&mut running.requests), [(60, 20)], "b typed last");
+    // Its typing, and then its size's status: each says that b typed last.
+    let told = told_here(&frames(&mut b_link), kernel);
+    assert!(!told.is_empty() && told.iter().all(|here| *here), "{told:?}");
+    frames(&mut fx.link);
+    // a's window lost the focus and releases a key still held (the Alt of Alt+Tab): no typing,
+    // neither for the indicator nor for the size.
+    let release = KeyEvent {
+        key: Key::Char('a'),
+        action: KeyAction::Release,
+        modifiers: Modifiers::empty(),
+        text: String::new(),
+        physical: None,
+        shifted: None,
+        windows_vk: None,
+    };
+    send(&mut fx.hub, 0, counters[0] + 1, 2_001, InputEvent::Key(release));
+    assert!(told_here(&frames(&mut fx.link), kernel).is_empty());
+    assert!(told_here(&frames(&mut b_link), kernel).is_empty());
+    tokio::time::sleep(crate::serving::RESIZE_DEBOUNCE * 2).await;
+    fx.tick().await;
+    assert_eq!(resized(&mut running.requests), Vec::<(u16, u16)>::new(), "still b's size");
+    fx.close();
+}
+
+/// Client.md "Paste", "Errors", "Typing indicator" (2.3): while one client's paste is open on a
+/// kernel session, another client's input is `BUSY` with the reason `PASTE_OPEN` (none to a
+/// client of 2.2), gets no number, and is taken when sent again after the paste ended; the
+/// typing reports go to the clients of 2.3 only.
+#[tokio::test]
+async fn input_during_another_clients_paste_is_busy_with_its_reason() {
+    use console_domain::input::{InputEvent, PastePart};
+    use console_domain::kernel::KernelState;
+
+    let (dir, profile) = seeded();
+    let mut fx = Fixture::open(dir.path());
+    let mut running = shown_and_running(&mut fx, profile).await;
+    let kernel = running.kernel;
+    let state = fx.hub.core().unwrap().notebook().kernel(kernel).expect("live").session().state();
+    let KernelState::Busy(run) = state else { panic!("the Raw-level kernel is {state:?}") };
+    let a = fx.conn;
+    let b = fx.hub.connection_opened().unwrap();
+    let old = fx.hub.connection_opened().unwrap();
+    let mut b_link = fx.hub.client_joined(b, client::CURRENT);
+    let mut old_link = fx.hub.client_joined(old, client::V2_2);
+    for (conn, request_id) in [(a, 900), (b, 901), (old, 902)] {
+        let subscribe = pb::ClientMessage {
+            request_id,
+            operation_id: Vec::new(),
+            body: Some(Request::SubscribeKernelSessions(pb::SubscribeKernelSessions {})),
+        };
+        assert_eq!(fx.hub.handle(conn, subscribe, None), Next::Continue);
+    }
+    frames(&mut fx.link);
+    frames(&mut b_link);
+    frames(&mut old_link);
+
+    let streams = [StreamId::new(), StreamId::new(), StreamId::new()];
+    let mut counters = [0u64; 3];
+    let mut send = |hub: &mut Hub, who: usize, request_id: u64, event: InputEvent| {
+        counters[who] += 1;
+        let key =
+            OperationKey::Sequenced(SequencedId { stream: streams[who], counter: counters[who] });
+        let input = pb::Input { run: run.to_wire(), event: Some((&event).into()) };
+        let frame = pb::ClientMessage {
+            request_id,
+            operation_id: key.to_wire(),
+            body: Some(Request::Input(input)),
+        };
+        assert_eq!(hub.handle([a, b, old][who], frame, None), Next::Continue);
+    };
+    let refusal = |frames: &[(u64, Answer)], request_id: u64| {
+        frames.iter().find_map(|(id, body)| match body {
+            Answer::Error(error) if *id == request_id => Some((error.code, error.reason)),
+            _ => None,
+        })
+    };
+    let busy = common_pb::ErrorCode::Busy as i32;
+    let paste_open = common_pb::ErrorReason::PasteOpen as i32;
+
+    // a pastes in two parts (as a paste of more than 256 KiB is sent); b and the client of 2.2
+    // type meanwhile.
+    let part = |text: &str, first, last| PastePart { text: text.to_owned(), first, last };
+    send(&mut fx.hub, 0, 1, InputEvent::Paste(part("p1", true, false)));
+    send(&mut fx.hub, 1, 2, InputEvent::Text("l".into()));
+    send(&mut fx.hub, 2, 3, InputEvent::Text("x".into()));
+    assert_eq!(refusal(&frames(&mut b_link), 2), Some((busy, paste_open)), "with its reason");
+    let old_frames = frames(&mut old_link);
+    assert_eq!(refusal(&old_frames, 3), Some((busy, 0)), "no reason before 2.3");
+    assert!(told_here(&old_frames, kernel).is_empty(), "no typing report before 2.3");
+    send(&mut fx.hub, 0, 4, InputEvent::Paste(part("p2", false, true)));
+    // b sends the refused key again: taken now, after the paste.
+    send(&mut fx.hub, 1, 5, InputEvent::Text("l".into()));
+    assert!(refusal(&frames(&mut b_link), 5).is_none());
+
+    let mut inputs = Vec::new();
+    while let Ok(request) = running.requests.try_recv() {
+        if let HostRequest::Input { seq, event, .. } = request {
+            inputs.push((seq, event));
+        }
+    }
+    let events: Vec<&InputEvent> = inputs.iter().map(|(_, event)| event).collect();
+    assert_eq!(
+        events,
+        [
+            &InputEvent::Paste(part("p1", true, false)),
+            &InputEvent::Paste(part("p2", false, true)),
+            &InputEvent::Text("l".into()),
+        ],
+        "the refused inputs got no number; the one sent again comes once, after the paste"
+    );
+    let seqs: Vec<u64> = inputs.iter().map(|(seq, _)| *seq).collect();
+    assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "no gap: {seqs:?}");
+    assert!(told_here(&frames(&mut fx.link), kernel).contains(&true), "a is told it typed");
+    assert!(told_here(&frames(&mut old_link), kernel).is_empty());
+    fx.close();
+}

@@ -61,6 +61,25 @@
 //!     -p consoled -p console-host --run-ignored only --no-capture the_runbook_on_a_desktop
 //! ```
 //!
+//! The fourth test, `the_two_windows_on_a_desktop`, is Scenario K (`tests/scenarios.ps1
+//! -Scenario K` on Windows, `tests/linux/windows.rs` on Linux; spec §4.6, §7.6, §10.4, F-032):
+//! *New window* opens a second window of the same process on the same notebook; keys from both
+//! windows reach one live cell once each, in order; the terminal size follows the window that
+//! typed last (`$Host.UI.RawUI.WindowSize`, `stty size`), the other letterboxes or clips; finished
+//! output wraps per window; the other window says another one is typing; after *Quit* both
+//! windows come back. Its screenshots are `k-1-two-windows`, `k-2-size-follows`, `k-3-restored`:
+//!
+//! ```text
+//! xtask remote run --os windows --gpui --desktop --direct-nextest --prepare "xtask conpty" \
+//!     --wp M3-15 -- nextest run \
+//!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p console-gui \
+//!     -p consoled -p console-host --run-ignored only --no-capture the_two_windows_on_a_desktop
+//! xtask remote run --os linux-arm64 --gpui --desktop --direct-nextest \
+//!     --prepare "build -p console-gui -p consoled -p console-host" --wp M3-15 -- \
+//!     nextest run --config-file apps/console/tests/scenarios.nextest.toml -p console \
+//!     --run-ignored only --no-capture the_two_windows_on_a_desktop
+//! ```
+//!
 //! The run uses a channel and a data directory of its own: a fresh install for Scenario A. On
 //! Windows the script starts `console.exe` through the desktop's shell, as a person does: a test
 //! process is inside a job object that forbids breakaway (the scheduled task's of a desktop run,
@@ -94,6 +113,14 @@ fn the_runbook_on_a_desktop() {
     real::run("I", "m3-10");
 }
 
+/// Scenario K in two windows of one window process; ignored unless asked for, see the top of
+/// this file.
+#[test]
+#[ignore] // STATUS: opens windows and sends input: only on an EC2 desktop builder (see the top of this file)
+fn the_two_windows_on_a_desktop() {
+    real::run("K", "m3-15");
+}
+
 /// Spike I on Linux (spec §19.2, `docs/progress/spikes/I.md`): dead keys and AltGr (de, pl, sv),
 /// IBus composition, modifier sides, CLIPBOARD and PRIMARY, the editor through AT-SPI. Ignored
 /// unless asked for, see the top of this file. On Windows Spike I is
@@ -124,6 +151,10 @@ mod real {
         if scenario == "J" || scenario == "I" {
             // Scenarios J's and I's Linux drivers come with the Linux exit evidence (M3-18).
             eprintln!("SKIP: Scenario {scenario} has no Linux desktop driver yet");
+            return;
+        }
+        if scenario == "K" {
+            linux::run(results, linux::windows::run, |_| None);
             return;
         }
         linux::run(results, linux::notebook::run, |channel| {

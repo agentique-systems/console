@@ -35,7 +35,7 @@ use proptest::prelude::*;
 use prost::Message;
 
 use super::convert::{ConvertError, completion_items_to_wire, id, optional_id};
-use super::error::{ErrorCode, RemoteError};
+use super::error::{ErrorCode, ErrorReason, RemoteError};
 use super::handshake::{
     ClientKind, DaemonInstanceId, HandshakeError, MAX_HANDSHAKE_LIST_LEN, accept_hello, check_ack,
     hello, hello_ack, refusal,
@@ -1165,6 +1165,16 @@ fn errors_round_trip_and_unknown_codes_are_internal() {
     assert_eq!(pb::ErrorCode::StaleRevision as i32, 1);
     assert_eq!(pb::ErrorCode::IncompatibleVersion as i32, 8);
     assert_eq!(pb::ErrorCode::Busy as i32, 9);
+
+    // Since 2.3, a reason: it round-trips; none is UNSPECIFIED on the wire (what an earlier
+    // sender sends), and an unknown one reads as none.
+    let open = RemoteError::new(ErrorCode::Busy, "paste").with_reason(ErrorReason::PasteOpen);
+    let wire = pb::Error::from(open.clone());
+    assert_eq!(wire.reason, 1);
+    assert_eq!(RemoteError::from(wire), open);
+    assert_eq!(pb::Error::from(RemoteError::new(ErrorCode::Busy, "x")).reason, 0);
+    let future = pb::Error { code: 9, reason: 77, ..Default::default() };
+    assert_eq!(RemoteError::from(future).reason, None);
 }
 
 #[test]

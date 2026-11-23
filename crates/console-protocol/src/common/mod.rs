@@ -15,7 +15,7 @@ use crate::frame::FrameCodec;
 /// Generated types of package `console.common.v1`.
 pub use crate::wire::console::common::v1 as pb;
 pub use convert::{ConvertError, WireId};
-pub use error::{DaemonVersions, ErrorCode, RemoteError};
+pub use error::{DaemonVersions, ErrorCode, ErrorReason, RemoteError};
 
 /// Largest frame payload of the client and host protocols, in bytes: 1 MiB *(tunable)*
 /// (spec §7.2).

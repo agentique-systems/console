@@ -158,6 +158,7 @@ pub fn commands() -> Vec<Command> {
         UndoLayout,
     };
     use workbench::{ClipboardSetting, ExportRunbook, OpenRunbook, ShowBookmarks};
+    use workbench::{MovePaneToNewWindow, NewWindow, Quit, ShowInWindow};
     let mut toggle = command(
         palette::Toggle,
         "Command palette",
@@ -329,6 +330,39 @@ pub fn commands() -> Vec<Command> {
             Window,
             &[],
             &[],
+        ),
+        // Windows (spec §2.2 "one process, many windows", F-032).
+        command(
+            NewWindow,
+            "New window",
+            "Another window with the whole workbench, showing this window's view",
+            Window,
+            &[],
+            &["cmd-shift-n"],
+        ),
+        command(
+            MovePaneToNewWindow,
+            "Move pane to new window",
+            "Moves the focused notebook to a view of its own in a new window; it keeps running",
+            Window,
+            &[],
+            &[],
+        ),
+        command(
+            ShowInWindow,
+            "Show notebook in another window…",
+            "Shows the focused notebook in another window as well, or in a new one",
+            Window,
+            &[],
+            &[],
+        ),
+        command(
+            Quit,
+            "Quit",
+            "Closes every window; they come back the next time Console starts",
+            Window,
+            &["ctrl-shift-q"],
+            &["cmd-q"],
         ),
         command(
             RestartKernel,
@@ -1022,6 +1056,10 @@ mod tests {
             "workbench::ExportRunbook",
             "workbench::ShowBookmarks",
             "workbench::ClipboardSetting",
+            "workbench::NewWindow",
+            "workbench::MovePaneToNewWindow",
+            "workbench::ShowInWindow",
+            "workbench::Quit",
             "live_input::Paste",
         ] {
             assert!(names.contains(name), "{name} is not in the registry");

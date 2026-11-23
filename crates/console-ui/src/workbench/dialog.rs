@@ -23,6 +23,7 @@ use gpui::{
 };
 
 use super::model::{Impact, KernelRow};
+use super::windows::WindowKey;
 use crate::cell::text::is_hidden;
 use crate::daemon::display_line;
 use crate::editor::InputEditor;
@@ -132,6 +133,50 @@ pub fn view_button_id(view: ViewId) -> String {
     format!("console.dialog.view.{view}")
 }
 
+/// The id of a window's button in the "Show in another window" dialog.
+#[must_use]
+pub fn window_button_id(window: WindowKey) -> String {
+    format!("console.dialog.window.{window}")
+}
+
+/// The id of the "New window" button in the "Show in another window" dialog.
+pub const NEW_WINDOW_BUTTON: &str = "console.dialog.window.new";
+
+/// The id of a window action's button in a notebook's menu.
+#[must_use]
+pub fn window_action_id(action: WindowAction) -> String {
+    format!("console.dialog.action.{}", action.slug())
+}
+
+/// What a notebook's menu offers besides its pane's actions: windows (F-032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowAction {
+    /// Move the notebook to a view of its own in a new window.
+    MoveToNewWindow,
+    /// Show the notebook in another window as well.
+    ShowInWindow,
+}
+
+impl WindowAction {
+    /// The button's text and accessible name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MoveToNewWindow => "Move to new window",
+            Self::ShowInWindow => "Show in another window",
+        }
+    }
+
+    /// The last part of the button's id.
+    #[must_use]
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::MoveToNewWindow => "move-to-new-window",
+            Self::ShowInWindow => "show-in-window",
+        }
+    }
+}
+
 /// What a dialog is for: what the window does with its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -177,6 +222,13 @@ pub enum Purpose {
     ClipboardSetting(WorkspaceId),
     /// Go to a bookmarked run of the notebook in `pane` (spec §3.4).
     Bookmarks(PaneId),
+    /// Show the notebook of `pane` of `view` in another window, or a new one (F-032).
+    ShowInWindow {
+        /// The view the pane is in.
+        view: ViewId,
+        /// The pane.
+        pane: PaneId,
+    },
 }
 
 /// What a button answers.
@@ -196,6 +248,12 @@ pub enum Answer {
     Policy(ClipboardPolicy),
     /// This run.
     Run(RunId),
+    /// This action of a notebook's menu, about windows.
+    WindowAction(WindowAction),
+    /// This open window.
+    Window(WindowKey),
+    /// A new window.
+    NewWindow,
 }
 
 /// A button of a dialog.
@@ -403,9 +461,15 @@ impl Dialog {
         Self::new(Purpose::NewNotebook { view, edge }, "New notebook".to_owned(), body, buttons)
     }
 
-    /// The menu of the notebook `title` in `pane`: a button per action.
+    /// The menu of the notebook `title` in `pane`: a button per action, then one per window
+    /// action.
     #[must_use]
-    pub fn pane_menu(pane: PaneId, title: &str, actions: &[PaneAction]) -> Self {
+    pub fn pane_menu(
+        pane: PaneId,
+        title: &str,
+        actions: &[PaneAction],
+        windows: &[WindowAction],
+    ) -> Self {
         let mut buttons: Vec<Button> = actions
             .iter()
             .map(|action| Button {
@@ -414,6 +478,11 @@ impl Dialog {
                 answer: Answer::Pane(*action),
             })
             .collect();
+        buttons.extend(windows.iter().map(|action| Button {
+            id: window_action_id(*action),
+            label: action.label().to_owned(),
+            answer: Answer::WindowAction(*action),
+        }));
         buttons.push(cancel());
         let title = display_line(title, 60);
         Self::new(
@@ -444,6 +513,33 @@ impl Dialog {
         Self::new(
             Purpose::ShowInView { view, pane },
             "Show in another view".to_owned(),
+            body,
+            buttons,
+        )
+    }
+
+    /// The windows the notebook of `pane` can also be shown in: a button per other open window,
+    /// by what it shows, then "New window".
+    #[must_use]
+    pub fn show_in_window(view: ViewId, pane: PaneId, windows: &[(WindowKey, String)]) -> Self {
+        let mut buttons: Vec<Button> = windows
+            .iter()
+            .map(|(window, label)| Button {
+                id: window_button_id(*window),
+                label: display_line(label, 80),
+                answer: Answer::Window(*window),
+            })
+            .collect();
+        buttons.push(button(NEW_WINDOW_BUTTON, "New window", Answer::NewWindow));
+        buttons.push(cancel());
+        let body = vec![
+            "The notebook is shown in the chosen window as well, in the view that window shows; \
+             its kernel keeps running. A new window shows it in a view of its own."
+                .to_owned(),
+        ];
+        Self::new(
+            Purpose::ShowInWindow { view, pane },
+            "Show in another window".to_owned(),
             body,
             buttons,
         )

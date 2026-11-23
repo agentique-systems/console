@@ -11,8 +11,10 @@
 //!   become events.
 //! * **input** performs input events and resizes, in order, on their own thread, so that a key
 //!   never waits behind a fetch or a history page (spec §4.6). Input is numbered on the
-//!   connection's own stream by the client library (client protocol 2.1), and the later parts of
-//!   a paste are sent again after the daemon's `BUSY` (`PASTE_RETRY_PAUSES`).
+//!   connection's own stream by the client library (client protocol 2.1). The later parts of a
+//!   paste are sent again after the daemon's `BUSY`, and so is any input refused because another
+//!   window's paste is open (`PASTE_RETRY_PAUSES`): the input after it waits in the queue, so the
+//!   window's keys arrive in order, each once, after the paste.
 //! * **workbench** performs workspace, view, layout, surface, and kernel operations and lists
 //!   the workbench, in order, on their own thread: deleting a surface waits until its kernel has
 //!   ended (seconds), and no fetch or subscription waits behind it.
@@ -43,6 +45,7 @@
 //! it applied ([`DaemonEvent::WorkbenchEnded`], [`DaemonRequest::SubscribeWorkbench`]), and lists
 //! the workbench again when the daemon no longer keeps the events after it.
 
+use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
 use console_client::{
@@ -50,13 +53,16 @@ use console_client::{
     Request, StreamMessage, Subscription,
 };
 use console_domain::document::NewCell;
-use console_domain::ids::{AssetId, CellId, DocumentId, RunId};
+use console_domain::ids::{AssetId, CellId, DocumentId, KernelSessionId, RunId};
 use console_domain::input::InputEvent;
+use console_domain::kernel::KernelSessionInfo;
 use console_domain::limits::MAX_ASSET_BYTES;
 use console_domain::output::OutputSource;
-use console_protocol::client::{Reply, SnapshotAssembler, WorkbenchChange, pb};
+use console_protocol::client::{
+    KernelSessionChange, Reply, SnapshotAssembler, WorkbenchChange, pb,
+};
 use console_protocol::common::convert::id;
-use console_protocol::common::{ErrorCode, WireId, pb as common_pb};
+use console_protocol::common::{ErrorCode, ErrorReason, WireId, pb as common_pb};
 
 use crate::notebook::OutputCopy;
 use crate::rich::image::{HEADER_BYTES, ImageRefusal, check_header};
@@ -640,16 +646,27 @@ fn edit_cell(
     }
 }
 
-/// Sends one input event. A later part of a paste that the daemon refuses with `BUSY` (the
-/// session's input is backed up) is sent again after a pause, so that the open paste completes
-/// (client.md "Paste"); anything else is sent once.
+/// Sends one input event (client.md "Paste"). Sent again after a pause, a few times
+/// ([`PASTE_RETRY_PAUSES`], under 3 s in all):
+///
+/// * a later part of a paste that the daemon refuses with `BUSY` (the session's input is backed
+///   up), so that the open paste completes;
+/// * any input refused because another client's paste is open on the session
+///   ([`ErrorReason::PasteOpen`], client protocol 2.3), so that a key typed in one window while
+///   another window pastes is not lost. A refused input got no number in the session's input
+///   order, so nothing arrives twice; the input after it waits behind it on this thread.
+///
+/// Anything else is sent once: a `BUSY` without that reason (the run is not running) is final.
 fn input(client: &Client, run: RunId, event: &InputEvent) -> Result<(), ClientError> {
     let continues_paste = matches!(event, InputEvent::Paste(part) if !part.first);
     let mut pauses = PASTE_RETRY_PAUSES.iter();
     loop {
         match client.input(run, event) {
             Ok(_) => return Ok(()),
-            Err(error) if continues_paste && error.code() == Some(ErrorCode::Busy) => {
+            Err(error)
+                if error.code() == Some(ErrorCode::Busy)
+                    && (continues_paste || error.reason() == Some(ErrorReason::PasteOpen)) =>
+            {
                 match pauses.next() {
                     Some(pause) => std::thread::sleep(*pause),
                     None => return Err(error),
@@ -666,6 +683,7 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
     let mut snapshot = SnapshotAssembler::new();
     // The last workbench event passed on, of this connection's daemon.
     let mut workbench_seq: Option<u64> = None;
+    let mut statuses = Statuses::default();
     let reason = loop {
         let answer = match source.recv() {
             Ok(ClientEvent::Stream(answer)) => answer,
@@ -681,6 +699,20 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
         };
         let event = match translate(*answer, &mut snapshot) {
             Translated::Event(event) => *event,
+            // The session's status, then its last input (client 2.3, spec §4.6).
+            Translated::Kernel(change) => {
+                let KernelSessionChange { info, last_input } = *change;
+                let kernel = info.id;
+                if statuses.changes(&info)
+                    && sink.send_blocking(Ok(DaemonEvent::Kernel(info))).is_err()
+                {
+                    return;
+                }
+                match last_input {
+                    Some(input) => DaemonEvent::LastInput { kernel, input },
+                    None => continue,
+                }
+            }
             Translated::Workbench { seq, change } => {
                 workbench_seq = Some(seq);
                 DaemonEvent::WorkbenchChanged(change)
@@ -698,10 +730,38 @@ fn pump_events(source: &EventReceiver, sink: &async_channel::Sender<Sent>) {
     let _ = sink.send_blocking(Err(reason));
 }
 
+/// The most kernel session statuses [`Statuses`] remembers *(tunable)*; past it, a status is
+/// passed on even when unchanged.
+const MAX_STATUSES: usize = 4096;
+
+/// The kernel session statuses passed on to the window, so that only changes are: the daemon
+/// sends a session's status unchanged to say who typed last (client protocol 2.3, spec §4.6),
+/// and only the panes of that session need to hear that, not the whole window.
+#[derive(Debug, Default)]
+struct Statuses(HashMap<KernelSessionId, KernelSessionInfo>);
+
+impl Statuses {
+    /// Whether `info` changes what the window was told of its session; remembers it.
+    fn changes(&mut self, info: &KernelSessionInfo) -> bool {
+        if self.0.get(&info.id) == Some(info) {
+            return false;
+        }
+        if info.state.is_final() {
+            // Nothing is typed into an ended session: nothing to remember.
+            self.0.remove(&info.id);
+        } else if self.0.len() < MAX_STATUSES || self.0.contains_key(&info.id) {
+            self.0.insert(info.id, info.clone());
+        }
+        true
+    }
+}
+
 /// What one stream message means for the window.
 #[derive(Debug, PartialEq)]
 enum Translated {
     Event(Box<DaemonEvent>),
+    /// A kernel session's status, with its last input when the daemon reports one.
+    Kernel(Box<KernelSessionChange>),
     /// A workbench change and its place in the stream.
     Workbench {
         seq: u64,
@@ -746,9 +806,7 @@ fn translate(answer: Answer, snapshot: &mut SnapshotAssembler) -> Translated {
         }
         StreamMessage::Delta(delta) => Translated::Event(Box::new(DaemonEvent::Delta(delta))),
         StreamMessage::Screen(update) => Translated::Event(Box::new(DaemonEvent::Screen(update))),
-        StreamMessage::KernelSession(change) => {
-            Translated::Event(Box::new(DaemonEvent::Kernel(change.info)))
-        }
+        StreamMessage::KernelSession(change) => Translated::Kernel(change),
         StreamMessage::Workbench(event) => {
             Translated::Workbench { seq: event.seq, change: Box::new(event.change) }
         }
