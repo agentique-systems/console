@@ -53,6 +53,7 @@ Status: see "Results" and "What fails, and why".
 | L-R4 `20261123-113924-52c5` | c082648a | Linux reference builder (c7g.4xlarge, exclusive, scratch volume), `bench` | history: model frame, snapshot, fetch by distance (the twenty floods: see "what fails") |
 | L-R6 `20261123-121257-12e1` | 390a6a7d | same | history again (same figures within noise); the twenty floods ran, their tracking failed |
 | L-R7 `20261123-123451-a320` | f21c052e | same | history again; the twenty floods (M-10, pruning, IPC): **passed** |
+| W-G12 `20261123-135340-f722` | f2aa44b0 | Windows GPU desktop (g4dn.2xlarge, NVIDIA T4, on demand), `bench` + `profile` | M-06 scroll and H: **both passed** |
 | W-D11 `20261123-131505-95ff` | f21c052e | Windows desktop builder (m7i.2xlarge spot, Basic Render Driver), `bench` + `profile` | M-06 scroll (complete); H lost to a spot interruption |
 | `20261123-124229-a36e`, `-125218-539f`, `-125908-5732` | f21c052e | Windows (desktop twice, reference once) | lost to spot interruptions before or during the test |
 
@@ -205,6 +206,32 @@ m6i/m7i.2xlarge, the Basic Render Driver, `bench` + `profile`; the same scripted
 * The window's working set: 62 MiB at the start, 64 MiB (peak 66) after the 1,000-cell notebook,
   73 MiB (peak 87) after the 10,000-cell one.
 
+**On a GPU** (W-G12 `20261123-135340-f722` at f2aa44b0: Windows GPU desktop builder,
+g4dn.2xlarge, NVIDIA T4, on demand; `bench` + `profile`; both desktop tests **passed**):
+
+| Notebook, part | Frames | p50 | p95 | max |
+|---|---:|---:|---:|---:|
+| 1,000 cells, up from the end | 252 in 5.0 s (50/s) | 3.08 ms | 3.56 ms | 5.21 ms |
+| 1,000 cells, down from the start | 253 in 5.0 s | 3.14 ms | 3.52 ms | 4.62 ms |
+| 10,000 cells, up from the end | 257 in 5.0 s | 3.10 ms | 3.50 ms | 4.81 ms |
+| 10,000 cells, down from the start | 278 in 5.0 s (56/s) | 3.08 ms | 3.40 ms | 3.77 ms |
+
+* **M-06 met and flat** with real graphics hardware (the window keeps up with 40 notches a
+  second at 50–56 frames a second; the g4dn's older CPU makes each frame's CPU time about 1.7 ms
+  longer than the m7i's). "Go to the start": 2.69 s and 1.57 s, UI Automation included. Working
+  set 80 → 90 MiB (peak 103).
+* The screen probe caught 4 of 20 notches (p50 33–34 ms, p95 64–66 ms); 16 changes did not show
+  in the desktop copy within 2 s. Not explained; the frame log shows the frames.
+
+**Scenario H in the Windows window, on the GPU** (W-G12): the flood 50.8 s (19.7 MB/s through
+the window); typing into the other notebook's Python prompt during it p50 65.9, p95 97.4,
+max 114 ms, 0 of 40 lost, **1.95 × the idle p95** (49.9 ms): **met**. The daemon 13 → 89 MiB, the
+window 65 → 85 MiB; find "1 of 1" 0.4 s after typing; every check of H passed (`bench`). The
+window drew **62–63 frames a second** during the flood (CPU p95 5.6 ms, 17.9 rows shaped a
+frame, 250 daemon events a second taking 11–12 ms/s): the root redraws for every message, so the
+panes' 33 ms coalescing of streamed output does not show. The click on the other notebook
+during the flood did not give it the keyboard here either (KNOWN).
+
 ## What was fixed
 
 * **A search of every cell, dozens of times a frame** (`console-document-view`, `console-ui`
@@ -222,7 +249,7 @@ m6i/m7i.2xlarge, the Basic Render Driver, `bench` + `profile`; the same scripted
   most every 33 ms for output that streams in (lines, a run's growth, a live screen that is not
   echoing a key); anything else, a key's echo among it, by the next frame. While the window's
   root still redraws the window for every daemon message (below), this changes nothing
-  measurable.
+  measurable: 33 frames a second under the flood on lavapipe (its limit), 62 on the GPU.
 * **The window's frame timer** (`console-ui` feature `profile`), the frame log reader of the
   desktop drivers, and the drivers' fixes (pointer moves that waited 15 s; H moves the keyboard
   by Alt+Right and reports the click).
@@ -234,7 +261,7 @@ The frame never shapes history: rows are shaped once, by content, and only the v
 
 | Item | Result | Cause | Where it is fixed |
 |---|---|---|---|
-| A click on another notebook during a flood | The keyboard stays in the flooding notebook (KNOWN in H, both phases, Linux) | `Root::receive` runs `after_change` → `sync_focus` on every daemon message; until a frame has run the focus-in listener that updates the workbench's focused pane, the pane holding GPUI's focus is not the workbench's, so the root moves the focus back | `crates/console-ui/src/root.rs` (multiple-windows agent): in `sync_focus`, adopt the pane that holds the focus (the user moved it) instead of moving it back; or update the workbench on mouse-down |
+| A click on another notebook during a flood | The keyboard stays in the flooding notebook (KNOWN in H: Linux both phases, Windows GPU) | `Root::receive` runs `after_change` → `sync_focus` on every daemon message; until a frame has run the focus-in listener that updates the workbench's focused pane, the pane holding GPUI's focus is not the workbench's, so the root moves the focus back | `crates/console-ui/src/root.rs` (multiple-windows agent): in `sync_focus`, adopt the pane that holds the focus (the user moved it) instead of moving it back; or update the workbench on mouse-down |
 | H on Linux: typing within twice its idle p95 | 2.50 and 2.83 × idle (p95 59.5 and 67.4 ms; 0 lost) | lavapipe: a frame takes 19 ms of the main thread (12 ms idle); the window redraws for every daemon message (`Root::receive` ends with `cx.notify()`), so it draws at the most the refresh allows (one frame per two ticks) and a key's echo waits for the frame in progress, a tick, and its own frame | `root.rs`: notify only when the root's own state changed (panes redraw themselves, streamed output at most every 33 ms); measure again; a GPU Linux desktop does not exist on the farm (`remote run --gpu` is Windows only) |
 | Client requests during twenty floods | A window's fetch waits p50 220 ms (0.2 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
 | Linux GPU desktop (M-06 "real frame time", H "on a GPU Linux desktop") | Not run | The farm's GPU builders are Windows only | Farm (`xtask/src/remote`), not this package |
@@ -252,7 +279,8 @@ budgets hold with twenty sessions of 250 MB. Decisions for the ADR:
    cells' positions and keeps the running runs (`DocumentView::cell`, `running_runs`); new
    per-frame code uses them. `Document::cell` stays a search of the cells in order (12 µs at
    10,000 cells) and is for off-frame use; indexing it in `console-domain` too would also take
-   it off every delta the daemon and the window apply (a request, below).
+   it off every delta the daemon and the window apply (`Document::apply` looks cells up the same
+   way; a follow-up).
 2. **Streamed output is drawn at most every 33 ms per pane; a key's echo by the next frame.**
    The window's root must not redraw the window for messages that only concern panes, and must
    not move the keyboard back from a pane the user clicked (both in `root.rs`, requested).
