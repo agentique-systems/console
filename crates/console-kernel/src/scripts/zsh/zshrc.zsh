@@ -226,6 +226,9 @@ if [[ -n $__ck_hello_token ]]; then
   # survives), and the loop says `ready` instead of an answer (the host answers the question
   # `busy`): there, because the interrupt's `break` of every loop may skip the rest of this
   # function; LOCAL_LOOPS, set in the loop's function, cancels that break when this returns.
+  # A program that runs as a job of its own (a plain command, not a substitution) gets the
+  # SIGINT alone: its end stops the completion function, ZLE's completion takes the interrupt
+  # itself, and the answer has no matches (seen with zsh 5.9).
   __ck_complete() {
     setopt localoptions localtraps nobeep nolistbeep noallexport
     local req=$1 before after item reply

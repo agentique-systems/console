@@ -336,18 +336,25 @@ pub fn an_interrupt_abandons_a_slow_completion(shell: &Shell, backend: &PtyBacke
     kernel.pty.interrupt().expect("Ctrl-C");
     let reply = kernel.next_message(Duration::from_secs(20));
     let took = sent.elapsed();
+    let went_on = kernel.work.join("ck-slow-ended").exists();
     eprintln!(
         "{:?} interrupted completion: {reply:?} after {took:?}; the function went on after its \
-         program: {}",
-        shell.kind,
-        kernel.work.join("ck-slow-ended").exists()
+         program: {went_on}",
+        shell.kind
     );
-    assert!(
-        matches!(reply, Some(ShellMessage::Ready { .. })),
-        "abandoned, `ready` again: {reply:?}; terminal: {}",
-        kernel.dump()
-    );
+    // Abandoned: `ready` again without an answer (bash: the loop starts over; zsh: when the
+    // interrupt reaches the kernel's own code), or no matches (zsh: compsys took the interrupt
+    // itself and ended the completion function there).
+    let abandoned = match &reply {
+        Some(ShellMessage::Ready { .. }) => true,
+        Some(ShellMessage::Completions { req: 21, items, .. }) => items.is_empty(),
+        _ => false,
+    };
+    assert!(abandoned, "{reply:?}; terminal: {}", kernel.dump());
     assert!(took < Duration::from_secs(10), "the program ended on Ctrl-C: {took:?}");
+    if shell.kind == ShellKind::Zsh {
+        assert!(!went_on, "the completion function stopped at the interrupt");
+    }
     let dialect = Dialect(shell.kind);
     assert_eq!(kernel.run(&dialect.echo("ck-after-abandon")).exit, Some(0));
     let (reply, _) = kernel.request(&HostMessage::Complete {
