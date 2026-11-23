@@ -656,18 +656,13 @@ impl NotebookPane {
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor),
             cx.subscribe_in(&live, window, Self::on_live),
-            // The live cell with the keyboard: its next keystroke makes this window the size
-            // authority, the focus alone does not (spec §7.6). It, like the input editor, ends
-            // the current cell.
+            // The live cell gets the keyboard, also when its window becomes the active one again
+            // (another window may have typed meanwhile): its next keystroke makes this window
+            // the size authority, the focus alone does not (spec §7.6). It, like the input
+            // editor, ends the current cell.
             cx.on_focus_in(&live_focus, window, |pane, _, _| {
                 pane.current = None;
                 pane.claim.focused();
-            }),
-            // So does the window getting the focus back: another window may have typed since.
-            cx.observe_window_activation(window, |pane, window, _| {
-                if window.is_window_active() {
-                    pane.claim.focused();
-                }
             }),
             cx.on_focus_in(&editor_focus, window, |pane, _, cx| {
                 pane.current = None;

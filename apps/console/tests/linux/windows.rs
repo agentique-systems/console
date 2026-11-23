@@ -10,6 +10,7 @@
 //! (Ctrl+Shift+Q) and a new start both windows come back where they were. Screenshots
 //! `k-1-two-windows`, `k-2-size-follows`, `k-3-restored` (of the whole screen: both windows).
 
+use super::desktop::Kind;
 use super::driver::{Driver, starting, wait_for, wait_until};
 
 const FIRST: &str = "Console";
@@ -24,6 +25,11 @@ const KLOOP: &str = "kloop() { while read -r l; do [ \"$l\" = end ] && break; ec
 
 /// Runs Scenario K; returns the number of failed checks (0: all passed).
 pub(crate) fn run(d: &mut Driver) -> usize {
+    if d.desktop.kind == Kind::Sway {
+        // Windows are placed and told apart through X11 (`xdotool`); sway's pass is Scenario A.
+        println!("SKIP: Scenario K runs on X11");
+        return 0;
+    }
     if !d.start() {
         d.check("K", "the window opens", false, "no window or no accessibility tree");
         return d.finish();

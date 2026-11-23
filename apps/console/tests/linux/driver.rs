@@ -398,6 +398,8 @@ impl Driver {
             window.xid = xid;
         }
         self.frame = Some(title.to_owned());
+        // As a person turns to a window: it gets the keyboard.
+        self.focus();
         wait_until(seconds, || self.by_id("console.status-bar").is_some())
     }
 

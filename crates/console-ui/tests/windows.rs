@@ -430,6 +430,9 @@ fn the_size_authority_is_claimed_by_the_first_keystroke_not_the_focus(cx: &mut T
     let second = windows(cx)[1];
     let mut b = VisualTestContext::from_window(second.into(), cx);
     settle(&mut b, &daemon);
+    // The first window is the active one (focus events reach an active window only).
+    a.update(|window, _| window.activate_window());
+    settle(&mut a, &daemon);
 
     // A program runs; the first window's live cell takes the keyboard: no claim yet.
     let run = daemon.start_run("cat");
@@ -447,10 +450,11 @@ fn the_size_authority_is_claimed_by_the_first_keystroke_not_the_focus(cx: &mut T
     settle(&mut a, &daemon);
     assert_eq!(sizes_and_keys(&daemon, 0), ["claim", "key", "key"]);
 
-    // The second window: its live cell gets the keyboard, then it types.
+    // The second window becomes the active one, its live cell has the keyboard; then it types.
     let other = pane_of(second, &b);
     assert_eq!(b.update(|_, cx| other.read(cx).attached_run()), Some(run));
     b.update(|window, cx| {
+        window.activate_window();
         let live = other.read(cx).live_input().focus_handle(cx);
         window.focus(&live, cx);
     });
@@ -460,6 +464,14 @@ fn the_size_authority_is_claimed_by_the_first_keystroke_not_the_focus(cx: &mut T
     settle(&mut b, &daemon);
     assert_eq!(sizes_and_keys(&daemon, 1), ["claim", "key"], "on its own connection");
     assert_eq!(sizes_and_keys(&daemon, 0), ["claim", "key", "key"], "nothing of it on the other");
+
+    // Back in the first window: its first keystroke claims again.
+    a.update(|window, _| window.activate_window());
+    settle(&mut a, &daemon);
+    assert_eq!(sizes_and_keys(&daemon, 0), ["claim", "key", "key"], "the focus alone: nothing");
+    a.simulate_input("d");
+    settle(&mut a, &daemon);
+    assert_eq!(sizes_and_keys(&daemon, 0), ["claim", "key", "key", "claim", "key"]);
 }
 
 /// Spec §4.6: while another client typed into the pane's kernel session in the last 10 s, the
