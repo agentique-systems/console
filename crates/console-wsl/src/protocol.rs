@@ -328,7 +328,7 @@ pub struct Spawn {
     /// The `console` command line installed next to the agent (spec §9.2): the agent checks the
     /// installed file and links it as `bin/console` in its files directory, which the host put
     /// on the kernel's `PATH`. `None`: none ships.
-    pub cli: Option<CliLink>,
+    pub cli: Option<Box<CliLink>>,
 }
 
 /// The `console` command line the host installed next to the agent ([`Spawn::cli`]): the file's
@@ -1085,7 +1085,7 @@ impl ToAgent {
                             .bytes(32)?
                             .try_into()
                             .map_err(|_| A1Error::Malformed("a CLI checksum"))?;
-                        Some(CliLink { name, sha256 })
+                        Some(Box::new(CliLink { name, sha256 }))
                     }
                     None => None,
                 };

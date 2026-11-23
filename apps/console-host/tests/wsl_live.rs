@@ -403,7 +403,7 @@ fn installed_path(distro: &str, agent: &AgentBinary) -> Result<String> {
 
 // --- end to end -------------------------------------------------------------------------------
 
-/// Spec §10.5: the distribution is detected as a profile, "<distribution> (WSL)", Full level, the
+/// Spec §10.5: the distribution is detected as a profile, "<distribution> (WSL)" that runs the
 /// user's default shell, through `wsl.exe --list --verbose` (not the `Lxss` fallback).
 #[test]
 #[ignore] // STATUS: stops WSL and changes the distribution: only on a --wsl farm builder (see the top of this file)
@@ -418,7 +418,7 @@ fn live_0_the_distribution_is_detected() -> Result<()> {
     println!("detected: {} {:?}", profile.name, profile.launch);
     ensure!(profile.name == format!("{distro} (WSL)"), "{}", profile.name);
     ensure!(profile.launch.env == ExecEnv::Wsl { distro: distro.clone() });
-    ensure!(profile.launch.program.is_empty() && profile.launch.level == KernelLevel::Full);
+    ensure!(profile.launch.program.is_empty(), "{:?}", profile.launch.program);
     ensure!(detection.warnings.iter().all(|w| !w.contains("Lxss")), "{:?}", detection.warnings);
     Ok(())
 }

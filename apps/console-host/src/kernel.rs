@@ -889,11 +889,9 @@ fn spawn_wsl_cancellable(
     }
     let target = WslTarget { distro, user: None };
     let binary = agent_binary(&setup.agent, &setup.cli);
-    let cli = binary
-        .as_ref()
-        .ok()
-        .and_then(AgentBinary::cli)
-        .map(|cli| CliLink { name: cli.file_name().as_bytes().to_vec(), sha256: cli.sha256 });
+    let cli = binary.as_ref().ok().and_then(AgentBinary::cli).map(|cli| {
+        Box::new(CliLink { name: cli.file_name().as_bytes().to_vec(), sha256: cli.sha256 })
+    });
     let started = binary
         .map_err(LaunchError::Fallback)
         .and_then(|agent| start_agent(&setup.launcher, &target, &agent, setup.timeouts, cancel));
@@ -1246,7 +1244,7 @@ fn agent_kernel(
     size: TerminalSize,
     context: SpawnContext<'_>,
     distro: &str,
-    cli: Option<CliLink>,
+    cli: Option<Box<CliLink>>,
 ) -> Result<(Kernel, Option<Integration>), FailureReason> {
     let hello = agent.hello().clone();
     let identity = text(&hello.user).zip(text(&hello.shell));
