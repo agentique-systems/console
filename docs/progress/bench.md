@@ -452,8 +452,8 @@ kernel 7.0.0-1018-aws, Neoverse-V1, 4 KiB pages; 256 MB of the flood's 80-byte l
 **Steps** (Windows and Linux):
 
 1. **The reader drains the terminal into a queue the loop empties** (`console_host::output`).
-   The reader appends what each read returns to a queue of at most 128 KiB
-   (`OUTPUT_QUEUE_BYTES`), and the loop takes every byte that waits at once. The reader never
+   The reader appends what each read returns to a queue of at most 1 MiB
+   (`OUTPUT_QUEUE_BYTES`; 128 KiB until step 5), and the loop takes every byte that waits at once. The reader never
    waits for the loop while the queue has room, consecutive reads reach the engine as one piece
    (so the engine frames full messages from them), and bytes that arrive while the loop waits
    wake it at once (no delay for interactive output). It replaces a channel of two 64 KiB
@@ -469,6 +469,13 @@ kernel 7.0.0-1018-aws, Neoverse-V1, 4 KiB pages; 256 MB of the flood's 80-byte l
    the writer wrote the next frame only between two feeds of the engine, which under a flood
    take the loop's whole time: frames waited in the host's own queue holding credit, and the host
    then waited for credit.
+5. **A 1 MiB queue** (was 128 KiB). On Linux the loop, feeding about 85 % of the time, falls
+   behind for a few milliseconds now and then; with 128 KiB the reader then waited for room,
+   the terminal's buffer filled, and its writer slowed (the probe above). With 1 MiB the
+   flood's reader never waited for room (`waits for room` 0 in run 20261123-025559-36a1;
+   handing over 0.9 s of 18.0 s, against 2.4 s with 128 KiB). Three confirming Linux runs at
+   128 KiB (bdab0a8) gave 50.8, 48.2, 49.6 MB/s (median 49.6; pty 56.8, 53.9, 54.7): end to end
+   about 0.9 of the pseudoterminal.
 
 **Measured while the steps went in** (exclusive reference builders, scratch volume, `bench`
 profile, a `console-host` with its timing counters; MB/s; live cell p95 idle / during the
@@ -495,10 +502,43 @@ flood):
   file's publish run on the store thread).
 * **The live cell.** Its p95 during the flood is 20–50 times below M-08's bound (M-03 × 2, 40
   ms, less a frame: 23.3 ms) on both. Within twice its idle p95: Windows 1.94 and 2.54 times,
-  Linux 8 times (it was 10 at day 0, 26 before step 3). On Linux the idle p95 is 0.13 ms, so
+  Linux 8 times (it was 10 at day 0, 26 before step 3; 10–11 with step 5, whose flood runs at
+  the terminal's full rate and keeps the daemon's thread busier: 1.25–1.69 ms against 0.60–0.74
+  ms at 128 KiB). On Linux the idle p95 is 0.13 ms, so
   twice is 0.26 ms, and the daemon's one thread decodes, converts, and plans 50 MB/s of flood
   meanwhile: each of the keystroke's two passes through the daemon can wait for one flood
   message (step 3), and its p50 doubles (0.11 → 0.24 ms).
+
+**The confirming runs** (`cargo xtask bench --os <os> --metric M-08`: the shipped build without
+counters, exclusive reference builders, scratch volume; at 56a7044, steps 1–5; MB/s; the end
+to end figure is the run's overall rate, its quarters beside it):
+
+| OS, builder | Run | End to end (quarters) | pty | host | store thread | live cell p95 idle / flood |
+|---|---|---|---:|---:|---:|---|
+| Windows c7i.2xlarge | 20261123-032131-100b | 55.1 (52.4, 57.2, 55.5, 55.7) | 162.7 | 66.5 | 76.1 | 0.45 / 1.16 ms (2.6 ×) |
+| Windows c7i.2xlarge | 20261123-033548-ff8f | 56.9 (54.2, 59.4, 57.1, 57.2) | 163.2 | 67.6 | 76.0 | 0.41 / 0.95 ms (2.3 ×) |
+| Windows c7i.2xlarge | 20261123-034940-20bc | 54.2 (51.3, 55.1, 54.8, 55.9) | 161.9 | 66.4 | 72.5 | 0.55 / 1.22 ms (2.2 ×) |
+| Linux c7g.4xlarge | 20261123-030331-d038 | 51.9 (52.4, 51.5, 54.0, 50.0) | 59.7 | 52.4 | 99.9 | 0.12 / 1.34 ms (11.3 ×) |
+| Linux c7g.4xlarge | 20261123-030840-ee3a | 57.5 (57.5, 57.8, 58.2, 56.6) | 53.9 | 48.7 | 100.2 | 0.12 / 1.25 ms (10.3 ×) |
+| Linux c7g.4xlarge | 20261123-031316-087e | 48.7 (48.7, 50.3, 49.7, 46.5) | 51.0 | 52.0 | 103.6 | 0.16 / 1.69 ms (10.6 ×) |
+
+**Medians: Windows 55.1 MB/s (target 55), Linux 51.9 MB/s (target 50).** Before step 5, at
+bdab0a8 (128 KiB queue): Windows 60.3, 57.9, 57.4 (median 57.9; runs 20261123-013632-c882,
+-015254-41c1, -021502-4ab1), Linux 50.8, 48.2, 49.6 (median 49.6; -023402-8c50, -023911-852b,
+-024941-7b7f). The six runs of a set came from different builders, whose spread (about 10 %,
+the CPU-only stages too) is wider than the steps' differences on Windows: the engine alone, one
+thread, no I/O (code the two sets share) ran at 88.1, 81.5, 86.8 MB/s on the first set's
+builders and 79.8, 81.5, 78.2 on the second's, 7 % slower, about what Windows end to end lost
+(58.5 → 55.4 on average) while its host stage rose (62–64 → 66–68, full 64 KiB messages).
+
+* **What bounds each now.** Windows: the session host's engine (the host stage, 62–68 MB/s;
+  its loop feeds the engine 86 % of the flood); the store thread moves 72–81 MB/s. Linux: the
+  pseudoterminal (51–60 MB/s, the kernel CPU-bound in the system); end to end is 0.87–1.07 of
+  the pseudoterminal stage measured on the same builder (the stage is 256 MB at the start, the
+  flood 1 GB after it). The live cell meets M-08's bound (23.3 ms) 14–25 times over, and not
+  the brief's "within twice its idle p95" (see above).
+* **Baselines:** none committed. M-08 runs alone, and committed baselines must all come from one
+  commit (`compare_cli`); the candidates are in each run's `criterion/console-baseline`.
 
 ## Noise and gating
 
