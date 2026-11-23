@@ -470,6 +470,36 @@ kernel 7.0.0-1018-aws, Neoverse-V1, 4 KiB pages; 256 MB of the flood's 80-byte l
    take the loop's whole time: frames waited in the host's own queue holding credit, and the host
    then waited for credit.
 
+**Measured while the steps went in** (exclusive reference builders, scratch volume, `bench`
+profile, a `console-host` with its timing counters; MB/s; live cell p95 idle / during the
+flood):
+
+| Run (commit, steps) | pty | host | end to end (quarters) | live cell | the flood's host |
+|---|---:|---:|---|---|---|
+| Linux day 0 (ee62e7c, before) | 53.5 | 37.3 | 32.3 | 0.12 / 1.24 ms | 221,698 messages of 1.3 KiB in the host stage |
+| Linux 20261122-231133-57c5 (185b7ae, 1–2) | 48.6 | 51.1 | **52.5** (53.3, 53.9, 52.4, 50.6) | 0.15 / 3.89 ms | 4.4 M reads of 0.2 KiB; 132,970 frames of 8.2 KiB; feeding 76 %, waiting for credit 15 % |
+| Windows 20261122-231810-14d7 (f9bfb93, 1–3) | 163.9 | 60.5 | 48.3 (45.8, 49.3, 48.4, 49.8) | 0.50 / 0.97 ms | 25,447 frames of 42.7 KiB; feeding 71 %, waiting for credit **28 %** |
+| Windows 20261122-234657-5abf (25373ca, 1–4) | 171.7 | 62.7 | **61.2** (57.1, 64.5, 62.6, 61.2) | 0.33 / 0.83 ms | feeding 86 %, waiting for credit 13 % |
+| Linux 20261123-001323-9af4 (c6a3a82, 1–4) | 58.7 | 47.4 | **54.5** (53.6, 56.0, 55.3, 53.3) | 0.13 / 1.07 ms | 3.9 M reads of 0.3 KiB; 138,351 frames of 7.9 KiB; feeding 84 %, waiting for credit 9 % |
+
+* **Linux end to end is now the pseudoterminal's rate** (the day-0 limit was the host's
+  per-read messages: 32 → 52–55 MB/s). The kernel spends 1.00 cores in the system in every
+  `stage.pty` (4.2–5.1 s of 4.4–5.3 s). The host stage (the stand-in daemon acknowledges
+  every message at once, so the loop is rarely busy and messages stay small, 2–3 KiB) is a
+  little below the pseudoterminal since step 4: every frame crosses to the I/O thread.
+* **Windows end to end follows the host stage** once the host's frames no longer wait for the
+  engine (step 4): 48.3 → 61.2 MB/s, the host waiting for credit 28 → 13 % of the flood. The
+  store thread's part of the credit round trip (`stage.store through the store thread`, the host
+  instant within its 1 MB window) is p50 7.8–12.6 ms, about the window's worth at the stage's
+  rate, and up to 21–31 ms when writes wait behind a commit (the SQLite commit and a new chunk
+  file's publish run on the store thread).
+* **The live cell.** Its p95 during the flood is 20–50 times below M-08's bound (M-03 × 2, 40
+  ms, less a frame: 23.3 ms) on both. Within twice its idle p95: Windows 1.94 and 2.54 times,
+  Linux 8 times (it was 10 at day 0, 26 before step 3). On Linux the idle p95 is 0.13 ms, so
+  twice is 0.26 ms, and the daemon's one thread decodes, converts, and plans 50 MB/s of flood
+  meanwhile: each of the keystroke's two passes through the daemon can wait for one flood
+  message (step 3), and its p50 doubles (0.11 → 0.24 ms).
+
 ## Noise and gating
 
 Three runs of the unchanged build on fresh reference instances. Spread = (max - min) / median of
