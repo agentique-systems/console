@@ -445,6 +445,13 @@ M3-04 and M3-06 were folded into M3-03 and M3-05 to keep the lanes short. The ID
 
 - **M3-18.** The table under "Exit evidence" is complete.
 
+### Follow-ups from phase 3 [added 2026-11-23]
+
+One package after M3-05, M3-07 and M3-10 merge (model opus; owned paths: `crates/console-session/src/engine*.rs`, `apps/console-host/src/**`, `apps/consoled/src/{hosts/**, notebook/kernels.rs, lib.rs}`, `crates/console-platform/src/procenv/**`):
+- **The live cell during a flood (M3-07):** within twice its idle p95 on both platforms. Host-message decoding and planning move off the daemon's single thread (`consoled/src/lib.rs` `new_current_thread`, `connection.rs` `HostConnection::next`), so a keystroke never waits behind a 64 KiB flood message. M-08 must not fall below its targets.
+- **fish (M3-05):** a run takes a steady 1.013 s from submit to its end through the daemon, while it starts within 5 ms: find the timer. After a fallback to Raw, fish's prompt stays blank: the host signals `prompt.fish` to restore its prompt, or the engine accepts fish's carriage return after `B`.
+- **`CONSOLE_CHANNEL` (M3-10, M6):** kernels get their channel in the environment, so `console` inside a kernel of a non-stable channel reaches its own daemon without `--channel`.
+
 ## Phases and lanes
 
 | Phase (rough days) | Lane A | Lane B | Off lane (no EC2 watcher) | Ends with |
