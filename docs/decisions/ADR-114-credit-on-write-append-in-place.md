@@ -211,7 +211,7 @@ same. End to end 34.8 MB/s (run 20261121-140121-551a), still limited by the sess
 
 ## Addendum (M3-07, 2026-11-23): credit per written message
 
-Status: Proposed 2026-11-23 (M3-07). Code: `apps/consoled/src/notebook/kernels.rs`
+Status: Accepted 2026-11-23 (lead, after M3-07's review: durability, credit and ordering checked). Code: `apps/consoled/src/notebook/kernels.rs`
 (`WRITE_BYTES`, `Notebook::host_event`); evidence `docs/progress/bench.md`, "M3-07".
 
 **What changed.** The daemon writes a kernel session's lines to their chunk files, and returns
