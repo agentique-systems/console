@@ -49,7 +49,9 @@ settle inside the sample, the p50 was 104 ms and the p95 112 ms.
 
 Not registered yet: M-01, M-06, M-09, M-10 (they need the GUI, the daemon, or long runs). M-02
 and M-03 are measured on an EC2 desktop, see below, and not gated. M-08 runs on its own; see
-"M-08: the output flood" below.
+"M-08: the output flood" below. M-06 and M-10 are measured by Spike S (M3-17,
+`docs/progress/spikes/S.md`: `benchmarks/tests/scale.rs` on the reference builders, the window's
+frame timer on the desktops), not gated.
 
 ## M-08: the output flood
 

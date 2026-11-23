@@ -202,10 +202,11 @@ fn probe_scroll(x: &X11, cx: i32, cy: i32, desktop: &super::desktop::Desktop) ->
     let (bx, by, w, h) = ((cx - 200) as i16, (cy - 60) as i16, 400u16, 120u16);
     let mut times = Vec::new();
     let mut lost = 0;
+    desktop.point(cx, cy);
     for _ in 0..PROBES {
         let Ok(before) = x.grab(bx, by, w, h) else { continue };
         let started = Instant::now();
-        desktop.wheel_burst(cx, cy, true, 1, 0);
+        desktop.wheel_here(true);
         let mut seen = None;
         while started.elapsed() < Duration::from_secs(2) {
             if x.grab(bx, by, w, h).is_ok_and(|now| differing(&now, &before) > 0) {
