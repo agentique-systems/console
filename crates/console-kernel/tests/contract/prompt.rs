@@ -716,7 +716,11 @@ fn fish_marks_its_prompt() {
     assert_eq!(after_theme.nonce.as_deref(), Some(nonce.as_str()));
 
     let (background, between) = session.run(&after_theme, &paste("sh -c 'sleep 2; echo ck-bg' &"));
-    assert!(!visible(&between).contains("ck-bg"), "the run ends at once");
+    let (_, executes, _) = scan(&between, 0)
+        .into_iter()
+        .find(|(_, _, m)| matches!(m, Some(Marker::Execute { .. })))
+        .expect("C after the accepted line");
+    assert!(!visible(&between[executes..]).contains("ck-bg"), "the run ends at once");
     let bg = session.wait_text(background.input, "ck-bg", TIMEOUT);
     evidence("fish background", &session.bytes()[background.input..bg + 5]);
 

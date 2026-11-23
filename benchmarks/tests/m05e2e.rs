@@ -34,7 +34,7 @@ use console_domain::run::RunStatus;
 use console_integration_tests::follower::Follower;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
-    HostsGuard, Request, kernel_sessions, seed, start_kernel,
+    HostsGuard, Request, host_log, kernel_sessions, seed, start_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_protocol::client::pb;
@@ -156,7 +156,11 @@ fn measure(ctx: &Ctx<'_>, shell: &Shell) -> Result<BenchResult, String> {
                 all.iter().any(|k| k.id == info.id && k.state == KernelState::Idle)
             })
         });
-        ensure!(ready, "the kernel did not become idle");
+        if !ready {
+            let log = host_log(&harness, info.id);
+            let tail: String = log.chars().skip(log.chars().count().saturating_sub(4000)).collect();
+            anyhow::bail!("the kernel did not become idle; its host's log ends:\n{tail}");
+        }
         follower.subscribe(seeded.document)?;
         let mut one = |timed: bool| -> anyhow::Result<f64> {
             let began = Instant::now();

@@ -6,9 +6,10 @@ Its primary content model is a typed block stream of commands, output, and rich 
 not one global character grid. The specification targets Windows, Linux, and macOS as
 equal tier-1 platforms, with WSL2 sessions on Windows.
 
-**Platform status today (ADR-109):** only Windows is verified, on one development machine.
-Linux and macOS code is compile-checked (`cargo check --target …`) and has never been run;
-the CI workflow that would verify it has not run yet. WSL2 is not implemented.
+**Platform status today (ADR-109):** Windows is verified on a development machine and on EC2
+builders; Linux (Ubuntu 24.04, arm64) runs the same gates on EC2 builders, including a desktop
+in memory for the GUI (`docs/infra/remote.md`); macOS code is compile-checked (`cargo check
+--target …`) and has never been run. The CI workflow in `.github/workflows` has not run yet.
 
 The specification is the source of truth: [`docs/spec/Console_Specification_v2.1.md`](docs/spec/Console_Specification_v2.1.md).
 Decisions are in [`docs/decisions/`](docs/decisions/), progress in [`docs/progress/STATUS.md`](docs/progress/STATUS.md).
@@ -25,13 +26,18 @@ MSYS2, Git Bash, PowerShell 7, or Make is required.
 |---|---|
 | Windows 10 22H2+ / 11 | [Git](https://git-scm.com), [rustup](https://rustup.rs) (default options), and the Visual Studio Build Tools (or Visual Studio) with the "Desktop development with C++" workload, including its recommended components: MSVC compiler plus a Windows 10/11 SDK. Open a new terminal after installing, so that `git` and `cargo` are on `PATH`. |
 | macOS 13+ | Xcode Command Line Tools (`xcode-select --install`) and [rustup](https://rustup.rs). |
-| Linux (glibc) | Git, a C toolchain, and [rustup](https://rustup.rs). Debian/Ubuntu: `sudo apt-get install -y git build-essential pkg-config`. |
+| Linux (glibc) | Git, a C toolchain, curl, and [rustup](https://rustup.rs). Debian/Ubuntu: `sudo apt-get install -y git build-essential pkg-config curl`, then `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh -s -- -y` and `. "$HOME/.cargo/env"` (or open a new terminal), so that `cargo` is on `PATH`. |
 
-Linux only, and only for the GUI crates: GPUI needs system packages. Debian/Ubuntu:
+Linux only, and only for the GUI crates: GPUI needs system packages (its Vulkan renderer, the
+Wayland and X11 backends, fontconfig and FreeType). Debian/Ubuntu:
 
 ```sh
-sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan1
+sudo apt-get install -y libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev libvulkan1
 ```
+
+The window needs a Vulkan driver at run time: a desktop has one for its GPU; without a GPU,
+Mesa's software one (`sudo apt-get install -y mesa-vulkan-drivers`) works. The kernel tests use
+the shells they find (bash, zsh, fish, PowerShell 7) and print `SKIP` for a missing one.
 
 Console has one emulator library, libghostty-vt (ADR-103). `cargo xtask vt` downloads the
 pinned Zig toolchain and library source, verifies their SHA-256 values, and builds the library
@@ -44,9 +50,10 @@ rustup installs the pinned toolchain from `rust-toolchain.toml` by itself the fi
 
 ## Clone, bootstrap, build, test
 
-The commands are meant to be the same in every shell on every platform. They have been run
-on Windows only (a fresh Windows Server 2025 with exactly the prerequisites above, ADR-109);
-on Linux and macOS they are untested until CI runs.
+The commands are meant to be the same in every shell on every platform. They have been run on
+a fresh Windows Server 2025 with exactly the prerequisites above (ADR-109, `cargo xtask remote
+fresh`); on a fresh Ubuntu 24.04 the same check is `cargo xtask remote fresh --os
+linux-arm64`; on macOS they are untested.
 
 ```sh
 git clone https://github.com/agentique-systems/console.git
