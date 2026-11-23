@@ -39,6 +39,12 @@ pub mod launch;
 
 /// Protocol A-1 and the install logic, for the session host and its tests.
 pub use console_wsl::install::fallback_args;
+
+/// What the session host's live WSL2 tests need of the install logic: the start's arguments
+/// and its exit status for root.
+pub mod install {
+    pub use console_wsl::install::{EXIT_ROOT, start_args};
+}
 pub use console_wsl::protocol;
 pub use console_wsl::{
     AgentArch, AgentBinary, CheckOutcome, FallbackReason, WslTarget, validate_distro_name,
@@ -1510,22 +1516,23 @@ impl CropRelay {
     /// Taking a `Data` event returns its credit to the agent.
     #[must_use]
     pub fn next_event(&self, timeout: Duration) -> Option<CropEvent> {
+        let event = self.next_event_held(timeout)?;
+        if let CropEvent::Data { conn, data } = &event {
+            self.consumed(*conn, data.len());
+        }
+        Some(event)
+    }
+
+    /// As [`next_event`](Self::next_event), but a `Data` event's credit stays with the caller,
+    /// who returns it with [`consumed`](Self::consumed) once the bytes are passed on: so a
+    /// consumer that takes events for several connections holds at most one window per
+    /// connection, and a slow connection slows only its own producer.
+    #[must_use]
+    pub fn next_event_held(&self, timeout: Duration) -> Option<CropEvent> {
         let deadline = Instant::now() + timeout;
         let mut state = self.inner.lock();
         loop {
             if let Some(event) = state.crop_events.pop_front() {
-                let credit = match &event {
-                    CropEvent::Data { conn, data } => state
-                        .crop
-                        .get_mut(conn)
-                        .and_then(|open| open.inflow.consumed(data.len()))
-                        .map(|bytes| (*conn, bytes)),
-                    _ => None,
-                };
-                drop(state);
-                if let Some((conn, bytes)) = credit {
-                    self.inner.credit(Stream::Crop(conn), bytes);
-                }
                 return Some(event);
             }
             if state.gone.is_some() {
@@ -1533,6 +1540,22 @@ impl CropRelay {
             }
             state = self.inner.wait_until(state, deadline)?;
         }
+    }
+
+    /// `bytes` of connection `conn`'s data were passed on: their credit goes back to the
+    /// agent. Bytes of a connection that is gone are ignored.
+    pub fn consumed(&self, conn: u32, bytes: usize) {
+        let credit =
+            self.inner.lock().crop.get_mut(&conn).and_then(|open| open.inflow.consumed(bytes));
+        if let Some(credit) = credit {
+            self.inner.credit(Stream::Crop(conn), credit);
+        }
+    }
+
+    /// Whether the agent is gone: no event will come any more.
+    #[must_use]
+    pub fn ended(&self) -> bool {
+        self.inner.lock().gone.is_some()
     }
 
     /// Sends `data` to producer `conn`, waiting for credit; all of it, in frames.

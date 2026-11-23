@@ -20,7 +20,11 @@
 //! `other-uid` (a hello from user 1001), `flood` (a window of output, then it reads nothing
 //! more), `crop-open` (a producer connection right after the spawn), `crop-close-twice`,
 //! `crop-data-after-close`, `crop-trickle` (a window of producer bytes in one-byte frames, then
-//! the close), `ignore-signals` (reads terminate and kill and does nothing). With
+//! the close), `ignore-signals` (reads terminate and kill and does nothing), `crop-submit` (a
+//! producer connection that submits one CROP item; every answer it gets is logged as
+//! `crop answer …`), `crop-churn` (50 producer connections one after another, each with a
+//! frame the endpoint refuses, the next opened when the host has closed the one before; logs
+//! `churned` after the last). With
 //! `$WSL_STANDIN_LOCK` it holds an exclusive lock on that file for as long as its process lives,
 //! so a test can tell that the process is gone.
 //!
@@ -186,6 +190,9 @@ fn send(out: &mut impl Write, message: &ToHost) -> io::Result<()> {
     out.flush()
 }
 
+/// The producer connections of `crop-churn`.
+const CHURN: u32 = 50;
+
 /// Sleeps for good: a process that neither reads nor writes (it is ended from outside).
 fn stall() -> ! {
     loop {
@@ -198,8 +205,10 @@ fn after_spawn(mode: Option<&str>, out: &mut impl Write) -> io::Result<()> {
     let crop = |conn: u32, data: &[u8]| ToHost::CropData { conn, data: data.to_vec() };
     match mode {
         Some("flood") => {
+            // All the window the banner before it left, never more: an agent that sent beyond
+            // its window would break A-1 (and the session would end for that instead).
             let chunk = vec![b'f'; 16 * 1024];
-            for _ in 0..(PTY_OUTPUT_WINDOW as usize / chunk.len()) {
+            for _ in 0..(PTY_OUTPUT_WINDOW as usize / chunk.len() - 1) {
                 send(out, &ToHost::PtyOutput(chunk.clone()))?;
             }
             log("flooded");
@@ -215,6 +224,18 @@ fn after_spawn(mode: Option<&str>, out: &mut impl Write) -> io::Result<()> {
             send(out, &ToHost::CropOpen { conn: 1, pid: None })?;
             send(out, &ToHost::CropClose { conn: 1 })?;
             send(out, &crop(1, b"late"))
+        }
+        Some("crop-submit") => {
+            let item = br#"{"crop":1,"kind":"console.text","schema_version":1,"fallback_text":"from the agent","payload":{"text":"from the agent"}}"#;
+            let mut frame = vec![b'J'];
+            frame.extend_from_slice(&u32::try_from(item.len()).unwrap_or(0).to_le_bytes());
+            frame.extend_from_slice(item);
+            send(out, &ToHost::CropOpen { conn: 1, pid: Some(77) })?;
+            send(out, &crop(1, &frame))
+        }
+        Some("crop-churn") => {
+            send(out, &ToHost::CropOpen { conn: 1, pid: None })?;
+            send(out, &crop(1, b"X\0\0\0\0"))
         }
         Some("crop-trickle") => {
             send(out, &ToHost::CropOpen { conn: 1, pid: Some(7) })?;
@@ -334,11 +355,24 @@ fn agent() -> io::Result<i32> {
                 let result = Translation::Path(b"/mnt/c/standin".to_vec());
                 send(&mut out, &ToHost::Translated { req, result })?;
             }
-            ToAgent::ChannelInput(_)
-            | ToAgent::CloseChannel
-            | ToAgent::Credit { .. }
-            | ToAgent::CropData { .. }
-            | ToAgent::CropClose { .. } => {}
+            ToAgent::CropData { conn, data } => {
+                log(&format!("crop answer {conn} {}", String::from_utf8_lossy(&data)));
+            }
+            ToAgent::CropClose { conn } => {
+                log(&format!("crop closed {conn}"));
+                // The real agent sends no close for a connection the host closed.
+                if mode == Some("crop-churn") {
+                    if conn < CHURN {
+                        let next = conn + 1;
+                        send(&mut out, &ToHost::CropOpen { conn: next, pid: None })?;
+                        let bad = b"X\0\0\0\0".to_vec();
+                        send(&mut out, &ToHost::CropData { conn: next, data: bad })?;
+                    } else {
+                        log("churned");
+                    }
+                }
+            }
+            ToAgent::ChannelInput(_) | ToAgent::CloseChannel | ToAgent::Credit { .. } => {}
         }
     }
 }

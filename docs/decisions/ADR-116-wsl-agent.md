@@ -1,8 +1,8 @@
 # ADR-116: WSL2 kernels through `console-wsl-agent` and protocol A-1
 
 Status: Proposed 2026-11-22 (M3-13, Spike E part 2, half 1), revised after the security review
-of half 1 (`M3-13.review.md`, F1–F11). D-12 (spec §19.1). Half 2 (end to end on a WSL2
-builder, measurements) is pending; see Validation.
+of half 1 (`M3-13.review.md`, F1–F11); validated end to end in a real distribution 2026-11-23
+(half 2). D-12 (spec §19.1).
 Spec: §4.2, §4.4, §6.1, §6.3, §6.7, §6.8, §6.10, §7.1, §9.1, §12.1, §12.2, §13.4, §13.5, §14.2
 Code: `crates/console-wsl/src/protocol.rs` (A-1), `crates/console-wsl/src/install.rs` (start,
 install, cleanup, fallback arguments), `apps/console-wsl-agent/` (the agent), `crates/console-pty/
@@ -83,10 +83,14 @@ reported.
 - **Flow control:** every data stream has its own credit window, fixed by the protocol
   (terminal output 256 KiB, terminal input 64 KiB, kernel channel 64 KiB each way, each CROP
   connection 64 KiB each way). A sender keeps at most the window in flight; the receiver returns
-  credit as it consumes; data beyond the window is a protocol violation. The agent reads the
-  PTY only while it has credit, so a program that floods its terminal while the host takes
-  nothing (no daemon credit, §6.5) blocks inside the distribution. A flood on one stream never
-  holds up another.
+  credit as it consumes; data beyond the window is a protocol violation. The agent reads each
+  stream ahead of its credit, at most 224 KiB read but not yet sent (a queue of 8 chunks of
+  16 KiB, the chunk being handed over, a 64 KiB frame waiting for credit, and one chunk carried
+  to the next frame), and joins the chunks waiting
+  into frames of up to 64 KiB (half 2: a pseudoterminal gives a few KiB per read, and one frame
+  per read held a flood to 18 MiB/s), so a program that floods its terminal while the host
+  takes nothing (no daemon credit, §6.5) blocks inside the distribution. A flood on one stream
+  never holds up another.
 - **The host never waits on the agent's pipe** (review F1). One thread per session reads the
   agent's frames; one thread writes every frame to it from a queue: credit is summed per stream
   instead of queued, data is bounded by the agent's windows and merged per stream, a resize or
@@ -223,8 +227,21 @@ within 10 s of connecting, is the token the host gave in `Spawn`, compared in co
 the agent strips that line and relays what follows, with the producer's PID, and the host
 treats the relayed connection as authenticated. A wrong token is closed after 250 ms; at most
 16 connections exist (counting those presenting their token and those the host has not
-released). Until the host's endpoint exists (M3-11) no token is given and the agent serves no
-socket. Translations run `wslpath -u|-w -- <path>` found on the agent's `PATH`, 2 s each, at most
+released). In the session host each relayed connection goes to the session endpoint's
+`crop::serve_submissions`: the same validation, answers, and limits
+as a native producer's, among them the 16 open connections, shared with the native endpoint. A
+relayed connection's data is passed to it before its A-1 credit goes back
+(`CropRelay::next_event_held`, `consumed`), so a connection whose submissions wait holds at most
+its 64 KiB window and slows only its own producer. One call takes the endpoint and gives
+both the spawn's token and the serving (`kernel::offer_wsl_crop`, then `WslCropOffer::serve`),
+so the agent's token and the endpoint its producers reach are always the same one's. A
+connection the endpoint ends is forgotten at once (the agent sends no close for it); a producer
+that takes nothing gets 2 s to take what is left once the endpoint has ended its connection,
+then the connection is closed; dropping the returned `WslCropServing` (with the endpoint, when
+the kernel ends) closes every relayed connection. The spawn's `crop_token` (the session
+endpoint's token) and `CONSOLE_CROP_ENDPOINT`/`CONSOLE_CROP_TOKEN` inside the distribution (the
+agent's socket) are filled when WSL2 comes into the product (M3-14); until then no token is
+given and the agent serves no socket. Translations run `wslpath -u|-w -- <path>` found on the agent's `PATH`, 2 s each, at most
 16 at a time, output ≤ 4 KiB on one line.
 
 ### 8. Build
@@ -244,7 +261,7 @@ cross toolchain) and prints each SHA-256.
   integration scripts and of the plan logic in every distribution. The host computes it once;
   the agent writes what it is given.
 - **One agent per distribution serving several kernels** (§6.10 allows it if start-up is too
-  slow). Half 2 measures the start-up cost first.
+  slow). Not needed: half 2 measured about 160 ms per start.
 - **v1's daemon-side relay (`console-wsl-host`).** The daemon must not own pseudoterminals
   (§6.3, §14.2); replaced by this design.
 
@@ -257,16 +274,22 @@ cross toolchain) and prints each SHA-256.
   the kernel already has (`Kernel::wsl_identity`).
 - `LaunchSpec` has no WSL user; kernels run as the distribution's default user (`--user` is
   supported by `WslTarget` when the profile gets one).
-- Each WSL2 kernel costs one `wsl.exe` run before its agent runs; the first start of a version
-  adds an install, a second start, and a cleanup.
+- Each WSL2 kernel costs one `wsl.exe` run before its agent runs (about 160 ms to `ready`); the
+  first start of a version adds an install, a second start, and a cleanup (about 0.4 s in all),
+  and a stopped VM about 8 s.
 - A group-writable parent of the install directory is accepted only for a user private group
   as defined in §3; anything else makes the session fall back with `InstallDirNotPrivate`, by
-  design; half 2 shows how
-  common that is in practice.
+  design. The farm's fresh Ubuntu passed (its user has a private group); how common a refusal is
+  on users' machines is still unknown.
 - A killed agent leaves its small session directory behind; a later agent does not clean it up.
 - Prompt-level fallback for bash (rcfile through the automount path) is not implemented.
 
 ## Validation
 
-Half 1 (no WSL2): `docs/progress/spikes/E2.md` "Half 1" and "Review fixes". Half 2 (WSL2
-builder): end to end, `wsl --shutdown`, measurements — pending.
+Half 1 (no WSL2): `docs/progress/spikes/E2.md` "Half 1" and "Review fixes". Half 2: E2.md "Half
+2", `apps/console-host/tests/wsl_live.rs` on the farm's `--wsl` builders: install and checksum,
+Full bash and zsh, interrupt, terminate, kill, `wsl --shutdown` → `Lost(WslStopped)`, the
+fallback, the security checks as root and as another user, CROP through the agent's socket to
+the session's endpoint, `wslpath`; about 160 ms per start (one agent per kernel session stays);
+M-05 2.6 ms p50 (bash); M-08 24 MiB/s through the agent against 15–17 MiB/s through the fallback
+(the target, 50 MB/s, is not met; the agent's data path is to be profiled).
