@@ -291,16 +291,35 @@ fn reported(daemon: &Daemon, tag: &str) -> Option<String> {
     })
 }
 
-/// Types `<tag> <command>` and waits for its report.
-async fn command(daemon: &mut Daemon, tag: &str, command: &str, timeout: Duration) -> String {
+/// Types `<tag> <command>`.
+async fn send(daemon: &mut Daemon, tag: &str, command: &str) {
     let run = daemon.run.expect("a run");
     let paste = PastePart { text: format!("{tag} {command}\n"), first: true, last: true };
     daemon.conn.input(run, InputEvent::Paste(paste)).await.unwrap();
+}
+
+/// Waits for the report `@@ <tag> ...` and returns the text after the tag.
+async fn report(daemon: &mut Daemon, tag: &str, timeout: Duration) -> String {
     daemon
         .until(timeout, |daemon| reported(daemon, tag).is_some())
         .await
-        .unwrap_or_else(|error| panic!("no report for {tag} {command}: {error}"));
+        .unwrap_or_else(|error| panic!("no report for {tag}: {error}"));
     reported(daemon, tag).unwrap_or_default()
+}
+
+/// Types `<tag> <command>` and waits for its report.
+async fn command(daemon: &mut Daemon, tag: &str, command: &str, timeout: Duration) -> String {
+    send(daemon, tag, command).await;
+    report(daemon, tag, timeout).await
+}
+
+/// The `endpoint` command: the session's endpoint name and token. The kernel reports them on
+/// lines of their own, the token's last, so both are complete once the token's line is there.
+async fn endpoint(daemon: &mut Daemon, tag: &str) -> (String, String) {
+    send(daemon, tag, "endpoint").await;
+    let token = report(daemon, &format!("{tag} t"), STEP).await;
+    let endpoint = report(daemon, &format!("{tag} e"), STEP).await;
+    (endpoint, token)
 }
 
 /// Ends the kernel (`quit`) and the session.
@@ -452,13 +471,8 @@ fn tokens_of_another_session_and_of_an_ended_one_are_refused() {
         let mut b = Daemon::connect(session_b, &identity, 0, Vec::new()).await.unwrap();
         launch(&mut a).await;
         launch(&mut b).await;
-        command(&mut a, "a1", "endpoint", STEP).await;
-        command(&mut b, "b1", "endpoint", STEP).await;
-        let value = |daemon: &Daemon, tag: &str, what: &str| {
-            reported(daemon, &format!("{tag} {what}")).expect("reported").trim().to_owned()
-        };
-        let (endpoint_a, token_a) = (value(&a, "a1", "e"), value(&a, "a1", "t"));
-        let (endpoint_b, token_b) = (value(&b, "b1", "e"), value(&b, "b1", "t"));
+        let (endpoint_a, token_a) = endpoint(&mut a, "a1").await;
+        let (endpoint_b, token_b) = endpoint(&mut b, "b1").await;
         assert_ne!(endpoint_a, endpoint_b, "a fresh name per session");
         assert_ne!(token_a, token_b, "a fresh token per session");
         assert_eq!(token_a.len(), console_crop::TOKEN_HEX_LEN);
