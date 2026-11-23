@@ -160,7 +160,15 @@ fn a_login_shell_capture_keeps_exact_bytes_and_ignores_profile_noise() {
     assert_eq!(block.get("CONSOLE_T_EQ"), Some(OsStr::new("a=b=c")));
     assert_eq!(block.get("CONSOLE_T_BIN").map(OsStr::as_bytes), Some(b"caf\xe9".as_slice()));
     assert_eq!(block.get("FAKE"), None, "text outside the markers is not environment");
-    assert_eq!(block.get("PATH"), std::env::var_os("PATH").as_deref(), "inherited variables stay");
+    // The shell starts from the environment spec §6.7 orders below it: on Linux the session's
+    // updated with the systemd user manager's (the default without a capture), on macOS this
+    // process's.
+    let base = if cfg!(target_os = "linux") {
+        LoginEnv::new(LoginEnvOptions::default()).current().expect("the base environment")
+    } else {
+        console_platform::procenv::EnvBlock::from_process()
+    };
+    assert_eq!(block.get("PATH"), base.get("PATH"), "inherited variables stay");
     for artifact in ["_", "SHLVL", "PWD", "OLDPWD"] {
         assert_eq!(block.get(artifact), None, "{artifact} describes the capturing shell");
     }

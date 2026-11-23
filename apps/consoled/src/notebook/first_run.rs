@@ -8,7 +8,10 @@
 //!
 //! The integration level of a profile follows ADR-102 and the M1 plan: PowerShell, bash, and
 //! zsh on the host run at Full level; Git Bash, MSYS2, cmd, and fish at Prompt level; any other
-//! program at Raw level. WSL profiles are not stored yet (their shell is found inside the
+//! program at Raw level. fish has a Full-level kernel, but it cannot keep the kernel channel
+//! from every program fish starts (command substitutions and the handlers fish calls itself
+//! inherit its descriptors; K.md), so fish runs at Prompt level (spec §4.2: "shells where Full
+//! fails Spike K"; §13.6). WSL profiles are not stored yet (their shell is found inside the
 //! distribution, spec §6.10).
 
 use console_domain::document::Document;
