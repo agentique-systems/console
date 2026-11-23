@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 100,
-    "min": 375700.0,
-    "p50": 424400.0,
-    "p95": 467500.0,
-    "p99": 481600.0,
-    "max": 496600.0,
-    "mean": 425296.0
+    "min": 341200.0,
+    "p50": 374600.0,
+    "p95": 423900.0,
+    "p99": 469600.0,
+    "max": 483000.0,
+    "mean": 381722.0
   },
   "repeats": [
     {
       "count": 100,
-      "min": 443900.0,
-      "p50": 553700.0,
-      "p95": 839400.0,
-      "p99": 1687900.0,
-      "max": 36064300.0,
-      "mean": 941525.0
+      "min": 372800.0,
+      "p50": 424200.0,
+      "p95": 575200.0,
+      "p99": 784900.0,
+      "max": 4637300.0,
+      "mean": 485205.0
     },
     {
       "count": 100,
-      "min": 375700.0,
-      "p50": 424400.0,
-      "p95": 467500.0,
-      "p99": 481600.0,
-      "max": 496600.0,
-      "mean": 425296.0
+      "min": 341200.0,
+      "p50": 374600.0,
+      "p95": 423900.0,
+      "p99": 469600.0,
+      "max": 483000.0,
+      "mean": 381722.0
     },
     {
       "count": 100,
-      "min": 374200.0,
-      "p50": 413800.0,
-      "p95": 456100.0,
-      "p99": 472900.0,
-      "max": 523900.0,
-      "mean": 415540.0
+      "min": 339000.0,
+      "p50": 365300.0,
+      "p95": 400400.0,
+      "p99": 424800.0,
+      "max": 432600.0,
+      "mean": 369619.0
     }
   ],
   "conditions": {
@@ -56,7 +56,7 @@
     "timer": "std::time::Instant in the harness, write to the channel to start marker"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795195627",
+  "run_id": "bench-1795463304",
   "machine": {
     "os": "Microsoft Windows Server 2025 Datacenter",
     "os_build": "10.0.26100.33822",
@@ -69,7 +69,7 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "e8a379f46ddd7ac5cc0bf0996fe56e693610f36c",
+    "git_commit": "0a80869a1c562b8ee261d8620f9128290dfe8318",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 1,

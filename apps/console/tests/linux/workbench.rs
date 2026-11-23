@@ -37,6 +37,7 @@ use console_platform::dirs::Dirs;
 use console_protocol::Channel;
 
 use super::driver::{CLIPBOARD_GRACE_MS, Driver, Header, pause, starting, wait_for, wait_until};
+use super::frames;
 use super::procs;
 use super::x11::{SelectionOwner, X11, differing, differing_box};
 
@@ -1533,6 +1534,39 @@ fn key(name: &str) {
     super::desktop::run("xdotool", &["key", name]);
 }
 
+/// H: whether a click on the other notebook's prompt during a flood gives it the keyboard
+/// (spec §3.1), by one key and the screen probe. Reported as `KNOWN` either way until package
+/// M3-19 makes it a check; "not run" when it could not be tried.
+fn click_during_flood(
+    d: &mut Driver,
+    x: &X11,
+    probe: Option<&Probe>,
+    prompt: (i32, i32),
+    phase: &str,
+) {
+    let what =
+        format!("{phase}: a click on the other notebook during the flood gives it the keyboard");
+    let Some(probe) = probe else {
+        d.checks.known("H", &what, false, "not run: the screen probe found no glyph");
+        return;
+    };
+    if procs::with_arg("flood.py").is_empty() {
+        d.checks.known("H", &what, false, "not run: the flood had ended before the click");
+        return;
+    }
+    d.desktop.click(prompt.0, prompt.1);
+    let (shown, _) = probe_samples(x, probe, 1, Duration::from_secs(3));
+    let detail = match shown.first() {
+        Some(ms) => format!("the key's glyph showed in {ms:.1} ms"),
+        None => "the key's glyph did not show within 3 s; the window's root moves the focus back \
+                 to the pane its workbench says is focused on every daemon message, before the \
+                 frame that tells the workbench of the click (crates/console-ui/src/root.rs \
+                 `sync_focus`; GPUI's focus-in listeners run after a draw)"
+            .to_owned(),
+    };
+    d.checks.known("H", &what, !shown.is_empty(), detail);
+}
+
 /// Calibrates the probe on the live screen of `pane`: types `m` five times, finds the box of
 /// pixels it changes, and how many must change.
 fn probe_setup(d: &Driver, x: &X11, pane: &str) -> Option<Probe> {
@@ -1648,10 +1682,17 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         return;
     }
     let consoled = d.setup.exe.with_file_name("consoled");
+    // The window's frame timer (a build with console-ui's feature `profile`; nothing without
+    // it) and GPUI's frame durations: where the window's time goes under the flood (M-06, M-08).
+    let frame_log = d.setup.out.join("logs").join("frames.log");
+    d.env.push((frames::LOG_VAR.to_owned(), frame_log.display().to_string()));
+    d.env.push(("ZED_MEASUREMENTS".to_owned(), "1".to_owned()));
     if !d.start() {
         d.check("H", "the window opens", false, "");
         return;
     }
+    let mut parts: Vec<(String, u128, u128, u64, u64)> = Vec::new();
+    let stdio_len = |d: &Driver| std::fs::metadata(d.stdio_log()).map_or(0, |m| m.len());
     let Some(flood_pane) = first_pane(d, "bash") else {
         d.check("H", "the default view shows one bash notebook", false, d.pane_headers());
         return;
@@ -1683,7 +1724,9 @@ fn flood(d: &mut Driver, flood_mb: u64) {
     };
     let probe = probe_setup(d, &x, &type_pane);
     d.check("H", "the screen probe finds the typed glyph on the live screen", probe.is_some(), "");
+    let (idle_from, idle_bytes) = (frames::now_ms(), stdio_len(d));
     let idle_probe = probe.as_ref().map(|p| probe_samples(&x, p, 40, Duration::from_secs(2)));
+    parts.push(("idle, typing".to_owned(), idle_from, frames::now_ms(), idle_bytes, stdio_len(d)));
     let idle: Vec<f64> =
         (0..20).map(|_| echo_sample(d, &type_pane, Duration::from_secs(3))).collect();
     d.check(
@@ -1728,10 +1771,20 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         d.desktop.click(flood_editor.0, flood_editor.1);
         d.desktop.type_text(&command);
         let started = Instant::now();
+        let (flood_from, flood_bytes) = (frames::now_ms(), stdio_len(d));
         d.desktop.keys("Return");
         pause(1000);
-        d.desktop.click(prompt_screen.0, prompt_screen.1);
+        // A click on the other notebook's prompt while the flood's pane has the keyboard, then
+        // one key: first thing, so that the flood (tens of seconds) is sure to be running.
+        click_during_flood(d, &x, probe.as_ref(), prompt_screen, phase);
+        // The other notebook takes the keyboard by the keyboard (Alt+Right: the pane to the
+        // right, spec §3.1), whatever the click did; from the right-hand pane it stays there.
+        d.desktop.keys("alt+Right");
+        pause(300);
+        d.shot(&format!("h-1-{}", if a11y { "at-on" } else { "at-off" }));
         let (cpu_gui, cpu_daemon) = (cpu(gui_pid), cpu(daemon_pid));
+        let main_thread = |pid: Option<u32>| pid.map_or(0, |pid| procs::thread_cpu_ticks(pid, pid));
+        let cpu_gui_main = main_thread(gui_pid);
         // At most three seconds a glyph: a window that does not answer then is not waited for.
         let busy = probe.as_ref().map(|p| probe_samples(&x, p, 40, Duration::from_secs(3)));
         let probed = started.elapsed().as_secs_f64();
@@ -1741,12 +1794,21 @@ fn flood(d: &mut Driver, flood_mb: u64) {
             procs::with_arg("flood.py").is_empty()
         });
         let seconds = started.elapsed().as_secs_f64();
+        parts.push((
+            format!("{phase}, the flood"),
+            flood_from,
+            frames::now_ms(),
+            flood_bytes,
+            stdio_len(d),
+        ));
         let ticks = |now: u64, then: u64| now.saturating_sub(then) as f64 / 100.0;
         d.log(format!(
             "{phase}: the flood ran {seconds:.1} s ({:.1} MB/s through the window); CPU: window \
-             {:.1} s, daemon {:.1} s; probe samples in the first {probed:.1} s",
+             {:.1} s ({:.1} s of it its main thread), daemon {:.1} s; probe samples in the first \
+             {probed:.1} s",
             flood_mb as f64 / seconds.max(0.1),
             ticks(cpu(gui_pid), cpu_gui),
+            ticks(main_thread(gui_pid), cpu_gui_main),
             ticks(cpu(daemon_pid), cpu_daemon)
         ));
         if !a11y {
@@ -1801,6 +1863,22 @@ fn flood(d: &mut Driver, flood_mb: u64) {
             }
         }
         done = header;
+    }
+    // Where the window's time went: its frames, and GPUI's draw-and-present durations.
+    let all = frames::read(&frame_log);
+    let stderr = std::fs::read(d.stdio_log()).unwrap_or_default();
+    for (part, from, to, first_byte, last_byte) in &parts {
+        let stats = frames::stats(&all, *from, *to);
+        d.log(format!("frames, {part}: {stats}"));
+        d.checks.figure(&format!("frames {part}"), &stats);
+        let slice = stderr
+            .get(*first_byte as usize..(*last_byte as usize).min(stderr.len()))
+            .map(String::from_utf8_lossy)
+            .unwrap_or_default();
+        d.log(format!(
+            "GPUI's frame duration (draw and present), {part}: {}",
+            frames::spread(&frames::frame_durations(&slice))
+        ));
     }
     let growth = peak_daemon.saturating_sub(base_daemon) / (1 << 20);
     d.check(

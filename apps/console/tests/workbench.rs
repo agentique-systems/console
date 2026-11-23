@@ -78,6 +78,10 @@ fn the_iteration_on_a_desktop() {
 #[allow(dead_code)] // Each test target uses its part of the driver.
 mod linux;
 
+#[cfg(windows)]
+#[allow(dead_code)] // Each test target uses its part of the log reader.
+mod frames;
+
 #[cfg(not(any(windows, target_os = "linux")))]
 mod real {
     pub(super) fn run(_scenario: &str, _results: &str) {
@@ -176,6 +180,8 @@ mod real {
         std::fs::create_dir_all(out.join("logs")).expect("the results directory");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("workbench.ps1");
         let daemon = StopDaemon(channel.clone());
+        // The window's frame log, for a build with console-ui's feature `profile`.
+        let frame_log = out.join("logs").join("frames.log");
 
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-File"])
@@ -194,7 +200,15 @@ mod real {
             // Scenario B's kernel uses the toolchain this test was built with.
             .args(["-CargoHome", &std::env::var("CARGO_HOME").unwrap_or_default()])
             .args(["-RustupHome", &std::env::var("RUSTUP_HOME").unwrap_or_default()])
+            .env(super::frames::LOG_VAR, &frame_log)
             .status();
+        let frames = super::frames::read(&frame_log);
+        if !frames.is_empty() {
+            println!("the window's frames, five seconds a line:");
+            for line in super::frames::timeline(&frames, 5_000) {
+                println!("  {line}");
+            }
+        }
         // The daemon is asked what it holds before it is stopped: the exclusive kernel of
         // Scenario L kept running (spec §3.10).
         report_kernels(&channel);

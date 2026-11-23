@@ -103,6 +103,18 @@ pub(crate) fn cpu_ticks(pid: u32) -> u64 {
     field(11) + field(12)
 }
 
+/// The CPU time of thread `tid` of process `pid` so far (its main thread: `tid == pid`), user
+/// and system, in clock ticks (100 a second).
+pub(crate) fn thread_cpu_ticks(pid: u32, tid: u32) -> u64 {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")) else {
+        return 0;
+    };
+    let Some(close) = text.rfind(')') else { return 0 };
+    let fields: Vec<&str> = text[close + 2..].split_whitespace().collect();
+    let field = |at: usize| fields.get(at).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+    field(11) + field(12)
+}
+
 /// The resident memory of process `pid`, in bytes (`VmRSS`).
 pub(crate) fn resident(pid: u32) -> u64 {
     let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return 0 };

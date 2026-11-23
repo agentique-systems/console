@@ -145,6 +145,7 @@ enum Op {
     Move(prop::sample::Index, prop::sample::Index),
     Delete(prop::sample::Index),
     Output(prop::sample::Index, u64),
+    Finish(prop::sample::Index),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -155,12 +156,14 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (any::<I>(), any::<I>()).prop_map(|(a, b)| Op::Move(a, b)),
         2 => any::<I>().prop_map(Op::Delete),
         2 => (any::<I>(), 1u64..40).prop_map(|(a, n)| Op::Output(a, n)),
+        1 => any::<I>().prop_map(Op::Finish),
     ]
 }
 
 proptest! {
     /// Whatever the daemon does to the document, the index lists the same cells in the same
-    /// order, and a viewport anchored somewhere stays valid.
+    /// order, a viewport anchored somewhere stays valid, every cell's position is where the
+    /// document has it, and the running runs are the document's.
     #[test]
     fn the_index_mirrors_the_document_under_random_deltas(ops in prop::collection::vec(op(), 1..40)) {
         let mut world = World::standard();
@@ -202,6 +205,18 @@ proptest! {
                     let Ok(delta) = world.daemon.grow_output(source(run), size(lines, lines)) else { continue };
                     delta
                 }
+                Op::Finish(at) => {
+                    let running: Vec<RunId> = world
+                        .daemon
+                        .runs()
+                        .filter(|run| run.status == RunStatus::Running)
+                        .map(|run| run.id)
+                        .collect();
+                    if running.is_empty() { continue; }
+                    let run = running[at.index(running.len())];
+                    let Ok(delta) = world.daemon.finish_run(run, RunStatus::Succeeded, Timestamp(9), None, false) else { continue };
+                    delta
+                }
                 _ => continue,
             };
             world.push(&delta);
@@ -210,6 +225,18 @@ proptest! {
             prop_assert_eq!(world.order(), expected);
             prop_assert!(world.view.index().validate().is_ok());
             prop_assert_eq!(world.view.document(), Some(&world.daemon));
+            prop_assert_eq!(world.view.positions.len(), world.daemon.cells().len());
+            for (at, cell) in world.daemon.cells().iter().enumerate() {
+                prop_assert_eq!(world.view.positions.get(&cell.id), Some(&at));
+                prop_assert_eq!(world.view.cell(cell.id), Some(cell));
+            }
+            let running: BTreeSet<RunId> = world
+                .daemon
+                .runs()
+                .filter(|run| run.status == RunStatus::Running)
+                .map(|run| run.id)
+                .collect();
+            prop_assert_eq!(world.view.running_runs(), &running);
         }
     }
 }

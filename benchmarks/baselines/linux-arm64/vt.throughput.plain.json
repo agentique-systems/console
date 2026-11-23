@@ -7,44 +7,44 @@
   "batch": 1,
   "summary": {
     "count": 5,
-    "min": 45.377458099227255,
-    "p50": 45.41097117953298,
-    "p95": 45.43444623170122,
-    "p99": 45.43444623170122,
-    "max": 45.43444623170122,
-    "mean": 45.4065391337823
+    "min": 99.22341348831227,
+    "p50": 99.3086383817258,
+    "p95": 99.39320651128433,
+    "p99": 99.39320651128433,
+    "max": 99.39320651128433,
+    "mean": 99.30882323880033
   },
   "repeats": [
     {
       "count": 5,
-      "min": 45.27919194197143,
-      "p50": 45.41801259163658,
-      "p95": 45.47118782606516,
-      "p99": 45.47118782606516,
-      "max": 45.47118782606516,
-      "mean": 45.40139534152345
+      "min": 98.96252499690746,
+      "p50": 99.26878493138975,
+      "p95": 99.28386580652788,
+      "p99": 99.28386580652788,
+      "max": 99.28386580652788,
+      "mean": 99.2017668066481
     },
     {
       "count": 5,
-      "min": 45.377458099227255,
-      "p50": 45.41097117953298,
-      "p95": 45.43444623170122,
-      "p99": 45.43444623170122,
-      "max": 45.43444623170122,
-      "mean": 45.4065391337823
+      "min": 99.23172359355262,
+      "p50": 99.36857625419107,
+      "p95": 99.44116097876372,
+      "p99": 99.44116097876372,
+      "max": 99.44116097876372,
+      "mean": 99.33714468130293
     },
     {
       "count": 5,
-      "min": 45.401837935231775,
-      "p50": 45.410796799359645,
-      "p95": 45.434897153638936,
-      "p99": 45.434897153638936,
-      "max": 45.434897153638936,
-      "mean": 45.413606258849555
+      "min": 99.22341348831227,
+      "p50": 99.3086383817258,
+      "p95": 99.39320651128433,
+      "p99": 99.39320651128433,
+      "max": 99.39320651128433,
+      "mean": 99.30882323880033
     }
   ],
   "conditions": {
-    "backend": "console_terminal::alacritty::AlacrittyScreen",
+    "backend": "console_terminal::ghostty::GhosttyScreen",
     "dataset": "plain text lines: 78-column printable lines, CR LF, 80x24; 32 MiB",
     "excludes": "the PTY, the daemon, rendering",
     "includes": "feed, output lines and replies taken after every feed, final flush",
@@ -56,10 +56,10 @@
     "writes": "64 KiB, as a session host feeds them"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795032739",
+  "run_id": "bench-1795462498",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
-    "os_build": "7.0.0-1017-aws",
+    "os_build": "7.0.0-1018-aws",
     "arch": "aarch64",
     "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
     "logical_cores": 16,
@@ -69,12 +69,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "0fec2b3db5faa22ce1eaec2094e7a25a4d891c09",
+    "git_commit": "0a80869a1c562b8ee261d8620f9128290dfe8318",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 33,
+    "cpu_load_percent": 38,
     "codegen_units": "profile default"
   }
 }

@@ -21,6 +21,7 @@ mod drop;
 mod find;
 mod links;
 mod model;
+mod pacing;
 mod pane;
 mod runbook;
 mod runs;

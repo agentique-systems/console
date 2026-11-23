@@ -43,7 +43,7 @@
 //! tail and one "hidden lines" row between them, until [`DocumentView::set_expanded`] shows all
 //! of it. Search, copy, and export are not affected: they fetch lines themselves.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -253,6 +253,12 @@ pub struct DocumentView {
     shown: HashMap<CellId, RunId>,
     viewports: BTreeMap<ViewportId, Viewport>,
     next_viewport: u64,
+    /// Where each cell is in the document's order, so that a lookup by ID costs the same in a
+    /// document of 10,000 cells as in one of ten (spec §19.2 Spike S: no per-frame work
+    /// proportional to history). Kept in step with every delta and snapshot.
+    positions: HashMap<CellId, usize>,
+    /// The runs whose status is `Running`, kept in step the same way.
+    running: BTreeSet<RunId>,
 }
 
 impl DocumentView {
@@ -277,6 +283,8 @@ impl DocumentView {
             shown: HashMap::new(),
             viewports: BTreeMap::new(),
             next_viewport: 0,
+            positions: HashMap::new(),
+            running: BTreeSet::new(),
         }
     }
 
@@ -298,6 +306,20 @@ impl DocumentView {
     #[must_use]
     pub fn document(&self) -> Option<&Document> {
         self.model.document()
+    }
+
+    /// A cell of the document by ID, in constant time (`Document::cell` searches the cells in
+    /// order).
+    #[must_use]
+    pub fn cell(&self, id: CellId) -> Option<&Cell> {
+        cell_in(self.model.document()?, &self.positions, id)
+    }
+
+    /// The runs of the document whose status is `Running` (spec §3.6: at most one per kernel
+    /// session), without a pass over every run.
+    #[must_use]
+    pub fn running_runs(&self) -> &BTreeSet<RunId> {
+        &self.running
     }
 
     /// Records the daemon instance of the connection. A different instance than before drops
@@ -369,7 +391,7 @@ impl DocumentView {
             for change in &delta.changes {
                 match change {
                     DocumentChange::CellDeleted(id) => {
-                        if let Some(cell) = document.cell(*id) {
+                        if let Some(cell) = cell_in(document, &self.positions, *id) {
                             gone.extend(sources_of(cell));
                         }
                     }
@@ -386,6 +408,7 @@ impl DocumentView {
         let result = self.model.apply(delta);
         match result {
             Ok(Applied::Applied) => {
+                self.reindex_after(delta);
                 for source in gone {
                     self.forget(source);
                 }
@@ -464,7 +487,7 @@ impl DocumentView {
     #[must_use]
     pub fn is_collapsed(&self, cell: CellId) -> bool {
         let Some(document) = self.model.document() else { return false };
-        let Some(cell) = document.cell(cell) else { return false };
+        let Some(cell) = cell_in(document, &self.positions, cell) else { return false };
         let display = display_of(document, cell, &self.shown);
         self.shape(cell.id, &display).collapsed.is_some()
     }
@@ -487,9 +510,13 @@ impl DocumentView {
             return *choice;
         }
         self.config.hide_startup_output
-            && self.model.document().and_then(|document| document.cell(cell)).is_some_and(|cell| {
-                matches!(cell.kind, CellKind::System(SystemNotice::StartupOutput(_)))
-            })
+            && self
+                .model
+                .document()
+                .and_then(|document| cell_in(document, &self.positions, cell))
+                .is_some_and(|cell| {
+                    matches!(cell.kind, CellKind::System(SystemNotice::StartupOutput(_)))
+                })
     }
 
     /// Sets the rows the caller draws below a cell's output, such as a running run's live
@@ -603,7 +630,7 @@ impl DocumentView {
     pub fn shown_run(&self, cell: CellId) -> Option<RunId> {
         let run = self.shown.get(&cell).copied()?;
         let document = self.model.document()?;
-        match &document.cell(cell)?.kind {
+        match &cell_in(document, &self.positions, cell)?.kind {
             CellKind::Command(command) if command.runs.contains(&run) => Some(run),
             _ => None,
         }
@@ -755,7 +782,7 @@ impl DocumentView {
         let mut changed = false;
         if let Some(document) = self.model.document() {
             for visible in &first.cells {
-                let Some(cell) = document.cell(visible.id) else { continue };
+                let Some(cell) = cell_in(document, &self.positions, visible.id) else { continue };
                 let display = display_of(document, cell, &self.shown);
                 if let Some((run, RunStatus::Running)) = display.run {
                     live_runs.push(run);
@@ -894,7 +921,7 @@ impl DocumentView {
         let on_screen: HashSet<OutputSource> = visible
             .cells
             .iter()
-            .filter_map(|v| document.cell(v.id))
+            .filter_map(|v| cell_in(document, &self.positions, v.id))
             .filter_map(|cell| display_of(document, cell, &self.shown).source)
             .collect();
         self.rows.retain(|source, map| on_screen.contains(source) && !map.is_empty());
@@ -905,7 +932,7 @@ impl DocumentView {
     /// [`OutputRow::Pending`]. Rows past the end are not returned.
     pub fn output_rows(&mut self, cell: CellId, rows: Range<u64>) -> Vec<OutputRow> {
         let Some(document) = self.model.document() else { return Vec::new() };
-        let Some(cell) = document.cell(cell) else { return Vec::new() };
+        let Some(cell) = cell_in(document, &self.positions, cell) else { return Vec::new() };
         if self.shows_no_output(cell.id) {
             return Vec::new();
         }
@@ -952,7 +979,7 @@ impl DocumentView {
     /// the line is not kept, or it is in the hidden middle of a collapsed output.
     pub fn output_row_of(&self, cell: CellId, source: OutputSource, line: u64) -> Option<u64> {
         let document = self.model.document()?;
-        let cell = document.cell(cell)?;
+        let cell = cell_in(document, &self.positions, cell)?;
         if self.shows_no_output(cell.id) {
             return None;
         }
@@ -991,7 +1018,7 @@ impl DocumentView {
     #[must_use]
     pub fn line_at_row(&self, cell: CellId, row: u64) -> Option<(OutputSource, u64)> {
         let document = self.model.document()?;
-        let cell = document.cell(cell)?;
+        let cell = cell_in(document, &self.positions, cell)?;
         if self.shows_no_output(cell.id) {
             return None;
         }
@@ -1142,7 +1169,7 @@ impl DocumentView {
     /// counted rows when every line it shows is counted, else as an estimate.
     fn relayout(&mut self, id: CellId) {
         let Some(document) = self.model.document() else { return };
-        let Some(cell) = document.cell(id) else { return };
+        let Some(cell) = cell_in(document, &self.positions, id) else { return };
         let Some(info) = self.index.info(id) else { return };
         let estimate = self.estimate(document, cell);
         let measured = self.measure(document, cell);
@@ -1160,7 +1187,7 @@ impl DocumentView {
     /// height. Returns false when the cell is not in the index.
     fn refresh(&mut self, id: CellId) -> bool {
         let Some(document) = self.model.document() else { return false };
-        let Some(cell) = document.cell(id) else { return true };
+        let Some(cell) = cell_in(document, &self.positions, id) else { return true };
         let estimate = self.estimate(document, cell);
         let display = display_of(document, cell, &self.shown);
         let Some(info) = self.index.info(id) else { return false };
@@ -1184,6 +1211,7 @@ impl DocumentView {
     }
 
     fn rebuild_index(&mut self) {
+        self.reindex();
         let mut index = HeightIndex::new(self.layout.row_height, self.layout.key());
         if let Some(document) = self.model.document() {
             for cell in document.cells() {
@@ -1202,16 +1230,82 @@ impl DocumentView {
                     }
                 }
             }
-            self.expanded.retain(|id| document.cell(*id).is_some());
-            self.hidden.retain(|id, _| document.cell(*id).is_some());
-            self.extra_rows.retain(|id, _| document.cell(*id).is_some());
-            self.item_rows.retain(|id, _| document.cell(*id).is_some());
-            self.replaced.retain(|id| document.cell(*id).is_some());
-            self.header_rows.retain(|id, _| document.cell(*id).is_some());
-            self.shown.retain(|id, _| document.cell(*id).is_some());
+            self.expanded.retain(|id| cell_in(document, &self.positions, *id).is_some());
+            self.hidden.retain(|id, _| cell_in(document, &self.positions, *id).is_some());
+            self.extra_rows.retain(|id, _| cell_in(document, &self.positions, *id).is_some());
+            self.item_rows.retain(|id, _| cell_in(document, &self.positions, *id).is_some());
+            self.replaced.retain(|id| cell_in(document, &self.positions, *id).is_some());
+            self.header_rows.retain(|id, _| cell_in(document, &self.positions, *id).is_some());
+            self.shown.retain(|id, _| cell_in(document, &self.positions, *id).is_some());
         }
         self.index = index;
         self.changed();
+    }
+
+    /// Finds every cell's position and the running runs again: after a snapshot, or when the
+    /// document was dropped.
+    fn reindex(&mut self) {
+        self.positions.clear();
+        self.running.clear();
+        if let Some(document) = self.model.document() {
+            self.positions.extend(document.cells().iter().enumerate().map(|(at, c)| (c.id, at)));
+            self.running.extend(
+                document.runs().filter(|run| run.status == RunStatus::Running).map(|run| run.id),
+            );
+        }
+    }
+
+    /// Keeps the positions and the running runs in step with an applied delta: cells appended
+    /// at the end and runs that changed cost their own number, anything else that moves cells
+    /// finds every position again.
+    fn reindex_after(&mut self, delta: &Delta) {
+        let Some(document) = self.model.document() else {
+            self.positions.clear();
+            self.running.clear();
+            return;
+        };
+        let cells = document.cells();
+        let mut inserted = 0usize;
+        let mut moved = false;
+        let mut deleted = false;
+        for change in &delta.changes {
+            match change {
+                DocumentChange::CellInserted { .. } => inserted += 1,
+                DocumentChange::CellMoved { .. } => moved = true,
+                DocumentChange::CellDeleted(_) => deleted = true,
+                DocumentChange::RunUpdated(run) => {
+                    if document.run(run.id).is_some_and(|run| run.status == RunStatus::Running) {
+                        self.running.insert(run.id);
+                    } else {
+                        self.running.remove(&run.id);
+                    }
+                }
+                DocumentChange::RunRemoved(run) => {
+                    self.running.remove(run);
+                }
+                DocumentChange::CellUpdated(_)
+                | DocumentChange::ItemAdded(_)
+                | DocumentChange::ItemRemoved(_) => {}
+            }
+        }
+        if deleted {
+            // A deleted cell's runs are gone with it.
+            self.running.retain(|run| document.run(*run).is_some());
+        }
+        if inserted == 0 && !moved && !deleted {
+            return;
+        }
+        let known = self.positions.len();
+        let appended = !moved
+            && !deleted
+            && known + inserted == cells.len()
+            && cells[known..].iter().all(|cell| !self.positions.contains_key(&cell.id));
+        if appended {
+            self.positions.extend(cells.iter().enumerate().skip(known).map(|(at, c)| (c.id, at)));
+        } else {
+            self.positions.clear();
+            self.positions.extend(cells.iter().enumerate().map(|(at, c)| (c.id, at)));
+        }
     }
 
     fn update_index(&mut self, delta: &Delta, removed_run_cells: &[CellId]) {
@@ -1269,7 +1363,7 @@ impl DocumentView {
     fn insert_cell(&mut self, after: Option<CellId>, id: CellId) -> bool {
         let Some(document) = self.model.document() else { return false };
         // Deleted later in the same delta: nothing to show.
-        let Some(cell) = document.cell(id) else { return true };
+        let Some(cell) = cell_in(document, &self.positions, id) else { return true };
         let at = match after {
             None => 0,
             Some(previous) => match self.index.index_of(previous) {
@@ -1311,6 +1405,21 @@ fn measured_height(map: &RowMap, shape: &Shape, layout: &Layout, chrome: u64) ->
         None => map.rows(&shape.kept)?,
     };
     Some(rows.saturating_add(shape.notice).saturating_mul(layout.row_height).saturating_add(chrome))
+}
+
+/// The cell `id` of `document`, found through `positions` (kept in step with the document),
+/// and by a search of the cells should a position not hold it.
+fn cell_in<'d>(
+    document: &'d Document,
+    positions: &HashMap<CellId, usize>,
+    id: CellId,
+) -> Option<&'d Cell> {
+    let Some(&at) = positions.get(&id) else { return document.cell(id) };
+    let cell = document.cells().get(at).filter(|cell| cell.id == id);
+    // The index follows every delta; a position that names another cell is a bug in
+    // `reindex_after`, which release builds survive by the search below.
+    debug_assert!(cell.is_some(), "the index places cell {id:?} at {at}, where it is not");
+    cell.or_else(|| document.cell(id))
 }
 
 /// The output streams a cell holds.

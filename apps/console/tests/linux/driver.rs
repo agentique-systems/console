@@ -246,6 +246,12 @@ impl Driver {
         wait_until(30, || self.by_id("console.status-bar").is_some())
     }
 
+    /// The standard output and error of the window started last (`ZED_MEASUREMENTS` writes
+    /// GPUI's frame durations there).
+    pub(crate) fn stdio_log(&self) -> PathBuf {
+        self.setup.out.join("logs").join(format!("console-stdio-{}.log", self.launches))
+    }
+
     /// The process ID of the running `console`.
     pub(crate) fn pid(&self) -> Option<u32> {
         self.window.as_ref().map(|window| window.pid)

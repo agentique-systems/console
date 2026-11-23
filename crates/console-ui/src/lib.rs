@@ -74,6 +74,8 @@ pub mod keys;
 pub mod markdown;
 pub mod notebook;
 pub mod palette;
+#[cfg(feature = "profile")]
+pub mod profile;
 pub mod rich;
 mod root;
 pub mod terminal;

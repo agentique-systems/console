@@ -13,6 +13,7 @@
 //!   runs; `cargo xtask bench` is its front end.
 //! * [`protocol`] — the C-2.0 codec: key event, 50-row screen, 64 KiB of lines.
 //! * [`endpoint`] — the local endpoint itself: round trips and connect + handshake.
+//! * `fixture` (feature `fixture`) — store fixtures for Spike S: a notebook of 10,000 cells.
 //! * [`cli`] — argument parsing for `bench-compare`.
 //! * [`report`] — the console output the bench targets share.
 //! * [`runset`] — checks on a set of results: one run, one machine, one clean commit.
@@ -59,6 +60,8 @@ pub mod baseline;
 pub mod cli;
 pub mod compare;
 pub mod endpoint;
+#[cfg(feature = "fixture")]
+pub mod fixture;
 pub mod latency;
 pub mod machine;
 pub mod protocol;

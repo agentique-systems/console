@@ -48,6 +48,12 @@
 #      and the earlier run's output, the two runs compared side by side and as a diff; a Markdown
 #      cell inserted, rendered, edited, moved, and another inserted above it.
 #
+#   S  (-Scenario S, a run of its own, started by tests/scale.rs) Spike S in the window (spec §1.5
+#      M-06): the notebooks tests/scale.rs wrote into the store (-ScaleViews), each scrolled with the
+#      wheel up from its end, taken to its start, scrolled down from there, and probed (one notch to
+#      the pane's pixels changing). The parts' times go to phases.txt in -Out, for the window's
+#      frame log (CONSOLE_FRAME_LOG).
+#
 # Output: one line per check (CHECK <tab> scenario <tab> ok|FAIL <tab> what <tab> detail), and
 # in -Out: results.json and shots/<name>.json (the window as PNG, base64). Exit code: 0 = every
 # check passed, 1 = a check failed, 2 = no window.
@@ -66,7 +72,9 @@ param(
   [int] $FloodMb = 1000,
   # Scenario B: the builder's Rust toolchain for the kernel (CARGO_HOME and RUSTUP_HOME).
   [string] $CargoHome = '',
-  [string] $RustupHome = ''
+  [string] $RustupHome = '',
+  # Scenario S: the notebooks to scroll, comma-separated, each `<view id>=<name>=<last cell>`.
+  [string] $ScaleViews = ''
 )
 $ErrorActionPreference = 'Stop'
 # The clipboard question's grace time in this run, in milliseconds (console --clipboard-grace-ms;
@@ -107,6 +115,16 @@ function Check([string] $scenario, [string] $what, [bool] $ok, [string] $detail 
   if ($flat.Length -gt 400) { $flat = $flat.Substring(0, 400) + '…' }
   [void]$script:checks.Add([pscustomobject]@{ scenario = $scenario; what = $what; ok = $ok; detail = $flat })
   $mark = if ($ok) { 'ok' } else { 'FAIL' }
+  [Console]::Out.WriteLine("CHECK`t$scenario`t$mark`t$what`t$flat")
+}
+
+# A requirement that a later package makes a check: reported with the evidence (KNOWN when it is
+# not met, or not run), not counted as a failure.
+function Known([string] $scenario, [string] $what, [bool] $ok, [string] $detail = '') {
+  $flat = ($detail -replace "[`r`n`t]+", ' ')
+  if ($flat.Length -gt 400) { $flat = $flat.Substring(0, 400) + '…' }
+  [void]$script:checks.Add([pscustomobject]@{ scenario = $scenario; what = $what; ok = $true; known = (-not $ok); detail = $flat })
+  $mark = if ($ok) { 'ok' } else { 'KNOWN' }
   [Console]::Out.WriteLine("CHECK`t$scenario`t$mark`t$what`t$flat")
 }
 
@@ -271,6 +289,8 @@ function StartConsole {
   # The window's own log (GPUI's accessibility activation among it), dumped on a failure.
   $guiLog = Join-Path (Join-Path $Out 'logs') "console-gui-$($script:launches).log"
   $log = 'set "CONSOLE_GUI_LOG=' + $guiLog + '"' + "`r`n"
+  # The window's frame log (a build with console-ui's feature `profile`), when the test asked.
+  if ($env:CONSOLE_FRAME_LOG) { $log += 'set "CONSOLE_FRAME_LOG=' + $env:CONSOLE_FRAME_LOG + '"' + "`r`n" }
   [IO.File]::WriteAllText($launcher, "@echo off`r`n$cache$log$line`r`n")
   $before = @(Get-Process -Name console-gui -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
   Start-Process -FilePath explorer.exe -ArgumentList ('"' + $launcher + '"')
@@ -340,11 +360,12 @@ function DumpLogs {
 
 function Finish([int] $code) {
   $failed = @($script:checks | Where-Object { -not $_.ok }).Count
+  $known = @($script:checks | Where-Object { $_.known }).Count
   if ($code -ne 0 -or $failed -gt 0) { DumpLogs }
-  $summary = [pscustomobject]@{ checks = $script:checks; failed = $failed }
+  $summary = [pscustomobject]@{ checks = $script:checks; failed = $failed; known = $known }
   [IO.File]::WriteAllText((Join-Path $Out 'results.json'), ($summary | ConvertTo-Json -Depth 4))
   if ($code -eq 0 -and $failed -gt 0) { $code = 1 }
-  Log "done: $failed failed check(s)"
+  Log "done: $failed failed check(s), $known known"
   exit $code
 }
 
@@ -912,7 +933,7 @@ public static class Probe {
 
   # The flood.
   $baselineDaemon = ProcStat 'consoled'
-  $baselineGui = ProcStat 'console'
+  $baselineGui = ProcStat 'console-gui'
   [void](FocusEditor $floodPane)
   TypeText "python flood.py $FloodMb"
   $floodStart = Get-Date
@@ -920,10 +941,33 @@ public static class Probe {
   $running = WaitFor { $h = HeaderIn $floodPane "python flood.py $FloodMb"; if ($h -and $h.Label -match '(^|, )running(,|$)') { $h } } 30
   Check 'H' "the flood ($FloodMb MB, $lineCount lines) runs in a cell" ($null -ne $running)
   $peakDaemon = $baselineDaemon; $peakGui = $baselineGui
-  # First the screen probe alone (no UI Automation call while it samples), then the polling.
-  # The keyboard goes back to the Python prompt (it went to the flood's notebook to start it).
+  # A click on the other notebook's prompt while the flood's pane has the keyboard, then one
+  # key: first thing, so that the flood (tens of seconds) is sure to be running. Reported as
+  # KNOWN either way until package M3-19 makes it a check; "not run" when it could not be tried.
+  $clickWhat = 'a click on the other notebook during the flood gives it the keyboard'
   $typeScreen = LiveOf $typePane
-  if ($typeScreen) { ClickCenter $typeScreen; Front }
+  $stillRunning = HeaderIn $floodPane "python flood.py $FloodMb"
+  if (-not $probe) {
+    Known 'H' $clickWhat $false 'not run: the screen probe found no glyph'
+  } elseif (-not $typeScreen) {
+    Known 'H' $clickWhat $false "not run: the Python prompt's live screen was not found"
+  } elseif (-not ($stillRunning -and $stillRunning.Label -match '(^|, )running(,|$)')) {
+    Known 'H' $clickWhat $false 'not run: the flood had ended before the click'
+  } else {
+    ClickCenter $typeScreen
+    $clicked = ProbeSamples $probe 1
+    if ($clicked.ms.Count -gt 0) {
+      Known 'H' $clickWhat $true "the key's glyph showed in $([Math]::Round($clicked.ms[0], 1)) ms"
+    } else {
+      Known 'H' $clickWhat $false "the key's glyph did not show within 2 s; the window's root moves the focus back to the pane its workbench says is focused on every daemon message, before the frame that tells the workbench of the click (crates/console-ui/src/root.rs sync_focus)"
+    }
+  }
+  # Then the screen probe alone (no UI Automation call while it samples), then the polling.
+  # The keyboard goes to the Python prompt by the keyboard, whatever the click did: Alt+Right,
+  # the pane to the right (spec §3.1); from the right-hand pane it stays there.
+  Front
+  Keys '%{RIGHT}'
+  Start-Sleep -Milliseconds 300
   $busyProbe = if ($probe) { ProbeSamples $probe 40 } else { $null }
   $probeSeconds = ((Get-Date) - $floodStart).TotalSeconds
   $during = @()
@@ -933,7 +977,7 @@ public static class Probe {
     $h = HeaderIn $floodPane "python flood.py $FloodMb"
     if ($h -and -not ($h.Label -match '(^|, )(running|queued)(,|$)')) { break }
     $peakDaemon = [Math]::Max($peakDaemon, (ProcStat 'consoled'))
-    $peakGui = [Math]::Max($peakGui, (ProcStat 'console'))
+    $peakGui = [Math]::Max($peakGui, (ProcStat 'console-gui'))
     if ($during.Count -lt 20) {
       $during += TypeSamples 1 0
       if (-not $shotTaken -and $during.Count -ge 5) { Shot 'h-1-flood-running'; $shotTaken = $true }
@@ -944,7 +988,7 @@ public static class Probe {
   $done = HeaderIn $floodPane "python flood.py $FloodMb"
   Check 'H' 'the flood finishes and its cell succeeded' ($done -and $done.Label -match 'succeeded') "$(if ($done) { $done.Label }); $([Math]::Round($floodSeconds, 1)) s, $([Math]::Round($FloodMb / [Math]::Max($floodSeconds, 0.1), 1)) MB/s through the window"
   $peakDaemon = [Math]::Max($peakDaemon, (ProcStat 'consoled'))
-  $peakGui = [Math]::Max($peakGui, (ProcStat 'console'))
+  $peakGui = [Math]::Max($peakGui, (ProcStat 'console-gui'))
   Log "probe samples during the flood: $(if ($busyProbe) { $busyProbe.ms.Count }) in the first $([Math]::Round($probeSeconds, 1)) s; UI Automation samples: $($during.Count)"
   if ($busyProbe -and $idleProbe -and $busyProbe.ms.Count -ge 10 -and $idleProbe.ms.Count -ge 10) {
     $idleP95Probe = Percentile $idleProbe.ms 0.95
@@ -1032,6 +1076,141 @@ public static class Probe {
   if ($screen) { ClickCenter $screen }
   TypeText 'exit()'
   Keys '{ENTER}'
+  [void](CloseConsole)
+  Finish 0
+}
+
+# ---- S: Spike S in the window (spec §1.5 M-06, §19.2) ---------------------------------------------
+# The notebooks tests/scale.rs wrote into the store before the daemon started: for each, its view
+# from the sidebar, the wheel up from the end (200 notches, one every 25 ms), "Go to the start of
+# the notebook", the wheel down from there, and the screen probe. Each part's start and end (ms
+# since the Unix epoch) go to phases.txt; tests/scale.rs reads the window's frame log for them.
+# This block ends the script.
+if ($Scenario -eq 'S') {
+  Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace M317 {
+public static class Wheel {
+  [DllImport("kernel32.dll")] static extern bool QueryPerformanceCounter(out long c);
+  [DllImport("kernel32.dll")] static extern bool QueryPerformanceFrequency(out long f);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  static double Now() { long c, f; QueryPerformanceCounter(out c); QueryPerformanceFrequency(out f); return c * 1000.0 / f; }
+  // One notch: 120 up, -120 down.
+  public static void Notch(bool down) { mouse_event(0x0800, 0, 0, down ? unchecked((uint)-120) : 120u, UIntPtr.Zero); }
+  // `count` notches at (x, y), one every `everyMs`.
+  public static void Burst(int x, int y, bool down, int count, int everyMs) {
+    SetCursorPos(x, y);
+    double next = Now();
+    for (int i = 0; i < count; i++) {
+      Notch(down);
+      next += everyMs;
+      while (Now() < next) { System.Threading.Thread.Sleep(1); }
+    }
+  }
+  static byte[] Grab(int x, int y, int w, int h) {
+    using (var b = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+    using (var g = System.Drawing.Graphics.FromImage(b)) {
+      g.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(w, h));
+      var d = b.LockBits(new System.Drawing.Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+      byte[] data = new byte[w * h * 4];
+      Marshal.Copy(d.Scan0, data, 0, data.Length);
+      b.UnlockBits(d);
+      return data;
+    }
+  }
+  // One notch down at (x, y), and the ms until a box around it shows other pixels; -1 after
+  // `timeout` ms.
+  public static double Probe(int x, int y, int w, int h, double timeout) {
+    SetCursorPos(x, y);
+    byte[] before = Grab(x - w / 2, y - h / 2, w, h);
+    double t0 = Now();
+    Notch(true);
+    while (Now() - t0 < timeout) {
+      byte[] now = Grab(x - w / 2, y - h / 2, w, h);
+      for (int i = 0; i < now.Length; i += 4) {
+        if (now[i] != before[i] || now[i + 1] != before[i + 1] || now[i + 2] != before[i + 2]) return Now() - t0;
+      }
+    }
+    return -1;
+  }
+}
+}
+'@
+  $phases = Join-Path $Out 'phases.txt'
+  function NowMs { return [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+  function Phase([string] $name, [int64] $from, [int64] $to) { Add-Content -Path $phases -Value "$name`t$from`t$to" }
+  function AnyOutputHas([string] $text) {
+    foreach ($element in (Matching $script:win '^console\.cell\..*\.output\.\d+$')) {
+      $v = ValueOf $element
+      if ($v -and $v.Contains($text)) { return $true }
+    }
+    return $false
+  }
+  function LineText([int] $cell, [int] $line) {
+    $text = 'cell {0:D5} line {1:D4} ' -f $cell, $line
+    $filler = 'abcdefghijklmnopqrstuvwxyz0123456789'
+    while ($text.Length -lt 79) { $text += $filler.Substring(0, [Math]::Min($filler.Length, 79 - $text.Length)) }
+    return $text
+  }
+  if (-not (StartConsole)) { Log 'no window'; Finish 2 }
+  $start = Get-Process -Id $script:proc.Id
+  Log "the window's working set at the start: $([int]($start.WorkingSet64 / 1MB)) MiB"
+  foreach ($entry in ($ScaleViews -split ',')) {
+    $view, $name, $lastCell = $entry -split '='
+    [void](ClickId "console.sidebar.view.$view" 30)
+    $pane = WaitFor { Panes | Where-Object { $_.Header -match [regex]::Escape($name) } | Select-Object -First 1 } 60
+    Check 'S' "${name}: its view shows its notebook" ($null -ne $pane) "$(@(Panes) | ForEach-Object { $_.Header })"
+    if ($null -eq $pane) { continue }
+    $last = LineText ([int]$lastCell) 99
+    $atEnd = WaitFor { AnyOutputHas $last } 60
+    Check 'S' "${name}: the pane opens at the end, its last line shown" ($null -ne $atEnd)
+    $r = $pane.Rect
+    $cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)
+
+    $from = NowMs
+    [M317.Wheel]::Burst($cx, $cy, $false, 200, 25)
+    Phase "${name}: the wheel up from the end" $from (NowMs)
+    Start-Sleep -Milliseconds 500
+
+    $first = LineText 0 0
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $from = NowMs
+    Front
+    Keys '^+p'
+    [void](WaitFor { ById 'console.palette' } 10)
+    TypeText 'Go to the start of the notebook'
+    Start-Sleep -Milliseconds 300
+    Keys '{ENTER}'
+    $atStart = WaitFor { AnyOutputHas $first } 30
+    Phase "${name}: to the start" $from (NowMs)
+    Check 'S' "${name}: `"Go to the start of the notebook`" shows its first cell's output" ($null -ne $atStart) "$([Math]::Round($watch.Elapsed.TotalSeconds, 2)) s after the command, UI Automation polling included"
+    Start-Sleep -Milliseconds 500
+
+    $from = NowMs
+    [M317.Wheel]::Burst($cx, $cy, $true, 200, 25)
+    Phase "${name}: the wheel down from the start" $from (NowMs)
+    Start-Sleep -Milliseconds 500
+
+    $samples = @(); $lost = 0
+    for ($i = 0; $i -lt 20; $i++) {
+      $t = [M317.Wheel]::Probe($cx, $cy, 400, 120, 2000)
+      if ($t -ge 0) { $samples += $t } else { $lost++ }
+      Start-Sleep -Milliseconds 250
+    }
+    $sorted = @($samples | Sort-Object)
+    if ($sorted.Count -gt 0) {
+      $p50 = $sorted[[Math]::Max(0, [int][Math]::Ceiling(0.5 * $sorted.Count) - 1)]
+      $p95 = $sorted[[Math]::Max(0, [int][Math]::Ceiling(0.95 * $sorted.Count) - 1)]
+      Log ("{0}: screen probe, one notch to the pane's pixels changing: p50 {1:N1} ms, p95 {2:N1} ms, max {3:N1} ms (n {4}); {5} lost" -f $name, $p50, $p95, $sorted[-1], $sorted.Count, $lost)
+    } else {
+      Log "${name}: screen probe: no notch changed the pane's pixels within 2 s ($lost lost)"
+    }
+    $script:proc.Refresh()
+    Log "${name}: the window's working set $([int]($script:proc.WorkingSet64 / 1MB)) MiB, peak $([int]($script:proc.PeakWorkingSet64 / 1MB)) MiB"
+    Shot ("s-" + ($name -replace ' ', '-').ToLower())
+  }
   [void](CloseConsole)
   Finish 0
 }

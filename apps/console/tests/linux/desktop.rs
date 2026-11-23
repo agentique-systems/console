@@ -158,8 +158,7 @@ impl Desktop {
         if self.kind != Kind::X11 {
             return;
         }
-        let (x, y) = (x.to_string(), y.to_string());
-        run("xdotool", &["mousemove", "--sync", &x, &y]);
+        point_at(x, y);
         std::thread::sleep(Duration::from_millis(100));
         run("xdotool", &["click", button]);
         std::thread::sleep(Duration::from_millis(400));
@@ -184,12 +183,42 @@ impl Desktop {
         if self.kind != Kind::X11 {
             return;
         }
-        run("xdotool", &["mousemove", "--sync", &x.to_string(), &y.to_string()]);
+        point_at(x, y);
         let button = if down { "5" } else { "4" };
         for _ in 0..notches {
             run("xdotool", &["click", button]);
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Puts the pointer at a screen position (X11 only).
+    pub(crate) fn point(&self, x: i32, y: i32) {
+        if self.kind == Kind::X11 {
+            point_at(x, y);
+        }
+    }
+
+    /// One wheel notch where the pointer is (down: towards the end), and nothing else: what a
+    /// probe times.
+    pub(crate) fn wheel_here(&self, down: bool) {
+        if self.kind == Kind::X11 {
+            run("xdotool", &["click", if down { "5" } else { "4" }]);
+        }
+    }
+
+    /// Turns the mouse wheel `notches` times at a screen position, `every_ms` apart, with one
+    /// `xdotool` (down: towards the end): a steady scroll with no process started between the
+    /// notches.
+    pub(crate) fn wheel_burst(&self, x: i32, y: i32, down: bool, notches: u32, every_ms: u32) {
+        if self.kind != Kind::X11 {
+            return;
+        }
+        let button = if down { "5" } else { "4" };
+        point_at(x, y);
+        run(
+            "xdotool",
+            &["click", "--repeat", &notches.to_string(), "--delay", &every_ms.to_string(), button],
+        );
     }
 
     /// Saves a screenshot named `name` of the X window `window`, or of the whole screen.
@@ -257,6 +286,21 @@ fn wtype_chord(chord: &str) -> Vec<String> {
         args.extend(["-m".to_owned(), modifier(m)]);
     }
     args
+}
+
+/// Moves the pointer to a screen position and waits until it is there, unless it is there
+/// already (`xdotool mousemove --sync` to where the pointer is waits for a move that never
+/// comes, about 15 s).
+fn point_at(x: i32, y: i32) {
+    let here = output("xdotool", &["getmouselocation", "--shell"]).is_some_and(|text| {
+        let field = |name: &str| {
+            text.lines().find_map(|line| line.strip_prefix(name)?.trim().parse::<i32>().ok())
+        };
+        field("X=") == Some(x) && field("Y=") == Some(y)
+    });
+    if !here {
+        run("xdotool", &["mousemove", "--sync", &x.to_string(), &y.to_string()]);
+    }
 }
 
 /// Runs `program args` and waits; failures are printed, not fatal (a check sees the effect).

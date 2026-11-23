@@ -1005,6 +1005,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "console-benchmarks",
  "console-client",
  "console-crop",
  "console-domain",
@@ -1027,6 +1028,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "console-client",
+ "console-document-view",
  "console-domain",
  "console-integration-tests",
  "console-platform",
