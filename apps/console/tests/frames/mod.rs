@@ -187,10 +187,8 @@ pub(crate) fn frame_durations(stderr: &str) -> Vec<f64> {
                 (n, 1e-3)
             } else if let Some(n) = value.strip_suffix("ns") {
                 (n, 1e-6)
-            } else if let Some(n) = value.strip_suffix('s') {
-                (n, 1e3)
             } else {
-                return None;
+                (value.strip_suffix('s')?, 1e3)
             };
             number.parse::<f64>().ok().map(|n| n * scale)
         })
