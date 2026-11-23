@@ -15,7 +15,7 @@
 //!   keystroke into the live cell after the cell or the window got the focus, not on the focus
 //!   alone (spec §7.6 "the most recently focused client that sent keyboard input").
 //! * [`Typing`]: the indicator "another window is typing" of a pane (spec §4.6): shown while
-//!   the last input the daemon accepted for the pane's kernel session came from another client
+//!   the last typing the daemon accepted for the pane's kernel session came from another client
 //!   and is less than [`TYPING_INDICATOR`] old, and announced once each time it appears.
 
 use console_domain::ids::{PaneId, ViewId, WorkspaceId};

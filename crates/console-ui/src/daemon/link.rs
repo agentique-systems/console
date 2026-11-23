@@ -406,10 +406,10 @@ pub enum DaemonEvent {
     },
     /// A kernel session the daemon holds, or a change of one (spec §6.6).
     Kernel(KernelSessionInfo),
-    /// The last input the daemon accepted for a kernel session, and whether it came on this
-    /// window's connection (client protocol 2.3, spec §4.6 "a pane shows an indicator when
-    /// another client typed into the session in the last 10 s"). It follows the session's
-    /// [`DaemonEvent::Kernel`].
+    /// The last typing (keyboard input) the daemon accepted for a kernel session, and whether
+    /// it came on this window's connection (client protocol 2.3, spec §4.6 "a pane shows an
+    /// indicator when another client typed into the session in the last 10 s"). It follows the
+    /// session's [`DaemonEvent::Kernel`].
     LastInput {
         /// The kernel session.
         kernel: KernelSessionId,
