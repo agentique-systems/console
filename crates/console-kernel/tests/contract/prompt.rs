@@ -633,11 +633,12 @@ fn osc7_directory(session: &Session, prompt: &Prompt) -> Option<String> {
 }
 
 /// fish at Prompt level (`prompt.fish`; its Full-level kernel is not adopted, K.md): `A` with
-/// `$status` and the type-ahead count, the directory as OSC 7, the user's prompt and then `B`
-/// (no right prompt after it), bracketed paste on, `C` at `fish_preexec`; one nonce for the
-/// session, in no program's environment; multi-line text as one paste; a run that defines a
-/// prompt of its own, wrapped at the next prompt; background output after the prompt; Ctrl-C;
-/// type-ahead dropped and counted. POSIX; a machine without fish prints `SKIP`.
+/// `$status` and the type-ahead count, the directory as OSC 7, then `B`, nothing visible between
+/// them (the user's prompt runs with its output discarded) and no right prompt after them,
+/// bracketed paste on, `C` at `fish_preexec`; one nonce for the session, in no program's
+/// environment; multi-line text as one paste; a run that defines a prompt of its own, wrapped
+/// and called at the next prompt; background output after the prompt; Ctrl-C; type-ahead
+/// dropped and counted. POSIX; a machine without fish prints `SKIP`.
 #[test]
 fn fish_marks_its_prompt() {
     if windows() {
@@ -651,6 +652,7 @@ fn fish_marks_its_prompt() {
         eprintln!("SKIP: fish is not installed on this machine");
         return;
     };
+    // The user's prompt, autoloaded as most fish users have it, prints and has a side effect.
     let setup = |home: &Path| {
         let config = home.join(".config/fish");
         std::fs::create_dir_all(config.join("functions")).expect("dir");
@@ -662,7 +664,7 @@ fn fish_marks_its_prompt() {
         .expect("config");
         std::fs::write(
             config.join("functions/fish_prompt.fish"),
-            "function fish_prompt\n    echo -n 'ck-prompt> '\nend\n",
+            "function fish_prompt\n    set -g ck_user_prompt_ran 1\n    echo -n 'ck-prompt> '\nend\n",
         )
         .expect("prompt");
     };
@@ -671,15 +673,20 @@ fn fish_marks_its_prompt() {
     assert!(visible(&start[..first.at]).contains("ck-startup-output"));
     evidence("fish first prompt", &start[first.at..first.input]);
     assert!(
-        visible(&start[first.at..first.input]).contains("ck-prompt>"),
-        "the user's prompt between A and B"
+        visible(&start[first.at..first.input]).trim().is_empty(),
+        "nothing visible between A and B"
     );
+    assert!(!visible(&start).contains("ck-prompt>"), "the user's prompt is not shown");
     let nonce = first.nonce.clone().expect("fish's prompt carries the session's nonce");
     let dir = osc7_directory(&session, &first).expect("a directory");
     assert_eq!(Path::new(&dir), session.work.as_path(), "OSC 7 names the directory");
     quiet(&session, Duration::from_millis(300));
     let drawn = session.bytes();
     evidence("fish after its first prompt", &drawn[first.input..]);
+    eprintln!(
+        "MEASURE fish_carriage_returns_after_the_first_prompt {}",
+        drawn[first.input..].iter().filter(|&&byte| byte == b'\r').count()
+    );
     assert!(find(&drawn, b"\x1b[?2004h").is_some(), "bracketed paste is on");
     assert!(!visible(&drawn[first.input..]).contains("ck-right"), "no right prompt after B");
 
@@ -700,19 +707,26 @@ fn fish_marks_its_prompt() {
     assert_eq!(two.nonce.as_deref(), Some(nonce.as_str()), "one nonce for the session");
     eprintln!("MEASURE fish_execute_markers_for_two_lines {}", execute.len());
 
-    let (shown, between) =
-        session.run(&two, &paste(&format!("echo ck-env=(env | grep -c {nonce})")));
-    assert!(visible(&between).contains("ck-env=0"), "{}", visible(&between));
+    let (shown, between) = session.run(
+        &two,
+        &paste(&format!("echo ck-env=(env | grep -c {nonce}) ck-user=$ck_user_prompt_ran")),
+    );
+    let text = visible(&between);
+    assert!(text.contains("ck-env=0"), "the nonce in no environment: {text}");
+    assert!(text.contains("ck-user=1"), "the user's prompt runs: {text}");
     let (failed, _) = session.run(&shown, &paste("false"));
     assert_eq!(failed.exit, Some(1));
     let (three, _) = session.run(&failed, &paste("sh -c 'exit 3'"));
     assert_eq!(three.exit, Some(3));
 
-    let (themed, _) =
-        session.run(&three, &paste("function fish_prompt; echo -n 'ck-theme> '; end"));
-    let (after_theme, _) = session.run(&themed, &paste("true"));
-    let region = visible(&session.bytes()[after_theme.at..after_theme.input]);
-    assert!(region.contains("ck-theme>"), "the run's prompt, wrapped: {region:?}");
+    let (themed, _) = session.run(
+        &three,
+        &paste("function fish_prompt; set -g ck_prompt_ran 1; echo -n 'ck-theme> '; end"),
+    );
+    let (after_theme, between) = session.run(&themed, &paste("echo ck-ran=$ck_prompt_ran"));
+    assert!(visible(&between).contains("ck-ran=1"), "the run's prompt runs: {}", visible(&between));
+    let region = visible(&session.bytes()[themed.at..after_theme.input]);
+    assert!(!region.contains("ck-theme>"), "and wrapped, its output discarded: {region:?}");
     assert_eq!(after_theme.nonce.as_deref(), Some(nonce.as_str()));
 
     let (background, between) = session.run(&after_theme, &paste("sh -c 'sleep 2; echo ck-bg' &"));

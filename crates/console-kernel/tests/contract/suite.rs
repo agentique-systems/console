@@ -632,9 +632,10 @@ pub fn programs_the_shell_starts_and_the_channel(shell: &Shell, backend: &PtyBac
 /// * **bash:** the inherited numbers and 62/63, where the kernel keeps the channel: none held
 ///   by either program (startup files and runs execute with the channel closed). **zsh:** the
 ///   inherited numbers (the kernel's own copies are close-on-exec at numbers the test does not
-///   know). **fish:** expected known gap until the `begin … end` wrapping is verified (K.md):
-///   fish cannot make the inherited descriptors close-on-exec, so both programs reach them.
-///   POSIX: pending (EC2).
+///   know). **fish:** the known gap that keeps fish's kernel from being adopted (K.md "M3-05":
+///   fish cannot make the inherited descriptors close-on-exec, and a `begin … end N<&- M>&-`
+///   block does not reach command substitutions or the handlers fish calls), so both programs
+///   reach them.
 pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
     if shell.relay.is_some() {
         eprintln!("SKIP: the test relay is not a product path");

@@ -15,10 +15,10 @@
 //! | zsh (not on a Windows host) | `zsh -i`, with `ZDOTDIR=<dir>/zsh` | `zsh/.zshenv`, `zsh/.zprofile`, `zsh/.zshrc`, `zsh/.zlogin` |
 //! | fish (not on a Windows host; not adopted, see below) | `fish -i`, with `<dir>/fish-data` first on `XDG_DATA_DIRS` | `fish-data/fish/vendor_conf.d/console-kernel.fish` |
 //!
-//! fish's Full-level kernel is planned only for a launch that asks for Full level: profiles
-//! start fish at Prompt level (`first_run::level_of`), because the kernel cannot keep the
-//! channel from every program fish starts (command substitutions and the handlers fish calls
-//! itself inherit its descriptors; K.md, spec §13.6).
+//! fish's Full-level kernel is planned only for a launch that asks for Full level, which no
+//! profile does (`first_run::level_of`): it cannot keep the channel from every program fish
+//! starts (command substitutions and the handlers fish calls itself inherit its descriptors;
+//! K.md "M3-05", spec §13.6). fish's integration is the Prompt-level one below.
 //!
 //! Every Full-level shell also gets `CONSOLE_KERNEL_CHANNEL=<from host>,<to host>`: the
 //! numbers of the two inherited pipe ends (spec §4.3: "Its handle number may appear in the
@@ -761,11 +761,10 @@ mod tests {
         ));
     }
 
-    /// fish: Prompt level (profiles ask for it, `first_run::level_of`) from `prompt.fish` in a
-    /// data directory of its own, so that a Full-level fish of the same build, whose kernel
-    /// lives in the same integration directory, never loads it (fish loads every file of a
-    /// `vendor_conf.d`); no channel, not even an inherited one. The Full-level kernel is
-    /// planned only for a launch that asks for it.
+    /// fish: Prompt level from `prompt.fish` in a data directory of its own, so that a
+    /// Full-level fish of the same build, whose kernel lives in the same integration directory,
+    /// never loads it (fish loads every file of a `vendor_conf.d`); no channel, not even an
+    /// inherited one. The Full-level kernel is planned only for a launch that asks for it.
     #[test]
     fn fish_runs_at_prompt_level_from_a_data_directory_of_its_own() {
         let base = vec![

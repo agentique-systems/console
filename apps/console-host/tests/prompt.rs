@@ -54,7 +54,93 @@ tests!(
 );
 
 fn main() {
-    common::main(TESTS, |_| None);
+    let mut tests = TESTS.to_vec();
+    tests.push((
+        "fish_at_prompt_level_waits_for_the_host_to_take_its_first_prompt",
+        fish_at_prompt_level_waits_for_the_host_to_take_its_first_prompt,
+    ));
+    common::main(&tests, |_| None);
+}
+
+/// fish from its Prompt-level plan through the real host (K.md "M3-05"), **a pinned known
+/// gap**: fish moves its cursor back over the prompt line after the input marker (`ESC [K`,
+/// `CR`, `ESC [11C`), the engine takes the `CR` for text after the prompt, and fish's first
+/// prompt, which must settle before the host trusts its nonce, never counts. The host gives up
+/// at the hello timeout and the session runs at Raw level; that is why `first_run::level_of`
+/// runs fish at Raw level. When this test fails because the prompt counted, fish can run at
+/// Prompt level (the test then checks a run). POSIX, where fish is installed; else `SKIP`.
+fn fish_at_prompt_level_waits_for_the_host_to_take_its_first_prompt() {
+    if std::env::consts::OS == "windows" {
+        println!("SKIP: fish runs at Prompt level on POSIX hosts");
+        return;
+    }
+    let Some(fish) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("fish"))
+        .find(|path| path.is_file())
+    else {
+        println!("SKIP: fish is not installed on this machine");
+        return;
+    };
+    let dir = private_dir();
+    let home = dir.path().join("home");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(home.join(".config/fish")).expect("home");
+    std::fs::create_dir_all(&work).expect("work directory");
+    std::fs::write(home.join(".config/fish/config.fish"), "set -g fish_greeting\n")
+        .expect("config");
+    let channel = unique_channel("fish");
+    let kernel_session = KernelSessionId::new();
+    let more: Vec<OsString> = vec![
+        "--integration-dir".into(),
+        dir.path().join("integration").into_os_string(),
+        "--hello-timeout-ms".into(),
+        "5000".into(),
+    ];
+    let log = dir.path().join("host.log");
+    let _host =
+        start_host_child_with(&dir.path().join("hosts"), &channel, kernel_session, &log, &more);
+    let home_text = home.display().to_string();
+    let launch = LaunchSpec {
+        env: ExecEnv::Host,
+        program: fish.display().to_string(),
+        args: Vec::new(),
+        cwd: Some(EnvPath::Host(work.clone())),
+        env_overrides: vec![
+            ("HOME".into(), home_text.clone()),
+            ("XDG_CONFIG_HOME".into(), format!("{home_text}/.config")),
+            ("XDG_DATA_HOME".into(), format!("{home_text}/.local/share")),
+        ],
+        level: KernelLevel::Prompt,
+    };
+    runtime().block_on(async {
+        let identity = common::identity(&channel);
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new())
+            .await
+            .expect("the daemon connects");
+        daemon.launch_level(launch).await.expect("launch");
+        let hello = daemon.until(SLOW, |daemon| daemon.hello.is_some()).await;
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        hello.unwrap_or_else(|error| panic!("no kernel_hello: {error:#}\nhost log:\n{log}"));
+        println!("fish at Prompt level: kernel_hello at {:?}", daemon.hello);
+        if daemon.hello == Some(KernelLevel::Prompt) {
+            // The gap is closed: a run, then update first_run::level_of and K.md.
+            let run = RunId::new();
+            daemon.submit(run, "echo ck-fish").await.expect("submit");
+            daemon
+                .until(SLOW, |d| d.runs.get(&run).is_some_and(|r| r.finished.is_some()))
+                .await
+                .expect("the run finishes");
+            assert!(
+                lines(&daemon, run).iter().any(|l| l == "ck-fish"),
+                "{:?}",
+                lines(&daemon, run)
+            );
+            panic!(
+                "fish's first prompt counts now: run fish at Prompt level (first_run::level_of)"
+            );
+        }
+        assert_eq!(daemon.hello, Some(KernelLevel::Raw), "known gap, pinned\nhost log:\n{log}");
+    });
 }
 
 /// Bound for a shell to start and for anything that waits for one.
