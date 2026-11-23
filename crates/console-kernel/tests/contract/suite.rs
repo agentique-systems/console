@@ -442,7 +442,8 @@ pub fn psreadline_history_gets_every_run(shell: &Shell, backend: &PtyBackend) {
     kernel.run("Write-Output 'ck-hist-one'");
     kernel.run("Write-Output 'ck-hist-two';\nWrite-Output 'ck-hist-three'");
     kernel.run("Write-Output 'ck-hist-password=x'");
-    kernel.send(&HostMessage::AddHistory { text: "Write-Output 'ck-hist-added'".into() });
+    // Read before `add-history` is sent: it is not answered, so the kernel may write it to the
+    // file at any time after the send.
     let content = std::fs::read_to_string(&file).unwrap_or_default().replace("\r\n", "\n");
     let lines: Vec<&str> = content.lines().collect();
     let mut expected = vec![
@@ -457,6 +458,7 @@ pub fn psreadline_history_gets_every_run(shell: &Shell, backend: &PtyBackend) {
     }
     assert_eq!(lines, expected, "{content:?}");
     // `add-history` is not answered: the file has it once a later run has been read.
+    kernel.send(&HostMessage::AddHistory { text: "Write-Output 'ck-hist-added'".into() });
     kernel.run("Write-Output 'ck-hist-last'");
     let content = std::fs::read_to_string(&file).unwrap_or_default();
     assert!(content.contains("Write-Output 'ck-hist-added'"), "{content:?}");
