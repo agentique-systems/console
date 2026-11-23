@@ -62,6 +62,17 @@ impl Aws {
         Aws { cli, profile, region, expired: Cell::new(false) }
     }
 
+    /// The same CLI and profile in another region (a service with a fixed endpoint, such as the
+    /// Price List API). An expired session stays expired.
+    pub fn in_region(&self, region: &str) -> Aws {
+        Aws {
+            cli: self.cli.clone(),
+            profile: self.profile.clone(),
+            region: region.to_string(),
+            expired: Cell::new(self.expired.get()),
+        }
+    }
+
     /// Runs `aws <args>` and parses its JSON output (`Value::Null` for empty output).
     pub fn json<I, S>(&self, args: I) -> Result<Value, AwsError>
     where

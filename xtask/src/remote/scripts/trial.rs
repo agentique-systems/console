@@ -460,7 +460,9 @@ mod tests {
             cargo_args: &["check".to_string()],
             prepare: &[],
             as_system: false,
-            desktop: false,
+            desktop: None,
+            user_manager: false,
+            wsl: false,
             timeout_minutes: 30,
             scratch_gib: None,
         });

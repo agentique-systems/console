@@ -21,6 +21,15 @@
 //! A desktop builder restarts once after its first boot to log its standard user on;
 //! [`wait_desktop`] waits until that session exists before the first run is sent.
 //!
+//! A launch's [`Hardware`] decides its candidate types (see `prices`) and is recorded in the
+//! `ConsoleHardware` tag. A nested builder (`remote run --wsl`) is launched with nested
+//! virtualization enabled (`CpuOptions`). A bare-metal or GPU launch is refused when today's
+//! (UTC) launches of its hardware, with this one, would take more than its daily builder
+//! lifetime ([`prices::METAL_MINUTES_PER_DAY`], [`prices::GPU_MINUTES_PER_DAY`]): each launch
+//! records its lifetime in the bucket (`leases/<hardware>-<date>/<instance>`, under the launch
+//! lock, which serialises the count and the record). A GPU builder's user data installs the
+//! NVIDIA driver (see `scripts`).
+//!
 //! [`follow`] survives transient AWS errors. When it cannot reach AWS for
 //! [`FOLLOW_GIVE_UP`] in a row, it cancels the command and reports the run abandoned; the
 //! run's lease is then left to expire, because the command may still be running.
@@ -33,7 +42,7 @@ use serde_json::{Value, json};
 
 use super::aws::{ArgFile, ErrorKind, array_at, str_at, tag};
 use super::lease::{self, S3Store};
-use super::prices::{self, Offer};
+use super::prices::{self, Hardware, Offer};
 use super::setup::Infra;
 use super::tags::{self, Tags};
 use super::{Ctx, LOG_GROUP, Os, ami, budget, clock, scripts};
@@ -71,6 +80,8 @@ pub struct Builder {
     pub reusable: bool,
     /// `ConsoleReuse=desktop`: a desktop builder (takes only `--desktop` runs).
     pub desktop: bool,
+    /// `ConsoleHardware` tag (standard when absent).
+    pub hardware: Hardware,
 }
 
 /// Parses the instances of `describe-instances` output.
@@ -94,6 +105,7 @@ pub fn parse_instances(value: &Value) -> Vec<Builder> {
                 image: str_at(i, "/ImageId").unwrap_or("").to_string(),
                 reusable: matches!(tag(i, tags::REUSE_KEY), Some("serial" | "desktop")),
                 desktop: tag(i, tags::REUSE_KEY) == Some("desktop"),
+                hardware: Hardware::from_tag(tag(i, tags::HARDWARE_KEY)),
             })
         })
         .collect()
@@ -112,13 +124,16 @@ pub fn list(ctx: &Ctx, states: &str) -> anyhow::Result<Vec<Builder>> {
 }
 
 /// Running builders of `os` that may take a run: marked shareable (`ConsoleReuse`), of the
-/// run's kind (a desktop run takes only desktop builders, any other run never takes one),
-/// launched from the current `image` (so a new image takes effect at once), not an image bake,
-/// enough memory, and at least `min_remaining` seconds before their lifetime ends. Newest first.
+/// run's kind (a desktop run takes only desktop builders, any other run never takes one) and
+/// hardware, launched from the current `image` of the run's kind (so a new image takes effect at
+/// once), not an image bake, enough memory, and at least `min_remaining` seconds before their
+/// lifetime ends. Newest first.
+#[allow(clippy::too_many_arguments)]
 pub fn warm(
     builders: &[Builder],
     os: Os,
     desktop: bool,
+    hardware: Hardware,
     image: &str,
     floor_gib: u64,
     now: u64,
@@ -127,7 +142,7 @@ pub fn warm(
     let mut warm: Vec<Builder> = builders
         .iter()
         .filter(|b| b.state == "running" && b.os == Some(os) && b.reusable && b.purpose != "ami")
-        .filter(|b| b.desktop == desktop)
+        .filter(|b| b.desktop == desktop && b.hardware == hardware)
         .filter(|b| b.image == image && b.memory_gib >= floor_gib)
         .filter(|b| b.expires_at.is_some_and(|e| e >= now + min_remaining))
         .cloned()
@@ -164,6 +179,11 @@ pub struct Launch<'a> {
     /// blocks are not restored lazily like the root volume's; deleted with the instance and
     /// tagged like it.
     pub scratch_gib: Option<u32>,
+    /// What the builder needs beyond its OS: its candidate types, nested virtualization
+    /// enabled at launch for [`Hardware::Nested`], the daily cap for [`Hardware::Metal`].
+    pub hardware: Hardware,
+    /// A GPU desktop builder's NVIDIA driver, which its user data installs.
+    pub gpu_driver: Option<&'a scripts::GpuDriver<'a>>,
 }
 
 /// The device name of the scratch volume in the launch request ([`Launch::scratch_gib`]). On
@@ -190,8 +210,19 @@ pub fn restrict_to_type(
 
 /// The offers a launch tries in order, each with spot (true) or on demand: with `spot`, the
 /// first [`SPOT_ATTEMPTS`] offers on spot and then `best` on demand; without, `best` on demand
-/// only.
-fn market_attempts<'o>(offers: &'o [Offer], best: &'o Offer, spot: bool) -> Vec<(&'o Offer, bool)> {
+/// only. GPU and bare-metal types (launched only when a run asks for them, and often without
+/// capacity in a zone) are tried in every offer: each on spot (with `spot`), then each on
+/// demand.
+fn market_attempts<'o>(
+    offers: &'o [Offer],
+    best: &'o Offer,
+    spot: bool,
+    hardware: Hardware,
+) -> Vec<(&'o Offer, bool)> {
+    if hardware.costly() {
+        let on_spot = offers.iter().filter(|_| spot).map(|o| (o, true));
+        return on_spot.chain(offers.iter().map(|o| (o, false))).collect();
+    }
     let spot_offers = if spot { SPOT_ATTEMPTS } else { 0 };
     let mut attempts: Vec<(&Offer, bool)> =
         offers.iter().take(spot_offers).map(|o| (o, true)).collect();
@@ -236,7 +267,8 @@ pub fn run_instances_request(
     let tags = Tags::new(launch.purpose, Some(expires))
         .with(tags::OS_KEY, launch.os.name())
         .with(tags::MEMORY_KEY, &offer.memory_gib.to_string())
-        .with(tags::REUSE_KEY, reuse_tag(launch));
+        .with(tags::REUSE_KEY, reuse_tag(launch))
+        .with(tags::HARDWARE_KEY, launch.hardware.name());
     let mut resources = vec!["instance", "volume", "network-interface"];
     if spot {
         resources.push("spot-instances-request");
@@ -278,7 +310,62 @@ pub fn run_instances_request(
                             "InstanceInterruptionBehavior": "terminate"},
         });
     }
+    if launch.hardware == Hardware::Nested {
+        // Hyper-V as the guest's hypervisor (WSL2); EC2 refuses it on types without it.
+        request["CpuOptions"] = json!({"NestedVirtualization": "enabled"});
+    }
     request
+}
+
+/// The UTC day a launch at `now` is charged to (`YYYY-MM-DD`).
+pub fn ledger_day(now: u64) -> String {
+    clock::format_utc(now).chars().take(10).collect()
+}
+
+/// The prefix of the records of the launches of `hardware` on `day`
+/// (`leases/<hardware>-<day>/`; the bucket's `leases/` prefix expires after three days).
+fn ledger_prefix(hardware: Hardware, day: &str) -> String {
+    format!("leases/{}-{day}/", hardware.name())
+}
+
+/// `Ok` when a launch of `hardware` with a lifetime of `minutes` fits beside today's launches of
+/// it, which took `charged` minutes of lifetime together, within `cap` minutes a day.
+pub fn check_daily_budget(
+    hardware: Hardware,
+    cap: u32,
+    charged: u32,
+    minutes: u32,
+) -> Result<(), String> {
+    if charged.saturating_add(minutes) > cap {
+        return Err(format!(
+            "{} builders have used {charged} of {cap} minutes of lifetime today (UTC); this \
+             launch needs {minutes} (a shorter --timeout needs less)",
+            hardware.name()
+        ));
+    }
+    Ok(())
+}
+
+/// The minutes of lifetime today's launches of `hardware` took (each record holds its minutes;
+/// one that cannot be read counts as `cap`, a whole day's worth).
+fn daily_charged(
+    store: &dyn lease::Store,
+    hardware: Hardware,
+    cap: u32,
+    day: &str,
+) -> anyhow::Result<u32> {
+    let mut charged = 0_u32;
+    for key in store.list(&ledger_prefix(hardware, day))? {
+        if let Some((_, text)) = store.get(&key)? {
+            let minutes = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("minutes").and_then(Value::as_u64))
+                .and_then(|m| u32::try_from(m).ok())
+                .unwrap_or(cap);
+            charged = charged.saturating_add(minutes);
+        }
+    }
+    Ok(charged)
 }
 
 /// Instance states that count against the builder limit: everything that exists and may run.
@@ -325,7 +412,31 @@ pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<B
     let store = S3Store::new(&ctx.aws, ctx.bucket());
     let holder = format!("launch-{}-{}", std::process::id(), clock::now());
     let lock = take_launch_lock(&store, &holder, LAUNCH_LOCK_WAIT)?;
-    let result = launch_counted(ctx, infra, launch).and_then(|builder| {
+    let cap = launch.hardware.daily_minutes();
+    let day = ledger_day(clock::now());
+    let allowed = match cap {
+        Some(cap) => daily_charged(&store, launch.hardware, cap, &day).and_then(|charged| {
+            check_daily_budget(launch.hardware, cap, charged, launch.lifetime_minutes)
+                .map_err(anyhow::Error::msg)
+        }),
+        None => Ok(()),
+    };
+    let result = allowed.and_then(|()| launch_counted(ctx, infra, launch)).and_then(|builder| {
+        if cap.is_some() {
+            // Recorded under the launch lock, so the next launch of this hardware counts it.
+            let key = format!("{}{}", ledger_prefix(launch.hardware, &day), builder.id);
+            let record = json!({"minutes": launch.lifetime_minutes, "run": launch.purpose});
+            if let Err(error) = lease::Store::create(&store, &key, &record.to_string()) {
+                if let Err(error) = terminate(ctx, std::slice::from_ref(&builder.id)) {
+                    eprintln!("warning: terminating {} failed: {error:#}", builder.id);
+                }
+                bail!(
+                    "recording the {} launch failed ({error:#}); terminated {}",
+                    launch.hardware.name(),
+                    builder.id
+                );
+            }
+        }
         let live = count_with(ctx, &builder.id);
         match check_count_after_launch(live, ctx.max_builders) {
             Ok(()) => Ok(builder),
@@ -379,15 +490,20 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
     let running = list(ctx, CAP_STATES)?.len();
     check_capacity(running, ctx.max_builders).map_err(anyhow::Error::msg)?;
     budget::guard(ctx)?;
-    let rows = prices::table(ctx, launch.os, launch.gpui, &infra.zones())?;
+    let rows = prices::table(ctx, launch.os, launch.gpui, launch.hardware, &infra.zones())?;
     let offers = restrict_to_type(prices::eligible(&rows), launch.instance_type)
         .map_err(anyhow::Error::msg)?;
     let Some(best) = offers.first() else {
-        bail!("no eligible instance type for {}", launch.os.name());
+        bail!(
+            "no eligible instance type for {} ({} hardware)",
+            launch.os.name(),
+            launch.hardware.name()
+        );
     };
-    let user_data = ArgFile::new(&scripts::user_data(launch.os, launch.desktop))?;
+    let data = scripts::user_data(launch.os, launch.desktop, launch.gpu_driver);
+    let user_data = ArgFile::new(&data)?;
     let mut last_error = None;
-    for (offer, spot) in market_attempts(&offers, best, launch.spot) {
+    for (offer, spot) in market_attempts(&offers, best, launch.spot, launch.hardware) {
         let subnet = infra.subnet(&offer.zone).context("no subnet for the offer's zone")?;
         let request = run_instances_request(
             launch,
@@ -399,14 +515,15 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
             clock::now(),
         );
         let request = ArgFile::new(&request.to_string())?;
-        let market = if spot { "spot" } else { "on-demand" };
-        println!(
-            "launch: {} {} in {} ({market}, spot price ${:.4}/h)",
-            launch.os.name(),
-            offer.itype,
-            offer.zone,
-            offer.price
-        );
+        let price = if spot {
+            format!("spot, ${:.4}/h", offer.price)
+        } else {
+            match prices::on_demand_price(ctx, launch.os, &offer.itype) {
+                Some(price) => format!("on-demand, ${price:.4}/h"),
+                None => "on-demand, price not read".to_string(),
+            }
+        };
+        println!("launch: {} {} in {} ({price})", launch.os.name(), offer.itype, offer.zone);
         // The instance profile can take a few seconds to become usable after `setup`.
         let mut result = Err(None);
         for _ in 0..6 {
@@ -450,6 +567,7 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
                     image: launch.image.id.clone(),
                     reusable: launch.reusable,
                     desktop: launch.desktop,
+                    hardware: launch.hardware,
                 });
             }
             Err(Some(error)) if error.kind == ErrorKind::Capacity => {
@@ -526,9 +644,14 @@ pub fn wait_desktop(ctx: &Ctx, builder: &Builder) -> anyhow::Result<Duration> {
             Outcome::Finished { status, code } if status == "Success" && code == 0 => {
                 return Ok(started.elapsed());
             }
-            // The probe's status for a failed auto-logon setup (its output says why).
+            // The probe's status for a failed setup (the auto-logon, or a GPU builder's driver);
+            // its output, in the log group, says why.
             Outcome::Finished { code: 2, .. } => {
-                bail!("{}: the auto-logon setup of the desktop builder failed", builder.id)
+                bail!(
+                    "{}: the setup of the desktop builder failed (the auto-logon, or a GPU \
+                     builder's driver; the desktop probe's output says which)",
+                    builder.id
+                )
             }
             Outcome::Lost(reason) => bail!("desktop builder {} lost: {reason}", builder.id),
             other => {
@@ -927,6 +1050,8 @@ pub fn launch_command(ctx: &Ctx, args: LaunchArgs) -> anyhow::Result<()> {
         spot: true,
         instance_type: None,
         scratch_gib: None,
+        hardware: Hardware::Standard,
+        gpu_driver: None,
     };
     let started = Instant::now();
     let builder = launch(ctx, &infra, &launch_spec)?;
@@ -953,6 +1078,7 @@ mod tests {
             id: "ami-1".into(),
             name: "console-linux-arm64-x".into(),
             os: Some(Os::LinuxArm64),
+            kind: ami::ImageKind::Plain,
             created_at: 0,
             state: "available".into(),
             root_device: "/dev/sda1".into(),
@@ -998,6 +1124,8 @@ mod tests {
             spot: true,
             instance_type: None,
             scratch_gib: None,
+            hardware: Hardware::Standard,
+            gpu_driver: None,
         }
     }
 
@@ -1017,18 +1145,47 @@ mod tests {
     fn runs_try_spot_offers_first_and_bakes_launch_on_demand_only() {
         let offers: Vec<Offer> =
             (0..8).map(|i| Offer { itype: format!("c7g.{i}xlarge"), ..offer() }).collect();
-        let run = market_attempts(&offers, &offers[0], true);
+        let run = market_attempts(&offers, &offers[0], true, Hardware::Standard);
         assert_eq!(run.len(), SPOT_ATTEMPTS + 1);
         assert!(run[..SPOT_ATTEMPTS].iter().all(|(_, spot)| *spot));
         assert_eq!(
             run.last().map(|(o, spot)| (o.itype.as_str(), *spot)),
             Some(("c7g.0xlarge", false))
         );
-        let bake = market_attempts(&offers, &offers[0], false);
+        let bake = market_attempts(&offers, &offers[0], false, Hardware::Standard);
         assert_eq!(
             bake.iter().map(|(o, spot)| (o.itype.as_str(), *spot)).collect::<Vec<_>>(),
             [("c7g.0xlarge", false)]
         );
+    }
+
+    /// GPU and bare-metal capacity is often missing in a zone (on 2026-11-22 every spot offer of
+    /// g4dn, g5, and g6 in eu-north-1 was, and on demand g4dn only in one zone): every offer on
+    /// spot, then every offer on demand.
+    #[test]
+    fn gpu_and_bare_metal_launches_try_every_offer_on_spot_then_on_demand() {
+        let offers: Vec<Offer> = ["a", "b", "c"]
+            .into_iter()
+            .flat_map(|zone| {
+                ["g4dn.2xlarge", "g6.2xlarge", "g5.2xlarge"].map(|itype| Offer {
+                    itype: itype.into(),
+                    zone: zone.into(),
+                    ..offer()
+                })
+            })
+            .collect();
+        for hardware in [Hardware::Gpu, Hardware::Metal] {
+            let attempts = market_attempts(&offers, &offers[0], true, hardware);
+            assert_eq!(attempts.len(), 2 * offers.len());
+            assert!(attempts[..offers.len()].iter().all(|(_, spot)| *spot));
+            assert!(attempts[offers.len()..].iter().all(|(_, spot)| !*spot));
+            let on_demand: Vec<&str> =
+                attempts[offers.len()..].iter().map(|(o, _)| o.zone.as_str()).collect();
+            assert!(on_demand.contains(&"b") && on_demand.contains(&"c"), "every zone");
+            let without_spot = market_attempts(&offers, &offers[0], false, hardware);
+            assert!(without_spot.iter().all(|(_, spot)| !*spot));
+            assert_eq!(without_spot.len(), offers.len());
+        }
     }
 
     #[test]
@@ -1141,6 +1298,7 @@ mod tests {
             image: "ami-current".into(),
             reusable: true,
             desktop: false,
+            hardware: Hardware::Standard,
         }
     }
 
@@ -1152,6 +1310,8 @@ mod tests {
         exclusive.reusable = false;
         let mut desktop = builder("desktop", Os::Windows, "builder", 80, 20_000, 32);
         desktop.desktop = true;
+        let mut nested = builder("nested", Os::Windows, "builder", 90, 20_000, 32);
+        nested.hardware = Hardware::Nested;
         let all = vec![
             builder("old", Os::Windows, "builder", 10, 20_000, 16),
             builder("new", Os::Windows, "M1-02", 20, 20_000, 32),
@@ -1161,15 +1321,121 @@ mod tests {
             outdated,
             exclusive,
             desktop,
+            nested,
         ];
         let ids = |list: Vec<Builder>| list.into_iter().map(|b| b.id).collect::<Vec<_>>();
         let image = "ami-current";
-        assert_eq!(ids(warm(&all, Os::Windows, false, image, 16, 0, 3600)), ["new", "old"]);
-        assert_eq!(ids(warm(&all, Os::Windows, false, image, 32, 0, 3600)), ["new"]);
-        assert!(warm(&all, Os::Windows, false, image, 16, 17_000, 3600).is_empty());
-        assert_eq!(ids(warm(&all, Os::Windows, false, "ami-older", 16, 0, 3600)), ["outdated"]);
+        let standard = Hardware::Standard;
+        assert_eq!(
+            ids(warm(&all, Os::Windows, false, standard, image, 16, 0, 3600)),
+            ["new", "old"]
+        );
+        assert_eq!(ids(warm(&all, Os::Windows, false, standard, image, 32, 0, 3600)), ["new"]);
+        assert!(warm(&all, Os::Windows, false, standard, image, 16, 17_000, 3600).is_empty());
+        assert_eq!(
+            ids(warm(&all, Os::Windows, false, standard, "ami-older", 16, 0, 3600)),
+            ["outdated"]
+        );
         // A desktop run takes only a desktop builder, and no other run takes one.
-        assert_eq!(ids(warm(&all, Os::Windows, true, image, 16, 0, 3600)), ["desktop"]);
+        assert_eq!(ids(warm(&all, Os::Windows, true, standard, image, 16, 0, 3600)), ["desktop"]);
+        // A WSL run takes only a builder with nested virtualization, and no other run takes one.
+        let nested = Hardware::Nested;
+        assert_eq!(ids(warm(&all, Os::Windows, false, nested, image, 16, 0, 3600)), ["nested"]);
+    }
+
+    #[test]
+    fn a_wsl_builder_is_launched_with_nested_virtualization_and_tagged_with_its_hardware() {
+        let image = image();
+        let nested = Launch {
+            os: Os::Windows,
+            hardware: Hardware::Nested,
+            reusable: true,
+            ..launch_spec(&image, true)
+        };
+        let request = run_instances_request(&nested, &offer(), "s", "g", "r", true, 0);
+        assert_eq!(request["CpuOptions"], json!({"NestedVirtualization": "enabled"}));
+        assert!(
+            request["TagSpecifications"][0]["Tags"]
+                .to_string()
+                .contains(r#"{"Key":"ConsoleHardware","Value":"nested"}"#)
+        );
+        // No other launch asks for it: EC2 refuses it on types without nested virtualization,
+        // and bare metal needs none.
+        for hardware in [Hardware::Standard, Hardware::Metal, Hardware::Gpu] {
+            let other = Launch { hardware, ..launch_spec(&image, false) };
+            let request = run_instances_request(&other, &offer(), "s", "g", "r", true, 0);
+            assert!(request.get("CpuOptions").is_none(), "{hardware:?}");
+            assert!(request["TagSpecifications"][0]["Tags"].to_string().contains(&format!(
+                r#"{{"Key":"ConsoleHardware","Value":"{}"}}"#,
+                hardware.name()
+            )));
+        }
+        let parsed = parse_instances(&json!({"Reservations": [{"Instances": [
+            {"InstanceId": "i-1", "State": {"Name": "running"},
+             "Tags": [{"Key": "Project", "Value": "console"},
+                      {"Key": "ConsoleHardware", "Value": "nested"}]},
+            {"InstanceId": "i-2", "State": {"Name": "running"},
+             "Tags": [{"Key": "Project", "Value": "console"}]}
+        ]}]}));
+        assert_eq!(parsed[0].hardware, Hardware::Nested);
+        assert_eq!(parsed[1].hardware, Hardware::Standard, "an older, untagged builder");
+    }
+
+    #[test]
+    fn bare_metal_and_gpu_builders_take_at_most_their_daily_lifetime() {
+        assert_eq!(Hardware::Metal.daily_minutes(), Some(240));
+        assert_eq!(Hardware::Gpu.daily_minutes(), Some(180));
+        assert_eq!(Hardware::Standard.daily_minutes(), None);
+        assert_eq!(Hardware::Nested.daily_minutes(), None);
+        assert_eq!(ledger_day(1_794_769_445), "2026-11-15");
+        assert_eq!(ledger_prefix(Hardware::Metal, "2026-11-15"), "leases/metal-2026-11-15/");
+        assert_eq!(ledger_prefix(Hardware::Gpu, "2026-11-15"), "leases/gpu-2026-11-15/");
+        let metal = Hardware::Metal;
+        assert!(check_daily_budget(metal, 240, 0, 75).is_ok());
+        assert!(check_daily_budget(metal, 240, 165, 75).is_ok());
+        let refused = check_daily_budget(metal, 240, 166, 75).unwrap_err();
+        assert!(refused.contains("metal builders have used 166 of 240 minutes"), "{refused}");
+        assert!(check_daily_budget(metal, 240, 0, 241).is_err());
+        let gpu = check_daily_budget(Hardware::Gpu, 180, 100, 90).unwrap_err();
+        assert!(gpu.contains("gpu builders have used 100 of 180 minutes"), "{gpu}");
+        // The records of the day and hardware, read back from the bucket; an unreadable one
+        // counts as a whole day.
+        let store = crate::remote::lease::tests::Fake::default();
+        let prefix = ledger_prefix(metal, "2026-11-15");
+        lease::Store::create(&store, &format!("{prefix}i-1"), r#"{"minutes":75}"#).unwrap();
+        lease::Store::create(&store, &format!("{prefix}i-2"), r#"{"minutes":45}"#).unwrap();
+        lease::Store::create(&store, "leases/metal-2026-11-14/i-0", r#"{"minutes":200}"#).unwrap();
+        lease::Store::create(&store, "leases/gpu-2026-11-15/i-9", r#"{"minutes":90}"#).unwrap();
+        assert_eq!(daily_charged(&store, metal, 240, "2026-11-15").unwrap(), 120);
+        assert_eq!(daily_charged(&store, Hardware::Gpu, 180, "2026-11-15").unwrap(), 90);
+        lease::Store::create(&store, &format!("{prefix}i-3"), "damaged").unwrap();
+        assert_eq!(daily_charged(&store, metal, 240, "2026-11-15").unwrap(), 360);
+    }
+
+    #[test]
+    fn a_gpu_builders_user_data_installs_the_pinned_driver_before_the_desktop_restart() {
+        let image = image();
+        let driver = scripts::GpuDriver {
+            url: "s3://b/bundles/nvidia/x.exe",
+            region: "r",
+            size: 9,
+            sha256: "ab",
+        };
+        let gpu = Launch {
+            os: Os::Windows,
+            desktop: true,
+            hardware: Hardware::Gpu,
+            gpu_driver: Some(&driver),
+            ..launch_spec(&image, false)
+        };
+        let data = scripts::user_data(gpu.os, gpu.desktop, gpu.gpu_driver);
+        let install = data.find("s3 cp 's3://b/bundles/nvidia/x.exe'").unwrap();
+        assert!(install < data.find("[ConsoleAutoLogon]::StoreSecret").unwrap());
+        assert!(data.contains("if ($size -ne 9)"));
+        assert!(data.contains("$signature.Status -ne 'Valid'"));
+        assert!(data.contains("O=NVIDIA Corporation"));
+        assert!(data.contains("-ArgumentList @('-s', '-noreboot')"));
+        assert!(!scripts::user_data(Os::Windows, true, None).contains("nvidia"));
     }
 
     #[test]

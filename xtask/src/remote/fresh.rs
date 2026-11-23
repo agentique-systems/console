@@ -176,6 +176,8 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 spot: false,
                 instance_type: None,
                 scratch_gib: None,
+                hardware: crate::remote::prices::Hardware::Standard,
+                gpu_driver: None,
             };
             (builder::launch(ctx, &infra, &launch)?, true)
         }
@@ -350,6 +352,7 @@ mod tests {
             image: "ami-base".into(),
             reusable: false,
             desktop: false,
+            hardware: crate::remote::prices::Hardware::Standard,
         }
     }
 
@@ -374,6 +377,7 @@ mod tests {
             id: "ami-base".into(),
             name: "console-windows".into(),
             os: Some(Os::Windows),
+            kind: ami::ImageKind::Plain,
             created_at: 0,
             state: "available".into(),
             root_device: "/dev/sda1".into(),
@@ -409,6 +413,7 @@ mod tests {
             id: "ami-base".into(),
             name: "base".into(),
             os: None,
+            kind: ami::ImageKind::Plain,
             created_at: 0,
             state: "available".into(),
             root_device: "/dev/sda1".into(),
@@ -425,6 +430,8 @@ mod tests {
             spot: true,
             instance_type: None,
             scratch_gib: None,
+            hardware: crate::remote::prices::Hardware::Standard,
+            gpu_driver: None,
         };
         assert_eq!(builder::reuse_tag(&launch), "no");
     }

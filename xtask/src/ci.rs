@@ -25,6 +25,28 @@ use crate::hygiene;
 /// gate checks them only with `--gui` or an explicit `-p`.
 const GUI_PACKAGES: &[&str] = &["console-ui", "console"];
 
+/// The programs the GUI crates' end-to-end tests start beside `console` (`tests/show.rs`,
+/// `tests/e2e.rs`: the daemon and the session host). With `--gui` the test step builds them too
+/// and runs only the tests of the packages in scope; the default gate tests them. On Linux the
+/// end-to-end tests then run for real. On Windows the gate runs inside cargo's job object, which
+/// forbids breakaway, so the daemon cannot start its session hosts detached and those tests print
+/// `SKIP`; they run for real only through `remote run --direct-nextest` (see `tests/show.rs`).
+const GUI_TEST_PROGRAMS: &[&str] = &["consoled", "console-host"];
+
+/// Why a cross-architecture Linux compile check leaves the GUI crates out (printed with it).
+const LINUX_CROSS_GUI_NOTE: &str = "left out: the GUI crates (their C libraries are the \
+                                    host architecture's only; each Linux builder builds them)";
+
+/// Why a cross-architecture Linux compile check of the GUI crates alone does not run.
+const LINUX_CROSS_GUI_SKIP: &str = "the GUI crates' C libraries (fontconfig, FreeType, \
+                                    xkbcommon, X11) are installed for this host's architecture \
+                                    only; each Linux builder builds them natively";
+
+/// Why an Apple compile check on a non-Apple host does not run when every package named needs
+/// Apple's toolchain.
+const APPLE_ALL_EXCLUDED_SKIP: &str =
+    "every package named needs Apple's own toolchain (C dependencies, or the Apple SDK)";
+
 /// The compile-check targets of spec §13.5 that the product's own crates build for (the two
 /// musl targets are for the WSL agent crate, which does not exist yet).
 const TARGETS: &[&str] = &[
@@ -66,7 +88,10 @@ pub struct Args {
     #[arg(short = 'p', long = "package", value_name = "CRATE")]
     packages: Vec<String>,
 
-    /// Add the GPUI crates: `-p console-ui -p console`.
+    /// Add the GPUI crates: `-p console-ui -p console`. The test step also builds the daemon
+    /// and the session host, which the GUI crates' end-to-end tests start beside `console`, and
+    /// runs only the tests of the packages in scope (on Windows those tests skip inside cargo's
+    /// job object; `remote run --direct-nextest` runs them for real).
     #[arg(long)]
     gui: bool,
 
@@ -199,9 +224,9 @@ impl Planned {
     }
 }
 
-/// The `-p` arguments for clippy, nextest, and the compile checks. Empty means the workspace
-/// default members.
-fn scope(args: &Args) -> Vec<String> {
+/// The packages in scope: those named with `-p`, then with `--gui` the GPUI crates, each once.
+/// Empty means the workspace default members.
+fn scope_packages(args: &Args) -> Vec<&str> {
     let mut packages: Vec<&str> = args.packages.iter().map(String::as_str).collect();
     if args.gui {
         for package in GUI_PACKAGES {
@@ -210,30 +235,66 @@ fn scope(args: &Args) -> Vec<String> {
             }
         }
     }
+    packages
+}
+
+/// `-p` arguments for `packages`.
+fn package_args<'a>(packages: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     packages.into_iter().flat_map(|package| ["-p".to_string(), package.to_string()]).collect()
+}
+
+/// The `-p` arguments for clippy, nextest, and the compile checks. Empty means the workspace
+/// default members.
+fn scope(args: &Args) -> Vec<String> {
+    package_args(scope_packages(args))
+}
+
+/// The arguments of the test step. With `--gui` it also builds [`GUI_TEST_PROGRAMS`], which the
+/// GUI crates' end-to-end tests start beside `console`, and runs only the tests of the packages
+/// in scope (a nextest filter), so that those tests do not skip for want of the programs (on
+/// Windows they still skip inside cargo's job; see [`GUI_TEST_PROGRAMS`]).
+fn nextest_args(args: &Args) -> Vec<String> {
+    let packages = scope_packages(args);
+    let mut words: Vec<String> = ["nextest", "run"].map(str::to_string).into();
+    words.extend(package_args(packages.iter().copied()));
+    if args.gui {
+        let programs = GUI_TEST_PROGRAMS.iter().copied().filter(|p| !packages.contains(p));
+        words.extend(package_args(programs));
+        let filter: Vec<String> = packages.iter().map(|p| format!("package({p})")).collect();
+        words.extend(["-E".to_string(), filter.join(" | ")]);
+    }
+    words.extend(["--profile", "ci", "--no-tests=warn"].map(str::to_string));
+    words
 }
 
 /// The arguments of a compile check for an Apple target on a host that is not an Apple one:
 /// the requested packages without [`APPLE_NEEDS_APPLE_TOOLCHAIN`]; with no package named, every
-/// workspace member except those.
-fn apple_cross_check(args: &Args, target: &str) -> Vec<String> {
+/// workspace member except those. `None` when packages were named and every one needs Apple's
+/// toolchain (a check without `-p` would check the default members instead).
+fn apple_cross_check(args: &Args, target: &str) -> Option<Vec<String>> {
     let mut words = vec!["check".to_string()];
-    let mut named: Vec<&str> = args.packages.iter().map(String::as_str).collect();
-    if args.gui {
-        named.extend(GUI_PACKAGES);
-    }
+    let named = scope_packages(args);
     if named.is_empty() {
         words.push("--workspace".to_string());
         for crate_name in APPLE_NEEDS_APPLE_TOOLCHAIN {
             words.extend(["--exclude".to_string(), (*crate_name).to_string()]);
         }
     } else {
-        for package in named.into_iter().filter(|p| !APPLE_NEEDS_APPLE_TOOLCHAIN.contains(p)) {
-            words.extend(["-p".to_string(), package.to_string()]);
+        let left: Vec<&str> =
+            named.into_iter().filter(|p| !APPLE_NEEDS_APPLE_TOOLCHAIN.contains(p)).collect();
+        if left.is_empty() {
+            return None;
         }
+        words.extend(package_args(left));
     }
     words.extend(["--target".to_string(), target.to_string()]);
-    words
+    Some(words)
+}
+
+/// Whether a compile check for `target` on `host` is one between two Linux architectures, where
+/// the GUI crates' C libraries exist for the host's architecture only.
+fn linux_cross_architecture(host: &str, target: &str) -> bool {
+    host.contains("linux") && target.contains("linux") && host != target
 }
 
 /// The steps to run, in order, without the skipped ones. A compile check the host cannot do is
@@ -261,19 +322,41 @@ fn plan(args: &Args, toolchain: &Toolchain) -> Vec<Planned> {
             Step::Clippy => {
                 one(step, cargo(&["clippy"], true, &["--all-targets", "--", "-D", "warnings"]))
             }
-            Step::Nextest => {
-                one(step, cargo(&["nextest", "run"], true, &["--profile", "ci", "--no-tests=warn"]))
-            }
+            Step::Nextest => one(step, Action::Cargo(nextest_args(args))),
             Step::Check => TARGETS
                 .iter()
                 .map(|target| {
                     let label = format!("check {target}");
+                    let skip = |reason: String| Planned {
+                        step,
+                        label: label.clone(),
+                        action: Action::Skip(reason),
+                        note: None,
+                    };
                     if let Some(reason) = toolchain.skip_reason(target) {
-                        return Planned { step, label, action: Action::Skip(reason), note: None };
+                        return skip(reason);
                     }
                     if target.contains("apple") && !toolchain.host.contains("apple") {
-                        let action = Action::Cargo(apple_cross_check(args, target));
+                        let Some(words) = apple_cross_check(args, target) else {
+                            return skip(APPLE_ALL_EXCLUDED_SKIP.to_string());
+                        };
+                        let action = Action::Cargo(words);
                         return Planned { step, label, action, note: Some(APPLE_EXCLUSION_NOTE) };
+                    }
+                    let packages = scope_packages(args);
+                    if linux_cross_architecture(&toolchain.host, target)
+                        && packages.iter().any(|p| GUI_PACKAGES.contains(p))
+                    {
+                        let left: Vec<&str> =
+                            packages.into_iter().filter(|p| !GUI_PACKAGES.contains(p)).collect();
+                        if left.is_empty() {
+                            return skip(LINUX_CROSS_GUI_SKIP.to_string());
+                        }
+                        let mut words = vec!["check".to_string()];
+                        words.extend(package_args(left));
+                        words.extend(["--target".to_string(), target.to_string()]);
+                        let action = Action::Cargo(words);
+                        return Planned { step, label, action, note: Some(LINUX_CROSS_GUI_NOTE) };
                     }
                     let action = cargo(&["check"], true, &["--target", target]);
                     Planned { step, label, action, note: None }
@@ -673,6 +756,76 @@ mod tests {
             lines(&args, &linux_arm64())[2]
                 .starts_with("clippy: cargo clippy -p console -p console-client -p console-ui ")
         );
+    }
+
+    /// `ci --gui` builds the daemon and the session host the GUI crates' end-to-end tests start
+    /// beside `console` (`tests/show.rs`), and runs only the tests of the packages in scope.
+    #[test]
+    fn gui_tests_build_the_programs_the_end_to_end_tests_start() {
+        let args = parse(&["--gui"]).expect("valid arguments");
+        let all = lines(&args, &linux_arm64());
+        let nextest = all.iter().find(|l| l.starts_with("nextest: ")).unwrap();
+        assert_eq!(
+            nextest,
+            "nextest: cargo nextest run -p console-ui -p console -p consoled -p console-host \
+             -E package(console-ui) | package(console) --profile ci --no-tests=warn"
+        );
+        // Clippy keeps to the scope: the default gate covers the daemon and the host.
+        let clippy = all.iter().find(|l| l.starts_with("clippy: ")).unwrap();
+        assert!(!clippy.contains("consoled"), "{clippy}");
+        // Without --gui the test step is unchanged.
+        let plain = lines(&parse(&[]).unwrap(), &linux_arm64());
+        assert!(plain.contains(&"nextest: cargo nextest run --profile ci --no-tests=warn".into()));
+        // A program already named is not named twice.
+        let named = parse(&["-p", "consoled", "--gui"]).unwrap();
+        let nextest =
+            lines(&named, &linux_arm64()).into_iter().find(|l| l.starts_with("nextest: ")).unwrap();
+        assert_eq!(nextest.matches("-p consoled").count(), 1, "{nextest}");
+        assert!(nextest.contains("package(consoled) | package(console-ui) | package(console)"));
+    }
+
+    /// On a Linux builder the GUI crates' C libraries are the builder's architecture only, and
+    /// an Apple check of crates that all need Apple's toolchain would check the default members
+    /// instead: both are left out with their reasons.
+    #[test]
+    fn gui_cross_checks_leave_out_what_the_host_cannot_build() {
+        let gui = parse(&["--gui"]).unwrap();
+        let all = lines(&gui, &linux_arm64());
+        let x64 = all.iter().find(|l| l.starts_with("check x86_64-unknown-linux-gnu: ")).unwrap();
+        assert_eq!(
+            x64,
+            &format!("check x86_64-unknown-linux-gnu: skipped: {LINUX_CROSS_GUI_SKIP}")
+        );
+        let apple = all.iter().find(|l| l.starts_with("check aarch64-apple-darwin: ")).unwrap();
+        assert_eq!(
+            apple,
+            &format!("check aarch64-apple-darwin: skipped: {APPLE_ALL_EXCLUDED_SKIP}")
+        );
+        // With other packages named, those are checked and the GUI crates left out, noted.
+        let mixed = parse(&["-p", "console-domain", "--gui"]).unwrap();
+        let planned = plan(&mixed, &linux_arm64());
+        let x64 = planned.iter().find(|p| p.label == "check x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(
+            x64.command_line(),
+            "cargo check -p console-domain --target x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(x64.note, Some(LINUX_CROSS_GUI_NOTE));
+        let apple = planned.iter().find(|p| p.label == "check aarch64-apple-darwin").unwrap();
+        assert_eq!(
+            apple.command_line(),
+            "cargo check -p console-domain --target aarch64-apple-darwin"
+        );
+        // Without the GUI crates nothing changes: the default members are cross-checked.
+        let plain = lines(&parse(&[]).unwrap(), &linux_arm64());
+        assert!(plain.contains(
+            &"check x86_64-unknown-linux-gnu: cargo check --target x86_64-unknown-linux-gnu".into()
+        ));
+        // A Windows host checks the GUI crates for ARM64 Windows as before (no C libraries).
+        let windows = lines(&gui, &windows_x64());
+        assert!(windows.contains(
+            &"check aarch64-pc-windows-msvc: cargo check -p console-ui -p console --target aarch64-pc-windows-msvc"
+                .into()
+        ));
     }
 
     #[test]
