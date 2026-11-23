@@ -108,6 +108,14 @@ pub use root::{
 /// Title of the main window (spec §3.1). It also labels the root of the accessibility tree.
 pub const WINDOW_TITLE: &str = "Console";
 
+/// The title of the window that opens as the `number`-th open one (from 1): [`WINDOW_TITLE`]
+/// for the first, `Console (2)` for the second, and so on, so that a person, the taskbar and
+/// assistive technology tell the windows apart (F-032, spec §8.5).
+#[must_use]
+pub fn window_title(number: usize) -> String {
+    if number <= 1 { WINDOW_TITLE.to_owned() } else { format!("{WINDOW_TITLE} ({number})") }
+}
+
 /// Initial size of the main window, in logical pixels.
 const INITIAL_WINDOW_SIZE: (f32, f32) = (1100., 700.);
 /// Smallest size the main window can be resized to, in logical pixels.
@@ -364,6 +372,7 @@ pub(crate) fn open_window(
     let app = cx.default_global::<AppWindows>();
     let options = app.options.clone();
     let connector = app.connector.as_ref().and_then(|make| make());
+    let title = window_title(app.set.open_count() + 1);
     let mut window_options = main_window_options(cx, &options)?;
     if let Some(bounds) = saved
         .bounds
@@ -371,13 +380,15 @@ pub(crate) fn open_window(
     {
         window_options.window_bounds = Some(window_bounds(bounds));
     }
+    window_options.titlebar =
+        Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() });
     let channel = options.channel.clone();
     let cache_dir = options.cache_dir.clone();
     let clipboard_grace = options.clipboard_grace;
     cx.open_window(window_options, move |window, cx| {
         // The platform has the title from the window options already. Setting it here as well
         // gives it to the accessibility tree, and to the test platform, which keeps no other.
-        window.set_window_title(WINDOW_TITLE);
+        window.set_window_title(&title);
         let key = cx.default_global::<AppWindows>().set.opened(saved);
         let connection =
             connector.map(|connector| cx.new(|cx| DaemonConnection::new(connector, cx)));

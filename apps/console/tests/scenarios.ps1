@@ -32,6 +32,15 @@
 # stopped. The notebook exported again holds the same blocks. Screenshots i-1-open, i-2-confirm,
 # i-3-stopped.
 #
+# With -Scenario K, only the window's start and Scenario K (spec §4.6, §7.6, §10.4, §18, F-032):
+# "New window" from the palette opens a second window of the same process on the same view; a
+# command's output shows in both; a program reading lines in a live cell gets keys from both
+# windows, interleaved, each once and in order; $Host.UI.RawUI.WindowSize follows the window
+# that typed last; the other window letterboxes the live screen (or clips it); finished output
+# wraps to each window's width; the other window says "Another window is typing"; after Quit
+# (Ctrl+Shift+Q) and a new start both windows come back where they were. Screenshots
+# k-1-two-windows, k-2-size-follows, k-3-restored.
+#
 # Output: one line per check (CHECK <tab> scenario <tab> ok|FAIL <tab> what <tab> detail), and
 # in -Out: results.json and shots/<name>.json (the window as PNG, base64). Exit code: 0 = every
 # check passed, 1 = a check failed, 2 = no window.
@@ -59,6 +68,8 @@ public static extern bool PostMessage(System.IntPtr hWnd, uint msg, System.IntPt
 public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")]
 public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra);
+[DllImport("user32.dll")]
+public static extern bool SetWindowPos(System.IntPtr hWnd, System.IntPtr after, int x, int y, int cx, int cy, uint flags);
 '@
 
 $AE = [System.Windows.Automation.AutomationElement]
@@ -181,12 +192,15 @@ function ClickCenter($element) {
 }
 
 function Shot([string] $name) {
+  $r = $script:win.Current.BoundingRectangle
+  ShotRect $name ([int]$r.X) ([int]$r.Y) ([int]$r.Width) ([int]$r.Height)
+}
+
+function ShotRect([string] $name, [int] $x, [int] $y, [int] $w, [int] $h) {
   try {
-    $r = $script:win.Current.BoundingRectangle
-    $w = [int]$r.Width; $h = [int]$r.Height
     $bitmap = New-Object System.Drawing.Bitmap $w, $h
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.CopyFromScreen([int]$r.X, [int]$r.Y, 0, 0, $bitmap.Size)
+    $graphics.CopyFromScreen($x, $y, 0, 0, $bitmap.Size)
     $stream = New-Object System.IO.MemoryStream
     $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
     $graphics.Dispose(); $bitmap.Dispose()
@@ -462,6 +476,208 @@ $pipe.Dispose()
   $after = RunCommand 'echo still-alive'
   $alive = if ($after) { WaitFor { $o = OutputOf $after.Cell; if ($o -match 'still-alive') { $o } } 15 }
   Check 'J' 'JSON over the cell cap offers no view, and the window goes on' (($null -ne $wide) -and ($null -eq $offered) -and ($null -ne $alive) -and -not $script:proc.HasExited) "$($wide.Label); offered: $(NameOf $offered)"
+}
+
+# ---- K: two windows (spec §4.6, §7.6, §10.4, §18 Scenario K, F-032) -------------------------------
+# The top-level windows of the window's process that are windows (not helpers).
+function TopWindows {
+  $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
+  $found = @()
+  foreach ($w in $AE::RootElement.FindAll($Scope::Children, $pidCondition)) {
+    $r = $w.Current.BoundingRectangle
+    if (($r.Width * $r.Height) -gt 40000) { $found += $w }
+  }
+  return $found
+}
+
+function WindowTitled([string] $title) {
+  return TopWindows | Where-Object { $_.Current.Name -eq $title } | Select-Object -First 1
+}
+
+# Moves and sizes a window, as a person dragging it would; the focus stays where it is.
+function Place($window, [int] $x, [int] $y, [int] $width, [int] $height) {
+  # SWP_NOZORDER | SWP_NOACTIVATE
+  [void][M108.Native]::SetWindowPos([System.IntPtr]$window.Current.NativeWindowHandle, [System.IntPtr]::Zero, $x, $y, $width, $height, 0x0014)
+  Start-Sleep -Milliseconds 800
+}
+
+# Both windows in one picture.
+function ShotBoth([string] $name, $one, $two) {
+  $r1 = $one.Current.BoundingRectangle; $r2 = $two.Current.BoundingRectangle
+  $x = [Math]::Min($r1.X, $r2.X); $y = [Math]::Min($r1.Y, $r2.Y)
+  $right = [Math]::Max($r1.X + $r1.Width, $r2.X + $r2.Width)
+  $bottom = [Math]::Max($r1.Y + $r1.Height, $r2.Y + $r2.Height)
+  ShotRect $name ([int]$x) ([int]$y) ([int]($right - $x)) ([int]($bottom - $y))
+}
+
+# The live screen's text of window $w, its lines without trailing blanks, blank lines left out.
+function ScreenText($w) {
+  $script:win = $w
+  $value = ValueOf (LiveScreens | Select-Object -First 1)
+  if (-not $value) { return '' }
+  return (($value -split "`r?`n") | ForEach-Object { $_.TrimEnd() } | Where-Object { $_ }) -join "`n"
+}
+
+# The line `got:<text> cols:<n>` the reading program printed, as window $w shows it.
+function GotLine($w, [string] $text) {
+  $lines = (ScreenText $w) -split "`n"
+  return $lines | Where-Object { $_ -match ('^got:' + [regex]::Escape($text) + ' cols:\d+$') } | Select-Object -Last 1
+}
+
+function ColsOf([string] $line) {
+  if ($line -match 'cols:(\d+)$') { return [int]$Matches[1] }
+  return -1
+}
+
+# Types into window $w's live cell (a click on its live screen gives it the keyboard first).
+function TypeInto($w, [string] $text, [switch] $Enter) {
+  $script:win = $w
+  $screen = LiveScreens | Select-Object -First 1
+  if ($screen -and -not $script:typedInto.Contains([string]$w.Current.NativeWindowHandle)) {
+    ClickCenter $screen
+    [void]$script:typedInto.Add([string]$w.Current.NativeWindowHandle)
+  }
+  if ($text) { TypeText $text }
+  if ($Enter) { Keys '{ENTER}' }
+}
+
+# The live screen's width and the width of the pane's cells region, in window $w.
+function ScreenAndCells($w) {
+  $script:win = $w
+  $screen = LiveScreens | Select-Object -First 1
+  $cells = ById 'console.pane.cells'
+  if ($null -eq $screen -or $null -eq $cells) { return @(-1, -1) }
+  return @([int]$screen.Current.BoundingRectangle.Width, [int]$cells.Current.BoundingRectangle.Width)
+}
+
+function QuitConsole {
+  if ($null -eq $script:proc -or $script:proc.HasExited) { return $true }
+  $first = WindowTitled 'Console'
+  if ($first) { $script:win = $first }
+  Keys '^+q'
+  if ($script:proc.WaitForExit(20000)) { return $true }
+  # Only the process this script started.
+  Stop-Process -Id $script:proc.Id -Force
+  return $false
+}
+
+function ScenarioK {
+  $script:typedInto = New-Object System.Collections.ArrayList
+  $a = $script:win
+  $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $height = [Math]::Min([int]$screen.Height - 40, 760)
+  $wA = [Math]::Min(1100, [int]$screen.Width)
+  $wB = 620
+  $xB = [Math]::Max(0, [int]$screen.Width - $wB)
+  Log "screen $($screen.Width)x$($screen.Height): A at 0,0 ${wA}x$height, B at $xB,0 ${wB}x$height"
+  Place $a 0 0 $wA $height
+
+  # A second window, from the palette (spec §3.1: every command is there).
+  [void](WaitFor { EditorFocused } 15)
+  Keys '^+p'
+  TypeText 'New window'
+  Keys '{ENTER}'
+  $b = WaitFor { WindowTitled 'Console (2)' } 30
+  $titles = @(TopWindows | ForEach-Object { $_.Current.Name }) -join ', '
+  Check 'K' 'New window opens a second window of the same process' ($null -ne $b) "windows: $titles"
+  if ($null -eq $b) { return }
+  Place $b $xB 0 $wB $height
+  $script:win = $b
+  $headerB = WaitFor { $h = ById 'console.pane.header'; if ($h -and $h.Current.Name -match 'pwsh|powershell' -and $h.Current.Name -notmatch 'starting') { $h.Current.Name } } 60
+  $script:win = $a
+  $headerA = (ById 'console.pane.header').Current.Name
+  Check 'K' 'the second window shows the same notebook' (($null -ne $headerB) -and $headerB -eq $headerA) "A: $headerA; B: $headerB"
+
+  # One surface in two windows: what runs in one shows in both.
+  $shared = RunCommand 'Write-Output k-shared'
+  $inA = if ($shared) { WaitFor { $o = OutputOf $shared.Cell; if ($o -match 'k-shared') { $o } } 15 }
+  $script:win = $b
+  $inB = if ($shared) { WaitFor { $o = OutputOf $shared.Cell; if ($o -match 'k-shared') { $o } } 15 }
+  Check 'K' 'a command run in one window shows in both' (($null -ne $inA) -and ($null -ne $inB)) "A: $inA; B: $inB"
+  ShotBoth 'k-1-two-windows' $a $b
+
+  # A program reads lines in a live cell both windows show, and prints the terminal width.
+  $script:win = $a
+  $define = RunCommand 'function kloop { while ($true) { $l = Read-Host; if ($l -eq ''end'') { break }; "got:$l cols:$($Host.UI.RawUI.WindowSize.Width)" } }'
+  Check 'K' 'the reading function is defined' ($define -and $define.Label -match 'succeeded') "$($define.Label)"
+  [void](WaitFor { EditorFocused } 15)
+  TypeText 'kloop'
+  Keys '{ENTER}'
+  $loop = WaitFor { $h = HeaderOf 'kloop'; if ($h -and $h.Label -match 'running') { $h } } 30
+  Check 'K' 'it runs in a live cell' ($null -ne $loop) "$($loop.Label)"
+  if ($null -eq $loop) { return }
+  [void](WaitFor { $script:win = $b; LiveScreens | Select-Object -First 1 } 15)
+
+  # The size follows the window that typed (spec §7.6), not the one with the focus.
+  TypeInto $a 'a1' -Enter
+  $a1 = WaitFor { GotLine $a 'a1' } 20
+  TypeInto $b 'b1' -Enter
+  $b1 = WaitFor { GotLine $b 'b1' } 20
+  $colsA = ColsOf "$a1"; $colsB = ColsOf "$b1"
+  Check 'K' 'the terminal width follows the window that typed' (($colsA -gt 0) -and ($colsB -gt 0) -and ($colsA -gt $colsB)) "after A typed: $a1; after B typed: $b1"
+  $boxA = ScreenAndCells $a
+  Check 'K' 'the wider window letterboxes the narrower terminal' (($boxA[0] -gt 0) -and ($boxA[0] -lt $boxA[1] - 20)) "A: screen $($boxA[0]) px in cells $($boxA[1]) px"
+  # Spec §4.6: the window that did not type says another one did.
+  $script:win = $a
+  $typing = WaitFor { $t = ById 'console.pane.typing'; if ($t) { $t.Current.Name } } 5
+  $script:win = $b
+  $quiet = $null -eq (ById 'console.pane.typing')
+  Check 'K' 'the other window says another window is typing' (($typing -eq 'Another window is typing') -and $quiet) "A: $typing; B shows it too: $(-not $quiet)"
+  ShotBoth 'k-2-size-follows' $a $b
+
+  # Interleaved keys from both windows: one line, each key once, in order.
+  TypeInto $a 'x'
+  TypeInto $b 'y'
+  TypeInto $a 'z'
+  TypeInto $b '' -Enter
+  $xyz = WaitFor { GotLine $b 'xyz' } 20
+  Check 'K' 'keys from both windows arrive once each, in order' ($null -ne $xyz) "B: $xyz; screen: $(ScreenText $b)"
+  $sameScreens = WaitFor { $ta = ScreenText $a; $tb = ScreenText $b; if ($ta -and $ta -eq $tb) { $ta } } 10
+  Check 'K' 'both windows show the same screen' ($null -ne $sameScreens) "A: $(ScreenText $a) | B: $(ScreenText $b)"
+  # A types again: its size again; the narrow window now clips the wider terminal.
+  TypeInto $a 'a2' -Enter
+  $a2 = WaitFor { GotLine $a 'a2' } 20
+  Check 'K' 'the width follows A again when A types' ((ColsOf "$a2") -eq $colsA) "$a2"
+  $boxB = ScreenAndCells $b
+  Check 'K' 'the narrower window clips the wider terminal' (($boxB[0] -gt 0) -and ($boxB[0] -gt $boxB[1])) "B: screen $($boxB[0]) px in cells $($boxB[1]) px"
+  TypeInto $a 'end' -Enter
+  $done = WaitFor { $h = HeaderOf 'kloop'; if ($h -and $h.Label -notmatch 'running') { $h } } 30
+  Check 'K' 'the program ends' ($null -ne $done) "$($done.Label)"
+
+  # Finished output wraps to each window's width (spec §7.6).
+  $script:win = $a
+  $editor = ById 'console.input-editor'
+  if ($editor) { ClickCenter $editor }
+  $long = RunCommand 'Write-Output (''k'' * 150)'
+  $heights = @()
+  foreach ($w in @($a, $b)) {
+    $script:win = $w
+    $region = if ($long) { WaitFor { $o = ById "console.cell.$($long.Cell).output.0"; if ($o -and (ValueOf $o) -match 'kkkk') { $o } } 15 }
+    $heights += if ($region) { [int]$region.Current.BoundingRectangle.Height } else { -1 }
+  }
+  Check 'K' 'finished output wraps to each window (the narrow one is taller)' (($heights[0] -gt 0) -and ($heights[1] -gt $heights[0])) "A: $($heights[0]) px, B: $($heights[1]) px"
+
+  # Quit (Ctrl+Shift+Q) and start again: both windows come back where they were (spec §10.4).
+  $boundsA = $a.Current.BoundingRectangle; $boundsB = $b.Current.BoundingRectangle
+  Start-Sleep -Seconds 1
+  $quit = QuitConsole
+  Check 'K' 'Quit closes both windows and the window ends' $quit
+  Start-Sleep -Seconds 2
+  if (-not (StartConsole)) { Check 'K' 'the window opens again' $false; return }
+  $a = WaitFor { WindowTitled 'Console' } 30
+  $b = WaitFor { WindowTitled 'Console (2)' } 30
+  $placed = $false
+  if ($a -and $b) {
+    $ra = $a.Current.BoundingRectangle; $rb = $b.Current.BoundingRectangle
+    $placed = ([Math]::Abs($ra.Width - $boundsA.Width) -lt 40) -and ([Math]::Abs($rb.Width - $boundsB.Width) -lt 40) -and ([Math]::Abs($rb.X - $boundsB.X) -lt 40)
+  }
+  Check 'K' 'after a restart both windows come back, where they were' $placed "A: $(if ($a) { $a.Current.BoundingRectangle }) was $boundsA; B: $(if ($b) { $b.Current.BoundingRectangle }) was $boundsB"
+  if ($a -and $b) {
+    $script:win = $b
+    $back = WaitFor { $h = ById 'console.pane.header'; if ($h -and $h.Current.Name -match 'pwsh|powershell') { $h.Current.Name } } 60
+    Check 'K' 'the restored second window shows the notebook' ($null -ne $back) "$back"
+    ShotBoth 'k-3-restored' $a $b
+  }
 }
 
 # ---- I: runbook (spec §3.6, §3.7, §12.2, §18 Scenario I) -----------------------------------------

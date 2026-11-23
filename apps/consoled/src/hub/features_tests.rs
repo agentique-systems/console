@@ -540,11 +540,10 @@ async fn two_clients_typing_into_one_session_are_serialized_and_told_who_typed()
 
     let streams = [StreamId::new(), StreamId::new()];
     let mut counters = [0u64; 2];
-    let mut request_id = 1_000;
     let mut typed = Vec::new();
-    for (who, text) in [(0, "a1"), (1, "b1"), (0, "a2"), (1, "b2"), (1, "b3"), (0, "a3")] {
+    let keys = [(0, "a1"), (1, "b1"), (0, "a2"), (1, "b2"), (1, "b3"), (0, "a3")];
+    for (request_id, (who, text)) in (1_001u64..).zip(keys) {
         counters[who] += 1;
-        request_id += 1;
         let key =
             OperationKey::Sequenced(SequencedId { stream: streams[who], counter: counters[who] });
         let event = common_pb::InputEvent::from(&InputEvent::Text(text.into()));
