@@ -287,7 +287,10 @@ debug information and is stripped.
   frame: a frame waits for further reads, at most 2 ms, only when it and the frame before it
   are each at least 2 KiB. An echo, a prompt, and the first frame of any burst go out at once;
   a flood's last frame is late by at most 2 ms. Every frame is a write through `wsl.exe`'s relay
-  out of the VM, so fewer frames carry a flood faster. Results in E2.md "M3-14".
+  out of the VM, so fewer frames carry a flood faster. M-03 key → echo through the agent, p50 /
+  p95: 1.0–1.2 / 1.2–3.4 ms without joining (half 2), 0.93 / 1.38 ms with a 2 ms join of every
+  frame of 2 KiB, 1.05 / 1.86 ms with this rule (an echo is never held; the differences are
+  the builders'). Results in E2.md "M3-14".
 
 ## Alternatives
 
