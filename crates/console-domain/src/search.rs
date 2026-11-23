@@ -924,7 +924,7 @@ mod tests {
         let cell = CellId::new();
         let source = OutputSource::Run(RunId::new());
         let at = |line, offset| SearchPosition { source, line, offset };
-        let lines = vec![segment("x", false), segment("Ab", true), segment("", true)];
+        let lines = [segment("x", false), segment("Ab", true), segment("", true)];
         let mut search = OutputSearch::new(&q, cell, source);
         let mut found = Vec::new();
         for (index, line) in lines.iter().enumerate() {
