@@ -776,7 +776,7 @@ builders, scratch volume; MB/s; live cell p95 idle / during the flood):
 With four workers and the yield after each message that the one thread needed, Windows kept
 only 0.8 of what its host stage gives; with two workers and a host's messages handled back to
 back (the runtime's budget still makes the task yield after a batch), the daemon keeps up with
-the host stage. Shipped: two workers, back to back (bdcff0bc).
+the host stage: two workers, back to back (bdcff0bc), is what Windows ships.
 
 **M-08 at M3-19's final code (bdcff0bc)**, three fresh exclusive runs per OS, the first with
 `--save-baseline`:
@@ -808,6 +808,23 @@ the host stage. Shipped: two workers, back to back (bdcff0bc).
 * The daemon's peak working set during the flood: 19–21 MiB (16 MiB at 0a80869a): the second
   worker's stack and buffers.
 
+**The threads per platform (the lead's decision after these runs; ADR-118).** Linux keeps the
+one-thread daemon (a current-thread runtime, a host task yielding after each message, as at
+M3-07); Windows keeps two workers. `console-platform` `ipc::SERVER_THREADS`; Windows' code path
+is the one measured above, so its runs and baselines stay those of bdcff0bc. **Linux M-08 at
+96983775**, three fresh exclusive runs, the first with `--save-baseline`:
+
+| OS, builder | Run | End to end (quarters) | pty | host | live cell p95 idle / flood |
+|---|---|---|---:|---:|---|
+| Linux c7g.4xlarge | `20261124-083035-c1fc` | 54.4 (55.0, 53.8, 54.1, 54.8) | 55.4 | 60.9 | 0.14 / 0.76 ms (5.6 ×) |
+| Linux c7g.4xlarge | `20261124-083603-bb72` | 52.1 (52.0, 51.7, 52.1, 52.5) | 53.0 | 50.2 | 0.17 / 0.76 ms (4.6 ×) |
+| Linux c7g.4xlarge | `20261124-084112-0662` | 53.1 (54.1, 53.8, 52.4, 52.2) | 53.0 | 50.9 | 0.15 / 0.68 ms (4.5 ×) |
+
+**Median 53.1 MB/s (target 50), end to end 0.98–1.00 of the pseudoterminal stage, as at M3-07.**
+The live cell's flood p95 is back at 0.68–0.76 ms, 4.5–5.6 times idle (with two workers
+0.49–0.57 ms, 3.9–4.5 ×): not within twice idle on Linux; M-08's bound (23.3 ms) is met 30 times
+over. The daemon's peak working set is back at 15–16 MiB.
+
 **Under twenty floods** (`benchmarks/tests/scale.rs`, run `20261124-065902-b2ad` at 38b87cd4,
 c7g.4xlarge, scratch volume): the window stand-in's fetches waited p50 222 ms, p95 247 ms (Spike
 S: 220 / 243 ms). The worker threads did not change it, because the daemon's thread was not
@@ -821,9 +838,10 @@ at 10,000 cells: p95 1.84, 1.31, 1.24 and 1.15 µs for a command appended, a run
 grown and a run finished, against 1.58, 1.16, 1.11 and 1.02 µs at 1,000 (flat, `TARGET met`);
 `Document::cell` 0.02 µs (Spike S: 12 µs).
 
-**Baselines from one commit.** Every committed baseline of both platforms was measured at
-bdcff0bc: Linux `20261124-050944-4fe5` (17) and `-051316-cd63` (end-to-end M-05, 4), run ID
-`bench-1795496983`, and `-045520-7772` (M-08, 6); Windows `20261124-060455-65ee` (16), run ID
+**Baselines, one commit per platform.** Linux's were measured at 96983775 (one thread):
+`20261124-084627-b936` (17) and `-084954-143c` (end-to-end M-05, 4), run ID `bench-1795509986`,
+and `-083035-c1fc` (M-08, 6). Windows' at bdcff0bc, whose Windows code path 96983775 keeps
+unchanged: `20261124-060455-65ee` (16), run ID
 `bench-1795500294`, `-051947-2688` (M-08, 6), and `-063840-70e7` (end-to-end M-05, 3, run ID
 `bench-m319e2e`). The Windows end-to-end part of `-061748-a4d8` ran on the root volume (the
 shared `xtask` predates `--scratch-volume` for it) and its first repeats had p95 of 255 ms to
@@ -831,14 +849,16 @@ shared `xtask` predates `--scratch-volume` for it) and its first repeats had p95
 nextest command (`-063840-70e7`), and those baselines were committed.
 
 Against 0a80869a's baselines: Windows end to end p95 PowerShell 7 3.73 ms (15.74), Windows
-PowerShell 5.87 ms (12.08), Git Bash 5.23 ms (22.56); Linux bash 6.13 (8.30), zsh 7.00 (7.35),
-PowerShell 4.77 (7.51), **fish 6.56 ms (4.24, + 55 %; p50 6.33 against 4.04)**: fish now draws
-its prompt between the markers (so that a session fallen back to Raw shows it), and the run's
-start comes 2.3 ms later; not separated further, within the 15 ms bound. `M-07.ipc.connect` p95
-+ 14 % (Linux 119 µs) and + 15 % (Windows 110 µs; informational on both): a new connection now
-goes from the accept loop to a worker. The Windows session host's latencies (`M-04.host.*`) are
-13–19 % lower and the codec 1–7 % slower (its code unchanged); Linux's codec and emulator
-within 2 %.
+PowerShell 5.87 ms (12.08), Git Bash 5.23 ms (22.56); Linux (96983775) bash 8.21 (8.30), zsh
+7.21 (7.35), PowerShell 4.79 (7.51), **fish 6.63 ms (4.24, + 57 %; p50 6.33 against 4.04)**:
+fish now draws its prompt between the markers (so that a session fallen back to Raw shows it),
+and the run's start comes 2.3 ms later, with workers and on one thread alike; not separated
+further, within the 15 ms bound. Windows `M-07.ipc.connect` p95 + 15 % (110 µs, informational):
+a new connection now goes from the accept loop to a worker (Linux on one thread: + 4 %). The
+Windows session host's latencies (`M-04.host.*`) are 13–19 % lower and the codec 1–7 % slower
+(its code unchanged); Linux's codec and emulator within 2 % except `encode.lines64k` (5 %
+faster), M-08 flood 54.1 against 58.1 MB/s (the builder's: end to end 0.98 of its
+pseudoterminal).
 
 ## Noise and gating
 

@@ -380,7 +380,8 @@ one thread was not their cause: a fetch of output lines is a read on the store t
 in order behind every write before it (`consoled` `seam.rs`, `hub/serving.rs` `fetch_output`;
 up to 64 jobs), and the twenty floods together move 27.7 MB/s, the store stage's own rate
 (25.4 MB/s): the store thread is the bottleneck and its queue stays full. M-10 and the budgets
-as before (the daemon 8 → 150 MiB, every line arrived). Windows not re-run: the same path.
+as before (the daemon 8 → 150 MiB, every line arrived). Windows not re-run: the same path. Linux then went back to
+the one-thread daemon (ADR-118); the fetch takes the store thread either way.
 
 ## What fails, and why
 

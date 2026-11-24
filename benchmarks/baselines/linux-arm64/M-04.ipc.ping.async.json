@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 20000,
-    "min": 8455.0,
-    "p50": 10330.0,
-    "p95": 10828.0,
-    "p99": 13423.0,
-    "max": 21930.0,
-    "mean": 10447.7224
+    "min": 8323.0,
+    "p50": 10389.0,
+    "p95": 10918.0,
+    "p99": 13444.0,
+    "max": 30373.0,
+    "mean": 10518.56785
   },
   "repeats": [
     {
       "count": 20000,
-      "min": 8455.0,
-      "p50": 10330.0,
-      "p95": 10828.0,
-      "p99": 13423.0,
-      "max": 21930.0,
-      "mean": 10447.7224
+      "min": 8569.0,
+      "p50": 10455.0,
+      "p95": 10943.0,
+      "p99": 13455.0,
+      "max": 22808.0,
+      "mean": 10572.7237
     },
     {
       "count": 20000,
-      "min": 8423.0,
-      "p50": 10275.0,
-      "p95": 10826.0,
-      "p99": 13374.0,
-      "max": 19646.0,
-      "mean": 10410.8777
+      "min": 8572.0,
+      "p50": 10405.0,
+      "p95": 10889.0,
+      "p99": 13475.0,
+      "max": 40406.0,
+      "mean": 10526.1201
     },
     {
       "count": 20000,
-      "min": 8190.0,
-      "p50": 10269.0,
-      "p95": 10829.0,
-      "p99": 13364.0,
-      "max": 121393.0,
-      "mean": 10412.54965
+      "min": 8323.0,
+      "p50": 10389.0,
+      "p95": 10918.0,
+      "p99": 13444.0,
+      "max": 30373.0,
+      "mean": 10518.56785
     }
   ],
   "conditions": {
@@ -57,25 +57,25 @@
     "warmup": "2000"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795496983",
+  "run_id": "bench-1795509986",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1018-aws",
     "arch": "aarch64",
     "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
     "logical_cores": 16,
-    "ram_bytes": 33013039104,
+    "ram_bytes": 33013035008,
     "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
     "target": "aarch64-unknown-linux-gnu",
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "bdcff0bc2a9b2f7e51cc564525452ca9888e1df5",
+    "git_commit": "96983775ac484769dcbdbbe12cbc6924cf205f4d",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 64,
+    "cpu_load_percent": 77,
     "codegen_units": "profile default"
   }
 }
