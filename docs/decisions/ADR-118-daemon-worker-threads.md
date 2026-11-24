@@ -116,6 +116,8 @@ Options:
   hosts) run on the platform's runtime, and a scenario floods four sessions at once, kills the
   daemon while all four are in flight (checked in the store at the kill), and checks that every
   session's lines are stored once each, in order (`integration-tests/tests/kernels.rs`). The
-  worker path is exercised on Windows only: the daemon has no switch to choose its runtime, so
+  worker path is exercised on Windows only, and there only outside a job that forbids
+  breakaway (`remote run --direct-nextest`; inside `xtask ci` the scenario prints SKIP, as every
+  scenario that starts a session host does): the daemon has no switch to choose its runtime, so
   on Linux the scenario runs the one-thread daemon.
 - Tokio's `rt-multi-thread` feature for `consoled` (`Cargo.toml`).
