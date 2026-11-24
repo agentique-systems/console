@@ -585,12 +585,14 @@ impl Document {
         Some(at)
     }
 
-    /// Adds or replaces a run, and indexes it.
+    /// Adds or replaces a run, and indexes it (the entries of the run it replaces go first:
+    /// the two may share them).
     fn put_run(&mut self, run: Run) {
-        self.index.run(&run, true);
-        if let Some(old) = self.runs.insert(run.id, run) {
-            self.index.run(&old, false);
+        if let Some(old) = self.runs.get(&run.id) {
+            self.index.run(old, false);
         }
+        self.index.run(&run, true);
+        self.runs.insert(run.id, run);
     }
 
     /// Removes a run, and its entries of the index.

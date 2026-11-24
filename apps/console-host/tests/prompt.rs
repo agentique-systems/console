@@ -191,8 +191,6 @@ fn a_fish_run_ends_promptly_with_fish_s_own_prompt() {
         dir.path().join("integration").into_os_string(),
         "--hello-timeout-ms".into(),
         "10000".into(),
-        "--log-level".into(),
-        "debug".into(),
     ];
     let log = dir.path().join("host.log");
     let _host =
