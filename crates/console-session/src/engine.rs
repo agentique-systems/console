@@ -640,7 +640,7 @@ impl Shown {
     /// bytes kept): the cursor went back to the start of its row, and nothing new shows.
     fn only_carriage_returns_since(&self, since: u64) -> bool {
         let Ok(n) = usize::try_from(self.count.saturating_sub(since)) else { return false };
-        n <= self.tail.len() && self.tail.iter().rev().take(n).all(|&byte| byte == b'')
+        n <= self.tail.len() && self.tail.iter().rev().take(n).all(|&byte| byte == b'\r')
     }
 
     /// The last line of what was shown since the count was `since` (at most the bytes kept),
