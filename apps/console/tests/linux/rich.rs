@@ -377,7 +377,10 @@ fn scenario_j(d: &mut Driver) {
         switch.as_ref().map(|n| n.name.clone()).unwrap_or_default(),
     );
     if let (Some(switch), Some(cat)) = (switch, cat) {
-        let plain = d.output_of(None, &cat.cell).unwrap_or_default();
+        let plain = wait_for(10, || {
+            d.output_of(None, &cat.cell).filter(|text| text.contains("parse,12.4"))
+        })
+        .unwrap_or_default();
         d.click(&switch);
         let rendered =
             wait_for(10, || d.by_id(&format!("console.cell.{}.rendered.grid", cat.cell)));
