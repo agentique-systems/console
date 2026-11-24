@@ -90,7 +90,7 @@ mod real {
 }
 
 /// Linux: the same scenarios through AT-SPI and XTEST (`tests/linux/workbench.rs`), with bash and
-/// PowerShell 7 for PowerShell and Git Bash. Scenario B has no Linux driver yet.
+/// PowerShell 7 for PowerShell and Git Bash. Scenario B is `tests/linux/iterate.rs`.
 #[cfg(target_os = "linux")]
 mod real {
     use super::linux;
@@ -98,7 +98,7 @@ mod real {
 
     pub(super) fn run(scenario: &str, results: &str) {
         if scenario == "B" {
-            eprintln!("SKIP: Scenario B has no Linux driver");
+            linux::run(results, linux::iterate::run, |_| None);
             return;
         }
         let flood_mb = flood_mb();
