@@ -43,17 +43,20 @@ Options:
 
 ## Decision
 
-1. **Option 2.** The daemon runs on a multi-thread Tokio runtime with
-   `min(available parallelism, 4)` worker threads, at least 2 (`lib.rs`, `runtime_workers`)
-   *(tunable)*. The accept loop runs on the main thread (`block_on`); connections, host tasks,
+1. **Option 2.** The daemon runs on a multi-thread Tokio runtime with two worker threads
+   (`lib.rs`, `RUNTIME_WORKERS`) *(tunable)*. The accept loop runs on the main thread (`block_on`); connections, host tasks,
    the executor, and the short tasks they spawn run on the workers. Work that blocks (store
    writes, `fsync`, profile detection, host start) stays off them as before (spec §6.4): the
    store thread, its flush thread, and `spawn_blocking`.
-2. **The hub stays one owner behind its mutex**, held only for synchronous work: never across
+2. **A host task handles its host's messages back to back**, without the yield after each
+   message that the one thread needed (M3-07): a client's request runs on the other worker, and
+   the runtime's cooperative budget makes the task yield after a batch, so hosts are served in
+   turn (spec §6.5: "round-robin per batch").
+3. **The hub stays one owner behind its mutex**, held only for synchronous work: never across
    an `.await` or I/O (spec §6.4). What a host message needs before the lock (its frame read,
    its protobuf decoded, its events converted and checked) happens in the host task, outside
    it. Planning stays inside: it is what orders the daemon's state.
-3. **Every ordering guarantee is kept by structure, not by the thread:**
+4. **Every ordering guarantee is kept by structure, not by the thread:**
    - *Per kernel session, in order* (output lines, items, run boundaries; spec §7.4, §10.2):
      one host task serves one host connection and hands its messages to the hub one at a time,
      in the order they arrived; it plans the next only after the previous one is planned.
@@ -69,13 +72,13 @@ Options:
    - *Per client, in order*: stream frames are queued under the hub's lock; a client's outlet
      serializes every queueing (replies built off the hub included) under its own lock
      (`outlet.rs`). Unchanged.
-4. **No section relies on running alone between two locks.** Code that locks the hub twice
+5. **No section relies on running alone between two locks.** Code that locks the hub twice
    without an `.await` between could rely on nothing running in between on one thread; each
    such pair in the daemon reads a value that only the same task changes (a host's stored
    sequence), one whose later changes reach the task as requests (the clipboard verdict), or
    checks again under the second lock (the first run). An `.await` already let other tasks run
    in between on one thread, so nothing else changes.
-5. **Idle cost (M-09).** Idle workers park on the runtime's driver or a condition variable with
+6. **Idle cost (M-09).** Idle workers park on the runtime's driver or a condition variable with
    no timeout; the daemon's only idle timer stays the idle exit's (`server.rs`). Each worker
    is a thread with its stack, a few hundred KiB resident.
 

@@ -345,6 +345,9 @@ async fn serve(
         tokio::select! {
             message = conn.next() => match message {
                 Ok(Some(FromHost::Event { seq, event, credit })) => {
+                    // Back to back: a client's request runs on the other worker meanwhile, and
+                    // the runtime's budget makes this task yield after a batch of messages, so
+                    // every host is served in turn (spec §6.5, ADR-118).
                     let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
                     lock(hub).host_event(kernel, seq, event, credit, permit);
                 }

@@ -18,13 +18,6 @@ fn the_command_line_is_well_formed() {
     Cli::command().debug_assert();
 }
 
-/// ADR-118: at least two workers, so that one session's decoding never holds up a client, and
-/// at most the cap.
-#[test]
-fn the_runtime_has_two_to_four_workers() {
-    assert!((2..=RUNTIME_WORKERS_MAX).contains(&runtime_workers()), "{}", runtime_workers());
-}
-
 #[test]
 fn defaults_match_the_spec() {
     let cli = Cli::try_parse_from(["consoled"]).unwrap();

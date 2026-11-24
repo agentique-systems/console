@@ -14,7 +14,7 @@
 //!
 //! # Threads (spec §6.4, ADR-118)
 //!
-//! A multi-thread Tokio runtime of [`runtime_workers`] worker threads: the accept loop runs on
+//! A multi-thread Tokio runtime of [`RUNTIME_WORKERS`] worker threads: the accept loop runs on
 //! the main thread, and on the workers two tasks per connection (reader, writer), one task per
 //! session host connection, and the [`executor`]. The [`hub`] is one owner behind a mutex that
 //! is never held across an `.await` or across I/O, and only for synchronous planning and
@@ -404,19 +404,10 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// The most worker threads the daemon's runtime has *(tunable)*: host messages are decoded on
-/// them in parallel, and the hub's lock is the serial part beyond (ADR-118).
-pub const RUNTIME_WORKERS_MAX: usize = 2;
-
-/// The worker threads of the daemon's runtime: the machine's parallelism up to
-/// [`RUNTIME_WORKERS_MAX`], and at least two, so that one session's decoding never holds up a
-/// client's request (ADR-118).
-#[must_use]
-pub fn runtime_workers() -> usize {
-    std::thread::available_parallelism()
-        .map_or(2, std::num::NonZeroUsize::get)
-        .clamp(2, RUNTIME_WORKERS_MAX)
-}
+/// The worker threads of the daemon's runtime *(tunable)*: two, so that one session's host
+/// messages are decoded beside the clients' requests instead of before them; more measured slower
+/// on Windows, where every hand-off between threads costs (ADR-118).
+pub const RUNTIME_WORKERS: usize = 2;
 
 /// The directory of the daemon's store under its data directory (spec §10.1).
 #[must_use]
@@ -503,7 +494,7 @@ fn serve_channel(
 
     // Idle workers park without a timeout: the idle exit stays the one timer (spec §1.5 M-09).
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(runtime_workers())
+        .worker_threads(RUNTIME_WORKERS)
         .thread_name("consoled-worker")
         .enable_all()
         .build()
