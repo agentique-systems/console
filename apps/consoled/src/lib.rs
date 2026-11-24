@@ -406,7 +406,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The most worker threads the daemon's runtime has *(tunable)*: host messages are decoded on
 /// them in parallel, and the hub's lock is the serial part beyond (ADR-118).
-pub const RUNTIME_WORKERS_MAX: usize = 4;
+pub const RUNTIME_WORKERS_MAX: usize = 2;
 
 /// The worker threads of the daemon's runtime: the machine's parallelism up to
 /// [`RUNTIME_WORKERS_MAX`], and at least two, so that one session's decoding never holds up a
@@ -502,7 +502,9 @@ fn serve_channel(
     };
 
     // Idle workers park without a timeout: the idle exit stays the one timer (spec §1.5 M-09).
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(runtime_workers())
+        .thread_name("consoled-worker")
         .enable_all()
         .build()
         .context("cannot start the async runtime")?;
