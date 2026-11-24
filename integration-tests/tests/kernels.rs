@@ -507,8 +507,9 @@ fn concurrent_floods() -> anyhow::Result<()> {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         for (follower, &run) in followers.iter_mut().zip(&runs) {
-            follower.until("the lines before the gate", 3 * STEP, |f| {
-                f.run(run).is_some_and(|r| r.output.lines >= BEFORE)
+            // The last rows stay on the live screen until more output pushes them out.
+            follower.until("lines before the gate", 3 * STEP, |f| {
+                f.run(run).is_some_and(|r| r.output.lines > 0)
             })?;
         }
         // The store makes them durable within its flush interval, so the kill finds some of
