@@ -35,7 +35,7 @@ Counts are named checks of the run's `results.json`; "ok" means 0 failed checks.
 | **Spike S** | Not re-measured; see "Spike S" below (M3-17, M3-19) | same |
 | **P0 parity** | — (M2 evidence, re-gated by the Windows gates) | A, C–H, L, M, O, R, W in the window and headless: see `m3-linux-p0.md` (window 20261124-130352-cf0a: notebook A C D E F G O R 49/49, workbench S C R M C2 L P K 95/95, W 43/43, J 18/18 with its one earlier miss fixed; H in the window: M3-17/M3-19 runs, below) |
 | **Extra: x86_64** | — | `linux-x64` image `ami-0130771492cb97499`: A in the window (20261124-132708-e8c4 @96bbea22: A 6/6, C D E F G O R pass except one check, see Shortfalls), H headless and M-08 (20261124-133521-5f1f: the flood test passes, **median 73.6 MB/s**, live cell p95 during the flood 1.46 ms against 2.03 ms idle) |
-| **Gates** | GATES_WIN | GATES_LIN; A on X11 20261124-130352-cf0a; A on sway 20261124-132128-5952 (6/6) |
+| **Gates** | `xtask ci` 20261124-164442-7720 (3039/3039) and `--gpui xtask ci --gui` 20261124-170647-e3d0 (692/692) at f8e577ea; desktop A smoke 31/31 (e1cf). Two earlier gate attempts at f8e577ea (154729-5f3b, and a first GUI gate) were lost to spot interruptions and rerun unchanged | `xtask ci` 20261124-153300-0ece (2851/2851) and `--gpui xtask ci --gui` 20261124-154031-1395 (698/698) at f8e577ea (fmt, hygiene, clippy, checks, deny ok); A on X11 20261124-130352-cf0a; A on sway 20261124-132128-5952 (6/6) |
 
 Windows desktop A smoke: 31/31 checks (e1cf). Scenario G on Windows is in `crates/console-ui/examples/m1_scenarios` (M1), unchanged.
 
@@ -65,7 +65,14 @@ here. H in the window passes on the Windows desktop and on the Windows GPU build
 
 ## Trial builds
 
-Trials 5–8 are listed in `STATUS.md`. This one: TRIAL
+Trials 5–8 are listed in `STATUS.md`. This one: `%LOCALAPPDATA%\console-dev\try\20261124-162146-665a\` (the exit commit f8e577ea, a release build on its own builder, 9 files verified against the list SSM reported; includes the WSL2 agent and the Linux `console` in `wsl-agent\x86_64\`). Steps:
+
+1. Start `& "$env:LOCALAPPDATA\console-dev\try\20261124-162146-665a\console.exe" --channel try-20261124-162146-665a --data-dir "$env:LOCALAPPDATA\console-dev\try\20261124-162146-665a\data"` (its `README.txt` says how to stop it).
+2. **Iterate (B):** in the PowerShell notebook run a failing command, Ctrl+Up, F2, edit, Enter: the same cell shows run 2 and "1 earlier run"; Ctrl+Shift+H lists the runs; Alt+Shift+C compares them. Alt+Shift+B adds a note.
+3. **Runbook (I):** `console runbook open deploy.md` (a file with three `pwsh` blocks), Alt+Shift+R lists the commands, Enter runs them and stops at the first failure.
+4. **Rich result (J):** `console show results.csv` gives a table (click a header to sort, Ctrl+C copies TSV); `console show chart.png` an image.
+5. **Two windows (K):** Ctrl+Shift+P, "New window"; type in each; the terminal size follows the last window that typed.
+6. **WSL2 (P, Q)** on a PC with WSL: Ctrl+Shift+N, "Ubuntu (WSL)"; `console show t.csv` inside it; drag a file onto each notebook; `wsl --shutdown` in PowerShell shows "Session ended - WSL stopped", then Restart kernel. For Full level in WSL the trial carries the agent; otherwise a labelled fallback runs.
 
 ## Evidence not run again
 
