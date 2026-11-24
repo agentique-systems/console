@@ -698,6 +698,66 @@ emulator throughput (`vt.throughput.*`, informational) 5–9 % below. Linux's ga
 are within 6 % of their 6219e46f baselines; of the informational ones `M-05.pwsh` is 23 %
 slower (its spread 20.6 %) and `M-04.ipc.ping.blocking` 11 %.
 
+### M3-19: the daemon on worker threads; M-05 end to end; fish's run end
+
+**Windows M-05 end to end: the cause of the tail.** Not a commit between M3-07's and M3-17's
+baselines: the first Windows baselines (47583d87, 2026-11-20) already had repeats with p95
+18.0 ms and single samples of 21.5 ms; a bisect would have compared noise. A diagnostic
+scenario (PowerShell 7, 60 timed submits per block, each split into submit → reply, which is
+the store's commit of the queued run, and reply → start) on the reference builder (run
+`20261124-010527-05fb`, c7i.2xlarge, exclusive, `bench`) put every slow submit in the commit;
+the start after it took 0.7–1.3 ms each time:
+
+| Store on | Pause after idle | p50 | p95 | max |
+|---|---|---:|---:|---:|
+| root volume (`%TEMP%`, as `xtask bench` ran it) | 250 ms | 5.37 / 5.22 ms | 87.0 / 17.6 ms | 137.8 / 35.7 ms |
+| root volume | 600 ms | 9.93 / 9.85 ms | 24.3 / 11.0 ms | 6,626 / 31.6 ms |
+| scratch volume | 250 ms | 4.37 / 4.31 ms | 16.5 / 7.1 ms | 19.7 / 37.5 ms |
+| scratch volume | 600 ms | 5.68 / 5.42 ms | 7.6 / 7.3 ms | 8.0 / 8.3 ms |
+
+(two blocks each, in the order 250, 600, 250, 600.) Two causes:
+
+1. **The volume.** A new builder's root volume is restored lazily from its image; a store's
+   commits that meet blocks not restored yet took up to 140 ms (and once 6.6 s), as M2-14 found
+   for the flood's chunk files. On a scratch volume the same code has no such tail. The
+   end-to-end scenario now keeps its stores on the scratch volume when the run has one
+   (`CONSOLE_SCRATCH_DIR`, as the flood and Spike S do), and `xtask bench` asks for one
+   (`--scratch-volume 5`; takes effect when the shared `xtask` is rebuilt from main).
+2. **The store's upkeep.** The store thread checkpointed its write-ahead log and indexed output
+   250 ms (`INDEX_PAUSE`) after the last output. A command submitted then (the scenario waits
+   250 ms after the kernel is idle) waited for the checkpoint in progress, which flushes the
+   database file. Moving the checkpoint to 2 s after the last job (run
+   `20261124-012700-f353`) made it worse: SQLite's own checkpoint at 256 frames then ran inside
+   every ninth submit's commit (p95 17.9–21.1 ms). The checkpoint now comes 50 ms after the
+   output (`CHECKPOINT_PAUSE`), while the command's output settles and before anyone submits
+   the next; indexing still waits 250 ms (its steps flush nothing). During a flood output never
+   pauses 50 ms, so the flood still checkpoints only inside SQLite's commits.
+
+**After the fix** (run `20261124-015049-de95` at a920d189: reference builder, scratch volume,
+`bench`; the same scenario: 250 ms pause p50/p95/max 4.40/4.78/4.92 and 4.32/4.60/4.79 ms;
+600 ms 5.63/7.32/7.41 and 5.64/7.55/8.56 ms):
+
+| Metric | p95 of the three repeats | Selected p95 | p50 |
+|---|---|---:|---:|
+| `M-05.e2e.pwsh` | 4.89, 4.57, 4.57 ms | **4.57 ms** | 4.31 ms |
+| `M-05.e2e.winps` | 8.82, 4.88, 4.99 ms | **4.99 ms** | 4.70 ms |
+| `M-05.e2e.gitbash` | 4.58, 4.84, 5.02 ms | **4.84 ms** | 4.63 ms |
+
+All within 15 ms (before: 15.7, 12.1, 22.6 ms).
+
+**fish: the run's end.** A fish run ended 1.013 s after its submit through the daemon (M3-05),
+15 ms at the host with a daemon that acknowledged at once. The cause is in the session host's
+engine: a read that holds a run's last line and the prompt after it stops at the line's message
+(the engine takes no more of the read while a message waits to be sent), and the prompt's input
+marker, which ends the run, was taken only when something next woke the host: the daemon's
+acknowledgement and credit, which `consoled` returns with its next flush (`FLUSH_INTERVAL`,
+1 s). With a test daemon that holds both, the run ended after 2.02 s (the prompt's draw limit).
+`Engine::next_deadline` now asks for a tick at once while output waits that may be taken: 11–25
+ms at the host with acknowledgements held (`console-host::prompt`
+`a_fish_run_ends_promptly_with_fish_s_own_prompt`), and through the daemon median 15.6 ms (debug
+build, Linux builder, `m05_e2e_fish`, run `20261124-005835-afa5`; the diagnosis with the
+acknowledgements held, before the fix: run `20261124-003702-6722`).
+
 ## Noise and gating
 
 Three runs of the unchanged build on fresh reference instances. Spread = (max - min) / median of
