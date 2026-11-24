@@ -2,7 +2,8 @@
 
 Status: Proposed 2026-11-24 (M3-19); the threads per platform decided by the lead (M3-19).
 Spec: §1.5 M-04, M-08, M-09; §6.4, §6.5, §7.4, §10.2, §10.3; Scenario H
-Code: `apps/consoled/src/lib.rs` (the runtime), `apps/consoled/src/hosts/supervisor.rs` (a host
+Code: `apps/consoled/src/lib.rs` (the runtime), `crates/console-platform/src/ipc/mod.rs`
+(`SERVER_THREADS`), `apps/consoled/src/hosts/supervisor.rs` (a host
 task), `apps/consoled/src/hosts/connection.rs` (`HostConnection::next`), `apps/consoled/src/hub.rs`
 (the lock), `apps/consoled/src/executor.rs`, `apps/consoled/src/storage.rs`
 Related: ADR-112 (write order), ADR-114 (credit on write, acknowledgements after durability)
@@ -43,8 +44,8 @@ Options:
 
 ## Decision
 
-1. **Option 2 on Windows; one thread elsewhere** (`lib.rs`, `RUNTIME_WORKERS`) *(tunable,
-   per platform)*. On Windows the daemon runs on a multi-thread Tokio runtime with two worker
+1. **Option 2 on Windows; one thread elsewhere** (`console-platform` `ipc::SERVER_THREADS`,
+   which `lib.rs` `RUNTIME_WORKERS` takes) *(tunable, per platform)*. On Windows the daemon runs on a multi-thread Tokio runtime with two worker
    threads: the accept loop runs on the main thread (`block_on`); connections, host tasks, the
    executor, and the short tasks they spawn run on the workers. On Linux and the other
    platforms it keeps one thread (a current-thread runtime, as before): there a second worker

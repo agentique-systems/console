@@ -406,18 +406,10 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// The threads of the daemon's runtime *(tunable, per platform; ADR-118)*. Windows: two
-/// workers, so that one session's host messages are decoded beside the clients' requests instead
-/// of before them (the live cell's flood p95 1.3-1.8 times idle, M-08 57.7 MB/s; more workers
-/// measured slower, every hand-off between threads costs there).
-#[cfg(windows)]
-pub const RUNTIME_WORKERS: usize = 2;
-
-/// The threads of the daemon's runtime *(tunable, per platform; ADR-118)*. Linux and the
-/// others: one, everything on it (a current-thread runtime). Two workers cost Linux M-08 5-10 %
-/// (median 49.8 against 54.9 MB/s) and left the live cell at 3.9-4.5 times idle.
-#[cfg(not(windows))]
-pub const RUNTIME_WORKERS: usize = 1;
+/// The threads of the daemon's runtime, per platform (ADR-118,
+/// [`console_platform::ipc::SERVER_THREADS`]): two workers on Windows, one thread (a
+/// current-thread runtime) elsewhere.
+pub const RUNTIME_WORKERS: usize = console_platform::ipc::SERVER_THREADS;
 
 /// The directory of the daemon's store under its data directory (spec §10.1).
 #[must_use]
