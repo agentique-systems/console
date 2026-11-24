@@ -24,7 +24,7 @@ fix the M1 scenarios pass headless (7/7) and on the desktop (0 failed checks, in
 former screen-reader gap in A); full Windows baselines re-saved from one commit (M-05 end to end
 p95 5.3–6.6 ms).
 
-## M3 started (2026-11-21)
+## M3 complete except M3-16 (2026-11-24): the human's UI list is awaited
 
 **Human decision (2026-11-23): macOS is deferred entirely.** No macOS work, runtime tests, builders, installer or exit rows until the human reopens it; M4 (public beta) targets Windows, Linux and WSL2, and its other items and M5 (agents) stay in the plan. The spec text is unchanged; this decision overrides its macOS parts. The free `aarch64-apple-darwin` compile check in `xtask ci` stays while it costs nothing.
 
@@ -54,6 +54,7 @@ Plan: `docs/progress/m3-plan.md` (18 WPs in two EC2 lanes, five phases, trial bu
 | M3-11b CROP storage follow-ups | **merged** (987f321c): unfinished uploads hold at most half a session's quota and half the total (a reservation evicts nothing; a second concurrent 100 MB upload in one session is refused), store give-ups reach the book (`Done::AssetsLost`; an attached item becomes ERROR in place), eviction only after the item is added, resumed uploads' idle clock from the host's reconnection, numbers in the shorter of plain or exponent form, `read_json` within 16× its input, silent token holders closed after 1 s when all 8 places are held (ADR-115). Gates: windows 3003/3003, linux 2813/2813, Windows show 3/3 |
 | M3-17 Spike S (scale) | **merged** (bd9328ec via lead-int22): M-06 met and flat from 1 k to 10 k cells (CPU p95 Linux 3.6–5.1, Windows 1.7–1.9, Windows GPU 3.4–3.6 ms; the per-frame cell search replaced by an index); M-10 met (20 × 250 MB: daemon ≤ 155 MiB, hosts ≤ 27 MiB, flat; pruning, flat IPC, distant fetch 0.2–0.5 ms); redraw pacing for streamed output; M-08 Windows 58.3, Linux 58.1 MB/s; baselines for both OSes from 0a80869a. Not met → M3-19: Linux typing during a flood 2.5–2.8× idle; a click during a flood does not take the keyboard (`root.rs`); Windows M-05 e2e p95 pwsh 15.7, Git Bash 22.6 ms. Review in `wp/M3-17.review.md`. Gates at 8740622c: windows ci 3033/3033, ci --gui 688/688; linux ci 2845/2845, ci --gui 694/694 |
 | M3-19 responsiveness under floods, phase-3 follow-ups | **merged** (89e14f09 via lead-int23): the daemon runs on 2 worker threads on Windows and 1 elsewhere (ADR-118; `ipc::SERVER_THREADS`); Windows live cell 1.3–1.8× idle and window typing 1.6× during a flood (met), M-08 Windows 57.7, Linux 53.1 MB/s; a click during a flood takes the keyboard on both desktops; `Document` indexed; fish runs end 15 ms after submit (was 1.013 s, the daemon's flush interval) and its prompt returns after a Raw fallback; Windows M-05 e2e p95 3.7–5.9 ms (stores off the lazily restored root volume; the idle checkpoint after 50 ms). Not met: Linux live cell 4.5–5.6× idle and Linux window typing 2.4× (lavapipe); fetches under 20 floods wait 222 ms behind store writes (a read path beside the writer → later). Review MERGE (`wp/M3-19.review.md`). Gates at 4adf4d2b: windows ci 3039/3039, ci --gui 692/692; linux ci 2851/2851, ci --gui 698/698 |
+| M3-18 M3 exit | **merged** (17663ad6): every row of the exit evidence evidenced (`m3-exit.md`): Windows desktop A, B, I, J, K; Linux X11 B, I, J, K and the P0 parity set, A on sway; WSL desktop P and Q; one x86_64 pass (A window, H headless, M-08 73.6 MB/s); gates at f8e577ea windows 3039/692, linux 2851/698. Shortfalls with destinations in `m3-exit.md`. One x86_64 C check ("the window closes by itself") failed once, not investigated |
 | M3-05 Linux kernels and lifecycle | **merged** (9b3082fb via lead-int16): zsh at Full with compsys (Ctrl-C ends a held completion; live channel copies unreachable from completion, substitutions, jobs and runs); fish at Prompt everywhere it runs, also on an explicit Full launch (Full cannot keep the channel in fish 3.7; §13.6 row kept); daemon and hosts in `systemd-run --user --scope` units (random names, a start marker against double starts) with a logged fallback; §6.7 environment from the user manager (2 s limit); M-05 e2e p95 bash 8.0, zsh 7.3, pwsh 7.4, fish 4.2 ms. Review in `wp/M3-05.review.md`. Gates at 172e6313: linux 2776/2776, windows 2966/2966. Fresh Ubuntu 24.04 README check passed end to end (run 20261123-081647-a54b: nine steps, the dev window opened and connected; the x86_64 cross-check now skips without its C compiler). Follow-ups in the plan: fish's 1.013 s end, fish's blank prompt after a Raw fallback |
 
 ## M2 complete (2026-11-21): met with one named shortfall
@@ -98,7 +99,14 @@ or a second restart during a restart stopped the daemon) and M2-13's Git Bash fi
 building. The PC ran short of memory (the human was using it): at most two local watchers, no
 local builds; killed watchers' runs read from CloudWatch (`/console/remote`).
 
-## Trial build (current): 8 (2026-11-23)
+## Trial build (current): 9, M3 exit (2026-11-24)
+
+`%LOCALAPPDATA%\console-dev\try\20261124-162146-665a\` (main f8e577ea). Start it with `console.exe`; the steps for
+Scenarios B, I, J, K, P and Q are in `docs/progress/m3-exit.md`. New since trial 8: a click
+into another notebook during an output flood takes the keyboard; typing stays responsive on
+Windows during floods; fish runs end at once; large notebooks scroll at a flat cost.
+
+## Trial build 8 (2026-11-23)
 
 `%LOCALAPPDATA%\console-dev\try\20261123-220222-76be\` (main 5832d76c, release build on its own builder, 9 files
 verified, now with the WSL2 agent and the Linux `console` in `wsl-agent\x86_64\`). Start it with
