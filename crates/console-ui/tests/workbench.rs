@@ -20,7 +20,7 @@ use console_domain::clipboard::{ClipboardRequest, ClipboardWrite};
 use console_domain::document::{Document, NewCell, SystemNotice};
 use console_domain::env::ExecEnv;
 use console_domain::ids::{
-    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId,
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
 use console_domain::kernel::{
     KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, Profile, TerminalSize,
@@ -700,6 +700,61 @@ fn the_focused_pane_is_resized_by_keyboard(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("alt-shift-left alt-shift-left");
     settle(&mut cx, &daemon);
     assert!((first_weight(&daemon, view) - 0.45).abs() < 1e-3);
+}
+
+fn render_count(window: WindowHandle<RootView>, cx: &VisualTestContext) -> u64 {
+    window.read_with(cx, |root, _| root.render_count()).expect("the window is open")
+}
+
+/// Spec §3.1: a click gives a notebook the keyboard. The window's workbench learns of it from
+/// the pane's focus-in listener, after the next frame; when the window syncs its panes before
+/// that (a daemon message about the workbench or a kernel, here a key that resizes), the
+/// keyboard stays where the user put it, and that pane becomes the focused one.
+#[gpui::test]
+fn the_pane_that_took_the_keyboard_keeps_it_when_the_window_syncs_before_a_frame(
+    cx: &mut TestAppContext,
+) {
+    let (daemon, window, mut cx, view) = two_panes(cx);
+    let panes = shown(window, &cx).panes;
+    assert!(editor_focused(window, &mut cx, panes[0]));
+    let second = pane_entity(window, &cx, panes[1]);
+    // As a click does: the focus moves at once; in the same turn, before any frame, the window
+    // syncs its panes.
+    cx.update(|window, cx| {
+        let editor = second.read(cx).editor().focus_handle(cx);
+        window.focus(&editor, cx);
+        window.dispatch_action(Box::new(console_ui::workbench::ResizePaneRight), cx);
+    });
+    settle(&mut cx, &daemon);
+    assert!(editor_focused(window, &mut cx, panes[1]), "the keyboard stays in the clicked pane");
+    let focused = window.read_with(&cx, |root, _| root.workbench().focused_pane(view)).unwrap();
+    assert_eq!(focused, Some(panes[1]), "and its pane is the focused one");
+    // A key that moves the keyboard still moves it: the workbench names the pane then.
+    cx.simulate_keystrokes("alt-left");
+    settle(&mut cx, &daemon);
+    assert!(editor_focused(window, &mut cx, panes[0]));
+}
+
+/// Spec §1.5 M-08, §3.1: what the daemon says about panes only (here live screens that ended,
+/// which no pane watches, as for a flood shown elsewhere) neither redraws the window's root nor
+/// looks at the focus; what concerns the root (a kernel session's change) still redraws it.
+#[gpui::test]
+fn messages_for_panes_only_leave_the_root_alone(cx: &mut TestAppContext) {
+    let (daemon, window, mut cx, _view) = two_panes(cx);
+    let panes = shown(window, &cx).panes;
+    let frames = render_count(window, &cx);
+    let events = daemon.lock().events.clone().expect("the window is connected");
+    for _ in 0..20 {
+        events.try_send(Ok(DaemonEvent::ScreenEnded(RunId::new()))).unwrap();
+    }
+    settle(&mut cx, &daemon);
+    assert_eq!(render_count(window, &cx), frames, "no frame for messages no root state follows");
+    assert!(editor_focused(window, &mut cx, panes[0]));
+
+    let kernel = daemon.lock().kernels.values().next().cloned().expect("a kernel session");
+    events.try_send(Ok(DaemonEvent::Kernel(kernel))).unwrap();
+    settle(&mut cx, &daemon);
+    assert!(render_count(window, &cx) > frames, "a kernel session's change is drawn");
 }
 
 /// Narrow panes side by side: every header button, the menu among them, stays inside its

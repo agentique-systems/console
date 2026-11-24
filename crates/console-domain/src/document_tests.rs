@@ -125,6 +125,53 @@ fn cells_insert_and_move_anywhere_without_touching_runs() {
     assert_eq!(d.move_cell(a, Some(stranger)), Err(DocumentError::CellNotFound(stranger)));
 }
 
+/// A long document finds each cell through its index after cells are inserted, moved and
+/// deleted anywhere, and its runs' checks (one running run, numbers in order, a cell's list of
+/// runs) hold without a pass over them (spec §3.6, §19.2 Spike S).
+#[test]
+fn a_long_document_keeps_its_index_through_every_kind_of_change() {
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let mut runs = Vec::new();
+    for n in 1..=2_000 {
+        let (cell, run) = started(&mut d, kernel, n);
+        d.finish_run(run, RunStatus::Succeeded, Timestamp(10 * n + 5), cwd(), false).unwrap();
+        runs.push((cell, run));
+    }
+    let (first, _) = runs[0];
+    let (last, _) = runs[1_999];
+    let middle = CellId::new();
+    d.insert_cell(middle, Some(runs[999].0), NewCell::Markdown("halfway".into())).unwrap();
+    d.move_cell(last, None).unwrap();
+    d.delete_cell(first, d.cell(first).unwrap().revision).unwrap();
+    assert!(d.index_is_current());
+    assert_eq!(d.cells()[0].id, last);
+    assert_eq!(d.cells()[1_000].id, middle);
+    for (at, cell) in d.cells().iter().enumerate() {
+        assert_eq!(d.position(cell.id), Some(at));
+    }
+    assert!(d.cell(first).is_none() && d.run(runs[0].1).is_none());
+    // Execution numbers go on above the last; a second running run is refused.
+    let (_, running) = started(&mut d, kernel, 2_001);
+    let (cell, queued) = (CellId::new(), RunId::new());
+    d.append_command(cell, queued, kernel, "pwd".into(), RunOrigin::User).unwrap();
+    assert_eq!(
+        d.start_run(queued, 2_002, Timestamp(30_000), cwd(), true, 0),
+        Err(DocumentError::ExecutionOrder(queued))
+    );
+    d.finish_run(running, RunStatus::Succeeded, Timestamp(30_001), cwd(), false).unwrap();
+    assert_eq!(
+        d.start_run(queued, 1_500, Timestamp(30_002), cwd(), true, 0),
+        Err(DocumentError::ExecutionOrder(queued)),
+        "a number below one the session used"
+    );
+    d.start_run(queued, 2_002, Timestamp(30_002), cwd(), true, 0).unwrap();
+    assert!(d.index_is_current());
+    let replica = Document::from_snapshot(d.snapshot()).unwrap();
+    assert!(replica.index_is_current());
+    assert_eq!(replica, d);
+}
+
 #[test]
 fn output_and_system_cells_are_not_editable_and_markdown_does_not_run() {
     let mut d = doc();
@@ -674,6 +721,8 @@ proptest! {
             for run in model.doc.runs().filter(|r| r.status == RunStatus::Running) {
                 prop_assert!(running.insert(run.kernel_session));
             }
+            // The index follows every change, refused ones included.
+            prop_assert!(model.doc.index_is_current(), "the index is stale after {:?}", op);
         }
         // Sequence numbers are 1, 2, 3, … without gaps.
         let seqs: Vec<u64> = model.deltas.iter().map(|d| d.seq).collect();
@@ -686,6 +735,7 @@ proptest! {
             for delta in model.deltas.iter().filter(|d| d.seq > k) {
                 replica.apply(delta).unwrap();
             }
+            prop_assert!(replica.index_is_current());
             prop_assert_eq!(&replica, &model.doc);
         }
         prop_assert_eq!(Document::from_snapshot(model.doc.snapshot()).unwrap(), model.doc.clone());

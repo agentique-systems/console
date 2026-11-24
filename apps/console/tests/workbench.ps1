@@ -118,16 +118,6 @@ function Check([string] $scenario, [string] $what, [bool] $ok, [string] $detail 
   [Console]::Out.WriteLine("CHECK`t$scenario`t$mark`t$what`t$flat")
 }
 
-# A requirement that a later package makes a check: reported with the evidence (KNOWN when it is
-# not met, or not run), not counted as a failure.
-function Known([string] $scenario, [string] $what, [bool] $ok, [string] $detail = '') {
-  $flat = ($detail -replace "[`r`n`t]+", ' ')
-  if ($flat.Length -gt 400) { $flat = $flat.Substring(0, 400) + '…' }
-  [void]$script:checks.Add([pscustomobject]@{ scenario = $scenario; what = $what; ok = $true; known = (-not $ok); detail = $flat })
-  $mark = if ($ok) { 'ok' } else { 'KNOWN' }
-  [Console]::Out.WriteLine("CHECK`t$scenario`t$mark`t$what`t$flat")
-}
-
 function WaitFor([scriptblock] $condition, [int] $seconds) {
   $deadline = (Get-Date).AddSeconds($seconds)
   while ((Get-Date) -lt $deadline) {
@@ -942,32 +932,37 @@ public static class Probe {
   Check 'H' "the flood ($FloodMb MB, $lineCount lines) runs in a cell" ($null -ne $running)
   $peakDaemon = $baselineDaemon; $peakGui = $baselineGui
   # A click on the other notebook's prompt while the flood's pane has the keyboard, then one
-  # key: first thing, so that the flood (tens of seconds) is sure to be running. Reported as
-  # KNOWN either way until package M3-19 makes it a check; "not run" when it could not be tried.
+  # key: first thing, so that the flood (tens of seconds) is sure to be running. A check: "not
+  # run" when it could not be tried is a failure too.
   $clickWhat = 'a click on the other notebook during the flood gives it the keyboard'
   $typeScreen = LiveOf $typePane
   $stillRunning = HeaderIn $floodPane "python flood.py $FloodMb"
+  $clickedOk = $false
   if (-not $probe) {
-    Known 'H' $clickWhat $false 'not run: the screen probe found no glyph'
+    Check 'H' $clickWhat $false 'not run: the screen probe found no glyph'
   } elseif (-not $typeScreen) {
-    Known 'H' $clickWhat $false "not run: the Python prompt's live screen was not found"
+    Check 'H' $clickWhat $false "not run: the Python prompt's live screen was not found"
   } elseif (-not ($stillRunning -and $stillRunning.Label -match '(^|, )running(,|$)')) {
-    Known 'H' $clickWhat $false 'not run: the flood had ended before the click'
+    Check 'H' $clickWhat $false 'not run: the flood had ended before the click'
   } else {
     ClickCenter $typeScreen
     $clicked = ProbeSamples $probe 1
-    if ($clicked.ms.Count -gt 0) {
-      Known 'H' $clickWhat $true "the key's glyph showed in $([Math]::Round($clicked.ms[0], 1)) ms"
+    $clickedOk = $clicked.ms.Count -gt 0
+    if ($clickedOk) {
+      Check 'H' $clickWhat $true "the key's glyph showed in $([Math]::Round($clicked.ms[0], 1)) ms"
     } else {
-      Known 'H' $clickWhat $false "the key's glyph did not show within 2 s; the window's root moves the focus back to the pane its workbench says is focused on every daemon message, before the frame that tells the workbench of the click (crates/console-ui/src/root.rs sync_focus)"
+      Check 'H' $clickWhat $false "the key's glyph did not show within 2 s: the keyboard stayed in the flooding notebook"
     }
   }
   # Then the screen probe alone (no UI Automation call while it samples), then the polling.
-  # The keyboard goes to the Python prompt by the keyboard, whatever the click did: Alt+Right,
-  # the pane to the right (spec §3.1); from the right-hand pane it stays there.
-  Front
-  Keys '%{RIGHT}'
-  Start-Sleep -Milliseconds 300
+  # The typing goes where the click put the keyboard; only when the click failed (a failed
+  # check) does the keyboard move by the keyboard (Alt+Right, spec §3.1), so that the typing
+  # is still measured.
+  if (-not $clickedOk) {
+    Front
+    Keys '%{RIGHT}'
+    Start-Sleep -Milliseconds 300
+  }
   $busyProbe = if ($probe) { ProbeSamples $probe 40 } else { $null }
   $probeSeconds = ((Get-Date) - $floodStart).TotalSeconds
   $during = @()

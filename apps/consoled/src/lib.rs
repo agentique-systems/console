@@ -12,13 +12,17 @@
 //! terminal output (spec §14.2): the session host does. What the serving layer builds on is
 //! described in [`seam`].
 //!
-//! # Threads (spec §6.4)
+//! # Threads (spec §6.4, ADR-118)
 //!
-//! One Tokio runtime thread (current-thread): the accept loop, two tasks per connection
-//! (reader, writer), one task per session host connection, the [`executor`], and the [`hub`]
-//! behind a mutex that is never held across an `.await` or across I/O. The store has a thread
-//! of its own ([`storage`]): everything that writes or reads the store, and every `fsync`, runs
-//! there.
+//! A multi-thread Tokio runtime of [`runtime_workers`] worker threads: the accept loop runs on
+//! the main thread, and on the workers two tasks per connection (reader, writer), one task per
+//! session host connection, and the [`executor`]. The [`hub`] is one owner behind a mutex that
+//! is never held across an `.await` or across I/O, and only for synchronous planning and
+//! queueing: a host task reads, decodes, and converts its host's messages on its worker
+//! outside the lock, so a keystroke or a client's fetch never waits for another session's
+//! decoding (spec §1.5 M-08). The order of each session's messages, of the store's commits, and
+//! of acknowledgements does not depend on the thread (ADR-118). The store has a thread of its
+//! own ([`storage`]): everything that writes or reads the store, and every `fsync`, runs there.
 //!
 //! The daemon's data lives in `<data>/store` (spec §10.1); session hosts register in the
 //! channel's registry directory and log to `<logs>/hosts/<kernel session>.log`. The
@@ -400,6 +404,20 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// The most worker threads the daemon's runtime has *(tunable)*: host messages are decoded on
+/// them in parallel, and the hub's lock is the serial part beyond (ADR-118).
+pub const RUNTIME_WORKERS_MAX: usize = 4;
+
+/// The worker threads of the daemon's runtime: the machine's parallelism up to
+/// [`RUNTIME_WORKERS_MAX`], and at least two, so that one session's decoding never holds up a
+/// client's request (ADR-118).
+#[must_use]
+pub fn runtime_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, RUNTIME_WORKERS_MAX)
+}
+
 /// The directory of the daemon's store under its data directory (spec §10.1).
 #[must_use]
 pub fn store_root(data: &Path) -> PathBuf {
@@ -483,8 +501,10 @@ fn serve_channel(
         log_dir: dirs.logs.join("hosts"),
     };
 
-    // One thread: an idle daemon has no worker threads that could wake (spec §1.5 M-09).
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    // Idle workers park without a timeout: the idle exit stays the one timer (spec §1.5 M-09).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(runtime_workers())
+        .thread_name("consoled-worker")
         .enable_all()
         .build()
         .context("cannot start the async runtime")?;
@@ -528,7 +548,7 @@ fn serve_channel(
         );
         if let Some(held) = &build {
             let (current, channel) = (held.build().clone(), channel.clone());
-            // Off the I/O thread: removing a directory can take a while.
+            // Off the runtime's workers: removing a directory can take a while.
             tokio::task::spawn_blocking(move || collect_older_builds(&current, &channel));
         }
         seam::resume_at_start(&hub, &registry, live).await;

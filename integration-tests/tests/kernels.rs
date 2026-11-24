@@ -22,7 +22,7 @@ use console_domain::run::RunStatus;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
     Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, raw_kernel, refused,
-    seed, start_kernel, stored_document, stored_lines, wait_kernel,
+    seed, start_kernel, store_root, stored_document, stored_lines, wait_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_integration_tests::script::ClientScript;
@@ -40,6 +40,7 @@ fn main() {
         ("the_first_gui_client_gets_a_default_workspace_and_kernel", first_run),
         ("a_restarted_daemon_reconnects_to_its_hosts_and_loses_no_line", daemon_restart),
         ("an_operation_repeated_to_the_next_daemon_gets_its_first_answer", durable_operation),
+        ("sessions_that_print_at_once_lose_and_reorder_no_line_across_a_kill", concurrent_floods),
     ];
     runner::main(scenarios)
 }
@@ -422,6 +423,92 @@ fn daemon_restart() -> anyhow::Result<()> {
                 .any(|c| matches!(c.kind, CellKind::System(SystemNotice::SessionEnded { .. }))),
             "the session was not lost"
         );
+        Ok(())
+    })
+}
+
+/// ADR-118, ADR-114, spec §7.4, §10.2, §10.4: four sessions print at once through the daemon's
+/// worker threads, and the daemon is killed while they print; the kernels print the rest while
+/// no daemon runs, and the next daemon reconnects to every host. Each session's lines are stored
+/// once each and in order: whatever thread runs it, one host task hands its host's messages
+/// over in order, and nothing is acknowledged (so dropped by its host) before it is durable.
+fn concurrent_floods() -> anyhow::Result<()> {
+    use console_domain::ids::{DocumentId, ViewId};
+    use console_domain::workspace::{LayoutNode, Pane, Surface, View};
+    use console_store::Store;
+
+    const SESSIONS: usize = 4;
+    const LINES: u64 = 100_000;
+    let dir = tempfile::tempdir()?;
+    let gate = dir.path().join("gate");
+    let gate_arg = gate.to_str().context("a UTF-8 temporary path")?.to_owned();
+    let launch = raw_kernel(&["print-gated", &LINES.to_string(), &gate_arg, "5"])?;
+    with_notebook("floods", launch, |harness, seeded| {
+        // Three more surfaces of the same profile, each in a view of its own.
+        let mut surfaces = vec![seeded.surface];
+        {
+            let mut store =
+                Store::open(&store_root(harness)).context("open the store to seed it")?;
+            let mut txn = store.begin()?;
+            for n in 1..SESSIONS {
+                let surface = Surface::new(
+                    SurfaceId::new(),
+                    format!("Flood {n}"),
+                    DocumentId::new(),
+                    seeded.profile,
+                )?;
+                let view = View::new(
+                    ViewId::new(),
+                    seeded.workspace,
+                    format!("Flood {n}"),
+                    Some(LayoutNode::single(Pane::new(surface.id))),
+                )?;
+                txn.insert_surface(&surface)?;
+                txn.insert_view(&view)?;
+                surfaces.push(surface.id);
+            }
+            txn.commit()?;
+        }
+        let client = harness.restart()?;
+        let infos = surfaces
+            .iter()
+            .map(|surface| start_kernel(&client, *surface))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut runs = Vec::new();
+        for info in &infos {
+            let running = wait_kernel(&client, info.id, "busy", |s| {
+                matches!(s, KernelState::Busy(_)) || s.is_final()
+            })?;
+            if host_refused(harness, &running, "sessions_that_print_at_once")? {
+                return harness.stop();
+            }
+            let KernelState::Busy(run) = running.state else {
+                anyhow::bail!("the kernel is {:?}", running.state);
+            };
+            runs.push(run);
+        }
+        drop(client);
+        harness.kill_daemon()?;
+        // The kernels print the rest and exit while no daemon runs.
+        std::fs::write(&gate, b"go")?;
+        let client = harness.restart()?;
+        for info in &infos {
+            let ended = wait_kernel(&client, info.id, "final", KernelState::is_final)?;
+            ensure!(ended.state == KernelState::Ended(KernelExit::Code(5)), "{:?}", ended.state);
+        }
+        drop(client);
+        harness.stop()?;
+
+        let expected: Vec<String> = (0..LINES).map(|n| format!("line {n}")).collect();
+        for run in runs {
+            let lines = printed(stored_lines(harness, OutputSource::Run(run))?);
+            let first_wrong = lines.iter().zip(&expected).position(|(got, want)| got != want);
+            ensure!(
+                lines == expected,
+                "run {run}: {} stored lines of {LINES}, the first out of place at {first_wrong:?}",
+                lines.len()
+            );
+        }
         Ok(())
     })
 }

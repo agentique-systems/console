@@ -28,8 +28,13 @@
 //! When [`Document::apply`] fails, the document may hold part of the delta: a replica discards
 //! itself and resubscribes. Daemon operations check everything first, so the deltas they build
 //! always apply.
+//!
+//! A document indexes its cells by ID and its runs by cell and by kernel session, in step with
+//! every change, so that neither a lookup nor a delta's checks pass over every cell or run: the
+//! daemon and every window apply a delta each time a line count grows, in documents of tens of
+//! thousands of cells (spec §19.2 Spike S).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::env::EnvPath;
 use crate::ids::{CellId, DocumentId, ItemId, KernelSessionId, RunId, SurfaceId};
@@ -409,6 +414,77 @@ pub struct Document {
     /// The sum of the items' [`OutputItem::budget_bytes`].
     item_bytes: u64,
     seq: u64,
+    index: Index,
+}
+
+/// What a [`Document`] derives from its cells and runs to find them without a pass over all of
+/// them: kept in step with every change of either, and no part of the document's value (two
+/// documents with the same cells and runs are equal, and print without it).
+#[derive(Clone, Default)]
+struct Index {
+    /// Each cell's position in `cells`.
+    positions: HashMap<CellId, usize>,
+    /// How many runs name each cell as theirs.
+    runs_per_cell: HashMap<CellId, usize>,
+    /// The execution number of each kernel session's runs that have one, to the run. A kernel
+    /// session's numbers are unique (the module documentation's rules).
+    numbers: BTreeMap<(KernelSessionId, u64), RunId>,
+    /// Each kernel session's running runs.
+    running: BTreeMap<KernelSessionId, BTreeSet<RunId>>,
+}
+
+impl PartialEq for Index {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Index {}
+
+impl std::fmt::Debug for Index {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Index")
+    }
+}
+
+impl Index {
+    /// The positions of `cells[from..]`, after a change at `from`.
+    fn place_from(&mut self, cells: &[Cell], from: usize) {
+        for (at, cell) in cells.iter().enumerate().skip(from) {
+            self.positions.insert(cell.id, at);
+        }
+    }
+
+    /// `run` joined the document (`true`) or left it (`false`).
+    fn run(&mut self, run: &Run, joined: bool) {
+        let count = self.runs_per_cell.entry(run.cell).or_default();
+        if joined {
+            *count += 1;
+        } else {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.runs_per_cell.remove(&run.cell);
+            }
+        }
+        if let Some(number) = run.execution_number {
+            let key = (run.kernel_session, number);
+            if joined {
+                self.numbers.insert(key, run.id);
+            } else if self.numbers.get(&key) == Some(&run.id) {
+                self.numbers.remove(&key);
+            }
+        }
+        if run.status == RunStatus::Running {
+            if joined {
+                self.running.entry(run.kernel_session).or_default().insert(run.id);
+            } else if let Some(running) = self.running.get_mut(&run.kernel_session) {
+                running.remove(&run.id);
+                if running.is_empty() {
+                    self.running.remove(&run.kernel_session);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -432,6 +508,7 @@ impl Document {
             items_per_target: BTreeMap::new(),
             item_bytes: 0,
             seq: 0,
+            index: Index::default(),
         }
     }
 
@@ -495,10 +572,32 @@ impl Document {
         &self.cells
     }
 
-    /// A cell by ID.
+    /// A cell by ID, through the document's index (no pass over the cells).
     #[must_use]
     pub fn cell(&self, id: CellId) -> Option<&Cell> {
-        self.cells.iter().find(|c| c.id == id)
+        self.position(id).map(|at| &self.cells[at])
+    }
+
+    /// Where cell `id` is in [`Document::cells`].
+    fn position(&self, id: CellId) -> Option<usize> {
+        let at = *self.index.positions.get(&id)?;
+        debug_assert_eq!(self.cells.get(at).map(|c| c.id), Some(id), "the cell index is stale");
+        Some(at)
+    }
+
+    /// Adds or replaces a run, and indexes it.
+    fn put_run(&mut self, run: Run) {
+        self.index.run(&run, true);
+        if let Some(old) = self.runs.insert(run.id, run) {
+            self.index.run(&old, false);
+        }
+    }
+
+    /// Removes a run, and its entries of the index.
+    fn take_run(&mut self, id: RunId) -> Option<Run> {
+        let run = self.runs.remove(&id)?;
+        self.index.run(&run, false);
+        Some(run)
     }
 
     /// A run by ID.
@@ -713,6 +812,7 @@ impl Document {
             }
         }
         document.cells = snapshot.cells;
+        document.index.place_from(&document.cells, 0);
         let mut numbers = BTreeSet::new();
         let mut running = BTreeSet::new();
         for run in snapshot.runs {
@@ -728,9 +828,10 @@ impl Document {
             if run.status == RunStatus::Running && !running.insert(run.kernel_session) {
                 return Err(DocumentError::ExecutionOrder(run.id));
             }
-            if let Some(old) = document.runs.insert(run.id, run) {
-                return Err(DocumentError::DuplicateRun(old.id));
+            if document.runs.contains_key(&run.id) {
+                return Err(DocumentError::DuplicateRun(run.id));
             }
+            document.put_run(run);
         }
         if document.runs.len() != listed.len() {
             return Err(broken);
@@ -768,7 +869,21 @@ impl Document {
     }
 
     fn index(&self, id: CellId) -> Result<usize> {
-        self.cells.iter().position(|c| c.id == id).ok_or(DocumentError::CellNotFound(id))
+        self.position(id).ok_or(DocumentError::CellNotFound(id))
+    }
+
+    /// Inserts `cell` at `at` in the cells, and indexes the cells from there.
+    fn insert_cell_at(&mut self, at: usize, cell: Cell) {
+        self.cells.insert(at, cell);
+        self.index.place_from(&self.cells, at);
+    }
+
+    /// Removes the cell at `at`, and indexes the cells from there.
+    fn remove_cell_at(&mut self, at: usize) -> Cell {
+        let cell = self.cells.remove(at);
+        self.index.positions.remove(&cell.id);
+        self.index.place_from(&self.cells, at);
+        cell
     }
 
     fn position_after(&self, after: Option<CellId>) -> Result<usize> {
@@ -786,7 +901,7 @@ impl Document {
                 }
                 let at = self.position_after(*after)?;
                 cell.validate()?;
-                self.cells.insert(at, cell.clone());
+                self.insert_cell_at(at, cell.clone());
                 touched.cells.insert(cell.id);
             }
             DocumentChange::CellUpdated(cell) => {
@@ -815,9 +930,9 @@ impl Document {
                 if let Some(anchor) = after {
                     self.index(*anchor)?;
                 }
-                let moved = self.cells.remove(self.index(*cell)?);
+                let moved = self.remove_cell_at(self.index(*cell)?);
                 let at = self.position_after(*after)?;
-                self.cells.insert(at, moved);
+                self.insert_cell_at(at, moved);
             }
             DocumentChange::CellDeleted(id) => {
                 let at = self.index(*id)?;
@@ -832,12 +947,12 @@ impl Document {
                         }
                     }
                     runs.extend(command.runs.iter().copied());
-                    for run in &command.runs {
-                        self.runs.remove(run);
-                    }
+                }
+                for run in &runs {
+                    self.take_run(*run);
                 }
                 self.drop_items_of_cell(*id, &runs);
-                self.cells.remove(at);
+                self.remove_cell_at(at);
             }
             DocumentChange::RunUpdated(run) => {
                 run.validate().map_err(|error| DocumentError::InvalidRun { run: run.id, error })?;
@@ -848,7 +963,7 @@ impl Document {
                     }
                     Some(old) => self.check_transition(old, run)?,
                 }
-                self.runs.insert(run.id, run.clone());
+                self.put_run(run.clone());
                 touched.runs.insert(run.id);
             }
             DocumentChange::RunRemoved(id) => {
@@ -857,7 +972,7 @@ impl Document {
                     return Err(DocumentError::WrongRunStatus { run: *id, status: old.status });
                 }
                 touched.cells.insert(old.cell);
-                self.runs.remove(id);
+                self.take_run(*id);
             }
             DocumentChange::ItemAdded(item) => {
                 if self.items.contains_key(&item.id) {
@@ -915,17 +1030,18 @@ impl Document {
             }
             return Ok(());
         }
-        // Queued → Running or finished.
+        // Queued → Running or finished: no other run of the kernel session has this number or a
+        // later one, and no other is running when this one is.
         if let Some(number) = new.execution_number {
-            let in_order = self
-                .runs
-                .values()
-                .filter(|r| r.kernel_session == new.kernel_session && r.id != new.id)
-                .all(|r| {
-                    r.execution_number.is_none_or(|n| n < number)
-                        && (new.status != RunStatus::Running || r.status != RunStatus::Running)
-                });
-            if !in_order {
+            let kernel = new.kernel_session;
+            let later = self
+                .index
+                .numbers
+                .range((kernel, number)..=(kernel, u64::MAX))
+                .any(|(_, run)| *run != new.id);
+            let another_running = new.status == RunStatus::Running
+                && self.index.running.get(&kernel).is_some_and(|r| r.iter().any(|r| *r != new.id));
+            if later || another_running {
                 return Err(DocumentError::ExecutionOrder(new.id));
             }
         }
@@ -943,7 +1059,7 @@ impl Document {
             if command.runs.iter().any(|run| self.runs.get(run).is_none_or(|r| r.cell != *id)) {
                 return broken;
             }
-            if self.runs.values().filter(|r| r.cell == *id).count() != command.runs.len() {
+            if self.index.runs_per_cell.get(id).copied().unwrap_or(0) != command.runs.len() {
                 return broken;
             }
         }
@@ -1423,6 +1539,23 @@ impl Document {
         held.sealed = true;
         cell.revision += 1;
         self.commit(vec![DocumentChange::CellUpdated(cell)])
+    }
+}
+
+#[cfg(test)]
+impl Document {
+    /// Whether the index holds what a pass over the cells and runs finds now.
+    fn index_is_current(&self) -> bool {
+        let mut fresh = Index::default();
+        fresh.place_from(&self.cells, 0);
+        for run in self.runs.values() {
+            fresh.run(run, true);
+        }
+        let index = &self.index;
+        fresh.positions == index.positions
+            && fresh.runs_per_cell == index.runs_per_cell
+            && fresh.numbers == index.numbers
+            && fresh.running == index.running
     }
 }
 

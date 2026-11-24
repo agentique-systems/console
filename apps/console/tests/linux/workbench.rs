@@ -1534,37 +1534,33 @@ fn key(name: &str) {
     super::desktop::run("xdotool", &["key", name]);
 }
 
-/// H: whether a click on the other notebook's prompt during a flood gives it the keyboard
-/// (spec §3.1), by one key and the screen probe. Reported as `KNOWN` either way until package
-/// M3-19 makes it a check; "not run" when it could not be tried.
+/// H: a click on the other notebook's prompt during a flood gives it the keyboard (spec
+/// §3.1), shown by one key and the screen probe. A check: "not run" when it could not be
+/// tried is a failure too. Returns whether the key's glyph showed.
 fn click_during_flood(
     d: &mut Driver,
     x: &X11,
     probe: Option<&Probe>,
     prompt: (i32, i32),
     phase: &str,
-) {
+) -> bool {
     let what =
         format!("{phase}: a click on the other notebook during the flood gives it the keyboard");
     let Some(probe) = probe else {
-        d.checks.known("H", &what, false, "not run: the screen probe found no glyph");
-        return;
+        return d.check("H", &what, false, "not run: the screen probe found no glyph");
     };
     if procs::with_arg("flood.py").is_empty() {
-        d.checks.known("H", &what, false, "not run: the flood had ended before the click");
-        return;
+        return d.check("H", &what, false, "not run: the flood had ended before the click");
     }
     d.desktop.click(prompt.0, prompt.1);
     let (shown, _) = probe_samples(x, probe, 1, Duration::from_secs(3));
     let detail = match shown.first() {
         Some(ms) => format!("the key's glyph showed in {ms:.1} ms"),
-        None => "the key's glyph did not show within 3 s; the window's root moves the focus back \
-                 to the pane its workbench says is focused on every daemon message, before the \
-                 frame that tells the workbench of the click (crates/console-ui/src/root.rs \
-                 `sync_focus`; GPUI's focus-in listeners run after a draw)"
+        None => "the key's glyph did not show within 3 s: the keyboard stayed in the flooding \
+                 notebook"
             .to_owned(),
     };
-    d.checks.known("H", &what, !shown.is_empty(), detail);
+    d.check("H", &what, !shown.is_empty(), detail)
 }
 
 /// Calibrates the probe on the live screen of `pane`: types `m` five times, finds the box of
@@ -1775,12 +1771,14 @@ fn flood(d: &mut Driver, flood_mb: u64) {
         d.desktop.keys("Return");
         pause(1000);
         // A click on the other notebook's prompt while the flood's pane has the keyboard, then
-        // one key: first thing, so that the flood (tens of seconds) is sure to be running.
-        click_during_flood(d, &x, probe.as_ref(), prompt_screen, phase);
-        // The other notebook takes the keyboard by the keyboard (Alt+Right: the pane to the
-        // right, spec §3.1), whatever the click did; from the right-hand pane it stays there.
-        d.desktop.keys("alt+Right");
-        pause(300);
+        // one key: first thing, so that the flood (tens of seconds) is sure to be running. The
+        // typing below goes where the click put the keyboard; only when the click failed (a
+        // failed check) does the keyboard move by the keyboard (Alt+Right, spec §3.1), so that
+        // the typing is still measured.
+        if !click_during_flood(d, &x, probe.as_ref(), prompt_screen, phase) {
+            d.desktop.keys("alt+Right");
+            pause(300);
+        }
         d.shot(&format!("h-1-{}", if a11y { "at-on" } else { "at-off" }));
         let (cpu_gui, cpu_daemon) = (cpu(gui_pid), cpu(daemon_pid));
         let main_thread = |pid: Option<u32>| pid.map_or(0, |pid| procs::thread_cpu_ticks(pid, pid));
