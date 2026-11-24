@@ -237,15 +237,11 @@ fn a_fish_run_ends_promptly_with_fish_s_own_prompt() {
             assert_eq!(lines(&daemon, run), [format!("ck-{n}")]);
         }
         println!("fish with its own prompt: submit to the run's end {took:?}");
-        println!(
-            "TEMPORARY host log:
-{}",
-            host_log()
-        );
         took.sort();
         let median = took[took.len() / 2];
+        // The timers it waited for before: the daemon's flush (1 s), the prompt's draw limit (2 s).
         assert!(
-            median < Duration::from_millis(500),
+            median < Duration::from_millis(200),
             "a fish run took {median:?} from submit to its end (median); host log:\n{}",
             host_log()
         );
@@ -342,9 +338,14 @@ fn fish_shows_its_prompt_after_a_fallback_to_raw_level() {
             panic!("fish's prompt is not shown: {error:#}\nhost log:\n{}", host_log());
         }
         type_line(&mut daemon, live, "echo ck-raw-works").await;
+        // The prompt with the typed command on its row, and the command's output on a row of
+        // its own.
         let ran = |d: &Daemon| {
-            d.stream(OutputStream::Run(live)).iter().any(|l| l.contains("ck-prompt> echo ck-raw"))
-                && shown(d, live, "ck-raw-works")
+            let rows = d.screens.iter().flat_map(|u| &u.rows).map(|(_, r)| r.text.text());
+            let lines = d.stream(OutputStream::Run(live));
+            let output =
+                rows.chain(lines.iter().map(String::as_str)).any(|t| t.trim() == "ck-raw-works");
+            output && shown(d, live, "ck-prompt> echo ck-raw-works")
         };
         if let Err(error) = daemon.until(SLOW, ran).await {
             panic!("the typed command at the prompt: {error:#}\nhost log:\n{}", host_log());
