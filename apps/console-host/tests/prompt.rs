@@ -337,9 +337,10 @@ fn fish_shows_its_prompt_after_a_fallback_to_raw_level() {
         if let Err(error) = daemon.until(SLOW, |d| shown(d, live, "ck-prompt>")).await {
             panic!("fish's prompt is not shown: {error:#}\nhost log:\n{}", host_log());
         }
-        type_line(&mut daemon, live, "echo ck-raw-works").await;
-        // The prompt with the typed command on its row, and the command's output on a row of
-        // its own.
+        // One line, so that nothing is typed before fish has drawn its next prompt.
+        type_line(&mut daemon, live, "echo ck-raw-works; exit 5").await;
+        // The prompt with the typed command on its row, the command's output on a row of its
+        // own, and fish's end.
         let ran = |d: &Daemon| {
             let rows = d.screens.iter().flat_map(|u| &u.rows).map(|(_, r)| r.text.text());
             let lines = d.stream(OutputStream::Run(live));
@@ -350,8 +351,9 @@ fn fish_shows_its_prompt_after_a_fallback_to_raw_level() {
         if let Err(error) = daemon.until(SLOW, ran).await {
             panic!("the typed command at the prompt: {error:#}\nhost log:\n{}", host_log());
         }
-        type_line(&mut daemon, live, "exit 5").await;
-        daemon.until(SLOW, |daemon| daemon.exit.is_some()).await.expect("fish exits");
+        if let Err(error) = daemon.until(SLOW, |daemon| daemon.exit.is_some()).await {
+            panic!("fish exits: {error:#}\nhost log:\n{}", host_log());
+        }
         assert_eq!(daemon.exit, Some(KernelExit::Code(5)));
     });
 }
