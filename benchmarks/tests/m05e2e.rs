@@ -383,6 +383,18 @@ fn fish() -> anyhow::Result<()> {
 
 /// DIAGNOSIS (M3-19, removed after it): PowerShell 7, submits after a pause of 250 ms and of
 /// 600 ms, each split into the reply and the start; the slow ones are listed.
+fn diagnose_scratch() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("CONSOLE_SCRATCH_DIR") else {
+        println!("SKIP: no scratch volume");
+        return Ok(());
+    };
+    for name in ["TMP", "TEMP", "TMPDIR"] {
+        // SAFETY: diagnosis only; the first thing this test process does.
+        unsafe { std::env::set_var(name, &dir) };
+    }
+    diagnose()
+}
+
 fn diagnose() -> anyhow::Result<()> {
     if std::env::var_os("CONSOLE_M05_DIAGNOSE").is_none() {
         println!("SKIP: diagnosis only");
@@ -456,6 +468,7 @@ fn diagnose() -> anyhow::Result<()> {
 fn main() {
     let scenarios: &[Scenario] = &[
         ("m05_e2e_diagnose", diagnose),
+        ("m05_e2e_diagnose_scratch", diagnose_scratch),
         ("m05_e2e_pwsh", pwsh),
         ("m05_e2e_winps", winps),
         ("m05_e2e_gitbash", gitbash),
