@@ -494,9 +494,10 @@ fn concurrent_floods() -> anyhow::Result<()> {
             };
             runs.push(run);
         }
-        // Each kernel prints its first lines, then waits for the gate: opened now, all four go
-        // on, and the daemon is killed once each has gone well past the gate, as replicas of the
-        // documents see it (deltas come as the daemon takes the lines in, before they are stored).
+        // Each kernel prints its first lines, then waits for the gate. Once they are stored, the
+        // gate opens, all four go on, and the daemon is killed once each has gone well past the
+        // gate, as replicas of the documents see it (deltas come as the daemon takes the lines
+        // in, before they are stored).
         let mut followers = documents
             .iter()
             .map(|&document| {
@@ -505,6 +506,14 @@ fn concurrent_floods() -> anyhow::Result<()> {
                 Ok(follower)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        for (follower, &run) in followers.iter_mut().zip(&runs) {
+            follower.until("the lines before the gate", 3 * STEP, |f| {
+                f.run(run).is_some_and(|r| r.output.lines >= BEFORE)
+            })?;
+        }
+        // The store makes them durable within its flush interval, so the kill finds some of
+        // each run's lines stored.
+        std::thread::sleep(3 * console_store::output::FLUSH_INTERVAL);
         std::fs::write(&gate, b"go")?;
         for (follower, &run) in followers.iter_mut().zip(&runs) {
             follower.until("the flood past the gate", 3 * STEP, |f| {
