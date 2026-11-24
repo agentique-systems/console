@@ -22,7 +22,7 @@ use console_domain::run::RunStatus;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
     Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, raw_kernel, refused,
-    seed, start_kernel, stored_document, stored_lines, wait_kernel,
+    seed, start_kernel, store_root, stored_document, stored_lines, wait_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_integration_tests::script::ClientScript;
@@ -40,6 +40,7 @@ fn main() {
         ("the_first_gui_client_gets_a_default_workspace_and_kernel", first_run),
         ("a_restarted_daemon_reconnects_to_its_hosts_and_loses_no_line", daemon_restart),
         ("an_operation_repeated_to_the_next_daemon_gets_its_first_answer", durable_operation),
+        ("sessions_that_print_at_once_lose_and_reorder_no_line_across_a_kill", concurrent_floods),
     ];
     runner::main(scenarios)
 }
@@ -422,6 +423,142 @@ fn daemon_restart() -> anyhow::Result<()> {
                 .any(|c| matches!(c.kind, CellKind::System(SystemNotice::SessionEnded { .. }))),
             "the session was not lost"
         );
+        Ok(())
+    })
+}
+
+/// ADR-118, ADR-114, spec §7.4, §10.2, §10.4: four sessions print at once through the daemon,
+/// and the daemon is killed while all four are in flight (each has some of its lines stored and
+/// not all); the next daemon reconnects to every host. Each session's lines are stored once each
+/// and in order: whatever thread runs it, one host task hands its host's messages over in
+/// order, and nothing is acknowledged (so dropped by its host) before it is durable. The
+/// daemon's threads are those of the platform (ADR-118): two workers on Windows, one thread
+/// elsewhere.
+fn concurrent_floods() -> anyhow::Result<()> {
+    use console_domain::ids::{DocumentId, ViewId};
+    use console_domain::workspace::{LayoutNode, Pane, Surface, View};
+    use console_integration_tests::follower::Follower;
+    use console_store::Store;
+
+    const SESSIONS: usize = 4;
+    // Each kernel waits at the gate after its first `BEFORE` lines, so that all four go on
+    // together, though their hosts start one after another; the rest takes seconds with four
+    // at once in a debug build.
+    const LINES: u64 = 100_000;
+    const BEFORE: u64 = 5_000;
+    let dir = tempfile::tempdir()?;
+    let gate = dir.path().join("gate");
+    let gate_arg = gate.to_str().context("a UTF-8 temporary path")?.to_owned();
+    let (count_arg, before_arg) = (LINES.to_string(), BEFORE.to_string());
+    let launch = raw_kernel(&["print-gated", &count_arg, &gate_arg, "5", &before_arg])?;
+    with_notebook("floods", launch, |harness, seeded| {
+        // Three more surfaces of the same profile, each in a view of its own.
+        let mut surfaces = vec![seeded.surface];
+        let mut documents = vec![seeded.document];
+        {
+            let mut store =
+                Store::open(&store_root(harness)).context("open the store to seed it")?;
+            let mut txn = store.begin()?;
+            for n in 1..SESSIONS {
+                let document = DocumentId::new();
+                let surface =
+                    Surface::new(SurfaceId::new(), format!("Flood {n}"), document, seeded.profile)?;
+                let view = View::new(
+                    ViewId::new(),
+                    seeded.workspace,
+                    format!("Flood {n}"),
+                    Some(LayoutNode::single(Pane::new(surface.id))),
+                )?;
+                txn.insert_surface(&surface)?;
+                txn.insert_view(&view)?;
+                surfaces.push(surface.id);
+                documents.push(document);
+            }
+            txn.commit()?;
+        }
+        let client = harness.restart()?;
+        let infos = surfaces
+            .iter()
+            .map(|surface| start_kernel(&client, *surface))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut runs = Vec::new();
+        for info in &infos {
+            let running = wait_kernel(&client, info.id, "busy", |s| {
+                matches!(s, KernelState::Busy(_)) || s.is_final()
+            })?;
+            if host_refused(harness, &running, "sessions_that_print_at_once")? {
+                return harness.stop();
+            }
+            let KernelState::Busy(run) = running.state else {
+                anyhow::bail!("the kernel is {:?}", running.state);
+            };
+            runs.push(run);
+        }
+        // Each kernel prints its first lines, then waits for the gate. Once they are stored, the
+        // gate opens, all four go on, and the daemon is killed once each has gone well past the
+        // gate, as replicas of the documents see it (deltas come as the daemon takes the lines
+        // in, before they are stored).
+        let mut followers = documents
+            .iter()
+            .map(|&document| {
+                let mut follower = Follower::new(harness.client(ClientKind::Cli)?);
+                follower.subscribe(document)?;
+                Ok(follower)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        for (follower, &run) in followers.iter_mut().zip(&runs) {
+            // The last rows stay on the live screen until more output pushes them out.
+            follower.until("lines before the gate", 3 * STEP, |f| {
+                f.run(run).is_some_and(|r| r.output.lines > 0)
+            })?;
+        }
+        // The store makes them durable within its flush interval, so the kill finds some of
+        // each run's lines stored.
+        std::thread::sleep(3 * console_store::output::FLUSH_INTERVAL);
+        std::fs::write(&gate, b"go")?;
+        for (follower, &run) in followers.iter_mut().zip(&runs) {
+            follower.until("the flood past the gate", 3 * STEP, |f| {
+                f.run(run).is_some_and(|r| r.output.lines > 2 * BEFORE)
+            })?;
+        }
+        let seen: Vec<u64> = followers
+            .iter()
+            .zip(&runs)
+            .map(|(follower, &run)| follower.run(run).map_or(0, |r| r.output.lines))
+            .collect();
+        drop(followers);
+        drop(client);
+        harness.kill_daemon()?;
+        // At the kill all four were in flight: some of each one's lines stored, not all.
+        {
+            let store = Store::open(&store_root(harness)).context("open the store at the kill")?;
+            let stored = runs
+                .iter()
+                .map(|run| Ok(store.output_size(OutputSource::Run(*run))?.lines))
+                .collect::<anyhow::Result<Vec<u64>>>()?;
+            ensure!(
+                stored.iter().all(|&lines| lines > 0 && lines < LINES),
+                "lines stored at the kill, of {LINES} each: {stored:?} (seen before it: {seen:?})"
+            );
+        }
+        let client = harness.restart()?;
+        for info in &infos {
+            let ended = wait_kernel(&client, info.id, "final", KernelState::is_final)?;
+            ensure!(ended.state == KernelState::Ended(KernelExit::Code(5)), "{:?}", ended.state);
+        }
+        drop(client);
+        harness.stop()?;
+
+        for run in runs {
+            let lines = printed(stored_lines(harness, OutputSource::Run(run))?);
+            let first_wrong =
+                lines.iter().enumerate().position(|(n, got)| *got != format!("line {n}"));
+            ensure!(
+                u64::try_from(lines.len()).is_ok_and(|n| n == LINES) && first_wrong.is_none(),
+                "run {run}: {} stored lines of {LINES}, the first out of place at {first_wrong:?}",
+                lines.len()
+            );
+        }
         Ok(())
     })
 }

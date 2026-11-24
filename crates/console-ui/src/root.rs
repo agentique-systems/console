@@ -73,6 +73,41 @@ use crate::workbench::{
 };
 use crate::{AppWindows, commands, keymap};
 
+/// Whether `event` can change what the window's root holds or shows: the workbench, the kernel
+/// sessions it lists, clipboard questions, a notice. Every other event concerns panes only,
+/// which draw again themselves (streamed output at most every 33 ms, `notebook::pacing`): the
+/// root then neither redraws the window nor looks at the focus (spec §1.5 M-08, §3.1).
+fn changes_root(event: &DaemonEvent) -> bool {
+    match event {
+        DaemonEvent::Workbench(_)
+        | DaemonEvent::Answered { .. }
+        | DaemonEvent::Kernel(_)
+        | DaemonEvent::Clipboard(_)
+        | DaemonEvent::ClipboardSettled(_)
+        | DaemonEvent::WorkbenchChanged(_)
+        | DaemonEvent::WorkbenchEnded(_) => true,
+        DaemonEvent::Failed { request, .. } => matches!(request, RequestKind::Workbench),
+        DaemonEvent::PaneDraft { .. }
+        | DaemonEvent::LastInput { .. }
+        | DaemonEvent::Snapshot(_)
+        | DaemonEvent::Delta(_)
+        | DaemonEvent::DocumentEnded(_)
+        | DaemonEvent::Screen(_)
+        | DaemonEvent::ScreenEnded(_)
+        | DaemonEvent::Lines(_)
+        | DaemonEvent::Completions { .. }
+        | DaemonEvent::History { .. }
+        | DaemonEvent::SearchResults { .. }
+        | DaemonEvent::SearchBusy { .. }
+        | DaemonEvent::PathTranslated { .. }
+        | DaemonEvent::LinkResolved { .. }
+        | DaemonEvent::ItemContent(_)
+        | DaemonEvent::Image { .. }
+        | DaemonEvent::Text { .. }
+        | DaemonEvent::NoRoom(_) => false,
+    }
+}
+
 /// Writes a clipboard write the daemon let through to the selections it names (spec §12.2,
 /// §8.4: the clipboard, and on Linux the primary selection; elsewhere a write of the primary
 /// selection alone changes nothing). The text is written as it came; empty empties them.
@@ -312,6 +347,10 @@ pub struct RootView {
     /// The sidebar entry under the keyboard cursor.
     sidebar_cursor: Option<SidebarItem>,
     dialog_focus: FocusHandle,
+    /// The view and pane where the root last saw the keyboard as its workbench said (it moved it
+    /// there, or found it there): a pane that holds the keyboard while the workbench still
+    /// names this one took it from the user ([`RootView::adopt_focus`]).
+    focus_synced: StdCell<Option<(ViewId, PaneId)>>,
     dialog: Option<OpenDialog>,
     /// The command palette, while it is open (spec §3.1).
     palette: Option<OpenPalette>,
@@ -433,6 +472,7 @@ impl RootView {
             sidebar_focus: cx.focus_handle(),
             sidebar_cursor: None,
             dialog_focus: cx.focus_handle(),
+            focus_synced: StdCell::new(None),
             dialog: None,
             palette: None,
             clipboard: ClipboardPrompts::new(),
@@ -575,11 +615,14 @@ impl RootView {
                 self.clipboard.disconnected();
             }
             ConnectionMessage::Event(event) => {
-                // Who typed last changes only the indicator of the panes of that kernel session
-                // (spec §4.6): they draw again themselves, nothing else changed.
-                let only_panes = matches!(*event, DaemonEvent::LastInput { .. });
+                // What concerns panes only (a document's deltas, streamed lines, live screens,
+                // answers to a pane's requests, who typed last) leaves the root as it was: the
+                // panes draw again themselves, streamed output at its own pace
+                // (`notebook::pacing`), and the root neither redraws the window for it nor
+                // looks at the focus (spec §1.5 M-08, §3.1).
+                let changes_root = changes_root(&event);
                 self.route(*event, window, cx);
-                if only_panes {
+                if !changes_root {
                     return;
                 }
             }
@@ -588,7 +631,8 @@ impl RootView {
         cx.notify();
     }
 
-    /// Hands one thing the daemon said to the workbench or to the panes it concerns.
+    /// Hands one thing the daemon said to the workbench or to the panes it concerns; see
+    /// [`changes_root`] for which concern the root.
     fn route(&mut self, event: DaemonEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             DaemonEvent::Workbench(state) => {
@@ -902,6 +946,7 @@ impl RootView {
         );
         requests.extend(drafts);
 
+        self.adopt_focus(view, window, cx);
         let several = wanted.len() > 1;
         let focused = self.workbench.focused_pane(view);
         let maximized = self.workbench.maximized_pane(view);
@@ -936,29 +981,60 @@ impl RootView {
     /// focused when a notebook opens; a new notebook gets the focus). The sidebar, a dialog and
     /// the command palette keep it while they have it.
     fn sync_focus(&self, view: ViewId, window: &mut Window, cx: &mut App) {
-        if self.dialog.is_some()
-            || self.palette.is_some()
-            || self.sidebar_focus.contains_focused(window, cx)
-            || self.clipboard_bar_focused(window, cx)
-        {
+        if self.keyboard_outside_panes(window, cx) {
             return;
         }
         let Some(target) = self.workbench.focused_pane(view) else { return };
-        let holder = self
-            .panes
-            .iter()
-            .find(|(_, slot)| slot.entity.read(cx).contains_focus(window, cx))
-            .map(|(pane, _)| *pane);
-        if holder != Some(target) {
+        if self.focus_holder(window, cx) == Some(target) {
+            self.focus_synced.set(Some((view, target)));
+        } else {
             self.focus_pane(view, window, cx);
         }
     }
 
+    /// Spec §3.1: a click on a notebook gives it the keyboard. GPUI moves the focus at once and
+    /// tells the workbench through the pane's focus-in listener, which runs after the next
+    /// frame; anything that syncs the panes before that (a daemon message about the workbench
+    /// or a kernel) must not move the focus back. So the pane that holds the keyboard becomes
+    /// the view's focused pane, unless the workbench named another one since the root last saw
+    /// the keyboard where it said (a key that moves it, a closed or new pane, another view):
+    /// then the workbench wins and [`Self::sync_focus`] moves the keyboard there.
+    fn adopt_focus(&mut self, view: ViewId, window: &Window, cx: &App) {
+        let target = self.workbench.focused_pane(view);
+        let unchanged = target.is_some() && self.focus_synced.get() == target.map(|p| (view, p));
+        if !unchanged || self.keyboard_outside_panes(window, cx) {
+            return;
+        }
+        if let Some(holder) = self.focus_holder(window, cx).filter(|holder| Some(*holder) != target)
+        {
+            self.workbench.set_focused(view, holder);
+            self.focus_synced.set(Some((view, holder)));
+        }
+    }
+
+    /// Whether the sidebar, a dialog, the command palette, or a clipboard question's bar has
+    /// the keyboard, which they keep while they have it.
+    fn keyboard_outside_panes(&self, window: &Window, cx: &App) -> bool {
+        self.dialog.is_some()
+            || self.palette.is_some()
+            || self.sidebar_focus.contains_focused(window, cx)
+            || self.clipboard_bar_focused(window, cx)
+    }
+
+    /// The pane of the shown view that holds the keyboard, if one does.
+    fn focus_holder(&self, window: &Window, cx: &App) -> Option<PaneId> {
+        self.panes
+            .iter()
+            .find(|(_, slot)| slot.entity.read(cx).contains_focus(window, cx))
+            .map(|(pane, _)| *pane)
+    }
+
     /// Gives the keyboard focus to the focused pane of `view`: its live cell or its editor.
     fn focus_pane(&self, view: ViewId, window: &mut Window, cx: &mut App) {
-        if let Some(slot) = self.workbench.focused_pane(view).and_then(|pane| self.panes.get(&pane))
-        {
+        let Some(pane) = self.workbench.focused_pane(view) else { return };
+        if let Some(slot) = self.panes.get(&pane) {
             slot.entity.update(cx, |notebook, cx| notebook.focus_input(window, cx));
+            self.focus_synced.set(Some((view, pane)));
         }
     }
 

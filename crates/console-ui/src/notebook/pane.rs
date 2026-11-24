@@ -909,12 +909,14 @@ impl NotebookPane {
         #[cfg(feature = "profile")]
         let started = std::time::Instant::now();
         // Classified before it is applied: a run's last lines arrive while it is running.
+        let focused = self.contains_focus(window, cx);
         let model = &self.model;
         let redraw = self.pacing.redraw(
             &event,
             self.attached,
             |run| model.is_running(run),
             cx.background_executor().now(),
+            focused,
         );
         self.apply(event, window, cx);
         self.after_change(window, cx);

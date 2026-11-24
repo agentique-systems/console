@@ -12,13 +12,19 @@
 //! terminal output (spec §14.2): the session host does. What the serving layer builds on is
 //! described in [`seam`].
 //!
-//! # Threads (spec §6.4)
+//! # Threads (spec §6.4, ADR-118)
 //!
-//! One Tokio runtime thread (current-thread): the accept loop, two tasks per connection
-//! (reader, writer), one task per session host connection, the [`executor`], and the [`hub`]
-//! behind a mutex that is never held across an `.await` or across I/O. The store has a thread
-//! of its own ([`storage`]): everything that writes or reads the store, and every `fsync`, runs
-//! there.
+//! The tasks: the accept loop, two per connection (reader, writer), one per session host
+//! connection, and the [`executor`]. They run on [`RUNTIME_WORKERS`] threads, chosen per
+//! platform (ADR-118): on Windows a multi-thread Tokio runtime of two workers (the accept loop
+//! on the main thread), so that one session's host messages are decoded beside the clients'
+//! requests instead of before them; elsewhere one thread (a current-thread runtime), where a
+//! second worker cost the flood more than it gave the live cell. The [`hub`] is one owner behind
+//! a mutex that is never held across an `.await` or across I/O, and only for synchronous
+//! planning and queueing: a host task reads, decodes, and converts its host's messages outside
+//! the lock. The order of each session's messages, of the store's commits, and of
+//! acknowledgements does not depend on the threads (ADR-118). The store has a thread of its own
+//! ([`storage`]): everything that writes or reads the store, and every `fsync`, runs there.
 //!
 //! The daemon's data lives in `<data>/store` (spec §10.1); session hosts register in the
 //! channel's registry directory and log to `<logs>/hosts/<kernel session>.log`. The
@@ -400,6 +406,11 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// The threads of the daemon's runtime, per platform (ADR-118,
+/// [`console_platform::ipc::SERVER_THREADS`]): two workers on Windows, one thread (a
+/// current-thread runtime) elsewhere.
+pub const RUNTIME_WORKERS: usize = console_platform::ipc::SERVER_THREADS;
+
 /// The directory of the daemon's store under its data directory (spec §10.1).
 #[must_use]
 pub fn store_root(data: &Path) -> PathBuf {
@@ -483,11 +494,15 @@ fn serve_channel(
         log_dir: dirs.logs.join("hosts"),
     };
 
-    // One thread: an idle daemon has no worker threads that could wake (spec §1.5 M-09).
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("cannot start the async runtime")?;
+    // Idle threads park without a timeout: the idle exit stays the one timer (spec §1.5 M-09).
+    let mut builder = if RUNTIME_WORKERS > 1 {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(RUNTIME_WORKERS).thread_name("consoled-worker");
+        builder
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = builder.enable_all().build().context("cannot start the async runtime")?;
 
     let reason = runtime.block_on(async {
         let listener = match Listener::bind(channel) {
@@ -528,7 +543,7 @@ fn serve_channel(
         );
         if let Some(held) = &build {
             let (current, channel) = (held.build().clone(), channel.clone());
-            // Off the I/O thread: removing a directory can take a while.
+            // Off the runtime's threads: removing a directory can take a while.
             tokio::task::spawn_blocking(move || collect_older_builds(&current, &channel));
         }
         seam::resume_at_start(&hub, &registry, live).await;

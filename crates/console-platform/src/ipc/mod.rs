@@ -77,6 +77,21 @@ const BUSY_RETRY_MIN: Duration = Duration::from_millis(1);
 /// Longest delay between two attempts on a busy endpoint.
 const BUSY_RETRY_MAX: Duration = Duration::from_millis(20);
 
+/// The threads a server of these endpoints (the daemon) runs its connections on *(tunable, per
+/// platform; ADR-118)*. Windows: two workers, so that one connection's messages are decoded
+/// beside another's requests instead of before them (the daemon's live cell during a flood
+/// within 1.3-1.8 times idle, M-08 57.7 MB/s; more workers measured slower, every hand-off
+/// between threads costs there).
+#[cfg(windows)]
+pub const SERVER_THREADS: usize = 2;
+
+/// The threads a server of these endpoints (the daemon) runs its connections on *(tunable, per
+/// platform; ADR-118)*. Linux and the others: one, everything on it. Two workers cost the
+/// daemon's flood on Linux 5-10 % (M-08 median 49.8 against 54.9 MB/s) and left the live cell at
+/// 3.9-4.5 times idle.
+#[cfg(not(windows))]
+pub const SERVER_THREADS: usize = 1;
+
 /// Whether a process runs with administrator rights (spec §12.4: "elevated processes never
 /// attach to a non-elevated daemon").
 ///

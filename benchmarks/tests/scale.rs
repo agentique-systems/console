@@ -10,6 +10,9 @@
 //!   the visible cells, their rows, the lines to fetch) at the end, the middle, and the start
 //!   of each, scrolling a row at a time: its time must not grow with the number of cells.
 //! * A cell looked up by ID through the model's index and through `Document::cell`.
+//! * `Document::apply`, which the daemon and every window run for each delta: a command
+//!   appended, its run started, its line count grown, its run finished, at the end of each
+//!   notebook: its time must not grow with the number of cells either.
 //! * The daemon's snapshot of the 10,000 cells: pages, bytes, time.
 //! * Fetch latency by distance: a viewport's lines (64) of runs 0 to 9,990 runs back from the
 //!   newest, the first time (the daemon's chunk cache cold; the system's file cache holds what
@@ -245,6 +248,23 @@ fn history(failures: &mut Vec<String>) -> anyhow::Result<()> {
         for (name, frames) in [("1k", &small_frames), ("10k", &big_frames)] {
             println!("MEASURE model frame, {name} cells: {}", frames.text);
         }
+        let small_apply = deltas_applied(&store, &small)?;
+        let big_apply = deltas_applied(&store, &big)?;
+        for (name, applied) in [("1k", &small_apply), ("10k", &big_apply)] {
+            println!("MEASURE Document::apply, {name} cells: {}", applied.text);
+        }
+        // Flat: within 1.5 times the 1,000-cell document's, plus 5 µs (the timer's noise).
+        for (delta, small_p95, big_p95) in
+            small_apply.p95.iter().zip(&big_apply.p95).map(|((delta, a), (_, b))| (delta, *a, *b))
+        {
+            let ok = big_p95 <= small_p95.mul_f64(1.5) + Duration::from_micros(5);
+            println!(
+                "TARGET {} Document::apply flat from 1k to 10k cells, {delta}: p95 {:.2} µs against {:.2} µs",
+                if ok { "met" } else { "NOT met" },
+                big_p95.as_secs_f64() * 1e6,
+                small_p95.as_secs_f64() * 1e6
+            );
+        }
         // Flat: the 10,000-cell document's frames within 1.5 times the 1,000-cell one's at
         // the same place, plus 50 µs (the timer's and the cache's noise).
         for (place, small_p95, big_p95) in
@@ -270,6 +290,57 @@ fn history(failures: &mut Vec<String>) -> anyhow::Result<()> {
     harness.stop()?;
     drop(hosts);
     outcome
+}
+
+/// Commands appended to `written`'s document and run as a window sees them, a delta at a time
+/// ([`Document::apply`] through the document's own operations, which apply what they make):
+/// each command, its run started, its line count grown five times, its run finished. The p95
+/// of each kind of delta. The runs belong to a kernel session of their own, so that execution
+/// numbers start again; the document's other runs are checked all the same.
+fn deltas_applied(store: &Store, written: &Written) -> anyhow::Result<ModelFrames> {
+    use console_domain::document::Document;
+    use console_domain::ids::{CellId, KernelSessionId};
+    use console_domain::output::OutputSize;
+    use console_domain::run::{RunOrigin, RunStatus};
+    use console_domain::time::Timestamp;
+
+    const COMMANDS: u64 = 500;
+    let mut document: Document = store.document(written.document)?;
+    let kernel = KernelSessionId::new();
+    let at = Timestamp(now_ms());
+    let kinds = ["command appended", "run started", "lines grown", "run finished"];
+    let mut times: [Vec<Duration>; 4] = Default::default();
+    for n in 1..=COMMANDS {
+        let (cell, run) = (CellId::new(), RunId::new());
+        let started = Instant::now();
+        document.append_command(cell, run, kernel, format!("echo {n}"), RunOrigin::User)?;
+        times[0].push(started.elapsed());
+        let started = Instant::now();
+        document.start_run(run, n, at, None, true, 0)?;
+        times[1].push(started.elapsed());
+        for lines in 1..=5u64 {
+            let size = OutputSize { lines, bytes: lines * LINE_BYTES, ..OutputSize::default() };
+            let started = Instant::now();
+            document.grow_output(OutputSource::Run(run), size)?;
+            times[2].push(started.elapsed());
+        }
+        let started = Instant::now();
+        document.finish_run(run, RunStatus::Succeeded, at, None, false)?;
+        times[3].push(started.elapsed());
+    }
+    let mut text = format!("{COMMANDS} commands after {} cells", document.cells().len());
+    let mut p95 = Vec::new();
+    for (kind, times) in kinds.iter().zip(&times) {
+        let micros = |d: Duration| d.as_secs_f64() * 1e6;
+        text.push_str(&format!(
+            "; {kind}: p50 {:.2} µs, p95 {:.2} µs, max {:.2} µs",
+            micros(percentile(times, 0.5)),
+            micros(percentile(times, 0.95)),
+            micros(times.iter().copied().max().unwrap_or_default())
+        ));
+        p95.push((*kind, percentile(times, 0.95)));
+    }
+    Ok(ModelFrames { text, p95 })
 }
 
 /// What [`model_frames`] measured: a text, and the p95 at each place.

@@ -42,7 +42,10 @@
 //! published, so that output is never slowed by it (spec §1.5 M-08): while a session prints,
 //! SQLite checkpoints the log inside the commit that takes it to 256 frames, which costs the
 //! output less than many small checkpoints, each of which flushes the database file, and bounds
-//! the first checkpoint after the output stops. Indexing stops for good after a step fails
+//! the first checkpoint after the output stops. That checkpoint comes [`CHECKPOINT_PAUSE`] after
+//! the output, before the steps of indexing (which flush nothing): it flushes the database file,
+//! and a command's output settles before a person or a script submits the next command, whose
+//! commit would otherwise wait for it (spec §1.5 M-05). Indexing stops for good after a step fails
 //! (searches stay exact, reading what is not indexed); a checkpoint that fails is tried again
 //! after the next job. The index counts against the total disk budget up to its share: a step
 //! that takes the store past it is followed by a transaction that removes the oldest output,
@@ -399,6 +402,14 @@ fn flush_thread(jobs: &std::sync::mpsc::Receiver<FlushJob>) {
 /// session prints, the store thread is its output's (spec §1.5 M-08).
 pub const INDEX_PAUSE: Duration = Duration::from_millis(250);
 
+/// How long an idle checkpoint waits after output was last written or published *(tunable)*:
+/// long enough that a session that prints goes on without one (SQLite's own checkpoint at 256
+/// frames bounds the log meanwhile), short enough that the checkpoint of a command's output is
+/// done before the next command is submitted (spec §1.5 M-05: a submit's commit waits for a
+/// checkpoint in progress, which flushes the database file; after [`INDEX_PAUSE`], a submit
+/// 250 ms after a command's end met it, and Windows M-05 end to end had a p95 of 16-33 ms).
+pub const CHECKPOINT_PAUSE: Duration = Duration::from_millis(50);
+
 /// When the store thread does its upkeep while it is idle: checkpoints, and indexing output for
 /// search (`console_store::Store::checkpoint_if_due`, `console_store::Store::index_output`).
 #[derive(Debug)]
@@ -442,20 +453,27 @@ impl Upkeep {
         }
     }
 
-    /// Upkeep waits for the pause after output, checkpoints too: each checkpoint flushes the
+    /// Upkeep waits for a pause after output, checkpoints too: each checkpoint flushes the
     /// database file whatever it copies, so while a session prints, fewer and larger ones
     /// (SQLite's, inside the commit that takes the log to 256 frames) cost its output less than
-    /// many small ones.
+    /// many small ones. A checkpoint waits [`CHECKPOINT_PAUSE`], indexing [`INDEX_PAUSE`] (the
+    /// module documentation).
     fn idle(&self, now: Instant) -> Idle {
         if !self.checkpoint && (!self.waiting || self.stopped) {
             return Idle::Sleep;
         }
-        match self.last_output.map(|at| now.saturating_duration_since(at)) {
-            Some(since) if since < INDEX_PAUSE => Idle::Wait(INDEX_PAUSE - since),
-            _ if self.checkpoint => Idle::Checkpoint,
-            _ if !self.waiting || self.stopped => Idle::Sleep,
-            _ => Idle::Index,
+        let since = self.last_output.map_or(Duration::MAX, |at| now.saturating_duration_since(at));
+        if self.checkpoint {
+            return if since >= CHECKPOINT_PAUSE {
+                Idle::Checkpoint
+            } else {
+                Idle::Wait(CHECKPOINT_PAUSE - since)
+            };
         }
+        if since < INDEX_PAUSE {
+            return Idle::Wait(INDEX_PAUSE - since);
+        }
+        Idle::Index
     }
 }
 
@@ -1170,6 +1188,30 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
 
 #[cfg(test)]
 mod tests {
+    /// Spec §1.5 M-05, M-08: after output a checkpoint waits [`super::CHECKPOINT_PAUSE`], then
+    /// indexing waits [`super::INDEX_PAUSE`]; with nothing to do the thread sleeps.
+    #[test]
+    fn a_checkpoint_comes_soon_after_output_and_indexing_later() {
+        use super::{CHECKPOINT_PAUSE, INDEX_PAUSE, Idle, Upkeep};
+        let start = std::time::Instant::now();
+        let after = |pause: std::time::Duration| start + pause;
+        let mut upkeep = Upkeep::at_start();
+        assert!(matches!(upkeep.idle(start), Idle::Checkpoint), "at the start: no output yet");
+        upkeep.last_output = Some(start);
+        assert!(matches!(upkeep.idle(start), Idle::Wait(wait) if wait == CHECKPOINT_PAUSE));
+        assert!(matches!(upkeep.idle(after(CHECKPOINT_PAUSE)), Idle::Checkpoint));
+        upkeep.checkpoint = false;
+        let left = INDEX_PAUSE - CHECKPOINT_PAUSE;
+        assert!(matches!(upkeep.idle(after(CHECKPOINT_PAUSE)), Idle::Wait(wait) if wait == left));
+        assert!(matches!(upkeep.idle(after(INDEX_PAUSE)), Idle::Index));
+        // After a step of indexing a checkpoint is looked at again, at once.
+        upkeep.checkpoint = true;
+        assert!(matches!(upkeep.idle(after(INDEX_PAUSE)), Idle::Checkpoint));
+        upkeep.checkpoint = false;
+        upkeep.waiting = false;
+        assert!(matches!(upkeep.idle(after(INDEX_PAUSE)), Idle::Sleep));
+    }
+
     use console_domain::document::Document;
     use console_domain::env::ExecEnv;
     use console_domain::ids::{CellId, DocumentId, ProfileId, SurfaceId};

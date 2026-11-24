@@ -274,6 +274,39 @@ fn bash_runs_are_pasted_and_their_output_starts_at_the_execute_marker() {
     assert_eq!(world.type_ahead(failed), Some(4));
 }
 
+/// fish draws its prompt between the markers and then moves its cursor back over the row
+/// (K.md "fish at Prompt level": erase to the end of the row, a carriage return, the cursor
+/// forward). That shows nothing after the prompt: the first prompt settles and counts, a run
+/// ends at the next one, and neither prompt nor echo is output.
+#[test]
+fn a_carriage_return_after_the_input_marker_shows_nothing_after_the_prompt() {
+    const BACK: &[u8] = b"\x1b[K\r\x1b[11C";
+    let shell = Shell::new(BASH);
+    let mut world = prompt_world(BASH);
+    world.launch(KernelLevel::Prompt);
+    world.pty(b"\x1b[?2004h");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "ck-prompt> "));
+    world.pty(BACK);
+    world.quiet();
+    assert_eq!(world.hellos().first().map(|h| h.0), Some(KernelLevel::Prompt));
+    let run = world.submit_text("echo m05");
+    world.pty(b"\rck-prompt> echo m05\r\n");
+    world.pty(&shell.execute());
+    world.pty(b"m05\r\n");
+    world.pty(&shell.prompt(Some(0), 0, &home(), "ck-prompt> "));
+    world.pty(BACK);
+    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
+    assert_eq!(world.run_lines(run), ["m05"]);
+    assert!(!world.everywhere().iter().any(|line| line.contains("ck-prompt>")));
+    // A carriage return before other text is text after the prompt as before: the next run
+    // waits for the terminal to be quiet again.
+    world.pty(b"\rck-background\r\n");
+    let next = world.submit_text("echo next");
+    assert!(!world.started(next), "not before the terminal was quiet after the text");
+    world.quiet();
+    assert!(world.started(next));
+}
+
 /// Review round 1 items 1(c), 3: a bash line that never executes (a syntax error, a failed
 /// history expansion) has no execute marker. Its run ends `Unknown` at the next prompt, whatever
 /// status that prompt says, and only the echo is dropped: the error is the run's output.

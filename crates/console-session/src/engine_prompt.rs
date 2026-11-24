@@ -1,5 +1,5 @@
 //! The host's side of a Prompt-level kernel (spec §4.2, §4.5, §4.9; ADR-102): cmd.exe, Git
-//! Bash, and a PowerShell whose Full-level kernel did not start.
+//! Bash, fish (POSIX), and a PowerShell whose Full-level kernel did not start.
 //!
 //! There is no channel. The shell's prompt writes the prompt markers of
 //! `console_kernel::marker` into the terminal: `A` where the prompt starts (with the status of
@@ -12,8 +12,9 @@
 //! it (a program printed it, a file held it) is no boundary. cmd can keep no nonce (`PROMPT` is
 //! in the environment of every program), so a cmd prompt counts only once it has *settled*: its
 //! `B` is the last thing shown and the terminal stays quiet for [`PROMPT_QUIET`] (the console
-//! host's own sequences, such as its cursor-position query, are not shown text, and the prompt's
-//! own text shown again, a repaint, leaves it the last thing shown). A cmd prompt followed by
+//! host's own sequences, such as its cursor-position query, are not shown text; the prompt's own
+//! text shown again, a repaint, leaves it the last thing shown, and so do carriage returns alone
+//! after its `B`, with which fish places its cursor on the prompt's row). A cmd prompt followed by
 //! other shown text is no prompt: a batch file's echoed command lines, a printed file, a
 //! program's output; its rows stay output. The host learns the nonce from the first bash or
 //! PowerShell prompt that settles the same way (start-up output can look like a prompt: one
@@ -214,6 +215,9 @@ pub(super) struct Prompt {
     drawn_at: Option<Since>,
     /// The shown-byte count at the prompt marker.
     drawn_from: u64,
+    /// The shown-byte count at the last input marker: carriage returns alone after it are the
+    /// shell placing its cursor on the prompt's row (fish), nothing shown after the prompt.
+    drawn_to: u64,
     /// The last line of the last prompt's shown text: shown again (a repaint), it does not
     /// cancel a cmd prompt.
     text: Vec<u8>,
@@ -245,6 +249,7 @@ impl Prompt {
             cwd: None,
             drawn_at: None,
             drawn_from: 0,
+            drawn_to: 0,
             text: Vec::new(),
             gate: Gate::Closed,
             held_size: None,
@@ -559,6 +564,7 @@ impl<S: VtScreen> Engine<S> {
     /// cmd's, and the first prompt of any shell, once they have settled.
     fn prompt_drawn(&mut self) {
         let Mode::Prompt(prompt) = &mut self.mode else { return };
+        prompt.drawn_to = self.shown.count;
         if prompt.phase == Phase::AtPrompt && prompt.trusted() {
             self.prompt_redrawn();
             return;
@@ -664,6 +670,14 @@ impl<S: VtScreen> Engine<S> {
             }
             Mode::Unset | Mode::Raw(_) => return,
         };
+        // After its input marker fish moves its cursor back over the prompt's row (erase to the
+        // end of the row, a carriage return, the cursor forward): the prompt is still the last
+        // thing shown.
+        if matches!(prompt.phase, Phase::Drawn | Phase::AtPrompt)
+            && self.shown.only_carriage_returns_since(prompt.drawn_to)
+        {
+            return;
+        }
         if prompt.foreign.as_ref().is_some_and(|(_, since)| since.is_some()) {
             // Text after it: that prompt was no prompt.
             prompt.foreign = None;
