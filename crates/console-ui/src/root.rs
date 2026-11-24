@@ -73,9 +73,6 @@ use crate::workbench::{
 };
 use crate::{AppWindows, commands, keymap};
 
-/// Writes a clipboard write the daemon let through to the selections it names (spec §12.2,
-/// §8.4: the clipboard, and on Linux the primary selection; elsewhere a write of the primary
-/// selection alone changes nothing). The text is written as it came; empty empties them.
 /// Whether `event` can change what the window's root holds or shows: the workbench, the kernel
 /// sessions it lists, clipboard questions, a notice. Every other event concerns panes only,
 /// which draw again themselves (streamed output at most every 33 ms, `notebook::pacing`): the
@@ -111,6 +108,9 @@ fn changes_root(event: &DaemonEvent) -> bool {
     }
 }
 
+/// Writes a clipboard write the daemon let through to the selections it names (spec §12.2,
+/// §8.4: the clipboard, and on Linux the primary selection; elsewhere a write of the primary
+/// selection alone changes nothing). The text is written as it came; empty empties them.
 fn write_clipboard(write: &ClipboardWrite, cx: &App) {
     if write.clipboard {
         cx.write_to_clipboard(ClipboardItem::new_string(write.text.clone()));

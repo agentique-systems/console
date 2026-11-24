@@ -113,7 +113,9 @@ Options:
 - A panic in one task while holding the lock poisons it; `hub::lock` uses the state as it is,
   as before.
 - The daemon's tests keep running the hub sans I/O; the integration tests (real daemon, real
-  hosts) run on the new runtime, and a scenario floods four sessions at once, kills the daemon
-  mid-flood, and checks that every session's lines are stored once each, in order
-  (`integration-tests/tests/kernels.rs`).
+  hosts) run on the platform's runtime, and a scenario floods four sessions at once, kills the
+  daemon while all four are in flight (checked in the store at the kill), and checks that every
+  session's lines are stored once each, in order (`integration-tests/tests/kernels.rs`). The
+  worker path is exercised on Windows only: the daemon has no switch to choose its runtime, so
+  on Linux the scenario runs the one-thread daemon.
 - Tokio's `rt-multi-thread` feature for `consoled` (`Cargo.toml`).

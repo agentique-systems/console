@@ -729,7 +729,17 @@ fn fish_marks_its_prompt() {
     assert_eq!(region.trim(), "ck-theme>", "and wrapped: drawn between the markers");
     assert_eq!(after_theme.nonce.as_deref(), Some(nonce.as_str()));
 
-    let (background, between) = session.run(&after_theme, &paste("sh -c 'sleep 2; echo ck-bg' &"));
+    // A prompt of two lines (a theme's status line above it) is drawn between the markers whole.
+    let (two_lines, _) = session
+        .run(&after_theme, &paste("function fish_prompt; echo ck-status; echo -n 'ck-two> '; end"));
+    let (after_two, _) = session.run(&two_lines, &paste("true"));
+    let region = visible(&session.bytes()[after_two.at..after_two.input]);
+    assert!(
+        region.contains("ck-status") && region.trim_end().ends_with("ck-two>"),
+        "both lines between the markers: {region:?}"
+    );
+
+    let (background, between) = session.run(&after_two, &paste("sh -c 'sleep 2; echo ck-bg' &"));
     let (_, executes, _) = scan(&between, 0)
         .into_iter()
         .find(|(_, _, m)| matches!(m, Some(Marker::Execute { .. })))

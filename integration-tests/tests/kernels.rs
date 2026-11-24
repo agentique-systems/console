@@ -427,18 +427,23 @@ fn daemon_restart() -> anyhow::Result<()> {
     })
 }
 
-/// ADR-118, ADR-114, spec §7.4, §10.2, §10.4: four sessions print at once through the daemon's
-/// worker threads, and the daemon is killed while they print; the kernels print the rest while
-/// no daemon runs, and the next daemon reconnects to every host. Each session's lines are stored
-/// once each and in order: whatever thread runs it, one host task hands its host's messages
-/// over in order, and nothing is acknowledged (so dropped by its host) before it is durable.
+/// ADR-118, ADR-114, spec §7.4, §10.2, §10.4: four sessions print at once through the daemon,
+/// and the daemon is killed while all four are in flight (each has some of its lines stored and
+/// not all); the next daemon reconnects to every host. Each session's lines are stored once each
+/// and in order: whatever thread runs it, one host task hands its host's messages over in
+/// order, and nothing is acknowledged (so dropped by its host) before it is durable. The
+/// daemon's threads are those of the platform (ADR-118): two workers on Windows, one thread
+/// elsewhere.
 fn concurrent_floods() -> anyhow::Result<()> {
     use console_domain::ids::{DocumentId, ViewId};
     use console_domain::workspace::{LayoutNode, Pane, Surface, View};
     use console_store::Store;
+    use std::time::{Duration, Instant};
 
     const SESSIONS: usize = 4;
-    const LINES: u64 = 100_000;
+    // Each session's second half (about 6.4 MB) takes long enough that all four still print
+    // when the kill comes.
+    const LINES: u64 = 1_000_000;
     let dir = tempfile::tempdir()?;
     let gate = dir.path().join("gate");
     let gate_arg = gate.to_str().context("a UTF-8 temporary path")?.to_owned();
@@ -487,10 +492,35 @@ fn concurrent_floods() -> anyhow::Result<()> {
             };
             runs.push(run);
         }
+        // Each kernel prints its first half, then waits for the gate: opened now, all four go
+        // on, and the daemon is killed once each has gone past its first half.
+        std::fs::write(&gate, b"go")?;
+        let deadline = Instant::now() + STEP;
+        loop {
+            let mut resumed = 0;
+            for run in &runs {
+                let reply = client.fetch_output(OutputSource::Run(*run), 0, 1)?;
+                resumed += usize::from(reply.size.lines > LINES / 2);
+            }
+            if resumed == runs.len() {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "{resumed} of {SESSIONS} floods went on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(client);
         harness.kill_daemon()?;
-        // The kernels print the rest and exit while no daemon runs.
-        std::fs::write(&gate, b"go")?;
+        // At the kill all four were in flight: some of each one's lines stored, not all.
+        {
+            let store = Store::open(&store_root(harness)).context("open the store at the kill")?;
+            for run in &runs {
+                let stored = store.output_size(OutputSource::Run(*run))?.lines;
+                ensure!(
+                    stored > 0 && stored < LINES,
+                    "run {run}: {stored} of {LINES} lines stored at the kill"
+                );
+            }
+        }
         let client = harness.restart()?;
         for info in &infos {
             let ended = wait_kernel(&client, info.id, "final", KernelState::is_final)?;
@@ -499,12 +529,12 @@ fn concurrent_floods() -> anyhow::Result<()> {
         drop(client);
         harness.stop()?;
 
-        let expected: Vec<String> = (0..LINES).map(|n| format!("line {n}")).collect();
         for run in runs {
             let lines = printed(stored_lines(harness, OutputSource::Run(run))?);
-            let first_wrong = lines.iter().zip(&expected).position(|(got, want)| got != want);
+            let first_wrong =
+                lines.iter().enumerate().position(|(n, got)| *got != format!("line {n}"));
             ensure!(
-                lines == expected,
+                u64::try_from(lines.len()).is_ok_and(|n| n == LINES) && first_wrong.is_none(),
                 "run {run}: {} stored lines of {LINES}, the first out of place at {first_wrong:?}",
                 lines.len()
             );
