@@ -280,21 +280,19 @@ fn bash_runs_are_pasted_and_their_output_starts_at_the_execute_marker() {
 /// ends at the next one, and neither prompt nor echo is output.
 #[test]
 fn a_carriage_return_after_the_input_marker_shows_nothing_after_the_prompt() {
-    const BACK: &[u8] = b"[K[11C";
+    const BACK: &[u8] = b"\x1b[K\r\x1b[11C";
     let shell = Shell::new(BASH);
     let mut world = prompt_world(BASH);
     world.launch(KernelLevel::Prompt);
-    world.pty(b"[?2004h");
+    world.pty(b"\x1b[?2004h");
     world.pty(&shell.prompt(Some(0), 0, &home(), "ck-prompt> "));
     world.pty(BACK);
     world.quiet();
     assert_eq!(world.hellos().first().map(|h| h.0), Some(KernelLevel::Prompt));
     let run = world.submit_text("echo m05");
-    world.pty(b"ck-prompt> echo m05
-");
+    world.pty(b"\rck-prompt> echo m05\r\n");
     world.pty(&shell.execute());
-    world.pty(b"m05
-");
+    world.pty(b"m05\r\n");
     world.pty(&shell.prompt(Some(0), 0, &home(), "ck-prompt> "));
     world.pty(BACK);
     assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
@@ -302,8 +300,7 @@ fn a_carriage_return_after_the_input_marker_shows_nothing_after_the_prompt() {
     assert!(!world.everywhere().iter().any(|line| line.contains("ck-prompt>")));
     // A carriage return before other text is text after the prompt as before: the next run
     // waits for the terminal to be quiet again.
-    world.pty(b"ck-background
-");
+    world.pty(b"\rck-background\r\n");
     let next = world.submit_text("echo next");
     assert!(!world.started(next), "not before the terminal was quiet after the text");
     world.quiet();
@@ -320,11 +317,9 @@ fn a_prompt_read_with_the_run_s_last_line_ends_the_run_at_once() {
     let shell = Shell::new(BASH);
     let mut world = shell.ready();
     let run = world.submit_text("echo m05");
-    let mut read = b"echo m05
-".to_vec();
+    let mut read = b"echo m05\r\n".to_vec();
     read.extend(shell.execute());
-    read.extend(b"m05
-");
+    read.extend(b"m05\r\n");
     read.extend(shell.prompt(Some(0), 0, &home(), "$ "));
     // As the session host's turn: the read, a tick, then what is due goes out; the daemon says
     // nothing meanwhile.

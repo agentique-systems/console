@@ -220,12 +220,7 @@ fn a_fish_run_ends_promptly_with_fish_s_own_prompt() {
             .expect("the daemon connects");
         daemon.launch_level(launch).await.expect("launch");
         if let Err(error) = daemon.until(SLOW, |daemon| daemon.hello.is_some()).await {
-            panic!(
-                "no kernel_hello: {error:#}
-host log:
-{}",
-                host_log()
-            );
+            panic!("no kernel_hello: {error:#}\nhost log:\n{}", host_log());
         }
         let mut took = Vec::new();
         for n in 0..6 {
@@ -234,13 +229,7 @@ host log:
             let started = Instant::now();
             let run = fish_run(&mut daemon, &format!("echo ck-{n}"), &log).await;
             took.push(started.elapsed());
-            assert_eq!(
-                status(&daemon, run),
-                RunStatus::Succeeded,
-                "host log:
-{}",
-                host_log()
-            );
+            assert_eq!(status(&daemon, run), RunStatus::Succeeded, "host log:\n{}", host_log());
             assert_eq!(lines(&daemon, run), [format!("ck-{n}")]);
         }
         println!("fish with its own prompt: submit to the run's end {took:?}");
@@ -248,8 +237,7 @@ host log:
         let median = took[took.len() / 2];
         assert!(
             median < Duration::from_millis(500),
-            "a fish run took {median:?} from submit to its end (median); host log:
-{}",
+            "a fish run took {median:?} from submit to its end (median); host log:\n{}",
             host_log()
         );
     });
@@ -277,18 +265,11 @@ fn fish_shows_its_prompt_after_a_fallback_to_raw_level() {
     let work = dir.path().join("work");
     std::fs::create_dir_all(home.join(".config/fish/functions")).expect("home");
     std::fs::create_dir_all(&work).expect("work directory");
-    std::fs::write(
-        home.join(".config/fish/config.fish"),
-        "read -P 'ck-waiting ' ck_answer
-",
-    )
-    .expect("config");
+    std::fs::write(home.join(".config/fish/config.fish"), "read -P 'ck-waiting ' ck_answer\n")
+        .expect("config");
     std::fs::write(
         home.join(".config/fish/functions/fish_prompt.fish"),
-        "function fish_prompt
-    echo -n 'ck-prompt> '
-end
-",
+        "function fish_prompt\n    echo -n 'ck-prompt> '\nend\n",
     )
     .expect("prompt");
     let channel = unique_channel("fishraw");
@@ -327,20 +308,9 @@ end
             .expect("the daemon connects");
         daemon.launch_level(launch).await.expect("launch");
         if let Err(error) = daemon.until(SLOW, |daemon| daemon.hello.is_some()).await {
-            panic!(
-                "no kernel_hello: {error:#}
-host log:
-{}",
-                host_log()
-            );
+            panic!("no kernel_hello: {error:#}\nhost log:\n{}", host_log());
         }
-        assert_eq!(
-            daemon.hello,
-            Some(KernelLevel::Raw),
-            "host log:
-{}",
-            host_log()
-        );
+        assert_eq!(daemon.hello, Some(KernelLevel::Raw), "host log:\n{}", host_log());
         let live = daemon.fallback.expect("a fallback run");
         let ready = |d: &Daemon| {
             d.runs.get(&live).is_some_and(|r| r.started) && d.conn.link().input_credit() > 0
@@ -348,21 +318,10 @@ host log:
         daemon.until(SLOW, ready).await.expect("the fallback run starts");
         daemon.conn.send(&HostCommand::WatchScreen { run: live, watch: true }).await.unwrap();
         daemon.until(SLOW, |d| shown(d, live, "ck-waiting")).await.expect("the question");
-        let answer = PastePart {
-            text: "
-"
-            .into(),
-            first: true,
-            last: true,
-        };
+        let answer = PastePart { text: "\n".into(), first: true, last: true };
         daemon.conn.input(live, InputEvent::Paste(answer)).await.expect("answer");
         if let Err(error) = daemon.until(SLOW, |d| shown(d, live, "ck-prompt>")).await {
-            panic!(
-                "fish's prompt is not shown: {error:#}
-host log:
-{}",
-                host_log()
-            );
+            panic!("fish's prompt is not shown: {error:#}\nhost log:\n{}", host_log());
         }
         type_line(&mut daemon, live, "echo ck-raw-works").await;
         let ran = |d: &Daemon| {
@@ -370,12 +329,7 @@ host log:
                 && shown(d, live, "ck-raw-works")
         };
         if let Err(error) = daemon.until(SLOW, ran).await {
-            panic!(
-                "the typed command at the prompt: {error:#}
-host log:
-{}",
-                host_log()
-            );
+            panic!("the typed command at the prompt: {error:#}\nhost log:\n{}", host_log());
         }
         type_line(&mut daemon, live, "exit 5").await;
         daemon.until(SLOW, |daemon| daemon.exit.is_some()).await.expect("fish exits");

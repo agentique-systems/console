@@ -259,7 +259,7 @@ fn history(failures: &mut Vec<String>) -> anyhow::Result<()> {
         {
             let ok = big_p95 <= small_p95.mul_f64(1.5) + Duration::from_micros(5);
             println!(
-                "TARGET {} Document::apply flat from 1k to 10k cells, {delta}: p95 {:.2} µs                  against {:.2} µs",
+                "TARGET {} Document::apply flat from 1k to 10k cells, {delta}: p95 {:.2} µs against {:.2} µs",
                 if ok { "met" } else { "NOT met" },
                 big_p95.as_secs_f64() * 1e6,
                 small_p95.as_secs_f64() * 1e6
