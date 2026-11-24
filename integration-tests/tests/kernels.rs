@@ -441,9 +441,9 @@ fn concurrent_floods() -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
     const SESSIONS: usize = 4;
-    // Each session's second half (about 6.4 MB) takes long enough that all four still print
-    // when the kill comes.
-    const LINES: u64 = 1_000_000;
+    // Each session's second half (about 1.3 MB) takes seconds in a debug build with four at
+    // once, so all four still print when the kill comes.
+    const LINES: u64 = 200_000;
     let dir = tempfile::tempdir()?;
     let gate = dir.path().join("gate");
     let gate_arg = gate.to_str().context("a UTF-8 temporary path")?.to_owned();
@@ -495,17 +495,15 @@ fn concurrent_floods() -> anyhow::Result<()> {
         // Each kernel prints its first half, then waits for the gate: opened now, all four go
         // on, and the daemon is killed once each has gone past its first half.
         std::fs::write(&gate, b"go")?;
-        let deadline = Instant::now() + STEP;
-        loop {
-            let mut resumed = 0;
-            for run in &runs {
-                let reply = client.fetch_output(OutputSource::Run(*run), 0, 1)?;
-                resumed += usize::from(reply.size.lines > LINES / 2);
+        let deadline = Instant::now() + 3 * STEP;
+        let mut sizes = vec![0; runs.len()];
+        while sizes.iter().any(|&lines| lines <= LINES / 2) {
+            ensure!(Instant::now() < deadline, "the floods' lines after the gate: {sizes:?}");
+            for (run, lines) in runs.iter().zip(&mut sizes) {
+                if *lines <= LINES / 2 {
+                    *lines = client.fetch_output(OutputSource::Run(*run), 0, 1)?.size.lines;
+                }
             }
-            if resumed == runs.len() {
-                break;
-            }
-            ensure!(Instant::now() < deadline, "{resumed} of {SESSIONS} floods went on");
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(client);
@@ -513,13 +511,14 @@ fn concurrent_floods() -> anyhow::Result<()> {
         // At the kill all four were in flight: some of each one's lines stored, not all.
         {
             let store = Store::open(&store_root(harness)).context("open the store at the kill")?;
-            for run in &runs {
-                let stored = store.output_size(OutputSource::Run(*run))?.lines;
-                ensure!(
-                    stored > 0 && stored < LINES,
-                    "run {run}: {stored} of {LINES} lines stored at the kill"
-                );
-            }
+            let stored = runs
+                .iter()
+                .map(|run| Ok(store.output_size(OutputSource::Run(*run))?.lines))
+                .collect::<anyhow::Result<Vec<u64>>>()?;
+            ensure!(
+                stored.iter().all(|&lines| lines > 0 && lines < LINES),
+                "lines stored at the kill, of {LINES} each: {stored:?} (seen before it: {sizes:?})"
+            );
         }
         let client = harness.restart()?;
         for info in &infos {
