@@ -4,13 +4,16 @@
 //! Output that streams in (a running run's lines, its growth, a live screen that is not echoing
 //! a key) is drawn at most every [`STREAM_FRAME`]: at once when that much time has passed since
 //! the pane was last drawn, else by one timer that draws the pane when it has. Anything else,
-//! fetched history and a key's echo among it, is drawn by the next frame.
+//! fetched history and a key's echo among it, is drawn by the next frame; so is a run that
+//! starts or ends and a live screen's first state: the keyboard may move to the live cell they
+//! show, and keys reach only what was drawn.
 
 use std::time::{Duration, Instant};
 
 use console_domain::document::DocumentChange;
 use console_domain::ids::RunId;
 use console_domain::output::OutputSource;
+use console_domain::run::RunStatus;
 
 use crate::daemon::DaemonEvent;
 
@@ -83,7 +86,8 @@ impl Pacing {
     }
 
     /// Whether `event` only brings output that streams in: a running run's lines, a live
-    /// screen's update that is not the echo of a key, runs that grew or changed.
+    /// screen's update that is neither its first state nor the echo of a key, running runs that
+    /// grew, items.
     fn streams(
         &self,
         event: &DaemonEvent,
@@ -102,15 +106,15 @@ impl Pacing {
                     && self
                         .typed_at
                         .is_some_and(|at| now.saturating_duration_since(at) < ECHO_WINDOW);
-                !echo
+                !echo && !update.reset
             }
-            DaemonEvent::Delta(delta) => delta.changes.iter().all(|change| {
-                matches!(
-                    change,
-                    DocumentChange::RunUpdated(_)
-                        | DocumentChange::ItemAdded(_)
-                        | DocumentChange::ItemRemoved(_)
-                )
+            DaemonEvent::Delta(delta) => delta.changes.iter().all(|change| match change {
+                // Growth of a run that was running and still is; not its start or its end.
+                DocumentChange::RunUpdated(run) => {
+                    running(run.id) && run.status == RunStatus::Running
+                }
+                DocumentChange::ItemAdded(_) | DocumentChange::ItemRemoved(_) => true,
+                _ => false,
             }),
             _ => false,
         }
@@ -265,6 +269,49 @@ mod tests {
             pacing.redraw(&screen(run), Some(run), running, t0 + 601 * MS),
             Redraw::After(32 * MS)
         );
+    }
+
+    /// A run that starts or ends, and a live screen's first state, are drawn by the next
+    /// frame: the keyboard may move to the live cell they show, and keys reach only what was
+    /// drawn.
+    #[test]
+    fn a_run_that_starts_or_ends_and_a_screens_first_state_are_drawn_at_once() {
+        use console_domain::ids::KernelSessionId;
+        use console_domain::run::{Run, RunOrigin};
+        let (cell, kernel, t0) = (CellId::new(), KernelSessionId::new(), Instant::now());
+        let queued = Run::queued(RunId::new(), cell, kernel, "python".into(), RunOrigin::User)
+            .expect("a run");
+        let run = queued.id;
+        let started = Run {
+            status: RunStatus::Running,
+            execution_number: Some(1),
+            started_at: Some(console_domain::time::Timestamp(1)),
+            ..queued.clone()
+        };
+        let mut pacing = Pacing::default();
+        pacing.drawn(t0);
+        let not_yet = |_: RunId| false;
+        let updated = |run: &Run| delta(vec![DocumentChange::RunUpdated(run.clone())]);
+        assert_eq!(pacing.redraw(&updated(&started), None, not_yet, t0 + MS), Redraw::Now);
+        let running = |r: RunId| r == run;
+        let mut first = screen(run);
+        if let DaemonEvent::Screen(update) = &mut first {
+            update.reset = true;
+        }
+        assert_eq!(pacing.redraw(&first, Some(run), running, t0 + 2 * MS), Redraw::Now);
+        // Its growth streams in.
+        assert_eq!(
+            pacing.redraw(&updated(&started), Some(run), running, t0 + 3 * MS),
+            Redraw::After(30 * MS)
+        );
+        pacing.fired();
+        pacing.drawn(t0 + 33 * MS);
+        let ended = Run {
+            status: RunStatus::Succeeded,
+            ended_at: Some(console_domain::time::Timestamp(2)),
+            ..started.clone()
+        };
+        assert_eq!(pacing.redraw(&updated(&ended), Some(run), running, t0 + 34 * MS), Redraw::Now);
     }
 
     #[test]
