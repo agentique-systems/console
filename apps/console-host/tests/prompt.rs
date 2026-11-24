@@ -63,6 +63,7 @@ fn main() {
         "a_fish_run_ends_promptly_with_fish_s_own_prompt",
         a_fish_run_ends_promptly_with_fish_s_own_prompt,
     ));
+    tests.push(("fish_diagnosis", fish_diagnosis));
     common::main(&tests, |_| None);
 }
 
@@ -249,6 +250,74 @@ host log:
             host_log()
         );
     });
+}
+
+/// DIAGNOSIS (M3-19, removed after it): fish as the daemon's first run launches it.
+fn fish_diagnosis() {
+    if std::env::consts::OS == "windows" {
+        return;
+    }
+    let detection = console_platform::profiles::detect();
+    let Some(detected) = detection.profiles.iter().find(|p| p.id == "host:fish") else {
+        println!("DIAG no fish profile");
+        return;
+    };
+    let Some(profile) = consoled::notebook::first_run::profile_of(detected) else {
+        println!("DIAG no fish launch");
+        return;
+    };
+    println!("DIAG launch {:?}", profile.launch);
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for cwd in [None, Some(repo)] {
+        let mut launch = profile.launch.clone();
+        launch.cwd = cwd.clone().map(EnvPath::Host);
+        let dir = private_dir();
+        let channel = unique_channel("fishdiag");
+        let kernel_session = KernelSessionId::new();
+        let more: Vec<OsString> = vec![
+            "--integration-dir".into(),
+            dir.path().join("integration").into_os_string(),
+            "--hello-timeout-ms".into(),
+            "10000".into(),
+        ];
+        let log = dir.path().join("host.log");
+        let _host =
+            start_host_child_with(&dir.path().join("hosts"), &channel, kernel_session, &log, &more);
+        runtime().block_on(async {
+            let identity = common::identity(&channel);
+            let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new())
+                .await
+                .expect("the daemon connects");
+            daemon.launch_level(launch).await.expect("launch");
+            if daemon.until(SLOW, |daemon| daemon.hello.is_some()).await.is_err() {
+                println!(
+                    "DIAG no hello; log:
+{}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+                return;
+            }
+            let mut took = Vec::new();
+            for n in 0..4 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let started = Instant::now();
+                fish_run(&mut daemon, &format!("echo m05-{n}"), &log).await;
+                took.push(started.elapsed());
+            }
+            println!("DIAG cwd {cwd:?}: {took:?}");
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(80);
+            println!(
+                "DIAG host log tail:
+{}",
+                lines[from..].join(
+                    "
+"
+                )
+            );
+        });
+    }
 }
 
 /// Submits `text` and waits for the run's end, failing with the host's log (`log`).
