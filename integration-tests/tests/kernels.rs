@@ -441,13 +441,16 @@ fn concurrent_floods() -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
     const SESSIONS: usize = 4;
-    // Each session's second half (about 1.3 MB) takes seconds in a debug build with four at
-    // once, so all four still print when the kill comes.
-    const LINES: u64 = 200_000;
+    // Each kernel waits at the gate after its first `BEFORE` lines; the rest, about 7.7 MB, takes
+    // long enough with four at once that all four still print when the kill comes, though their
+    // hosts start one after another.
+    const LINES: u64 = 600_000;
+    const BEFORE: u64 = 10_000;
     let dir = tempfile::tempdir()?;
     let gate = dir.path().join("gate");
     let gate_arg = gate.to_str().context("a UTF-8 temporary path")?.to_owned();
-    let launch = raw_kernel(&["print-gated", &LINES.to_string(), &gate_arg, "5"])?;
+    let (count_arg, before_arg) = (LINES.to_string(), BEFORE.to_string());
+    let launch = raw_kernel(&["print-gated", &count_arg, &gate_arg, "5", &before_arg])?;
     with_notebook("floods", launch, |harness, seeded| {
         // Three more surfaces of the same profile, each in a view of its own.
         let mut surfaces = vec![seeded.surface];
@@ -492,15 +495,15 @@ fn concurrent_floods() -> anyhow::Result<()> {
             };
             runs.push(run);
         }
-        // Each kernel prints its first half, then waits for the gate: opened now, all four go
-        // on, and the daemon is killed once each has gone past its first half.
+        // Each kernel prints its first lines, then waits for the gate: opened now, all four go
+        // on, and the daemon is killed once each has gone well past the gate.
         std::fs::write(&gate, b"go")?;
         let deadline = Instant::now() + 3 * STEP;
         let mut sizes = vec![0; runs.len()];
-        while sizes.iter().any(|&lines| lines <= LINES / 2) {
+        while sizes.iter().any(|&lines| lines <= 2 * BEFORE) {
             ensure!(Instant::now() < deadline, "the floods' lines after the gate: {sizes:?}");
             for (run, lines) in runs.iter().zip(&mut sizes) {
-                if *lines <= LINES / 2 {
+                if *lines <= 2 * BEFORE {
                     *lines = client.fetch_output(OutputSource::Run(*run), 0, 1)?.size.lines;
                 }
             }
