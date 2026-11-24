@@ -383,18 +383,6 @@ fn fish() -> anyhow::Result<()> {
 
 /// DIAGNOSIS (M3-19, removed after it): PowerShell 7, submits after a pause of 250 ms and of
 /// 600 ms, each split into the reply and the start; the slow ones are listed.
-fn diagnose_scratch() -> anyhow::Result<()> {
-    let Some(dir) = std::env::var_os("CONSOLE_SCRATCH_DIR") else {
-        println!("SKIP: no scratch volume");
-        return Ok(());
-    };
-    for name in ["TMP", "TEMP", "TMPDIR"] {
-        // SAFETY: diagnosis only; the first thing this test process does.
-        unsafe { std::env::set_var(name, &dir) };
-    }
-    diagnose()
-}
-
 fn diagnose() -> anyhow::Result<()> {
     if std::env::var_os("CONSOLE_M05_DIAGNOSE").is_none() {
         println!("SKIP: diagnosis only");
@@ -465,10 +453,23 @@ fn diagnose() -> anyhow::Result<()> {
     outcome
 }
 
+/// Puts the daemons' data directories on the builder's scratch volume when it has one (`remote
+/// run --scratch-volume`, which `cargo xtask bench` asks for): a new builder's root volume is
+/// restored lazily from its image, and a store's commits that meet blocks not restored yet take
+/// up to a tenth of a second.
+fn use_scratch_volume() {
+    let Some(dir) = std::env::var_os("CONSOLE_SCRATCH_DIR") else { return };
+    for name in ["TMP", "TEMP", "TMPDIR"] {
+        // SAFETY: the first thing `main` does, before this process starts any thread, so
+        // nothing reads or writes the environment at the same time.
+        unsafe { std::env::set_var(name, &dir) };
+    }
+}
+
 fn main() {
+    use_scratch_volume();
     let scenarios: &[Scenario] = &[
         ("m05_e2e_diagnose", diagnose),
-        ("m05_e2e_diagnose_scratch", diagnose_scratch),
         ("m05_e2e_pwsh", pwsh),
         ("m05_e2e_winps", winps),
         ("m05_e2e_gitbash", gitbash),

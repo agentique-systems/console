@@ -96,6 +96,11 @@ const FLOOD: &str = "M-08";
 /// about 600 MB at a time (the 500 MB surface budget, the database, the stages' 64 MB).
 const FLOOD_SCRATCH_GIB: &str = "20";
 
+/// The end-to-end M-05's scratch volume, in GiB: its stores are a few MB. On the root volume,
+/// restored lazily from the builder's image, a store's commits met blocks not restored yet and
+/// took up to 140 ms (M3-19), against at most 20 ms on a scratch volume.
+const E2E_SCRATCH_GIB: &str = "5";
+
 /// Whether `id` selects the flood's metrics: `M-08` or an ID below it.
 fn is_flood(id: &str) -> bool {
     id == FLOOD || id.strip_prefix(FLOOD).is_some_and(|rest| rest.starts_with('.'))
@@ -263,7 +268,7 @@ fn e2e_remote_args(args: &Args, run_id: &str) -> Vec<String> {
     }
     push(&["run", "--os", os.name(), "--wp", "bench", "--exclusive", "--instance-type"]);
     push(&[reference_type(os).unwrap_or_default()]);
-    push(&["--direct-nextest", "--", "nextest", "run"]);
+    push(&["--scratch-volume", E2E_SCRATCH_GIB, "--direct-nextest", "--", "nextest", "run"]);
     for package in ["console-benchmarks", "consoled", "console-host"] {
         push(&["-p", package]);
     }
@@ -578,7 +583,8 @@ mod tests {
         assert!(
             line.starts_with(
                 "remote run --os windows --wp bench --exclusive --instance-type c7i.2xlarge \
-                 --direct-nextest -- nextest run -p console-benchmarks -p consoled -p console-host"
+                 --scratch-volume 5 --direct-nextest -- nextest run -p console-benchmarks \
+                 -p consoled -p console-host"
             ),
             "{line}"
         );
@@ -601,7 +607,8 @@ mod tests {
         assert!(
             line.starts_with(
                 "remote run --os linux-arm64 --wp bench --exclusive --instance-type c7g.4xlarge \
-                 --direct-nextest -- nextest run -p console-benchmarks -p consoled -p console-host"
+                 --scratch-volume 5 --direct-nextest -- nextest run -p console-benchmarks \
+                 -p consoled -p console-host"
             ),
             "{line}"
         );
