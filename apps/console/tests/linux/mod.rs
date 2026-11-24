@@ -8,7 +8,8 @@
 //!   ImageMagick or `grim`; [`x11`] closes windows and reads and owns the X selections.
 //! * [`driver`] is the window as the scenarios see it (panes, cells, outputs, the editor's
 //!   focus), with named checks ([`checks`]); [`procs`] finds the processes a scenario watches.
-//! * [`notebook`], [`workbench`], [`windows`] and [`spike`] are the scenarios: the same list and
+//! * [`notebook`], [`workbench`], [`iterate`] (B), [`rich`] (J), [`runbook`] (I), [`windows`] (K)
+//!   and [`spike`] are the scenarios: the same list and
 //!   the same checks as `tests/scenarios.ps1` and `tests/workbench.ps1` on Windows, with bash for
 //!   PowerShell, and Spike I's Linux cases.
 //!
@@ -24,8 +25,11 @@ pub(crate) mod driver;
 // The window's frame log, shared with the Windows drivers' Rust side.
 #[path = "../frames/mod.rs"]
 pub(crate) mod frames;
+pub(crate) mod iterate;
 pub(crate) mod notebook;
 pub(crate) mod procs;
+pub(crate) mod rich;
+pub(crate) mod runbook;
 pub(crate) mod scale;
 pub(crate) mod spike;
 pub(crate) mod windows;

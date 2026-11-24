@@ -148,9 +148,12 @@ mod real {
     use super::linux::notebook::{R_KERNELS, R_TICKS, r_loop};
 
     pub(super) fn run(scenario: &str, results: &str) {
-        if scenario == "J" || scenario == "I" {
-            // Scenarios J's and I's Linux drivers come with the Linux exit evidence (M3-18).
-            eprintln!("SKIP: Scenario {scenario} has no Linux desktop driver yet");
+        if scenario == "J" {
+            linux::run(results, linux::rich::run, |_| None);
+            return;
+        }
+        if scenario == "I" {
+            linux::run(results, linux::runbook::run, |_| None);
             return;
         }
         if scenario == "K" {
