@@ -437,15 +437,15 @@ fn daemon_restart() -> anyhow::Result<()> {
 fn concurrent_floods() -> anyhow::Result<()> {
     use console_domain::ids::{DocumentId, ViewId};
     use console_domain::workspace::{LayoutNode, Pane, Surface, View};
+    use console_integration_tests::follower::Follower;
     use console_store::Store;
-    use std::time::{Duration, Instant};
 
     const SESSIONS: usize = 4;
-    // Each kernel waits at the gate after its first `BEFORE` lines; the rest, about 7.7 MB, takes
-    // long enough with four at once that all four still print when the kill comes, though their
-    // hosts start one after another.
-    const LINES: u64 = 600_000;
-    const BEFORE: u64 = 10_000;
+    // Each kernel waits at the gate after its first `BEFORE` lines, so that all four go on
+    // together, though their hosts start one after another; the rest takes seconds with four
+    // at once in a debug build.
+    const LINES: u64 = 100_000;
+    const BEFORE: u64 = 5_000;
     let dir = tempfile::tempdir()?;
     let gate = dir.path().join("gate");
     let gate_arg = gate.to_str().context("a UTF-8 temporary path")?.to_owned();
@@ -454,17 +454,15 @@ fn concurrent_floods() -> anyhow::Result<()> {
     with_notebook("floods", launch, |harness, seeded| {
         // Three more surfaces of the same profile, each in a view of its own.
         let mut surfaces = vec![seeded.surface];
+        let mut documents = vec![seeded.document];
         {
             let mut store =
                 Store::open(&store_root(harness)).context("open the store to seed it")?;
             let mut txn = store.begin()?;
             for n in 1..SESSIONS {
-                let surface = Surface::new(
-                    SurfaceId::new(),
-                    format!("Flood {n}"),
-                    DocumentId::new(),
-                    seeded.profile,
-                )?;
+                let document = DocumentId::new();
+                let surface =
+                    Surface::new(SurfaceId::new(), format!("Flood {n}"), document, seeded.profile)?;
                 let view = View::new(
                     ViewId::new(),
                     seeded.workspace,
@@ -474,6 +472,7 @@ fn concurrent_floods() -> anyhow::Result<()> {
                 txn.insert_surface(&surface)?;
                 txn.insert_view(&view)?;
                 surfaces.push(surface.id);
+                documents.push(document);
             }
             txn.commit()?;
         }
@@ -496,19 +495,28 @@ fn concurrent_floods() -> anyhow::Result<()> {
             runs.push(run);
         }
         // Each kernel prints its first lines, then waits for the gate: opened now, all four go
-        // on, and the daemon is killed once each has gone well past the gate.
+        // on, and the daemon is killed once each has gone well past the gate, as replicas of the
+        // documents see it (deltas come as the daemon takes the lines in, before they are stored).
+        let mut followers = documents
+            .iter()
+            .map(|&document| {
+                let mut follower = Follower::new(harness.client(ClientKind::Cli)?);
+                follower.subscribe(document)?;
+                Ok(follower)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         std::fs::write(&gate, b"go")?;
-        let deadline = Instant::now() + 3 * STEP;
-        let mut sizes = vec![0; runs.len()];
-        while sizes.iter().any(|&lines| lines <= 2 * BEFORE) {
-            ensure!(Instant::now() < deadline, "the floods' lines after the gate: {sizes:?}");
-            for (run, lines) in runs.iter().zip(&mut sizes) {
-                if *lines <= 2 * BEFORE {
-                    *lines = client.fetch_output(OutputSource::Run(*run), 0, 1)?.size.lines;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        for (follower, &run) in followers.iter_mut().zip(&runs) {
+            follower.until("the flood past the gate", 3 * STEP, |f| {
+                f.run(run).is_some_and(|r| r.output.lines > 2 * BEFORE)
+            })?;
         }
+        let seen: Vec<u64> = followers
+            .iter()
+            .zip(&runs)
+            .map(|(follower, &run)| follower.run(run).map_or(0, |r| r.output.lines))
+            .collect();
+        drop(followers);
         drop(client);
         harness.kill_daemon()?;
         // At the kill all four were in flight: some of each one's lines stored, not all.
@@ -520,7 +528,7 @@ fn concurrent_floods() -> anyhow::Result<()> {
                 .collect::<anyhow::Result<Vec<u64>>>()?;
             ensure!(
                 stored.iter().all(|&lines| lines > 0 && lines < LINES),
-                "lines stored at the kill, of {LINES} each: {stored:?} (seen before it: {sizes:?})"
+                "lines stored at the kill, of {LINES} each: {stored:?} (seen before it: {seen:?})"
             );
         }
         let client = harness.restart()?;
