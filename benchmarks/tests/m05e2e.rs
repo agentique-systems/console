@@ -381,8 +381,81 @@ fn fish() -> anyhow::Result<()> {
     scenario(5, group_fish)
 }
 
+/// DIAGNOSIS (M3-19, removed after it): PowerShell 7, submits after a pause of 250 ms and of
+/// 600 ms, each split into the reply and the start; the slow ones are listed.
+fn diagnose() -> anyhow::Result<()> {
+    if std::env::var_os("CONSOLE_M05_DIAGNOSE").is_none() {
+        println!("SKIP: diagnosis only");
+        return Ok(());
+    }
+    let shell = &SHELLS[if cfg!(windows) { 0 } else { 3 }];
+    let launch = launch_of(shell).context("the shell")?;
+    install_pinned_conpty();
+    let mut harness = DaemonHarness::without_daemon("m05diag")?;
+    println!("DIAG data directory {}", harness.data_dir().display());
+    let hosts = HostsGuard::new(&harness);
+    let outcome = (|| -> anyhow::Result<()> {
+        let seeded = seed(&harness, launch)?;
+        let client = harness.restart()?;
+        let info = start_kernel(&client, seeded.surface)?;
+        let mut follower = Follower::new(harness.client(ClientKind::Gui)?);
+        ensure!(wait_until(Duration::from_secs(90), || {
+            kernel_sessions(&client).is_ok_and(|all| {
+                all.iter().any(|k| k.id == info.id && k.state == KernelState::Idle)
+            })
+        }));
+        follower.subscribe(seeded.document)?;
+        for pause in [250u64, 600, 250, 600] {
+            let mut totals = Vec::new();
+            for n in 0..70 {
+                let began = Instant::now();
+                let run = follower.client().submit_command(seeded.document, shell.command)?.id;
+                let replied = began.elapsed();
+                follower.until("start", STEP, |f| {
+                    f.status(run).is_some_and(|s| s != RunStatus::Queued)
+                })?;
+                let total = began.elapsed();
+                follower.finished(run, STEP)?;
+                ensure!(idle(&follower, info.id));
+                if n >= 10 {
+                    totals.push(total);
+                    if total > Duration::from_millis(8) {
+                        println!(
+                            "DIAG pause {pause} ms sample {n}: {:.2} ms (reply {:.2} ms, then start {:.2} ms)",
+                            total.as_secs_f64() * 1e3,
+                            replied.as_secs_f64() * 1e3,
+                            (total - replied).as_secs_f64() * 1e3
+                        );
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+            totals.sort();
+            let at = |p: f64| totals[((p * totals.len() as f64).ceil() as usize).saturating_sub(1)];
+            println!(
+                "DIAG pause {pause} ms: p50 {:.2} ms p95 {:.2} ms max {:.2} ms",
+                at(0.5).as_secs_f64() * 1e3,
+                at(0.95).as_secs_f64() * 1e3,
+                totals.last().copied().unwrap_or_default().as_secs_f64() * 1e3
+            );
+        }
+        let end = pb::EndKernel { kernel_session: info.id.to_wire() };
+        let _ = client.request(Request::EndKernel(end));
+        Ok(())
+    })();
+    if harness.daemon_running() {
+        let _ = harness.stop();
+    }
+    if harness.daemon_running() {
+        let _ = harness.kill_daemon();
+    }
+    hosts.end_all();
+    outcome
+}
+
 fn main() {
     let scenarios: &[Scenario] = &[
+        ("m05_e2e_diagnose", diagnose),
         ("m05_e2e_pwsh", pwsh),
         ("m05_e2e_winps", winps),
         ("m05_e2e_gitbash", gitbash),
