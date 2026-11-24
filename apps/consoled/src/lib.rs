@@ -14,15 +14,17 @@
 //!
 //! # Threads (spec §6.4, ADR-118)
 //!
-//! A multi-thread Tokio runtime of [`RUNTIME_WORKERS`] worker threads: the accept loop runs on
-//! the main thread, and on the workers two tasks per connection (reader, writer), one task per
-//! session host connection, and the [`executor`]. The [`hub`] is one owner behind a mutex that
-//! is never held across an `.await` or across I/O, and only for synchronous planning and
-//! queueing: a host task reads, decodes, and converts its host's messages on its worker
-//! outside the lock, so a keystroke or a client's fetch never waits for another session's
-//! decoding (spec §1.5 M-08). The order of each session's messages, of the store's commits, and
-//! of acknowledgements does not depend on the thread (ADR-118). The store has a thread of its
-//! own ([`storage`]): everything that writes or reads the store, and every `fsync`, runs there.
+//! The tasks: the accept loop, two per connection (reader, writer), one per session host
+//! connection, and the [`executor`]. They run on [`RUNTIME_WORKERS`] threads, chosen per
+//! platform (ADR-118): on Windows a multi-thread Tokio runtime of two workers (the accept loop
+//! on the main thread), so that one session's host messages are decoded beside the clients'
+//! requests instead of before them; elsewhere one thread (a current-thread runtime), where a
+//! second worker cost the flood more than it gave the live cell. The [`hub`] is one owner behind
+//! a mutex that is never held across an `.await` or across I/O, and only for synchronous
+//! planning and queueing: a host task reads, decodes, and converts its host's messages outside
+//! the lock. The order of each session's messages, of the store's commits, and of
+//! acknowledgements does not depend on the threads (ADR-118). The store has a thread of its own
+//! ([`storage`]): everything that writes or reads the store, and every `fsync`, runs there.
 //!
 //! The daemon's data lives in `<data>/store` (spec §10.1); session hosts register in the
 //! channel's registry directory and log to `<logs>/hosts/<kernel session>.log`. The
@@ -404,10 +406,18 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// The worker threads of the daemon's runtime *(tunable)*: two, so that one session's host
-/// messages are decoded beside the clients' requests instead of before them; more measured slower
-/// on Windows, where every hand-off between threads costs (ADR-118).
+/// The threads of the daemon's runtime *(tunable, per platform; ADR-118)*. Windows: two
+/// workers, so that one session's host messages are decoded beside the clients' requests instead
+/// of before them (the live cell's flood p95 1.3-1.8 times idle, M-08 57.7 MB/s; more workers
+/// measured slower, every hand-off between threads costs there).
+#[cfg(windows)]
 pub const RUNTIME_WORKERS: usize = 2;
+
+/// The threads of the daemon's runtime *(tunable, per platform; ADR-118)*. Linux and the
+/// others: one, everything on it (a current-thread runtime). Two workers cost Linux M-08 5-10 %
+/// (median 49.8 against 54.9 MB/s) and left the live cell at 3.9-4.5 times idle.
+#[cfg(not(windows))]
+pub const RUNTIME_WORKERS: usize = 1;
 
 /// The directory of the daemon's store under its data directory (spec §10.1).
 #[must_use]
@@ -492,13 +502,15 @@ fn serve_channel(
         log_dir: dirs.logs.join("hosts"),
     };
 
-    // Idle workers park without a timeout: the idle exit stays the one timer (spec §1.5 M-09).
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(RUNTIME_WORKERS)
-        .thread_name("consoled-worker")
-        .enable_all()
-        .build()
-        .context("cannot start the async runtime")?;
+    // Idle threads park without a timeout: the idle exit stays the one timer (spec §1.5 M-09).
+    let mut builder = if RUNTIME_WORKERS > 1 {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(RUNTIME_WORKERS).thread_name("consoled-worker");
+        builder
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = builder.enable_all().build().context("cannot start the async runtime")?;
 
     let reason = runtime.block_on(async {
         let listener = match Listener::bind(channel) {
@@ -539,7 +551,7 @@ fn serve_channel(
         );
         if let Some(held) = &build {
             let (current, channel) = (held.build().clone(), channel.clone());
-            // Off the runtime's workers: removing a directory can take a while.
+            // Off the runtime's threads: removing a directory can take a while.
             tokio::task::spawn_blocking(move || collect_older_builds(&current, &channel));
         }
         seam::resume_at_start(&hub, &registry, live).await;

@@ -1,6 +1,6 @@
-# ADR-118: The daemon's tasks run on worker threads; the hub stays one locked owner
+# ADR-118: The daemon's tasks run on worker threads on Windows; the hub stays one locked owner
 
-Status: Proposed 2026-11-24 (M3-19).
+Status: Proposed 2026-11-24 (M3-19); the threads per platform decided by the lead (M3-19).
 Spec: §1.5 M-04, M-08, M-09; §6.4, §6.5, §7.4, §10.2, §10.3; Scenario H
 Code: `apps/consoled/src/lib.rs` (the runtime), `apps/consoled/src/hosts/supervisor.rs` (a host
 task), `apps/consoled/src/hosts/connection.rs` (`HostConnection::next`), `apps/consoled/src/hub.rs`
@@ -43,16 +43,20 @@ Options:
 
 ## Decision
 
-1. **Option 2.** The daemon runs on a multi-thread Tokio runtime with two worker threads
-   (`lib.rs`, `RUNTIME_WORKERS`) *(tunable)*. The accept loop runs on the main thread
-   (`block_on`); connections, host tasks, the executor, and the short tasks they spawn run on
-   the workers. Work that blocks (store
+1. **Option 2 on Windows; one thread elsewhere** (`lib.rs`, `RUNTIME_WORKERS`) *(tunable,
+   per platform)*. On Windows the daemon runs on a multi-thread Tokio runtime with two worker
+   threads: the accept loop runs on the main thread (`block_on`); connections, host tasks, the
+   executor, and the short tasks they spawn run on the workers. On Linux and the other
+   platforms it keeps one thread (a current-thread runtime, as before): there a second worker
+   cost M-08 5-10 % and barely moved the live cell (Consequences). The rest of this decision
+   holds on both: the code is the same, and nothing in it relies on a second thread. Work that blocks (store
    writes, `fsync`, profile detection, host start) stays off them as before (spec §6.4): the
    store thread, its flush thread, and `spawn_blocking`.
-2. **A host task handles its host's messages back to back**, without the yield after each
-   message that the one thread needed (M3-07): a client's request runs on the other worker, and
-   the runtime's cooperative budget makes the task yield after a batch, so hosts are served in
-   turn (spec §6.5: "round-robin per batch").
+2. **With workers, a host task handles its host's messages back to back**, without the yield
+   after each message that the one thread needs (M3-07): a client's request runs on the other
+   worker, and the runtime's cooperative budget makes the task yield after a batch, so hosts are
+   served in turn (spec §6.5: "round-robin per batch"). On one thread it still yields after each
+   message, so that a keystroke waits for one flood message, not a budget of them.
 3. **The hub stays one owner behind its mutex**, held only for synchronous work: never across
    an `.await` or I/O (spec §6.4). What a host message needs before the lock (its frame read,
    its protobuf decoded, its events converted and checked) happens in the host task, outside
@@ -88,13 +92,16 @@ Options:
 - Decoding scales with the sessions that print, up to the number of workers; the hub's lock
   is the serial part. A keystroke and a client fetch wait for at most one planning section
   (microseconds), not for another session's decoding.
-- Measured (M-08, `docs/progress/bench.md` "M3-19"): with four workers and the yield after
+- Measured (M-08, `docs/progress/bench.md` "M3-19"), and why the threads differ per platform:
+  with four workers and the yield after
   each message, the Windows reference builder's daemon moved 52.6 and 53.7 MB/s, 0.78-0.81 of
   its host stage, below M-08's 55 (every message changed worker); with two workers back to
   back, 56.2-59.9 MB/s (median 57.7), and the live cell's flood p95 stayed within 1.3-1.8 times
   its idle p95 (M3-07: 1.8-2.8). On Linux the live cell's flood p95 fell from 0.58-0.72 ms to
-  0.49-0.57 ms, still 3.9-4.5 times its idle 0.12-0.13 ms; M-08 there is bounded by the
-  builder's pseudoterminal and session host (median 49.4 MB/s, end to end 0.87-1.0 of them).
+  0.49-0.57 ms, still 3.9-4.5 times its idle 0.12-0.13 ms, while M-08 fell to a median of
+  49.4 MB/s (target 50); the six Linux runs with workers have a median of 49.8 MB/s against
+  54.9 for five runs on one thread (M3-07, M3-17), so Linux keeps one thread. The Linux runs on
+  one thread at this decision's code are in `bench.md` "M3-19".
 - A hand-off between threads costs, most on Windows: there the idle live cell takes 0.35-0.57
   ms on worker threads against 0.25-0.46 ms on the one thread (M3-07, M3-17, and 0.28 ms
   in the one-thread experiment of M3-19).
