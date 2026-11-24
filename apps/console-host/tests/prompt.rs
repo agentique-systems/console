@@ -252,7 +252,8 @@ host log:
     });
 }
 
-/// DIAGNOSIS (M3-19, removed after it): fish as the daemon's first run launches it.
+/// DIAGNOSIS (M3-19, removed after it): fish with a daemon that holds acknowledgements or
+/// credit, as the real daemon does until its flush.
 fn fish_diagnosis() {
     if std::env::consts::OS == "windows" {
         return;
@@ -266,11 +267,8 @@ fn fish_diagnosis() {
         println!("DIAG no fish launch");
         return;
     };
-    println!("DIAG launch {:?}", profile.launch);
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for cwd in [None, Some(repo)] {
-        let mut launch = profile.launch.clone();
-        launch.cwd = cwd.clone().map(EnvPath::Host);
+    for (hold_acks, hold_credit) in [(false, false), (false, true), (true, false), (true, true)] {
+        let launch = profile.launch.clone();
         let dir = private_dir();
         let channel = unique_channel("fishdiag");
         let kernel_session = KernelSessionId::new();
@@ -290,32 +288,38 @@ fn fish_diagnosis() {
                 .expect("the daemon connects");
             daemon.launch_level(launch).await.expect("launch");
             if daemon.until(SLOW, |daemon| daemon.hello.is_some()).await.is_err() {
-                println!(
-                    "DIAG no hello; log:
-{}",
-                    std::fs::read_to_string(&log).unwrap_or_default()
-                );
+                println!("DIAG no hello");
                 return;
             }
+            daemon.hold_acks = hold_acks;
+            daemon.hold_credit = hold_credit;
             let mut took = Vec::new();
-            for n in 0..4 {
+            for n in 0..3 {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let started = Instant::now();
-                fish_run(&mut daemon, &format!("echo m05-{n}"), &log).await;
-                took.push(started.elapsed());
+                let run = RunId::new();
+                daemon.submit(run, &format!("echo m05-{n}")).await.expect("submit");
+                let ended = daemon
+                    .until(Duration::from_secs(5), |d| {
+                        d.runs.get(&run).is_some_and(|r| r.finished.is_some())
+                    })
+                    .await;
+                took.push((started.elapsed(), ended.is_ok()));
             }
-            println!("DIAG cwd {cwd:?}: {took:?}");
-            let text = std::fs::read_to_string(&log).unwrap_or_default();
-            let lines: Vec<&str> = text.lines().collect();
-            let from = lines.len().saturating_sub(80);
-            println!(
-                "DIAG host log tail:
+            println!("DIAG acks held {hold_acks}, credit held {hold_credit}: {took:?}");
+            if hold_acks || hold_credit {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                let from = lines.len().saturating_sub(40);
+                println!(
+                    "DIAG host log tail:
 {}",
-                lines[from..].join(
-                    "
+                    lines[from..].join(
+                        "
 "
-                )
-            );
+                    )
+                );
+            }
         });
     }
 }
