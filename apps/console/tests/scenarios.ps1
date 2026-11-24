@@ -456,7 +456,8 @@ $pipe.Dispose()
   $switch = if ($cat) { WaitFor { ById "console.cell.$($cat.Cell).view-switch" } 20 }
   Check 'J' 'a finished CSV output offers "View as table"' (($null -ne $switch) -and (NameOf $switch) -match 'View as table') "$(NameOf $switch)"
   if ($switch) {
-    $plain = OutputOf $cat.Cell
+    # The output text can arrive a moment after the switch is offered.
+    $plain = WaitFor { $o = OutputOf $cat.Cell; if ($o -match 'parse,12.4') { $o } } 10
     ClickCenter $switch
     $rendered = WaitFor { ById "console.cell.$($cat.Cell).rendered.grid" } 10
     Check 'J' 'the table view replaces the output when switched on' (($null -ne $rendered) -and ($plain -match 'parse,12.4')) "$(NameOf $rendered)"
