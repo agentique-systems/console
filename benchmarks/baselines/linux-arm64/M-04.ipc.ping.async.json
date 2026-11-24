@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 20000,
-    "min": 8556.0,
-    "p50": 10394.0,
-    "p95": 10910.0,
-    "p99": 13507.0,
-    "max": 179850.0,
-    "mean": 10527.44055
+    "min": 8455.0,
+    "p50": 10330.0,
+    "p95": 10828.0,
+    "p99": 13423.0,
+    "max": 21930.0,
+    "mean": 10447.7224
   },
   "repeats": [
     {
       "count": 20000,
-      "min": 8541.0,
-      "p50": 10437.0,
-      "p95": 10883.0,
-      "p99": 13503.0,
-      "max": 21564.0,
-      "mean": 10541.9324
+      "min": 8455.0,
+      "p50": 10330.0,
+      "p95": 10828.0,
+      "p99": 13423.0,
+      "max": 21930.0,
+      "mean": 10447.7224
     },
     {
       "count": 20000,
-      "min": 8509.0,
-      "p50": 10417.0,
-      "p95": 10949.0,
-      "p99": 13608.0,
-      "max": 30479.0,
-      "mean": 10554.33185
+      "min": 8423.0,
+      "p50": 10275.0,
+      "p95": 10826.0,
+      "p99": 13374.0,
+      "max": 19646.0,
+      "mean": 10410.8777
     },
     {
       "count": 20000,
-      "min": 8556.0,
-      "p50": 10394.0,
-      "p95": 10910.0,
-      "p99": 13507.0,
-      "max": 179850.0,
-      "mean": 10527.44055
+      "min": 8190.0,
+      "p50": 10269.0,
+      "p95": 10829.0,
+      "p99": 13364.0,
+      "max": 121393.0,
+      "mean": 10412.54965
     }
   ],
   "conditions": {
@@ -57,25 +57,25 @@
     "warmup": "2000"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795462498",
+  "run_id": "bench-1795496983",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1018-aws",
     "arch": "aarch64",
     "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
     "logical_cores": 16,
-    "ram_bytes": 33013035008,
+    "ram_bytes": 33013039104,
     "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
     "target": "aarch64-unknown-linux-gnu",
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "0a80869a1c562b8ee261d8620f9128290dfe8318",
+    "git_commit": "bdcff0bc2a9b2f7e51cc564525452ca9888e1df5",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 60,
+    "cpu_load_percent": 64,
     "codegen_units": "profile default"
   }
 }

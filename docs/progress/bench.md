@@ -758,6 +758,88 @@ ms at the host with acknowledgements held (`console-host::prompt`
 build, Linux builder, `m05_e2e_fish`, run `20261124-005835-afa5`; the diagnosis with the
 acknowledgements held, before the fix: run `20261124-003702-6722`).
 
+**The daemon on worker threads (ADR-118).** Host messages are read, decoded and converted on the
+runtime's worker threads, outside the hub's lock; the hub plans them under it. Three
+configurations were measured with M-08 (`cargo xtask bench --metric M-08`, exclusive reference
+builders, scratch volume; MB/s; live cell p95 idle / during the flood):
+
+| Daemon | OS | Run | End to end | Host stage | End to end / host | Live cell |
+|---|---|---|---:|---:|---:|---|
+| four workers, a yield after each host message (eb1d8f91) | Linux | `20261124-032524-77ca` | 48.3 | 51.1 | 0.95 | 0.16 / 0.42 ms (2.7 ×) |
+| | Linux | `-033159-e45e` | 52.0 | 51.9 | 1.00 | 0.15 / 0.46 ms (3.2 ×) |
+| | Linux | `-033655-625d` | 50.1 | 55.0 | 0.91 | 0.19 / 0.48 ms (2.5 ×) |
+| | Windows | `-034210-bc75` | **52.6** | 65.1 | 0.81 | 0.58 / 0.86 ms (1.5 ×) |
+| | Windows | `-035700-8ef5` | **53.7** | 68.7 | 0.78 | 0.50 / 0.84 ms (1.7 ×) |
+| one thread, as before (experiment, 42470a74) | Windows | `-041231-b503` | 62.2 | 72.8 | 0.85 | 0.28 / 0.66 ms (2.3 ×) |
+| two workers, no yield (experiment, fd22ae75) | Windows | `-042851-a328` | 59.1 | 61.2 | 0.97 | 0.55 / 0.68 ms (1.2 ×) |
+
+With four workers and the yield after each message that the one thread needed, Windows kept
+only 0.8 of what its host stage gives; with two workers and a host's messages handled back to
+back (the runtime's budget still makes the task yield after a batch), the daemon keeps up with
+the host stage. Shipped: two workers, back to back (bdcff0bc).
+
+**M-08 at M3-19's final code (bdcff0bc)**, three fresh exclusive runs per OS, the first with
+`--save-baseline`:
+
+| OS, builder | Run | End to end (quarters) | pty | host | live cell p95 idle / flood |
+|---|---|---|---:|---:|---|
+| Linux c7g.4xlarge | `20261124-045520-7772` | 63.6 (62.0, 63.4, 64.3, 64.9) | 48.6 | 55.0 | 0.12 / 0.49 ms (3.9 ×) |
+| Linux c7g.4xlarge | `20261124-045957-44d3` | 49.4 (48.7, 49.3, 49.8, 49.7) | 56.8 | 57.1 | 0.13 / 0.52 ms (3.9 ×) |
+| Linux c7g.4xlarge | `20261124-050443-b9fe` | 49.3 (49.3, 48.4, 49.1, 50.5) | 53.9 | 49.1 | 0.13 / 0.57 ms (4.5 ×) |
+| Windows c7i.2xlarge | `20261124-051947-2688` | 57.7 (57.4, 57.7, 57.0, 58.6) | 156.4 | 64.3 | 0.56 / 0.73 ms (1.3 ×) |
+| Windows c7i.2xlarge | `20261124-053507-197a` | 59.9 (57.1, 60.6, 61.9, 60.2) | 166.0 | 68.4 | 0.35 / 0.63 ms (1.8 ×) |
+| Windows c7i.2xlarge | `20261124-055001-9faf` | 56.2 (54.7, 58.0, 56.9, 55.2) | 159.8 | 67.9 | 0.57 / 0.80 ms (1.4 ×) |
+
+* **Windows: median 57.7 MB/s (target 55); the live cell within twice its idle p95 in every
+  run (1.3–1.8 ×; M3-07: 1.8–2.8 ×).** Its idle p95 is higher than on one thread (0.35–0.57
+  against 0.25–0.46 ms in M3-07 and M3-17), likely the hand-offs between threads.
+* **Linux: median 49.4 MB/s (target 50), not met.** M3-07's three runs were 50.5, 54.9 and
+  52.5 and M3-17's 58.1, at 0.98–1.07 of the pseudoterminal stage and 1.04–1.07 of the host
+  stage; here two runs are at 0.87–0.91 of the pseudoterminal and 0.87–1.00 of the host stage,
+  and one at 1.31 and 1.16. With the four-worker runs above, the six multi-thread runs have a
+  median of 49.8 against the one thread's 54.9 (five runs): the worker threads likely cost the
+  Linux flood about 5–10 %, within the builders' spread, and not separated further.
+* **The Linux live cell: 3.9–4.5 × its idle p95, not met.** Its flood p95 fell from 0.58–0.72 ms
+  (M3-07, M3-17) to 0.49–0.57 ms, and its idle p95 is 0.12–0.13 ms. The key no longer waits for
+  a flood message's decoding, but it still passes the daemon twice, the session host's I/O
+  thread and loop, and the client, each a thread woken on a machine the flood keeps busy (the
+  kernel alone takes a core in the system); not separated hop by hop, as `M-04.host` measures
+  the hops without a flood. M-08's bound (M-03 × 2, 23.3 ms) is met 40 times over.
+* The daemon's peak working set during the flood: 19–21 MiB (16 MiB at 0a80869a): the second
+  worker's stack and buffers.
+
+**Under twenty floods** (`benchmarks/tests/scale.rs`, run `20261124-065902-b2ad` at 38b87cd4,
+c7g.4xlarge, scratch volume): the window stand-in's fetches waited p50 222 ms, p95 247 ms (Spike
+S: 220 / 243 ms). The worker threads did not change it, because the daemon's thread was not
+the cause: a fetch of output lines is a read on the store thread, queued in order behind every
+write before it (`seam.rs`, `hub/serving.rs` `fetch_output`; up to `JOB_QUEUE` = 64 jobs), and
+the twenty floods together move 27.7 MB/s, the store stage's own rate (25.4 MB/s at this
+commit size): the store thread is the bottleneck and its queue stays full. A read beside the
+store thread (SQLite's write-ahead log allows readers) for lines already durable would take the
+fetch out of that queue; not in this package. Windows not re-run (same path). `Document::apply`
+at 10,000 cells: p95 1.84, 1.31, 1.24 and 1.15 µs for a command appended, a run started, lines
+grown and a run finished, against 1.58, 1.16, 1.11 and 1.02 µs at 1,000 (flat, `TARGET met`);
+`Document::cell` 0.02 µs (Spike S: 12 µs).
+
+**Baselines from one commit.** Every committed baseline of both platforms was measured at
+bdcff0bc: Linux `20261124-050944-4fe5` (17) and `-051316-cd63` (end-to-end M-05, 4), run ID
+`bench-1795496983`, and `-045520-7772` (M-08, 6); Windows `20261124-060455-65ee` (16), run ID
+`bench-1795500294`, `-051947-2688` (M-08, 6), and `-063840-70e7` (end-to-end M-05, 3, run ID
+`bench-m319e2e`). The Windows end-to-end part of `-061748-a4d8` ran on the root volume (the
+shared `xtask` predates `--scratch-volume` for it) and its first repeats had p95 of 255 ms to
+1.1 s; its scenarios were run again with `xtask remote run … --scratch-volume 5` and the same
+nextest command (`-063840-70e7`), and those baselines were committed.
+
+Against 0a80869a's baselines: Windows end to end p95 PowerShell 7 3.73 ms (15.74), Windows
+PowerShell 5.87 ms (12.08), Git Bash 5.23 ms (22.56); Linux bash 6.13 (8.30), zsh 7.00 (7.35),
+PowerShell 4.77 (7.51), **fish 6.56 ms (4.24, + 55 %; p50 6.33 against 4.04)**: fish now draws
+its prompt between the markers (so that a session fallen back to Raw shows it), and the run's
+start comes 2.3 ms later; not separated further, within the 15 ms bound. `M-07.ipc.connect` p95
++ 14 % (Linux 119 µs) and + 15 % (Windows 110 µs; informational on both): a new connection now
+goes from the accept loop to a worker. The Windows session host's latencies (`M-04.host.*`) are
+13–19 % lower and the codec 1–7 % slower (its code unchanged); Linux's codec and emulator
+within 2 %.
+
 ## Noise and gating
 
 Three runs of the unchanged build on fresh reference instances. Spread = (max - min) / median of

@@ -6,41 +6,41 @@
   "gate": "p95",
   "batch": 1,
   "summary": {
-    "count": 619,
-    "min": 138162.0,
-    "p50": 247829.0,
-    "p95": 719511.0,
-    "p99": 904006.0,
-    "max": 1042259.0,
-    "mean": 340193.5476575121
+    "count": 567,
+    "min": 120375.0,
+    "p50": 174325.0,
+    "p95": 490256.0,
+    "p99": 1057864.0,
+    "max": 2492156.0,
+    "mean": 236664.35978835978
   },
   "repeats": [
     {
-      "count": 619,
-      "min": 138162.0,
-      "p50": 247829.0,
-      "p95": 719511.0,
-      "p99": 904006.0,
-      "max": 1042259.0,
-      "mean": 340193.5476575121
+      "count": 567,
+      "min": 120375.0,
+      "p50": 174325.0,
+      "p95": 490256.0,
+      "p99": 1057864.0,
+      "max": 2492156.0,
+      "mean": 236664.35978835978
     }
   ],
   "conditions": {
     "complete": "true",
-    "daemon_working_set_before": "9363456",
-    "daemon_working_set_peak": "16375808",
+    "daemon_working_set_before": "9842688",
+    "daemon_working_set_peak": "20860928",
     "dataset": "1000000000 bytes of 80-byte lines (79 ASCII characters and a newline) from a Raw kernel, 80x24 terminal; daemon budgets Budgets { surface: 500000000, total: 4000000000 }",
-    "disk_bytes_after": "495243721",
-    "first_kept_line_after": "7058904",
+    "disk_bytes_after": "487888890",
+    "first_kept_line_after": "7139637",
     "gating": "informational (spread not measured yet)",
-    "keys": "619",
+    "keys": "567",
     "lines": "12500001",
     "measures": "key event sent by a client to the screen update with its echo, in another surface's live cell while the flood runs (daemon, session host, pseudoterminal; no GUI)",
-    "overall_mb_per_s": "58.12",
+    "overall_mb_per_s": "63.62",
     "selection": "summary = the repeat with the median P95 (upper median if even)"
   },
   "machine_conditions": "quiet",
-  "run_id": "1795462395-7501",
+  "run_id": "1795496327-7400",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1018-aws",
@@ -53,12 +53,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "0a80869a1c562b8ee261d8620f9128290dfe8318",
+    "git_commit": "bdcff0bc2a9b2f7e51cc564525452ca9888e1df5",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 47,
+    "cpu_load_percent": 36,
     "codegen_units": "profile default"
   }
 }

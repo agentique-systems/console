@@ -322,14 +322,74 @@ asks.
 The frame never shapes history: rows are shaped once, by content, and only the visible ones
 (17.6 a frame under the flood, 3.6 while scrolling).
 
+## M3-19: the window and the daemon under floods
+
+What changed (package M3-19; `docs/progress/bench.md`, "M3-19", has the headless figures):
+
+* **The window's root** (`crates/console-ui/src/root.rs`). It redraws the window and looks at
+  the focus only for messages that change its own state (the workbench, kernel sessions,
+  clipboard questions, a notice); a document's deltas, streamed lines, live screens and answers
+  to a pane's requests go to the panes, which draw themselves (`root.rs` `changes_root`). And a
+  pane that holds the keyboard while the workbench still names the pane it had before (a click,
+  before the next frame told the workbench) becomes the focused pane, instead of the keyboard
+  going back (`adopt_focus`); a key that moves the keyboard, a closed or new pane, or another
+  view still win.
+* **The panes' pacing** (`notebook/pacing.rs`). Now that it takes effect, a run that starts or
+  ends and a live screen's first state draw by the next frame (keys reach only what was drawn,
+  and the keyboard moves to a run's live cell when it starts); streamed output draws at most
+  every 33 ms in the pane with the keyboard and every 100 ms in the others.
+* **The H drivers** click the other notebook's prompt during the flood and type there; the click
+  is a check again (`workbench.ps1`, `linux/workbench.rs`), and the keyboard moves by Alt+Right
+  only when the click failed, so that the typing is still measured.
+
+**Scenario H on the Linux desktop** (c6g.4xlarge, Xvfb, lavapipe; `bench` + `profile`; idle
+typing p95 23.9-25.3 ms):
+
+| Run (commit) | Phase | Click | Typing during the flood p50 / p95 | × idle p95 | Frames during the flood | GPUI draw+present p50 (idle → flood) |
+|---|---|---|---|---:|---|---|
+| L-D5, M3-17 (ff710314) | AT off / on | KNOWN (no glyph in 3 s) | 39.4 / 59.5, 40.0 / 67.4 ms | 2.50, 2.83 | 33.6/s | 12 → 18.8 ms |
+| `20261124-022925-378c` (e50b1db7: root, focus, pacing of starts) | AT off / on | **ok**: 62.9, 38.8 ms | 42.8 / 60.2, 41.8 / 59.8 ms | 2.38, 2.36 | 23.0/s, 24.4/s | |
+| `20261124-023910-1c76` (eb1d8f91: + 100 ms for panes without the keyboard) | AT off / on | **ok**: 39.5, 43.0 ms | 31.3 / 58.4, 34.1 / 58.8 ms | 2.44, 2.46 | 12.4/s, 14.8/s | 12.3 → 20.1 ms |
+
+The click takes the keyboard in every phase. The window draws a third as often during the flood
+(the window's CPU 124 → 64 s over a 36 s flood) and the typing's median is a fifth lower, but
+the p95 stays at 58-60 ms, 2.4 × idle: on lavapipe every frame is the whole window rasterized on
+the CPU, and during the flood a frame takes 20 ms (12 ms idle; the flood's processes take the
+cores the rasterizer uses). A key's echo waits for the frame in progress, the next refresh tick,
+and its own frame. Not met on the Linux software-rendering desktop; the farm has no Linux GPU
+desktop (`remote run --gpu` is Windows only).
+
+**Scenario H on the Windows desktop** (`20261124-024826-7168` at eb1d8f91; m6i.2xlarge spot, the
+Basic Render Driver, `bench` + `profile`; the first builder was lost to a spot interruption and
+the run went on on a second): every check passed. The click on the Python prompt during the
+flood took the keyboard (its glyph in 143 ms); typing there afterwards p50 94.3, p95 125.1, max
+174.2 ms, 0 of 40 lost, **1.6 × the idle p95** (78.4 ms; the composition's floor); the window
+drew 16 frames a second during the flood (M3-17's W-D15: 53-62), 267 daemon events a second
+taking 15.6 ms/s. M3-17's run moved the keyboard by Alt+Right and measured 1.41 ×.
+
+**The document's index** (`console-domain` `Document`): cells by ID, the runs of each cell, runs
+by kernel session and number, and the running runs, kept with every change, so `Document::cell`
+and `Document::apply` no longer search the cells (decision 1's follow-up). At 10,000 cells
+(`20261124-065902-b2ad`, c7g.4xlarge) `Document::cell` takes 0.02 µs (12 µs before) and
+`Document::apply` is flat: p95 1.84, 1.31, 1.24 and 1.15 µs for a command appended, a run
+started, lines grown and a run finished, against 1.58, 1.16, 1.11 and 1.02 µs at 1,000 cells.
+
+**Twenty floods again** (same run, the daemon on worker threads, ADR-118): the window
+stand-in's fetches waited p50 222 ms, p95 247 ms, as before (220 / 243 ms). So the daemon's
+one thread was not their cause: a fetch of output lines is a read on the store thread, queued
+in order behind every write before it (`consoled` `seam.rs`, `hub/serving.rs` `fetch_output`;
+up to 64 jobs), and the twenty floods together move 27.7 MB/s, the store stage's own rate
+(25.4 MB/s): the store thread is the bottleneck and its queue stays full. M-10 and the budgets
+as before (the daemon 8 → 150 MiB, every line arrived). Windows not re-run: the same path.
+
 ## What fails, and why
 
 | Item | Result | Cause | Where it is fixed |
 |---|---|---|---|
-| A click on another notebook during a flood | The keyboard stays in the flooding notebook (KNOWN in H: Linux both phases, Windows GPU) | `Root::receive` runs `after_change` → `sync_focus` on every daemon message; until a frame has run the focus-in listener that updates the workbench's focused pane, the pane holding GPUI's focus is not the workbench's, so the root moves the focus back | `crates/console-ui/src/root.rs` (multiple-windows agent): in `sync_focus`, adopt the pane that holds the focus (the user moved it) instead of moving it back; or update the workbench on mouse-down |
-| H on Linux: typing within twice its idle p95 | 2.50 and 2.83 × idle (p95 59.5 and 67.4 ms; 0 lost) | lavapipe: a frame takes 19 ms of the main thread (12 ms idle); the window redraws for every daemon message (`Root::receive` ends with `cx.notify()`), so it draws at the most the refresh allows (one frame per two ticks) and a key's echo waits for the frame in progress, a tick, and its own frame | `root.rs`: notify only when the root's own state changed (panes redraw themselves, streamed output at most every 33 ms); measure again; a GPU Linux desktop does not exist on the farm (`remote run --gpu` is Windows only) |
-| Client requests during twenty floods | A window's fetch waits p50 220 ms on Linux, 348 ms on Windows (0.2–0.5 ms idle) | Every host message of twenty sessions is decoded and planned on the daemon's one thread | The follow-up package (host messages off the daemon's thread) |
-| Windows M-05 end to end, p95 (the baselines at 0a80869a) | PowerShell 7 15.7, Git Bash 22.6, Windows PowerShell 12.1 ms (bound 15 ms); p50 4.1–5.0 ms as first measured | Not established: two or three submits of 10–25 ms in 40 set the p95; M3-17 is not on the submit path, and Linux at the same commit is within (4.2–8.3 ms) | A package owning the submit path: bisect with `xtask bench --metric M-05.e2e` (`bench.md`, "M3-17") |
+| A click on another notebook during a flood | **Fixed (M3-19)**: the click takes the keyboard in H on the Linux desktop (both phases) and the Windows desktop; a check again | `Root::receive` ran `after_change` → `sync_focus` on every daemon message and moved the focus back before the frame that told the workbench of the click | `root.rs`: messages for panes only leave the root alone; `adopt_focus` (section "M3-19") |
+| H on Linux: typing within twice its idle p95 | 2.36-2.46 × idle after M3-19 (p95 58-60 ms against 24-25 ms; 0 lost; was 2.50 and 2.83) | lavapipe: a frame rasterizes the whole window on the CPU, 12 ms idle and 20 ms during the flood (its processes take the rasterizer's cores); a key's echo waits for the frame in progress, a tick, and its own frame. The root no longer redraws for every message (frames 33.6 → 12-15 a second during the flood) | A GPU Linux desktop does not exist on the farm (`remote run --gpu` is Windows only); the Windows desktop meets it (1.6 ×) |
+| Client requests during twenty floods | A window's fetch waits p50 222 ms on Linux after M3-19 too (220 before), 348 ms on Windows (0.2-0.5 ms idle) | **Not the daemon's thread** (M3-19 took host messages off it and the wait stayed): a fetch is a read on the store thread, queued behind every write before it, and twenty floods keep that queue full (together they move the store stage's own 25-28 MB/s) | A read beside the store thread for lines already durable (SQLite's write-ahead log allows readers), keeping "a read sees every delta before it" for the rest; a follow-up package |
+| Windows M-05 end to end, p95 (the baselines at 0a80869a) | **Fixed (M3-19)**: PowerShell 7 4.57, Windows PowerShell 4.99, Git Bash 4.84 ms on the reference builder | The store's idle checkpoint, 250 ms after a command's output, met the next submit, whose commit waited for it; and the scenario's stores on the builder's root volume, restored lazily from its image (commits up to 140 ms) | `consoled` `storage.rs` `CHECKPOINT_PAUSE`; the scenario on the scratch volume (`bench.md`, "M3-19") |
 | Linux GPU desktop (M-06 "real frame time", H "on a GPU Linux desktop") | Not run | The farm's GPU builders are Windows only | Farm (`xtask/src/remote`), not this package |
 
 ## Proposed decision
@@ -346,14 +406,13 @@ budgets hold with twenty sessions of 250 MB. Decisions for the ADR:
    per-frame code uses them. `Document::cell` stays a search of the cells in order (12 µs at
    10,000 cells) and is for off-frame use; indexing it in `console-domain` too would also take
    it off every delta the daemon and the window apply (`Document::apply` looks cells up the same
-   way; a follow-up).
+   way; a follow-up). M3-19: `Document` keeps that index.
 2. **Streamed output is drawn at most every 33 ms per pane; a key's echo by the next frame.**
    The window's root must not redraw the window for messages that only concern panes, and must
    not move the keyboard back from a pane the user clicked (both in `root.rs`, requested).
 3. **M-06 on the farm's desktops is the CPU frame time** (decision 12), measured by `console-ui`'s
    frame timer (feature `profile`); GPU frame times on Windows only, until the farm has a Linux
    GPU desktop.
-4. **The daemon's one thread is the limit under many sessions**, not memory: with twenty floods
-   a client's request waits about 220 ms on Linux and 350 ms on Windows. The follow-up package (host messages decoded off the
-   daemon's thread) should measure itself against `benchmarks/tests/scale.rs`'s fetch figure as
-   well as M-08's live cell.
+4. **The store thread is the limit under many sessions** (corrected by M3-19), not memory: with twenty floods
+   a client's fetch waits about 220 ms on Linux and 350 ms on Windows, behind the store thread's
+   queue of writes (M3-19: taking host messages off the daemon's thread left it at 222 ms).

@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 40,
-    "min": 3757090.0,
-    "p50": 4037223.0,
-    "p95": 4235291.0,
-    "p99": 4320522.0,
-    "max": 4320522.0,
-    "mean": 4052990.225
+    "min": 6124550.0,
+    "p50": 6333855.0,
+    "p95": 6557077.0,
+    "p99": 6695137.0,
+    "max": 6695137.0,
+    "mean": 6333978.7
   },
   "repeats": [
     {
       "count": 40,
-      "min": 3762584.0,
-      "p50": 3919143.0,
-      "p95": 4153237.0,
-      "p99": 4820431.0,
-      "max": 4820431.0,
-      "mean": 3953436.35
+      "min": 6147166.0,
+      "p50": 7009090.0,
+      "p95": 8116757.0,
+      "p99": 8291967.0,
+      "max": 8291967.0,
+      "mean": 7032931.85
     },
     {
       "count": 40,
-      "min": 3717325.0,
-      "p50": 3959015.0,
-      "p95": 4294014.0,
-      "p99": 4782086.0,
-      "max": 4782086.0,
-      "mean": 4017753.45
+      "min": 6084527.0,
+      "p50": 6261833.0,
+      "p95": 6503769.0,
+      "p99": 6840727.0,
+      "max": 6840727.0,
+      "mean": 6281432.4
     },
     {
       "count": 40,
-      "min": 3757090.0,
-      "p50": 4037223.0,
-      "p95": 4235291.0,
-      "p99": 4320522.0,
-      "max": 4320522.0,
-      "mean": 4052990.225
+      "min": 6124550.0,
+      "p50": 6333855.0,
+      "p95": 6557077.0,
+      "p99": 6695137.0,
+      "max": 6695137.0,
+      "mean": 6333978.7
     }
   ],
   "conditions": {
@@ -56,7 +56,7 @@
     "timer": "std::time::Instant in the client: before submit_command to the delta that starts the run"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795462498",
+  "run_id": "bench-1795496983",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1018-aws",
@@ -69,12 +69,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "0a80869a1c562b8ee261d8620f9128290dfe8318",
+    "git_commit": "bdcff0bc2a9b2f7e51cc564525452ca9888e1df5",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 199,
+    "cpu_load_percent": 189,
     "codegen_units": "profile default"
   }
 }

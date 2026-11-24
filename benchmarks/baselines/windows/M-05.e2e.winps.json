@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 40,
-    "min": 4489400.0,
-    "p50": 4957300.0,
-    "p95": 12077100.0,
-    "p99": 23179900.0,
-    "max": 23179900.0,
-    "mean": 6363977.5
+    "min": 4687400.0,
+    "p50": 4904400.0,
+    "p95": 5873100.0,
+    "p99": 6476100.0,
+    "max": 6476100.0,
+    "mean": 4974777.5
   },
   "repeats": [
     {
       "count": 40,
-      "min": 4521100.0,
-      "p50": 4828100.0,
-      "p95": 15781400.0,
-      "p99": 19567900.0,
-      "max": 19567900.0,
-      "mean": 6296605.0
+      "min": 4638400.0,
+      "p50": 4942400.0,
+      "p95": 6827700.0,
+      "p99": 7937500.0,
+      "max": 7937500.0,
+      "mean": 5407422.5
     },
     {
       "count": 40,
-      "min": 4489400.0,
-      "p50": 4957300.0,
-      "p95": 12077100.0,
-      "p99": 23179900.0,
-      "max": 23179900.0,
-      "mean": 6363977.5
+      "min": 4687400.0,
+      "p50": 4904400.0,
+      "p95": 5873100.0,
+      "p99": 6476100.0,
+      "max": 6476100.0,
+      "mean": 4974777.5
     },
     {
       "count": 40,
-      "min": 4618900.0,
-      "p50": 4982700.0,
-      "p95": 10409100.0,
-      "p99": 27206300.0,
-      "max": 27206300.0,
-      "mean": 6359745.0
+      "min": 4722700.0,
+      "p50": 4933600.0,
+      "p95": 5205600.0,
+      "p99": 17118200.0,
+      "max": 17118200.0,
+      "mean": 5238602.5
     }
   ],
   "conditions": {
@@ -57,7 +57,7 @@
     "timer": "std::time::Instant in the client: before submit_command to the delta that starts the run"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795463304",
+  "run_id": "bench-m319e2e",
   "machine": {
     "os": "Microsoft Windows Server 2025 Datacenter",
     "os_build": "10.0.26100.33822",
@@ -70,7 +70,7 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "0a80869a1c562b8ee261d8620f9128290dfe8318",
+    "git_commit": "bdcff0bc2a9b2f7e51cc564525452ca9888e1df5",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 1,
