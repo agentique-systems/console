@@ -44,8 +44,9 @@ Options:
 ## Decision
 
 1. **Option 2.** The daemon runs on a multi-thread Tokio runtime with two worker threads
-   (`lib.rs`, `RUNTIME_WORKERS`) *(tunable)*. The accept loop runs on the main thread (`block_on`); connections, host tasks,
-   the executor, and the short tasks they spawn run on the workers. Work that blocks (store
+   (`lib.rs`, `RUNTIME_WORKERS`) *(tunable)*. The accept loop runs on the main thread
+   (`block_on`); connections, host tasks, the executor, and the short tasks they spawn run on
+   the workers. Work that blocks (store
    writes, `fsync`, profile detection, host start) stays off them as before (spec §6.4): the
    store thread, its flush thread, and `spawn_blocking`.
 2. **A host task handles its host's messages back to back**, without the yield after each
@@ -87,9 +88,20 @@ Options:
 - Decoding scales with the sessions that print, up to the number of workers; the hub's lock
   is the serial part. A keystroke and a client fetch wait for at most one planning section
   (microseconds), not for another session's decoding.
+- Measured (M-08, `docs/progress/bench.md` "M3-19"): with four workers and the yield after
+  each message, the Windows reference builder's daemon moved 52.6 and 53.7 MB/s, 0.78-0.81 of
+  its host stage, below M-08's 55 (every message changed worker); with two workers back to
+  back, 56.2-59.9 MB/s (median 57.7), and the live cell's flood p95 stayed within 1.3-1.8 times
+  its idle p95 (M3-07: 1.8-2.8). On Linux the live cell's flood p95 fell from 0.58-0.72 ms to
+  0.49-0.57 ms, still 3.9-4.5 times its idle 0.12-0.13 ms; M-08 there is bounded by the
+  builder's pseudoterminal and session host (median 49.4 MB/s, end to end 0.87-1.0 of them).
+- A hand-off between threads costs, most on Windows: there the idle live cell takes 0.35-0.57
+  ms on worker threads against 0.25-0.46 ms on the one thread (M3-07, M3-17, and 0.28 ms
+  in the one-thread experiment of M3-19).
 - Lock contention replaces queueing on one thread. The lock is not fair: a task that releases
   and takes it again may go first. Host tasks spend most of their time outside it (reading,
-  decoding) and yield after each message, so none holds it in a loop.
+  decoding) and take it once per message; the runtime's budget makes a busy one yield after a
+  batch, so none keeps the others from it.
 - A panic in one task while holding the lock poisons it; `hub::lock` uses the state as it is,
   as before.
 - The daemon's tests keep running the hub sans I/O; the integration tests (real daemon, real
