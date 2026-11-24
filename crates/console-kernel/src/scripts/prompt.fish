@@ -22,14 +22,15 @@
 # XDG_DATA_DIRS, so that fish loads this file from vendor_conf.d before the user's
 # configuration; the original XDG_DATA_DIRS is put back here.
 #
-# The prompt fish draws is the markers alone, nothing visible: Console's own editor shows no
-# prompt of fish's, and after a visible prompt fish moves its cursor back over the line (a
-# carriage return), which Console would take for text after the prompt. At every prompt event
-# the user's fish_prompt (from config.fish, the autoloaded functions/fish_prompt.fish, fish's
-# default, or one a run defined) is kept and still called, with its output discarded, so that
-# what it does besides printing (a theme's state, a hook) still happens. The right prompt and
-# the mode prompt are emptied: fish draws them after B, where Console takes what the terminal
-# shows for the echo of typed text. Everything defined here starts with __ck_.
+# The prompt fish draws is the user's fish_prompt (from config.fish, the autoloaded
+# functions/fish_prompt.fish, fish's default, or one a run defined) between the markers: at
+# Prompt level Console drops what is drawn between A and B (its own editor shows no prompt of
+# fish's), and a session that fell back to Raw level shows the prompt as fish draws it. After
+# the prompt fish moves its cursor back over the row (a carriage return), which Console takes
+# for no text. The user's prompt is called first, so that it sees the status of the line
+# before. The right prompt and the mode prompt are emptied: fish draws them after B, where
+# Console takes what the terminal shows for the echo of typed text. Everything defined here
+# starts with __ck_.
 
 status is-interactive; or exit 0
 
@@ -72,9 +73,8 @@ function __ck_prompt_event --on-event fish_prompt
 end
 
 # Keeps the user's prompt (when it changed since it was last wrapped) and makes the prompt the
-# markers, the user's called between them with its output discarded. Called at every prompt
-# event: a run may define a prompt of its own (a theme's init does), which is then wrapped at
-# the next prompt.
+# user's between the markers. Called at every prompt event: a run may define a prompt of its
+# own (a theme's init does), which is then wrapped at the next prompt.
 function __ck_wrap_prompt
     if functions -q fish_prompt
         set -l src (functions fish_prompt | string collect)
@@ -83,9 +83,14 @@ function __ck_wrap_prompt
             functions -c fish_prompt __ck_user_fish_prompt
         end
     end
+    if not functions -q __ck_user_fish_prompt
+        function __ck_user_fish_prompt
+        end
+    end
     function fish_prompt
-        printf '%s' $__ck_a
-        functions -q __ck_user_fish_prompt; and __ck_user_fish_prompt >/dev/null
+        # First, while $status and $pipestatus are still those of the line before.
+        set -l shown (__ck_user_fish_prompt | string collect --no-trim-newlines)
+        printf '%s' $__ck_a "$shown"
         printf '\e]7711;B;%s\e\\' $__ck_nonce
     end
     set -g __ck_wrapped (functions fish_prompt | string collect)

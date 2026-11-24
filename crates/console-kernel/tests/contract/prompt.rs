@@ -633,8 +633,8 @@ fn osc7_directory(session: &Session, prompt: &Prompt) -> Option<String> {
 }
 
 /// fish at Prompt level (`prompt.fish`; its Full-level kernel is not adopted, K.md): `A` with
-/// `$status` and the type-ahead count, the directory as OSC 7, then `B`, nothing visible between
-/// them (the user's prompt runs with its output discarded) and no right prompt after them,
+/// `$status` and the type-ahead count, the directory as OSC 7, then `B`, the user's prompt
+/// between them (shown when a session falls back to Raw level) and no right prompt after them,
 /// bracketed paste on, `C` at `fish_preexec`; one nonce for the session, in no program's
 /// environment; multi-line text as one paste; a run that defines a prompt of its own, wrapped
 /// and called at the next prompt; background output after the prompt; Ctrl-C; type-ahead
@@ -672,11 +672,11 @@ fn fish_marks_its_prompt() {
     let start = session.bytes();
     assert!(visible(&start[..first.at]).contains("ck-startup-output"));
     evidence("fish first prompt", &start[first.at..first.input]);
-    assert!(
-        visible(&start[first.at..first.input]).trim().is_empty(),
-        "nothing visible between A and B"
+    assert_eq!(
+        visible(&start[first.at..first.input]).trim(),
+        "ck-prompt>",
+        "the user's prompt between A and B"
     );
-    assert!(!visible(&start).contains("ck-prompt>"), "the user's prompt is not shown");
     let nonce = first.nonce.clone().expect("fish's prompt carries the session's nonce");
     let dir = osc7_directory(&session, &first).expect("a directory");
     assert_eq!(Path::new(&dir), session.work.as_path(), "OSC 7 names the directory");
@@ -725,8 +725,8 @@ fn fish_marks_its_prompt() {
     );
     let (after_theme, between) = session.run(&themed, &paste("echo ck-ran=$ck_prompt_ran"));
     assert!(visible(&between).contains("ck-ran=1"), "the run's prompt runs: {}", visible(&between));
-    let region = visible(&session.bytes()[themed.at..after_theme.input]);
-    assert!(!region.contains("ck-theme>"), "and wrapped, its output discarded: {region:?}");
+    let region = visible(&session.bytes()[after_theme.at..after_theme.input]);
+    assert_eq!(region.trim(), "ck-theme>", "and wrapped: drawn between the markers");
     assert_eq!(after_theme.nonce.as_deref(), Some(nonce.as_str()));
 
     let (background, between) = session.run(&after_theme, &paste("sh -c 'sleep 2; echo ck-bg' &"));

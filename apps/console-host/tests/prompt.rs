@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
-use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey};
+use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey, PastePart};
 use console_domain::kernel::{KernelExit, KernelLevel, LaunchSpec};
 use console_domain::run::RunStatus;
 use console_protocol::host::{HostCommand, HostEvent, OutputStream};
@@ -63,7 +63,10 @@ fn main() {
         "a_fish_run_ends_promptly_with_fish_s_own_prompt",
         a_fish_run_ends_promptly_with_fish_s_own_prompt,
     ));
-    tests.push(("fish_diagnosis", fish_diagnosis));
+    tests.push((
+        "fish_shows_its_prompt_after_a_fallback_to_raw_level",
+        fish_shows_its_prompt_after_a_fallback_to_raw_level,
+    ));
     common::main(&tests, |_| None);
 }
 
@@ -252,76 +255,132 @@ host log:
     });
 }
 
-/// DIAGNOSIS (M3-19, removed after it): fish with a daemon that holds acknowledgements or
-/// credit, as the real daemon does until its flush.
-fn fish_diagnosis() {
+/// fish's prompt shows once its session fell back to Raw level (spec §4.2, host.md "Fallback to
+/// Raw level"): the first prompt does not come in time (the user's configuration asks a question
+/// first), the session continues at Raw level as the launch's fallback run, and from then on the
+/// terminal shows fish's own prompt where the user types, with what the typed commands print.
+/// POSIX, where fish is installed; else `SKIP`.
+fn fish_shows_its_prompt_after_a_fallback_to_raw_level() {
     if std::env::consts::OS == "windows" {
+        println!("SKIP: fish runs at Prompt level on POSIX hosts");
         return;
     }
-    let detection = console_platform::profiles::detect();
-    let Some(detected) = detection.profiles.iter().find(|p| p.id == "host:fish") else {
-        println!("DIAG no fish profile");
+    let Some(fish) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("fish"))
+        .find(|path| path.is_file())
+    else {
+        println!("SKIP: fish is not installed on this machine");
         return;
     };
-    let Some(profile) = consoled::notebook::first_run::profile_of(detected) else {
-        println!("DIAG no fish launch");
-        return;
+    let dir = private_dir();
+    let home = dir.path().join("home");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(home.join(".config/fish/functions")).expect("home");
+    std::fs::create_dir_all(&work).expect("work directory");
+    std::fs::write(
+        home.join(".config/fish/config.fish"),
+        "read -P 'ck-waiting ' ck_answer
+",
+    )
+    .expect("config");
+    std::fs::write(
+        home.join(".config/fish/functions/fish_prompt.fish"),
+        "function fish_prompt
+    echo -n 'ck-prompt> '
+end
+",
+    )
+    .expect("prompt");
+    let channel = unique_channel("fishraw");
+    let kernel_session = KernelSessionId::new();
+    let more: Vec<OsString> = vec![
+        "--integration-dir".into(),
+        dir.path().join("integration").into_os_string(),
+        "--hello-timeout-ms".into(),
+        "3000".into(),
+    ];
+    let log = dir.path().join("host.log");
+    let _host =
+        start_host_child_with(&dir.path().join("hosts"), &channel, kernel_session, &log, &more);
+    let home_text = home.display().to_string();
+    let launch = LaunchSpec {
+        env: ExecEnv::Host,
+        program: fish.display().to_string(),
+        args: Vec::new(),
+        cwd: Some(EnvPath::Host(work)),
+        env_overrides: vec![
+            ("HOME".into(), home_text.clone()),
+            ("XDG_CONFIG_HOME".into(), format!("{home_text}/.config")),
+            ("XDG_DATA_HOME".into(), format!("{home_text}/.local/share")),
+        ],
+        level: KernelLevel::Prompt,
     };
-    for (hold_acks, hold_credit) in [(false, false), (false, true), (true, false), (true, true)] {
-        let launch = profile.launch.clone();
-        let dir = private_dir();
-        let channel = unique_channel("fishdiag");
-        let kernel_session = KernelSessionId::new();
-        let more: Vec<OsString> = vec![
-            "--integration-dir".into(),
-            dir.path().join("integration").into_os_string(),
-            "--hello-timeout-ms".into(),
-            "10000".into(),
-        ];
-        let log = dir.path().join("host.log");
-        let _host =
-            start_host_child_with(&dir.path().join("hosts"), &channel, kernel_session, &log, &more);
-        runtime().block_on(async {
-            let identity = common::identity(&channel);
-            let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new())
-                .await
-                .expect("the daemon connects");
-            daemon.launch_level(launch).await.expect("launch");
-            if daemon.until(SLOW, |daemon| daemon.hello.is_some()).await.is_err() {
-                println!("DIAG no hello");
-                return;
-            }
-            daemon.hold_acks = hold_acks;
-            daemon.hold_credit = hold_credit;
-            let mut took = Vec::new();
-            for n in 0..3 {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                let started = Instant::now();
-                let run = RunId::new();
-                daemon.submit(run, &format!("echo m05-{n}")).await.expect("submit");
-                let ended = daemon
-                    .until(Duration::from_secs(5), |d| {
-                        d.runs.get(&run).is_some_and(|r| r.finished.is_some())
-                    })
-                    .await;
-                took.push((started.elapsed(), ended.is_ok()));
-            }
-            println!("DIAG acks held {hold_acks}, credit held {hold_credit}: {took:?}");
-            if hold_acks || hold_credit {
-                let text = std::fs::read_to_string(&log).unwrap_or_default();
-                let lines: Vec<&str> = text.lines().collect();
-                let from = lines.len().saturating_sub(40);
-                println!(
-                    "DIAG host log tail:
+    let host_log = || std::fs::read_to_string(&log).unwrap_or_default();
+    let shown = |daemon: &Daemon, run: RunId, text: &str| {
+        daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| r.text.text().contains(text))
+            || daemon.stream(OutputStream::Run(run)).iter().any(|l| l.contains(text))
+    };
+    runtime().block_on(async {
+        let identity = common::identity(&channel);
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new())
+            .await
+            .expect("the daemon connects");
+        daemon.launch_level(launch).await.expect("launch");
+        if let Err(error) = daemon.until(SLOW, |daemon| daemon.hello.is_some()).await {
+            panic!(
+                "no kernel_hello: {error:#}
+host log:
 {}",
-                    lines[from..].join(
-                        "
+                host_log()
+            );
+        }
+        assert_eq!(
+            daemon.hello,
+            Some(KernelLevel::Raw),
+            "host log:
+{}",
+            host_log()
+        );
+        let live = daemon.fallback.expect("a fallback run");
+        let ready = |d: &Daemon| {
+            d.runs.get(&live).is_some_and(|r| r.started) && d.conn.link().input_credit() > 0
+        };
+        daemon.until(SLOW, ready).await.expect("the fallback run starts");
+        daemon.conn.send(&HostCommand::WatchScreen { run: live, watch: true }).await.unwrap();
+        daemon.until(SLOW, |d| shown(d, live, "ck-waiting")).await.expect("the question");
+        let answer = PastePart {
+            text: "
 "
-                    )
-                );
-            }
-        });
-    }
+            .into(),
+            first: true,
+            last: true,
+        };
+        daemon.conn.input(live, InputEvent::Paste(answer)).await.expect("answer");
+        if let Err(error) = daemon.until(SLOW, |d| shown(d, live, "ck-prompt>")).await {
+            panic!(
+                "fish's prompt is not shown: {error:#}
+host log:
+{}",
+                host_log()
+            );
+        }
+        type_line(&mut daemon, live, "echo ck-raw-works").await;
+        let ran = |d: &Daemon| {
+            d.stream(OutputStream::Run(live)).iter().any(|l| l.contains("ck-prompt> echo ck-raw"))
+                && shown(d, live, "ck-raw-works")
+        };
+        if let Err(error) = daemon.until(SLOW, ran).await {
+            panic!(
+                "the typed command at the prompt: {error:#}
+host log:
+{}",
+                host_log()
+            );
+        }
+        type_line(&mut daemon, live, "exit 5").await;
+        daemon.until(SLOW, |daemon| daemon.exit.is_some()).await.expect("fish exits");
+        assert_eq!(daemon.exit, Some(KernelExit::Code(5)));
+    });
 }
 
 /// Submits `text` and waits for the run's end, failing with the host's log (`log`).

@@ -636,6 +636,13 @@ impl Shown {
         shown >= text.len() && self.tail.iter().take(shown).skip(shown - text.len()).eq(text)
     }
 
+    /// Whether everything shown since the count was `since` is carriage returns (at most the
+    /// bytes kept): the cursor went back to the start of its row, and nothing new shows.
+    fn only_carriage_returns_since(&self, since: u64) -> bool {
+        let Ok(n) = usize::try_from(self.count.saturating_sub(since)) else { return false };
+        n <= self.tail.len() && self.tail.iter().rev().take(n).all(|&byte| byte == b'')
+    }
+
     /// The last line of what was shown since the count was `since` (at most the bytes kept),
     /// without blanks at its end.
     fn line_since(&self, since: u64) -> Vec<u8> {
@@ -1072,12 +1079,19 @@ impl<S: VtScreen> Engine<S> {
     }
 
     /// When [`Engine::tick`] has something to do next, if anything, on the driver's monotonic
-    /// clock (see [`Engine::tick`]): a live-screen update that the coalescing interval or a
+    /// clock (see [`Engine::tick`]): output that waited for the messages before it to be sent
+    /// (at once, once they are), a live-screen update that the coalescing interval or a
     /// synchronized update holds back, the end of a background burst, or the end of a wait for
     /// the kernel. A time that has passed (zero, when no screen was sent yet) means at once.
+    ///
+    /// The first matters for interactive output: a read that holds a run's last line and the
+    /// prompt after it stops at the line's message until that is sent, and the rest of the read
+    /// (the prompt's input marker, which ends the run) must not wait for the daemon's next
+    /// message (its acknowledgement comes with its next flush, up to a second later).
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration> {
-        let mut deadlines = vec![self.screen_deadline()];
+        let held_back = !self.pending.is_empty() && self.may_feed();
+        let mut deadlines = vec![held_back.then_some(self.mono), self.screen_deadline()];
         if self.kernel == KernelPhase::Running {
             if self.burst_open {
                 deadlines.push(self.silence.deadline());
