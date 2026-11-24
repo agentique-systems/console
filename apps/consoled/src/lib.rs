@@ -502,9 +502,7 @@ fn serve_channel(
     };
 
     // Idle workers park without a timeout: the idle exit stays the one timer (spec §1.5 M-09).
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(runtime_workers())
-        .thread_name("consoled-worker")
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("cannot start the async runtime")?;
