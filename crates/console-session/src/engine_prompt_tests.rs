@@ -307,40 +307,6 @@ fn a_carriage_return_after_the_input_marker_shows_nothing_after_the_prompt() {
     assert!(world.started(next));
 }
 
-/// A run ends with its prompt, not with the daemon's next message. A read that holds the run's
-/// last line and the prompt after it stops at the line's message until that is sent; the input
-/// marker behind it, which ends the run, is taken at the next tick, which the engine asks for at
-/// once (the session host sends, then sleeps until [`Engine::next_deadline`]). Through a daemon
-/// that acknowledges output at its next flush, a fish run ended a second late (M3-05).
-#[test]
-fn a_prompt_read_with_the_run_s_last_line_ends_the_run_at_once() {
-    let shell = Shell::new(BASH);
-    let mut world = shell.ready();
-    let run = world.submit_text("echo m05");
-    let mut read = b"echo m05\r\n".to_vec();
-    read.extend(shell.execute());
-    read.extend(b"m05\r\n");
-    read.extend(shell.prompt(Some(0), 0, &home(), "$ "));
-    // As the session host's turn: the read, a tick, then what is due goes out; the daemon says
-    // nothing meanwhile.
-    let now = Duration::from_millis(world.now);
-    let at = world.at();
-    assert_eq!(world.engine.pty_output(&read, at), read.len());
-    world.engine.tick(now);
-    while let Some(frame) = world.engine.poll_message() {
-        world.take(&frame);
-    }
-    assert_eq!(world.finished(run), None, "the input marker waits behind the line's message");
-    let next = world.engine.next_deadline();
-    assert!(next.is_some_and(|deadline| deadline <= now), "the next tick is due at once: {next:?}");
-    world.engine.tick(now);
-    while let Some(frame) = world.engine.poll_message() {
-        world.take(&frame);
-    }
-    assert_eq!(world.finished(run).map(|f| f.0), Some(RunStatus::Succeeded));
-    assert_eq!(world.run_lines(run), ["m05"]);
-}
-
 /// Review round 1 items 1(c), 3: a bash line that never executes (a syntax error, a failed
 /// history expansion) has no execute marker. Its run ends `Unknown` at the next prompt, whatever
 /// status that prompt says, and only the echo is dropped: the error is the run's output.

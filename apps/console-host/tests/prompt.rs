@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
-use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey, PastePart};
+use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers, NamedKey};
 use console_domain::kernel::{KernelExit, KernelLevel, LaunchSpec};
 use console_domain::run::RunStatus;
 use console_protocol::host::{HostCommand, HostEvent, OutputStream};
@@ -169,8 +169,10 @@ fn fish_runs_at_prompt_level_through_the_host() {
 
 /// fish with nothing configured (its own default prompt, as a new user has it), each run
 /// submitted at a prompt that has been quiet for a while, as a person types (and as M-05 end to
-/// end measures, `benchmarks/tests/m05e2e.rs`): the run ends promptly after its output, not a
-/// timer's worth later. POSIX, where fish is installed; else `SKIP`.
+/// end measures, `benchmarks/tests/m05e2e.rs`), to a daemon that acknowledges nothing and
+/// returns no credit meanwhile (as `consoled` until its next flush, up to a second): the run
+/// ends promptly after its output, not when the daemon next writes. POSIX, where fish is
+/// installed; else `SKIP`.
 fn a_fish_run_ends_promptly_with_fish_s_own_prompt() {
     if std::env::consts::OS == "windows" {
         println!("SKIP: fish runs at Prompt level on POSIX hosts");
@@ -222,6 +224,8 @@ fn a_fish_run_ends_promptly_with_fish_s_own_prompt() {
         if let Err(error) = daemon.until(SLOW, |daemon| daemon.hello.is_some()).await {
             panic!("no kernel_hello: {error:#}\nhost log:\n{}", host_log());
         }
+        daemon.hold_acks = true;
+        daemon.hold_credit = true;
         let mut took = Vec::new();
         for n in 0..6 {
             // Quiet at its prompt for longer than the host waits before it types.
@@ -233,6 +237,11 @@ fn a_fish_run_ends_promptly_with_fish_s_own_prompt() {
             assert_eq!(lines(&daemon, run), [format!("ck-{n}")]);
         }
         println!("fish with its own prompt: submit to the run's end {took:?}");
+        println!(
+            "TEMPORARY host log:
+{}",
+            host_log()
+        );
         took.sort();
         let median = took[took.len() / 2];
         assert!(
@@ -318,8 +327,17 @@ fn fish_shows_its_prompt_after_a_fallback_to_raw_level() {
         daemon.until(SLOW, ready).await.expect("the fallback run starts");
         daemon.conn.send(&HostCommand::WatchScreen { run: live, watch: true }).await.unwrap();
         daemon.until(SLOW, |d| shown(d, live, "ck-waiting")).await.expect("the question");
-        let answer = PastePart { text: "\n".into(), first: true, last: true };
-        daemon.conn.input(live, InputEvent::Paste(answer)).await.expect("answer");
+        // Enter answers: fish's `read` takes a pasted line break as part of the line.
+        let enter = KeyEvent {
+            key: Key::Named(NamedKey::Enter),
+            action: KeyAction::Press,
+            modifiers: Modifiers::empty(),
+            text: String::new(),
+            physical: None,
+            shifted: None,
+            windows_vk: None,
+        };
+        daemon.conn.input(live, InputEvent::Key(enter)).await.expect("answer");
         if let Err(error) = daemon.until(SLOW, |d| shown(d, live, "ck-prompt>")).await {
             panic!("fish's prompt is not shown: {error:#}\nhost log:\n{}", host_log());
         }
